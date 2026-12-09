@@ -417,16 +417,18 @@ save.
 
 The kernel's `trovato_scheduled_publishing` plugin is on too, but it does not
 fit Ritrovo. It publishes an item whose fields hold `field_publish_on` as a Unix
-timestamp, and no form offers that field. It changes the published flag, not the
-stage, and Ritrovo publishes by stage. The plugin registers a **Scheduled**
-entry, which **Structure > Menus** lists under "Plugin-registered navigation",
-and its address, `/admin/content/scheduled`, opens a table of every item with a
-publish or an unpublish date, soonest first, with its title, type, status, both
+timestamp, and it unpublishes one that holds `field_unpublish_on`. It changes
+the published flag, not the stage, and Ritrovo publishes by stage. The plugin
+registers a **Scheduled** entry, which **Structure > Menus** lists under
+"Plugin-registered navigation", and its address, `/admin/content/scheduled`,
+opens a table of every item with a publish or an unpublish date, ordered by the
+publish date and then the unpublish date, with its title, type, status, both
 dates and when it last changed. Only a holder of `schedule publishing` may open
 it, and each row still follows the item access rules, so an unpublished title
-shows only to someone who may view it. To use it
-on your own type, add an Integer field named `field_publish_on` and keep the
-items on Live unpublished until then.
+shows only to someone who may view it. For a holder of that permission the item
+add and edit forms carry a "Publishing schedule" group with the two dates, so
+nothing needs adding to a type. Keep the items you schedule on Live, since the
+plugin changes the published flag and not the stage.
 
 ## Step 6: Who did what
 

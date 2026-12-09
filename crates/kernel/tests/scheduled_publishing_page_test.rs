@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! The ad.filter(|m| !m.path.contains('{') && !m.path.contains(':'))in "Scheduled" link opens a page (B394), and no in tree plugin menu
+//! The admin "Scheduled" link opens a page (B394), and no in tree plugin menu
 //! entry under an admin section answers 404 unannounced.
 //!
 //! Two defects were reproduced here first, on `a21a5444`:
@@ -13,8 +13,8 @@
 //!    request logs the same message): `GatherService::validate_definition_with`
 //!    (`gather/gather_service.rs`, the filter field check) rejects the filter
 //!    field `fields->>'field_publish_on'` with `Query validation failed: Filter
-//!    field 'fields->>'field_publish_on'' contains invalid characters`, and the
-//!    route maps that to a 500 `internal_error`. The form the builder reads is
+//!    field 'fields->>'field_publish_on'' contains invalid characters` before
+//!    any SQL runs, and the route maps that to a 500 `internal_error`. The form the builder reads is
 //!    `fields.field_publish_on`, a JSONB path. (An empty `fields` list
 //!    and a missing permission are defects too, but not the cause of the 500.)
 //!
@@ -50,20 +50,44 @@ const KNOWN_UNROUTED: &[&str] = &[
 ];
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
-/// The `plugin_status` rows this file created, so each test can remove them.
-static ADDED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+/// The `plugin_status` rows as they were before the fixture installed every
+/// plugin: `None` for a plugin that had no row, `Some((status, version,
+/// updated_at))` for one that did. Each test restores them.
+/// One plugin row as it was: status, version, update time.
+type PluginRow = (i16, String, i64);
+static BEFORE: std::sync::OnceLock<Vec<(String, Option<PluginRow>)>> = std::sync::OnceLock::new();
 
-/// Register the removal of the plugin rows the fixture installed. Idempotent,
-/// and harmless to a test still running: the kernel read them at boot.
+/// Register the restoring of the plugin rows the fixture installed: a row the
+/// fixture added is deleted, one that existed gets its status, version and
+/// update time back. Idempotent, and harmless to a test still running: the
+/// kernel read them at boot.
 fn own_plugin_rows() {
     let db = app().db.clone();
     common::defer_cleanup(move || async move {
-        let names = ADDED.get().cloned().unwrap_or_default();
-        sqlx::query("DELETE FROM plugin_status WHERE name = ANY($1)")
-            .bind(names)
-            .execute(&db)
-            .await
-            .ok();
+        for (name, was) in BEFORE.get().cloned().unwrap_or_default() {
+            match was {
+                None => {
+                    sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                        .bind(&name)
+                        .execute(&db)
+                        .await
+                        .ok();
+                }
+                Some((status, version, updated_at)) => {
+                    sqlx::query(
+                        "UPDATE plugin_status SET status = $2, version = $3, updated_at = $4 \
+                         WHERE name = $1",
+                    )
+                    .bind(&name)
+                    .bind(status)
+                    .bind(version)
+                    .bind(updated_at)
+                    .execute(&db)
+                    .await
+                    .ok();
+                }
+            }
+        }
     });
 }
 
@@ -87,23 +111,21 @@ async fn build_app() -> TestApp {
         .connect(&database_url)
         .await
         .expect("failed to connect for fixture setup");
-    let mut added = Vec::new();
+    let mut before = Vec::new();
     for name in in_tree_plugins() {
-        let had: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM plugin_status WHERE name = $1)")
+        let was: Option<PluginRow> =
+            sqlx::query_as("SELECT status, version, updated_at FROM plugin_status WHERE name = $1")
                 .bind(&name)
-                .fetch_one(&pool)
+                .fetch_optional(&pool)
                 .await
                 .expect("read plugin_status");
-        if !had {
-            added.push(name.clone());
-        }
+        before.push((name.clone(), was));
         trovato_kernel::plugin::status::install_plugin(&pool, &name, "1.0.0")
             .await
             .unwrap_or_else(|e| panic!("failed to install '{name}': {e:#}"));
     }
     pool.close().await;
-    let _ = ADDED.set(added);
+    let _ = BEFORE.set(before);
 
     TestApp::for_site(|config| {
         if std::env::var_os("PLUGINS_DIR").is_none() {
@@ -142,6 +164,16 @@ fn in_tree_plugins() -> Vec<String> {
     names
 }
 
+/// The status of a GET, without reading the body.
+async fn status_of(app: &TestApp, cookies: &str, uri: &str) -> StatusCode {
+    let request = Request::get(uri).body(Body::empty()).unwrap();
+    if cookies.is_empty() {
+        app.request(request).await.status()
+    } else {
+        app.request_with_cookies(request, cookies).await.status()
+    }
+}
+
 async fn get(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String) {
     let request = Request::get(uri).body(Body::empty()).unwrap();
     let response = if cookies.is_empty() {
@@ -156,8 +188,8 @@ async fn get(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Seed three items: one to publish, one to unpublish, one both. Returns the
-/// ids with their titles. Removed when the test ends.
+/// Seed four items: one to publish, one to unpublish, one both, and one with no
+/// schedule at all. Returns the ids with their titles, in that order. Removed when the test ends.
 async fn seed_scheduled(app: &TestApp, tag: &str) -> Vec<(Uuid, String)> {
     let author = common::user_id_of(app, &{
         let name = common::username("b394author");
@@ -176,6 +208,7 @@ async fn seed_scheduled(app: &TestApp, tag: &str) -> Vec<(Uuid, String)> {
             Some(now + 259_200),
             Some(now + 345_600),
         ),
+        ("Never scheduled", 1_i16, None, None),
     ];
     let mut out = Vec::new();
     for (title, status, publish, unpublish) in rows {
@@ -239,9 +272,21 @@ fn the_scheduled_page_lists_scheduled_items_for_the_holder_of_the_permission() {
             html.contains(r#"id="admin-nav""#),
             "the page renders inside the admin shell"
         );
-        for (_, title) in &seeded {
+        for (_, title) in &seeded[..3] {
             assert!(html.contains(title), "the page lists {title}: {html}");
         }
+        assert!(
+            !html.contains(&seeded[3].1),
+            "an item with no schedule is not listed"
+        );
+        // Ordered by publish date, then unpublish date, nulls last: the item
+        // that opens first, the one that opens later, then the one that only
+        // closes.
+        let at = |i: usize| html.find(&seeded[i].1).expect("listed");
+        assert!(
+            at(0) < at(2) && at(2) < at(1),
+            "ordered by publish then unpublish date"
+        );
     });
 }
 
@@ -306,14 +351,16 @@ fn no_plugin_admin_menu_entry_answers_404_unannounced() {
             .create_and_login_admin(&admin, "test-password-123", &format!("{admin}@example.com"))
             .await;
 
+        // Navigation resolves `{uid}` to the viewer's id; so does the guard.
+        let admin_id = common::user_id_of(app, &admin).await.to_string();
         let mut entries: Vec<(String, String)> = app
             .state
             .menu_registry()
             .all()
             .filter(|m| m.method.eq_ignore_ascii_case("GET"))
             .filter(|m| m.parent.as_deref().is_some_and(|p| p.starts_with("/admin")))
-            .filter(|m| !m.path.contains('{'))
-            .map(|m| (m.path.clone(), m.plugin.clone()))
+            .map(|m| (m.path.replace("{uid}", &admin_id), m.plugin.clone()))
+            .filter(|(p, _)| !p.contains('{'))
             .collect();
         entries.sort();
         entries.dedup();
@@ -325,7 +372,7 @@ fn no_plugin_admin_menu_entry_answers_404_unannounced() {
         let mut unannounced = Vec::new();
         let mut healed = Vec::new();
         for (path, plugin) in &entries {
-            let (status, _) = get(app, &cookies, path).await;
+            let status = status_of(app, &cookies, path).await;
             let known = KNOWN_UNROUTED.contains(&path.as_str());
             if status == StatusCode::NOT_FOUND && !known {
                 unannounced.push(format!("{path} ({plugin})"));
@@ -378,5 +425,123 @@ fn the_page_shows_a_holder_no_unpublished_title_they_may_not_view() {
             !html.contains(&seeded[2].1),
             "an unpublished title is hidden"
         );
+    });
+}
+
+/// Run migration 002 against a copy of the row, named `id`, so the real
+/// `scheduled_items` row is left alone. Returns the migrated definition and
+/// display.
+async fn migrate_copy(
+    app: &TestApp,
+    id: &str,
+    definition: serde_json::Value,
+    display: serde_json::Value,
+) -> (serde_json::Value, serde_json::Value) {
+    sqlx::query(
+        "INSERT INTO gather_query (query_id, label, description, definition, display, \
+                                   plugin, created, changed) \
+         VALUES ($1, 'copy', '', $2, $3, 'scheduled_publishing', 0, 0)",
+    )
+    .bind(id)
+    .bind(definition)
+    .bind(display)
+    .execute(&app.db)
+    .await
+    .expect("insert the row copy");
+    let db = app.db.clone();
+    let owned = id.to_string();
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+            .bind(owned)
+            .execute(&db)
+            .await
+            .ok();
+    });
+    let sql =
+        std::fs::read_to_string(common::project_root().join(
+            "plugins/trovato_scheduled_publishing/migrations/002_scheduled_items_listing.sql",
+        ))
+        .expect("read migration 002");
+    assert!(sql.contains("WHERE query_id = 'scheduled_items'"));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.replace(
+        "WHERE query_id = 'scheduled_items'",
+        &format!("WHERE query_id = '{id}'"),
+    )))
+    .execute(&app.db)
+    .await
+    .expect("run migration 002 on the copy");
+    sqlx::query_as("SELECT definition, display FROM gather_query WHERE query_id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .expect("read the migrated copy")
+}
+
+/// A site that edited the row keeps its edits: the broken filter goes, the
+/// site's own item type filter, sort, columns and route stay, and the gate and
+/// page are still added.
+#[test]
+fn migration_002_keeps_a_sites_own_edits() {
+    common::run_test(async {
+        let app = app();
+        let id = format!("b394_edited_{}", Uuid::now_v7().simple());
+        let (def, display) = migrate_copy(
+            app,
+            &id,
+            serde_json::json!({
+                "base_table": "item", "item_type": null,
+                "fields": [{"field_name": "title", "table_alias": null, "label": "Name"}],
+                "filters": [
+                    {"field": "fields->>'field_publish_on'", "operator": "is_not_null",
+                     "value": null, "exposed": false, "exposed_label": null},
+                    {"field": "type", "operator": "equals", "value": "page",
+                     "exposed": false, "exposed_label": null}
+                ],
+                "sorts": [{"field": "title", "direction": "asc", "nulls": null}],
+                "relationships": [], "includes": {}
+            }),
+            serde_json::json!({"format": "table", "items_per_page": 10,
+                               "routes": [{"path": "/my/schedule", "params": []}]}),
+        )
+        .await;
+        let filters = def["filters"].as_array().unwrap();
+        assert_eq!(filters.len(), 1, "only the broken filter is removed");
+        assert_eq!(filters[0]["field"], "type");
+        assert_eq!(def["fields"].as_array().unwrap().len(), 1, "columns kept");
+        assert_eq!(def["sorts"][0]["field"], "title", "the site's sort kept");
+        assert_eq!(def["access"]["permission"], PERM);
+        assert_eq!(def["filter_groups"].as_array().unwrap().len(), 1);
+        assert_eq!(display["items_per_page"], 10);
+        assert_eq!(display["routes"][0]["path"], "/my/schedule", "route kept");
+    });
+}
+
+/// A site that fixed only the filter field by hand still gets the permission
+/// gate and the page.
+#[test]
+fn migration_002_gates_a_row_whose_filter_was_already_fixed() {
+    common::run_test(async {
+        let app = app();
+        let id = format!("b394_fixed_{}", Uuid::now_v7().simple());
+        let (def, display) = migrate_copy(
+            app,
+            &id,
+            serde_json::json!({
+                "base_table": "item", "item_type": null, "fields": [],
+                "filters": [{"field": "fields.field_publish_on", "operator": "is_not_null",
+                             "value": null, "exposed": false, "exposed_label": null}],
+                "sorts": [], "relationships": [], "includes": {}
+            }),
+            serde_json::json!({"format": "table"}),
+        )
+        .await;
+        assert_eq!(def["access"]["permission"], PERM);
+        assert_eq!(
+            def["filters"].as_array().unwrap().len(),
+            1,
+            "own filter kept"
+        );
+        assert_eq!(def["filter_groups"].as_array().unwrap().len(), 0);
+        assert_eq!(display["routes"][0]["path"], "/admin/content/scheduled");
     });
 }
