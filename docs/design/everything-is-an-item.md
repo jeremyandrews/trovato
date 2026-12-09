@@ -294,17 +294,22 @@ applying it in one helper and testing every path.
 - `item_type.kind`, a text enum: `content` (default), `comment`, `tag`,
   `form`, `profile`. A type's kind is set when it is created and cannot
   change once it has items.
-- `item.kind`, a `SMALLINT NOT NULL DEFAULT 0` copy of the type's kind,
-  written at insert and never updated, so listings filter without joining
-  `item_type` and partial indexes can be keyed on it. 0 content, 1 comment,
-  2 tag, 3 form submission, 4 profile.
+- `item.kind`, a `SMALLINT NOT NULL` copy of the type's kind, so listings
+  filter without joining `item_type` and partial indexes can be keyed on it.
+  0 content, 1 comment, 2 tag, 3 form submission, 4 profile. A `BEFORE INSERT
+  OR UPDATE OF type` trigger sets it from `item_type.kind`, whatever the
+  writer sent, so the writers that bypass `ItemService` (`trovato import`,
+  config import, `trovato generate`) cannot store a submission as content;
+  changing an item's type to a type of another kind is refused.
 - One helper, `content::kind::listable_predicate()`, adds `kind = 0` to every
   listing that is not about a non-content kind: gathers (an optional
   `kinds` list on the query definition, default `["content"]`, additive JSON),
   the server search, the Pagefind export, feeds (they are gathers), the
   sitemap, `GET /api/v1/items` and `/items/{type}`, autocomplete, MCP
   `list_items`, `trovato://recent-items` and search, the front page, the
-  admin content list and the dashboard panel. `item_search_vector` returns an
+  admin content list, the dashboard panel and plugin `item-api`
+  `query-items`. The predicate is the literal `item.kind = 0`, never a bound
+  parameter, so a generic plan still proves the partial indexes. `item_search_vector` returns an
   empty vector for every kind but `content` and `comment` (comments, below).
 - `GET /item/{id}` for a non-content kind answers 301 to the kind's own URL
   (`/comment/{id}`, the tag's route, `/user/{id}`) and 404 for a submission,
@@ -397,6 +402,15 @@ plugin kind checks. Every write path calls `check_item`:
   `check_item`);
 - stage publish does not re-judge: what it applies was judged when saved.
 
+The side effects that must stay true whatever writes a row (unique claims,
+aggregate deltas, the tag parent edges) live in one function,
+`content::item_write::apply_row_effects(tx, old, new)`, called in the write
+transaction by `ItemService`, `trovato import`, config import, stage publish
+(`stage/execute.rs`, which moves rows and applies revisions with its own SQL)
+and `trovato generate`. A writer that skips it is a bug the unique and
+aggregate parts' tests catch, because each of them writes through every one of
+these paths.
+
 The submission builder and the JSON shape check keep parsing (a posted
 string becomes a number) and stop judging: the form's own `required` check is
 removed and the form shows the errors `check_item` returns. The HTML
@@ -472,6 +486,7 @@ CREATE TABLE item_unique (
     field      VARCHAR(64) NOT NULL,
     value_key  TEXT        NOT NULL,
     item_id    UUID        NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+    stage_id   UUID,       -- the stage the claim was made in, NULL for Live
     PRIMARY KEY (tenant_id, item_type, field, value_key)
 );
 CREATE INDEX item_unique_item ON item_unique (item_id);
@@ -501,10 +516,16 @@ CREATE INDEX item_unique_item ON item_unique (item_id);
   during that time, and duplicates found are listed on the field's page
   and leave the field not unique until resolved. Turning it off deletes the
   claims.
-- Stages: a new item in a stage claims its values when saved, so Live cannot
-  take them meanwhile; a stage revision of a Live item claims new values when
-  saved and releases them if the stage is discarded. Strict by design: the
-  publish can never fail on uniqueness.
+- Stages: a claim row carries the `stage_id` it was made in (NULL for Live;
+  not part of the key). An item's held keys are the union of its Live values
+  and the values of each of its open stage revisions, and a write releases
+  only the keys no longer held by any of them, so a Live edit never drops a
+  stage revision's claim. A new item in a stage claims its values when saved,
+  so Live cannot take them meanwhile; a publish moves the stage's claims to
+  Live and releases the keys the published values dropped; a discard
+  releases the stage's claims that nothing else holds. Strict by design: the
+  publish can never fail on uniqueness. A multi value field's repeated value
+  is one key.
 - **What the later upsert relies on.** A later additive `item-api` host call
   (`upsert-item-by(type, field, value, item)`, for importers and feed
   aggregators) does, in one transaction: claim
@@ -541,9 +562,14 @@ CREATE TABLE item_aggregate (
 - Maintained by delta inside the item write transaction
   (`INSERT ... ON CONFLICT (name, key, scope) DO UPDATE SET value =
   item_aggregate.value + EXCLUDED.value`), from one function,
-  `aggregate::apply(tx, deltas)`, that `ItemService` calls with the deltas
-  each kind computes from the old and new row. Never a trigger, so a write
-  that skips the service is visible as a bug rather than a silent drift.
+  `aggregate::apply(tx, deltas)`, called from `apply_row_effects` (above) with
+  the deltas each kind computes from the old and new row, so every writer,
+  stage publish and the importers included, moves the counts. Never a
+  trigger, so the deltas stay in Rust next to the kind code.
+- Every key names a per blog thing. A key whose subject is shared by every
+  blog (a form type, until BG4l makes types per blog) is written
+  `<tenant_id>:<name>`, so blog A's submissions never count toward blog B's
+  total or limit.
 - One row set per access scope: a count is kept for each scope a reader may
   be in, never filtered at read time. For comments: `public` (published
   comments, what a visitor sees) and `all` (every status, what a moderator
@@ -620,9 +646,11 @@ reads a page of a million comment thread from an index in order.
   roots by `thread DESC`, then read each root's subtree by range in key
   order. Flat: by `(created, id)` on the same partial index family.
 - A published reply under an unpublished parent stays hidden, as today: the
-  page reads the host's non-published keys inside the page's key range from
-  a partial index (`status <> 1`, normally a handful of rows) and drops every
-  row under one of them.
+  page reads the host's non-published keys that are either inside the page's
+  key range or a prefix of the page's first key (its ancestors, one key per
+  level), from a partial index (`status <> 1`), and drops every row under one
+  of them. A hidden ancestor of any row on the page is one of those two, so a
+  page that starts inside a hidden subtree still hides it.
 - The item page shows a page of the thread by cursor (`?after=<key>`);
   `/comment/{id}` keeps redirecting to the page holding the comment, now by
   cursor. `?page=N` links still work: they are read as "the Nth page from the
@@ -705,8 +733,10 @@ parent lookup that a JSON array cannot give.
   `ItemService` in the same transaction from the field, as the field index is
   written from `filter_values`. It is an index of the field, not a second
   source of truth: a rebuild recomputes it from the fields.
-- The slug stays unique per category: `UNIQUE (tenant_id, category_id, ((fields->>'slug')))`
-  as a partial index `WHERE kind = 2 AND fields ? 'slug'`, so a slug lookup is
+- The slug stays unique per category: a unique partial index on
+  `(tenant_id, category_id, (COALESCE(fields->'slug'->>'value', fields->>'slug')))`
+  `WHERE kind = 2`, reading both stored shapes (a bare value and the older
+  `{"value": ...}` wrapper) as `gather/field_sql.rs` does, so a slug lookup is
   one index read with no new column.
 - Item ids are the tag ids, so every `CategoryReference` value, every gather
   filter value and every stored `has_tag` stays valid with no rewrite.
@@ -736,7 +766,13 @@ field access and search for free, which fields on the account row do not.
   `profile`; a site may add fields to it, and may add more profile types.
 - It belongs to its user through `item.author_id`, with
   `UNIQUE (author_id, type) WHERE kind = 4`: exactly one profile of each
-  profile type per user. No new column. `{op} own` permissions then mean what
+  profile type per user. No new column.
+- Profiles are network wide, like the accounts they belong to: a profile
+  item is written with the network's default `tenant_id` and read through an
+  explicit network scope (`tenant_scope::network`), never the request's blog
+  filter, so a user who registered on blog A has the same profile on blog B
+  and the unique index above holds network wide. A per blog profile, if ever
+  wanted, is a later addition (a `tenant_id` in the key), not this part. `{op} own` permissions then mean what
   they should: a user edits their own profile.
 - Created with the account, in the same transaction as the `users` row, by
   `UserService::create_in` (registration, admin creation, bulk creation,
@@ -807,8 +843,8 @@ a submission an item.
   |---|---|
   | `submit_permission` | the permission needed to submit, `submit <type> form`, granted per role; anonymous when granted to the anonymous role |
   | `confirmation` | a message, or a path to redirect to |
-  | `notify` | addresses or roles to mail each submission to, through the mail queue (`EmailService::queue` in the save transaction), and an optional copy to the submitter |
-  | `limit_total`, `limit_per_user`, `limit_per_ip` with a window | submission limits: the total from the aggregate store, per user by an index read of at most the limit's rows (`(author_id, type) WHERE kind = 3`), per IP by a short lived Redis counter |
+  | `notify` | addresses or roles to mail each submission to, through the mail queue (`EmailService::queue` in the save transaction), and an optional copy to a signed in submitter's own account address; never to an address typed into the form, which would let anyone mail anyone |
+  | `limit_total`, `limit_per_user`, `limit_per_ip` with a window | submission limits: the total from the aggregate store, per user (signed in submitters only; an anonymous submitter is limited per IP) by an index read of at most the limit's rows (`(author_id, type) WHERE kind = 3`), per IP by a short lived Redis counter |
   | `opens`, `closes` | open and close dates; outside them the form shows a closed message |
   | `retention_days` | written to each submission's existing `item.retention_days` column; the submissions part adds the sweep that deletes expired submissions (nothing reads the column today), by keyset over `(type, created)` in batches |
   | `listed` | whether the form appears at `/forms` |
@@ -917,14 +953,15 @@ Every kind is decided by `access::decide_item_access`, which gains one step,
 rule alone, and the later steps (stage, groups, the published fast path,
 `tap_item_access`, roles) never see it. The Lean model
 (`verification/Trovato/Access.lean`) gains the same step, with a proof that
-a submission is never visible to a viewer without a grant on its form, and
+a submission is never visible to a viewer without a grant on its form, other
+than the site administrator and the background principal that Bypass admits, and
 the differential test covers it.
 
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
-| comment | today's rule exactly: the host is viewable; published, or the viewer is its signed in author, or holds `administer comments`; then `tap_comment_access` (Deny wins, then Grant), then `access content` | host viewable and comments open, `post comments` | today's: own with `edit own comments` / `delete own comments`, or `administer comments`, then `tap_comment_access` |
+| comment | today's rule exactly: the host is viewable, and the comment is published, or the viewer is its signed in author, or holds `administer comments`; no tap is asked for view, as today | host viewable and comments open, `post comments` | today's: `tap_comment_access` (Deny wins, then Grant), else own with `edit own comments` / `delete own comments`, or `administer comments` |
 | tag | today's category rule: `access content`; an owned category asks `tap_vocabulary_owner_access` | `administer categories` or the owner's answer | same |
-| form submission | holders of `view <type> submissions` (on that blog), and the submitter for their own when the form grants `view own <type> submissions`; nobody else, not `access content`, not `view any content`, not an editor | `submit <type> form`, within dates and limits | `delete <type> submissions`; submissions are not editable after submit except by `edit <type> submissions` |
+| form submission | holders of `view <type> submissions` (on that blog), and a signed in submitter for their own when the form grants `view own <type> submissions` (never the anonymous visitor, whose nil id authors every anonymous submission); nobody else, not `access content`, not `view any content`, not an editor | `submit <type> form`, within dates and limits | `delete <type> submissions`; submissions are not editable after submit except by `edit <type> submissions` |
 | profile | the profile item: `access user profiles` or own; each field: its `visibility` | the kernel only, with the account | own, or `administer users` |
 
 The role grants that open content (`view any content`, `edit any content`,
@@ -943,8 +980,9 @@ same holds for unpublished comments (a gather over comments checks each row)
 and private profile fields (field access).
 
 Cross blog: every new table and column is per blog (`item_unique` keys on
-`tenant_id`, `item_aggregate` keys on items or tags that are themselves per
-blog, the new item columns live on per blog rows), and the comment, tag and
+`tenant_id`, `item_aggregate` keys on per blog items and tags or on
+`<tenant_id>:<type>`, the new item columns live on per blog rows; profiles
+are the one network kind, below), and the comment, tag and
 profile rules read the host, category or account within the request's blog
 through `tenant_scope`, as today. A comment's host and a reply's parent must
 be in the comment's blog; a tag's parent in its category's blog.
@@ -989,8 +1027,8 @@ observe them on the scale fixture.
 | Comment count on an item page | `item_aggregate` primary key | Index Scan, one row; no `count(*)` |
 | Moderation queue (by status, newest first) | `(tenant_id, status, created DESC, id) WHERE kind = 1` | Index Scan with keyset `(created, id) < ($c, $i)`, Limit |
 | Trust ladder: has the author 3 published comments | `(author_id, created) WHERE kind = 1 AND status = 1` | Index Only Scan, Limit 3 |
-| Tag by slug | unique `(tenant_id, category_id, (fields->>'slug')) WHERE kind = 2` | Index Scan, one row |
-| Tags of a category in order, 1,000,000 tags | `(category_id, ((fields->>'weight')::int), title, id) WHERE kind = 2` | Index Scan with keyset, Limit; the cast is safe because `weight` is an `Integer` field the check judged |
+| Tag by slug | the unique slug index above, queried with the same `COALESCE` expression | Index Scan, one row |
+| Tags of a category in order, 1,000,000 tags | `(category_id, trovato_field_numeric(COALESCE(fields->'weight'->'value', fields->'weight')), title, id) WHERE kind = 2` | Index Scan with keyset, Limit; `trovato_field_numeric` (the field index's IMMUTABLE reader) returns NULL for a value that is not a number instead of raising, so no stored value can make a write fail |
 | Tag autocomplete | `(category_id, lower(title) text_pattern_ops) WHERE kind = 2` | Index Scan on the prefix range, Limit 10 |
 | Children and descendants of a tag | `item_tag_parent (parent_id)` | Recursive CTE, one Index Scan per level; the work is proportional to the subtree, as today |
 | Items holding a tag (tag page) | the existing GIN on the field's `filter_values` list, plus `(type, created)` | Bitmap Index Scan on the GIN; the tag's `tagged` count comes from `item_aggregate`, so the pager never counts |
@@ -1019,7 +1057,8 @@ only in a 2.0.
   `subject` (the title), `body` and `body_format` (from the `body` field),
   `status`, `created`, `changed`, `tombstone`, `depth`. New fields of a site's
   comment type are added under `fields`, an addition.
-- `tap_comment_access` keeps its payload and its place in the comment rule.
+- `tap_comment_access` keeps its payload and its place in the comment rule:
+  asked for edit and delete, not for view, as today.
 - `tap_categories_term_insert`, `_update` and `_delete` were never dispatched;
   the tag items part starts dispatching them from tag item writes with the
   payload `rules.md` planned (`term_id`, `vocabulary`, `name`, `parent_id`, and
@@ -1036,8 +1075,11 @@ only in a 2.0.
   `tap_item_update` only for plugins that list `profile`.
 - A plugin that declared `db_tables = ["comment"]` (in tree, only
   `trovato_spam`, which moves to `item-api`) reads a view `comment` with the
-  old columns over the comment items for 1.x; writes through it are refused
-  with `ERR_SQL_FAILED`. Kernel table shapes are not part of the frozen
+  old columns over the comment items for 1.x. Such a view would be
+  automatically updatable in PostgreSQL, so it carries `INSTEAD OF INSERT`,
+  `UPDATE` and `DELETE` triggers that raise; a write through it is refused
+  with `ERR_SQL_FAILED` and never reaches `item` past the taps, counts and
+  claims. Kernel table shapes are not part of the frozen
   contract, the manifest's meaning is, and a refused write is what an
   undeclared table already gives. No plugin declares `category_tag`, so it
   gets no view.
@@ -1051,13 +1093,20 @@ migrations by their name, as
 [upgrades-and-probes.md](upgrades-and-probes.md#3-the-compatibility-rule-expand-then-contract)
 allows.
 
-- One forward migration per kind: comments, tags, profiles (submissions are
-  new, nothing to move). Each is a `-- no-transaction` migration calling a
-  procedure that moves 10,000 rows per committed batch by keyset over the
-  source id, so a large site never holds one giant transaction and a crash
-  resumes where it stopped (a row is moved when its item exists; the source
-  table is dropped at the end of the same migration, after a count check that
-  stops the migration if any row is missing).
+- One forward move per kind: comments, tags, profiles (submissions are new,
+  nothing to move), in three migration files each, because sqlx sends a file
+  as one string that PostgreSQL runs as one transaction block, where a
+  procedure cannot `COMMIT`: the first file creates the target columns and a
+  procedure; the second, `-- no-transaction`, holds only `CALL` of it, which
+  is a top level statement and may commit each batch; the third checks the
+  counts (stopping the migration if any row is missing) and drops the source.
+  The procedure moves one host's whole thread (comments) or 10,000 rows
+  (tags, profiles) per committed batch, by keyset, so a large site never
+  holds one giant transaction and a crash resumes where it stopped (a row is
+  moved when its item exists).
+- Thread keys are computed per host in tree order (parents before replies,
+  siblings by `created`, then `id`), not by id: imported comment ids come from
+  the import file, so a reply's id may sort before its parent's.
 - Ids are stable: a comment's item id is its comment id, a tag's item id is its
   tag id. No mapping table is needed, every stored reference stays valid, and
   the moves are idempotent.
@@ -1074,6 +1123,13 @@ allows.
 - The comment and tag tables' plugin users (`trovato_spam`,
   `trovato_comments`' and `trovato_categories`' seeded gathers on `comment`
   and `category_term`) are rewritten in the same part as the move.
+- `category_tag` and `category_tag_hierarchy` are joinable gather tables
+  (`gather/joinable.rs`), reachable by stored gathers and plugin `query.run`.
+  The tag move re-points those joinable names at the tag items and
+  `item_tag_parent` with the old column names mapped (`label` to `title`,
+  `description`, `slug` and `weight` to their fields), so a stored gather
+  that joins either keeps its rows; `comment` as a gather base is re-pointed
+  the same way by the comment move.
 
 ## What we chose not to build
 
@@ -1196,9 +1252,12 @@ of the above and nothing needs it.
    Tests first: `crates/kernel/tests/unique_fields_test.rs`: two concurrent
    creates of one `email` value on one blog give one item and one `unique`
    error; the same value on two blogs and on two types both save; an update to
-   a taken value is refused; deleting the owner frees the value; enabling
-   `unique` on a field with duplicates lists them and leaves it off. All fail
-   on `main` (no `unique`).
+   a taken value is refused; deleting the owner frees the value; a stage
+   revision's claim survives a Live edit of the same item and its publish
+   releases the old value; two rows of one `trovato import` file and one
+   config import with the same value are refused; enabling `unique` on a field
+   with duplicates lists them and leaves it off. All fail on `main` (no
+   `unique`).
    Depends on: 1. The `item-api` upsert host call can follow right after.
 
 5. **Item kinds and listing exclusion (BG11f).**
@@ -1216,8 +1275,10 @@ of the above and nothing needs it.
    each kind with one published Live item; every listing (gather, feed,
    search, Pagefind documents, sitemap, `/api/v1/items`, `/items/{type}`,
    autocomplete, MCP list and recent and search, front page, admin content,
-   dashboard) returns the content item only (on `main` there is no kind, so
-   the test cannot even create the types); `EXPLAIN` of the front page and
+   dashboard, plugin `query-items`) returns the content item only (on `main`
+   there is no kind, so the test cannot even create the types); a kind 3
+   item written by `trovato import` and by config import gets kind 3 and stays
+   unlisted; changing an item's type across kinds is refused; `EXPLAIN` of the front page and
    feed statements uses the rebuilt partial indexes.
    Depends on: nothing; may run beside 1 to 4.
 
@@ -1225,7 +1286,7 @@ of the above and nothing needs it.
    Scope: `decide_item_access` gains Kind after Bypass, with a deny rule for
    every non-content kind until its part supplies the rule (no such items
    exist before then); the Lean model and its theorems gain the step and the
-   "a submission is never visible without a grant" property; the differential
+   "a submission is never visible without a grant, Bypass aside" property; the differential
    test and `access_agreement_test` cover kinds; `view any content` and the
    other role grants proven not to reach a non-content kind.
    Files: `crates/kernel/src/access/{decide,sql}.rs`, `verification/Trovato/Access.lean`,
@@ -1249,7 +1310,9 @@ of the above and nothing needs it.
    Tests first: `crates/kernel/tests/item_aggregate_test.rs`: tagging,
    untagging, unpublishing and deleting a post move `tagged` by one each;
    20 concurrent taggings end at 20; `rebuild` restores a hand corrupted row;
-   the tag page runs no `count(*)` (on `main` it does).
+   a tagged post created in a stage counts once its stage is published, and
+   a post brought in by `trovato import` counts; the tag page runs no
+   `count(*)` (on `main` it does).
    Depends on: 5 (the count is of kind 0).
 
 8. **Comment items: the kind in `ItemService` (BG11i).**
@@ -1267,7 +1330,8 @@ of the above and nothing needs it.
    Tests first: `crates/kernel/tests/comment_items_test.rs`: create a thread
    of comment items through `ItemService`; keys sort into thread order; a
    reply to another host's comment is refused; 20 concurrent replies to one
-   parent get 20 distinct keys; a hidden parent hides its subtree; counts
+   parent get 20 distinct keys; a hidden parent hides its subtree, also on a
+   page that starts inside that subtree; counts
    follow status changes; a recording plugin receives `tap_comment_insert`
    with exactly today's JSON keys; the access cases of today's comment rule
    pass on comment items. Fails on `main`: no kind 1.
@@ -1296,7 +1360,9 @@ of the above and nothing needs it.
    level threads in the old table on a fresh database and asserting ids,
    order, status, counts and URLs after; a site setting `min_length` 10 on
    `body` refuses a short comment through every path (impossible on `main`);
-   `trovato_spam`'s verdict fires `tap_comment_update`.
+   `trovato_spam`'s verdict fires `tap_comment_update`; an `UPDATE` through
+   the `comment` view is refused; a stored gather on the `comment` base
+   returns the same rows before and after.
    Depends on: 8. Split if the agent's first hour shows it will run over:
    the move of reads and writes is one part, erasure and spam a second.
 
@@ -1323,7 +1389,10 @@ of the above and nothing needs it.
     a published comment finds the host; only in a spam comment, nothing; a
     host the viewer cannot see is not found through its comment; writing a
     comment on a host with 10,000 comments enqueues one row, not the host
-    rebuild (on `main` it rebuilds the host).
+    rebuild: the queued row is the comment's id and the host's row and
+    `search_vector` are not rewritten by the comment write (on `main` the
+    trigger queues the host and recomputes its vector over the whole
+    thread).
     Depends on: 9.
 
 12. **Tag items: the kind in `ItemService` (BG11m).**
@@ -1353,7 +1422,9 @@ of the above and nothing needs it.
     `crates/kernel/src/routes/{admin_taxonomy,category}.rs`, `docs/design/Design-Content-Model.md`.
     Tests first: a migration test seeding categories with a graph of tags and
     tagged items, asserting ids, slugs, parents, `has_tag_or_descendants`
-    results and the API JSON byte for byte before and after; a field added to
+    results and the API JSON byte for byte before and after; a stored gather
+    joining `category_tag` and `category_tag_hierarchy` returns the same rows
+    after; a field added to
     the tag type shows on the tag form and saves (impossible on `main`).
     Depends on: 3, 12.
 
@@ -1373,7 +1444,9 @@ of the above and nothing needs it.
     creates exactly one profile; a second is refused; a `private` field is
     absent for another viewer on the page, in a gather row, in search, in the
     API and in MCP and present for the owner; `digest_frequency` saves from
-    `/user/profile`; erasure leaves no profile revision. Fails on `main`.
+    `/user/profile`; a user who registered on one blog sees and edits the same
+    profile on a second blog; erasure leaves no profile revision. Fails on
+    `main`.
     Depends on: 1, 3, 5, 6.
 
 15. **Batch executor for gathers (BG11p).**
@@ -1410,7 +1483,12 @@ of the above and nothing needs it.
     Tests first: `crates/kernel/tests/form_builder_test.rs`: build a form in
     the admin with a required email and a `required_when`; an anonymous
     visitor submits when granted and is refused when not; the 4th submission
-    over a limit of 3 is refused; a closed form refuses; one mail is queued;
+    over a limit of 3 is refused; two anonymous visitors from different
+    addresses under a per user limit of 1 both submit, and an anonymous
+    visitor granted `view own` sees no submission; submissions on two blogs
+    count toward each blog's own `limit_total`; the submitter copy goes only
+    to a signed in submitter's account address; a closed form refuses; one
+    notification mail is queued;
     the submission is absent from every listing of the kinds test and from
     `/item/{id}` (404) for a holder of `view any content`. Fails on `main`.
     Depends on: 2, 3, 5, 6, 7.
