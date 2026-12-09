@@ -156,6 +156,7 @@ async fn run(
         language: None,
         current_item_id: None,
         current_item_fields: None,
+        page_at: None,
     };
     app.state
         .gather()
@@ -548,6 +549,7 @@ fn a_manual_relationship_cannot_join_on_a_jsonb_field_value() {
                     current_item_id: None,
                     current_item_fields: None,
                     language: None,
+                    page_at: None,
                 },
             )
             .await;
@@ -678,6 +680,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             current_item_id: None,
             current_item_fields: None,
             language: None,
+            page_at: None,
         };
         let result = app
             .state

@@ -313,7 +313,26 @@ fn pager_context(
 ) -> serde_json::Value {
     let current = result.page;
     let total = result.total_pages;
-    let pages = compute_page_list(current, total);
+    // A count stopped at the access scan cap is a lower bound: the pager
+    // lists only as far as it can link, the pages this one learned where to
+    // count from, then an ellipsis, never a "last" page it cannot reach.
+    let (listed_to, open_ended) = if result.total_is_lower_bound {
+        let reachable = result
+            .page_at
+            .keys()
+            .copied()
+            .chain([current, current.saturating_add(u32::from(result.has_next))])
+            .max()
+            .unwrap_or(current);
+        (reachable.min(total.max(current)), true)
+    } else {
+        (total, false)
+    };
+    let mut pages = compute_page_list(current, listed_to);
+    if open_ended {
+        pages.push(serde_json::json!("..."));
+    }
+    let total = listed_to;
     let links: Vec<serde_json::Value> = pages
         .iter()
         .map(|p| match p.as_u64().and_then(|n| u32::try_from(n).ok()) {
@@ -1950,7 +1969,53 @@ fn compute_page_list(current: u32, total: u32) -> Vec<serde_json::Value> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod pager_tests {
-    use super::compute_page_list;
+    use super::{compute_page_list, pager_context};
+
+    /// Past the access scan cap (B399) the pager links pages by their
+    /// `page_at`, lists no further than it can reach, and ends open.
+    #[test]
+    fn a_lower_bound_pager_links_anchors_and_ends_open() {
+        let mut result = crate::gather::GatherResult::new(Vec::new(), 2000, 101, 10);
+        result = result.with_access_paging(
+            true,
+            Some((102, Some("1010.1010.ab.cd".to_string()))),
+            [(103, "1020.1020.ef.cd".to_string())].into_iter().collect(),
+        );
+        let pager = pager_context("/blog?", &result, false);
+        assert_eq!(
+            pager["next_url"], "/blog?page=102&page_at=1010.1010.ab.cd",
+            "{pager}"
+        );
+        assert_eq!(pager["prev_url"], "/blog?page=100", "{pager}");
+        let pages: Vec<String> = pager["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+        assert_eq!(
+            pages,
+            ["1", "\"...\"", "99", "100", "101", "102", "103", "\"...\""],
+            "{pager}"
+        );
+        assert_eq!(pager["total_is_lower_bound"], true);
+    }
+
+    /// A page asked for again, counted on from where its scan stopped.
+    #[test]
+    fn a_retry_link_asks_for_the_same_page() {
+        let result = crate::gather::GatherResult::new(Vec::new(), 1000, 150, 10)
+            .with_access_paging(
+                true,
+                Some((150, Some("1000.2000.ab.cd".to_string()))),
+                Default::default(),
+            );
+        let pager = pager_context("/blog?", &result, false);
+        assert_eq!(
+            pager["next_url"], "/blog?page=150&page_at=1000.2000.ab.cd",
+            "{pager}"
+        );
+    }
 
     fn nums(list: &[serde_json::Value]) -> Vec<String> {
         list.iter().map(|v| v.to_string()).collect()
