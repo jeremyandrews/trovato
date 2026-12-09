@@ -1805,7 +1805,7 @@ pub struct PageReferences {
 }
 
 /// Resolve `page`'s references as `viewer` sees them, at most
-/// [`MAX_PAGE_REFERENCES`], each once: see [`render_page_builder_field`].
+/// `MAX_PAGE_REFERENCES` (20), each once: see [`render_page_builder_field`].
 pub async fn resolve_page_references(
     state: &AppState,
     viewer: &UserContext,
@@ -1816,7 +1816,7 @@ pub async fn resolve_page_references(
     out
 }
 
-/// Add `page`'s references, at most [`MAX_PAGE_REFERENCES`] of them, to
+/// Add `page`'s references, at most `MAX_PAGE_REFERENCES` (20) of them, to
 /// `out`, resolving only those `out` does not hold yet: the preview resolves
 /// each batched component as it would be alone, and a reference two share
 /// once.
