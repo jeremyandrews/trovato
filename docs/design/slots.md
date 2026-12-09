@@ -84,7 +84,8 @@ any failure.
 answers; `slots::ask_all` collects them. Fits a decision where any one provider's
 objection counts: a malware scan where any "infected" refuses, a comment verdict
 that combines scores. The registry defines the mode and unit tests it with a stand
-in slot; the first real slot to use it is `comment.verdict`.
+in slot; `file.scan` is the first real slot to use it, and `comment.verdict`
+is planned to follow.
 
 ## Routing is separate slots sharing one contract
 
@@ -334,6 +335,57 @@ a column of `trovato_content_translation`) that the translation screen shows.
 The fixture provider is `plugins/test_text_translate`; the suite is
 `crates/kernel/tests/text_translate_slot_test.rs`. No vendor plugin ships.
 
+## The file scan slot
+
+`file.scan`, `all`, setting `SLOT_FILE_SCAN` (default `builtin`), tap
+`tap_slot_file_scan`. A provider must not declare the `db` or `mail` host
+interface: it is handed a file and answers a verdict. The one call is
+`FileService::scan` (`file/service.rs`), made inside `FileService::store` after
+metadata stripping and the size check, on the bytes that will be stored, and
+before the storage write, so no file is visible before its scan is done. Every
+path into storage goes through it: `/file/upload`, the block editor upload, a
+plugin's multipart route, config import (`store_within_ceiling`) and `trovato
+import`, which registers files already in the store and calls the same
+`FileService::scan` before the row is written.
+
+**The contract.** The provider's manifest declares what it needs:
+`[slots.input] "file.scan" = "bytes"` or `"hash"` (the default). The request is
+`{"v": 1, "sha256", "size", "content_type", "filename", "bytes"?}`: the SHA-256 of
+the bytes that will be stored (lower case hex), their size, the declared type,
+the name, and `bytes` (base64) only for a `bytes` provider and only for a file
+within `FILE_SCAN_MAX_BYTES`. The answer is discriminated by `result`: `clean`;
+`infected` with a `signature`; `error` with a `message`. The SDK has the typed
+`FileScanRequest` and `FileScanResponse`.
+
+**The fold.** Every listed provider is asked (`slots::ask_all`). Any `infected`
+refuses the file, whatever the others said. Otherwise any error (the provider's
+own `error`, a trap, a timeout, unreadable output) follows `FILE_SCAN_ON_ERROR`:
+`refuse` (the default) refuses the file; `accept` stores it with the verdict
+`error`. Otherwise the file is `clean`. The built in provider answers `clean`
+without a call: with only it chosen nothing changes and no limit applies.
+
+**The byte limit.** A plugin gets one request of at most 8 MiB
+(`PLUGIN_IO_MAX_BYTES`) and 64 MiB of memory, and bytes travel as base64, a third
+larger. `FILE_SCAN_MAX_BYTES` (default 5 MiB) is therefore refused at startup above
+6,242,304 bytes, (8 MiB less 64 KiB for the JSON) times three quarters, with that
+number in the message. A file over the limit follows `FILE_SCAN_OVERSIZE`: `refuse`
+(the default) refuses it with a message naming the setting; `hash_only` asks only
+the `hash` providers, and refuses the file when there are none.
+
+**The record.** `file_managed.scan_verdict` (`clean`, or `error` for an accepted
+scanner error) and `scan_provider` (the providers asked, as written in the
+setting) are set on every stored file; both are null for a file stored before the
+slot existed. A refused upload is a `file.upload_refused` security audit event
+with the file name, hash, size, reason, provider and signature, never the bytes.
+The refusal reaches the user as an upload error the forms already show: 422 for
+malware, 503 when it could not be scanned, 413 for a file over the byte limit
+under `refuse`.
+
+**Privacy.** A `bytes` provider receives the whole file, so the choice is the
+operator's alone and the default sends nothing. Bytes are not logged. A `hash`
+provider receives the hash, the size, the type and the name. There is no
+rescanning of stored files and no quarantine.
+
 ## Planned slots
 
 Next:
@@ -344,7 +396,6 @@ Next:
 
 Candidates, none built yet:
 
-- `file.scan` (`all`): malware scanning on upload; any "infected" refuses.
 - `privacy.consent` (`one`): the consent banner and the scripts it gates,
   described as data like the human check. Waiting: the research in
   [privacy-and-consent.md](privacy-and-consent.md) found no requirement for an
