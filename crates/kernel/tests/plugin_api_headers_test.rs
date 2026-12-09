@@ -220,8 +220,8 @@ fn credential_headers_never_reach_a_plugin_and_are_refused_at_registration() {
     });
 }
 
-/// An anonymous GET creates the session its CSRF token lives in, so whatever
-/// `cache-control` the plugin asked for, the response is `private, no-store`.
+/// A page with no form opens no session, so the `cache-control` the plugin
+/// asked for is served.
 #[test]
 fn a_response_serves_only_the_allowed_headers() {
     common::run_test(async {
@@ -237,7 +237,7 @@ fn a_response_serves_only_the_allowed_headers() {
         assert_eq!(header_of(&headers, "etag"), Some("\"v1\""));
         assert_eq!(
             header_of(&headers, "cache-control"),
-            Some("private, no-store")
+            Some("public, s-maxage=600")
         );
         assert_eq!(
             header_of(&headers, "content-type"),
@@ -474,30 +474,29 @@ fn a_route_without_headers_is_served_as_before() {
             .collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names, PRE_B489_HEADER_NAMES, "{:?}", response.headers());
+        assert_eq!(
+            names,
+            EXPECTED_NOTES_HEADER_NAMES,
+            "{:?}",
+            response.headers()
+        );
         assert_eq!(
             header_of(response.headers(), "content-type"),
             Some("application/json")
-        );
-        assert_eq!(
-            header_of(response.headers(), "cache-control"),
-            Some("private, no-store")
         );
         assert_eq!(text_body(response).await, "[]");
     });
 }
 
-/// The header names `main` served on an anonymous `GET /tpa/notes` before
-/// this change.
-const PRE_B489_HEADER_NAMES: &[&str] = &[
-    "cache-control",
+/// The header names served on an anonymous `GET /tpa/notes`. A page with no
+/// form opens no session, so there is no cookie and no `no-store`.
+const EXPECTED_NOTES_HEADER_NAMES: &[&str] = &[
     "content-length",
     "content-security-policy",
     "content-type",
     "permissions-policy",
     "referrer-policy",
     "server-timing",
-    "set-cookie",
     "x-content-type-options",
     "x-frame-options",
 ];
