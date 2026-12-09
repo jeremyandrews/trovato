@@ -856,6 +856,7 @@ async fn status_report(State(state): State<AppState>, session: Session) -> Respo
         )
     });
     rows.push(field_index_requirement(&state).await);
+    rows.extend(site_problem_requirements(&state));
     rows.push(match state.runtime().cookie_secure {
         crate::session::CookieSecure::Never => Requirement::new(
             "Session cookies",
@@ -892,6 +893,47 @@ async fn status_report(State(state): State<AppState>, session: Session) -> Respo
     context.insert("may_run_cron", &may_run_cron(&viewer));
     context.insert("path", "/admin/reports/status");
     render_admin_template(&state, &viewer, "admin/reports/status.html", context).await
+}
+
+/// The "Site address" and "Outgoing email" rows, from the startup settings
+/// whatever host this request reached the site at.
+fn site_problem_requirements(state: &AppState) -> [Requirement; 2] {
+    let problems = state.site_problems();
+    let address = if problems.site_address {
+        Requirement::new("Site address", problems.site_url.clone(), "error").because(
+            "SITE_URL is unset or names a loopback host, so links in email, feeds and the sitemap point at an address nobody else can open. Set SITE_URL to the address visitors use and restart the server.",
+        )
+    } else {
+        Requirement::new("Site address", problems.site_url.clone(), "ok")
+    };
+    let mail = if problems.no_mail {
+        Requirement::new("Outgoing email", "No mail transport", "error").because(
+            "The site cannot send email. Set SMTP_HOST (with SMTP_PORT, SMTP_FROM_EMAIL and the credentials it needs) or choose a mail transport provider with SLOT_MAIL_TRANSPORT, then restart the server.",
+        )
+    } else {
+        // In the order the mail worker tries them.
+        let how = state
+            .slots()
+            .providers(crate::slots::MAIL_TRANSPORT)
+            .iter()
+            .map(|p| match p {
+                crate::slots::Provider::Plugin(name) => name.clone(),
+                crate::slots::Provider::Builtin => format!(
+                    "SMTP ({})",
+                    state.smtp_summary().host.as_deref().unwrap_or_default()
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if problems.from_on_localhost {
+            Requirement::new("Outgoing email", how, "warning").because(
+                "SMTP_FROM_EMAIL is on a localhost domain, so mail will likely be refused or marked as spam. Set it to an address on the site's own domain.",
+            )
+        } else {
+            Requirement::new("Outgoing email", how, "ok")
+        }
+    };
+    [address, mail]
 }
 
 /// Whether every field marked "Filterable and sortable" has a ready, valid

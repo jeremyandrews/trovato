@@ -2,6 +2,7 @@
 
 use crate::redis_conn::BoundedRedis;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
@@ -271,6 +272,11 @@ struct AppStateInner {
     // --- Optional services (available when configured) ---
     /// Email delivery service (available when SMTP_HOST is configured).
     email: Option<Arc<services::email::EmailService>>,
+
+    /// What is wrong with the startup settings (`crate::site_problems`).
+    site_problems: crate::site_problems::SiteProblems,
+    /// When account mail last logged that it was withheld (Unix seconds).
+    mail_warned_at: std::sync::atomic::AtomicI64,
 
     /// What the email service above was built from, without the secrets, for
     /// the site settings page to show.
@@ -1756,6 +1762,12 @@ impl AppState {
                 session_registry,
                 recovery_flows,
                 recovery_providers,
+                mail_warned_at: std::sync::atomic::AtomicI64::new(0),
+                site_problems: crate::site_problems::detect(
+                    &config.site_url,
+                    email.is_some(),
+                    &config.smtp_from_email,
+                ),
                 email,
                 smtp_summary: config.smtp_summary(),
                 slots: config.slots.clone(),
@@ -2332,6 +2344,55 @@ impl AppState {
         self.inner.email.as_ref()
     }
 
+    /// What is wrong with the startup settings.
+    pub fn site_problems(&self) -> &crate::site_problems::SiteProblems {
+        &self.inner.site_problems
+    }
+
+    /// The problems to show the request being handled: none unless it reached
+    /// the site at a public address.
+    pub fn visible_site_problems(&self) -> Option<&crate::site_problems::SiteProblems> {
+        (self.inner.site_problems.any() && crate::site_problems::request_public_host().is_some())
+            .then_some(&self.inner.site_problems)
+    }
+
+    /// Whether account mail must not be sent on the request being handled: it
+    /// reached the site at a public address and the settings cannot send mail
+    /// whose links open. Logs one warning when so.
+    pub fn account_mail_unavailable(&self) -> bool {
+        let Some(problems) = self.visible_site_problems() else {
+            return false;
+        };
+        // An anonymous visitor can trigger this on every attempt, so the
+        // warning is given at most once a minute.
+        let now = chrono::Utc::now().timestamp();
+        let last = self.inner.mail_warned_at.load(Ordering::Relaxed);
+        if now - last >= 60
+            && self
+                .inner
+                .mail_warned_at
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                site_url = %problems.site_url,
+                site_address_unusable = problems.site_address,
+                no_mail_transport = problems.no_mail,
+                "account mail not sent: SITE_URL is unset or loopback, or no mail transport is configured"
+            );
+        }
+        true
+    }
+
+    /// The email service for account mail (verification, reset, new account
+    /// notice): none when [`Self::account_mail_unavailable`].
+    pub fn account_mail(&self) -> Option<&Arc<services::email::EmailService>> {
+        if self.account_mail_unavailable() {
+            return None;
+        }
+        self.email()
+    }
+
     /// The operator's provider choice for every slot.
     pub fn slots(&self) -> &crate::slots::SlotChoices {
         &self.inner.slots
@@ -2596,6 +2657,19 @@ impl AppState {
             plugins,
             optional,
             circuit_breakers,
+            configuration: HealthConfiguration {
+                site_url: self.inner.site_problems.site_address.then(|| {
+                    format!(
+                        "SITE_URL is unset or loopback ({})",
+                        self.inner.site_problems.site_url
+                    )
+                }),
+                mail: self
+                    .inner
+                    .site_problems
+                    .no_mail
+                    .then(|| "no mail transport".to_string()),
+            },
         }
     }
 }
@@ -2622,6 +2696,19 @@ pub struct HealthReport {
     pub optional: Vec<(String, ServiceHealth)>,
     /// Circuit breaker states for external services.
     pub circuit_breakers: Vec<(String, CircuitBreakerHealth)>,
+    /// Settings that make the site misbehave without making it unavailable.
+    pub configuration: HealthConfiguration,
+}
+
+/// Configuration problems in a [`HealthReport`]: each entry is `null` when the
+/// setting is fine. A misconfiguration is not an outage, so these never change
+/// the probe's status word.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HealthConfiguration {
+    /// What is wrong with `SITE_URL`.
+    pub site_url: Option<String>,
+    /// What is wrong with the mail setup.
+    pub mail: Option<String>,
 }
 
 /// Circuit breaker health status.

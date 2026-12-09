@@ -23,6 +23,13 @@ use axum::response::Response;
 pub async fn scope_theme(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let tenant = request_blog();
+    // HTTP/2 carries the host as the request authority, with no `Host` header.
+    let host = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| request.uri().authority().map(|a| a.to_string()));
     let session = request
         .extensions()
         .get::<tower_sessions::Session>()
@@ -34,7 +41,7 @@ pub async fn scope_theme(request: Request, next: Next) -> Response {
             crate::i18n::scope_request(crate::theme::scope_request_for(
                 &path,
                 tenant,
-                next.run(request),
+                crate::site_problems::scope_request(host.as_deref(), next.run(request)),
             )),
         ),
     )

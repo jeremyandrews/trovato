@@ -65,6 +65,17 @@ struct Fixture {
 }
 
 static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
+static NO_MAIL_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// An app with the contact plugin and no mail transport.
+fn no_mail_app() -> &'static TestApp {
+    NO_MAIL_APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || handle.block_on(build_app(None)))
+            .join()
+            .expect("no mail app init thread panicked")
+    })
+}
 
 /// Build the fixture once, off-thread.
 ///
@@ -77,7 +88,7 @@ fn fixture() -> &'static Fixture {
         std::thread::spawn(move || {
             handle.block_on(async {
                 let sink = SmtpSink::start().await;
-                let app = build_app(sink.port).await;
+                let app = build_app(Some(sink.port)).await;
                 Fixture { sink, app }
             })
         })
@@ -86,7 +97,7 @@ fn fixture() -> &'static Fixture {
     })
 }
 
-async fn build_app(smtp_port: u16) -> TestApp {
+async fn build_app(smtp_port: Option<u16>) -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -105,10 +116,11 @@ async fn build_app(smtp_port: u16) -> TestApp {
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
         }
-        config.smtp_host = Some("127.0.0.1".to_string());
-        config.smtp_port = smtp_port;
+        config.smtp_host = smtp_port.map(|_| "127.0.0.1".to_string());
+        config.smtp_port = smtp_port.unwrap_or_default();
         config.smtp_encryption = "none".to_string();
         config.smtp_from_email = SITE_FROM.to_string();
+        config.site_url = "http://localhost:3000".to_string();
     })
     .await
 }
@@ -257,6 +269,36 @@ fn a_visitor_with_no_account_sends_a_message_to_the_site_owner() {
             "{}",
             message.data
         );
+    });
+}
+
+/// A plugin page whose plugin declares the `mail` host interface carries the
+/// visitor notice when the site, reached at a public address, has no mail
+/// transport. A loopback `SITE_URL` alone does not: the contact message needs
+/// no link, so it is still delivered. A developer on localhost sees nothing.
+#[test]
+fn the_form_tells_a_public_visitor_only_when_the_site_cannot_send_mail() {
+    common::run_test(async {
+        let _grants = GRANTS.read().await;
+        let notice = "This website is misconfigured and cannot send email right now";
+        let cases = [
+            (&fixture().app, "example.com", false),
+            (no_mail_app(), "example.com", true),
+            (no_mail_app(), "localhost", false),
+        ];
+        for (app, host, shown) in cases {
+            let response = app
+                .request(
+                    Request::get("/contact")
+                        .header(header::HOST, host)
+                        .header("x-forwarded-for", common::test_ip_for(BUCKET))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(text_body(response).await.contains(notice), shown, "{host}");
+        }
     });
 }
 
