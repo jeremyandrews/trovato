@@ -5,11 +5,9 @@ edition = "2024"
 
 # `goose` is optional, and only the `loadtest` binary needs it. Goose turns on
 # features of crates the kernel also uses (clap's `wrap_help`, and reqwest
-# 0.13's rustls with the aws-lc-rs provider beside the kernel's ring), and
-# Cargo unifies features across every package built together: a workspace
-# build that included goose would change `trovato --help` and leave rustls
-# with no default crypto provider in the kernel. Build the load test with
-# `--features goose --bin loadtest`.
+# 0.13's rustls), and Cargo unifies features across every package built together:
+# a workspace build that included goose would change `trovato --help`. Build the
+# load test with `--features goose --bin loadtest`.
 [features]
 goose = ["dep:goose", "dep:rand"]
 
@@ -23,7 +21,7 @@ workspace = true
 
 [dependencies]
 tokio = { version = "1", features = ["full", "rt-multi-thread"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "charset", "http2", "system-proxy", "rustls-tls-webpki-roots"] }
 rand = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

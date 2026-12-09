@@ -1116,6 +1116,11 @@ with rustls' default order (hybrid, X25519, P-256, P-384), so Postgres offers
 the hybrid first but prefers P-256 to P-384 until `sqlx` takes the process
 default.
 
+Outbound HTTP (plugins, AI providers, external login) verifies against the bundled
+webpki roots, not the host trust store, so a private CA installed on a node does
+not authenticate an endpoint; plugin HTTP trusted the node's system roots before
+B532 and now trusts the same roots as external login.
+
 `ring` stays compiled in because `redis` 0.27 and `jsonwebtoken` 9 enable it in
 their own manifests; it is never the process default, and the provider chosen
 above is what `redis` connects with.

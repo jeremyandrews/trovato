@@ -241,11 +241,11 @@ clap = { version = "4", features = ["derive"] }
 image = "0.25"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 jsonwebtoken = "9"
-# No native-tls: outbound connections are rustls with the system trust roots
-# native-tls used, on the provider the kernel `tls` module installs (aws-lc-rs).
-# This feature also lets a process that installed none, a unit test, fall back to
-# ring rather than panic; `ring` is in the tree through `redis` in any case.
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2", "system-proxy", "rustls-tls-native-roots"] }
+# Outbound HTTP is rustls with the bundled webpki roots, on the provider the kernel
+# `tls` module installs (aws-lc-rs), so it can negotiate X25519MLKEM768. The
+# `-no-provider` feature picks no provider of its own, and a process that
+# installed none (a unit test) falls back to ring, which `redis` keeps in the tree.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2", "system-proxy", "rustls-tls-webpki-roots-no-provider"] }
 # S3 compatible object storage for uploads (BG16, docs/design/production-hosting.md).
 # TLS comes from reqwest 0.13 with rustls, which the kernel also enables for OTLP
 # export.

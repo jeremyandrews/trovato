@@ -276,8 +276,23 @@ fn group_stand_in(
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = oneshot::channel();
+    listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
+        // A client that never connects must not leave this thread in accept().
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = tx.send(None);
+                    return;
+                }
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -302,20 +317,36 @@ fn group_stand_in(
             .with_single_cert(certs, key)
             .unwrap();
         let mut conn = ServerConnection::new(Arc::new(config)).unwrap();
-        let group = loop {
-            if let Some(group) = conn.negotiated_key_exchange_group() {
-                break Some(group.name());
+        // The group counts only once the client got past the key exchange: the
+        // handshake finished, or the client refused the test certificate with
+        // a certificate alert. Any other end (a bare close, a handshake or
+        // decrypt failure) means the group was not really usable.
+        let reached_certificate = |error: &tokio_rustls::rustls::Error| {
+            use tokio_rustls::rustls::AlertDescription::{
+                BadCertificate, CertificateUnknown, UnknownCA,
+            };
+            matches!(
+                error,
+                tokio_rustls::rustls::Error::AlertReceived(
+                    BadCertificate | CertificateUnknown | UnknownCA
+                )
+            )
+        };
+        let usable = loop {
+            if !conn.is_handshaking() {
+                break true;
             }
             if !matches!(conn.read_tls(&mut socket), Ok(n) if n > 0) {
-                break None;
+                break false;
             }
             let processed = conn.process_new_packets();
             let _ = conn.write_tls(&mut socket);
-            if processed.is_err() {
-                break conn.negotiated_key_exchange_group().map(|g| g.name());
+            if let Err(error) = processed {
+                break reached_certificate(&error);
             }
         };
-        let _ = tx.send(group);
+        let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+        let _ = tx.send(group.filter(|_| usable));
     });
     (port, rx)
 }
