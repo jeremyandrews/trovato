@@ -1050,16 +1050,7 @@ mod tests {
                 post_list: Some(PostList::Log),
                 ..Default::default()
             },
-            palettes: vec![
-                Palette {
-                    id: "bonaccia".into(),
-                    name: "Bonaccia".into(),
-                },
-                Palette {
-                    id: "burrasca".into(),
-                    name: "Burrasca".into(),
-                },
-            ],
+            palettes: crate::theme::palette::tests::fixtures()[..2].to_vec(),
             font_budget_kb: Some(250),
             font_budget_reason: "Literata roman and italic".into(),
             font_code: None,
@@ -1332,6 +1323,7 @@ mod tests {
             palettes: vec![Palette {
                 id: "masthead".into(),
                 name: "Masthead".into(),
+                ..crate::theme::palette::tests::fixtures().remove(2)
             }],
             ..Default::default()
         };
@@ -1387,6 +1379,7 @@ mod tests {
             palettes: vec![Palette {
                 id: "bonaccia".into(),
                 name: "Again".into(),
+                ..crate::theme::palette::tests::fixtures().remove(2)
             }],
             ..Default::default()
         };

@@ -514,7 +514,8 @@ mod tests {
         theme(
             &root,
             "bolina",
-            r#"name = "Bolina"
+            &format!(
+                r#"name = "Bolina"
 description = "A logbook."
 for = "Sailing logs"
 base = "stock"
@@ -534,11 +535,10 @@ palette = "bonaccia"
 font_body = "literata"
 post_list = "cards"
 
-[[palettes]]
-id = "bonaccia"
-name = "Bonaccia"
-light = { page = "oklch(0.98 0.01 230)" }
-"#,
+
+{}"#,
+                crate::theme::palette::tests::harbour_palettes_toml()
+            ),
         );
         theme(&root, "plain", "name = \"Plain\"\ndescription = \"Old\"\n");
         let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
