@@ -45,7 +45,10 @@ if ! cargo llvm-cov report --lcov --output-path lcov.info; then
   dropped=0
   if [ -n "$PROFDATA" ]; then
     while read -r f; do
-      if "$PROFDATA" merge -sparse "$f" -o /dev/null 2>&1 | grep -q "file header is corrupt"; then
+      # Captured first: the merge exits nonzero on a bad file, and under pipefail
+      # that would fail the pipeline even when grep matches.
+      merged=$("$PROFDATA" merge -sparse "$f" -o /dev/null 2>&1 || true)
+      if grep -q "file header is corrupt" <<<"$merged"; then
         echo "::warning::dropping profile file with a corrupt header: $f"
         rm -f "$f"
         dropped=1

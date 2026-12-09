@@ -286,14 +286,17 @@ fn opting_in_with_every_type_allowing_releases_it_all() {
             assert_eq!(author_of(app, "comment", id).await, Uuid::nil());
         }
         let revisions: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM item_revision WHERE item_id = ANY($1) AND author_id <> $2",
+            "SELECT count(*) FROM item_revision WHERE item_id = ANY($1) AND author_id = $2",
         )
         .bind(vec![f.open_item, f.closed_item])
         .bind(Uuid::nil())
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert_eq!(revisions, 0, "revisions pass to the anonymous author too");
+        assert_eq!(
+            revisions, 2,
+            "both revisions survive and pass to the anonymous author"
+        );
         let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM file_managed WHERE id = $1")
             .bind(f.file)
             .fetch_one(&app.db)
