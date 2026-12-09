@@ -2102,21 +2102,43 @@ impl GatherQueryBuilder {
             }
         }
 
-        // A sort on ties is not a page: where related tables are in play,
-        // end on the base id so paging never repeats or skips a row.
-        if self.uses_related_tables()
-            && !self.definition.aggregation.is_set()
-            && let Some(last) = self.definition.sorts.last()
-            && !(last.field == "id" && last.table_alias.is_none())
-        {
-            let order = match last.direction {
-                SortDirection::Asc => Order::Asc,
-                SortDirection::Desc => Order::Desc,
-            };
+        // A sort on ties is not a page: PostgreSQL orders tied rows as it
+        // likes, and differently for a different LIMIT and OFFSET, so two
+        // pages (or the access pass's counting scan and a page's window)
+        // could disagree and a reader see a row twice and another never.
+        // Every item gather, and every gather on related tables, ends on the
+        // base id, in the direction of the last sort (ascending when it has
+        // none), unless its sorts already end there.
+        if let Some(order) = self.tie_breaker_order() {
             query.order_by(
                 (Alias::new(&self.definition.base_table), Alias::new("id")),
                 order,
             );
+        }
+    }
+
+    /// The direction of the base `id` the sorts end on, or `None` when the
+    /// order is already total or `id` is not in scope.
+    ///
+    /// A grouped or distinct gather (`aggregation`) keeps its own order: its
+    /// rows are groups, and the base `id` is neither grouped nor selected, so
+    /// it cannot be named in `ORDER BY`; its ties are its groups' business. A
+    /// gather on a table other than `item` gets it only with related tables in
+    /// play, as before: such a table is not known to have an `id`.
+    fn tie_breaker_order(&self) -> Option<Order> {
+        if self.definition.aggregation.is_set()
+            || !(self.definition.base_table == "item" || self.uses_related_tables())
+        {
+            return None;
+        }
+        match self.definition.sorts.last() {
+            Some(last) if last.field == "id" && last.table_alias.is_none() => None,
+            Some(last) => Some(match last.direction {
+                SortDirection::Asc => Order::Asc,
+                SortDirection::Desc => Order::Desc,
+            }),
+            None if self.definition.base_table == "item" => Some(Order::Asc),
+            None => None,
         }
     }
 
@@ -2309,8 +2331,59 @@ mod tests {
              (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \
              AND \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
              '0193a5a0-0000-7000-8000-000000000001' AND \"item\".\"type\" = 'blog' \
-             ORDER BY \"item\".\"created\" DESC LIMIT 10 OFFSET 0"
+             ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 10 OFFSET 0"
         );
+    }
+
+    /// The sorts of an item gather end on its id (B399), so pages of tied
+    /// rows are one order: in the last sort's direction, ascending with no
+    /// sort, and not again when the sorts already end there.
+    #[test]
+    fn item_sorts_end_on_the_id() {
+        let order_by = |sorts: Vec<(&str, SortDirection)>| {
+            let def = QueryDefinition {
+                base_table: "item".to_string(),
+                sorts: sorts
+                    .into_iter()
+                    .map(|(field, direction)| QuerySort {
+                        table_alias: None,
+                        field: field.to_string(),
+                        direction,
+                        nulls: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let sql = GatherQueryBuilder::new(def, LIVE_STAGE_ID).build(1, 10);
+            sql.split(" ORDER BY ")
+                .nth(1)
+                .map(|tail| tail.trim_end_matches(" LIMIT 10 OFFSET 0").to_string())
+        };
+        assert_eq!(
+            order_by(vec![("status", SortDirection::Asc)]).as_deref(),
+            Some("\"item\".\"status\" ASC, \"item\".\"id\" ASC")
+        );
+        assert_eq!(order_by(vec![]).as_deref(), Some("\"item\".\"id\" ASC"));
+        assert_eq!(
+            order_by(vec![("id", SortDirection::Desc)]).as_deref(),
+            Some("\"item\".\"id\" DESC")
+        );
+    }
+
+    /// A grouped gather keeps its own order: the base id is not in scope.
+    /// (Validation refuses grouping on content; the builder must not depend
+    /// on that.)
+    #[test]
+    fn grouped_sorts_do_not_end_on_the_id() {
+        let def: QueryDefinition = serde_json::from_value(serde_json::json!({
+            "base_table": "item",
+            "fields": [{"field_name": "type"}],
+            "group_by": ["type"],
+            "sorts": [{"field": "type", "direction": "asc"}]
+        }))
+        .expect("definition");
+        let sql = GatherQueryBuilder::new(def, LIVE_STAGE_ID).build(1, 10);
+        assert!(!sql.contains("\"id\" ASC"), "{sql}");
     }
 
     #[test]
