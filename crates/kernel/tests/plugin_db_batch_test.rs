@@ -358,8 +358,7 @@ fn cache_generations_bump_once_after_a_commit_and_not_after_a_rollback() {
         let run = Run::new(app).await;
         let lens = |name: &str| {
             json!({"op": "insert", "table": "lens_config",
-                   "data": {"item_type": format!("b491_{}", run.id), "lens": name,
-                            "config": "{}", "changed": 0}})
+                   "data": {"item_type": format!("b491_{}", run.id), "lens": name, "changed": 0}})
         };
         let generation = || async {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
