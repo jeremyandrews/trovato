@@ -4,24 +4,24 @@
    a button that opens and closes its panel. Attached only to pages that draw
    an accordion or tabs. */
 .spread--accordion,
-.spread-tabs[data-mode="accordion"] {
+.spread--tabs[data-mode="accordion"] {
     margin: 0 0 var(--gap-md, 1rem);
     border-block-start: 1px solid var(--gray-300, #d1d5db);
 }
 
 .spread-accordion__item,
-.spread-tabs[data-mode="accordion"] .spread-tabs__section {
+.spread--tabs[data-mode="accordion"] .spread-tabs__section {
     border-block-end: 1px solid var(--gray-300, #d1d5db);
 }
 
 .spread-accordion__heading,
-.spread-tabs[data-mode="accordion"] .spread-tabs__heading {
+.spread--tabs[data-mode="accordion"] .spread-tabs__heading {
     margin: 0;
     font-size: 1.125rem;
 }
 
 .spread-accordion__panel,
-.spread-tabs[data-mode="accordion"] .spread-tabs__panel {
+.spread--tabs[data-mode="accordion"] .spread-tabs__panel {
     padding: 0 0 var(--gap-md, 1rem);
 }
 

@@ -198,7 +198,12 @@ function enhance(root, track, spread) {
   const instant = () => reducedMotion.matches;
   const align = (slot, animate) => {
     const d = offset(slot);
-    track.scrollBy({ left: rtl() ? -d : d, behavior: animate && !instant() ? "smooth" : "instant" });
+    // An absolute scroll: `scroll-snap-stop: always` stops a relative one
+    // (scrollBy) at the next slide.
+    track.scrollTo({
+      left: track.scrollLeft + (rtl() ? -d : d),
+      behavior: animate && !instant() ? "smooth" : "instant",
+    });
   };
   const lastStart = () => Math.max(0, n - perView());
 
@@ -363,14 +368,16 @@ function enhance(root, track, spread) {
 
   // Autoplay. `playing` is the visitor's choice (the rotation button), off
   // from the start when they ask for reduced motion, and off for good once
-  // focus has come into the carousel until they press the button; the
-  // pointer over the carousel holds it while it is there.
+  // focus has come to anything in the carousel but the rotation button,
+  // until they press it. The pointer over the carousel, or focus on the
+  // rotation button before it is pressed, holds the rotation while there.
   let playing = autoplay && !reducedMotion.matches;
   let hovered = false;
+  let held = false;
   let timer = 0;
   const rotate = () => {
     clearInterval(timer);
-    const running = playing && !hovered && !still();
+    const running = playing && !hovered && !held && !still();
     // The live region is quiet while the slides move by themselves.
     status.setAttribute("aria-live", running ? "off" : "polite");
     track.setAttribute("aria-live", running ? "off" : "polite");
@@ -383,6 +390,7 @@ function enhance(root, track, spread) {
   if (rotation) {
     rotation.addEventListener("click", () => {
       playing = !playing;
+      held = false;
       rotate();
     });
   }
@@ -395,9 +403,19 @@ function enhance(root, track, spread) {
     rotate();
   });
   root.addEventListener("focusin", (event) => {
+    if (event.target === rotation) {
+      // Arriving on the rotation button holds the rotation; pressing the
+      // button decides.
+      if (!event.relatedTarget || !root.contains(event.relatedTarget)) held = true;
+    } else {
+      playing = false;
+      held = false;
+    }
+    rotate();
+  });
+  root.addEventListener("focusout", (event) => {
     if (event.relatedTarget && root.contains(event.relatedTarget)) return;
-    if (!playing) return;
-    playing = false;
+    held = false;
     rotate();
   });
   reducedMotion.addEventListener("change", () => {
