@@ -1,0 +1,69 @@
+/* The `tabs` spread (crates/kernel/spreads/tabs.spread.toml). Without the
+   behaviour the rows are headed sections, one after another; with it they
+   are a tab list across the top or down the side, and below the chosen
+   breakpoint the accordion (accordion.css). Attached only to pages that
+   draw tabs. */
+.spread--tabs { margin: 0 0 var(--gap-md, 1rem); }
+
+.spread-tabs__list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    border-block-end: 1px solid var(--gray-300, #d1d5db);
+}
+
+.spread-tabs__tab {
+    min-height: 44px;
+    padding: 0.5rem 1rem;
+    border: 1px solid transparent;
+    border-block-end: 0;
+    border-radius: var(--radius-lg, 0.5rem) var(--radius-lg, 0.5rem) 0 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    margin-block-end: -1px;
+}
+
+.spread-tabs__tab[aria-selected="true"] {
+    border-color: var(--gray-300, #d1d5db);
+    background: var(--white, #fff);
+    font-weight: 600;
+    box-shadow: inset 0 -3px 0 var(--primary, #1d4ed8);
+}
+
+.spread-tabs__tab:focus-visible,
+.spread-tabs__section[role="tabpanel"]:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+.spread-tabs__section[role="tabpanel"] { padding: var(--gap-md, 1rem) 0; }
+
+.spread-tabs--vertical[data-mode="tabs"] {
+    display: grid;
+    grid-template-columns: minmax(10rem, max-content) minmax(0, 1fr);
+    gap: var(--gap-md, 1rem);
+}
+
+.spread-tabs--vertical[data-mode="tabs"] .spread-tabs__list {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    border-block-end: 0;
+    border-inline-end: 1px solid var(--gray-300, #d1d5db);
+}
+
+.spread-tabs--vertical[data-mode="tabs"] .spread-tabs__tab {
+    border: 0;
+    border-radius: 0;
+    margin: 0;
+    text-align: start;
+}
+
+.spread-tabs--vertical[data-mode="tabs"] .spread-tabs__tab[aria-selected="true"] {
+    box-shadow: inset -3px 0 0 var(--primary, #1d4ed8);
+}
+
+[dir="rtl"] .spread-tabs--vertical[data-mode="tabs"] .spread-tabs__tab[aria-selected="true"] {
+    box-shadow: inset 3px 0 0 var(--primary, #1d4ed8);
+}

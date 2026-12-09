@@ -1,37 +1,429 @@
-// Kernel behaviour `carousel` (docs/design/display.md, section 2): a
-// scrolling list of slides marked [data-behaviour="carousel"] gains previous
-// and next buttons and a position count. Without this module it is a list
-// that scrolls sideways. With `data-loop` next and previous wrap around;
-// without it they stop at the ends.
-for (const carousel of document.querySelectorAll('[data-behaviour="carousel"]')) {
-  const track = carousel.querySelector(".look-carousel__slides");
-  const slides = track ? [...track.children] : [];
-  if (slides.length < 2) continue;
-  const loop = carousel.dataset.loop === "true";
-  let index = 0;
+// Kernel behaviour `carousel` (docs/design/display.md, sections 2 and 4):
+// a row of slides that scrolls sideways gains the WAI ARIA carousel
+// pattern. Without this module it is a scroll snap row a visitor scrolls,
+// swipes or moves with the keys of its focused track.
+//
+// Two kinds of markup are enhanced:
+// - the carousel spread, [data-behaviour="carousel"][data-spread] holding
+//   a `.spread-carousel__track` of `.spread-carousel__slide`s, its settings
+//   and translated labels in data attributes;
+// - an `image_carousel` look, [data-behaviour="carousel"] holding a
+//   `.look-carousel__slides` list: loop from `data-loop`, one slide a move.
+//
+// What it adds: `aria-roledescription="carousel"`; previous and next
+// buttons; a count ("3 of 12", "Slides 4 to 6 of 12" with several in view)
+// and a polite live region naming the slide, off while the slides rotate
+// by themselves; dots, which make it the tabbed carousel (dots are tabs,
+// slides tab panels); Left and Right on the focused carousel (reversed on
+// right to left pages); autoplay, stopped while the pointer is over the
+// carousel, stopped for good once focus has come in, and by its rotation
+// button, which is the first control; a fade instead of a slide.
+//
+// The loop: inert, `aria-hidden` clones of the last slides go before the
+// first and of the first slides after the last, as many as can be in view
+// at once. Buttons, keys and swipes move onto a clone like onto any slide;
+// when the row comes to rest (`scrollend`) on a clone, it is moved without
+// animation to the same place among the real slides. So every move wraps
+// both ways, and the count and the live region always name the real
+// slide. Asking for reduced motion makes every move instant and stops
+// autoplay from starting.
+
+const DEFAULTS = {
+  carousel: "carousel",
+  slide: "slide",
+  previous: "Previous slide",
+  next: "Next slide",
+  stop: "Stop slide rotation",
+  start: "Start slide rotation",
+  slides: "Slides",
+  position: "{index} of {total}",
+  status: "Slide {index} of {total}",
+  "status-range": "Slides {from} to {to} of {total}",
+  dot: "Slide {index}",
+};
+
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const hasScrollEnd = "onscrollend" in window;
+
+const fill = (pattern, values) => pattern.replace(/\{(\w+)\}/g, (all, key) => (key in values ? String(values[key]) : all));
+
+function labelsOf(root) {
+  const labels = { ...DEFAULTS };
+  for (const key of Object.keys(DEFAULTS)) {
+    const value = root.getAttribute(`data-label-${key}`);
+    if (value) labels[key] = value;
+  }
+  return labels;
+}
+
+function button(className, text, label) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = className;
+  b.textContent = text;
+  if (label) b.setAttribute("aria-label", label);
+  return b;
+}
+
+/** A copy of `slide` for the loop: never focused, never read. */
+function cloneOf(slide) {
+  const copy = slide.cloneNode(true);
+  copy.removeAttribute("id");
+  for (const el of copy.querySelectorAll("[id]")) el.removeAttribute("id");
+  copy.setAttribute("inert", "");
+  copy.setAttribute("aria-hidden", "true");
+  copy.dataset.clone = "true";
+  return copy;
+}
+
+let carousels = 0;
+
+function enhance(root, track, spread) {
+  const real = [...track.children];
+  const n = real.length;
+  if (n < 2 || root.dataset.enhanced) return;
+  root.dataset.enhanced = "true";
+  const id = `carousel-${carousels++}`;
+  const labels = labelsOf(root);
+  const data = root.dataset;
+  const fade = spread && data.effect === "fade";
+  const loop = data.loop === "true";
+  const arrows = !spread || data.arrows !== "false";
+  const dots = spread && data.dots === "true";
+  const count = !spread || data.count !== "false";
+  const perMove = Math.max(1, Number(data.perMove) || 1);
+  const perViewMax = fade ? 1 : Math.max(1, Number(data.perViewMax) || 1);
+  const autoplay = spread && data.autoplay === "true";
+  const interval = Math.max(2000, Number(data.interval) || 5000);
+  const prefix = spread ? "spread-carousel" : "look-carousel";
+  const rtl = () => getComputedStyle(root).direction === "rtl";
+
+  root.setAttribute("aria-roledescription", labels.carousel);
+  real.forEach((slide, i) => {
+    if (!slide.id) slide.id = `${id}-slide-${i + 1}`;
+    slide.setAttribute("aria-roledescription", labels.slide);
+    slide.setAttribute("aria-label", fill(labels.position, { index: i + 1, total: n }));
+    // A look's slides are list items and stay so.
+    if (spread) slide.setAttribute("role", "group");
+  });
+
+  // The loop's clones: as many of the last slides before the first, and
+  // of the first after the last, as can be in view or moved past at once.
+  const k = loop && !fade ? Math.min(n, Math.max(perViewMax, perMove)) : 0;
+  if (k) {
+    track.prepend(...real.slice(n - k).map(cloneOf));
+    track.append(...real.slice(0, k).map(cloneOf));
+  }
+  const all = () => [...track.children];
+  const realOf = (slot) => ((((slot - k) % n) + n) % n);
+
+  // The controls: the rotation button first, then previous, count, next.
   const controls = document.createElement("div");
-  controls.className = "look-carousel__controls";
-  const previous = document.createElement("button");
-  previous.type = "button";
-  previous.textContent = "‹";
-  previous.setAttribute("aria-label", "Previous");
-  const status = document.createElement("span");
-  status.className = "look-carousel__status";
+  controls.className = `${prefix}__controls`;
+  let rotation = null;
+  if (autoplay) {
+    rotation = button(`${prefix}__button ${prefix}__rotation`, "");
+    controls.append(rotation);
+  }
+  const previous = arrows ? button(`${prefix}__button ${prefix}__previous`, "", labels.previous) : null;
+  const following = arrows ? button(`${prefix}__button ${prefix}__next`, "", labels.next) : null;
+  const shown = count ? document.createElement("span") : null;
+  if (shown) {
+    shown.className = `${prefix}__count`;
+    shown.setAttribute("aria-hidden", "true");
+  }
+  for (const part of [previous, shown, following]) if (part) controls.append(part);
+  const status = document.createElement("div");
+  status.className = "visually-hidden";
   status.setAttribute("aria-live", "polite");
-  const following = document.createElement("button");
-  following.type = "button";
-  following.textContent = "›";
-  following.setAttribute("aria-label", "Next");
-  controls.append(previous, status, following);
-  carousel.append(controls);
-  const show = (to) => {
-    index = loop ? (to + slides.length) % slides.length : Math.max(0, Math.min(slides.length - 1, to));
-    track.scrollTo({ left: slides[index].offsetLeft - track.offsetLeft, behavior: "smooth" });
-    status.textContent = `${index + 1} / ${slides.length}`;
-    previous.disabled = !loop && index === 0;
-    following.disabled = !loop && index === slides.length - 1;
+  status.setAttribute("aria-atomic", "true");
+  track.before(controls);
+  track.after(status);
+  const arrowText = () => {
+    if (previous) previous.textContent = rtl() ? "›" : "‹";
+    if (following) following.textContent = rtl() ? "‹" : "›";
   };
-  previous.addEventListener("click", () => show(index - 1));
-  following.addEventListener("click", () => show(index + 1));
-  show(0);
+  arrowText();
+
+  let dotList = null;
+  let dotButtons = [];
+  if (dots) {
+    dotList = document.createElement("div");
+    dotList.className = `${prefix}__dots`;
+    dotList.setAttribute("role", "tablist");
+    dotList.setAttribute("aria-label", labels.slides);
+    dotButtons = real.map((slide, i) => {
+      const dot = button(`${prefix}__dot`, "", fill(labels.dot, { index: i + 1 }));
+      dot.setAttribute("role", "tab");
+      dot.id = `${id}-dot-${i + 1}`;
+      dot.setAttribute("aria-controls", slide.id);
+      slide.setAttribute("role", "tabpanel");
+      dotList.append(dot);
+      return dot;
+    });
+    status.before(dotList);
+  }
+
+  // Where the row is: the real index of the first slide in view, and the
+  // slot (a child of the track, clones counted) a move is heading for.
+  let index = 0;
+  let heading = null;
+
+  const gap = () => parseFloat(getComputedStyle(track).columnGap) || 0;
+  const perView = () => {
+    if (fade) return 1;
+    const width = real[0].getBoundingClientRect().width;
+    if (!width) return 1;
+    return Math.max(1, Math.round((track.clientWidth + gap()) / (width + gap())));
+  };
+  // How far `slot` is from the start of the track, in pixels along the
+  // reading direction.
+  const offset = (slot) => {
+    const box = track.getBoundingClientRect();
+    const r = all()[slot].getBoundingClientRect();
+    return rtl() ? box.right - r.right : r.left - box.left;
+  };
+  const nearest = () => {
+    let best = 0;
+    let distance = Infinity;
+    all().forEach((_, slot) => {
+      const d = Math.abs(offset(slot));
+      if (d < distance) {
+        distance = d;
+        best = slot;
+      }
+    });
+    return best;
+  };
+  const instant = () => reducedMotion.matches;
+  const align = (slot, animate) => {
+    const d = offset(slot);
+    track.scrollBy({ left: rtl() ? -d : d, behavior: animate && !instant() ? "smooth" : "instant" });
+  };
+  const lastStart = () => Math.max(0, n - perView());
+
+  const update = () => {
+    const many = perView();
+    const total = n;
+    const from = index + 1;
+    const to = loop ? ((index + many - 1) % n) + 1 : Math.min(n, index + many);
+    const text = many > 1
+      ? fill(labels["status-range"], { from, to, total })
+      : fill(labels.status, { index: from, total });
+    if (shown) shown.textContent = many > 1 ? fill(labels["status-range"], { from, to, total }) : fill(labels.position, { index: from, total });
+    status.textContent = text;
+    if (previous) previous.disabled = !loop && index <= 0;
+    if (following) following.disabled = !loop && index >= lastStart();
+    dotButtons.forEach((dot, i) => {
+      const on = i === index;
+      dot.setAttribute("aria-selected", String(on));
+      dot.tabIndex = on ? 0 : -1;
+    });
+    if (fade) {
+      real.forEach((slide, i) => {
+        if (i === index) slide.dataset.current = "true";
+        else delete slide.dataset.current;
+      });
+    }
+    // A disabled button never keeps focus.
+    if (document.activeElement && document.activeElement.disabled) {
+      (document.activeElement === previous ? following : previous)?.focus();
+    }
+  };
+
+  // Every slide fits: nothing moves, no control is needed, no clone shows.
+  const still = () => !fade && n <= perView();
+  const layout = () => {
+    const isStill = still();
+    root.toggleAttribute("data-still", isStill);
+    for (const clone of track.querySelectorAll(":scope > [data-clone]")) clone.hidden = isStill;
+    controls.hidden = isStill;
+    if (dotList) dotList.hidden = isStill;
+    if (isStill) index = 0;
+    else if (!fade) align(k + index, false);
+    update();
+  };
+
+  // The row came to rest: from a clone, move without animation to the same
+  // place among the real slides, and name the slide now first in view.
+  const settle = () => {
+    if (fade || still()) return;
+    heading = null;
+    let slot = nearest();
+    if (k) {
+      const canonical = k + realOf(slot);
+      if (canonical !== slot) {
+        align(canonical, false);
+        slot = canonical;
+      }
+    }
+    index = k ? realOf(slot) : Math.min(slot, lastStart());
+    update();
+  };
+  if (hasScrollEnd) {
+    track.addEventListener("scrollend", settle);
+  } else {
+    let timer = 0;
+    track.addEventListener("scroll", () => {
+      clearTimeout(timer);
+      timer = setTimeout(settle, 150);
+    });
+  }
+
+  // Move by `by` slides (negative is back), wrapping with the loop.
+  const go = (by) => {
+    if (still()) return;
+    if (fade) {
+      index = loop ? (index + by + n) % n : Math.max(0, Math.min(n - 1, index + by));
+      update();
+      return;
+    }
+    if (k) {
+      let from = heading ?? nearest();
+      const canonical = k + realOf(from);
+      if (canonical !== from) {
+        // Start from the real slides, so the move never runs past the
+        // clones; the content there is the same, so nothing jumps.
+        align(canonical, false);
+        from = canonical;
+      }
+      heading = from + by;
+      index = realOf(heading);
+      align(heading, true);
+    } else {
+      const to = Math.max(0, Math.min(lastStart(), index + by));
+      heading = to;
+      index = to;
+      align(to, true);
+    }
+    update();
+  };
+  const goTo = (target) => {
+    if (fade) {
+      index = target;
+      update();
+      return;
+    }
+    const to = k ? k + target : Math.min(target, lastStart());
+    heading = to;
+    index = k ? target : to;
+    align(to, true);
+    update();
+  };
+
+  if (previous) previous.addEventListener("click", () => go(-perMove));
+  if (following) following.addEventListener("click", () => go(perMove));
+  dotButtons.forEach((dot, i) => {
+    dot.addEventListener("click", () => goTo(i));
+    dot.addEventListener("keydown", (event) => {
+      const back = rtl() ? "ArrowRight" : "ArrowLeft";
+      const forward = rtl() ? "ArrowLeft" : "ArrowRight";
+      let to;
+      if (event.key === forward) to = (i + 1) % n;
+      else if (event.key === back) to = (i - 1 + n) % n;
+      else if (event.key === "Home") to = 0;
+      else if (event.key === "End") to = n - 1;
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+      goTo(to);
+      dotButtons[to].focus();
+    });
+  });
+
+  // Left and Right anywhere in the carousel but a form field.
+  root.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.target.closest("input, textarea, select, [contenteditable]")) return;
+    const back = rtl() ? "ArrowRight" : "ArrowLeft";
+    const forward = rtl() ? "ArrowLeft" : "ArrowRight";
+    if (event.key !== back && event.key !== forward) return;
+    event.preventDefault();
+    go(event.key === forward ? perMove : -perMove);
+  });
+
+  // A fade has no row to scroll: a sideways swipe moves it.
+  if (fade) {
+    let start = null;
+    track.addEventListener("pointerdown", (event) => {
+      if (event.pointerType !== "mouse") start = { x: event.clientX, y: event.clientY };
+    });
+    track.addEventListener("pointerup", (event) => {
+      if (!start) return;
+      const dx = event.clientX - start.x;
+      const dy = event.clientY - start.y;
+      start = null;
+      if (Math.abs(dx) < 40 || Math.abs(dx) < Math.abs(dy)) return;
+      go((rtl() ? dx > 0 : dx < 0) ? perMove : -perMove);
+    });
+    track.addEventListener("pointercancel", () => {
+      start = null;
+    });
+  }
+
+  // Autoplay. `playing` is the visitor's choice (the rotation button), off
+  // from the start when they ask for reduced motion, and off for good once
+  // focus has come into the carousel until they press the button; the
+  // pointer over the carousel holds it while it is there.
+  let playing = autoplay && !reducedMotion.matches;
+  let hovered = false;
+  let timer = 0;
+  const rotate = () => {
+    clearInterval(timer);
+    const running = playing && !hovered && !still();
+    // The live region is quiet while the slides move by themselves.
+    status.setAttribute("aria-live", running ? "off" : "polite");
+    track.setAttribute("aria-live", running ? "off" : "polite");
+    if (rotation) {
+      rotation.setAttribute("aria-label", playing ? labels.stop : labels.start);
+      rotation.textContent = playing ? "❚❚" : "▶";
+    }
+    if (running) timer = setInterval(() => go(perMove), interval);
+  };
+  if (rotation) {
+    rotation.addEventListener("click", () => {
+      playing = !playing;
+      rotate();
+    });
+  }
+  root.addEventListener("pointerenter", () => {
+    hovered = true;
+    rotate();
+  });
+  root.addEventListener("pointerleave", () => {
+    hovered = false;
+    rotate();
+  });
+  root.addEventListener("focusin", (event) => {
+    if (event.relatedTarget && root.contains(event.relatedTarget)) return;
+    if (!playing) return;
+    playing = false;
+    rotate();
+  });
+  reducedMotion.addEventListener("change", () => {
+    if (reducedMotion.matches && playing) {
+      playing = false;
+      rotate();
+    }
+  });
+
+  // A new width may change how many slides are in view: stay on the same
+  // slide.
+  let width = track.clientWidth;
+  new ResizeObserver(() => {
+    if (track.clientWidth === width) return;
+    width = track.clientWidth;
+    heading = null;
+    arrowText();
+    layout();
+  }).observe(track);
+
+  layout();
+  rotate();
+}
+
+for (const root of document.querySelectorAll('[data-behaviour="carousel"]')) {
+  const spread = root.hasAttribute("data-spread");
+  const track = root.querySelector(spread ? ".spread-carousel__track" : ".look-carousel__slides");
+  if (track) enhance(root, track, spread);
 }

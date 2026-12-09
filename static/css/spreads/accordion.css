@@ -1,0 +1,65 @@
+/* The `accordion` spread (crates/kernel/spreads/accordion.spread.toml), and
+   the accordion the `tabs` spread becomes on narrow screens. Without the
+   behaviour every panel shows under its heading; with it each heading holds
+   a button that opens and closes its panel. Attached only to pages that draw
+   an accordion or tabs. */
+.spread--accordion,
+.spread-tabs[data-mode="accordion"] {
+    margin: 0 0 var(--gap-md, 1rem);
+    border-block-start: 1px solid var(--gray-300, #d1d5db);
+}
+
+.spread-accordion__item,
+.spread-tabs[data-mode="accordion"] .spread-tabs__section {
+    border-block-end: 1px solid var(--gray-300, #d1d5db);
+}
+
+.spread-accordion__heading,
+.spread-tabs[data-mode="accordion"] .spread-tabs__heading {
+    margin: 0;
+    font-size: 1.125rem;
+}
+
+.spread-accordion__panel,
+.spread-tabs[data-mode="accordion"] .spread-tabs__panel {
+    padding: 0 0 var(--gap-md, 1rem);
+}
+
+.spread-accordion__toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--gap-sm, 0.5rem);
+    width: 100%;
+    min-height: 44px;
+    padding: 0.75rem 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    text-align: start;
+    cursor: pointer;
+}
+
+.spread-accordion__toggle::after {
+    content: "";
+    flex: none;
+    width: 0.6em;
+    height: 0.6em;
+    border-inline-end: 2px solid currentColor;
+    border-block-end: 2px solid currentColor;
+    transform: rotate(45deg);
+    transition: transform 0.2s ease;
+}
+
+.spread-accordion__toggle[aria-expanded="true"]::after { transform: rotate(-135deg); }
+
+.spread-accordion__toggle:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .spread-accordion__toggle::after { transition: none; }
+}

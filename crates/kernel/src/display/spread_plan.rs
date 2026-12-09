@@ -40,8 +40,21 @@ pub struct Cell {
     pub html: String,
 }
 
+/// A row's image as an interactive spread shows it: the gallery's
+/// thumbnail, linked to the full image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RowImage {
+    /// The full image's address, which the thumbnail links to.
+    pub href: String,
+    /// The address the thumbnail draws.
+    pub src: String,
+    /// Its text alternative; never empty, since the image is a link's only
+    /// content.
+    pub alt: String,
+}
+
 /// One row, planned and drawn before the spread is planned.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PlannedRow {
     /// The item's id, when the row is an item.
     pub id: Option<Uuid>,
@@ -53,6 +66,12 @@ pub struct PlannedRow {
     pub cells: Vec<Cell>,
     /// The raw value of each grouping level's key, in level order.
     pub group_values: Vec<Value>,
+    /// The row's label as plain text, for a spread that names each row
+    /// (an accordion heading, a tab, a gallery caption): the chosen field's
+    /// value, else the item's title.
+    pub label: Option<String>,
+    /// The row's image, for a spread that shows one (the gallery).
+    pub image: Option<RowImage>,
 }
 
 /// One column of a `fields` spread.
@@ -136,6 +155,9 @@ pub struct SpreadInput<'a> {
     pub heading_level: u8,
     /// Classes the caller adds (the theme's `post_list` shape).
     pub extra_classes: Vec<String>,
+    /// The gather's label: what an interactive spread is named for screen
+    /// readers when neither its `label` setting nor a title names it.
+    pub gather_label: &'a str,
 }
 
 /// A heading over a group, or the spread's title.
@@ -160,6 +182,10 @@ pub struct SpreadRow {
     pub cells: Vec<Cell>,
     /// Beyond the rows `show_more` shows first.
     pub more: bool,
+    /// Its label as plain text (an accordion heading, a tab, a caption).
+    pub label: Option<String>,
+    /// Its image (a gallery's thumbnail).
+    pub image: Option<RowImage>,
 }
 
 /// A run of rows under the headings that open before it.
@@ -236,11 +262,19 @@ pub struct SpreadTree {
     pub pager: PagerNode,
     /// One cell's width per breakpoint, for image `sizes`.
     pub cell_widths: Vec<(String, String)>,
-    /// The kernel behaviours the wrapper needs.
+    /// The kernel behaviours the wrapper and the spread need.
     pub behaviours: BTreeSet<Behaviour>,
+    /// What an interactive spread's template reads beyond its settings
+    /// ([`widget`]): its name for screen readers, heading levels, the most
+    /// slides in view, the width below which tabs are an accordion. Empty
+    /// for the other spreads.
+    pub widget: Map<String, Value>,
     /// The edge cache tags of the display configuration drawn with.
     pub cache_tags: Vec<String>,
 }
+
+/// The most slides a carousel shows at once.
+pub const MAX_PER_VIEW: u64 = 4;
 
 /// The aspect ratio token as a class suffix: `16:9` is `16-9`.
 fn ratio_class(ratio: &str) -> String {
@@ -283,6 +317,46 @@ pub fn classes(
                 out.push("spread-grid--equal".to_string());
             }
             out.push(format!("spread-grid--align-{}", text("align")));
+        }
+        super::spread::CAROUSEL => {
+            let per_view = settings.get("per_view").cloned().unwrap_or(Value::Null);
+            let fade = text("effect") == "fade";
+            for (bp, n) in resolve_responsive(&per_view, tokens) {
+                // A fade shows one slide at a time.
+                let n = if fade {
+                    1
+                } else {
+                    n.as_u64().unwrap_or(1).clamp(1, MAX_PER_VIEW)
+                };
+                match bp {
+                    Breakpoint::Base => out.push(format!("spread-carousel--per-view-{n}")),
+                    bp => out.push(format!("spread-carousel--{}-per-view-{n}", bp.as_str())),
+                }
+            }
+            if flag("peek") && !fade {
+                out.push("spread-carousel--peek".to_string());
+            }
+            if fade {
+                out.push("spread-carousel--fade".to_string());
+            }
+        }
+        super::spread::GALLERY => {
+            let columns = settings.get("columns").cloned().unwrap_or(Value::Null);
+            for (bp, n) in resolve_responsive(&columns, tokens) {
+                let n = n.as_u64().unwrap_or(1).clamp(1, 6);
+                match bp {
+                    Breakpoint::Base => out.push(format!("spread-gallery--cols-{n}")),
+                    bp => out.push(format!("spread-gallery--{}-cols-{n}", bp.as_str())),
+                }
+            }
+            out.push(format!("spread-gallery--gap-{}", text("gap")));
+            let ratio = text("aspect_ratio");
+            if !ratio.is_empty() && ratio != "auto" {
+                out.push(format!("spread-gallery--ratio-{}", ratio_class(ratio)));
+            }
+        }
+        super::spread::TABS => {
+            out.push(format!("spread-tabs--{}", text("orientation")));
         }
         super::spread::TABLE => {
             let stack = text("stack_below");
@@ -526,6 +600,8 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
                         html: row.html,
                         cells: row.cells,
                         more,
+                        label: row.label,
+                        image: row.image,
                     }
                 })
                 .collect(),
@@ -595,6 +671,18 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
             total: input.pager.total.max(from + total_rows as u64 - 1),
         }
     });
+    if let Some(behaviour) = spread_behaviour(spread.name()) {
+        behaviours.insert(behaviour);
+    }
+    let title_text = input.title.as_deref().filter(|t| !t.trim().is_empty());
+    let widget = widget(
+        spread.name(),
+        &settings,
+        input.tokens,
+        title_text.unwrap_or(input.gather_label),
+        row_heading_level(input.grouping, base),
+        total_rows,
+    );
     let cell_widths = spread
         .cell_widths(&settings, input.tokens)
         .into_iter()
@@ -629,11 +717,113 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         pager,
         cell_widths,
         behaviours,
+        widget,
         cache_tags: vec![
             format!("gather_display:{}", input.gather),
             format!("spread:{}", spread.name()),
         ],
     }
+}
+
+/// The kernel behaviour an interactive spread is enhanced by: the same
+/// closed set the looks name (`docs/design/display.md`, section 2), so a
+/// carousel spread and an `image_carousel` look share one script.
+pub fn spread_behaviour(spread: &str) -> Option<Behaviour> {
+    match spread {
+        super::spread::CAROUSEL => Some(Behaviour::Carousel),
+        super::spread::GALLERY => Some(Behaviour::Lightbox),
+        super::spread::ACCORDION => Some(Behaviour::Accordion),
+        super::spread::TABS => Some(Behaviour::Tabs),
+        _ => None,
+    }
+}
+
+/// The heading level an accordion's or tabs' row headings take: their
+/// `heading_level` setting, relative to `row_level`, the level the rows sit
+/// under.
+pub fn row_title_level(settings: &Map<String, Value>, row_level: u8) -> u8 {
+    let setting = settings
+        .get("heading_level")
+        .and_then(Value::as_u64)
+        .unwrap_or(2);
+    resolve_heading_level(setting, row_level)
+}
+
+/// What an interactive spread's template reads beyond its settings:
+///
+/// - `label`: its name for screen readers, the `label` setting, else `name`
+///   (the title, else the gather's label);
+/// - `heading_level`: an accordion's or tabs' row headings' level;
+/// - `per_view_max`: the most slides a carousel shows at any width (its
+///   loop clones that many slides at each end);
+/// - `accordion_below`: the width in CSS pixels below which tabs are drawn
+///   as an accordion, from the theme's breakpoints; 0 for never.
+fn widget(
+    spread: &str,
+    settings: &Map<String, Value>,
+    tokens: &ThemeTokens,
+    name: &str,
+    row_level: u8,
+    rows: usize,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    if spread_behaviour(spread).is_none() {
+        return out;
+    }
+    let label = settings
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or(name);
+    out.insert("label".into(), Value::String(label.to_string()));
+    match spread {
+        super::spread::CAROUSEL => {
+            let fade = settings.get("effect").and_then(Value::as_str) == Some("fade");
+            let per_view = settings.get("per_view").cloned().unwrap_or(Value::Null);
+            let most = if fade {
+                1
+            } else {
+                resolve_responsive(&per_view, tokens)
+                    .into_iter()
+                    .filter_map(|(_, n)| n.as_u64())
+                    .max()
+                    .unwrap_or(1)
+                    .clamp(1, MAX_PER_VIEW)
+            };
+            let per_move = settings
+                .get("per_move")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, MAX_PER_VIEW);
+            out.insert("per_view_max".into(), Value::from(most));
+            out.insert("per_move".into(), Value::from(per_move));
+            out.insert("slides".into(), Value::from(rows));
+        }
+        super::spread::ACCORDION | super::spread::TABS => {
+            out.insert(
+                "heading_level".into(),
+                Value::from(row_title_level(settings, row_level)),
+            );
+            let below = settings
+                .get("accordion_below")
+                .and_then(Value::as_str)
+                .and_then(Breakpoint::parse)
+                .and_then(|bp| {
+                    tokens
+                        .breakpoints
+                        .iter()
+                        .find(|(b, _)| *b == bp)
+                        .map(|(_, w)| *w)
+                })
+                .unwrap_or(0);
+            if spread == super::spread::TABS {
+                out.insert("accordion_below".into(), Value::from(below));
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// `text` cut to the characters an HTML id keeps: letters, digits, `-`
@@ -663,6 +853,7 @@ mod tests {
             html: format!("<article>row {n}</article>"),
             cells: Vec::new(),
             group_values: values,
+            ..PlannedRow::default()
         }
     }
 
@@ -702,6 +893,7 @@ mod tests {
             },
             heading_level: 1,
             extra_classes: Vec::new(),
+            gather_label: "Posts",
         }
     }
 

@@ -1,0 +1,26 @@
+{#
+  The `accordion` spread (crates/kernel/spreads/accordion.spread.toml):
+  every row a heading over its panel. Without script every panel shows
+  under its heading; the kernel `accordion` behaviour
+  (static/js/behaviours/accordion.js) puts a button in each heading that
+  opens and closes its panel (`aria-expanded`, `aria-controls`), closing
+  the others when only one may be open. Not `details`: its `summary` hides
+  the heading from some screen readers (docs/design/display.md, section 4).
+#}
+{%- set s = display.settings -%}
+{%- set level = display.widget.heading_level -%}
+<div class="spread__rows spread-accordion-wrap" id="{{ display.rows_id }}">
+{% for section in display.sections %}
+    {% for heading in section.headings %}
+    <h{{ heading.level }} class="spread__group-heading">{{ heading.label }}</h{{ heading.level }}>
+    {% endfor %}
+    <div class="{{ display.classes | join(sep=" ") }}" data-behaviour="accordion" data-spread="accordion" data-open="{{ s.open }}" data-first-open="{{ s.first_open }}">
+        {% for row in section.rows %}
+        <div class="spread-accordion__item"{% if row.more %} data-more{% endif %}>
+            <h{{ level }} class="spread-accordion__heading">{{ row.label | default(value=loop.index) }}</h{{ level }}>
+            <div class="spread-accordion__panel">{{ row.html | safe }}</div> {# SAFE: plan produced row html (lens template or looks) #}
+        </div>
+        {% endfor %}
+    </div>
+{% endfor %}
+</div>

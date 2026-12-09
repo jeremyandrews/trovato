@@ -1,0 +1,23 @@
+{#
+  The `carousel` spread (crates/kernel/spreads/carousel.spread.toml): every
+  row a slide in one scroll snap row. Without script the row is focusable
+  and scrolls sideways; the kernel `carousel` behaviour
+  (static/js/behaviours/carousel.js) adds the buttons, dots, count, keys,
+  autoplay and the loop, reading the data attributes below and the
+  translated labels. Slides per view and peek arrive as classes; nothing
+  here is an inline style. Group headings are not drawn: one row of slides
+  has no place for them.
+#}
+{%- set s = display.settings -%}
+{%- set total = display.row_count -%}
+<section class="{{ display.classes | join(sep=" ") }}" aria-label="{{ display.widget.label }}" data-behaviour="carousel" data-spread="carousel" data-loop="{{ s.loop }}" data-arrows="{{ s.arrows }}" data-dots="{{ s.dots }}" data-count="{{ s.count }}" data-effect="{{ s.effect }}" data-per-move="{{ display.widget.per_move }}" data-per-view-max="{{ display.widget.per_view_max }}" data-autoplay="{{ s.autoplay }}" data-interval="{{ s.interval }}" data-pause-button="{{ s.pause_button }}" data-label-carousel="{{ t(s="carousel") }}" data-label-slide="{{ t(s="slide") }}" data-label-previous="{{ t(s="Previous slide") }}" data-label-next="{{ t(s="Next slide") }}" data-label-stop="{{ t(s="Stop slide rotation") }}" data-label-start="{{ t(s="Start slide rotation") }}" data-label-slides="{{ t(s="Slides") }}" data-label-position="{{ t(s="{index} of {total}", index="{index}", total="{total}") }}" data-label-status="{{ t(s="Slide {index} of {total}", index="{index}", total="{total}") }}" data-label-status-range="{{ t(s="Slides {from} to {to} of {total}", from="{from}", to="{to}", total="{total}") }}" data-label-dot="{{ t(s="Slide {index}", index="{index}") }}">
+    <div class="spread__rows spread-carousel__track" id="{{ display.rows_id }}" tabindex="0" role="group" aria-label="{{ t(s="Slides") }}">
+    {%- set_global position = 0 -%}
+    {%- for section in display.sections -%}
+        {%- for row in section.rows -%}
+        {%- set_global position = position + 1 %}
+        <div class="spread-carousel__slide" id="{{ display.rows_id }}-slide-{{ position }}" role="group" aria-roledescription="{{ t(s="slide") }}" aria-label="{{ t(s="{index} of {total}", index=position, total=total) }}">{{ row.html | safe }}</div> {# SAFE: plan produced row html (lens template or looks) #}
+        {%- endfor -%}
+    {%- endfor %}
+    </div>
+</section>

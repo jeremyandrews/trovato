@@ -1,0 +1,66 @@
+# The `tabs` spread (docs/design/display.md, section 4): each row a heading
+# and a section. Without script they are headed sections one after another;
+# the kernel `tabs` behaviour turns them into a tab list, and below the
+# chosen breakpoint into the accordion.
+label = "Tabs"
+description = "Each row a tab; on narrow screens an accordion."
+rows = "items"
+row_mode = "lens"
+stylesheets = ["css/spreads/tabs.css", "css/spreads/accordion.css"]
+classes = ["spread-tabs--vertical"]
+cell_width = "100vw"
+
+[[settings]]
+name = "label"
+label = "Name for screen readers"
+help = "Empty is the gather's title."
+type = "text"
+max_length = 120
+default = ""
+
+[[settings]]
+name = "label_field"
+label = "Tab label field"
+help = "Empty is the item's title."
+type = "field"
+default = ""
+
+[[settings]]
+name = "heading_level"
+label = "Heading level"
+help = "Relative to where the tabs are drawn: 2 is one level below."
+type = "heading_level"
+default = 2
+
+[[settings]]
+name = "orientation"
+label = "Tab list"
+type = "select"
+default = "horizontal"
+options = [
+  { value = "horizontal", label = "Across the top" },
+  { value = "vertical", label = "Down the side" },
+]
+
+[[settings]]
+name = "activation"
+label = "Arrow keys"
+help = "Manual: arrows move between tabs and Enter or Space shows one."
+type = "select"
+default = "manual"
+options = [
+  { value = "manual", label = "Move focus (Enter shows)" },
+  { value = "automatic", label = "Show the tab" },
+]
+
+[[settings]]
+name = "accordion_below"
+label = "An accordion below"
+type = "select"
+default = "md"
+options = [
+  { value = "none", label = "Never" },
+  { value = "sm", label = "Small screens" },
+  { value = "md", label = "Medium screens" },
+  { value = "lg", label = "Large screens" },
+]

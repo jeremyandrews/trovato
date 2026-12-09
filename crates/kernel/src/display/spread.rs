@@ -41,6 +41,14 @@ pub const LIST: &str = "list";
 pub const GRID: &str = "grid";
 /// The `table` spread.
 pub const TABLE: &str = "table";
+/// The `carousel` spread.
+pub const CAROUSEL: &str = "carousel";
+/// The `gallery` spread.
+pub const GALLERY: &str = "gallery";
+/// The `accordion` spread.
+pub const ACCORDION: &str = "accordion";
+/// The `tabs` spread.
+pub const TABS: &str = "tabs";
 /// The spread a `custom` format is read as: the named template, drawn as
 /// before spreads.
 pub const LEGACY_TEMPLATE: &str = "legacy_template";
@@ -286,7 +294,16 @@ macro_rules! kernel_spreads {
 /// Every `crates/kernel/spreads/<name>.spread.toml`, by name, in the order
 /// the gather builder offers them.
 pub const KERNEL_SPREAD_FILES: &[(&str, &str)] =
-    kernel_spreads!["list", "grid", "table", "legacy_template"];
+    kernel_spreads![
+    "list",
+    "grid",
+    "table",
+    "carousel",
+    "gallery",
+    "accordion",
+    "tabs",
+    "legacy_template"
+];
 
 /// The kernel's source.
 pub fn kernel_source() -> SpreadSource {
@@ -603,7 +620,7 @@ pub fn effective(query: &GatherQuery) -> Effective {
     let mut row = stored_row.or(default_row).unwrap_or_else(|| {
         if items && spread.row_mode().lens() {
             RowPlan::Lens {
-                lens: if spread.name() == GRID {
+                lens: if matches!(spread.name(), GRID | CAROUSEL | GALLERY) {
                     super::lens::CARD
                 } else {
                     super::lens::SUMMARY
