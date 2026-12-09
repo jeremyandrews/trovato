@@ -265,7 +265,7 @@ pub struct SpreadTree {
     /// The kernel behaviours the wrapper and the spread need.
     pub behaviours: BTreeSet<Behaviour>,
     /// What an interactive spread's template reads beyond its settings
-    /// ([`widget`]): its name for screen readers, heading levels, the most
+    /// (`widget`): its name for screen readers, heading levels, the most
     /// slides in view, the width below which tabs are an accordion. Empty
     /// for the other spreads.
     pub widget: Map<String, Value>,
