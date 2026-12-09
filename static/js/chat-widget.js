@@ -74,7 +74,8 @@
       try {
         var response = await Trovato.fetch('/api/v1/chat', {
           method: 'POST',
-          json: { message: text }
+          // The page's negotiated language, so a reply can follow it.
+          json: { message: text, language: document.documentElement.lang || undefined }
         });
 
         var reader = response.body.getReader();
