@@ -114,6 +114,26 @@
     </nav>
 
     <main class="admin-main" id="main" tabindex="-1">
+        {#- The AI switch (routes::admin_nav::AdminAi, B409b): while any AI is
+            off, every admin page says what, at which level, who, when and
+            why. It is a status, not an alert, and has no close button: it
+            goes when AI is back on. -#}
+        {% if admin_ai and admin_ai.notices %}
+        <div class="ai-switch-banner notice notice--warning" role="status">
+            {% for n in admin_ai.notices %}
+            <p class="ai-switch-banner__line">
+                <strong class="notice__label">{% if n.all %}{{ t(s="All AI is off.") }}{% else %}{{ t(s="AI is off for:") }} {% for f in n.features %}{{ t(s=f) }}{% if not loop.last %}, {% endif %}{% endfor %}.{% endif %}</strong>
+                {% if n.level == "operator" %}{{ t(s="Set by the server's TROVATO_AI setting, where the site is deployed.") }}{% elif n.level == "emergency" %}{{ t(s="Turned off for the whole site.") }}{% else %}{{ t(s="Turned off feature by feature.") }}{% endif %}
+                {% if n.level != "operator" and n.changed_by %}<span class="ai-switch-banner__who">{{ t(s="Who:") }} {{ n.changed_by }}.</span>{% endif %}
+                {% if n.changed_at_utc %}<span class="ai-switch-banner__when">{{ t(s="When:") }} <time datetime="{{ n.changed_at_utc }}">{{ n.changed_at_local }}</time>.</span>{% endif %}
+                {% if n.level != "operator" and n.reason %}<span class="ai-switch-banner__why">{{ t(s="Why:") }} {{ n.reason }}</span>{% endif %}
+            </p>
+            {% endfor %}
+            {% if admin_ai.can_manage and admin_current_path | default(value="") != "/admin/system/ai" %}<p><a href="/admin/system/ai">{{ t(s="Turn AI on and off") }}</a></p>{% endif %}
+        </div>
+        {% elif admin_ai and admin_ai.show_link %}
+        <p class="ai-switch-status">{{ t(s="All AI features are on.") }} <a href="/admin/system/ai">{{ t(s="Turn AI on and off") }}</a></p>
+        {% endif %}
         {% if admin_place and not admin_place.dashboard and admin_place.crumbs %}
         <nav class="breadcrumb" aria-label="{{ t(s='Breadcrumb') }}">
             <ol class="breadcrumb__list">

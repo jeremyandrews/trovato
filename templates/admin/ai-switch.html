@@ -1,0 +1,89 @@
+{% extends "page--admin.html" %}
+{#- The AI switch page (routes::admin_ai_switch): the state first, then all AI
+    off or back on, then one switch per feature, then the recent changes.
+    Every control is a plain form post, so the page works without JavaScript. -#}
+
+{% block page_title %}{{ t(s="AI on and off") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Turn all AI, or one AI feature, off and back on. Turning AI off deletes nothing: conversations, embeddings and usage records are kept. Queued AI work that comes due while its feature is off is skipped, not held: embeddings it missed are picked up by the embedding backfill once search is on again, but a skipped spam check is not repeated.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<section class="admin-card ai-switch-state" aria-labelledby="ai-switch-state-heading">
+    <h2 id="ai-switch-state-heading">{{ t(s="Current state") }}</h2>
+    {% if not notices %}
+    <p class="status-line"><span class="badge badge--success">{{ t(s="On") }}</span> {{ t(s="All AI features are on.") }}</p>
+    {% else %}
+    <ul class="ai-switch-state__list">
+        {% for n in notices %}
+        <li>
+            <span class="badge badge--warning">{{ t(s="Off") }}</span>
+            {% if n.all %}<strong>{{ t(s="All AI is off.") }}</strong>{% else %}<strong>{{ t(s="Off:") }} {% for f in n.features %}{{ t(s=f) }}{% if not loop.last %}, {% endif %}{% endfor %}</strong>{% endif %}
+            {% if n.level == "operator" %}{{ t(s="Set by the server's TROVATO_AI setting.") }}{% elif n.level == "emergency" %}{{ t(s="Set for the whole site.") }}{% else %}{{ t(s="Set feature by feature.") }}{% endif %}
+            {% if n.level != "operator" and n.changed_by %}{{ t(s="Who:") }} {{ n.changed_by }}.{% endif %}
+            {% if n.changed_at_utc %}{{ t(s="When:") }} <time datetime="{{ n.changed_at_utc }}">{{ n.changed_at_local }}</time>.{% endif %}
+            {% if n.level != "operator" and n.reason %}{{ t(s="Why:") }} {{ n.reason }}{% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+</section>
+
+<section class="admin-card ai-switch-all" aria-labelledby="ai-switch-all-heading">
+    <h2 id="ai-switch-all-heading">{{ t(s="All AI") }}</h2>
+    {% if operator_all %}
+    <p class="ai-switch-operator">{{ t(s="All AI is turned off where this site is deployed, by the server's TROVATO_AI setting, so it cannot be turned on here. To turn it on, change TROVATO_AI to on (or remove it) on every server and restart them.") }}</p>
+    {% elif unknown %}
+    <p class="ai-switch-unknown">{{ t(s="The AI switch setting could not be read, so every AI feature is refused until it can be. Nothing can be turned on or off here until then; see the system log.") }}</p>
+    {% elif emergency %}
+    <p>{{ t(s="All AI is off for the whole site. No request reaches an AI provider, and visitors and editors are not shown AI controls.") }}</p>
+    {% if stored_reason %}<p><strong>{{ t(s="Reason given:") }}</strong> {{ stored_reason }}</p>{% endif %}
+    {{ emergency_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    {% else %}
+    <p>{{ t(s="Stops every AI feature at once, for example during an incident with a provider. You confirm on the next page.") }}</p>
+    {{ emergency_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    {% endif %}
+</section>
+
+<section class="admin-card ai-switch-features" aria-labelledby="ai-switch-features-heading">
+    <h2 id="ai-switch-features-heading">{{ t(s="One feature at a time") }}</h2>
+    {% if emergency and not operator_all %}<p>{{ t(s="All AI is off, so every feature is off whatever its own switch says. A feature switched off here stays off when all AI is turned back on.") }}</p>{% endif %}
+    <ul class="ai-switch-features__list">
+        {% for f in features %}
+        <li class="ai-switch-feature" id="feature-{{ f.name }}">
+            <h3><span id="feature-{{ f.name }}-title">{{ t(s=f.label) }}</span>
+                {% if f.state == "on" %}<span class="badge badge--success">{{ t(s="On") }}</span>
+                {% elif f.state == "all_off" %}<span class="badge badge--warning">{{ t(s="Off with all AI") }}</span>
+                {% elif f.state == "unknown" %}<span class="badge badge--warning">{{ t(s="Refused: setting unreadable") }}</span>
+                {% else %}<span class="badge badge--warning">{{ t(s="Off") }}</span>{% endif %}
+            </h3>
+            <p>{{ t(s=f.description) }}</p>
+            {% if f.state == "operator" %}
+            <p class="ai-switch-operator">{{ t(s="Turned off where this site is deployed, by the server's TROVATO_AI setting. It cannot be turned on here.") }}</p>
+            {% elif f.state == "unknown" %}
+            {% else %}
+            {{ f.form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+</section>
+
+<section class="admin-card ai-switch-recent" aria-labelledby="ai-switch-recent-heading">
+    <h2 id="ai-switch-recent-heading">{{ t(s="Recent changes") }}</h2>
+    {% if recent_unreadable %}
+    <p class="ai-switch-recent-unreadable">{{ t(s="The recent changes could not be read from the system log.") }}</p>
+    {% elif recent %}
+    <table class="table">
+        <caption class="visually-hidden">{{ t(s="The last ten changes to the AI switch, newest first") }}</caption>
+        <thead><tr><th scope="col">{{ t(s="When") }}</th><th scope="col">{{ t(s="Who") }}</th><th scope="col">{{ t(s="What") }}</th><th scope="col">{{ t(s="Reason") }}</th></tr></thead>
+        <tbody>
+        {% for r in recent %}
+        <tr><td><time datetime="{{ r.when_utc }}">{{ r.when }}</time></td><td>{{ r.who }}</td><td>{{ t(s=r.what) }}</td><td>{{ r.reason }}</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p>{{ t(s="The switch has not been changed yet.") }}</p>
+    {% endif %}
+    <p><a href="/admin/reports/log?type=ai_switch">{{ t(s="All switch changes in the system log") }}</a></p>
+</section>
+{% endblock content %}

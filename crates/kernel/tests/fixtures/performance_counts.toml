@@ -46,8 +46,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_comments.admin.cold".statements."select:site_config:897f0424"]
-count = 4
+count = 3
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_comments.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_comments.admin.cold".statements."select:users:37216782"]
 count = 1
@@ -84,8 +88,12 @@ count = 1
 sql = "select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth from comment c left join users u on u.id = c.author_id where ?=? order by c.created desc, c.id desc limit $? offset $?"
 
 ["admin_comments.admin.warm".statements."select:site_config:897f0424"]
-count = 4
+count = 3
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_comments.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_content.admin.cold"]
 queries = 16
@@ -134,8 +142,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_content.admin.cold".statements."select:site_config:897f0424"]
-count = 3
+count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_content.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_content.admin.cold".statements."select:users:37216782"]
 count = 1
@@ -180,8 +192,12 @@ count = 1
 sql = "select id, label, weight, is_default, direction from language order by weight, id"
 
 ["admin_content.admin.warm".statements."select:site_config:897f0424"]
-count = 3
+count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_content.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_content_landing.admin.cold"]
 queries = 9
@@ -218,8 +234,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_content_landing.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_content_landing.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_content_landing.admin.cold".statements."select:users:37216782"]
 count = 1
@@ -248,8 +268,12 @@ count = 1
 sql = "select count(*) from item where status = ?"
 
 ["admin_content_landing.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_content_landing.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_dashboard.admin.cold"]
 queries = 19
@@ -302,8 +326,12 @@ count = 1
 sql = "select id, item_type, title, author_id, changed, state, ahead from ( select i.id, i.type as item_type, r.title, r.author_id, r.created as changed, coalesce(r.moderation_state, case when r.status = ? then ? else ? end) as state, (r.id is distinct from i.current_revision_id) as ahead from item i join item_type t on t.type = i.type and t.settings -> ? = ?::jsonb join lateral ( select ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state from ((select lr.id as rid, lr.created as at, lr.id as ord from item_revision lr where lr.item_id = i.id and lr.stage_id is null order by lr.created desc, lr.id desc limit ?) union all (select sp.revision_id, sp.published_at, sp.publish_order from stage_published_revision sp where sp.item_id = i.id order by sp.published_at desc, sp.publish_order desc limit ?)) w join item_revision ir on ir.id = w.rid order by w.at desc, w.ord desc limit ? ) r on true ) latest where state <> ? and ($?::text is null or state = $?) order by changed desc, id desc limit $?"
 
 ["admin_dashboard.admin.cold".statements."select:site_config:897f0424"]
-count = 3
+count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_dashboard.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_dashboard.admin.cold".statements."select:system_log:809b84cf"]
 count = 1
@@ -360,8 +388,12 @@ count = 1
 sql = "select id, item_type, title, author_id, changed, state, ahead from ( select i.id, i.type as item_type, r.title, r.author_id, r.created as changed, coalesce(r.moderation_state, case when r.status = ? then ? else ? end) as state, (r.id is distinct from i.current_revision_id) as ahead from item i join item_type t on t.type = i.type and t.settings -> ? = ?::jsonb join lateral ( select ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state from ((select lr.id as rid, lr.created as at, lr.id as ord from item_revision lr where lr.item_id = i.id and lr.stage_id is null order by lr.created desc, lr.id desc limit ?) union all (select sp.revision_id, sp.published_at, sp.publish_order from stage_published_revision sp where sp.item_id = i.id order by sp.published_at desc, sp.publish_order desc limit ?)) w join item_revision ir on ir.id = w.rid order by w.at desc, w.ord desc limit ? ) r on true ) latest where state <> ? and ($?::text is null or state = $?) order by changed desc, id desc limit $?"
 
 ["admin_dashboard.admin.warm".statements."select:site_config:897f0424"]
-count = 3
+count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_dashboard.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_dashboard.admin.warm".statements."select:system_log:809b84cf"]
 count = 1
@@ -414,8 +446,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_files.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_files.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_files.admin.cold".statements."select:users:37216782"]
 count = 2
@@ -448,8 +484,12 @@ count = 1
 sql = "select count(*) from file_managed where ?=?"
 
 ["admin_files.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_files.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_files.admin.warm".statements."select:users:37216782"]
 count = 1
@@ -486,8 +526,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_people.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_people.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_people.admin.cold".statements."select:user_roles:931698ea"]
 count = 1
@@ -524,8 +568,12 @@ count = 1
 sql = "select * from roles order by name"
 
 ["admin_people.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_people.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_people.admin.warm".statements."select:user_roles:931698ea"]
 count = 1
@@ -570,8 +618,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_people_landing.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_people_landing.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_people_landing.admin.cold".statements."select:users:37216782"]
 count = 1
@@ -596,8 +648,12 @@ count = 1
 sql = "select prefs from admin_preference where user_id = $?"
 
 ["admin_people_landing.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_people_landing.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_people_landing.admin.warm".statements."select:users:5a42aa32"]
 count = 1
@@ -630,8 +686,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_reports_landing.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_reports_landing.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_reports_landing.admin.cold".statements."select:system_log:809b84cf"]
 count = 1
@@ -656,8 +716,12 @@ count = 1
 sql = "select prefs from admin_preference where user_id = $?"
 
 ["admin_reports_landing.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_reports_landing.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_reports_landing.admin.warm".statements."select:system_log:809b84cf"]
 count = 1

@@ -52,6 +52,76 @@ impl AiFeature {
         Self::Search,
         Self::ExternalAgents,
     ];
+
+    /// The name the command line, `TROVATO_AI` and the admin page use.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::VisitorChat => "visitor_chat",
+            Self::Assistant => "assistant",
+            Self::Generation => "generation",
+            Self::Search => "search",
+            Self::ExternalAgents => "external_agents",
+        }
+    }
+
+    /// The feature named `name`, as [`Self::name`] spells it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.name() == name)
+    }
+
+    /// What the admin page and banner call the feature (English source text).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VisitorChat => "Visitor chat",
+            Self::Assistant => "Assistant",
+            Self::Generation => "Writing and generation",
+            Self::Search => "AI search",
+            Self::ExternalAgents => "External agents",
+        }
+    }
+
+    /// One plain sentence on what turning the feature off stops.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::VisitorChat => "The chat box visitors use to ask the site questions.",
+            Self::Assistant => {
+                "The assistant that helps editors configure the site, and its link on item pages."
+            }
+            Self::Generation => {
+                "The AI Assist buttons on editing forms, generated field values, and text plugins ask AI to write."
+            }
+            Self::Search => {
+                "Query expansion, result summaries, semantic search and the embeddings behind them. Keyword search keeps working."
+            }
+            Self::ExternalAgents => "AI agents that connect from outside through the MCP server.",
+        }
+    }
+}
+
+/// One restriction in force, as the admin banner and switch page show it.
+#[derive(Debug, Clone, Serialize)]
+pub struct OffNotice {
+    /// Where the restriction is set.
+    pub level: AiLevel,
+    /// The features it covers; empty when it covers all AI.
+    pub features: Vec<AiFeature>,
+    /// Who set it: a person, the command line, a config import, or
+    /// `TROVATO_AI` for the operator setting.
+    pub changed_by: String,
+    /// Epoch seconds it was set: for the operator setting, when this process
+    /// started.
+    pub changed_at: i64,
+    /// The reason given.
+    pub reason: String,
+}
+
+/// The site setting as stored, or `None` when it does not parse: a value a
+/// switch would refuse everything for.
+pub(crate) fn parse_site(value: Option<&serde_json::Value>) -> Option<SwitchConfig> {
+    match value {
+        None => Some(SwitchConfig::default()),
+        Some(value) => serde_json::from_value(value.clone()).ok(),
+    }
 }
 
 /// Which restriction refused a call.
@@ -123,6 +193,18 @@ impl AiDisabled {
     }
 }
 
+/// Who set one restriction, when, and why.
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChangeMeta {
+    /// Person or process that set it.
+    pub changed_by: String,
+    /// Epoch seconds it was set.
+    pub changed_at: i64,
+    /// Reason given.
+    pub reason: String,
+}
+
 /// Durable site restrictions and their audit metadata.
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -131,12 +213,72 @@ pub struct SwitchConfig {
     pub emergency_off: bool,
     /// Features explicitly disabled.
     pub features_off: BTreeSet<AiFeature>,
-    /// Person making the change.
+    /// Person making the last change.
     pub changed_by: String,
     /// Epoch seconds of the last change.
     pub changed_at: i64,
-    /// Reason for the change.
+    /// Reason for the last change.
     pub reason: String,
+    /// Who turned all AI off, when and why, while it is off. A row written
+    /// before this was recorded has none; the last change stands in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emergency_set: Option<ChangeMeta>,
+    /// Who turned each disabled feature off, when and why. A feature missing
+    /// here falls back to the last change.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub features_set: std::collections::BTreeMap<AiFeature, ChangeMeta>,
+}
+
+impl SwitchConfig {
+    /// The last change, standing in for a restriction with no record of its own.
+    fn last_change(&self) -> ChangeMeta {
+        ChangeMeta {
+            changed_by: self.changed_by.clone(),
+            changed_at: self.changed_at,
+            reason: self.reason.clone(),
+        }
+    }
+
+    /// Who turned all AI off, when and why.
+    pub fn emergency_meta(&self) -> ChangeMeta {
+        self.emergency_set
+            .clone()
+            .unwrap_or_else(|| self.last_change())
+    }
+
+    /// Who turned `feature` off, when and why.
+    pub fn feature_meta(&self, feature: AiFeature) -> ChangeMeta {
+        self.features_set
+            .get(&feature)
+            .cloned()
+            .unwrap_or_else(|| self.last_change())
+    }
+
+    /// Record `now` against each restriction this change turned on, keep the
+    /// record of each that stayed on (taken from `before`, so a row written
+    /// before records were kept freezes its last change now), and drop the
+    /// record of each that turned off.
+    fn carry_meta(&mut self, before: &SwitchConfig, now: &ChangeMeta) {
+        self.emergency_set = self.emergency_off.then(|| {
+            if before.emergency_off {
+                before.emergency_meta()
+            } else {
+                now.clone()
+            }
+        });
+        self.features_set = self
+            .features_off
+            .iter()
+            .map(|&feature| {
+                let meta = if before.features_off.contains(&feature) {
+                    before.feature_meta(feature)
+                } else {
+                    now.clone()
+                };
+                (feature, meta)
+            })
+            .collect();
+    }
 }
 
 /// Effective restrictions from one snapshot of site policy.
@@ -336,15 +478,14 @@ impl AiSwitch {
         feature: Option<AiFeature>,
         site: Option<&SwitchConfig>,
     ) -> Option<AiDisabled> {
-        let (level, config) = if self.operator_off(feature) {
-            (AiLevel::Operator, &self.operator)
+        let (level, meta) = if self.operator_off(feature) {
+            (AiLevel::Operator, self.operator.last_change())
         } else if let Some(site) = site {
             if site.emergency_off {
-                (AiLevel::Emergency, site)
-            } else if feature.is_some_and(|f| site.features_off.contains(&f)) {
-                (AiLevel::Feature, site)
+                (AiLevel::Emergency, site.emergency_meta())
             } else {
-                return None;
+                let f = feature.filter(|f| site.features_off.contains(f))?;
+                (AiLevel::Feature, site.feature_meta(f))
             }
         } else {
             return Some(AiDisabled::unavailable(feature));
@@ -353,8 +494,8 @@ impl AiSwitch {
             unavailable: false,
             level,
             feature,
-            since: config.changed_at,
-            reason: config.reason.clone(),
+            since: meta.changed_at,
+            reason: meta.reason,
         })
     }
 
@@ -390,9 +531,82 @@ impl AiSwitch {
         } else {
             self.site().await.ok()
         };
+        self.status_of(site.as_ref())
+    }
+
+    /// Whether the operator setting covers `feature`, or all AI for `None`.
+    pub(crate) fn operator_covers(&self, feature: Option<AiFeature>) -> bool {
+        self.operator_off(feature)
+    }
+
+    /// The restrictions in force with `site` as the site setting (`None`
+    /// when it could not be read), most sweeping first.
+    pub(crate) fn notices(&self, site: Option<&SwitchConfig>) -> Vec<OffNotice> {
+        let operator = &self.operator;
+        let as_notice = |level, features: Vec<AiFeature>, meta: ChangeMeta| OffNotice {
+            level,
+            features,
+            changed_by: meta.changed_by,
+            changed_at: meta.changed_at,
+            reason: meta.reason,
+        };
+        let operator_notice = |features| OffNotice {
+            changed_by: "TROVATO_AI".into(),
+            ..as_notice(AiLevel::Operator, features, operator.last_change())
+        };
+        if operator.emergency_off {
+            return vec![operator_notice(Vec::new())];
+        }
+        let mut notices = Vec::new();
+        if !operator.features_off.is_empty() {
+            notices.push(operator_notice(
+                operator.features_off.iter().copied().collect(),
+            ));
+        }
+        let Some(site) = site else {
+            notices.push(OffNotice {
+                level: AiLevel::Emergency,
+                features: Vec::new(),
+                changed_by: String::new(),
+                changed_at: 0,
+                reason: UNAVAILABLE_REASON.into(),
+            });
+            return notices;
+        };
+        if site.emergency_off {
+            notices.push(as_notice(
+                AiLevel::Emergency,
+                Vec::new(),
+                site.emergency_meta(),
+            ));
+        } else {
+            // One notice per change: features turned off together share one.
+            let mut groups: Vec<(ChangeMeta, Vec<AiFeature>)> = Vec::new();
+            for &feature in site.features_off.difference(&operator.features_off) {
+                let meta = site.feature_meta(feature);
+                match groups.iter_mut().find(|(m, _)| *m == meta) {
+                    Some((_, features)) => features.push(feature),
+                    None => groups.push((meta, vec![feature])),
+                }
+            }
+            groups.sort_by_key(|(meta, _)| std::cmp::Reverse(meta.changed_at));
+            for (meta, features) in groups {
+                notices.push(as_notice(AiLevel::Feature, features, meta));
+            }
+        }
+        notices
+    }
+
+    /// [`Self::status`] for a site setting the caller has already read.
+    pub(crate) fn status_of(&self, site: Option<&SwitchConfig>) -> SwitchStatus {
+        let site = if self.operator.emergency_off {
+            None
+        } else {
+            site
+        };
         let mut features = std::collections::BTreeMap::new();
         for feature in AiFeature::ALL {
-            let refusal = self.refusal(Some(feature), site.as_ref());
+            let refusal = self.refusal(Some(feature), site);
             features.insert(
                 feature,
                 FeatureStatus {
@@ -403,7 +617,7 @@ impl AiSwitch {
         }
         let state = if site.is_none() && !self.operator.emergency_off {
             "unknown"
-        } else if self.refusal(None, site.as_ref()).is_some() {
+        } else if self.refusal(None, site).is_some() {
             "off"
         } else if features.values().any(|f| !f.allowed) {
             "partial"
@@ -479,14 +693,21 @@ impl AiSwitch {
             .await?;
         let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
         let old = SiteConfig::get_own_for_tenant(&mut *tx, "ai_switch", tenant).await?;
-        let mut config: SwitchConfig = old
+        let before: SwitchConfig = old
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        let mut config = before.clone();
         edit(&mut config);
-        config.changed_by = actor.into();
-        config.changed_at = chrono::Utc::now().timestamp();
-        config.reason = reason.into();
+        let now = ChangeMeta {
+            changed_by: actor.into(),
+            changed_at: chrono::Utc::now().timestamp(),
+            reason: reason.into(),
+        };
+        config.carry_meta(&before, &now);
+        config.changed_by = now.changed_by;
+        config.changed_at = now.changed_at;
+        config.reason = now.reason;
         let data = serde_json::to_value(&config)?;
         SiteConfig::set_in(&mut *tx, "ai_switch", data, tenant).await?;
         change["changed_by"] = actor.into();
@@ -505,6 +726,8 @@ impl AiSwitch {
             .bind(change).bind(config.changed_at).execute(&mut *tx).await?;
         tx.commit().await?;
         crate::models::site_config::bump_for_key("ai_switch");
+        // Pages cached with an AI control on them must not outlive the change.
+        crate::models::site_config::purge_for_key("ai_switch");
         Ok(())
     }
 }
@@ -529,6 +752,78 @@ mod tests {
             .acquire_timeout(Duration::from_millis(50))
             .connect_lazy("postgres://trovato:unused@127.0.0.1:1/unused")
             .expect("a lazy pool never connects here")
+    }
+
+    fn meta(by: &str, at: i64, reason: &str) -> ChangeMeta {
+        ChangeMeta {
+            changed_by: by.into(),
+            changed_at: at,
+            reason: reason.into(),
+        }
+    }
+
+    /// Each restriction keeps who set it and why while it stays on, whatever
+    /// later changes to other restrictions say.
+    // A runtime only for the lazy pool the switch holds; nothing connects.
+    #[tokio::test]
+    async fn each_restriction_keeps_its_own_record_across_later_changes() {
+        // A row written before records were kept: its last change stands in
+        // for every restriction, and is frozen when the next change lands.
+        let mut old = SwitchConfig {
+            features_off: [AiFeature::Generation].into(),
+            changed_by: "alice".into(),
+            changed_at: 100,
+            reason: "legal review".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            old.feature_meta(AiFeature::Generation),
+            meta("alice", 100, "legal review")
+        );
+        let mut next = old.clone();
+        next.features_off.insert(AiFeature::Search);
+        next.carry_meta(&old, &meta("bob", 200, "index rebuild"));
+        assert_eq!(
+            next.feature_meta(AiFeature::Generation),
+            meta("alice", 100, "legal review")
+        );
+        assert_eq!(
+            next.feature_meta(AiFeature::Search),
+            meta("bob", 200, "index rebuild")
+        );
+        assert_eq!(next.emergency_set, None);
+
+        // Turned off and on again: a fresh record, not the old one.
+        old = next.clone();
+        next.features_off.remove(&AiFeature::Generation);
+        next.carry_meta(&old, &meta("carol", 300, "back on"));
+        assert!(!next.features_set.contains_key(&AiFeature::Generation));
+        old = next.clone();
+        next.features_off.insert(AiFeature::Generation);
+        next.emergency_off = true;
+        next.carry_meta(&old, &meta("dave", 400, "incident"));
+        assert_eq!(
+            next.feature_meta(AiFeature::Generation),
+            meta("dave", 400, "incident")
+        );
+        assert_eq!(next.emergency_meta(), meta("dave", 400, "incident"));
+
+        // The notices name each change by its own record, newest first.
+        let switch = AiSwitch::new(unreachable_pool(), "on").expect("valid setting");
+        next.emergency_off = false;
+        let notices = switch.notices(Some(&next));
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices[0].features, vec![AiFeature::Generation]);
+        assert_eq!(notices[0].changed_by, "dave");
+        assert_eq!(notices[1].features, vec![AiFeature::Search]);
+        assert_eq!(notices[1].reason, "index rebuild");
+        let refusal = switch
+            .refusal(Some(AiFeature::Search), Some(&next))
+            .expect("search is off");
+        assert_eq!(
+            (refusal.since, refusal.reason.as_str()),
+            (200, "index rebuild")
+        );
     }
 
     #[tokio::test]

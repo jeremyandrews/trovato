@@ -5,8 +5,11 @@
 {%- if element.title %}{% set label = t(s=element.title) %}{% else %}{% set label = "" %}{% endif -%}
 {%- if element.description %}{% set hint = t(s=element.description) %}{% else %}{% set hint = "" %}{% endif -%}
 {%- set attrs = b::attrs(element=element) -%}
+{#- An `id` attribute names the field's id where one page holds several
+    forms with a field of the same name; errors still match the name. -#}
+{%- if element.attributes and element.attributes.id %}{% set fid = element.attributes.id %}{% else %}{% set fid = "" %}{% endif -%}
 {%- if errors is defined %}{% set errs = errors %}{% else %}{% set errs = [] %}{% endif -%}
 {%- if element.default_value is defined %}{% set dv = element.default_value %}{% else %}{% set dv = "" %}{% endif -%}
 {%- if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
-{{ f::textarea(name=name, label=label, value=dv, rows=element.rows | default(value=5), hint=hint, required=element.required, disabled=element.disabled, errors=errs, attrs=attrs) }}
+{{ f::textarea(name=name, id=fid, label=label, value=dv, rows=element.rows | default(value=5), hint=hint, required=element.required, disabled=element.disabled, errors=errs, attrs=attrs) }}
 {%- if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
