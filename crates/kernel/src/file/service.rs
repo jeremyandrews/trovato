@@ -17,8 +17,8 @@ use super::limits::{
 };
 use super::metadata::{self, MetadataPolicy};
 use super::storage::FileStorage;
-use crate::services::file_scan::{FileScanService, ScanFile, ScanRecord};
 use crate::models::site_config::{FILE_METADATA_KEEP_LOCATION_KEY, FILE_METADATA_POLICY_KEY};
+use crate::services::file_scan::{FileScanService, ScanFile, ScanRecord};
 
 /// The one table from filename extension to MIME type. Upload refuses a name
 /// whose extension does not map to the file's validated type; serving uses it
@@ -92,7 +92,9 @@ pub enum UploadRejected {
 impl std::fmt::Display for UploadRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge(m) | Self::Type(m) | Self::Infected(m) | Self::NotScanned(m) => f.write_str(m),
+            Self::TooLarge(m) | Self::Type(m) | Self::Infected(m) | Self::NotScanned(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
