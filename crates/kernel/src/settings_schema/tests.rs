@@ -1279,6 +1279,13 @@ fn the_form_renders_every_kind_and_submits_unchanged_as_the_defaults() {
         "a text field is not an image field"
     );
     assert!(html.contains("value=\"5\""), "the interval in seconds");
+    // The unit is told in a description the form translates, never in an
+    // untranslated suffix.
+    assert!(html.contains("In seconds."), "the interval's unit");
+    assert!(
+        !html.contains("> seconds") && !html.contains("seconds <"),
+        "{html}"
+    );
     // Autoplay is off: the pause control is the author's to set.
     assert!(!html.contains("data-forced-by"));
 

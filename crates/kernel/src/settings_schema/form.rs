@@ -175,8 +175,7 @@ fn element_for(
         FieldKind::Duration { min, max } => FormElement::input("number")
             .attribute("step", "0.001")
             .attribute("min", seconds(*min))
-            .attribute("max", seconds(*max))
-            .suffix("seconds"),
+            .attribute("max", seconds(*max)),
         FieldKind::HeadingLevel => FormElement::select(
             (2..=6)
                 .map(|l| (l.to_string(), format!("Heading {l}")))
@@ -393,6 +392,12 @@ fn element_for(
     }
     element.title = Some(title_of(setting));
     element.description = setting.help.clone();
+    // A duration is typed in seconds; without help of its own the control
+    // says so in its description, which the form passes through `t()` (a
+    // suffix is printed as it is, untranslated).
+    if matches!(kind, FieldKind::Duration { .. }) && element.description.is_none() {
+        element.description = Some("In seconds.".to_string());
+    }
     // A checkbox is never required: unchecked is its value.
     element.required = setting.required && !optional_choice && !matches!(kind, FieldKind::Boolean);
     element
