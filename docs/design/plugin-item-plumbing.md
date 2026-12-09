@@ -194,7 +194,7 @@ The executor reads a batch's next chunk from its own `progress.processed` and
 keeps its running counts in `result` (`succeeded`, `failed`, `chunks`), so a
 batch picked up again after a crash goes on where it stopped; `chunks` is
 additive to the result described above. The re-resolved permissions come from
-`PermissionService::fresh_user_context`, which reads the database and not the
+`PermissionService::user_context_fresh`, which reads the database and not the
 cache, because a role taken away must stop a run whatever the cache's TTL.
 `/admin/content` always redirects with the batch id, so there is no flash for a
 bulk action: the page shows the batch's sentence itself, and for a running one a

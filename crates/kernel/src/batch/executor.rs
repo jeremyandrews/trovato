@@ -223,7 +223,7 @@ impl BatchExecutor {
         };
         let submitter = self
             .permissions
-            .fresh_user_context(&user)
+            .user_context_fresh(&user)
             .await
             .context("read the submitting user's permissions")?;
         if !action.permits(&submitter) {
