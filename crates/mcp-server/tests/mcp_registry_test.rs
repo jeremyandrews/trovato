@@ -19,7 +19,10 @@ fn mcp_tools_list_matches_the_api_catalog_for_the_same_user() {
         let server = ctx.mcp_server();
         let listed = server.list_tool_models().await.expect("tools/list");
 
-        let principal = Principal::api_token(ctx.admin_user.id, Uuid::nil());
+        let holder = trovato_mcp::auth::resolve_holder(&ctx.state, &ctx.admin_token)
+            .await
+            .expect("the admin token resolves");
+        let principal = Principal::api_token(holder.user.id, holder.token_id);
         let expected = catalog(&ctx.state, &principal).await.expect("catalog");
 
         let names: Vec<String> = listed.iter().map(|t| t.name.to_string()).collect();
