@@ -261,11 +261,21 @@ pub(crate) fn parse_openai_response(value: &Value) -> Option<ChatCompletion> {
     let choice = value.get("choices")?.get(0)?;
     let message = choice.get("message")?;
 
-    let text = message
-        .get("content")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .filter(|s| !s.is_empty());
+    // `content` is a string, or on some compatible servers an array of typed
+    // parts: join the text parts in order and ignore the rest. A separate
+    // `reasoning_content` field is never read, so reasoning cannot leak.
+    let text = match message.get("content") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(parts)) => Some(
+            parts
+                .iter()
+                .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<String>(),
+        ),
+        _ => None,
+    }
+    .filter(|s| !s.is_empty());
 
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
@@ -733,6 +743,20 @@ mod tests {
     use crate::services::ai_provider::{
         AiCallError, AiCaller, AiProviderConfig, AiProviderService,
     };
+
+    #[test]
+    fn openai_array_content_joins_text_parts_and_skips_reasoning() {
+        let value = json!({"choices": [{"message": {
+            "content": [
+                {"type": "text", "text": "Hello "},
+                {"type": "refusal", "refusal": "skipped"},
+                {"type": "text", "text": "world"},
+            ],
+            "reasoning_content": "private",
+        }}]});
+        let completion = parse_openai_response(&value).unwrap();
+        assert_eq!(completion.text.as_deref(), Some("Hello world"));
+    }
 
     fn resolved(base_url: String, protocol: ProviderProtocol) -> ResolvedProvider {
         ResolvedProvider {
