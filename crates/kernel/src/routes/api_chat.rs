@@ -72,6 +72,52 @@ pub async fn clear_chat_rate_limits(state: &AppState) {
 pub struct ChatInput {
     /// User's chat message.
     pub message: String,
+    /// The language of the page the visitor is chatting from (its `<html
+    /// lang>`), which the site negotiated for that page. `/api` requests are
+    /// not negotiated themselves, so this is how a reply can follow the page.
+    /// Ignored unless it is one of the site's languages.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// The visitor's language for a chat request: the page's language when the
+/// client sent one the site knows, else the session's chosen language, else
+/// the first known language in `Accept-Language`, else the site default.
+///
+/// This deliberately differs from page negotiation (`select_language`), which
+/// puts the session before the URL prefix: the page language already came out
+/// of that negotiation, session included, so it is the language the visitor
+/// is reading, and the reply should match it even when the session has since
+/// changed. The fallbacks are the page order without its URL step.
+pub(crate) fn chat_language(
+    asked: Option<&str>,
+    session: Option<&str>,
+    headers: &HeaderMap,
+    languages: &crate::middleware::language::LanguageSet,
+) -> String {
+    let known = languages.known();
+    let is_known = |lang: &str| known.iter().any(|k| k == lang);
+    if let Some(lang) = asked.map(str::trim).filter(|l| is_known(l)) {
+        return lang.to_string();
+    }
+    if let Some(lang) = session.filter(|l| is_known(l)) {
+        return lang.to_string();
+    }
+    if let Some(accept) = headers.get(axum::http::header::ACCEPT_LANGUAGE) {
+        let mut request = axum::http::Request::new(axum::body::Body::empty());
+        request
+            .headers_mut()
+            .insert(axum::http::header::ACCEPT_LANGUAGE, accept.clone());
+        if let Some(lang) = languages
+            .negotiators()
+            .iter()
+            .find_map(|n| n.negotiate(&request))
+            .filter(|l| is_known(l))
+        {
+            return lang;
+        }
+    }
+    languages.default_language().to_string()
 }
 
 /// What the usage log records the chatbot's calls as.
@@ -208,14 +254,54 @@ async fn chat_handler(
         history
     };
 
-    // Build system prompt with site_name substitution
+    // Build the core prompt with its substitutions
     let site_name = crate::models::SiteConfig::get(state.db(), "site_name")
         .await
         .ok()
         .flatten()
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "Trovato".to_string());
-    let system_prompt = config.system_prompt.replace("{site_name}", &site_name);
+
+    // The site's guidance, below the core prompt. A profile that cannot be
+    // read is logged and the chat goes on under the core rules alone.
+    let profile = match state.ai_profile().load_shared().await {
+        Ok(profile) => profile,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not load the AI profile; no site guidance");
+            std::sync::Arc::default()
+        }
+    };
+    let site_default = state.default_language();
+    let visitor_language =
+        if profile.language == crate::services::ai_profile::LanguagePolicy::FollowVisitor {
+            let session_language: Option<String> = session
+                .get::<Option<String>>(crate::middleware::language::SESSION_ACTIVE_LANGUAGE)
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            chat_language(
+                input.language.as_deref(),
+                session_language.as_deref(),
+                &headers,
+                &state.languages(),
+            )
+        } else {
+            site_default.clone()
+        };
+    let guidance = profile.render(
+        crate::services::ai_profile::Surface::Chatbot,
+        None,
+        &crate::services::ai_profile::ReplyLanguage {
+            request: &visitor_language,
+            site_default: &site_default,
+        },
+    );
+    let assistant_name = profile
+        .resolve(crate::services::ai_profile::Surface::Chatbot, None)
+        .persona_name
+        .unwrap_or_default();
+    let core_prompt = config.core_prompt_for(&site_name, &assistant_name);
 
     // RAG context
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
@@ -225,9 +311,13 @@ async fn chat_handler(
         .await;
 
     // Build messages
-    let messages = state
-        .ai_chat()
-        .build_messages(&system_prompt, &rag_context, &history, &message);
+    let messages = state.ai_chat().build_messages(
+        &core_prompt,
+        guidance.as_deref(),
+        &rag_context,
+        &history,
+        &message,
+    );
 
     // Save user message to session history BEFORE stream starts
     let mut updated_history = history.clone();

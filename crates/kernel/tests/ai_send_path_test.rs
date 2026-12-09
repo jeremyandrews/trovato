@@ -1049,3 +1049,116 @@ fn chat_route_refuses_and_health_reports_ai_state() {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     });
 }
+
+/// B407a: the chat route sends the core prompt, then the site's guidance
+/// with the chatbot persona and a reply language that follows the visitor:
+/// the page language the client sent, else `Accept-Language`.
+#[test]
+fn the_chat_route_sends_the_site_guidance_in_the_visitors_language() {
+    use serde_json::json;
+    use trovato_kernel::services::ai_profile::{AiProfile, LanguagePolicy};
+
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(SERIAL.lock().await);
+        for key in [
+            "ai_providers",
+            "ai_defaults",
+            "ai_switch",
+            "ai_profile",
+            "ai_chat_config",
+        ] {
+            preserve_config(app, key).await;
+        }
+        SiteConfig::set(&app.db, "ai_switch", json!({}))
+            .await
+            .unwrap();
+        // The stock chat settings, whatever another test left behind.
+        app.state
+            .ai_chat()
+            .save_config(&trovato_kernel::services::ai_chat::ChatConfig::default())
+            .await
+            .unwrap();
+
+        let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let seen = Arc::clone(&bodies);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let router = axum::Router::new().route(
+                "/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Ciao\"}}]}\n\ndata: [DONE]\n\n"
+                    }
+                }),
+            );
+            axum::serve(listener, router).await.unwrap();
+        });
+        common::defer_cleanup(move || async move { server.abort() });
+        allow_loopback_provider_for_tests(&base);
+        point_chat_at(app, &base).await;
+
+        let mut profile = AiProfile {
+            language: LanguagePolicy::FollowVisitor,
+            ..AiProfile::default()
+        };
+        let mut chatbot = trovato_kernel::services::ai_profile::SurfaceLayers::default();
+        chatbot.persona.name = "Ada".into();
+        profile.surfaces.insert("chatbot".into(), chatbot);
+        app.state.ai_profile().save(&profile).await.unwrap();
+
+        let send = |name: &'static str, body: &'static str, accept: Option<&'static str>| async move {
+            let name = common::username(name);
+            let cookies = app
+                .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
+                .await;
+            let token = csrf_token(app, &cookies).await;
+            let mut request = Request::post("/api/v1/chat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-csrf-token", token)
+                .header("x-forwarded-for", common::test_ip_for(&name));
+            if let Some(accept) = accept {
+                request = request.header(header::ACCEPT_LANGUAGE, accept);
+            }
+            let response = app
+                .request_with_cookies(request.body(Body::from(body)).unwrap(), &cookies)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            body_string(response).await
+        };
+
+        let streamed = send("b407a_it", r#"{"message":"ciao","language":"it"}"#, None).await;
+        assert!(streamed.contains("Ciao"), "{streamed}");
+        let streamed = send("b407a_he", r#"{"message":"shalom"}"#, Some("he,en;q=0.5")).await;
+        assert!(streamed.contains("Ciao"), "{streamed}");
+        let streamed = send("b407a_unknown", r#"{"message":"hi","language":"xx"}"#, None).await;
+        assert!(streamed.contains("Ciao"), "{streamed}");
+
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3);
+        let system = |i: usize| {
+            bodies[i]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let italian = system(0);
+        assert!(
+            italian.starts_with("You are the assistant for the "),
+            "the core prompt opens the message: {italian}"
+        );
+        assert!(italian.contains("\n\n=== SITE GUIDANCE ===\n"), "{italian}");
+        assert!(italian.contains("\nYour name is Ada.\n"), "{italian}");
+        assert!(italian.contains("\nReply in Italian.\n"), "{italian}");
+        assert!(system(1).contains("\nReply in Hebrew.\n"), "{}", system(1));
+        assert!(
+            system(2).contains("\nReply in English.\n"),
+            "an unknown page language falls back to the site default: {}",
+            system(2)
+        );
+    });
+}
