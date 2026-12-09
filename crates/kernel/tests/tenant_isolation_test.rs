@@ -7721,11 +7721,7 @@ fn a_blogs_own_item_type_is_unknown_on_another_blog() {
     run_test(async {
         let app = host_app();
         let _turn = CACHE_TURN.read().await;
-        let (admin, admin_cookies_b) = {
-            let (id, _) = admin_on(app, NETWORK_HOST).await;
-            (id, ())
-        };
-        let _ = admin_cookies_b;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4l-ua", admin).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4l-ub", admin).await;
         let name = bg4l_name("only_a");
