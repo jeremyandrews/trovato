@@ -1492,12 +1492,12 @@ fn a_batch_gives_each_gather_reference_its_own_row_limit() {
             alone.push(answer["results"][0].clone());
         }
         assert!(
-            alone[0]["html"].as_str().unwrap().contains("2 of 5"),
+            alone[0]["html"].as_str().unwrap().contains(">2/5<"),
             "{}",
             alone[0]
         );
         assert!(
-            alone[1]["html"].as_str().unwrap().contains("4 of 5"),
+            alone[1]["html"].as_str().unwrap().contains(">4/5<"),
             "{}",
             alone[1]
         );
