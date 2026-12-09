@@ -19,6 +19,10 @@
 //! footer, an invalid root value is refused at its field, and a page saved
 //! before root fields existed validates and renders the same HTML.
 //!
+//! B538: it also declares `RecentShort` and `RecentLong`, one gather
+//! reference each at two and four rows, so a preview holding both can show
+//! each its own rows.
+//!
 //! Requires Postgres, Redis and the `test_page_builder_components` fixture
 //! `.wasm` (built by CI before the test job).
 
@@ -1402,5 +1406,120 @@ fn the_canvas_links_the_stylesheets_the_public_page_links() {
             "{linked:?}"
         );
         assert_eq!(canvas, linked);
+    });
+}
+
+/// Two components reading one gather at different row limits each get their
+/// own rows and their gather's spread sheet, batched as alone, in either
+/// order.
+#[test]
+fn a_batch_gives_each_gather_reference_its_own_row_limit() {
+    run_test(async {
+        let app = app();
+        let marker = format!("pbref{}", Uuid::now_v7().simple());
+        app.ensure_conference_type().await;
+        for n in 1..=5 {
+            let id = app
+                .state
+                .items()
+                .create(
+                    CreateItem {
+                        item_type: "conference".to_string(),
+                        title: format!("Ref {marker} {n}"),
+                        author_id: Uuid::nil(),
+                        status: Some(1),
+                        promote: Some(0),
+                        sticky: Some(0),
+                        fields: Some(json!({})),
+                        stage_id: Some(LIVE_STAGE_ID),
+                        language: Some("en".to_string()),
+                        log: None,
+                    },
+                    &admin(),
+                )
+                .await
+                .expect("a conference saves")
+                .id;
+            let pool = app.db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                    .bind(format!("/item/{id}"))
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        let query_id = format!("pb_ref_{marker}");
+        let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(json!({
+            "query_id": query_id,
+            "label": format!("Refs {marker}"),
+            "definition": {
+                "base_table": "item",
+                "item_type": "conference",
+                "filters": [{ "exposed": false, "field": "title",
+                              "operator": "contains", "value": marker }],
+                "sorts": [{ "field": "title", "direction": "asc", "nulls": null }],
+                "stage_aware": true,
+            },
+            "display": { "format": "list", "items_per_page": 20,
+                         "spread": { "name": "grid" }, "row": { "lens": "card" } },
+            "plugin": "core"
+        }))
+        .expect("the gather deserializes");
+        app.state
+            .gather()
+            .register_query(query)
+            .await
+            .expect("the gather registers");
+        let state = app.state.clone();
+        let cleanup_id = query_id.clone();
+        common::defer_cleanup(move || async move {
+            let _ = state.gather().delete_query(&cleanup_id).await;
+        });
+        let (_, cookies) =
+            common::user_holding(app, "pb-refs", &["access content", "use page builder"]).await;
+
+        let short = json!({ "type": "RecentShort", "props": { "recent": query_id } });
+        let long = json!({ "type": "RecentLong", "props": { "recent": query_id } });
+        let mut alone = Vec::new();
+        for component in [&short, &long] {
+            let (status, body) = preview(app, &cookies, json!({ "components": [component] })).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let answer: Value = serde_json::from_str(&body).unwrap();
+            alone.push(answer["results"][0].clone());
+        }
+        assert!(
+            alone[0]["html"].as_str().unwrap().contains("2 of 5"),
+            "{}",
+            alone[0]
+        );
+        assert!(
+            alone[1]["html"].as_str().unwrap().contains("4 of 5"),
+            "{}",
+            alone[1]
+        );
+        for result in &alone {
+            assert!(
+                result["stylesheets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.as_str().unwrap().ends_with("spreads/grid.css")),
+                "{result}"
+            );
+        }
+        for (order, expected) in [
+            (vec![&short, &long], vec![&alone[0], &alone[1]]),
+            (vec![&long, &short], vec![&alone[1], &alone[0]]),
+        ] {
+            let (status, body) = preview(app, &cookies, json!({ "components": order })).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let answer: Value = serde_json::from_str(&body).unwrap();
+            let results: Vec<&Value> = answer["results"].as_array().unwrap().iter().collect();
+            assert_eq!(results, expected, "{body}");
+        }
     });
 }

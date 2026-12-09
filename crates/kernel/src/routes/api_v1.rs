@@ -674,7 +674,8 @@ fn parse_preview_page(
 /// `pb-zone-slot` divs, one per zone it holds, for the canvas to mount its
 /// drop zones in; their children are previewed on their own. Each batched
 /// component's references are resolved as they would be were it sent alone,
-/// a reference two components share once.
+/// at most 20 a component as on a page, and each reference (a gather with
+/// its row limit) at most once a request.
 ///
 /// Requires `use page builder`. It takes no CSRF token: it changes nothing,
 /// and CSRF tokens are single use, so checking one would spend the token the
@@ -701,35 +702,34 @@ async fn preview_page_builder_component(
         ))
         .into_response();
     }
-    let mut references = crate::routes::helpers::PageReferences::default();
-    if batch {
-        // Each component as it would be resolved alone; its zones are slots
-        // on the canvas, so their children's references are not wanted.
-        for component in &components {
-            let mut top = component.clone();
-            if let Some(obj) = top.as_object_mut() {
-                obj.remove("zones");
-            }
-            let Some(page) = parse_preview_page(top) else {
-                continue;
-            };
-            crate::routes::helpers::extend_page_references(&state, &viewer, &page, &mut references)
-                .await;
+    // Each component's references as it would have them alone; one cache
+    // for the request, so a reference several hold is resolved once.
+    let mut cache = crate::routes::helpers::ReferenceCache::default();
+    let mut references = Vec::with_capacity(components.len());
+    for component in &components {
+        let mut resolved_from = component.clone();
+        // In a batch the zones are the canvas's slots: their children are
+        // previewed on their own, so their references are not this one's.
+        if batch && let Some(obj) = resolved_from.as_object_mut() {
+            obj.remove("zones");
         }
-    } else if let Some(page) = components.first().cloned().and_then(parse_preview_page) {
-        crate::routes::helpers::extend_page_references(&state, &viewer, &page, &mut references)
-            .await;
+        let resolved = match parse_preview_page(resolved_from) {
+            Some(page) => {
+                crate::routes::helpers::resolve_page_references_cached(
+                    &state, &viewer, &page, &mut cache,
+                )
+                .await
+            }
+            None => crate::routes::helpers::PageReferences::default(),
+        };
+        references.push(resolved);
     }
     let mut results = Vec::with_capacity(components.len());
-    for component in components {
+    for (component, references) in components.into_iter().zip(&references) {
         let page = serde_json::json!({ "root": {}, "content": [component] });
         let errors = state.page_builder_components().validate_page(&page);
         match crate::routes::helpers::render_page_builder_with(
-            &state,
-            &viewer,
-            &page,
-            &references,
-            batch,
+            &state, &viewer, &page, references, batch,
         ) {
             Ok(rendered) => results.push(serde_json::json!({
                 "html": rendered.html,

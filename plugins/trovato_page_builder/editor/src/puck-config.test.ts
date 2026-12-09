@@ -1,10 +1,13 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type React from "react";
-import { describe, expect, it } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
 
 import * as puckConfig from "./puck-config";
 import { buildConfig, ServerPreview, variantClass } from "./puck-config";
+import { PreviewBatcher } from "./preview";
 import type { ComponentDefinition } from "./registry";
 
 // The standard registry exactly as the kernel serves it (the kernel test
@@ -248,5 +251,35 @@ describe("the page settings form, built from the declared root fields", () => {
     });
     expect(fields.footer_cta_content.type).toBe("custom");
     expect(config.root?.defaultProps).toEqual({ title: "", footer_cta_mode: "default" });
+  });
+});
+
+describe("a component the kernel could not draw", () => {
+  const section = standard.find((d) => d.type_name === "SectionWrapper") as ComponentDefinition;
+  const draw = (html: string) => {
+    const batcher = new PreviewBatcher({ url: "/preview", fetchImpl: (async () => new Response("{}")) as typeof fetch });
+    const component = { type: section.type_name, props: {}, zones: { content: [] as never[] } };
+    vi.spyOn(batcher, "cached").mockReturnValue({ html, stylesheets: [], errors: [] });
+    return renderToStaticMarkup(
+      createElement(ServerPreview, {
+        def: section,
+        componentProps: component.props,
+        batcher,
+        zones: ["content"],
+        renderDropZone: () => createElement("div", { className: "children-drop-zone" }, "Child text"),
+      }),
+    );
+  };
+
+  it("shows only its note, not its zones' children, as the page does", () => {
+    const shown = draw('<div class="pb-render-error" role="note">The Section component could not be shown.</div>');
+    expect(shown).toContain("could not be shown");
+    expect(shown).not.toContain("Child text");
+  });
+
+  it("while one that was drawn shows its zones", () => {
+    expect(draw('<section class="pb-section"><div class="pb-zone-slot pb-zone-slot--content"></div></section>')).toContain(
+      "Child text",
+    );
   });
 });

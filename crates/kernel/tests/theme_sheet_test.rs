@@ -295,6 +295,31 @@ fn a_blog_with_no_saved_settings_links_the_stock_defaults_sheet() {
     });
 }
 
+/// The site's sheets keep the exact bytes the head has always had: each
+/// line of `base.html` that prints nothing still leaves its indent and
+/// newline, so a page that draws no component that fails is byte for byte
+/// what it was.
+#[test]
+fn the_site_sheets_keep_the_head_bytes_they_always_had() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let page = get(app, NETWORK_HOST, "/user/login", None).await;
+        assert_eq!(page.status, StatusCode::OK);
+        let hash = linked_sheet(&page.body);
+        let at =
+            page.body.find("/static/css/base.css?v=").unwrap() + "/static/css/base.css?v=".len();
+        let version = &page.body[at..at + page.body[at..].find('"').unwrap()];
+        let expected = format!(
+            "trovato-appicon-180.png\">\n    \n    \
+             <link rel=\"stylesheet\" href=\"/static/css/base.css?v={version}\">\n    \n    \n    \
+             <link rel=\"stylesheet\" href=\"/static/css/theme.css?v={version}\">\n    \n    \n    \n    \n    \
+             <link rel=\"stylesheet\" href=\"/_theme/{hash}.css\">\n"
+        );
+        assert!(page.body.contains(&expected), "{}", page.body);
+    });
+}
+
 /// `base.html` links, after `base.css`, each theme's own sheet along the
 /// `base` chain from the farthest base to the rendering theme, versioned by
 /// content, then the blog's sheet, and adds no inline style or script.

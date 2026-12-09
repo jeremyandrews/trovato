@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { PreviewBatcher } from "./preview";
+import { PreviewBatcher, SupersededPreview } from "./preview";
 
 /** A fetch that answers each batch with one result per component. */
 function fakeFetch() {
@@ -95,5 +95,29 @@ describe("the preview batcher", () => {
     await vi.advanceTimersByTimeAsync(300);
     await retry;
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it("sends only the latest draft of a component typed into without a pause", async () => {
+    const fetch = fakeFetch();
+    const batcher = new PreviewBatcher({ url: "/preview", fetchImpl: fetch as unknown as typeof globalThis.fetch });
+    const drafts: Array<Promise<unknown>> = [];
+    let text = "";
+    for (let i = 0; i < 60; i++) {
+      text += "x";
+      const draft = batcher.request({ type: "TextBlock", props: { id: "TextBlock-1", content: text } });
+      draft.catch(() => undefined);
+      drafts.push(draft);
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    const other = batcher.request({ type: "Hero", props: { id: "Hero-1", title: "Kept" } });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const sent = JSON.parse(String(fetch.mock.calls[0][1].body)).components;
+    expect(sent).toEqual([
+      { type: "TextBlock", props: { id: "TextBlock-1", content: text } },
+      { type: "Hero", props: { id: "Hero-1", title: "Kept" } },
+    ]);
+    await expect(drafts[0]).rejects.toBeInstanceOf(SupersededPreview);
+    expect(((await drafts[59]) as { html: string }).html).toContain(text);
+    expect((await other).html).toContain("Kept");
   });
 });

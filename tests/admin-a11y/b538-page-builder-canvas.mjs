@@ -134,6 +134,8 @@ async function shoot(page, name, { scroll, element } = {}) {
 
 const failures = [];
 const notes = [];
+/** What the walkthrough found wrong besides axe: each fails the run. */
+const problems = [];
 
 async function axe(page, screen) {
   if (!AFTER) return;
@@ -231,6 +233,17 @@ try {
     await page.goto(`/item/${id}`);
     counts.ctaPublished = await colours(page.locator('.pb-cta.pb-bg--dark'));
     counts.textPublishedFont = await colours(page.locator('.pb-text-block h2'));
+    if (AFTER) {
+      // The canvas is the page: the same colours and font, or the run fails.
+      for (const [what, canvasLook, publishedLook] of [
+        ['call to action', counts.ctaCanvas, counts.ctaPublished],
+        ['text block heading', counts.textCanvasFont, counts.textPublishedFont],
+      ]) {
+        if (JSON.stringify(canvasLook) !== JSON.stringify(publishedLook)) {
+          problems.push(`the canvas ${what} looks ${JSON.stringify(canvasLook)}, the page ${JSON.stringify(publishedLook)}`);
+        }
+      }
+    }
     await shoot(page, 'published');
     await axe(page, 'Published Landing page');
   }
@@ -302,9 +315,13 @@ try {
       steps += 1;
     }
     notes.push(`keyboard: ${steps} tabs to the Text drawer item`);
+    if (!(await add.evaluate((el) => el === document.activeElement))) {
+      problems.push('keyboard: Tab never reached the Text drawer item');
+    }
     await tally.press(page, 'Enter');
     const placed = await page.locator('[data-page-builder] [id^="TextBlock-"]').first().waitFor({ timeout: 5000 }).then(() => true, () => false);
     counts.keyboard = `${tally.toString()}; text block placed: ${placed}`;
+    if (!placed) problems.push('keyboard: Enter on the Text drawer item placed no Text block');
     if (placed) {
       // Tab on to the Text block's field.
       const field = page.locator('[data-page-builder] textarea').first();
@@ -314,11 +331,15 @@ try {
         tabs += 1;
       }
       notes.push(`keyboard: ${tabs} tabs from the drawer item to the Markdown field`);
+      if (!(await field.evaluate((el) => el === document.activeElement))) {
+        problems.push('keyboard: Tab never reached the Markdown field');
+      }
       await tally.press(page, 'ControlOrMeta+A');
       await page.keyboard.type(MARKDOWN);
       tally.keys += MARKDOWN.length;
       const rendered = await canvasRoot(page).locator('.pb-text-block table').waitFor({ timeout: 5000 }).then(() => true, () => false);
       counts.keyboard = `${tally.toString()}; rendered in the canvas: ${rendered}`;
+      if (!rendered) problems.push('keyboard: the Markdown table was not rendered in the canvas');
     }
   }
 
@@ -330,6 +351,11 @@ try {
 // The items made, for the caller to delete (`trovato item delete <id>`)
 // and check none is left.
 console.log(JSON.stringify({ stage: STAGE, counts, notes, made }, null, 2));
+if (problems.length) {
+  console.log('Problems:');
+  console.log(problems.join('\n'));
+  process.exitCode = 1;
+}
 if (failures.length) {
   console.log('Violations:');
   console.log(JSON.stringify(failures, null, 2));

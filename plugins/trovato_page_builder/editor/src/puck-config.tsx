@@ -25,10 +25,10 @@ import type { Config } from "@measured/puck";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { addCanvasStylesheet } from "./canvas";
+import { SHEETS_ATTR } from "./canvas";
 import { tr } from "./i18n";
 import { defaultProps, puckFields, type EditorContext } from "./fields";
-import { PreviewBatcher, previewKey, type Preview, type PreviewComponent } from "./preview";
+import { PreviewBatcher, previewKey, SupersededPreview, type Preview, type PreviewComponent } from "./preview";
 import type { ComponentDefinition, FieldDefinition } from "./registry";
 
 // ---------------------------------------------------------------------------
@@ -118,8 +118,9 @@ export function ServerPreview(props: {
         setPreview(p);
         setFailed(false);
       })
-      .catch(() => {
-        if (live) setFailed(true);
+      .catch((e) => {
+        // A newer draft is on its way: not a failure.
+        if (live && !(e instanceof SupersededPreview)) setFailed(true);
       });
     return () => {
       live = false;
@@ -137,7 +138,6 @@ export function ServerPreview(props: {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    for (const href of preview?.stylesheets ?? []) addCanvasStylesheet(el.ownerDocument, href);
     quiet(el);
     const found: Record<string, HTMLElement> = {};
     for (const zone of zones) {
@@ -149,8 +149,14 @@ export function ServerPreview(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [html, zoneList]);
 
+  // A component the kernel could not draw is its placeholder alone, as on
+  // the page, which draws none of its zones' children either.
+  const isPlaceholder = /^\s*<div class="pb-render-error"/.test(html);
+  const sheets = useMemo(() => JSON.stringify(preview?.stylesheets ?? []), [preview]);
+
   return (
-    <div className="pb-server-preview" data-component={def.type_name}>
+    // The frame links the sheets each preview carries (canvas.ts).
+    <div className="pb-server-preview" data-component={def.type_name} {...{ [SHEETS_ATTR]: sheets }}>
       {failed ? <p className="pb-server-preview__note">{tr("Preview unavailable.")}</p> : null}
       {preview && preview.errors.length > 0 ? (
         <ul className="pb-server-preview__errors" role="alert">
@@ -163,7 +169,7 @@ export function ServerPreview(props: {
       ) : null}
       {/* The kernel's sanitized rendering of this component. */}
       <div ref={ref} className="pb-server-preview__html" dangerouslySetInnerHTML={inner} />
-      {renderDropZone
+      {renderDropZone && !isPlaceholder
         ? zones.map((zone) =>
             slots[zone] ? (
               <React.Fragment key={zone}>{createPortal(renderDropZone({ zone }), slots[zone])}</React.Fragment>

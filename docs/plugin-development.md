@@ -2878,8 +2878,9 @@ missing, or it fails the accessibility checks, hides only itself: the rest of
 the page renders. A visitor sees nothing in its place; someone with `use page
 builder` sees `<div class="pb-render-error" role="note">` saying the
 component, by its `label`, could not be shown, in the canvas and on the page
-(`templates/pb/render-error.html`). The failure is logged with the component
-type.
+(`templates/pb/render-error.html`); a component with zones shows none of its
+children then, on either. The failure is logged with the component type and
+the item.
 
 ### Stylesheets
 
@@ -2888,8 +2889,9 @@ kernel serves an enabled plugin's `static/` at `/static/plugins/<plugin>/`,
 and a page links each stylesheet in its `<head>` once, and only if a component
 that declares it is on the page. The standard components' styles,
 `/static/css/page-builder.css`, are linked the same way. The editor's canvas
-is a frame that links the site's own sheets (those the item's page links) and
-each component's stylesheets too, so the canvas matches the page.
+is a frame that links the site's own sheets (those the stock `base.html`
+links for the item's page) and the stylesheets of the components on the
+canvas, in page order, so the canvas matches the page.
 
 Write the CSS against your own classes, and set colours on the component's
 own elements: the theme colours headings and paragraphs, and a heading on a

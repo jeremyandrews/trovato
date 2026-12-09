@@ -5,9 +5,9 @@
  *
  * A `PreviewBatcher` waits 300 ms after the last change, then sends one
  * request holding every component whose props changed (at most 50 a
- * request, the endpoint's limit), and keeps each answer by the JSON of the
- * component's type, props and zone names, so a component that did not
- * change is never asked for again.
+ * request, the endpoint's limit), each in its latest draft only, and keeps
+ * each answer by the JSON of the component's type, props and zone names, so
+ * a component that did not change is never asked for again.
  */
 
 /** The kernel's rendering of one component, and its validation errors. */
@@ -44,6 +44,20 @@ type Pending = {
   reject: (e: unknown) => void;
 };
 
+/** Why a request was dropped: a newer draft of its component replaced it. */
+export class SupersededPreview extends Error {
+  constructor() {
+    super("replaced by a newer draft of the same component");
+    this.name = "SupersededPreview";
+  }
+}
+
+/** The component's own id on the canvas (Puck's `props.id`), if it has one. */
+function componentId(component: PreviewComponent): string | undefined {
+  const id = component.props.id;
+  return typeof id === "string" && id !== "" ? id : undefined;
+}
+
 /** What a cached answer is kept by. */
 export function previewKey(component: PreviewComponent): string {
   return JSON.stringify([component.type, component.props, Object.keys(component.zones ?? {})]);
@@ -76,6 +90,17 @@ export class PreviewBatcher {
     const key = previewKey(component);
     const known = this.asked.get(key);
     if (known) return known;
+    // A newer draft of a component still waiting replaces the older one:
+    // typing sends only what the field holds when the typing pauses.
+    const id = componentId(component);
+    if (id !== undefined) {
+      this.pending = this.pending.filter((p) => {
+        if (componentId(p.component) !== id) return true;
+        this.asked.delete(p.key);
+        p.reject(new SupersededPreview());
+        return false;
+      });
+    }
     const promise = new Promise<Preview>((resolve, reject) => {
       this.pending.push({ key, component, resolve, reject });
     });

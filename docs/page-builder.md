@@ -19,9 +19,13 @@ that links the stylesheets the item's published page links: the shared
 `base.css`, the theme's sheets along its `base` chain (or the stock theme's
 `theme.css`), the blog's compiled sheet, `/static/css/page-builder.css`, and
 each sheet a component or a gather's spread on the page declares. The kernel
-lists the first four with the same function `base.html` links them with
-(`site_stylesheets()`; the widget's `data-canvas-stylesheets` attribute holds
-`canvas_stylesheets()`), so the list cannot drift from the page.
+lists the first four with the same function the stock `base.html` links them
+with (`site_stylesheets()`; the widget's `data-canvas-stylesheets` attribute
+holds `canvas_stylesheets()`), so for a theme that keeps that template the list
+cannot drift from the page. A theme that replaces `base.html` and links sheets
+of its own is not followed: the canvas still links the theme's chain sheets,
+not what its template writes. The components' sheets follow the components on
+the canvas, in page order; one removed takes its sheets with it.
 
 Every component in the canvas, the standard set's and every plugin's, is drawn
 by the kernel through `POST /api/v1/page-builder/preview`, with the page's own

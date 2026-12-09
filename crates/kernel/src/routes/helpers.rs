@@ -1829,7 +1829,11 @@ pub async fn render_page_builder_field(
     let page: PuckPage =
         serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
     let references = resolve_page_references(state, viewer, &page).await;
-    render_page_builder_with(state, viewer, value, &references, false)
+    // Every reference resolved was this page's, in its order: its spreads
+    // are all of them, so the page is not parsed or walked again.
+    let keys: Vec<&crate::content::page_builder::ReferenceKey> =
+        references.spreads.iter().map(|(key, _, _)| key).collect();
+    render_with_spreads(state, viewer, value, &references, false, keys)
 }
 
 /// What a page's references resolved to for one viewer, and what each
@@ -1855,80 +1859,126 @@ pub async fn resolve_page_references(
     page: &crate::content::page_builder::PuckPage,
 ) -> PageReferences {
     let mut out = PageReferences::default();
-    extend_page_references(state, viewer, page, &mut out).await;
+    for key in collect_references_capped(state, page) {
+        let resolution = resolve_reference(state, viewer, &key).await;
+        record(&mut out, key, resolution);
+    }
     out
 }
 
-/// Add `page`'s references, at most `MAX_PAGE_REFERENCES` (20) of them, to
-/// `out`, resolving only those `out` does not hold yet: the preview resolves
-/// each batched component as it would be alone, and a reference two share
-/// once.
-pub async fn extend_page_references(
+/// What one reference resolved to for one viewer: its template value, and
+/// for a gather its spread's stylesheets and modules. `None` when it is
+/// gone or the viewer may not see it.
+type Resolution = Option<(serde_json::Value, Option<(Vec<String>, Vec<String>)>)>;
+
+/// The references one preview request has resolved, each by its whole key
+/// (a gather's row limit included), a miss as well as a hit, so a batch
+/// resolves each reference at most once however many components hold it.
+#[derive(Debug, Default)]
+pub struct ReferenceCache(
+    std::collections::HashMap<crate::content::page_builder::ReferenceKey, Resolution>,
+);
+
+/// Resolve `page`'s references, at most `MAX_PAGE_REFERENCES` (20) of them
+/// as a page does, taking each `cache` already holds from it and adding the
+/// rest: the preview resolves each batched component as it would be alone.
+pub async fn resolve_page_references_cached(
     state: &AppState,
     viewer: &UserContext,
     page: &crate::content::page_builder::PuckPage,
+    cache: &mut ReferenceCache,
+) -> PageReferences {
+    let mut out = PageReferences::default();
+    for key in collect_references_capped(state, page) {
+        let resolution = match cache.0.get(&key) {
+            Some(known) => known.clone(),
+            None => {
+                let resolution = resolve_reference(state, viewer, &key).await;
+                cache.0.insert(key.clone(), resolution.clone());
+                resolution
+            }
+        };
+        record(&mut out, key, resolution);
+    }
+    out
+}
+
+/// `page`'s references, at most `MAX_PAGE_REFERENCES`, in page order.
+fn collect_references_capped(
+    state: &AppState,
+    page: &crate::content::page_builder::PuckPage,
+) -> Vec<crate::content::page_builder::ReferenceKey> {
+    let mut keys =
+        crate::content::page_builder::collect_references(page, state.theme().components());
+    keys.truncate(MAX_PAGE_REFERENCES);
+    keys
+}
+
+/// Add `key`'s resolution to `out`.
+fn record(
     out: &mut PageReferences,
+    key: crate::content::page_builder::ReferenceKey,
+    resolution: Resolution,
 ) {
-    use crate::content::page_builder::collect_references;
+    let Some((value, spread)) = resolution else {
+        return;
+    };
+    out.resolved.insert(&key, value);
+    if let Some((sheets, scripts)) = spread {
+        out.spreads.push((key, sheets, scripts));
+    }
+}
+
+/// Resolve one reference as `viewer` sees it.
+async fn resolve_reference(
+    state: &AppState,
+    viewer: &UserContext,
+    key: &crate::content::page_builder::ReferenceKey,
+) -> Resolution {
     use crate::content::page_builder_components::ReferenceTarget;
 
-    for key in collect_references(page, state.theme().components())
-        .iter()
-        .take(MAX_PAGE_REFERENCES)
-    {
-        if out.resolved.contains(key) {
-            continue;
+    match key.target {
+        ReferenceTarget::Item => {
+            let id = Uuid::parse_str(&key.id).ok()?;
+            let item = state.items().load(id).await.ok()??;
+            if !state
+                .items()
+                .check_access(&item, "view", viewer)
+                .await
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            let language =
+                crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+            let id_string = id.to_string();
+            let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+                state.db(),
+                std::slice::from_ref(&id_string),
+                &[LIVE_STAGE_ID],
+                &language,
+            )
+            .await;
+            let url = urls
+                .get(&id_string)
+                .cloned()
+                .unwrap_or_else(|| format!("/item/{id}"));
+            Some((
+                serde_json::json!({
+                    "id": item.id,
+                    "title": item.title,
+                    "type": item.item_type,
+                    "url": url,
+                }),
+                None,
+            ))
         }
-        match key.target {
-            ReferenceTarget::Item => {
-                let Ok(id) = Uuid::parse_str(&key.id) else {
-                    continue;
-                };
-                let Ok(Some(item)) = state.items().load(id).await else {
-                    continue;
-                };
-                if !state
-                    .items()
-                    .check_access(&item, "view", viewer)
-                    .await
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let language =
-                    crate::i18n::request_language().unwrap_or_else(|| state.default_language());
-                let id_string = id.to_string();
-                let urls = crate::models::UrlAlias::canonical_urls_for_ids(
-                    state.db(),
-                    std::slice::from_ref(&id_string),
-                    &[LIVE_STAGE_ID],
-                    &language,
-                )
-                .await;
-                let url = urls
-                    .get(&id_string)
-                    .cloned()
-                    .unwrap_or_else(|| format!("/item/{id}"));
-                out.resolved.insert(
-                    key,
-                    serde_json::json!({
-                        "id": item.id,
-                        "title": item.title,
-                        "type": item.item_type,
-                        "url": url,
-                    }),
-                );
-            }
-            ReferenceTarget::Gather => {
-                let Some(reference) =
-                    resolve_gather_reference(state, viewer, &key.id, key.limit).await
-                else {
-                    continue;
-                };
-                out.resolved.insert(key, reference.value);
-                out.spreads
-                    .push((key.clone(), reference.stylesheets, reference.scripts));
-            }
+        ReferenceTarget::Gather => {
+            let reference = resolve_gather_reference(state, viewer, &key.id, key.limit).await?;
+            Some((
+                reference.value,
+                Some((reference.stylesheets, reference.scripts)),
+            ))
         }
     }
 }
@@ -1952,12 +2002,30 @@ pub fn render_page_builder_with(
 
     let page: PuckPage =
         serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
+    let keys = collect_references(&page, state.theme().components());
+    render_with_spreads(
+        state,
+        viewer,
+        value,
+        references,
+        canvas,
+        keys.iter().take(MAX_PAGE_REFERENCES).collect(),
+    )
+}
+
+/// [`render_page_builder_with`], linking the spreads of `keys` (the
+/// references `value` holds, in its order).
+fn render_with_spreads(
+    state: &AppState,
+    viewer: &UserContext,
+    value: &serde_json::Value,
+    references: &PageReferences,
+    canvas: bool,
+    keys: Vec<&crate::content::page_builder::ReferenceKey>,
+) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
     let mut spread_stylesheets: Vec<String> = Vec::new();
     let mut spread_scripts: Vec<String> = Vec::new();
-    for key in collect_references(&page, state.theme().components())
-        .iter()
-        .take(MAX_PAGE_REFERENCES)
-    {
+    for key in keys {
         let Some((_, sheets, scripts)) = references.spreads.iter().find(|(k, _, _)| k == key)
         else {
             continue;

@@ -187,12 +187,6 @@ impl ResolvedReferences {
             .insert(ReferenceKey::lookup_key(key.target, &key.id), value);
     }
 
-    /// Whether `key` has been resolved already.
-    pub fn contains(&self, key: &ReferenceKey) -> bool {
-        self.0
-            .contains_key(&ReferenceKey::lookup_key(key.target, &key.id))
-    }
-
     fn get(&self, target: ReferenceTarget, id: &str) -> Option<&serde_json::Value> {
         self.0.get(&ReferenceKey::lookup_key(target, id))
     }
@@ -716,8 +710,8 @@ impl Renderer<'_> {
 
     /// What a component that could not be drawn renders to: nothing for a
     /// viewer who may not compose layouts, and for one who may, the
-    /// `pb/render-error.html` note naming it (a fixed English note if even
-    /// that template cannot be drawn).
+    /// `pb/render-error.html` note naming it (the same words built here,
+    /// translated alike, if even that template cannot be drawn).
     fn placeholder(&self, def: &ComponentDefinition) -> String {
         if !self.may_edit {
             return String::new();
@@ -728,8 +722,11 @@ impl Renderer<'_> {
             .render(RENDER_ERROR_TEMPLATE, &context)
             .unwrap_or_else(|_| {
                 format!(
-                    r#"<div class="pb-render-error" role="note">The {} component could not be shown.</div>"#,
-                    tera::escape_html(&def.label)
+                    r#"<div class="pb-render-error" role="note">{}</div>"#,
+                    crate::i18n::html(
+                        "The {label} component could not be shown.",
+                        &[("label", &def.label)]
+                    )
                 )
             })
     }
@@ -1698,6 +1695,36 @@ type = "text"
             "{:?}",
             nested.stylesheets
         );
+    }
+
+    /// When even the note's template cannot be drawn, the note built in its
+    /// place is translated as the template's words are.
+    #[test]
+    fn the_fallback_note_is_translated() {
+        let registry = broken_registry();
+        let mut tera = broken_tera();
+        tera.add_raw_template(RENDER_ERROR_TEMPLATE, "{{ no_such_value.inner }}")
+            .unwrap();
+        let page: PuckPage =
+            serde_json::from_value(json!({ "content": [ { "type": "Broken", "props": {} } ] }))
+                .unwrap();
+        let html = crate::i18n::scope(crate::i18n::PSEUDO_ACCENTED, || {
+            render_puck_page(
+                &page,
+                &tera,
+                &registry,
+                &ResolvedReferences::default(),
+                true,
+            )
+            .unwrap()
+            .html
+        });
+        assert!(
+            html.starts_with(r#"<div class="pb-render-error" role="note">["#),
+            "{html}"
+        );
+        assert!(html.contains("Broken banner"), "{html}");
+        assert!(!html.contains("could not be shown"), "{html}");
     }
 
     #[test]

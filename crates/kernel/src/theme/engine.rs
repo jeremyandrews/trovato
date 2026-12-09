@@ -774,21 +774,48 @@ fn blog_sheet_url(map: &SharedMap, tenant: uuid::Uuid) -> String {
     format!("/_theme/{sha256}.css")
 }
 
+/// The stylesheets a page drawn in a render scope links before its page
+/// builder sheets, by part, in the order they are linked: see
+/// [`site_stylesheets`].
+#[derive(Debug, Clone, serde::Serialize)]
+struct SiteSheets {
+    /// The shared component sheet, `base.css`.
+    base: String,
+    /// The stock look, `theme.css`, when the stock theme draws the page.
+    theme_css: Option<String>,
+    /// Otherwise each theme's own sheet along its `base` chain, the farthest
+    /// base first.
+    chain: Vec<String>,
+    /// The blog's compiled sheet, outside `/admin`.
+    blog: Option<String>,
+}
+
+impl SiteSheets {
+    /// Every sheet, in the order `base.html` links them.
+    fn into_list(self) -> Vec<String> {
+        let mut out = vec![self.base];
+        out.extend(self.theme_css);
+        out.extend(self.chain);
+        out.extend(self.blog);
+        out
+    }
+}
+
 /// The stylesheets a page drawn in `scope` links before its page builder
-/// sheets, in order: the shared `base.css`; the stock look `theme.css` when
-/// the stock theme draws it, otherwise each theme's own sheet along its
-/// `base` chain; then the blog's compiled sheet, outside `/admin`.
+/// sheets: the shared `base.css`; the stock look `theme.css` when the stock
+/// theme draws it, otherwise each theme's own sheet along its `base` chain;
+/// then the blog's compiled sheet, outside `/admin`.
 ///
-/// `base.html` links exactly this list (`site_stylesheets()`), and the page
-/// builder canvas links it for the blog's front end
-/// (`canvas_stylesheets()`), so the canvas is styled as the page is.
+/// `base.html` links exactly these (`site_stylesheets()`, by part), and the
+/// page builder canvas links them for the blog's front end
+/// (`canvas_stylesheets()`, as one list), so the canvas is styled as the
+/// page is.
 fn site_stylesheets(
     map: &SharedMap,
     chains: &ChainTable,
     scope: Option<RenderScope>,
-) -> Vec<String> {
+) -> SiteSheets {
     let version = crate::update_status::running_version();
-    let mut out = vec![format!("/static/css/base.css?v={version}")];
     let theme = match scope {
         None => super::registry::STOCK.to_string(),
         Some(scope) if scope.admin => read_map(map).admin.clone(),
@@ -798,19 +825,25 @@ fn site_stylesheets(
         Ok(table) => table.get(&theme).cloned(),
         Err(poisoned) => poisoned.into_inner().get(&theme).cloned(),
     };
-    match chain {
+    let (theme_css, chain) = match chain {
         // A theme that is loaded draws the page with its own sheets.
-        Some(chain) => out.extend(chain),
+        Some(chain) => (None, chain),
         // The stock theme, and the stock set drawing for a theme that is
         // not loaded ([`ThemeEngine::tera`]).
-        None => out.push(format!("/static/css/theme.css?v={version}")),
+        None => (
+            Some(format!("/static/css/theme.css?v={version}")),
+            Vec::new(),
+        ),
+    };
+    let blog = scope
+        .filter(|scope| !scope.admin)
+        .map(|scope| blog_sheet_url(map, scope.tenant));
+    SiteSheets {
+        base: format!("/static/css/base.css?v={version}"),
+        theme_css,
+        chain,
+        blog,
     }
-    if let Some(scope) = scope
-        && !scope.admin
-    {
-        out.push(blog_sheet_url(map, scope.tenant));
-    }
-    out
 }
 
 /// A theme's static files, each relative path with the content hash of the
@@ -1124,31 +1157,28 @@ impl ThemeEngine {
     /// Register `site_stylesheets()` and `canvas_stylesheets()` on `tera`.
     ///
     /// `site_stylesheets()`: the sheets `base.html` links for the current
-    /// render ([`site_stylesheets`]). `canvas_stylesheets()`: the sheets the
+    /// render, by part (`base`, `theme_css`, `chain`, `blog`:
+    /// [`site_stylesheets`]). `canvas_stylesheets()`: the sheets the
     /// page builder canvas links, those a front end page of the current
     /// render's blog links before its components' own, the standard
     /// components' sheet last, whatever page (an `/admin` form) renders it.
     fn register_site_stylesheets(tera: &mut Tera, map: SharedMap, chains: ChainTable) {
-        let to_value = |sheets: Vec<String>| {
-            tera::Value::Array(sheets.into_iter().map(tera::Value::String).collect())
-        };
         let (site_map, site_chains) = (map.clone(), chains.clone());
         tera.register_function(
             "site_stylesheets",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                Ok(to_value(site_stylesheets(
-                    &site_map,
-                    &site_chains,
-                    current_render_scope(),
-                )))
+                let sheets = site_stylesheets(&site_map, &site_chains, current_render_scope());
+                serde_json::to_value(sheets).map_err(|e| tera::Error::msg(e.to_string()))
             },
         );
         tera.register_function(
             "canvas_stylesheets",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                let mut sheets = site_stylesheets(&map, &chains, current_blog_scope());
+                let mut sheets = site_stylesheets(&map, &chains, current_blog_scope()).into_list();
                 sheets.push(crate::content::page_builder::STANDARD_STYLESHEET.to_string());
-                Ok(to_value(sheets))
+                Ok(tera::Value::Array(
+                    sheets.into_iter().map(tera::Value::String).collect(),
+                ))
             },
         );
     }
