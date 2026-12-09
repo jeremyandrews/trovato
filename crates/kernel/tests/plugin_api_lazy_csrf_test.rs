@@ -215,10 +215,14 @@ fn a_bearer_request_mints_nothing_and_gets_an_empty_token() {
                 .await
                 .ok();
         });
-        let (_, raw) =
-            trovato_kernel::models::api_token::ApiToken::create(&app.db, user, "lazy", None)
-                .await
-                .expect("mint api token");
+        let (_, raw) = trovato_kernel::models::api_token::ApiToken::create(
+            &app.db,
+            user,
+            "lazy",
+            &trovato_kernel::auth_scope::TokenGrant::full(),
+        )
+        .await
+        .expect("mint api token");
 
         let response = app
             .request(
