@@ -207,7 +207,7 @@ impl ServerHandler for TrovatoMcpServer {
         request: InitializeRequestParams,
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
-        self.revalidate_session().await?;
+        self.principal().await?;
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
