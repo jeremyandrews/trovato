@@ -6,6 +6,7 @@
 {% block page_actions %}
 {{ list::add_link(url="#add-field-form", label=t(s="Add field")) }}
 <a href="/admin/structure/types/{{ content_type.machine_name }}/search" class="button button--secondary">{{ t(s="Search config") }}</a>
+<a href="/admin/structure/types/{{ content_type.machine_name }}/access" class="button button--secondary">{{ t(s="Field access") }}</a>
 <a href="/admin/structure/types/{{ content_type.machine_name }}/edit" class="button button--secondary">{{ t(s="Edit content type") }}</a>
 {% endblock page_actions %}
 

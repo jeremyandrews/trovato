@@ -135,6 +135,9 @@ pub fn field_definition_problem(field: &FieldDefinition) -> Option<String> {
             "a DateTime field holds a single value: its number of values must be 1.".to_string(),
         );
     }
+    if let Err(problem) = crate::content::field_limits::FieldLimits::check(&field.settings) {
+        return Some(problem.to_string());
+    }
     crate::content::constraints::definition_problem(field)
 }
 
