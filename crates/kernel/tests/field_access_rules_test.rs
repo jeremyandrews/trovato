@@ -330,6 +330,10 @@ fn a_limited_change_is_refused_without_the_grant_and_applied_with_it() {
             save_budget(app, &fx, &fx.c, "changed-by-c").await,
             StatusCode::FORBIDDEN
         );
+        // C's edit form took the content lock (when that plugin is on); C is done.
+        if let Some(locks) = app.state.content_lock() {
+            locks.break_lock("item", &fx.item.to_string()).await.ok();
+        }
         assert_eq!(
             save_budget(app, &fx, &fx.l, "changed-by-l").await,
             StatusCode::OK
