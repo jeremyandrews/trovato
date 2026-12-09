@@ -420,6 +420,16 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
         snapshots[0][0][0]["comment_mode"], "hidden",
         "the page takes no comments"
     );
+    let body = snapshots[0][0][0]["fields"]["body"]["value"]
+        .as_str()
+        .unwrap();
+    let html = trovato_kernel::content::FilterPipeline::full_html().process(body);
+    for id in ["featured-sites", "get-a-site"] {
+        assert!(
+            html.contains(&format!("id=\"{id}\"")),
+            "{id} lost in {html}"
+        );
+    }
     assert_eq!(
         snapshots[0], snapshots[1],
         "the second import changed a row"
