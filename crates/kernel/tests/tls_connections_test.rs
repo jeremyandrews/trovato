@@ -385,7 +385,11 @@ async fn assert_negotiates(
     for path in paths {
         let (port, group) = group_stand_in(*path == "postgres", groups.to_vec());
         connect(path, port).await;
-        assert_eq!(group.await.unwrap(), Some(expected), "{path}");
+        let seen = tokio::time::timeout(Duration::from_secs(15), group)
+            .await
+            .unwrap_or_else(|_| panic!("{path} never connected"))
+            .unwrap();
+        assert_eq!(seen, Some(expected), "{path}");
     }
 }
 

@@ -7,7 +7,9 @@
 //!
 //! Key exchange order: the X25519MLKEM768 hybrid first, then P-384, then X25519
 //! and P-256 last. No group is removed, so a managed endpoint that offers only
-//! classical groups still connects.
+//! classical groups still connects. `sqlx` ignores the process default and builds its
+//! own `aws-lc-rs` provider with rustls' default order, so Postgres offers the
+//! hybrid first (the `prefer-post-quantum` feature) but P-256 before P-384.
 
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};

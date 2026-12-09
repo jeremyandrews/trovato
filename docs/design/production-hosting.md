@@ -1056,7 +1056,7 @@ direct dependency:
 
 | Crate | Feature | Why this one |
 |---|---|---|
-| `sqlx` 0.9 | `tls-rustls-ring-webpki` | rustls on `aws-lc-rs` with the webpki roots (section 19); not native TLS (OpenSSL at run time). `sslmode=verify-full` with `sslrootcert` checks the RDS certificate against the region's bundle. |
+| `sqlx` 0.9 | `tls-rustls-aws-lc-rs` | rustls on `aws-lc-rs` with the webpki roots (section 19; sqlx builds its own provider with rustls' default group order, so Postgres offers the hybrid first but P-256 before P-384); not native TLS (OpenSSL at run time). `sslmode=verify-full` with `sslrootcert` checks the RDS certificate against the region's bundle. |
 | `redis` 0.27 | `tokio-rustls-comp` | `rediss://` for the cache, rate limits and locks. |
 | `fred` 10 | `enable-rustls` | `rediss://` for sessions (`tower-sessions`), on `aws-lc-rs`. |
 
@@ -1111,9 +1111,14 @@ prints `Negotiated TLS1.3 group:` for what that endpoint accepts; for Redis use
 check is `tls_connections_test`, which reads the group from the server side of a
 stand in for each client path.
 
-The `redis` 0.27 crate still enables `rustls/ring` in its own manifest, so
-`ring` stays compiled in beside `aws-lc-rs`; it is never the process default,
-and the provider chosen above is what `redis` connects with.
+`sqlx` is the one exception to the order: it builds its own `aws-lc-rs` provider
+with rustls' default order (hybrid, X25519, P-256, P-384), so Postgres offers
+the hybrid first but prefers P-256 to P-384 until `sqlx` takes the process
+default.
+
+`ring` stays compiled in because `redis` 0.27 and `jsonwebtoken` 9 enable it in
+their own manifests; it is never the process default, and the provider chosen
+above is what `redis` connects with.
 
 ## Monthly cost
 
@@ -1178,7 +1183,7 @@ argument is worth rechecking then.
   beyond a one-hour role limited to deploying images.
 - (Part 2) New trust: the External Secrets Operator (chart 2.15.0, pinned)
   and its controller role, which can only assume the per-site
-  `trovato-secrets-*` roles (decision 6); and rustls with `ring` for the
+  `trovato-secrets-*` roles (decision 6); and rustls with `aws-lc-rs` for the
   database and Redis connections (decision 18). The database URL verifies
   the server's certificate and host name; nothing connects in plain text.
 - (Part 2) What a compromised site's pod can reach: its own bucket prefix,

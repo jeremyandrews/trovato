@@ -241,9 +241,11 @@ clap = { version = "4", features = ["derive"] }
 image = "0.25"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 jsonwebtoken = "9"
-# No native-tls: every outbound connection is rustls on aws-lc-rs, with the system
-# trust roots native-tls used. The provider comes from the kernel `tls` module.
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2", "system-proxy", "rustls-tls-native-roots-no-provider"] }
+# No native-tls: outbound connections are rustls with the system trust roots
+# native-tls used, on the provider the kernel `tls` module installs (aws-lc-rs).
+# This feature also lets a process that installed none, a unit test, fall back to
+# ring rather than panic; `ring` is in the tree through `redis` in any case.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2", "system-proxy", "rustls-tls-native-roots"] }
 # S3 compatible object storage for uploads (BG16, docs/design/production-hosting.md).
 # TLS comes from reqwest 0.13 with rustls, which the kernel also enables for OTLP
 # export.
