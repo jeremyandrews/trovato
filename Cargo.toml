@@ -39,6 +39,7 @@ members = [
     "plugins/trovato_mail_postmark",
     "plugins/trovato_geo_nominatim",
     "plugins/test_geo_caller",
+    "plugins/test_doc_convert",
     "plugins/test_geo_provider",
     # Edge caching CDN purge (B303): one tap_cache_purge plugin per CDN. The
     # plain HTTP POST plugin and the Cloudflare-specific one.

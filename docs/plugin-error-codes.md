@@ -169,6 +169,20 @@ Returned by the `trovato:kernel/group-api` host functions (B298c).
 | -113 | `ERR_GROUP_CONFLICT` | The join policy or the membership's state does not allow it: a closed group, a request already waiting, an invitation that expired, nothing to answer | Re read the membership and offer the action that fits |
 | -114 | `ERR_GROUP_LIMIT` | The group is at its `max_members` | Tell the user the group is full |
 
+## Document Conversion Errors
+
+Returned by `host::convert_file` (`trovato:kernel/doc-convert` `convert-file`, B297c). The WIT contract names each by a short code.
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -120 | `ERR_DOC_NOT_FOUND` (`not-found`) | No such file, the id is not a uuid, or its bytes are gone from storage | Check the id |
+| -121 | `ERR_DOC_TOO_LARGE` (`too-large`) | Over the site's `max_input_bytes` or `max_pages`, a ZIP bomb, or a result larger than the output buffer | Ask for a smaller document |
+| -122 | `ERR_DOC_NEEDS_OCR` (`needs-ocr`) | A PDF with no text layer; not a failure of the file | Offer OCR elsewhere, or keep the file as it is |
+| -123 | `ERR_DOC_MALFORMED` (`malformed`) | Not a valid document of its kind, or the converter failed on it | Tell the user the file is damaged |
+| -124 | `ERR_DOC_UNSUPPORTED` (`unsupported`) | A file type the converter does not handle | Convert only DOCX, ODT, PDF and plain text |
+| -125 | `ERR_DOC_TIMED_OUT` (`timed-out`) | The conversion passed the site's `time_limit_secs` and was abandoned | Try a smaller document |
+| -126 | `ERR_DOC_DENIED` (`denied`) | The acting user may not view the file, or a background call from a plugin without `item_background` | Check access, or declare `item_background` |
+
 ## User Directory Errors
 
 Returned by `host::load_users`, `host::find_user_by_name` and

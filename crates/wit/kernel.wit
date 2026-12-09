@@ -519,6 +519,32 @@ interface query {
     run: func(definition-json: string, options-json: string) -> result<string, string>;
 }
 
+/// Document conversion: turn a stored file (DOCX, ODT, PDF or plain text) into
+/// Markdown.
+///
+/// `convert-file` takes a `file_managed` id and `options-json`, `{max_pages?,
+/// max_input_bytes?, save_images?}`, every key optional (a limit can only be
+/// made tighter than the site's `doc_convert` setting). It returns
+/// `{markdown, images: [file ids], report: {pages, words, warnings}}`: each
+/// image the document carries is saved as a permanent file of the source
+/// file's owner and the Markdown points at its public URL. The source file is
+/// never changed. The conversion runs under a time limit (`time_limit_secs`,
+/// default 60) and a panic in a parser is an error, not a crash.
+///
+/// The error is a short code: `not-found`, `too-large`, `needs-ocr` (a PDF
+/// without a text layer), `malformed`, `unsupported`, `timed-out` or `denied`.
+/// Through the core ABI each is a negative code, `-120` (`not-found`) to `-126`
+/// (`denied`) in that order, and the SDK names them in `host_errors`.
+///
+/// In a request the acting user must be able to view the file. From cron or
+/// the queue worker the plugin must also declare `item_background`, else
+/// `denied`.
+///
+/// Added by B297c: a new interface; no existing signature changed.
+interface doc-convert {
+    convert-file: func(file-id: string, options-json: string) -> result<string, string>;
+}
+
 /// Owned vocabularies: vocabularies that belong to an owner the plugin
 /// declares under `[[vocabulary_owners]]` in its manifest (a group, a club).
 /// `create-owned` takes `{owner_type, owner_id, id, label, description?,
@@ -659,6 +685,7 @@ world plugin {
     import timer;
     import group-api;
     import geo;
+    import doc-convert;
 
     // --- Tap export naming convention (PF-3 / D-1, sub-decision 1) ----------
     // Host *import* fields above are kebab-case and match these WIT identifiers

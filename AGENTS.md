@@ -125,6 +125,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `cache-api`: `get`, `invalidate-tag`, `set`
   - `crypto-api`: `constant-time-eq`, `hmac-sha256`, `random-bytes`, `sha256`, `sign-jwt-es256`
   - `db`: `batch`, `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `update`, `upsert`
+  - `doc-convert`: `convert-file`
   - `geo`: `geocode`
   - `group-api`: `add-relationship`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`
   - `http`: `http-close`, `http-open`, `http-read`, `request`
@@ -155,4 +156,5 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `ERR_VOCABULARY_OWNER_UNDECLARED = -90`, `ERR_VOCABULARY_INVALID = -91`, `ERR_VOCABULARY_EXISTS = -92`, `ERR_TIMER_INVALID = -95`, `ERR_TIMER_PAYLOAD_TOO_LARGE = -96`, `ERR_TIMER_REPEAT_TOO_SHORT = -97`, `ERR_TIMER_LIMIT = -98`
   - `ERR_SDK_SERIALIZE = -100`, `ERR_SDK_UTF8 = -101`, `ERR_SDK_DESERIALIZE = -102`, `ERR_SDK_OUTPUT_BUFFER_EXCEEDED = -103`
   - `ERR_GROUP_INVALID = -110`, `ERR_GROUP_NOT_FOUND = -111`, `ERR_GROUP_DENIED = -112`, `ERR_GROUP_CONFLICT = -113`, `ERR_GROUP_LIMIT = -114`
+  - `ERR_DOC_NOT_FOUND = -120`, `ERR_DOC_TOO_LARGE = -121`, `ERR_DOC_NEEDS_OCR = -122`, `ERR_DOC_MALFORMED = -123`, `ERR_DOC_UNSUPPORTED = -124`, `ERR_DOC_TIMED_OUT = -125`, `ERR_DOC_DENIED = -126`
 <!-- END GENERATED: agent facts -->

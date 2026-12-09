@@ -6194,6 +6194,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_doc_convert"
+version = "0.107.0"
+dependencies = [
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_e2e_bystander"
 version = "0.107.0"
 dependencies = [

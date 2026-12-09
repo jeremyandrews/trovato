@@ -356,6 +356,11 @@ pub struct RequestServices {
     pub(crate) geo_service:
         Arc<std::sync::OnceLock<std::sync::Weak<crate::services::geo::GeoService>>>,
 
+    /// The document conversion service, for the `doc-convert` host interface
+    /// (B297c). `Weak` and late-bound for the reason [`Self::item_service`] is.
+    pub(crate) doc_convert_service:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::services::doc_convert::DocConvertService>>>,
+
     /// The site's rate limiter, for the per-plugin `mail` bucket.
     ///
     /// Carried on **every** dispatch path rather than only the request one,
@@ -400,6 +405,7 @@ impl RequestServices {
             gather_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
+            doc_convert_service: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -427,6 +433,7 @@ impl RequestServices {
             gather_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
+            doc_convert_service: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -498,6 +505,23 @@ impl RequestServices {
     /// Late-bind the geocoding service the `geo` host interface runs with.
     pub fn set_geo_service(&self, geo: &Arc<crate::services::geo::GeoService>) {
         let _ = self.geo_service.set(Arc::downgrade(geo));
+    }
+
+    /// Late-bind the conversion service the `doc-convert` host interface runs with.
+    pub fn set_doc_convert_service(
+        &self,
+        service: &Arc<crate::services::doc_convert::DocConvertService>,
+    ) {
+        let _ = self.doc_convert_service.set(Arc::downgrade(service));
+    }
+
+    /// The conversion service, if one was bound and is still alive.
+    pub fn doc_convert_service(
+        &self,
+    ) -> Option<Arc<crate::services::doc_convert::DocConvertService>> {
+        self.doc_convert_service
+            .get()
+            .and_then(std::sync::Weak::upgrade)
     }
 
     /// The geocoding service, if one was bound and is still alive.
