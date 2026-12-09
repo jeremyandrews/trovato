@@ -457,3 +457,54 @@ fn an_imported_item_gets_its_utc_and_a_bad_zone_is_refused_with_its_line() {
         assert!(format!("{error:#}").contains("Nowhere/Land"));
     });
 }
+
+/// A projected column carries the whole value, so a table can draw the
+/// time in its own zone; unwrapped to its `value`, it would lose the zone.
+#[test]
+fn a_gather_row_projects_the_whole_value_with_its_zone_and_instant() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        create(
+            app,
+            &item_type,
+            "Projected",
+            json!({"field_when": {"value": "2026-12-01T22:00", "zone": "America/New_York"}}),
+        )
+        .await
+        .expect("create");
+        let definition = QueryDefinition {
+            base_table: "item".to_string(),
+            item_type: Some(item_type.clone()),
+            fields: vec![trovato_kernel::gather::QueryField {
+                field_name: "fields.field_when".to_string(),
+                table_alias: None,
+                label: Some("When".to_string()),
+            }],
+            stage_aware: true,
+            ..Default::default()
+        };
+        let ctx = QueryContext {
+            viewer: Some(admin()),
+            ..Default::default()
+        };
+        let result = app
+            .state
+            .gather()
+            .execute_definition(
+                &definition,
+                &display(),
+                1,
+                HashMap::new(),
+                LIVE_STAGE_ID,
+                &ctx,
+            )
+            .await
+            .expect("gather executes");
+        assert_eq!(
+            result.items[0]["When"],
+            json!({"value": "2026-12-01T22:00", "zone": "America/New_York",
+                   "utc": "2026-12-02T03:00:00Z"})
+        );
+    });
+}

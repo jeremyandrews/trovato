@@ -1819,19 +1819,29 @@ impl GatherQueryBuilder {
     /// are deliberately unaffected — this gather's language overlay is a
     /// display concern, not a filtering/sorting one.
     fn select_jsonb_extract_expr(&self, table: &str, path: &str) -> SimpleExpr {
-        let Some(mut base_sql) = self.jsonb_path_sql(table, path) else {
+        // A DateTime is projected whole (`value`, `zone` and `utc`), not
+        // unwrapped to its local text: the zone and the instant are what a
+        // row's reader needs to draw it.
+        let whole = |t: &str| {
+            (self.field_kinds.get(path) == Some(&FieldKind::Instant)
+                && is_safe_identifier(t)
+                && is_safe_identifier(path))
+            .then(|| format!("{t}.fields->'{path}'"))
+        };
+        let path_sql = |t: &str| whole(t).or_else(|| self.jsonb_path_sql(t, path));
+        let Some(mut base_sql) = path_sql(table) else {
             return Self::cust_or_null(None);
         };
         // A stage's pending revision's value (B441), where it has one.
         if self.pending_applies_to(table)
-            && let Some(pending_sql) = self.jsonb_path_sql("_sr", path)
+            && let Some(pending_sql) = path_sql("_sr")
         {
             base_sql = format!(
                 "CASE WHEN \"_sr\".\"item_id\" IS NOT NULL THEN {pending_sql} ELSE {base_sql} END"
             );
         }
         if self.translation_applies_to(table)
-            && let Some(tr_sql) = self.jsonb_path_sql("_tr", path)
+            && let Some(tr_sql) = path_sql("_tr")
         {
             return Self::cust_or_null(Some(Self::coalesce_overlay(&tr_sql, &base_sql)));
         }
