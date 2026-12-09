@@ -1666,8 +1666,8 @@ pub struct ApiRequest {
     /// `tap_api` is one call with no way to ask the kernel for one. The kernel
     /// hands over a stand in here: write it into the page verbatim (escaping is
     /// fine, hashing or splitting is not) and the kernel replaces it with a real
-    /// token when the page is served; a page that never writes it opens no
-    /// session. Put it in a hidden `_token` input and the POST is accepted
+    /// token when the page is served; a page that never writes it mints no
+    /// token. Put it in a hidden `_token` input and the POST is accepted
     /// without any JavaScript:
     ///
     /// ```ignore

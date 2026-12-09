@@ -688,7 +688,7 @@ fn stand_in_token() -> String {
 }
 
 /// Replace the stand in `request` carried with one real token, minted only if
-/// the plugin's body holds it. A header or a redirect location is left alone,
+/// the plugin's body or title holds it. A header or a redirect location is left alone,
 /// because a token never belongs in a URL or a cacheable header.
 async fn substitute_csrf_token(session: &Session, request: &ApiRequest, parsed: &mut ApiResponse) {
     let stand_in = &request.csrf_token;
@@ -707,9 +707,25 @@ async fn substitute_csrf_token(session: &Session, request: &ApiRequest, parsed: 
         tracing::debug!("a plugin put its CSRF token in a header or location; left as is");
     }
     // A redirect's body is never served.
-    if parsed.location.is_none() && parsed.body.contains(stand_in.as_str()) {
-        let token = crate::form::csrf::generate_csrf_token(session).await;
-        parsed.body = parsed.body.replace(stand_in.as_str(), &token);
+    if parsed.location.is_some() {
+        return;
+    }
+    let hits = |text: &str| -> Vec<usize> {
+        text.match_indices(stand_in.as_str())
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let (in_body, in_title) = (hits(&parsed.body), hits(&parsed.title));
+    if in_body.is_empty() && in_title.is_empty() {
+        return;
+    }
+    // Token and stand in are the same length, so each hit is overwritten where
+    // it lies and the body is not copied.
+    let token = crate::form::csrf::generate_csrf_token(session).await;
+    for (text, at) in [(&mut parsed.body, in_body), (&mut parsed.title, in_title)] {
+        for i in at {
+            text.replace_range(i..i + stand_in.len(), &token);
+        }
     }
 }
 

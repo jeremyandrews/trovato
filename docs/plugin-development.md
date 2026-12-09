@@ -1947,7 +1947,7 @@ WASM boundary.
 `request.csrf_token` is a stand in, not yet a token. Write it into the page
 verbatim (escaping is fine, hashing or splitting is not); when the page is
 served the kernel replaces it with one real, single use token, and only then
-opens the session. A page that never writes it creates no session. A stand in
+opens the session. A page that never writes it mints no token. A stand in
 in a response header or a redirect location is left as is.
 
 **A file in the form is different.** When the request's `Content-Type` is
@@ -2135,7 +2135,8 @@ response ignores `content-disposition`. `cache-control` is kept only on a
 response no visitor's session or credentials went into: when the request
 carries the session cookie or an `Authorization` header, or the response sets
 a cookie, the kernel serves `private, no-store` instead. A page that renders
-no form opens no session and sets no cookie, so its `cache-control` survives.
+no form and sets no status message opens no session and sets no cookie, so its
+`cache-control` survives.
 
 A response may redirect. `ApiResponse::redirect(location)` answers 303, and
 `redirect_with_status(location, status)` takes 301, 302, 303, 307 or 308. A

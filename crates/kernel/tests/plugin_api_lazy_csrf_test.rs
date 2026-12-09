@@ -94,8 +94,8 @@ async fn post(app: &TestApp, path: &str, cookies: &str, body: String) -> (Status
     (response.status(), text_body(response).await)
 }
 
-/// Post `token` to the fixture's plain form and say whether it was accepted.
-async fn token_accepted(app: &TestApp, cookies: &str, token: &str) -> bool {
+/// Post `token` to the fixture's plain form and return the status.
+async fn post_token(app: &TestApp, cookies: &str, token: &str) -> StatusCode {
     let (status, _) = post(
         app,
         "/tpa/form",
@@ -103,13 +103,13 @@ async fn token_accepted(app: &TestApp, cookies: &str, token: &str) -> bool {
         format!("_token={token}&message=x"),
     )
     .await;
-    status == StatusCode::OK
+    status
 }
 
 #[test]
 fn a_page_with_no_form_creates_no_session_and_stays_publicly_cacheable() {
     common::run_test(async {
-        let response = get(app(), "/tpa/public", "").await;
+        let response = get(app(), "/tpa/download", "").await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::SET_COOKIE).is_none());
         assert_eq!(
@@ -129,8 +129,12 @@ fn a_form_page_gets_a_real_single_use_token() {
         let token =
             between(&text_body(response).await, r#"name="_token" value=""#, "\"").to_string();
 
-        assert!(token_accepted(app, &cookies, &token).await);
-        assert!(!token_accepted(app, &cookies, &token).await, "single use");
+        assert_eq!(post_token(app, &cookies, &token).await, StatusCode::OK);
+        assert_eq!(
+            post_token(app, &cookies, &token).await,
+            StatusCode::FORBIDDEN,
+            "single use"
+        );
     });
 }
 
@@ -148,8 +152,25 @@ fn every_occurrence_is_replaced_by_one_token_and_the_stand_in_never_reaches_the_
         let first = between(&body, "first=[", "]");
         assert_eq!(first, between(&body, "second=[", "]"));
         assert_eq!(first.len(), stand_in.len());
-        assert!(token_accepted(app, &cookies, first).await);
-        assert!(!token_accepted(app, &cookies, &stand_in).await);
+        assert_eq!(post_token(app, &cookies, first).await, StatusCode::OK);
+        assert_eq!(
+            post_token(app, &cookies, &stand_in).await,
+            StatusCode::FORBIDDEN
+        );
+    });
+}
+
+#[test]
+fn a_stand_in_in_a_themed_title_is_replaced() {
+    common::run_test(async {
+        let app = app();
+        let response = get(app, "/tpa/stand-in?themed=1", "").await;
+        let cookies = common::extract_cookies(&response);
+        let stand_in = header_of(response.headers(), "etag").unwrap().to_string();
+        let html = text_body(response).await;
+
+        assert!(!html.contains(&stand_in), "{html}");
+        assert!(!cookies.is_empty(), "the title took a token");
     });
 }
 
@@ -171,7 +192,10 @@ fn a_failed_form_post_shows_the_form_again_with_a_fresh_valid_token() {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{html}");
-        assert!(token_accepted(app, &cookies, between(&html, "data-token=\"", "\"")).await);
+        assert_eq!(
+            post_token(app, &cookies, between(&html, "data-token=\"", "\"")).await,
+            StatusCode::OK
+        );
     });
 }
 
@@ -233,6 +257,6 @@ fn a_signed_in_user_posts_a_form_page_end_to_end() {
 
         let html = text_body(get(app, "/tpa/form", &cookies).await).await;
         let token = between(&html, r#"name="_token" value=""#, "\"");
-        assert!(token_accepted(app, &cookies, token).await);
+        assert_eq!(post_token(app, &cookies, token).await, StatusCode::OK);
     });
 }

@@ -474,7 +474,12 @@ fn a_route_without_headers_is_served_as_before() {
             .collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names, PRE_B489_HEADER_NAMES, "{:?}", response.headers());
+        assert_eq!(
+            names,
+            EXPECTED_NOTES_HEADER_NAMES,
+            "{:?}",
+            response.headers()
+        );
         assert_eq!(
             header_of(response.headers(), "content-type"),
             Some("application/json")
@@ -483,10 +488,9 @@ fn a_route_without_headers_is_served_as_before() {
     });
 }
 
-/// The header names `main` served on an anonymous `GET /tpa/notes` before
-/// this change. A page with no form opens no
-/// session since B549, so the cookie and the `no-store` it forced are gone.
-const PRE_B489_HEADER_NAMES: &[&str] = &[
+/// The header names served on an anonymous `GET /tpa/notes`. A page with no
+/// form opens no session, so there is no cookie and no `no-store`.
+const EXPECTED_NOTES_HEADER_NAMES: &[&str] = &[
     "content-length",
     "content-security-policy",
     "content-type",
