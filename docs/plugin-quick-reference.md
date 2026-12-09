@@ -1,4 +1,5 @@
 # Trovato Plugin Quick Reference
+| **Slots** | `tap_slot_file_scan` | `FileScanRequest {v, sha256, size, content_type, filename, bytes? (base64)}` | `FileScanResponse`: `clean`, `infected {signature}`, `error {message}`. Called only on a plugin the operator chose (`SLOT_FILE_SCAN`); manifest `[slots] provides = ["file.scan"]` and `[slots.input] "file.scan" = "bytes"` or `"hash"` (default `hash`: no bytes). Must not declare `db` or `mail`. See [design/slots.md](design/slots.md) |
 
 A condensed reference for Trovato plugin development. The step-by-step guide is
 [plugin-development.md](plugin-development.md).

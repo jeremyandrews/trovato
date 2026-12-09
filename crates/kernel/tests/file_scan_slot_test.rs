@@ -101,7 +101,6 @@ fn policy(on_error: ScanOnError, oversize: ScanOversize, max_bytes: u64) -> File
 
 /// A site whose `file.scan` slot is `setting`, with the scripted providers enabled.
 async fn site(setting: &'static str, scan: FileScanConfig) -> TestApp {
-    take_turn().await;
     let shared = shared_app().await;
     for name in [BYTES, HASH, "test_plugin_api"] {
         enable(&shared.db, name).await;
@@ -295,6 +294,7 @@ fn assert_refusal(status: StatusCode, body: &Value, path: &str) {
 #[test]
 fn a_clean_file_is_stored_and_its_verdict_recorded() {
     run_test(async {
+        take_turn().await;
         let app = site("plugin:test_file_scan", default_scan()).await;
         set_var(&app.db, BYTES, "verdict", "eicar").await;
         let name = unique("b321a-clean", "txt");
@@ -352,6 +352,7 @@ fn with_the_builtin_provider_nothing_changes() {
 #[test]
 fn an_infected_file_is_refused_on_the_upload_route() {
     run_test(async {
+        take_turn().await;
         let app = site("plugin:test_file_scan", default_scan()).await;
         set_var(&app.db, BYTES, "verdict", "eicar").await;
         let name = unique("b321a-upload", "txt");
@@ -383,6 +384,7 @@ fn an_infected_file_is_refused_on_the_upload_route() {
 #[test]
 fn an_infected_file_is_refused_by_the_block_editor_upload() {
     run_test(async {
+        take_turn().await;
         let app = site("plugin:test_file_scan", default_scan()).await;
         app.ensure_plugin_enabled("trovato_block_editor").await;
         // An image cannot carry the string through the metadata stripper, so
@@ -424,6 +426,7 @@ fn an_infected_file_is_refused_by_the_block_editor_upload() {
 #[test]
 fn an_infected_file_is_refused_by_a_plugin_multipart_route() {
     run_test(async {
+        take_turn().await;
         let app = site("plugin:test_file_scan", default_scan()).await;
         app.ensure_plugin_enabled("test_plugin_api").await;
         set_var(&app.db, BYTES, "verdict", "eicar").await;
@@ -448,6 +451,7 @@ fn an_infected_file_is_refused_by_a_plugin_multipart_route() {
 #[test]
 fn an_infected_file_is_refused_by_config_import() {
     run_test(async {
+        take_turn().await;
         let app = site("plugin:test_file_scan", default_scan()).await;
         set_var(&app.db, BYTES, "verdict", "eicar").await;
         let name = unique("b321a-config", "txt");
@@ -484,6 +488,7 @@ fn an_infected_file_is_refused_by_config_import() {
 #[test]
 fn trovato_import_refuses_an_infected_record_and_carries_on() {
     run_test(async {
+        take_turn().await;
         let app = site("plugin:test_file_scan", default_scan()).await;
         set_var(&app.db, BYTES, "verdict", "eicar").await;
         let owner = Uuid::nil();
@@ -542,6 +547,7 @@ async fn upload(app: &TestApp, name: &str, data: &[u8]) -> Result<(), String> {
 #[test]
 fn one_infected_answer_refuses_whatever_the_other_provider_says() {
     run_test(async {
+        take_turn().await;
         let app = site(
             "plugin:test_file_scan,plugin:test_file_scan_hash",
             default_scan(),
@@ -568,6 +574,7 @@ fn one_infected_answer_refuses_whatever_the_other_provider_says() {
 #[test]
 fn a_hash_provider_never_receives_bytes() {
     run_test(async {
+        take_turn().await;
         let app = site(
             "plugin:test_file_scan,plugin:test_file_scan_hash",
             default_scan(),
@@ -591,8 +598,9 @@ fn a_hash_provider_never_receives_bytes() {
 #[test]
 fn a_provider_error_follows_the_error_policy() {
     run_test(async {
+        take_turn().await;
+        let strict = site("plugin:test_file_scan", default_scan()).await;
         for verdict in ["error", "trap", "junk"] {
-            let strict = site("plugin:test_file_scan", default_scan()).await;
             set_var(&strict.db, BYTES, "verdict", verdict).await;
             let name = unique("b321a-error", "txt");
             let err = upload(&strict, &name, b"text")
@@ -600,7 +608,6 @@ fn a_provider_error_follows_the_error_policy() {
                 .expect_err("strict by default: an error refuses");
             assert!(err.contains("could not be scanned"), "{verdict}: {err}");
             nothing_stored(&strict, &name).await;
-            drop(strict);
         }
     });
 }
@@ -608,6 +615,7 @@ fn a_provider_error_follows_the_error_policy() {
 #[test]
 fn a_provider_error_is_accepted_when_the_operator_says_so() {
     run_test(async {
+        take_turn().await;
         let app = site(
             "plugin:test_file_scan",
             policy(ScanOnError::Accept, ScanOversize::Refuse, 5 * 1024 * 1024),
@@ -634,6 +642,7 @@ fn a_provider_error_is_accepted_when_the_operator_says_so() {
 #[test]
 fn an_oversize_file_follows_the_oversize_policy() {
     run_test(async {
+        take_turn().await;
         let big = vec![b'a'; 2000];
         // Refuse (the default): the provider is never asked.
         let app = site(

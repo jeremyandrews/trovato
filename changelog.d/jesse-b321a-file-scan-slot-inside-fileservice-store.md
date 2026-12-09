@@ -1,0 +1,3 @@
+Every stored file now passes through the new `file.scan` provider slot (`SLOT_FILE_SCAN`, `builtin` by default) after metadata stripping and before the write: any `infected` answer refuses it on every upload path, config import and `trovato import`.
+A scanner error refuses the file unless `FILE_SCAN_ON_ERROR=accept`, and a file over `FILE_SCAN_MAX_BYTES` (5 MiB, at most 6,242,304) is refused unless `FILE_SCAN_OVERSIZE=hash_only` asks only providers that need the hash.
+A provider declares `[slots.input] "file.scan" = "bytes"` or `"hash"`; a refused upload is a `file.upload_refused` security audit event, and `file_managed` records `scan_verdict` and `scan_provider`.
