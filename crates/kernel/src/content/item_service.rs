@@ -4459,18 +4459,19 @@ impl ItemService {
             .await
     }
 
-    /// The fields of `item_type` whose `operation` is limited, read from the
-    /// loaded definition: no lookup is counted and none leaves memory.
-    fn limits_of(&self, item_type: &str, operation: &str) -> Vec<String> {
+    /// The fields of `item_type` whose `operation` is limited; `None` when the
+    /// type could not be read, which the caller treats as every field limited.
+    async fn limits_of(&self, item_type: &str, operation: &str) -> Option<Vec<String>> {
         let Some(types) = self.inner.content_types.get() else {
-            return Vec::new();
+            return Some(Vec::new());
         };
-        types
-            .limited_fields(item_type)
-            .into_iter()
-            .filter(|(_, limits)| limits.limits(operation))
-            .map(|(name, _)| name)
-            .collect()
+        match types.limited_fields(item_type, operation).await {
+            Ok(fields) => Some(fields),
+            Err(e) => {
+                warn!(error = %e, item_type, "content type unreadable; limited fields denied");
+                None
+            }
+        }
     }
 
     /// Whether any plugin answers `tap_field_access`. Without one every field
@@ -4680,7 +4681,11 @@ impl ItemService {
         // cache or plugin: a limited field the viewer holds no grant for is
         // denied whatever a plugin would say, and a plugin may still deny the
         // rest.
-        let limited = self.limits_of(item_type, operation);
+        let limits = if user.is_background() {
+            Some(Vec::new())
+        } else {
+            self.limits_of(item_type, operation).await
+        };
 
         // Split into cache hits (resolved now) and misses (need a dispatch).
         // Read before the dispatch, the epoch of the plugins each blog runs
@@ -4695,8 +4700,8 @@ impl ItemService {
         );
         let mut missing: Vec<String> = Vec::new();
         for name in field_names {
-            if !user.is_background()
-                && limited.contains(name)
+            if limits.as_ref().is_none_or(|limited| limited.contains(name))
+                && !user.is_background()
                 && !user.has_permission(&crate::content::field_limits::permission(
                     operation, item_type, name,
                 ))

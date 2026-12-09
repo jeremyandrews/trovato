@@ -83,6 +83,13 @@ async function shots(browser, name, url, setup) {
 }
 
 async function main() {
+  // The cleanup below deletes these roles and grants by name, so it runs only
+  // on a site that holds none of them: a run never removes what it did not add.
+  const taken = psql(`SELECT (SELECT count(*) FROM roles WHERE name IN ('tour guide','editor')) + (SELECT count(*) FROM role_permissions WHERE permission LIKE '% field blog %')`);
+  if (taken !== '0') {
+    console.error('The roles "editor" and "tour guide" or blog field grants already exist; refusing to run.');
+    process.exit(1);
+  }
   const savedType = psql(`SELECT settings::text FROM item_type WHERE type='blog'`);
   const browser = await chromium.launch();
   try {

@@ -334,7 +334,7 @@ A field operation is either open or limited:
 - **Open** is the default: anyone who can see the item can see the field, and anyone who can change the item can change it. Tick "Anyone who can see the item" to leave a row open. A ticked "Anyone" wins over any role ticked in the same row.
 - **Limited** means only the roles ticked in that row, and administrators, who always can. Untick "Anyone" and tick the roles. A row with no role ticked is for administrators alone.
 
-A role that may change a field must also be able to see it, so a save that ticks "change" for a role without "see" is refused with an error on that row.
+A role that may change a field must also be able to see it, so a save that ticks "change" for a role without "see" is refused with an error on that row. Changing a field cannot be left open to anyone while seeing it is limited, for the same reason. An editor who is not an administrator can choose roles only for the access they hold themselves; other rows are refused.
 
 A limit is stored with the field, so it travels with the content type when the site's configuration is exported. Who passes it is a permission on each role, `view field <type> <field>` or `edit field <type> <field>`. Those permissions appear on the permission grid under "Field access", only for fields that are limited, and a role's grants export with the role. Deleting a field, or a content type, takes its permissions from every role.
 

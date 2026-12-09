@@ -1740,6 +1740,41 @@ impl GatherService {
             Some(rc) => Self::check_term_category_filter(&resolved_definition, rc)?,
             None => None,
         };
+        // A viewer who may not see a field must not steer a listing by it: an
+        // exposed filter or a sort on that field would show its values in
+        // which rows match and in what order (B531).
+        if record_ctx.is_none()
+            && !plain_rows
+            && let (Some(items), Some(item_type)) = (
+                self.item_access.get(),
+                resolved_definition.item_type.clone(),
+            )
+        {
+            let named = |field: &str| field.strip_prefix("fields.").map(str::to_string);
+            let asked: Vec<String> = resolved_definition
+                .filters
+                .iter()
+                .filter(|f| f.exposed)
+                .filter_map(|f| named(&f.field))
+                .chain(
+                    resolved_definition
+                        .sorts
+                        .iter()
+                        .filter_map(|s| named(&s.field)),
+                )
+                .collect();
+            if !asked.is_empty() {
+                let decisions = items
+                    .field_access_decisions(&viewer, &item_type, &asked, "view")
+                    .await;
+                let denied =
+                    |field: &str| named(field).is_some_and(|n| decisions.get(&n) == Some(&false));
+                resolved_definition
+                    .filters
+                    .retain(|f| !(f.exposed && denied(&f.field)));
+                resolved_definition.sorts.retain(|s| !denied(&s.field));
+            }
+        }
         // An owned vocabulary's terms are not for a viewer who may not read it
         // (B189): no rows and no total, the same answer as a missing one.
         if let Some(category) = &term_category

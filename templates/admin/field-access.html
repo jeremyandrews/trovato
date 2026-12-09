@@ -21,7 +21,7 @@
     attribute, and the form holds only the button, as on the permission grid. -#}
 <div class="admin-card field-access">
     <div class="table-scroll" role="region" aria-labelledby="field-access-caption" tabindex="0">
-        <table class="table field-access__table">
+        <table class="table table--stack field-access__table">
             <caption id="field-access-caption">{{ t(s="Who can see and change each field of {type}", type=content_type.label) }}</caption>
             <thead>
                 <tr>
@@ -36,16 +36,20 @@
                 {% for row in rows %}
                 <tr>
                     <th scope="row"><span id="row-{{ row.key }}">{{ row.label }}</span>: {{ t(s=row.verb) }}</th>
+                    {% set_global anyone_bad = false %}
+                    {% for e in errors %}{% if e.field == row.anyone_id %}{% set_global anyone_bad = true %}{% set_global anyone_msg = e %}{% endif %}{% endfor %}
                     <td>
-                        <input type="checkbox" form="{{ form_id }}" id="{{ row.anyone_id }}" name="{{ row.anyone_name }}" value="1"{% if row.anyone %} checked{% endif %}>
+                        <input type="checkbox" form="{{ form_id }}" id="{{ row.anyone_id }}" name="{{ row.anyone_name }}" value="1"{% if row.anyone %} checked{% endif %}{% if anyone_bad %} aria-invalid="true" aria-describedby="{{ row.anyone_id }}-error"{% endif %}>
                         <label class="visually-hidden" for="{{ row.anyone_id }}">{{ t(s="Anyone who can see the item: {action} {field}", action=t(s=row.verb), field=row.label) }}</label>
+                        {% if anyone_bad %}<p class="form-item__error" id="{{ row.anyone_id }}-error"><span class="visually-hidden">{{ t(s="Error:") }}</span> {{ t_message(m=anyone_msg) }}</p>{% endif %}
                     </td>
                     {% for cell in row.cells %}
-                    {% set bad = false %}
-                    {% for e in errors %}{% if e.field == cell.id %}{% set_global bad = true %}{% endif %}{% endfor %}
+                    {% set_global bad = false %}
+                    {% for e in errors %}{% if e.field == cell.id %}{% set_global bad = true %}{% set_global bad_msg = e %}{% endif %}{% endfor %}
                     <td>
-                        <input type="checkbox" form="{{ form_id }}" id="{{ cell.id }}" name="{{ cell.name }}" value="1" data-disabled-by="{{ row.anyone_id }}"{% if cell.checked %} checked{% endif %}{% if bad %} aria-invalid="true"{% endif %}>
+                        <input type="checkbox" form="{{ form_id }}" id="{{ cell.id }}" name="{{ cell.name }}" value="1" data-disabled-by="{{ row.anyone_id }}"{% if cell.checked %} checked{% endif %}{% if bad %} aria-invalid="true" aria-describedby="{{ cell.id }}-error"{% endif %}>
                         <label class="visually-hidden" for="{{ cell.id }}">{{ t(s="{role}: {action} {field}", role=cell.role, action=t(s=row.verb), field=row.label) }}</label>
+                        {% if bad %}<p class="form-item__error" id="{{ cell.id }}-error"><span class="visually-hidden">{{ t(s="Error:") }}</span> {{ t_message(m=bad_msg) }}</p>{% endif %}
                     </td>
                     {% endfor %}
                 </tr>

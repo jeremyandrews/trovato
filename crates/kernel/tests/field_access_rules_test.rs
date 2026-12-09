@@ -304,11 +304,19 @@ fn a_limited_field_reaches_only_the_viewers_with_the_grant_on_every_read_path() 
                 assert_eq!(tool.contains(&fx.private), sees, "{who} MCP private_note");
             }
 
-            // Site search: a word only `private_note` holds finds nothing.
-            let (_, found) = get(app, "/search?q=lanternword", v).await;
+            // Site search: a word only `private_note` holds finds nothing,
+            // while a word in the open `public_note` finds the item, so the
+            // empty answer is not an error page.
+            let (status, found) = get(app, "/search?q=lanternword", v).await;
+            assert_eq!(status, StatusCode::OK, "{who} /search");
             assert!(
                 !found.contains(&fx.marker),
                 "{who} /search hit on a limited field"
+            );
+            let (_, control) = get(app, &format!("/search?q={}", fx.public), v).await;
+            assert!(
+                control.contains(&fx.marker),
+                "{who} /search finds the item by an open field"
             );
         }
         assert!(
@@ -344,5 +352,81 @@ fn a_limited_change_is_refused_without_the_grant_and_applied_with_it() {
             .await
             .unwrap();
         assert_eq!(stored["budget"], "changed-by-l");
+    });
+}
+
+#[test]
+fn an_exposed_filter_on_a_limited_field_steers_nothing_without_the_grant() {
+    run_test(async {
+        use std::collections::HashMap;
+        use trovato_kernel::gather::{
+            DisplayFormat, FilterOperator, FilterValue, PagerConfig, PagerStyle, QueryContext,
+            QueryDefinition, QueryDisplay, QueryFilter,
+        };
+        let app = app();
+        let fx = Fixture::new(app).await;
+        let filter = |field: &str, exposed, value: &str| QueryFilter {
+            table_alias: None,
+            field: field.to_string(),
+            operator: FilterOperator::Equals,
+            value: FilterValue::String(value.to_string()),
+            exposed,
+            exposed_label: None,
+            widget: Default::default(),
+        };
+        let definition = QueryDefinition {
+            base_table: "item".to_string(),
+            item_type: Some(fx.type_name.clone()),
+            filters: vec![
+                filter("fields.private_note", true, ""),
+                filter("title", false, &format!("{} day", fx.marker)),
+            ],
+            stage_aware: true,
+            ..Default::default()
+        };
+        let display = QueryDisplay {
+            format: DisplayFormat::Table,
+            items_per_page: Some(10),
+            pager: PagerConfig {
+                enabled: true,
+                style: PagerStyle::Full,
+                show_count: true,
+                zero_based: false,
+            },
+            empty_text: None,
+            header: None,
+            footer: None,
+            canonical_url: None,
+            routes: Vec::new(),
+            feed: None,
+            layout: Default::default(),
+        };
+        let wrong = HashMap::from([(
+            "fields.private_note".to_string(),
+            FilterValue::String("matches nothing".to_string()),
+        )]);
+        let mut found = Vec::new();
+        for grant in [false, true] {
+            let mut perms = vec!["access content".to_string()];
+            if grant {
+                perms.push(permission("view", &fx.type_name, "private_note"));
+            }
+            let viewer = UserContext::authenticated(Uuid::now_v7(), perms);
+            let ctx = QueryContext {
+                current_user_id: Some(viewer.id),
+                viewer: Some(viewer),
+                ..Default::default()
+            };
+            let result = app
+                .state
+                .gather()
+                .execute_definition(&definition, &display, 1, wrong.clone(), LIVE_STAGE_ID, &ctx)
+                .await
+                .expect("gather executes");
+            found.push(result.total);
+        }
+        // Without the grant the filter is ignored (the item is listed whatever
+        // was typed); with it the filter applies and matches nothing.
+        assert_eq!(found, vec![1, 0]);
     });
 }

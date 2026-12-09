@@ -744,26 +744,28 @@ impl ContentTypeRegistry {
             .unwrap_or_default()
     }
 
-    /// The limited fields of a type and their limits, read from the loaded
+    /// The fields of a type whose `operation` is limited, read from the loaded
     /// definition without counting a cache lookup: the field access decision
     /// asks on every read, and a page must not gain a lookup for it (B531).
-    pub fn limited_fields(
-        &self,
-        type_name: &str,
-    ) -> Vec<(String, crate::content::field_limits::FieldLimits)> {
-        let Some(def) = self.inner.types.get(type_name) else {
-            return Vec::new();
+    /// A type evicted from the cache is loaded again, never read as open; an
+    /// error loading it is the caller's to treat as closed.
+    pub async fn limited_fields(&self, type_name: &str, operation: &str) -> Result<Vec<String>> {
+        let def = match self.inner.types.get(type_name) {
+            Some(def) => def,
+            None => match self.get_or_load(type_name).await? {
+                Some(def) => def,
+                None => return Ok(Vec::new()),
+            },
         };
-        def.fields
-            .iter()
-            .map(|f| {
-                (
-                    f.field_name.clone(),
-                    crate::content::field_limits::FieldLimits::from_settings(&f.settings),
-                )
+        Ok(def
+            .fields
+            .into_iter()
+            .filter(|f| {
+                crate::content::field_limits::FieldLimits::from_settings(&f.settings)
+                    .limits(operation)
             })
-            .filter(|(_, limits)| !limits.is_open())
-            .collect()
+            .map(|f| f.field_name)
+            .collect())
     }
 
     /// Get a content type by machine name with DB fallback on cache miss.

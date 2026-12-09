@@ -162,6 +162,20 @@ fn problems(
         ) else {
             continue;
         };
+        // Open change on a field only some roles see would let a role change
+        // what it cannot see.
+        if edit.anyone && !view.anyone {
+            errors.push(FieldError::on(
+                &box_id(&anyone_name(&field.field_name, "edit")),
+                crate::i18n::UiMessage::new(
+                    "Anyone who can see the item may change {field}, but only some roles can \
+                     see it. Limit who may change it, or let anyone see it.",
+                )
+                .arg("field", field.label.clone())
+                .error(),
+            ));
+            continue;
+        }
         if view.anyone || edit.anyone {
             continue;
         }
@@ -401,7 +415,40 @@ async fn save(
     let fields = &content_type.fields;
     let before = stored_choices(&type_name, fields, &roles);
     let choices = posted_choices(&posted, fields, &roles, &before);
-    let errors = problems(fields, &roles, &choices);
+    let editor = super::helpers::user_context_for(&state, &user).await;
+    let mut errors = problems(fields, &roles, &choices);
+    // A delegated editor may give only the access they hold themselves, so a
+    // row they cannot grant is refused, not saved with the roles ignored.
+    if !user.is_admin {
+        for field in fields {
+            for op in OPERATIONS {
+                let key = (field.field_name.clone(), op);
+                let (Some(choice), Some(stored)) = (choices.get(&key), before.get(&key)) else {
+                    continue;
+                };
+                let permission = field_limits::permission(op, &type_name, &field.field_name);
+                if choice.anyone
+                    || editor.can(&permission)
+                    || (!stored.anyone && stored.roles == choice.roles)
+                {
+                    continue;
+                }
+                errors.push(FieldError::on(
+                    &box_id(&anyone_name(&field.field_name, op)),
+                    crate::i18n::UiMessage::new(
+                        "You cannot choose who may {verb} {field}, because you do not have that \
+                         access yourself.",
+                    )
+                    .arg(
+                        "verb",
+                        if op == "view" { "see" } else { "change" }.to_string(),
+                    )
+                    .arg("field", field.label.clone())
+                    .error(),
+                ));
+            }
+        }
+    }
     if !errors.is_empty() {
         return render(
             &state,
@@ -416,6 +463,37 @@ async fn save(
             },
         )
         .await;
+    }
+
+    // The grants of every limited row come first: a field is limited only once
+    // the roles that may pass the limit hold their grants, and a failure
+    // leaves the limits as they were. An open row's grants are left alone.
+    let mut grants_failed = false;
+    for ((field, op), choice) in &choices {
+        if choice.anyone {
+            continue;
+        }
+        let permission = field_limits::permission(op, &type_name, field);
+        for role in &roles {
+            let want = choice.roles.contains(&role.id);
+            let held = role.held.contains(&permission);
+            let result = if want && !held {
+                state.roles().add_permission(role.id, &permission).await
+            } else if !want && held {
+                state.roles().remove_permission(role.id, &permission).await
+            } else {
+                Ok(())
+            };
+            if let Err(e) = result {
+                tracing::error!(error = %e, role_id = %role.id, "failed to change a field grant");
+                grants_failed = true;
+            }
+        }
+    }
+    if grants_failed {
+        return render_server_error(
+            "Some of the roles could not be changed. Nothing was limited. Open the page again to see what was saved.",
+        );
     }
 
     // The limits, one write for the type.
@@ -436,10 +514,6 @@ async fn save(
             )
         })
         .collect();
-    let view_changed = fields.iter().any(|f| {
-        let key = (f.field_name.clone(), "view");
-        before.get(&key).map(|c| c.anyone) != choices.get(&key).map(|c| c.anyone)
-    });
     if let Err(e) = state
         .content_types()
         .set_field_limits(&type_name, &limits)
@@ -449,53 +523,22 @@ async fn save(
         return render_server_error("The field access could not be saved.");
     }
 
-    // The grants of every limited row, within what the editor holds. An open
-    // row's grants are left as they are.
-    let editor = super::helpers::user_context_for(&state, &user).await;
-    let mut grants_failed = false;
-    for ((field, op), choice) in &choices {
-        if choice.anyone {
-            continue;
-        }
-        let permission = field_limits::permission(op, &type_name, field);
-        if !(user.is_admin || editor.can(&permission)) {
-            continue;
-        }
-        for role in &roles {
-            let want = choice.roles.contains(&role.id);
-            let held = role.held.contains(&permission);
-            let result = if want && !held {
-                state.roles().add_permission(role.id, &permission).await
-            } else if !want && held {
-                state.roles().remove_permission(role.id, &permission).await
-            } else {
-                Ok(())
-            };
-            if let Err(e) = result {
-                tracing::error!(error = %e, role_id = %role.id, "failed to change a field grant");
-                grants_failed = true;
-            }
-        }
-    }
-
     // A decision cached under the old limits goes now, on every server.
     state.items().flush_field_access_cache();
     crate::cache::generation::bump(crate::cache::generation::CacheKind::FieldAccess);
-    if grants_failed {
+
+    // The search vector leaves out a field limited to see. A type with any such
+    // field is rebuilt on every save, so a rebuild that failed once is repaired
+    // by saving again.
+    let touches_view = limits.iter().any(|(_, l)| l.view)
+        || fields
+            .iter()
+            .any(|f| FieldLimits::from_settings(&f.settings).view);
+    if touches_view && let Err(e) = state.search().reindex_bundle(&type_name).await {
+        tracing::error!(error = %e, content_type = %type_name, "failed to reindex after field limits");
         return render_server_error(
-            "Some of the roles could not be changed. Open the page again to see what was saved.",
+            "The limits were saved, but the search index could not be rebuilt. Save again to retry.",
         );
-    }
-    if view_changed {
-        // The search vector leaves out a field limited to see.
-        if let Err(e) = state.search().reindex_bundle(&type_name).await {
-            tracing::error!(error = %e, content_type = %type_name, "failed to reindex after field limits");
-        }
-        if let Err(e) =
-            crate::search::index_queue::enqueue_type(state.db(), &type_name, "type_settings").await
-        {
-            tracing::error!(error = %e, content_type = %type_name, "failed to queue the type for the search index");
-        }
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     tracing::info!(log_type = "config", user_id = %user.id, content_type = %type_name, "field access changed");
