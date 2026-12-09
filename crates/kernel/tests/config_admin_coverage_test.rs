@@ -401,10 +401,20 @@ fn ai_crawler_and_robots_txt_custom_keys_round_trip_through_the_site_form() {
 fn every_stock_plugin_declaring_settings_has_a_working_screen() {
     run_test(async {
         let root = project_root();
+        // The plugin runtime holds only plugins enabled when the app boots, so
+        // the declaring ones are found first and enabled for the boot.
+        let discovered = PluginRuntime::discover_plugins(&[root.join("plugins")]).await;
+        let declaring: Vec<String> = discovered
+            .iter()
+            .filter(|(_, (info, _))| info.config.declares_settings())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let boot = declaring.clone();
         let handle = common::shared_runtime_handle();
         let app = std::thread::spawn(move || {
             handle.block_on(async {
-                TestApp::with_config(|config| {
+                let names: Vec<&str> = boot.iter().map(String::as_str).collect();
+                common::boot_with_plugins_enabled(&names, |config| {
                     config.templates_dirs = vec![root.join("templates")];
                     config.plugins_dirs = vec![root.join("plugins")];
                 })
@@ -413,20 +423,13 @@ fn every_stock_plugin_declaring_settings_has_a_working_screen() {
         })
         .join()
         .expect("settings coverage app init thread panicked");
-
-        let discovered = PluginRuntime::discover_plugins(app.state.plugins_dirs()).await;
-        let declaring: Vec<&String> = discovered
-            .iter()
-            .filter(|(_, (info, _))| info.config.declares_settings())
-            .map(|(name, _)| name)
-            .collect();
         assert!(
             !declaring.is_empty(),
             "at least trovato_captcha must declare a setting"
         );
 
         let cookies = admin_cookies(&app).await;
-        for name in declaring {
+        for name in &declaring {
             app.ensure_plugin_enabled(name).await;
             let path = format!("/admin/plugins/{name}/settings");
 
