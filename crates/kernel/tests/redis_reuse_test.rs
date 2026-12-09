@@ -15,8 +15,16 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test, shared_app, test_ip_for, username};
-use trovato_kernel::cache::generation::{CacheKind, bump, current};
+use trovato_kernel::cache::generation::{CacheKind, current};
+use trovato_kernel::models::CreateItem;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::redis_conn::BoundedRedis;
+use trovato_kernel::tap::UserContext;
+use uuid::Uuid;
+
+/// The tests of this file share one Redis server counter and one connection;
+/// they take turns so none sees another's reconnect as its own.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Redis's count of connections accepted since it started.
 async fn connections_received() -> u64 {
@@ -50,28 +58,69 @@ async fn get(app: &TestApp, path: &str, cookies: &str, who: &str) -> StatusCode 
     status
 }
 
-/// The page the tests read: the front page, which lists items and so reads the
-/// caches an item page does. Not a conference item page: other targets in the
-/// shared bundle create and remove content types, which made that page a 404
-/// in a rerun on the same database.
-async fn an_item_path(_app: &TestApp) -> String {
-    "/".to_string()
+/// A published item of a type this test owns: its type and the path of its
+/// page. Both are removed when the test ends.
+async fn an_item(app: &TestApp) -> (String, String) {
+    let item_type = format!("tp11_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+         VALUES ($1, 'Redis reuse test', 'Fixture type', true, 'Title', 'core', '{}'::jsonb)",
+    )
+    .bind(&item_type)
+    .execute(&app.db)
+    .await
+    .expect("seed the item type");
+    app.cleanup_content_type_on_exit(&item_type);
+    let id = app
+        .state
+        .items()
+        .create(
+            CreateItem {
+                item_type: item_type.clone(),
+                title: "Redis reuse item".to_string(),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(serde_json::json!({})),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: Some("redis reuse test".to_string()),
+            },
+            &UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]),
+        )
+        .await
+        .expect("create the item")
+        .id;
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    (item_type, format!("/item/{id}"))
 }
 
 /// Serving requests opens no Redis connection per request: the delta is a small
-/// constant (the shared connection, and the one this test's own probe opens),
-/// where it used to be hundreds.
+/// constant, where it grows with the request count on the code that opened one
+/// per command (21 for these 70 requests, measured).
+///
+/// The counter is the server's, so a test binary running at the same moment
+/// against the same Redis could add to it; the slack covers a couple of those,
+/// and 21 is far outside it.
 #[test]
 fn page_views_open_no_redis_connection_of_their_own() {
     run_test(async {
+        let _turn = TURN.lock().await;
         let app = shared_app().await;
-        let item = an_item_path(app).await;
+        let (_, item) = an_item(app).await;
         let name = username("tp11-reuse");
         let cookies = app
             .create_and_login_admin(&name, "test-password-123", &format!("{name}@example.com"))
             .await;
         // Warm everything lazily opened once: the shared connection, caches.
-        get(app, &item, "", &name).await;
+        assert_eq!(get(app, &item, "", &name).await, StatusCode::OK);
         get(app, "/admin/content", &cookies, &name).await;
 
         let before = connections_received().await;
@@ -84,12 +133,8 @@ fn page_views_open_no_redis_connection_of_their_own() {
                 StatusCode::OK
             );
         }
-        let after = connections_received().await;
-        // The probe's own connection is one (measured: 1 here, 21 on the code before the
-        // shared connection, from 70 requests); the rest is slack for other
-        // tests' servers sharing this Redis; never proportional to the 70
-        // requests (each used to open several).
-        let opened = after - before;
+        // The probe's own connection is one of the delta.
+        let opened = connections_received().await - before;
         eprintln!("redis connections opened by 70 requests: {opened}");
         assert!(
             opened <= 3,
@@ -98,48 +143,77 @@ fn page_views_open_no_redis_connection_of_their_own() {
     });
 }
 
-/// Under concurrent page requests every bump reaches Redis: the counter rises by
-/// exactly the number of bumps, and none is left owed.
+/// Under concurrent page requests every save's generation bump reaches Redis:
+/// the counter rises by exactly the number of saves. A lens configuration save
+/// is the save: it bumps `Lenses`, which nothing else in this target does.
 #[test]
-fn every_bump_reaches_redis_under_load() {
+fn every_save_bump_reaches_redis_under_load() {
     run_test(async {
+        let _turn = TURN.lock().await;
         let app = shared_app().await;
-        let item = an_item_path(app).await;
-        // No other test bumps lenses.
-        let kind = CacheKind::Lenses;
-        let before = current(app.state.redis(), kind).await.unwrap_or(0);
-        const BUMPS: i64 = 200;
-        let pages = async {
-            let mut set = tokio::task::JoinSet::new();
-            for i in 0..100 {
-                let item = item.clone();
-                let app: &'static TestApp = app;
-                set.spawn(
-                    async move { get(app, &item, "", &format!("tp11-load-{}", i % 5)).await },
-                );
+        let (item_type, item) = an_item(app).await;
+        let pool = app.db.clone();
+        let cleanup_type = item_type.clone();
+        common::defer_cleanup(move || async move {
+            let _ = trovato_kernel::display::store::delete(&pool, &cleanup_type, "full").await;
+        });
+        // Warm the connection and let any bump owed by setup land.
+        assert_eq!(get(app, &item, "", "tp11-load").await, StatusCode::OK);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let before = current(app.state.redis(), CacheKind::Lenses)
+            .await
+            .unwrap_or(0);
+        const SAVES: i64 = 60;
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..100 {
+            let item = item.clone();
+            let app: &'static TestApp = app;
+            set.spawn(async move { get(app, &item, "", &format!("tp11-load-{}", i % 5)).await });
+        }
+        for _ in 0..SAVES {
+            let pool = app.db.clone();
+            let item_type = item_type.clone();
+            set.spawn(async move {
+                let saved = trovato_kernel::display::store::save(
+                    &pool,
+                    &item_type,
+                    "full",
+                    &trovato_kernel::display::lens::LensConfig::default(),
+                    &[],
+                )
+                .await
+                .expect("save the lens configuration");
+                assert!(saved.is_ok(), "{saved:?}");
+                StatusCode::OK
+            });
+        }
+        while let Some(done) = set.join_next().await {
+            assert_eq!(done.expect("a task panicked"), StatusCode::OK);
+        }
+        // The bumps run detached; wait for them to land, up to a bound.
+        let mut counted = 0;
+        for _ in 0..100 {
+            counted = current(app.state.redis(), CacheKind::Lenses)
+                .await
+                .unwrap_or(0)
+                - before;
+            if counted >= SAVES {
+                break;
             }
-            while set.join_next().await.is_some() {}
-        };
-        let bumps = async {
-            for _ in 0..BUMPS {
-                bump(kind);
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::join!(pages, bumps);
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let after = current(app.state.redis(), kind).await.unwrap_or(0);
-        assert_eq!(after - before, BUMPS, "bumps were lost");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(counted, SAVES, "saves' bumps were lost");
     });
 }
 
-/// Killing the server's connections does not need a restart: the next commands
-/// work again.
+/// Killing the server's connection does not need a restart: the next request
+/// is served, and the cache works again through the application's own layer.
 #[test]
 fn the_connection_is_replaced_after_redis_drops_it() {
     run_test(async {
+        let _turn = TURN.lock().await;
         let app = shared_app().await;
-        let item = an_item_path(app).await;
+        let (_, item) = an_item(app).await;
         assert_eq!(get(app, &item, "", "tp11-kill").await, StatusCode::OK);
         let mut admin = redis::Client::open(trovato_test_utils::env::redis_url())
             .unwrap()
@@ -161,38 +235,18 @@ fn the_connection_is_replaced_after_redis_drops_it() {
             .await
             .unwrap();
         assert_eq!(killed, 1);
-        // The first command may find the dead connection and fail; the ones
-        // after it must work.
-        let mut ok = false;
-        for _ in 0..5 {
-            let ping = async {
-                let mut conn = app.state.redis().bounded_connection().await?;
-                redis::cmd("PING").query_async::<String>(&mut conn).await
-            }
-            .await;
-            if ping.is_ok() {
-                ok = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-        assert!(ok, "the shared connection was not replaced");
-        let key = format!("tp11:recover:{}", uuid::Uuid::new_v4());
-        let mut conn = app.state.redis().bounded_connection().await.unwrap();
-        let _: () = redis::cmd("SET")
-            .arg(&key)
-            .arg("1")
-            .arg("EX")
-            .arg(60)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        let back: Option<String> = redis::cmd("GET")
-            .arg(&key)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(back.as_deref(), Some("1"));
+        // Straight away: no probe of Redis first.
         assert_eq!(get(app, &item, "", "tp11-kill").await, StatusCode::OK);
+        // The one command that finds the dead socket may fail, and starts the
+        // reconnect; every command after it must work, with no retry.
+        let key = format!("tp11:recover:{}", Uuid::new_v4());
+        let _ = app.state.cache().get(&key).await;
+        app.state.cache().set(&key, "back", 60, &[]).await;
+        assert_eq!(
+            app.state.cache().get(&key).await.as_deref(),
+            Some("back"),
+            "the cache did not work again after the connection was killed"
+        );
+        app.state.cache().invalidate(&key).await;
     });
 }

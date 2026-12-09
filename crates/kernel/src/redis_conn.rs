@@ -68,7 +68,7 @@ pub trait BoundedRedis {
 /// One shared connection per (server, runtime). The runtime is part of the key
 /// because the connection's driver task lives on the runtime that built it. A
 /// running server has one runtime; each test runtime gets its own connection.
-type Key = (String, Option<tokio::runtime::Id>);
+type Key = (u64, Option<tokio::runtime::Id>);
 
 type Cell = Arc<OnceCell<ConnectionManager>>;
 
@@ -100,12 +100,7 @@ pub struct SharedConnection {
 impl SharedConnection {
     /// Drop the shared connection if it is still the one this handle came from.
     fn note(&self, error: &RedisError) {
-        let replace = error.is_timeout()
-            || matches!(
-                error.kind(),
-                ErrorKind::AuthenticationFailed | ErrorKind::BusyLoadingError
-            );
-        if replace {
+        if should_replace(error, self.manager.get_db()) {
             let mut map = shared();
             if map
                 .get(&self.key)
@@ -115,6 +110,30 @@ impl SharedConnection {
             }
         }
     }
+}
+
+/// A hash of the client's connection settings, so the registry keeps no copy of
+/// them (the password is one).
+fn config_hash(client: &Client) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", client.get_connection_info()).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether a failed command means the shared connection should be rebuilt.
+///
+/// A timeout, and a failed set up (authentication, a server still loading).
+/// Against a database other than 0 the manager's reconnect sends `SELECT`, and
+/// a refusal comes back as a response error that the manager keeps for every
+/// later command, so there a response error rebuilds it too.
+fn should_replace(error: &RedisError, db: i64) -> bool {
+    error.is_timeout()
+        || matches!(
+            error.kind(),
+            ErrorKind::AuthenticationFailed | ErrorKind::BusyLoadingError
+        )
+        || (db != 0 && error.kind() == ErrorKind::ResponseError)
 }
 
 impl ConnectionLike for SharedConnection {
@@ -151,14 +170,28 @@ impl ConnectionLike for SharedConnection {
 impl BoundedRedis for Client {
     fn bounded_connection(&self) -> impl Future<Output = RedisResult<SharedConnection>> + Send {
         let key: Key = (
-            format!("{:?}", self.get_connection_info()),
+            config_hash(self),
             tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
         );
-        let cell = shared().entry(key.clone()).or_default().clone();
+        let cell = shared().entry(key).or_default().clone();
         let client = self.clone();
         // Boxed so the callers' async bodies stay shallow to lay out.
         Box::pin(async move {
-            let manager = cell.get_or_try_init(|| connect(client)).await.cloned()?;
+            // One bound for the wait too: the cell lets one connect run at a time, and
+            // callers queued behind a hung one would otherwise each wait out their
+            // own turn.
+            let manager = tokio::time::timeout(
+                REDIS_CONNECT_TIMEOUT,
+                cell.get_or_try_init(|| connect(client)),
+            )
+            .await
+            .map_err(|_| {
+                RedisError::from(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out waiting for the shared Redis connection",
+                ))
+            })??
+            .clone();
             Ok(SharedConnection { manager, key, cell })
         })
     }
@@ -180,6 +213,22 @@ async fn connect(client: Client) -> RedisResult<ConnectionManager> {
 mod tests {
     use std::path::Path;
 
+    #[test]
+    fn which_errors_rebuild_the_shared_connection() {
+        use redis::{ErrorKind, RedisError};
+        let response: RedisError = (ErrorKind::ResponseError, "NOPERM").into();
+        assert!(
+            !super::should_replace(&response, 0),
+            "a refused command is not a broken connection"
+        );
+        assert!(
+            super::should_replace(&response, 3),
+            "a refused SELECT on reconnect is kept by the manager"
+        );
+        let timed_out: RedisError = std::io::Error::new(std::io::ErrorKind::TimedOut, "t").into();
+        assert!(super::should_replace(&timed_out, 0));
+    }
+
     /// What a call that opens a Redis connection without our timeouts looks
     /// like. Prefixes and fragments rather than whole names, so a variant
     /// (`_with_timeouts`, `_async_std_`, a `_manager_with_backoff`) is caught
@@ -191,7 +240,7 @@ mod tests {
         "get_async_std_connection",
         "get_tokio_connection",
         "connection_manager",
-        "ConnectionManager::new",
+        "ConnectionManager",
         "get_async_pubsub",
         "get_async_monitor",
         "get_connection(",

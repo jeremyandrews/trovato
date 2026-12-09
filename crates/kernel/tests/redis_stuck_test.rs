@@ -168,3 +168,29 @@ async fn a_peer_that_comes_back_after_going_silent_is_used_again() {
     let second = must_return("the GET after the peer came back", get()).await;
     assert_eq!(second.unwrap(), None, "the shared connection was kept");
 }
+
+/// Callers that arrive together while a connect hangs do not queue behind one
+/// another's attempts: each gets its error within one connect bound, not one
+/// bound per caller ahead of it (TP11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callers_waiting_on_a_hung_connect_share_one_bound() {
+    let _serial = SERIAL.lock().await;
+    let url = fake_redis(Mode::Silent).await;
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let started = Instant::now();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let client = client.clone();
+        set.spawn(async move { client.bounded_connection().await.err() });
+    }
+    while let Some(done) = set.join_next().await {
+        assert!(done.unwrap().is_some(), "a silent peer gave a connection");
+    }
+    let elapsed = started.elapsed();
+    eprintln!("8 callers on a hung connect: {elapsed:?}");
+    // One connect bound is five seconds; eight in a queue would be forty.
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "8 callers took {elapsed:?}: they queued behind each other's connects"
+    );
+}
