@@ -117,14 +117,25 @@ fn input_value(html: &str, name: &str) -> Option<String> {
 fn the_form_offers_a_picker_and_a_zone_select_and_round_trips() {
     run_test(async {
         let app = shared_app().await;
-        let item_type = fresh_type(app).await;
+        let admin_name = common::username("b414form");
         let cookies = app
             .create_and_login_admin(
-                "b414form",
+                &admin_name,
                 "correct-horse-battery-staple",
-                "b414form@test.local",
+                &format!("{admin_name}@test.local"),
             )
             .await;
+        let admin_id = common::user_id_of(app, &admin_name).await;
+        let pool = app.db.clone();
+        // Registered before the type's cleanup, so it runs after the items
+        // the user wrote are gone.
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(admin_id)
+                .execute(&pool)
+                .await;
+        });
+        let item_type = fresh_type(app).await;
 
         let page = app
             .request_with_cookies(
@@ -196,6 +207,56 @@ fn the_form_offers_a_picker_and_a_zone_select_and_round_trips() {
             json!({"value": "2026-12-01T22:00", "zone": "America/New_York",
                    "utc": "2026-12-02T03:00:00Z"})
         );
+
+        // The saved item's edit form shows its own time and zone, not the
+        // field's default, and saving it again keeps the instant.
+        let (item_id,): (Uuid,) =
+            sqlx::query_as("SELECT id FROM item WHERE type = $1 AND title = 'B414 posted'")
+                .bind(&item_type)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let edit = app
+            .request_with_cookies(
+                Request::builder()
+                    .uri(format!("/item/{item_id}/edit"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let edit = body_string(edit).await;
+        assert_eq!(
+            input_value(&edit, "field_when").as_deref(),
+            Some("2026-12-01T22:00")
+        );
+        assert!(
+            edit.contains(r#"<option value="America&#x2F;New_York" selected"#),
+            "the stored zone is selected"
+        );
+        let resave = app
+            .request_with_cookies(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/item/{item_id}/edit"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(post(
+                        &edit,
+                        "2026-12-01T22:00",
+                        "America/New_York",
+                        "B414 posted",
+                    )))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(resave.status(), StatusCode::SEE_OTHER);
+        let fields: serde_json::Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(item_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(fields["field_when"]["utc"], "2026-12-02T03:00:00Z");
 
         let again = app
             .request_with_cookies(
@@ -418,7 +479,6 @@ fn the_shared_write_check_refuses_a_gap_and_computes_utc() {
 fn an_imported_item_gets_its_utc_and_a_bad_zone_is_refused_with_its_line() {
     run_test(async {
         let app = shared_app().await;
-        let item_type = fresh_type(app).await;
         let name = common::username("b414_import");
         app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
             .await;
@@ -430,6 +490,7 @@ fn an_imported_item_gets_its_utc_and_a_bad_zone_is_refused_with_its_line() {
                 .execute(&pool)
                 .await;
         });
+        let item_type = fresh_type(app).await;
         let id = Uuid::now_v7();
         let line = |id: Uuid, zone: &str| {
             json!({
@@ -506,5 +567,28 @@ fn a_gather_row_projects_the_whole_value_with_its_zone_and_instant() {
             json!({"value": "2026-12-01T22:00", "zone": "America/New_York",
                    "utc": "2026-12-02T03:00:00Z"})
         );
+    });
+}
+
+/// A boundary part way through a second is compared as that, not cut to the
+/// whole second: stored instants are whole seconds.
+#[test]
+fn a_filter_boundary_with_a_fraction_is_not_rounded_down() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        three_zones(app, &item_type).await;
+        // NewYork is 2026-12-02T03:00:00Z exactly.
+        let half = "2026-12-02T03:00:00.500Z";
+        let run = |op| titles(app, &item_type, vec![filter(op, half)], SortDirection::Asc);
+        assert_eq!(
+            run(FilterOperator::LessThan).await,
+            ["Tokyo", "NewYork"],
+            "the item on the whole second is before the half second"
+        );
+        assert_eq!(run(FilterOperator::LessOrEqual).await, ["Tokyo", "NewYork"]);
+        assert_eq!(run(FilterOperator::Equals).await, Vec::<String>::new());
+        assert_eq!(run(FilterOperator::GreaterThan).await, ["London"]);
+        assert_eq!(run(FilterOperator::GreaterOrEqual).await, ["London"]);
     });
 }

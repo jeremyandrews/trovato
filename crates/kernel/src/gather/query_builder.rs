@@ -1684,11 +1684,13 @@ impl GatherQueryBuilder {
     /// RFC 3339 instant, or a local time and a zone (`2026-12-01T22:00
     /// America/New_York`), converted first; one that is neither (or names a
     /// time that does not exist) matches nothing rather than widening the
-    /// results.
+    /// results (a `not_in` list with no usable value drops the condition, as
+    /// for any other kind).
     fn instant_condition(&self, key: &str, filter: &QueryFilter) -> Option<Option<SimpleExpr>> {
         let expr = self.reader_expr(key, FieldKind::Instant);
-        let instant =
-            |v: &FilterValue| crate::content::datetime::instant_from_filter(&v.as_string()?);
+        let boundary = |v: &FilterValue| crate::content::datetime::filter_boundary(&v.as_string()?);
+        // A list member part way through a second matches no stored instant.
+        let instant = |v: &FilterValue| boundary(v).and_then(|(at, part)| (!part).then_some(at));
         Some(Some(match &filter.operator {
             FilterOperator::IsNull => expr.is_null(),
             FilterOperator::IsNotNull => expr.is_not_null(),
@@ -1711,10 +1713,19 @@ impl GatherQueryBuilder {
                 }
             }
             op => {
-                let Some(at) = instant(&filter.value) else {
+                let Some((at, part)) = boundary(&filter.value) else {
                     return Some(Some(sql_false()));
                 };
+                // Stored instants are whole seconds: against a boundary part
+                // way through one, `<` and `<=` both keep the second before
+                // it, `>` and `>=` both drop it, and `=` matches nothing.
                 match op {
+                    FilterOperator::Equals if part => sql_false(),
+                    FilterOperator::NotEquals if part => expr.is_not_null(),
+                    FilterOperator::GreaterThan | FilterOperator::GreaterOrEqual if part => {
+                        expr.gt(at)
+                    }
+                    FilterOperator::LessThan | FilterOperator::LessOrEqual if part => expr.lte(at),
                     FilterOperator::Equals => expr.eq(at),
                     FilterOperator::NotEquals => expr.ne(at),
                     FilterOperator::GreaterThan => expr.gt(at),
@@ -1822,8 +1833,12 @@ impl GatherQueryBuilder {
         // A DateTime is projected whole (`value`, `zone` and `utc`), not
         // unwrapped to its local text: the zone and the instant are what a
         // row's reader needs to draw it.
+        // `field_kinds` describes the base item type, so only the base table
+        // (and its stage and translation overlays) is read that way; a joined
+        // table's field of the same name keeps its own shape.
         let whole = |t: &str| {
             (self.field_kinds.get(path) == Some(&FieldKind::Instant)
+                && (t == self.definition.base_table || t == "_sr" || t == "_tr")
                 && is_safe_identifier(t)
                 && is_safe_identifier(path))
             .then(|| format!("{t}.fields->'{path}'"))
@@ -2325,6 +2340,38 @@ mod tests {
     use super::*;
     use crate::gather::types::{QueryField, QueryFilter, QuerySort};
     use crate::models::stage::LIVE_STAGE_ID;
+
+    /// A projection reads the base type's DateTime whole, but a joined table's
+    /// field of the same name is not that type's and keeps its own shape.
+    #[test]
+    fn only_the_base_table_projects_a_date_time_whole() {
+        use sea_query::{PostgresQueryBuilder, Query};
+        let builder =
+            GatherQueryBuilder::new(QueryDefinition::default(), LIVE_STAGE_ID).with_field_kinds(
+                HashMap::from([("field_when".to_string(), FieldKind::Instant)]),
+            );
+        let sql = |table: &str| {
+            Query::select()
+                .expr(builder.select_jsonb_extract_expr(table, "field_when"))
+                .to_string(PostgresQueryBuilder)
+        };
+        assert!(
+            sql("item").contains("item.fields->'field_when'"),
+            "{}",
+            sql("item")
+        );
+        assert!(!sql("item").contains("->>"), "{}", sql("item"));
+        assert!(
+            sql("r1").contains("->>") || sql("r1").contains("value"),
+            "{}",
+            sql("r1")
+        );
+        assert!(
+            !sql("r1").contains("r1.fields->'field_when')"),
+            "{}",
+            sql("r1")
+        );
+    }
 
     // ── P11g / D-54 GOLDEN-SQL FENCE ──
     //

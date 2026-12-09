@@ -618,18 +618,7 @@ impl FormBuilder {
     ) -> FormElement {
         let zone = field_value::form_datetime_zone(value)
             .unwrap_or_else(|| crate::content::datetime::default_zone(&field.settings));
-        let groups = crate::content::datetime::zone_groups()
-            .into_iter()
-            .map(|(region, zones)| {
-                (
-                    region.to_string(),
-                    zones
-                        .into_iter()
-                        .map(|z| (z.to_string(), z.replace('_', " ")))
-                        .collect(),
-                )
-            })
-            .collect();
+        let groups = crate::content::datetime::zone_option_groups();
         let mut select = FormElement::select(Vec::new())
             .title(format!("{} time zone", field.label))
             .option_groups(groups)
@@ -675,7 +664,15 @@ impl FormBuilder {
                 FormElement::checkbox().default_value(field_value::form_checked(value))
             }
             FieldType::Date => FormElement::input("date").default_value(text),
-            FieldType::DateTime => FormElement::input("datetime-local").default_value(text),
+            FieldType::DateTime => {
+                // A stored time with seconds needs a one second step, or the
+                // browser refuses the value it was given when it is saved again.
+                let mut e = FormElement::input("datetime-local");
+                if text.len() > 16 {
+                    e = e.attribute("step", "1");
+                }
+                e.default_value(text)
+            }
             FieldType::Email => FormElement::input("email").default_value(text),
             // Not `type="url"`: that input type refuses a local path like
             // `/item/<uuid>`, which a Link must accept.

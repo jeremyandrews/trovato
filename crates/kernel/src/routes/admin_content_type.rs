@@ -1391,20 +1391,7 @@ fn field_edit_form(
                     "The zone the time zone select starts on for new values. Leave empty \
                      for UTC.",
                 )
-                .option_groups(
-                    crate::content::datetime::zone_groups()
-                        .into_iter()
-                        .map(|(region, zones)| {
-                            (
-                                region.to_string(),
-                                zones
-                                    .into_iter()
-                                    .map(|z| (z.to_string(), z.replace('_', " ")))
-                                    .collect(),
-                            )
-                        })
-                        .collect(),
-                )
+                .option_groups(crate::content::datetime::zone_option_groups())
                 .data_options()
                 .default_value(default_zone.clone())
                 .weight(2),

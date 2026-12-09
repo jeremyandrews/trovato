@@ -150,6 +150,14 @@ pub fn resolve_value(value: &Value) -> Result<Resolved, DateTimeError> {
 /// The instant is read from `utc` when present, so the abbreviation of a
 /// time that happens twice (`01:30 EDT`, not `01:30 EST`) is the stored one.
 pub fn display(value: &Value) -> Option<String> {
+    display_localized(value, "en")
+}
+
+/// [`display`] in the site's display locale: English writes the weekday and
+/// month out (`Tuesday 1 December 2026, 22:00 EST`); any other locale takes
+/// the date as the site's date formatting writes it in that locale, with the
+/// time and the zone's abbreviation after it.
+pub fn display_localized(value: &Value, locale: &str) -> Option<String> {
     let (local, zone) = parts(value);
     let tz = parse_zone(zone?).ok()?;
     let moment: DateTime<Tz> = match value
@@ -163,19 +171,37 @@ pub fn display(value: &Value) -> Option<String> {
             tz.from_local_datetime(&naive).earliest()?
         }
     };
-    Some(moment.format("%A %-d %B %Y, %H:%M %Z").to_string())
+    if locale.split('-').next() == Some("en") {
+        return Some(moment.format("%A %-d %B %Y, %H:%M %Z").to_string());
+    }
+    let wall = moment.naive_local().and_utc();
+    let day = crate::theme::format_date_localized(&wall, locale);
+    Some(format!("{day}, {}", moment.format("%H:%M %Z")))
 }
 
 /// The instant a Gather filter value names: an RFC 3339 instant, or a local
 /// time and a zone separated by a space (`2026-12-01T22:00 America/New_York`).
 /// `None` when it is neither, or the local time does not exist.
 pub fn instant_from_filter(text: &str) -> Option<String> {
+    filter_boundary(text).map(|(utc, _)| utc)
+}
+
+/// Like [`instant_from_filter`], and whether the boundary falls part way
+/// through a second (an RFC 3339 instant with a fraction). The first member
+/// is then the whole second before it; stored instants are whole seconds, so
+/// a caller compares against that second with the operator adjusted.
+pub fn filter_boundary(text: &str) -> Option<(String, bool)> {
+    use chrono::Timelike;
     let text = text.trim();
     if let Ok(instant) = DateTime::parse_from_rfc3339(text) {
-        return Some(instant.with_timezone(&Utc).format(INSTANT).to_string());
+        let fractional = instant.nanosecond() % 1_000_000_000 != 0;
+        return Some((
+            instant.with_timezone(&Utc).format(INSTANT).to_string(),
+            fractional,
+        ));
     }
     let (local, zone) = text.rsplit_once(char::is_whitespace)?;
-    resolve(local, zone).ok().map(|r| r.utc)
+    resolve(local, zone).ok().map(|r| (r.utc, false))
 }
 
 /// Every IANA zone name the kernel knows, sorted.
@@ -199,6 +225,31 @@ pub fn zone_groups() -> Vec<(&'static str, Vec<&'static str>)> {
     }
     groups.sort_by_key(|(region, _)| (*region == "Other", *region));
     groups
+}
+
+/// A region and its zones as `(name, label)` pairs.
+pub type ZoneGroup = (String, Vec<(String, String)>);
+
+/// The zone names grouped by region with their labels (underscores shown as
+/// spaces), as the form selects take them. Built once.
+pub fn zone_option_groups() -> Vec<ZoneGroup> {
+    static GROUPS: std::sync::OnceLock<Vec<ZoneGroup>> = std::sync::OnceLock::new();
+    GROUPS
+        .get_or_init(|| {
+            zone_groups()
+                .into_iter()
+                .map(|(region, zones)| {
+                    (
+                        region.to_string(),
+                        zones
+                            .into_iter()
+                            .map(|z| (z.to_string(), z.replace('_', " ")))
+                            .collect(),
+                    )
+                })
+                .collect()
+        })
+        .clone()
 }
 
 /// The zone a new value's select starts on: the field's

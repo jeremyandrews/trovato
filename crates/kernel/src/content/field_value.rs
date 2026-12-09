@@ -501,7 +501,7 @@ fn canonicalize_link_value(value: &mut Value) {
 /// spelling and `utc` is computed from `value` and `zone`, replacing any the
 /// writer sent. A value that does not resolve is left as it is, for
 /// [`check_value_shape`] to refuse in words.
-fn canonicalize_datetime_value(value: &mut Value) {
+pub(crate) fn canonicalize_datetime_value(value: &mut Value) {
     if let Ok(resolved) = crate::content::datetime::resolve_value(value) {
         *value = serde_json::json!({
             "value": resolved.local,

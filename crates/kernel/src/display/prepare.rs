@@ -354,7 +354,7 @@ pub fn prepare(
         // A DateTime is drawn in its own zone, with the zone's abbreviation;
         // the template reads `value`, `zone` and `utc` beside the `text`.
         "datetime" => each(&|v| {
-            let text = crate::content::datetime::display(v)?;
+            let text = crate::content::datetime::display_localized(v, locale)?;
             Some(json!({
                 "text": text,
                 "value": v.get("value"),
