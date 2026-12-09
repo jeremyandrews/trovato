@@ -111,6 +111,9 @@ pub fn field_definition_problem(field: &FieldDefinition) -> Option<&'static str>
     if matches!(field.field_type, FieldType::Link) && field.cardinality != 1 {
         return Some("a Link field holds a single value: its number of values must be 1.");
     }
+    if matches!(field.field_type, FieldType::DateTime) && field.cardinality != 1 {
+        return Some("a DateTime field holds a single value: its number of values must be 1.");
+    }
     None
 }
 

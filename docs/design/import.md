@@ -361,7 +361,10 @@ the kernel already makes on its own writes:
   absolute `http`/`https` URL or a local path; a List field's value must be one
   of its `settings.allowed_values` keys; a Telephone field is filled in with
   its E.164 form (when one can be derived from it) before the check runs, as
-  on every other write path. An item's `comment_mode` must be `inherit`,
+  on every other write path; a DateTime field's `value` must be a local time
+  (`YYYY-MM-DDTHH:MM[:SS]`) that exists in its `zone`, an IANA name, and `utc`
+  is computed from the two on the way in (one written in the file is
+  replaced). An item's `comment_mode` must be `inherit`,
   `open`, `closed` or `hidden`.
 - **References**: every id a record names (author, item, parent comment) must
   be stored or on an earlier line.

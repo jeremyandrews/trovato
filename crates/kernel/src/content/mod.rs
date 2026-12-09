@@ -18,6 +18,7 @@ pub mod block_types;
 pub mod body_field;
 pub mod comment_settings;
 pub mod compound;
+pub mod datetime;
 pub(crate) mod field_kind_taps;
 pub mod field_kinds;
 pub mod field_value;
