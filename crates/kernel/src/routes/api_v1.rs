@@ -40,7 +40,7 @@ pub fn kernel_api_for(upload_body_limit: usize) -> ApiRoutes {
         .get(
             "/openapi.json",
             openapi_spec,
-            doc("This document: the kernel's API and every enabled plugin's").alias(),
+            doc("This document: the kernel's API and every enabled plugin's"),
         )
         .get(
             "/items/autocomplete",
@@ -115,8 +115,7 @@ pub fn kernel_api_for(upload_body_limit: usize) -> ApiRoutes {
         .merge(super::file::block_editor_api(upload_body_limit))
 }
 
-/// Create the v1 API router: [`kernel_api`] under `/api/v1`, with the
-/// deprecated unversioned aliases.
+/// Create the v1 API router: [`kernel_api`] under `/api/v1`.
 pub fn router(state: &AppState) -> Router<AppState> {
     kernel_api_for(state.files().upload_body_limit()).into_router(state)
 }
@@ -801,8 +800,8 @@ mod tests {
         );
     }
 
-    /// Each method and path is declared once, every route is under
-    /// `/api/v1`, and every alias is the `/api` spelling of a versioned path.
+    /// Each method and path is declared once and every route is under
+    /// `/api/v1`: the unversioned aliases are gone.
     #[test]
     fn the_document_lists_each_route_once_under_the_prefix() {
         let docs = super::kernel_api().docs();
@@ -814,20 +813,10 @@ mod tests {
                 doc.method,
                 doc.path
             );
-            if doc.deprecated {
-                let versioned = doc.path.replacen("/api/", "/api/v1/", 1);
-                assert!(
-                    docs.iter()
-                        .any(|d| !d.deprecated && d.path == versioned && d.method == doc.method),
-                    "{} is an alias of nothing",
-                    doc.path
-                );
-            } else {
-                assert!(doc.path.starts_with("/api/v1/"), "{}", doc.path);
-            }
+            assert!(!doc.deprecated, "{} is deprecated", doc.path);
+            assert!(doc.path.starts_with("/api/v1/"), "{}", doc.path);
         }
-        // The old unversioned search is folded into the one search.
         assert!(seen.contains(&("GET".to_string(), "/api/v1/search".to_string())));
-        assert!(seen.contains(&("GET".to_string(), "/api/search".to_string())));
+        assert!(!seen.contains(&("GET".to_string(), "/api/search".to_string())));
     }
 }

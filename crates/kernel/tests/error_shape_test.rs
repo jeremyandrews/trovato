@@ -67,7 +67,12 @@ const fn json(
 const MISSING: &str = "00000000-0000-0000-0000-00000000b840";
 
 const ROWS: &[Row] = &[
-    row("api_token", "GET", "/api/tokens", StatusCode::UNAUTHORIZED),
+    row(
+        "api_token",
+        "GET",
+        "/api/v1/tokens",
+        StatusCode::UNAUTHORIZED,
+    ),
     row(
         "api_v1",
         "GET",
@@ -83,32 +88,32 @@ const ROWS: &[Row] = &[
     row(
         "batch",
         "GET",
-        "/api/batch/00000000-0000-0000-0000-00000000b840",
+        "/api/v1/batch/00000000-0000-0000-0000-00000000b840",
         StatusCode::UNAUTHORIZED,
     ),
     json(
         "category",
         "POST",
-        "/api/category",
+        "/api/v1/category",
         r#"{"id":"b84","label":"B84","hierarchy":0}"#,
         StatusCode::UNAUTHORIZED,
     ),
     row(
         "category (not found)",
         "GET",
-        "/api/category/b84-no-such-category",
+        "/api/v1/category/b84-no-such-category",
         StatusCode::NOT_FOUND,
     ),
     row(
         "comment",
         "GET",
-        "/api/comment/00000000-0000-0000-0000-00000000b840",
+        "/api/v1/comment/00000000-0000-0000-0000-00000000b840",
         StatusCode::NOT_FOUND,
     ),
     row(
         "gather",
         "GET",
-        "/api/query/b84_no_such_query",
+        "/api/v1/query/b84_no_such_query",
         StatusCode::NOT_FOUND,
     ),
     json(
@@ -158,7 +163,7 @@ const ROWS: &[Row] = &[
     Row {
         router: "api_token middleware",
         method: "GET",
-        path: "/api/tokens",
+        path: "/api/v1/tokens",
         content_type: None,
         authorization: Some("Bearer trovato_b84_not_a_token"),
         body: "",

@@ -882,7 +882,7 @@ fn comment() {
             .submit(
                 "comment",
                 Visitor::Admin,
-                &format!("/api/item/{item}/comments"),
+                &format!("/api/v1/item/{item}/comments"),
                 serde_json::json!({ "body": "A measured comment" }),
             )
             .await;
@@ -976,9 +976,9 @@ fn admin_edit(
         .unwrap()
 }
 
-/// `POST /api/tokens`, as the tokens page sends it.
+/// `POST /api/v1/tokens`, as the tokens page sends it.
 fn create_token(html: &str) -> axum::http::Request<axum::body::Body> {
-    axum::http::Request::post("/api/tokens")
+    axum::http::Request::post("/api/v1/tokens")
         .header("content-type", "application/json")
         .header("x-csrf-token", meta_csrf(html))
         .body(axum::body::Body::from(

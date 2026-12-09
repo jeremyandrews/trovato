@@ -1036,7 +1036,7 @@ fn after_a_plugin_update_the_item_route_serves_the_new_title() {
         let get = || async {
             let response = app
                 .request(
-                    Request::get(format!("/api/item/{id}"))
+                    Request::get(format!("/api/v1/item/{id}"))
                         .body(Body::empty())
                         .unwrap(),
                 )

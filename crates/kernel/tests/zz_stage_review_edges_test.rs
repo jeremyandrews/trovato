@@ -775,7 +775,7 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
                     &pool,
                     user,
                     "b429 edge",
-                    &trovato_kernel::auth_scope::TokenGrant::full(),
+                    &trovato_kernel::auth_scope::TokenGrant::full().apply(true),
                 )
                 .await
                 .expect("mint token");
@@ -838,7 +838,7 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_of(response).await;
-        assert_eq!(body["revisions"][0], seed.live.to_string(), "{body}");
+        assert_eq!(body["details"]["revisions"][0], seed.live.to_string(), "{body}");
 
         let response = app
             .request(post(
@@ -850,9 +850,9 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
             .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body = json_of(response).await;
-        assert_eq!(body["error"], "stale_review", "{body}");
+        assert_eq!(body["error"], "conflict", "{body}");
         assert_eq!(
-            body["review"]["fingerprint"].as_str().map(str::len),
+            body["detail"]["fingerprint"].as_str().map(str::len),
             Some(64),
             "{body}"
         );

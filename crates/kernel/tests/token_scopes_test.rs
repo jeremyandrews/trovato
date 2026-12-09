@@ -376,12 +376,12 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         let (_, narrow) = mint(app, user, TokenGrant::new(&[Scope::ContentWrite])).await;
         let (_, full) = mint(app, user, TokenGrant::new(&[Scope::Full])).await;
 
-        let (status, _) = send(app, "GET", "/api/tokens", &narrow, None).await;
+        let (status, _) = send(app, "GET", "/api/v1/tokens", &narrow, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "list");
         let (status, _) = send(
             app,
             "POST",
-            "/api/tokens",
+            "/api/v1/tokens",
             &narrow,
             Some(serde_json::json!({"name": "wide", "scopes": ["full"], "expires_in_days": 30})),
         )
@@ -390,7 +390,7 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         let (status, _) = send(
             app,
             "DELETE",
-            &format!("/api/tokens/{victim}"),
+            &format!("/api/v1/tokens/{victim}"),
             &narrow,
             None,
         )
@@ -407,12 +407,12 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
                 .is_none()
         );
 
-        let (status, body) = send(app, "GET", "/api/tokens", &full, None).await;
+        let (status, body) = send(app, "GET", "/api/v1/tokens", &full, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, body) = send(
             app,
             "POST",
-            "/api/tokens",
+            "/api/v1/tokens",
             &full,
             Some(serde_json::json!({"name": "from full", "scopes": ["content:read"], "expires_in_days": 30})),
         )
@@ -422,7 +422,7 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         let (status, body) = send(
             app,
             "POST",
-            "/api/tokens",
+            "/api/v1/tokens",
             &full,
             Some(serde_json::json!({"name": "no scopes", "scopes": [], "expires_in_days": 30})),
         )
@@ -431,7 +431,7 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         let (status, body) = send(
             app,
             "POST",
-            "/api/tokens",
+            "/api/v1/tokens",
             &full,
             Some(
                 serde_json::json!({"name": "too long", "scopes": ["full"], "expires_in_days": 400}),

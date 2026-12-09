@@ -301,7 +301,7 @@ fn execute_api_refuses_without_the_permission_and_serves_the_holder() {
         let app = shared_app().await;
         common::hold_until_cleanup(MENUS.read().await);
         let fx = protected_gather(app, "execute").await;
-        let path = format!("/api/query/{}/execute", fx.query.query_id);
+        let path = format!("/api/v1/query/{}/execute", fx.query.query_id);
 
         let (status, _, body) = get(app, &path, "").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous: {body}");
@@ -326,7 +326,7 @@ fn query_definition_api_refuses_without_the_permission() {
         let app = shared_app().await;
         common::hold_until_cleanup(MENUS.read().await);
         let fx = protected_gather(app, "definition").await;
-        let path = format!("/api/query/{}", fx.query.query_id);
+        let path = format!("/api/v1/query/{}", fx.query.query_id);
 
         let (status, _, body) = get(app, &path, "").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous: {body}");

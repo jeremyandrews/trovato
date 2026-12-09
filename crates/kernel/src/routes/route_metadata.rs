@@ -40,6 +40,10 @@ pub struct RouteMetadata {
 
     /// Longer description, when there is something to add to the summary.
     pub description: Option<String>,
+
+    /// The registered tool this route is an adapter of, if it is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 /// Metadata about a route parameter.
@@ -85,6 +89,7 @@ impl RouteRegistry {
             tags: vec!["infrastructure".to_string()],
             deprecated: false,
             description: None,
+            tool: None,
         });
     }
 
@@ -118,6 +123,7 @@ impl RouteRegistry {
                 deprecated: false,
                 description: (!permission.is_empty())
                     .then(|| format!("Requires the `{permission}` permission.")),
+                tool: None,
             });
         }
     }
@@ -175,6 +181,28 @@ impl RouteRegistry {
 
             if !params.is_empty() {
                 operation["parameters"] = serde_json::Value::Array(params);
+            }
+
+            if let Some(tool) = route
+                .tool
+                .as_deref()
+                .and_then(|name| crate::tools::registry().get(name))
+            {
+                // Generated from the registry: the tool's own schemas.
+                operation["x-tool"] = serde_json::Value::String(tool.name().to_string());
+                operation["x-effect"] = serde_json::json!(tool.effect().as_str());
+                operation["responses"]["200"]["content"][response_type]["schema"] =
+                    tool.output_schema();
+                if route.method != "GET" {
+                    operation["requestBody"] = serde_json::json!({
+                        "content": {"application/json": {"schema": tool.input_schema()}}
+                    });
+                }
+                if tool.effect() != crate::tools::Effect::Read {
+                    operation["responses"]["202"] = serde_json::json!({
+                        "description": "A proposal: a person must apply the change"
+                    });
+                }
             }
 
             if route.deprecated {

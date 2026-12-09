@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The search report screen and the browser's search beacon.
 //!
-//! `/admin/reports/search` is for site administrators; `POST /api/search/log`
+//! `/admin/reports/search` is for site administrators; `POST /api/v1/search/log`
 //! is how a browser search, which runs entirely in Pagefind, is counted. The
 //! beacon validates what it is sent and answers 204 without touching the
 //! database.
@@ -16,7 +16,7 @@ use common::{TestApp, run_test, shared_app};
 
 async fn beacon(app: &TestApp, body: serde_json::Value) -> StatusCode {
     app.request(
-        Request::post("/api/search/log")
+        Request::post("/api/v1/search/log")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap(),

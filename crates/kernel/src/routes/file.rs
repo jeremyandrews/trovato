@@ -43,12 +43,12 @@ pub fn block_editor_api(upload_body_limit: usize) -> super::api::ApiRoutes {
             axum::http::Method::POST,
             "/block-editor/upload",
             post(block_editor_upload).layer(DefaultBodyLimit::max(upload_body_limit)),
-            doc("Upload an image from the block editor (multipart; `X-CSRF-Token`)").alias(),
+            doc("Upload an image from the block editor (multipart; `X-CSRF-Token`)"),
         )
         .post(
             "/block-editor/preview",
             block_editor_preview,
-            doc("Render blocks as the page will").alias(),
+            doc("Render blocks as the page will"),
         )
         .plugin("trovato_block_editor")
 }

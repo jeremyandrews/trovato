@@ -409,9 +409,7 @@ pub fn api() -> super::api::ApiRoutes {
         .get(
             "/content-types",
             list_content_types,
-            doc("List content type machine names")
-                .paged(100, 100)
-                .alias(),
+            doc("List content type machine names").paged(100, 100),
         )
         .get(
             "/items",
@@ -421,22 +419,18 @@ pub fn api() -> super::api::ApiRoutes {
                 .query("status", "Status filter: 1 published, 0 unpublished")
                 .query("author_id", "Author UUID filter")
                 .query("include", "`author` to embed each item's author")
-                .paged(20, 100)
-                .alias(),
+                .paged(20, 100),
         )
         .get(
             "/items/{type}",
             list_items_by_type,
-            doc("List the items of one content type")
-                .paged(20, 100)
-                .alias(),
+            doc("List the items of one content type").paged(20, 100),
         )
         .get(
             "/item/{id}",
             get_item_api,
             doc("Get a single content item by ID")
-                .query("include", "`author` to embed the item's author")
-                .alias(),
+                .query("include", "`author` to embed the item's author"),
         )
 }
 

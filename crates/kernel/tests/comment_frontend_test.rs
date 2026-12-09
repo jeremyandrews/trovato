@@ -201,7 +201,7 @@ fn an_item_page_renders_its_comment_thread() {
         let (cookies, token) = csrf(app, &cookies).await;
         let posted = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/json")
                     .header("X-CSRF-Token", &token)
                     .body(Body::from(
@@ -279,7 +279,7 @@ fn a_form_encoded_post_creates_the_comment_and_redirects() {
         );
         let response = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(body))
                     .unwrap(),
@@ -320,7 +320,7 @@ fn a_form_encoded_post_creates_the_comment_and_redirects() {
 ///
 /// `item_path_for` used to resolve the alias with its own one-off query,
 /// hardcoded to `language = "en"` regardless of the site's own default. The
-/// redirect posts to `/api/item/{id}/comments`, a path the language
+/// redirect posts to `/api/v1/item/{id}/comments`, a path the language
 /// middleware never prefixes (`is_served_per_language` excludes `/api`), so
 /// this one can't pin the language-prefix half of the fix; see
 /// `a_comment_pages_back_link_carries_the_alias_and_language_prefix` below for
@@ -353,7 +353,7 @@ fn a_form_encoded_post_to_an_aliased_item_redirects_to_its_alias() {
         );
         let response = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(body))
                     .unwrap(),
@@ -507,7 +507,7 @@ fn a_form_post_with_a_bad_token_is_refused() {
         );
         let response = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(body))
                     .unwrap(),
@@ -547,7 +547,7 @@ fn the_rendered_thread_shows_only_published_comments() {
 
         let posted = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/json")
                     .header("X-CSRF-Token", &token)
                     .body(Body::from(
@@ -672,7 +672,7 @@ fn preview_renders_the_comment_above_the_form_and_saves_nothing() {
             );
             let response = app
                 .request_with_cookies(
-                    Request::post(format!("/api/item/{item_id}/comments"))
+                    Request::post(format!("/api/v1/item/{item_id}/comments"))
                         .header("content-type", "application/x-www-form-urlencoded")
                         .body(Body::from(body))
                         .unwrap(),
@@ -729,7 +729,7 @@ fn preview_renders_the_comment_above_the_form_and_saves_nothing() {
         );
         let response = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(body))
                     .unwrap(),

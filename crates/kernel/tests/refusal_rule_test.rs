@@ -81,23 +81,23 @@ const ROUTES: &[Row] = &[
     // Formerly hand-rolled session reads.
     json("POST", "/api/lock/break", LOCK, Kind::Json),
     json("POST", "/api/lock/heartbeat", LOCK, Kind::JsonLoginOnly),
-    row("GET", "/api/tokens", Kind::JsonLoginOnly),
+    row("GET", "/api/v1/tokens", Kind::JsonLoginOnly),
     row("GET", "/api/v1/media/browse", Kind::JsonLoginOnly),
     json(
         "POST",
-        "/api/block-editor/preview",
+        "/api/v1/block-editor/preview",
         r#"{"blocks":[]}"#,
         Kind::JsonLoginOnly,
     ),
     json(
         "POST",
-        "/api/item/{item}/comments",
+        "/api/v1/item/{item}/comments",
         r#"{"body":"x"}"#,
         Kind::JsonLoginOnly,
     ),
     json(
         "PUT",
-        "/api/comment/00000000-0000-0000-0000-000000000001",
+        "/api/v1/comment/00000000-0000-0000-0000-000000000001",
         r#"{"body":"x"}"#,
         Kind::JsonLoginOnly,
     ),
@@ -278,7 +278,7 @@ fn a_deleted_users_session_reads_as_anonymous() {
         );
 
         // And a guard still treats them as nobody.
-        let tokens = row("GET", "/api/tokens", Kind::JsonLoginOnly);
+        let tokens = row("GET", "/api/v1/tokens", Kind::JsonLoginOnly);
         let (status, _, _) = send(app, &tokens, item, &cookies, "refusal-gone-user").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     });

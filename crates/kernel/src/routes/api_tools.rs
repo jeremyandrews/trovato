@@ -15,14 +15,14 @@ use std::collections::HashMap;
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawPathParams, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
 use tower_sessions::Session;
 
-use super::api::{ApiRoutes, doc};
+use super::api::{ApiRoutes, QueryKind, ToolBinding, doc};
 use super::helpers::{require_csrf_header, require_login_json};
 use crate::error::AppError;
 use crate::middleware::api_token::ApiTokenAuth;
@@ -100,19 +100,50 @@ async fn call_tool(
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, AppError> {
-    let principal = principal(&state, &session, token).await?;
-    require_csrf_header(&session, &headers).await?;
-    let input: Value = if body.iter().all(u8::is_ascii_whitespace) {
-        Value::Object(serde_json::Map::new())
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| AppError::bad_request(format!("the body is not JSON: {e}")))?
-    };
+    let input = body_object(&body)?;
     let mode = match query.get("describe").map(String::as_str) {
         Some("1" | "true") => Mode::Describe,
         _ => Mode::Execute,
     };
-    match crate::tools::invoke(&state, &principal, Channel::Api, &name, input, mode).await {
+    respond(
+        &state,
+        &session,
+        token,
+        &headers,
+        &name,
+        Value::Object(input),
+        mode,
+    )
+    .await
+}
+
+/// The request body as a JSON object (an empty body is `{}`).
+fn body_object(body: &Bytes) -> Result<serde_json::Map<String, Value>, AppError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(serde_json::Map::new());
+    }
+    match serde_json::from_slice(body) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(AppError::bad_request("the body must be a JSON object")),
+        Err(e) => Err(AppError::bad_request(format!("the body is not JSON: {e}"))),
+    }
+}
+
+/// Call `tool` through the invoker and map the result onto a response: the
+/// output, a proposal (202) or the typed error. The one place a route turns a
+/// tool's answer into HTTP.
+async fn respond(
+    state: &AppState,
+    session: &Session,
+    token: Option<Extension<ApiTokenAuth>>,
+    headers: &HeaderMap,
+    tool: &str,
+    input: Value,
+    mode: Mode,
+) -> Result<Response, AppError> {
+    let principal = principal(state, session, token).await?;
+    require_csrf_header(session, headers).await?;
+    match crate::tools::invoke(state, &principal, Channel::Api, tool, input, mode).await {
         // A write this caller may not run itself: stored, to be applied by a
         // person at the receipt's `review_url`.
         Ok(invoked @ crate::tools::Invoked::Proposal(_)) => {
@@ -135,4 +166,66 @@ async fn call_tool(
             .into_response()),
         Err(e) => Err(e.to_app_error()),
     }
+}
+
+/// The handler of a route that is an adapter over one tool: it maps the path
+/// parameters, the query and the body onto the tool's input
+/// ([`ToolBinding`]) and hands the call to [`respond`]. It decides nothing.
+pub(super) fn adapter(
+    filter: axum::routing::MethodFilter,
+    binding: ToolBinding,
+) -> axum::routing::MethodRouter<AppState> {
+    axum::routing::on(
+        filter,
+        move |State(state): State<AppState>,
+              session: Session,
+              token: Option<Extension<ApiTokenAuth>>,
+              headers: HeaderMap,
+              params: RawPathParams,
+              RawQuery(query): RawQuery,
+              body: Bytes| async move {
+            let mut input = body_object(&body)?;
+            for (name, value) in &params {
+                if let Some((_, field)) = binding.path.iter().find(|(p, _)| *p == name) {
+                    input.insert((*field).to_string(), Value::String(value.to_string()));
+                }
+            }
+            let pairs: Vec<(String, String)> = query
+                .as_deref()
+                .map(|q| {
+                    url::form_urlencoded::parse(q.as_bytes())
+                        .into_owned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (param, field, kind) in binding.query {
+                let mut values = pairs.iter().filter(|(k, _)| k == param).map(|(_, v)| v);
+                let value = match kind {
+                    QueryKind::Text => values.next().map(|v| Value::String(v.clone())),
+                    QueryKind::Flag => values.next().map(|v| Value::Bool(v == "true" || v == "1")),
+                    QueryKind::List => {
+                        let all: Vec<Value> = values.map(|v| Value::String(v.clone())).collect();
+                        (!all.is_empty()).then_some(Value::Array(all))
+                    }
+                };
+                if let Some(value) = value {
+                    input.entry((*field).to_string()).or_insert(value);
+                }
+            }
+            let mode = match binding.preview {
+                Some(field) if input.remove(field) == Some(Value::Bool(true)) => Mode::Describe,
+                _ => Mode::Execute,
+            };
+            respond(
+                &state,
+                &session,
+                token,
+                &headers,
+                binding.tool,
+                Value::Object(input),
+                mode,
+            )
+            .await
+        },
+    )
 }
