@@ -37,6 +37,11 @@ static CAPABLE: OnceLock<Fixture> = OnceLock::new();
 static WITHOUT_CAPABILITY: OnceLock<Fixture> = OnceLock::new();
 
 /// Serializes the tests that spend or reset the shared mail buckets.
+/// Held while a fixture app is built, which reads the plugin's status from the
+/// database: the last test, which leaves the plugin disabled, takes it too, so it
+/// cannot disable the plugin between a build's install and its load.
+static BUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 static BUCKET_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -59,6 +64,7 @@ fn build(extra_dir: Option<std::path::PathBuf>) -> Fixture {
     let handle = common::shared_runtime_handle();
     std::thread::spawn(move || {
         handle.block_on(async move {
+            let _building = BUILD_LOCK.lock().await;
             install_fixture().await;
             let sink = SmtpSink::start().await;
             let port = sink.port;
@@ -692,6 +698,7 @@ fn deleting_the_user_deletes_their_rows() {
 fn zz_leaves_the_fixture_plugin_disabled() {
     common::run_test(async {
         let app = &capable().app;
+        let _building = BUILD_LOCK.lock().await;
         sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
             .bind(PLUGIN)
             .execute(&app.db)
