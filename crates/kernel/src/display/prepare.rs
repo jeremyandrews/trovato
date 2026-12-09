@@ -351,6 +351,17 @@ pub fn prepare(
                 })
             })
         }
+        // A DateTime is drawn in its own zone, with the zone's abbreviation;
+        // the template reads `value`, `zone` and `utc` beside the `text`.
+        "datetime" => each(&|v| {
+            let text = crate::content::datetime::display(v)?;
+            Some(json!({
+                "text": text,
+                "value": v.get("value"),
+                "zone": v.get("zone"),
+                "utc": v.get("utc"),
+            }))
+        }),
         "date_range" => {
             let preset = text_setting(settings, "preset", "medium");
             let collapse = bool_setting(settings, "collapse_same_day", true);

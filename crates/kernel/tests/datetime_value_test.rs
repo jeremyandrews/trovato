@@ -51,7 +51,10 @@ fn an_unknown_zone_is_refused_in_words() {
 fn an_unparseable_local_time_is_refused_in_words() {
     for bad in ["", "yesterday", "2026-13-01T10:00", "2026-12-01"] {
         let error = datetime::resolve(bad, "UTC").unwrap_err();
-        assert!(matches!(error, DateTimeError::BadLocal(_)), "{bad}: {error}");
+        assert!(
+            matches!(error, DateTimeError::BadLocal(_)),
+            "{bad}: {error}"
+        );
         assert!(error.to_string().contains("date and time"), "{error}");
     }
 }
@@ -78,7 +81,10 @@ fn a_time_inside_a_fall_back_overlap_is_the_earlier_instant_and_says_so() {
         "value": r.local, "zone": r.zone, "utc": r.utc
     }))
     .unwrap();
-    assert!(shown.ends_with("01:30 EDT"), "labelled with its offset: {shown}");
+    assert!(
+        shown.ends_with("01:30 EDT"),
+        "labelled with its offset: {shown}"
+    );
 }
 
 #[test]
@@ -155,5 +161,8 @@ fn every_iana_zone_is_offered_and_grouped_by_region() {
     assert!(zones.contains(&"America/New_York") && zones.contains(&"UTC"));
     let groups = datetime::zone_groups();
     assert!(groups.iter().any(|(region, _)| *region == "Europe"));
-    assert_eq!(groups.iter().map(|(_, z)| z.len()).sum::<usize>(), zones.len());
+    assert_eq!(
+        groups.iter().map(|(_, z)| z.len()).sum::<usize>(),
+        zones.len()
+    );
 }

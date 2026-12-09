@@ -1615,6 +1615,7 @@ impl GatherQueryBuilder {
             FieldKind::Number => self.number_condition(key, filter),
             FieldKind::List => self.list_condition(key, filter),
             FieldKind::Text => self.text_with_number_condition(key, filter),
+            FieldKind::Instant => self.instant_condition(key, filter),
         }
     }
 
@@ -1677,6 +1678,53 @@ impl GatherQueryBuilder {
             FilterOperator::IsNotNull => Some(self.reader_expr(key, FieldKind::List).is_not_null()),
             _ => return None,
         })
+    }
+
+    /// A `DateTime` field compared by its UTC instant. A filter value is an
+    /// RFC 3339 instant, or a local time and a zone (`2026-12-01T22:00
+    /// America/New_York`), converted first; one that is neither (or names a
+    /// time that does not exist) matches nothing rather than widening the
+    /// results.
+    fn instant_condition(&self, key: &str, filter: &QueryFilter) -> Option<Option<SimpleExpr>> {
+        let expr = self.reader_expr(key, FieldKind::Instant);
+        let instant =
+            |v: &FilterValue| crate::content::datetime::instant_from_filter(&v.as_string()?);
+        Some(Some(match &filter.operator {
+            FilterOperator::IsNull => expr.is_null(),
+            FilterOperator::IsNotNull => expr.is_not_null(),
+            FilterOperator::In | FilterOperator::NotIn => {
+                let values: Vec<String> = match &filter.value {
+                    FilterValue::List(items) => items.iter().filter_map(instant).collect(),
+                    v => instant(v).into_iter().collect(),
+                };
+                if values.is_empty() {
+                    return Some(if filter.operator == FilterOperator::In {
+                        Some(sql_false())
+                    } else {
+                        None
+                    });
+                }
+                if filter.operator == FilterOperator::In {
+                    expr.is_in(values)
+                } else {
+                    expr.is_not_in(values)
+                }
+            }
+            op => {
+                let Some(at) = instant(&filter.value) else {
+                    return Some(Some(sql_false()));
+                };
+                match op {
+                    FilterOperator::Equals => expr.eq(at),
+                    FilterOperator::NotEquals => expr.ne(at),
+                    FilterOperator::GreaterThan => expr.gt(at),
+                    FilterOperator::LessThan => expr.lt(at),
+                    FilterOperator::GreaterOrEqual => expr.gte(at),
+                    FilterOperator::LessOrEqual => expr.lte(at),
+                    _ => return None,
+                }
+            }
+        }))
     }
 
     /// A text field compared with a number: compared with the number's text,

@@ -107,6 +107,12 @@ pub fn form_text(field_type: &FieldType, value: Option<&Value>) -> String {
         FieldType::Telephone => scalar_text(scalar_of(value)).unwrap_or_default(),
         // A Link has no `value` key to read with `scalar_of`: its text widget
         // shows the `uri`.
+        // A DateTime shows its local time; the zone is its sibling select.
+        FieldType::DateTime => value
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         FieldType::Link => value
             .get("uri")
             .and_then(Value::as_str)
@@ -172,6 +178,15 @@ pub fn form_link_new_tab(value: Option<&Value>) -> bool {
         .and_then(|v| v.get("new_tab"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// The zone a DateTime widget's sibling select shows for a stored value.
+pub fn form_datetime_zone(value: Option<&Value>) -> Option<String> {
+    value
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.get("zone"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// The values a multi value field's widgets show, one per stored value: a
@@ -391,6 +406,16 @@ pub fn check_value_shape(field: &FieldDefinition, value: &Value) -> Option<Strin
             }
             None
         }
+        FieldType::DateTime => {
+            if !value.is_object() {
+                return Some("needs a date and time and a time zone.".to_string());
+            }
+            // `utc` is not judged: the write path computes it (and so ignores a
+            // client supplied one) after this check, from `value` and `zone`.
+            crate::content::datetime::resolve_value(value)
+                .err()
+                .map(|error| error.to_string())
+        }
         // No shape of its own to keep beyond what `check_one` judges.
         _ => None,
     }
@@ -416,7 +441,7 @@ pub fn canonicalize_field_values(
     for field in definitions.iter().filter(|f| {
         matches!(
             f.field_type,
-            FieldType::Telephone | FieldType::Link | FieldType::Plugin { .. }
+            FieldType::Telephone | FieldType::Link | FieldType::DateTime | FieldType::Plugin { .. }
         )
     }) {
         let name = &field.field_name;
@@ -434,6 +459,8 @@ pub fn canonicalize_field_values(
             }
         } else if matches!(field.field_type, FieldType::Link) {
             canonicalize_link_value(value);
+        } else if matches!(field.field_type, FieldType::DateTime) {
+            canonicalize_datetime_value(value);
         } else {
             canonicalize_telephone_value(value);
         }
@@ -467,6 +494,20 @@ fn canonicalize_link_value(value: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// Canonicalise one DateTime value in place: its zone takes the database's
+/// spelling and `utc` is computed from `value` and `zone`, replacing any the
+/// writer sent. A value that does not resolve is left as it is, for
+/// [`check_value_shape`] to refuse in words.
+fn canonicalize_datetime_value(value: &mut Value) {
+    if let Ok(resolved) = crate::content::datetime::resolve_value(value) {
+        *value = serde_json::json!({
+            "value": resolved.local,
+            "zone": resolved.zone,
+            "utc": resolved.utc,
+        });
     }
 }
 
@@ -807,7 +848,7 @@ fn check_one(
         // declaration (`content::field_kinds::check_value`); a value that is
         // not an object is refused here as the other kinds are.
         FieldType::Plugin { .. } => value.is_object(),
-        FieldType::List | FieldType::Link | FieldType::Telephone => {
+        FieldType::List | FieldType::Link | FieldType::Telephone | FieldType::DateTime => {
             return check_value_shape(field, value)
                 .map_or(Ok(()), |message| Err(format!("{label}: {message}")));
         }
@@ -842,6 +883,7 @@ fn type_name(field_type: &FieldType) -> &'static str {
         FieldType::Link => "link",
         FieldType::List => "list value",
         FieldType::Telephone => "telephone number",
+        FieldType::DateTime => "date and time",
         FieldType::Plugin { .. } => "set of parts",
         _ => "value",
     }

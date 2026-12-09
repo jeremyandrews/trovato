@@ -310,6 +310,25 @@ pub enum FieldType {
     /// Added in the next release. Additive: a plugin that matches on
     /// `FieldType` needs a `_` arm or this one.
     Telephone,
+    /// A wall clock date and time in an IANA time zone, with the UTC instant
+    /// it names.
+    ///
+    /// Storage format: `{"value": "YYYY-MM-DDTHH:MM[:SS]", "zone": "<IANA
+    /// name>", "utc": "<RFC 3339 instant>"}`, for example `{"value":
+    /// "2026-12-01T22:00", "zone": "America/New_York", "utc":
+    /// "2026-12-02T03:00:00Z"}`. A writer sends `value` and `zone`; the kernel
+    /// computes `utc` (always in UTC, written with a `Z`) on every write and
+    /// ignores one the client sent. A zone the time zone database does not
+    /// know, an unparseable `value`, a missing zone and a local time that does
+    /// not exist in the zone (inside a spring forward gap) are refused. A
+    /// local time that happens twice (a fall back overlap) is the earlier
+    /// instant. Gather sorts and compares the field by `utc`. The field is
+    /// single valued and is not indexed by search. A field's optional
+    /// `settings.default_zone` names the zone its form selects first.
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    DateTime,
     /// A kind of field a plugin declares (an address, a geographic point, a
     /// rating scale): `kind` is `<plugin machine name>:<name>`, and the
     /// kernel looks up its parts in the declaring plugin's [`FieldKind`]
@@ -3496,6 +3515,7 @@ mod tests {
                 | FieldType::Link
                 | FieldType::List
                 | FieldType::Telephone
+                | FieldType::DateTime
                 | FieldType::Plugin { .. } => {}
             }
         }
@@ -3503,6 +3523,7 @@ mod tests {
         handled(&FieldType::Link);
         handled(&FieldType::List);
         handled(&FieldType::Telephone);
+        handled(&FieldType::DateTime);
         handled(&FieldType::Plugin {
             kind: "plugin:kind".into(),
         });

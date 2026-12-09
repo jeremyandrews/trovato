@@ -68,6 +68,7 @@ pub const TYPE_NAMES: &[&str] = &[
     "category_reference",
     "file",
     "date",
+    "datetime",
     "email",
     "compound",
     "blocks",
@@ -221,6 +222,7 @@ pub const KERNEL_LOOK_FILES: &[(&str, &str)] = kernel_looks![
     "date_iso",
     "date_range",
     "date_relative",
+    "datetime",
     "excerpt",
     "file_link",
     "file_table",
@@ -391,6 +393,7 @@ pub fn default_look_for_type(field_type: &FieldType) -> &'static str {
         FieldType::Integer | FieldType::Float => "number",
         FieldType::Boolean => "boolean_label",
         FieldType::Date => "date",
+        FieldType::DateTime => "datetime",
         FieldType::Email | FieldType::Telephone => "contact_link",
         FieldType::Link => "link",
         FieldType::List => "list_label",
@@ -411,6 +414,7 @@ pub fn default_look_for_type(field_type: &FieldType) -> &'static str {
 /// page drew by value shape, [`look_for_value`] decides.
 pub fn full_look_for_type(field_type: &FieldType) -> &'static str {
     match field_type {
+        FieldType::DateTime => "datetime",
         FieldType::Link => "link",
         FieldType::List => "list_label",
         FieldType::File => "file_link",
@@ -441,6 +445,7 @@ pub fn default_look(lens: &str, field_type: &FieldType) -> &'static str {
 /// value is not a list).
 pub fn look_for_value(field_type: Option<&FieldType>, value: &Value) -> Option<&'static str> {
     match field_type {
+        Some(FieldType::DateTime) => return Some("datetime"),
         Some(FieldType::Link) => return Some("link"),
         Some(FieldType::List) => return Some("list_label"),
         Some(FieldType::File) => return Some("file_link"),
@@ -1025,6 +1030,7 @@ mod tests {
             FieldType::Link,
             FieldType::List,
             FieldType::Telephone,
+            FieldType::DateTime,
             FieldType::Plugin { kind: "p:k".into() },
         ] {
             let look = find(default_look_for_type(&field_type)).unwrap();

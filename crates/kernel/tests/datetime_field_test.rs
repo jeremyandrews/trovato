@@ -119,7 +119,11 @@ fn the_form_offers_a_picker_and_a_zone_select_and_round_trips() {
         let app = shared_app().await;
         let item_type = fresh_type(app).await;
         let cookies = app
-            .create_and_login_admin("b414form", "correct-horse-battery-staple", "b414form@test.local")
+            .create_and_login_admin(
+                "b414form",
+                "correct-horse-battery-staple",
+                "b414form@test.local",
+            )
             .await;
 
         let page = app
@@ -135,16 +139,23 @@ fn the_form_offers_a_picker_and_a_zone_select_and_round_trips() {
         let html = body_string(page).await;
         assert!(html.contains(r#"type="datetime-local""#), "a picker");
         assert!(html.contains(r#"name="field_when_zone""#), "a zone select");
-        assert!(html.contains(r#"<optgroup label="Europe""#), "grouped by region");
         assert!(
-            html.contains(r#"<option value="Asia/Tokyo" selected"#),
+            html.contains(r#"<optgroup label="Europe""#),
+            "grouped by region"
+        );
+        assert!(
+            html.contains(r#"<option value="Asia&#x2F;Tokyo" selected"#),
             "the field's default zone is selected"
         );
-        assert!(html.contains(r#"for="field_when_zone""#), "the select is labelled");
+        assert!(
+            html.contains(r#"for="field_when_zone""#),
+            "the select is labelled"
+        );
 
-        let token = input_value(&html, "_token").unwrap();
-        let build = input_value(&html, "_form_build_id").unwrap();
-        let post = |when: &str, zone: &str, title: &str| {
+        // A form's token is single use: each post is made from its own page.
+        let post = |html: &str, when: &str, zone: &str, title: &str| {
+            let token = input_value(html, "_token").unwrap();
+            let build = input_value(html, "_form_build_id").unwrap();
             format!(
                 "_token={}&_form_build_id={}&title={}&field_when={}&field_when_zone={}&status=1",
                 urlencoding::encode(&token),
@@ -166,7 +177,13 @@ fn the_form_offers_a_picker_and_a_zone_select_and_round_trips() {
             )
         };
 
-        let ok = send(post("2026-12-01T22:00", "America/New_York", "B414 posted")).await;
+        let ok = send(post(
+            &html,
+            "2026-12-01T22:00",
+            "America/New_York",
+            "B414 posted",
+        ))
+        .await;
         assert_eq!(ok.status(), StatusCode::SEE_OTHER);
         let fields: serde_json::Value =
             sqlx::query_scalar("SELECT fields FROM item WHERE type = $1 AND title = 'B414 posted'")
@@ -180,9 +197,28 @@ fn the_form_offers_a_picker_and_a_zone_select_and_round_trips() {
                    "utc": "2026-12-02T03:00:00Z"})
         );
 
-        let gap = send(post("2026-03-08T02:30", "America/New_York", "B414 gap")).await;
+        let again = app
+            .request_with_cookies(
+                Request::builder()
+                    .uri(format!("/item/add/{item_type}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let again = body_string(again).await;
+        let gap = send(post(
+            &again,
+            "2026-03-08T02:30",
+            "America/New_York",
+            "B414 gap",
+        ))
+        .await;
         let gap_html = body_string(gap).await;
-        assert!(gap_html.contains("does not exist"), "the form shows the refusal");
+        assert!(
+            gap_html.contains("does not exist"),
+            "the form shows the refusal"
+        );
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM item WHERE type = $1 AND title = 'B414 gap'")
                 .bind(&item_type)
@@ -251,7 +287,14 @@ async fn titles(
     let result = app
         .state
         .gather()
-        .execute_definition(&definition, &display(), 1, HashMap::new(), LIVE_STAGE_ID, &ctx)
+        .execute_definition(
+            &definition,
+            &display(),
+            1,
+            HashMap::new(),
+            LIVE_STAGE_ID,
+            &ctx,
+        )
         .await
         .expect("gather executes");
     result
@@ -262,16 +305,20 @@ async fn titles(
         .collect()
 }
 
-
 async fn three_zones(app: &TestApp, item_type: &str) {
     for (title, when, zone) in [
         ("NewYork", "2026-12-01T22:00", "America/New_York"), // 2026-12-02T03:00Z
         ("London", "2026-12-02T07:00", "Europe/London"),     // 2026-12-02T07:00Z
         ("Tokyo", "2026-12-02T07:00", "Asia/Tokyo"),         // 2026-12-01T22:00Z
     ] {
-        create(app, item_type, title, json!({"field_when": {"value": when, "zone": zone}}))
-            .await
-            .expect("create");
+        create(
+            app,
+            item_type,
+            title,
+            json!({"field_when": {"value": when, "zone": zone}}),
+        )
+        .await
+        .expect("create");
     }
 }
 
@@ -297,7 +344,10 @@ fn gather_sorts_and_filters_by_the_instant_not_the_wall_clock() {
             titles(
                 app,
                 &item_type,
-                vec![filter(FilterOperator::GreaterOrEqual, "2026-12-01T22:00 America/New_York")],
+                vec![filter(
+                    FilterOperator::GreaterOrEqual,
+                    "2026-12-01T22:00 America/New_York"
+                )],
                 SortDirection::Asc
             )
             .await,
@@ -321,7 +371,10 @@ fn gather_sorts_and_filters_by_the_instant_not_the_wall_clock() {
             titles(
                 app,
                 &item_type,
-                vec![filter(FilterOperator::Equals, "2026-12-02T16:00 Asia/Tokyo")],
+                vec![filter(
+                    FilterOperator::Equals,
+                    "2026-12-02T16:00 Asia/Tokyo"
+                )],
                 SortDirection::Asc
             )
             .await,
@@ -354,7 +407,10 @@ fn the_shared_write_check_refuses_a_gap_and_computes_utc() {
         .await
         .unwrap_err();
         let text = format!("{error:#}");
-        assert!(text.contains("When") && text.contains("does not exist"), "{text}");
+        assert!(
+            text.contains("When") && text.contains("does not exist"),
+            "{text}"
+        );
     });
 }
 
@@ -383,7 +439,9 @@ fn an_imported_item_gets_its_utc_and_a_bad_zone_is_refused_with_its_line() {
             })
         };
         let text = format!("{}\n", line(id, "America/New_York"));
-        let report = import(&app.state, text.as_bytes(), false).await.expect("imports");
+        let report = import(&app.state, text.as_bytes(), false)
+            .await
+            .expect("imports");
         assert_eq!(report.of("item").created, 1);
         let fields: serde_json::Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
             .bind(id)
@@ -393,7 +451,9 @@ fn an_imported_item_gets_its_utc_and_a_bad_zone_is_refused_with_its_line() {
         assert_eq!(fields["field_when"]["utc"], "2026-12-02T03:00:00Z");
 
         let bad = format!("{}\n", line(Uuid::now_v7(), "Nowhere/Land"));
-        let error = import(&app.state, bad.as_bytes(), false).await.expect_err("refused");
+        let error = import(&app.state, bad.as_bytes(), false)
+            .await
+            .expect_err("refused");
         assert!(format!("{error:#}").contains("Nowhere/Land"));
     });
 }

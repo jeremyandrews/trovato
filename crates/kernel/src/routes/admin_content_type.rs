@@ -62,6 +62,7 @@ const FIELD_TYPE_OPTIONS: &[(&str, &str)] = &[
     ("link", "Link"),
     ("list", "List (fixed choices)"),
     ("telephone", "Telephone"),
+    ("datetime", "Date and time"),
 ];
 
 /// The preview choices of a content type: value and English label,
@@ -1288,6 +1289,8 @@ struct FieldEditValues {
     filterable: bool,
     /// A List field's allowed values, one `key|label` per line.
     allowed_values: Option<String>,
+    /// A Date and time field's default zone, `None` for any other kind.
+    default_zone: Option<String>,
 }
 
 /// Parse a List field's "Allowed values" textarea: one `key|label` per line,
@@ -1379,6 +1382,34 @@ fn field_edit_form(
                 .weight(2),
         );
     }
+    if let Some(default_zone) = &values.default_zone {
+        form = form.element(
+            "default_zone",
+            FormElement::select(Vec::new())
+                .title("Default time zone")
+                .description(
+                    "The zone the time zone select starts on for new values. Leave empty \
+                     for UTC.",
+                )
+                .option_groups(
+                    crate::content::datetime::zone_groups()
+                        .into_iter()
+                        .map(|(region, zones)| {
+                            (
+                                region.to_string(),
+                                zones
+                                    .into_iter()
+                                    .map(|z| (z.to_string(), z.replace('_', " ")))
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                )
+                .data_options()
+                .default_value(default_zone.clone())
+                .weight(2),
+        );
+    }
     if let Some(allowed_values) = &values.allowed_values {
         form = form.element(
             "allowed_values",
@@ -1412,6 +1443,8 @@ fn field_edit_form(
                 .description(
                     if matches!(field.field_type, trovato_sdk::types::FieldType::Link) {
                         "A Link field holds a single value: this must be 1."
+                    } else if matches!(field.field_type, trovato_sdk::types::FieldType::DateTime) {
+                        "A Date and time field holds a single value: this must be 1."
                     } else {
                         "Maximum number of values. Use 1 for a single value, -1 for unlimited."
                     },
@@ -1475,6 +1508,8 @@ async fn render_field_edit(
         category: field_category(field).map(str::to_string),
         filterable: filterable.marked,
         allowed_values: is_list_field.then(|| allowed_values_text(field)),
+        default_zone: matches!(field.field_type, trovato_sdk::types::FieldType::DateTime)
+            .then(|| crate::content::datetime::default_zone_setting(&field.settings)),
     });
     let path = format!("/admin/structure/types/{type_name}/fields/{field_name}/edit");
     let viewer = super::helpers::user_context_for(state, user).await;
@@ -1583,7 +1618,28 @@ async fn edit_field_submit(
             "A Link field holds a single value: Number of values must be 1.",
         ));
     }
+    if matches!(field.field_type, trovato_sdk::types::FieldType::DateTime) && cardinality != 1 {
+        errors.push(ValidationError::field(
+            "cardinality",
+            "A Date and time field holds a single value: Number of values must be 1.",
+        ));
+    }
 
+    let is_datetime_field = matches!(field.field_type, trovato_sdk::types::FieldType::DateTime);
+    let default_zone_input = posted
+        .get("default_zone")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if is_datetime_field
+        && !default_zone_input.is_empty()
+        && default_zone_input.parse::<chrono_tz::Tz>().is_err()
+    {
+        errors.push(ValidationError::field(
+            "default_zone",
+            "The default time zone is not a time zone the kernel knows.",
+        ));
+    }
     let is_list_field = matches!(field.field_type, trovato_sdk::types::FieldType::List);
     let allowed_values_input = posted.get("allowed_values").unwrap_or_default().to_string();
     let allowed_values = if is_list_field {
@@ -1640,6 +1696,7 @@ async fn edit_field_submit(
                     category,
                     filterable,
                     allowed_values: is_list_field.then_some(allowed_values_input),
+                    default_zone: is_datetime_field.then(|| default_zone_input.clone()),
                 };
                 return render_field_edit(
                     &state,
@@ -1660,17 +1717,27 @@ async fn edit_field_submit(
         crate::gather::field_index::SETTING,
         serde_json::Value::Bool(filterable),
     )];
+    let mut settings_changes = Vec::new();
+    if filterable_offered {
+        settings_changes.extend(filterable_setting);
+    }
+    if is_datetime_field {
+        settings_changes.push((
+            "default_zone",
+            if default_zone_input.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(default_zone_input.clone())
+            },
+        ));
+    }
     let edit = crate::content::FieldEdit {
         label: &label,
         required,
         cardinality,
         category: category.as_deref(),
         allowed_values: allowed_values.as_deref(),
-        settings: if filterable_offered {
-            &filterable_setting
-        } else {
-            &[]
-        },
+        settings: &settings_changes,
     };
     match state
         .content_types()

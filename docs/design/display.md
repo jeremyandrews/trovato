@@ -136,7 +136,7 @@ the plan item that fixes them.
 - Field types are those of `FieldType`
   (`crates/plugin-sdk/src/types.rs:243`): Text, TextLong, Integer, Float,
   Boolean, RecordReference, File, Date, Email, Compound, Blocks, PageBuilder,
-  CategoryReference, Link, List, Telephone. There is no image type: an image is
+  CategoryReference, Link, List, Telephone, DateTime. There is no image type: an image is
   a File value whose file is `image/*`.
 - Teasers are built four separate ways today:
   - the promoted listing on the front page, `render_promoted_listing`
@@ -418,6 +418,7 @@ look implements them:
 | Integer, Float | `number`, `number_compact`, `percent`, `currency` | Thousands separator by locale, scale (decimals), prefix and suffix; compact (1.2k); percent; currency code. |
 | Boolean | `boolean_label`, `boolean_icon`, `boolean_if_true` | Label pair (Yes/No or custom); icon with a text alternative; shown only when true. |
 | Date | `date`, `date_custom`, `date_relative`, `date_iso`, `date_range`, `date_badge` | Preset (short, medium, long); custom pattern from a fixed token set; relative ("3 days ago") with granularity and a `<time datetime>` always present; ISO 8601; a range from a start and end field with same day collapse; a calendar badge (day over month). |
+| DateTime | `datetime` | The wall clock time in the field's own zone with the zone's abbreviation (`Tuesday 1 December 2026, 22:00 EST`), in a `<time>` element carrying the UTC instant. A template can read `value`, `zone` and `utc`. |
 | Email, Telephone | `contact_link`, `contact_plain` | `mailto:` and `tel:` links, or plain text. |
 | Link | `link`, `link_button`, `link_url` | Title or URL as text, trim, `rel` (`nofollow`, `noopener`, `sponsored`, `ugc`), new tab (adds `noopener` and a visually hidden "opens in a new tab"); as a button styled link; the URL only. |
 | List | `list_label`, `list_key`, `list_chips` | The allowed value's label, its key, or chips. |

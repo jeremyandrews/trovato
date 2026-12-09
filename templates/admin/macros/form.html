@@ -91,7 +91,7 @@
     `native` set is a language named in itself: never translated, and marked
     with its own `lang` (its value). `empty` adds a first,
     empty option with that text. -#}
-{% macro select(name, label, options, value="", id="", hint="", required=false, optional=false, errors=false, empty="", translate_options=false, multiple=false, values=false, attrs="", disabled=false, wrapper="") %}
+{% macro select(name, label, options, value="", id="", hint="", required=false, optional=false, errors=false, empty="", translate_options=false, multiple=false, values=false, attrs="", disabled=false, wrapper="", groups=false) %}
 {% set fid = id | default(value=name) %}{% if not fid %}{% set fid = name %}{% endif %}
 {% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and (e.field == fid or e.field == name) %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
 <div class="form-item form-item--select{% if error %} form-item--error{% endif %}{% if wrapper %} {{ wrapper }}{% endif %}">
@@ -104,6 +104,7 @@
         {% if o is object and o.native is defined and o.native %}{% set native = true %}{% else %}{% set native = false %}{% endif %}
         <option value="{{ v }}"{% if multiple %}{% if values and v in values %} selected{% endif %}{% elif v ~ "" == value ~ "" %} selected{% endif %}{% if native %} lang="{{ v }}"{% endif %}>{% if translate_options and not native %}{{ t(s=l) }}{% else %}{{ l }}{% endif %}</option>
         {% endfor %}
+        {% if groups %}{% for g in groups %}<optgroup label="{{ g.0 }}">{% for o in g.1 %}<option value="{{ o.0 }}"{% if o.0 ~ "" == value ~ "" %} selected{% endif %}>{{ o.1 }}</option>{% endfor %}</optgroup>{% endfor %}{% endif %}
     </select>
 </div>
 {% endmacro select %}
