@@ -2232,6 +2232,43 @@ column, store the key as text or filter on it in a [query](#queries).
 To count, sum or group your own rows, use `host::query` with `group_by` and
 `aggregates` ([Queries](#queries)) rather than raw SQL.
 
+### Several writes at once
+
+`db::batch` commits up to 50 writes on your own tables together or not at all.
+Each op is an `insert`, `update`, `delete` or `upsert` taking what its single
+call takes, and passes the same checks before anything runs. An `update` also
+takes `add`, a map of column to integer written as `col = col + n` (negative
+subtracts), and an `update` or `delete` with `"guard": true` rolls the whole
+batch back when it matches no row. The result has one entry per op: the row for
+an insert or upsert, `{"rows": n}` otherwise.
+
+Reserving part of a refundable balance, only if that much is left:
+
+```rust
+let batch = db::batch(&[
+    json!({"op": "update", "table": "pay_payable", "guard": true,
+           "add": {"refundable_minor": -amount},
+           "where": [{"field": "id", "op": "=", "value": payable},
+                     {"field": "refundable_minor", "op": ">=", "value": amount}]}),
+    json!({"op": "insert", "table": "pay_refund",
+           "data": {"id": refund_id, "payable": payable, "amount_minor": amount}}),
+]);
+match batch {
+    Ok(_) => { /* reserved, and the refund row is written */ }
+    Err(host_errors::ERR_DB_GUARD_UNMATCHED) => { /* less than `amount` was left */ }
+    Err(host_errors::ERR_DB_CONSTRAINT) => { /* this refund id was already recorded */ }
+    Err(code) => { /* any other host error */ }
+}
+```
+
+Two requests reserving at once cannot both succeed: the second update waits for
+the first to commit, then finds the balance too low and matches no row.
+
+Ops cannot refer to one another's results, so a row whose id a later op needs
+gets an id the plugin made itself, such as a UUID. More than 50 ops is `-82`,
+a malformed op or an empty array is `-14`, and each statement has the same
+5 second limit a single call has. There is no raw SQL in a batch.
+
 ### Raw SQL (Requires `raw_sql`)
 
 `raw_sql = true` under `[capabilities]` lets a plugin read any table outside
@@ -2343,6 +2380,19 @@ if host::plugin_exists("other_plugin") {
     )?;
 }
 ```
+
+A function reached through `invoke` can ask which plugin called it:
+
+```rust
+// Refuse everyone but the payments plugin.
+if host::invoke_caller().as_deref() != Some("payments") {
+    return Err("refund is only for the payments plugin".to_string());
+}
+```
+
+`invoke_caller` is the direct caller, so in a chain from A to B to C, C sees B.
+It is `None` in a tap the kernel dispatched. The kernel sets it, so the callee
+cannot be told a different name.
 
 ---
 
