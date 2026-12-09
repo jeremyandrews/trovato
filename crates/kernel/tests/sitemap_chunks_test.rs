@@ -261,19 +261,31 @@ fn an_item_edited_between_two_chunk_reads_is_not_listed_twice() {
         let ids = eight_items(app, tenant, "b501_edit").await;
 
         let mut seen = chunk(app, tenant, 1, 3).await.expect("chunk 1");
-        // The oldest item is edited: it is now the newest, ahead of chunk 1.
+        // The oldest item is edited: it is now the newest, ahead of chunk 1,
+        // and is listed once the list is built again.
         set_changed(app, ids[0], FIRST_CHANGE + 9 * DAY).await;
         seen.extend(chunk(app, tenant, 2, 3).await.expect("chunk 2"));
         seen.extend(chunk(app, tenant, 3, 3).await.expect("chunk 3"));
 
-        let mut unique = seen.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(
-            unique.len(),
-            seen.len(),
-            "an item was listed twice: {seen:?}"
-        );
+        let others: Vec<Uuid> = ids[1..].iter().rev().copied().collect();
+        assert_eq!(seen, others, "every other item once, newest change first");
+    });
+}
+
+#[test]
+fn a_chunk_never_lists_more_than_the_chunk_size() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = blog(app).await;
+        item_type(app, "b501_limit", serde_json::json!({ "fields": [] })).await;
+        let ids = eight_items(app, tenant, "b501_limit").await;
+
+        assert!(chunk(app, tenant, 2, 3).await.is_some());
+        // The oldest item is moved into the range of chunk 2, which now holds
+        // four rows between its keys.
+        set_changed(app, ids[0], FIRST_CHANGE + 3 * DAY + 3600).await;
+        let second = chunk(app, tenant, 2, 3).await.expect("chunk 2");
+        assert_eq!(second.len(), 3, "{second:?}");
     });
 }
 
@@ -383,6 +395,30 @@ fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not
     });
 }
 
+/// A URL alias, `path` for `source`, on the default blog; removed when the
+/// test ends.
+async fn alias(app: &TestApp, source: &str, path: &str) {
+    sqlx::query(
+        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id) \
+         VALUES ($1, $2, $3, 'en', $4, 0, 0, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(source)
+    .bind(path)
+    .bind(LIVE_STAGE_ID)
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+    .execute(&app.db)
+    .await
+    .expect("create alias");
+    let (db, source) = (app.db.clone(), source.to_string());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+            .bind(source)
+            .execute(&db)
+            .await;
+    });
+}
+
 fn gather(id: &str, canonical: &str, permission: Option<&str>) -> GatherQuery {
     GatherQuery {
         query_id: id.to_string(),
@@ -433,6 +469,25 @@ fn the_pages_sitemap_lists_the_gather_pages_an_anonymous_visitor_may_run() {
             });
         }
 
+        // Only an address a URL alias sends to the gather serves the page.
+        for (id, path) in [
+            (format!("b501-open-{run}"), &open),
+            (format!("b501-gated-{run}"), &gated),
+        ] {
+            alias(app, &format!("/gather/{id}"), path).await;
+        }
+        let unserved = format!("/unserved-{run}");
+        let id = format!("b501-unserved-{run}");
+        app.state
+            .gather()
+            .register_query(gather(&id, &unserved, None))
+            .await
+            .expect("register gather");
+        let state = app.state.clone();
+        defer_cleanup(move || async move {
+            let _ = state.gather().delete_query(&id).await;
+        });
+
         let response = pages_xml(&app.state).await;
         assert_eq!(response.status(), StatusCode::OK);
         let xml = body(response).await;
@@ -440,6 +495,10 @@ fn the_pages_sitemap_lists_the_gather_pages_an_anonymous_visitor_may_run() {
         assert!(
             !xml.contains(&gated),
             "a gather anonymous may not run is listed: {xml}"
+        );
+        assert!(
+            !xml.contains(&unserved),
+            "a canonical address nothing serves is listed: {xml}"
         );
         assert!(
             !xml.contains(&format!("topics-{run}")),
@@ -573,7 +632,7 @@ fn the_content_type_form_refuses_a_field_that_is_not_a_checkbox() {
 }
 
 #[test]
-fn an_item_written_while_the_boundary_list_is_cached_costs_no_other_item_its_place() {
+fn an_item_written_while_the_boundary_list_is_cached_is_listed_at_once() {
     run_test(async {
         let app = shared_app().await;
         let tenant = blog(app).await;
@@ -583,27 +642,56 @@ fn an_item_written_while_the_boundary_list_is_cached_costs_no_other_item_its_pla
             .await
             .expect("builds the boundary list");
 
-        // The new item makes chunk 1 one row too long: it serves the chunk it
-        // can and the list is built again by the next request.
-        ids.push(
-            item(
-                app,
-                tenant,
-                "b501_rebuild",
-                FIRST_CHANGE + 9 * DAY,
-                serde_json::json!({}),
-            )
-            .await,
-        );
-        chunk(app, tenant, 1, 3)
-            .await
-            .expect("serves the stale chunk 1");
-
+        // The new item is above every key of the cached list, so it is listed
+        // at once; it makes chunk 1 one row too long, which leaves out chunk 1's
+        // oldest row until the list is rebuilt, and no other item.
+        let newest = item(
+            app,
+            tenant,
+            "b501_rebuild",
+            FIRST_CHANGE + 9 * DAY,
+            serde_json::json!({}),
+        )
+        .await;
         let mut seen = Vec::new();
         for n in 1..=4 {
             seen.extend(chunk(app, tenant, n, 3).await.unwrap_or_default());
         }
         ids.reverse();
-        assert_eq!(seen, ids, "every item once, newest change first");
+        ids.remove(2);
+        ids.insert(0, newest);
+        assert_eq!(seen, ids, "the new item once, the others in order");
+    });
+}
+
+#[test]
+fn a_blog_with_nothing_to_list_keeps_its_empty_list_instead_of_walking_again() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = blog(app).await;
+        item_type(
+            app,
+            "b501_nothing",
+            serde_json::json!({ "fields": [], "sitemap": false }),
+        )
+        .await;
+        item(
+            app,
+            tenant,
+            "b501_nothing",
+            FIRST_CHANGE,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(chunk(app, tenant, 1, 3).await, None);
+
+        // Unexcluded by hand, behind the list's back: only a second walk would
+        // see it, and the cached empty list answers instead.
+        sqlx::query("UPDATE item SET type = 'page' WHERE tenant_id = $1")
+            .bind(tenant)
+            .execute(&app.db)
+            .await
+            .expect("retype");
+        assert_eq!(chunk(app, tenant, 1, 3).await, None);
     });
 }

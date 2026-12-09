@@ -6,14 +6,21 @@
 //! `SITEMAP_CHUNK`th row, found by one walk over the index and kept in the
 //! cache for [`BOUNDARY_LIFETIME_SECS`]. A chunk is the rows between its own
 //! start key and the next chunk's, so a row written, deleted or edited while
-//! the list is cached moves between chunks without showing up in two of them.
+//! the list is cached moves between chunks without showing up in two of them
+//! when the chunks are read in order. Chunk 1 has no upper key, so a new row is
+//! listed at once; when that makes chunk 1 one row too long its oldest row is
+//! left out and the list is built again, at most once in
+//! [`OVERFLOW_REBUILD_AFTER_SECS`], so a busy site does not walk its index for
+//! every row it publishes.
 //!
 //! The walk applies the blog, the stage, `status` and the type exclusions,
 //! which the index carries. The group rules, the per item exclusion and the
 //! anonymous access pass act on the rows of one chunk, which may therefore
 //! hold fewer than [`SITEMAP_CHUNK`] entries; a chunk never borrows from the
-//! next. A row written while a list is cached can push the oldest row of
-//! chunk 1 out of its limit until the list is rebuilt.
+//! next.
+//!
+//! A translated item is one entry per language, so a chunk lists
+//! [`chunk_size`] items to hold at most [`SITEMAP_CHUNK`] entries.
 
 use std::collections::HashMap;
 
@@ -37,6 +44,36 @@ pub const SITEMAP_CHECK_CHUNK: usize = 1_000;
 
 /// How long a boundary list is kept before the next request rebuilds it.
 const BOUNDARY_LIFETIME_SECS: u64 = 3600;
+
+/// How long a list of no chunks is kept: short, so a blog's first items are
+/// listed soon, but long enough that a blog with nothing to list (or only
+/// excluded types) does not walk its index on every request.
+const EMPTY_BOUNDARY_LIFETIME_SECS: u64 = 60;
+
+/// How old a boundary list must be before a full first chunk may discard it.
+const OVERFLOW_REBUILD_AFTER_SECS: i64 = 600;
+
+/// One rebuild of a boundary list at a time in this process, so requests that
+/// find the list expired wait for one walk instead of each starting their own.
+static REBUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How many items a chunk lists: [`SITEMAP_CHUNK`] shared among the languages
+/// an item can be listed in, so a chunk never holds more entries than the
+/// protocol allows.
+pub(super) fn chunk_size(state: &AppState) -> usize {
+    items_per_chunk(state.known_languages().len())
+}
+
+fn items_per_chunk(languages: usize) -> usize {
+    SITEMAP_CHUNK / languages.max(1)
+}
+
+/// Where each chunk starts, and when the walk that found out ran.
+#[derive(Debug, Serialize, Deserialize)]
+struct BoundaryList {
+    built: i64,
+    starts: Vec<ChunkStart>,
+}
 
 /// The key of the newest row of a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,9 +157,9 @@ fn boundary_sql(exclusions: &Exclusions, size: usize) -> String {
         .to_string(PostgresQueryBuilder)
 }
 
-/// One chunk: the rows from `start` (none for chunk 1) down to, not
-/// including, `next`, at most `size` of them, with the group rules `group`
-/// and the per item exclusions.
+/// One chunk: the rows from `start` (none for chunk 1) down to, not including,
+/// `next`, at most `size` of them and one more to tell a list that is out of
+/// date, with the group rules `group` and the per item exclusions.
 fn chunk_sql(
     exclusions: &Exclusions,
     group: Option<&crate::group::GroupPredicate>,
@@ -177,11 +214,18 @@ async fn boundaries(
     state: &AppState,
     exclusions: &Exclusions,
     size: usize,
-) -> anyhow::Result<Vec<ChunkStart>> {
+) -> anyhow::Result<BoundaryList> {
     let key = boundary_key(exclusions, size);
-    if let Some(cached) = state.cache().get(&key).await
-        && let Ok(list) = serde_json::from_str(&cached)
-    {
+    let read = || async {
+        let cached = state.cache().get(&key).await?;
+        serde_json::from_str::<BoundaryList>(&cached).ok()
+    };
+    if let Some(list) = read().await {
+        return Ok(list);
+    }
+    let _rebuild = REBUILD.lock().await;
+    // A request that held the lock first may have built it.
+    if let Some(list) = read().await {
         return Ok(list);
     }
     // A fixed shape whose values the query builder escaped.
@@ -189,25 +233,30 @@ async fn boundaries(
         sqlx::query_as(sqlx::AssertSqlSafe(boundary_sql(exclusions, size)))
             .fetch_all(state.db())
             .await?;
-    let list: Vec<ChunkStart> = rows
-        .into_iter()
-        .map(|(changed, id)| ChunkStart { changed, id })
-        .collect();
-    // An empty list is not kept: the walk of no rows is free, and a site's
-    // first items would otherwise wait out the lifetime to be listed.
-    if !list.is_empty() {
-        let json = serde_json::to_string(&list)?;
-        state
-            .cache()
-            .set(&key, &json, BOUNDARY_LIFETIME_SECS, &[])
-            .await;
-    }
+    let list = BoundaryList {
+        built: chrono::Utc::now().timestamp(),
+        starts: rows
+            .into_iter()
+            .map(|(changed, id)| ChunkStart { changed, id })
+            .collect(),
+    };
+    let lifetime = if list.starts.is_empty() {
+        EMPTY_BOUNDARY_LIFETIME_SECS
+    } else {
+        BOUNDARY_LIFETIME_SECS
+    };
+    state
+        .cache()
+        .set(&key, &serde_json::to_string(&list)?, lifetime, &[])
+        .await;
     Ok(list)
 }
 
 /// The start of every chunk of `size` items, for the index.
 pub(super) async fn chunk_starts(state: &AppState, size: usize) -> anyhow::Result<Vec<ChunkStart>> {
-    boundaries(state, &Exclusions::load(state).await?, size).await
+    Ok(boundaries(state, &Exclusions::load(state).await?, size)
+        .await?
+        .starts)
 }
 
 /// Row type for the chunk query.
@@ -240,8 +289,8 @@ async fn chunk_rows(
     check: usize,
 ) -> anyhow::Result<Option<Vec<(Uuid, i64)>>> {
     let exclusions = Exclusions::load(state).await?;
-    let starts = boundaries(state, &exclusions, size).await?;
-    let Some(start) = n.checked_sub(1).and_then(|i| starts.get(i)) else {
+    let list = boundaries(state, &exclusions, size).await?;
+    let Some(start) = n.checked_sub(1).and_then(|i| list.starts.get(i)) else {
         return Ok(None);
     };
     let group = state.items().listing_group_predicate(anonymous, None).await;
@@ -249,22 +298,24 @@ async fn chunk_rows(
         &exclusions,
         group.as_ref(),
         (n > 1).then_some(start),
-        starts.get(n),
+        list.starts.get(n),
         size,
     );
     // A fixed shape whose values the query builder escaped.
     let mut rows = sqlx::query_as::<_, SitemapRow>(sqlx::AssertSqlSafe(sql))
         .fetch_all(state.db())
         .await?;
-    // One row more than a chunk holds means the cached list is out of date (a
-    // row was written since it was built): serve the chunk and have the next
-    // request build the list again.
+    // One row more than a chunk holds means a row was written since the list
+    // was built: serve the chunk, and have the list built again once it is old
+    // enough that doing so is not a walk for every write.
     if rows.len() > size {
         rows.truncate(size);
-        state
-            .cache()
-            .invalidate(&boundary_key(&exclusions, size))
-            .await;
+        if chrono::Utc::now().timestamp() - list.built >= OVERFLOW_REBUILD_AFTER_SECS {
+            state
+                .cache()
+                .invalidate(&boundary_key(&exclusions, size))
+                .await;
+        }
     }
     if anonymous.is_admin() || anonymous.has_permission("access content") {
         return Ok(Some(rows.into_iter().map(|r| (r.id, r.changed)).collect()));
@@ -307,7 +358,7 @@ pub async fn sitemap_item_rows_in_chunks(
 ) -> anyhow::Result<Vec<(Uuid, i64)>> {
     let mut all = Vec::new();
     let mut n = 1;
-    while let Some(rows) = chunk_rows(state, anonymous, n, SITEMAP_CHUNK, check).await? {
+    while let Some(rows) = chunk_rows(state, anonymous, n, chunk_size(state), check).await? {
         all.extend(rows);
         n += 1;
     }
@@ -331,6 +382,7 @@ struct TranslationRow {
 /// Chunk `n` of `size` items as a `<urlset>`, 404 past the last chunk.
 #[doc(hidden)]
 pub async fn chunk_xml(state: &AppState, n: usize, size: usize) -> Response {
+    let size = size.max(1);
     let anonymous = crate::routes::helpers::anonymous_user_context(state).await;
     let items = match chunk_rows(state, &anonymous, n, size, SITEMAP_CHECK_CHUNK).await {
         Ok(Some(rows)) => rows,
@@ -475,9 +527,20 @@ mod tests {
             sql.contains("ORDER BY \"changed\" DESC, \"id\" DESC"),
             "{sql}"
         );
-        // One more than a chunk holds, to tell a cached list that is out of date.
-        assert!(sql.ends_with("LIMIT 4"), "{sql}");
+        // One more than a chunk holds, to tell a list that is out of date.
+        assert!(sql.contains("LIMIT 4"), "{sql}");
         assert!(!sql.contains("OFFSET"), "{sql}");
+    }
+
+    /// Every item is one entry per language at most, so a full chunk of any
+    /// language count stays within the protocol's limit.
+    #[test]
+    fn a_full_chunk_of_translated_items_stays_within_the_protocol_limit() {
+        for languages in 0..=40 {
+            assert!(items_per_chunk(languages) * languages.max(1) <= SITEMAP_CHUNK);
+        }
+        assert_eq!(items_per_chunk(1), SITEMAP_CHUNK);
+        assert_eq!(items_per_chunk(2), SITEMAP_CHUNK / 2);
     }
 
     /// Chunk 1 has no upper key, so a row written since the list was cached

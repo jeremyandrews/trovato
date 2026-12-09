@@ -14,7 +14,7 @@ A plugin may not claim any of these paths.
 
 ## Item chunks
 
-A chunk lists at most 50,000 items, the protocol's limit, and each is read by
+A chunk lists at most 50,000 addresses, the protocol's limit, and each is read by
 one query over `(changed DESC, id DESC)` that starts where the chunk starts and
 stops at its limit, so a request costs one chunk however large the site. The
 index's `<lastmod>` for a chunk is the newest `changed` among its items.
@@ -22,16 +22,22 @@ index's `<lastmod>` for a chunk is the newest `changed` among its items.
 Where each chunk starts comes from a boundary list: one walk over the item
 index that records the key of every 50,000th item. The list is kept in the
 cache for an hour and rebuilt by the first request after that. Between
-rebuilds a chunk number keeps its items: one edited, added or removed in the
-meantime moves to chunk 1 or leaves, and no item is listed in two chunks.
-Chunk numbers are stable for an hour, not for ever, so a crawler reads the
-index again. A chunk past the last answers 404.
+rebuilds a chunk number keeps its range of the list, so an item edited, added or
+removed in the meantime moves to chunk 1 or leaves, and a crawler that reads
+the chunks in order sees no item twice. An item that moves while a crawler
+reads the chunks in another order can be listed twice, or once the next time.
+When a new item makes chunk 1 one row too long, the chunk's oldest row is left
+out and the list is rebuilt, at most once in ten minutes, so a busy site does
+not walk its index for every page it publishes. A site with nothing to list
+rebuilds its list every minute, so its first items appear soon. Chunk numbers are stable for an hour, not for ever, so a crawler
+reads the index again. Only one rebuild runs at a time on a server. A chunk past the last answers 404.
 
 A chunk can list fewer than 50,000 items: the rows a group hides, an item a
 plugin denies and, when the anonymous role lacks `access content`, any item the
 item check refuses are dropped from it, and it never borrows from the next. A
-translated item is one entry per language, so a multilingual site's chunk
-holds more than one entry per item. The sitemap never names an address the
+translated item is one entry per language, so a multilingual site's chunks hold
+50,000 divided by the number of configured languages items, which keeps every
+chunk within 50,000 addresses. The sitemap never names an address the
 anonymous visitor would be refused.
 
 ## Leaving pages out
@@ -53,6 +59,8 @@ that the page needs a `noindex` meta tag.
 ## Listing pages
 
 `/sitemap-pages.xml` lists each gather on this site whose `canonical_url` has
-no `{argument}` segment and which the anonymous visitor may run. A gather that
+no `{argument}` segment, which the anonymous visitor may run and which a URL
+alias on the blog sends to the gather: a `canonical_url` alone does not serve
+the page. A gather that
 needs a permission the anonymous role lacks is not listed. Entries carry no
 `<lastmod>`. Gathers with arguments, such as `/topics/{slug}`, are not listed.

@@ -24,6 +24,7 @@
 //! same function the item and front pages use for their `<head>` tags, so a
 //! crawler cannot be told two different stories about the same page.
 
+use super::sitemap_items::chunk_size;
 pub use super::sitemap_items::{
     SITEMAP_CHECK_CHUNK, SITEMAP_CHUNK, sitemap_item_rows, sitemap_item_rows_in_chunks,
 };
@@ -237,7 +238,7 @@ async fn robots_txt(State(state): State<AppState>) -> Response {
 }
 
 async fn sitemap_index(State(state): State<AppState>) -> Response {
-    index_xml(&state, SITEMAP_CHUNK).await
+    index_xml(&state, chunk_size(&state)).await
 }
 
 async fn sitemap_pages(State(state): State<AppState>) -> Response {
@@ -247,7 +248,7 @@ async fn sitemap_pages(State(state): State<AppState>) -> Response {
 /// `/sitemap-items-<n>.xml`; any other name under that prefix is a 404.
 async fn sitemap_item_chunk(State(state): State<AppState>, Path(file): Path<String>) -> Response {
     match chunk_number(&file) {
-        Some(n) => chunk_xml(&state, n, SITEMAP_CHUNK).await,
+        Some(n) => chunk_xml(&state, n, chunk_size(&state)).await,
         None => axum::http::StatusCode::NOT_FOUND.into_response(),
     }
 }

@@ -274,7 +274,9 @@ async fn sitemap() -> (StatusCode, String) {
     let (status, index) = get("/sitemap.xml", "", "application/xml").await;
     let mut all = String::new();
     for path in common::sitemap_chunk_paths(&index) {
-        all.push_str(&get(&path, "", "application/xml").await.1);
+        let (chunk_status, chunk) = get(&path, "", "application/xml").await;
+        assert_eq!(chunk_status, StatusCode::OK, "{path}");
+        all.push_str(&chunk);
     }
     (status, all)
 }

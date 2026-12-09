@@ -12,6 +12,7 @@ use crate::state::AppState;
 /// `changed` of its newest item when the boundary list was built.
 #[doc(hidden)]
 pub async fn index_xml(state: &AppState, size: usize) -> Response {
+    let size = size.max(1);
     let starts = match items::chunk_starts(state, size).await {
         Ok(starts) => starts,
         Err(e) => {
@@ -24,6 +25,13 @@ pub async fn index_xml(state: &AppState, size: usize) -> Response {
         }
     };
     let anonymous = crate::routes::helpers::anonymous_user_context(state).await;
+    let has_pages = match pages::listing_paths(state, &anonymous).await {
+        Ok(paths) => !paths.is_empty(),
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to list the sitemap's listing pages");
+            false
+        }
+    };
     let base_url = state.base_url();
 
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -44,7 +52,7 @@ pub async fn index_xml(state: &AppState, size: usize) -> Response {
             lastmod(start.changed),
         );
     }
-    if !pages::listing_paths(state, &anonymous).is_empty() {
+    if has_pages {
         entry("/sitemap-pages.xml".to_string(), String::new());
     }
     xml.push_str("</sitemapindex>");
