@@ -67,9 +67,14 @@ split works out as follows:
 **Shared across the whole network (never scoped by tenant):**
 `users`, `sessions`, `roles`/`role_permissions`/`user_roles` (site-wide
 administrator), `access_rule` (by prompt mandate — network-wide blocklist),
-plugin *code* and the WIT contract, `item_type` definitions, shared gather
-query definitions unless a blog opts one in as its own, text formats, theme
+plugin *code* and the WIT contract, `item_type` and `text_format` defaults (every blog inherits them; since part 9 a blog may add its own beside them), shared gather
+query definitions unless a blog opts one in as its own, theme
 files on disk (a blog picks among installed themes, never uploads one).
+
+Item types and text formats moved from shared to network defaults plus per
+blog definitions (part 9) because an imported site brings its own content
+types and formats, and a hosted blog should be as close to a full instance as
+possible.
 
 **Per blog (every blog owner's own data and settings):**
 `item`, `item_revision`, `category`, `category_tag`, `file_managed`,
@@ -1282,3 +1287,69 @@ invitation flow is out of scope. A network setting that names a role (a
 tile's role list, the field access reference plugin's role rules) matches a
 blog role of the same name on that blog; the rate limit and upload limits
 read network roles only.
+
+## What part 9 built (BG4l)
+
+Re-verified against `main` first. The recheck differed from the plan in
+these places, and the code was followed:
+
+- `gather_query` already had `tenant_id` (part 5), but its key stays
+  `query_id` alone, and its save let a blog's host update a shared (network)
+  gather and delete one. That is a blog role editing a network definition, so
+  the save and the delete now touch a shared gather from the network host or
+  a job only. Two blogs owning a gather of one `query_id` is not built (the
+  registry, the routes built from it and the feed addresses key on the id);
+  see "Left for later".
+- `item_type (type)` and `text_format (format)` are the `ON CONFLICT`
+  arbiters of the previous release, of every plugin registration and of
+  several test fixtures, so, as with roles in part 8, the existing keys
+  stay. A blog's own definition is a row of a table of its own,
+  `blog_item_type` and `blog_text_format`, keyed `(tenant_id, name)`, and the
+  existing tables stay exactly the network's.
+- `item.type` named `item_type(type)` as a foreign key, which a blog's type
+  cannot satisfy; it is replaced by triggers with the same meaning (an item's
+  type is a network type or its own blog's; a type that items use is not
+  deleted).
+- The kernel has no per type tables for field storage; fields live in the
+  type's `settings` JSON, so they follow the type. `search_field_config` (read
+  by the static index job only) and `lens_config` (display lenses) are keyed
+  by type name alone and were not widened; see "Left for later".
+
+**What changed.** Migration `20261231000900` (expand only) creates
+`blog_item_type`, the shadowing triggers (a blog's type never takes a network
+name, a network type never takes a blog's, under a lock per name), replaces
+the `item.type` foreign key with triggers, and gives every existing blog's
+owner role `administer blog item types`, `administer blog gathers` and
+`administer blog text formats`. Migration `20261231001000` creates
+`blog_text_format`, whose `filter` the database limits to `escape` and `html`,
+so no write of any kind stores an unfiltered blog format, with the same
+shadowing triggers.
+
+- Models and registries resolve per request, from memory, through
+  `tenant_scope::blog_host_tenant`: `ContentTypeRegistry` holds a second cache
+  keyed `(blog, name)` beside the network's and answers the blog's own type
+  first, then the network's; the text format registry builds each blog's set
+  (network plus own) once when the formats load. Both are refilled by their
+  writes, the existing generation bump and the periodic reload, so no query is
+  added on the read path. On a blog's host a write always goes to the blog's
+  own table, so a network type or format is never found there to edit.
+- Permissions: `administer blog item types`, `administer blog gathers` and
+  `administer blog text formats`, held by every blog's `owner` role and
+  network only in no sense: they are blog permissions. The admin screens
+  require `administer site` on the network host and a single site, and the
+  blog permission on a blog's host, where a definition that is not the
+  blog's own answers `404` as a missing one. `use <format>` for a format a
+  blog owns is the one `use ...` permission outside the network's list that a
+  blog role may hold, and only on that blog.
+- Single sites (`default` and `header` modes) and the network host see
+  the network's tables alone; nothing changed for them.
+
+**Left for later.** The same `query_id` on two blogs; a record kind for item
+types in the importer (an import into a blog uses the blog's own types, and
+a blog's own types are created at its admin screens or through its scope);
+`lens_config`, `search_field_config` and the static index job, which read the
+network's types only; pathauto patterns and display settings keyed by type
+name read the blog's own `site_config`, which is already per blog. A blog's
+own roles for a format are granted by the network operator
+(`trovato blog role add`) until the admin screens for roles on a blog
+arrive (BG4j).

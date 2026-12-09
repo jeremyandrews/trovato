@@ -40,12 +40,16 @@ pub struct ItemType {
 
     /// Field definitions and other type settings.
     pub settings: serde_json::Value,
+}
 
-    /// The blog that owns this type; `None` for a network type, which every
-    /// blog sees. Set only on a row read from `blog_item_type`.
-    #[serde(skip)]
-    #[sqlx(default)]
-    pub tenant_id: Option<Uuid>,
+/// A blog's own type, with its blog.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BlogItemType {
+    /// The blog that owns the type.
+    pub tenant_id: Uuid,
+    /// The type itself.
+    #[sqlx(flatten)]
+    pub item_type: ItemType,
 }
 
 /// Input for creating a new content type.
@@ -61,21 +65,34 @@ pub struct CreateItemType {
 }
 
 /// The columns every network read returns.
-const NETWORK_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings, NULL::uuid AS tenant_id";
+const NETWORK_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings";
 
 /// The columns every blog read and write returns.
-pub(crate) const BLOG_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings, tenant_id";
+pub(crate) const BLOG_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings";
 
 impl ItemType {
     /// Find a content type by machine name: the request's blog's own, else the
     /// network's.
     pub async fn find_by_type(pool: &PgPool, type_name: &str) -> Result<Option<Self>> {
+        Ok(Self::find_visible(pool, type_name)
+            .await?
+            .map(|(_owner, row)| row))
+    }
+
+    /// [`Self::find_by_type`], with the blog that owns the type found (`None`
+    /// for a network type).
+    pub async fn find_visible(
+        pool: &PgPool,
+        type_name: &str,
+    ) -> Result<Option<(Option<Uuid>, Self)>> {
         if let Some(blog) = crate::tenant_scope::blog_host_tenant()
             && let Some(own) = Self::find_own(pool, blog, type_name).await?
         {
-            return Ok(Some(own));
+            return Ok(Some((Some(blog), own)));
         }
-        Self::find_network(pool, type_name).await
+        Ok(Self::find_network(pool, type_name)
+            .await?
+            .map(|row| (None, row)))
     }
 
     /// The network type with this machine name, whatever the request's blog.
@@ -133,9 +150,9 @@ impl ItemType {
     }
 
     /// Every type of every blog, with its owner, for the registry's reload.
-    pub async fn list_blog_owned(pool: &PgPool) -> Result<Vec<Self>> {
-        let sql = format!("SELECT {BLOG_COLS} FROM blog_item_type");
-        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+    pub async fn list_blog_owned(pool: &PgPool) -> Result<Vec<BlogItemType>> {
+        let sql = format!("SELECT tenant_id, {BLOG_COLS} FROM blog_item_type");
+        sqlx::query_as::<_, BlogItemType>(AssertSqlSafe(sql))
             .fetch_all(pool)
             .await
             .context("failed to list blog item types")
@@ -143,8 +160,7 @@ impl ItemType {
 
     /// List the network's content types by plugin.
     pub async fn list_by_plugin(pool: &PgPool, plugin: &str) -> Result<Vec<Self>> {
-        let sql =
-            format!("SELECT {NETWORK_COLS} FROM item_type WHERE plugin = $1 ORDER BY label");
+        let sql = format!("SELECT {NETWORK_COLS} FROM item_type WHERE plugin = $1 ORDER BY label");
         sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(plugin)
             .fetch_all(pool)
@@ -275,10 +291,14 @@ impl ItemType {
                  RETURNING {NETWORK_COLS}"
             ),
         };
-        Self::bind_input(sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)), input, blog)
-            .fetch_one(pool)
-            .await
-            .context("failed to upsert item type")
+        Self::bind_input(
+            sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)),
+            input,
+            blog,
+        )
+        .fetch_one(pool)
+        .await
+        .context("failed to upsert item type")
     }
 
     /// Create or update a content type a plugin declares, in one statement.

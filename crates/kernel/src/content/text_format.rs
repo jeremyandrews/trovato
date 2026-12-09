@@ -1,33 +1,4 @@
-/// What the process holds: the network's formats, and for each blog that owns
-/// any, the set it sees (the network's and its own, sorted), built once when
-/// the formats load so a render does no work to resolve them.
-struct Registry {
-    network: Arc<Vec<TextFormat>>,
-    own: HashMap<Uuid, Vec<TextFormat>>,
-    by_blog: HashMap<Uuid, Arc<Vec<TextFormat>>>,
-}
-
-impl Registry {
-    fn rebuild(&mut self) {
-        self.by_blog = self
-            .own
-            .iter()
-            .map(|(blog, own)| {
-                let mut all: Vec<TextFormat> = self.network.iter().cloned().collect();
-                all.extend(own.iter().cloned());
-                (*blog, Arc::new(sorted(all)))
-            })
-            .collect();
-    }
-}
-
-static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(|| {
-    RwLock::new(Registry {
-        network: Arc::new(sorted(built_in())),
-        own: HashMap::new(),
-        by_blog: HashMap::new(),
-    })
-});//! Stored text formats (B108).
+//! Stored text formats (B108).
 //!
 //! A text format says how text a user wrote is cleaned before it is shown. The
 //! three the kernel ships (`plain_text`, `filtered_html`, `full_html`) were
@@ -233,8 +204,36 @@ pub fn built_in() -> Vec<TextFormat> {
 // The registry
 // =============================================================================
 
-static REGISTRY: LazyLock<RwLock<Arc<Vec<TextFormat>>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(sorted(built_in()))));
+/// What the process holds: the network's formats, and for each blog that owns
+/// any, the set it sees (the network's and its own, sorted), built once when
+/// the formats load so a render does no work to resolve them.
+struct Registry {
+    network: Arc<Vec<TextFormat>>,
+    own: HashMap<Uuid, Vec<TextFormat>>,
+    by_blog: HashMap<Uuid, Arc<Vec<TextFormat>>>,
+}
+
+impl Registry {
+    fn rebuild(&mut self) {
+        self.by_blog = self
+            .own
+            .iter()
+            .map(|(blog, own)| {
+                let mut all: Vec<TextFormat> = self.network.iter().cloned().collect();
+                all.extend(own.iter().cloned());
+                (*blog, Arc::new(sorted(all)))
+            })
+            .collect();
+    }
+}
+
+static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(|| {
+    RwLock::new(Registry {
+        network: Arc::new(sorted(built_in())),
+        own: HashMap::new(),
+        by_blog: HashMap::new(),
+    })
+});
 
 fn sorted(mut formats: Vec<TextFormat>) -> Vec<TextFormat> {
     formats.sort_by(|a, b| a.weight.cmp(&b.weight).then_with(|| a.name.cmp(&b.name)));
@@ -378,14 +377,23 @@ pub async fn list_network(pool: &PgPool) -> Result<Vec<TextFormat>> {
 
 /// Every blog's own stored formats, by blog.
 pub async fn list_blog_owned(pool: &PgPool) -> Result<HashMap<Uuid, Vec<TextFormat>>> {
-    let rows: Vec<(Uuid, String, String, i32, String, serde_json::Value, serde_json::Value, bool, bool)> =
-        sqlx::query_as(
-            "SELECT tenant_id, format, name, weight, filter, allowed_tags, allowed_attributes, \
+    let rows: Vec<(
+        Uuid,
+        String,
+        String,
+        i32,
+        String,
+        serde_json::Value,
+        serde_json::Value,
+        bool,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT tenant_id, format, name, weight, filter, allowed_tags, allowed_attributes, \
              convert_newlines, convert_urls FROM blog_text_format ORDER BY weight, name",
-        )
-        .fetch_all(pool)
-        .await
-        .context("failed to list blog text formats")?;
+    )
+    .fetch_all(pool)
+    .await
+    .context("failed to list blog text formats")?;
     let mut own: HashMap<Uuid, Vec<TextFormat>> = HashMap::new();
     for (blog, format, name, weight, filter, allowed_tags, allowed_attributes, nl, urls) in rows {
         if let Some(format) = (Row {
@@ -475,7 +483,10 @@ pub async fn save(pool: &PgPool, format: &TextFormat) -> Result<()> {
     if let Some(blog) = blog {
         query = query.bind(blog);
     }
-    query.execute(pool).await.context("failed to save text format")?;
+    query
+        .execute(pool)
+        .await
+        .context("failed to save text format")?;
     Ok(())
 }
 

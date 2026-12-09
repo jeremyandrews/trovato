@@ -440,9 +440,14 @@ mod tests {
             "use stages",
             "use ai",
         ] {
-            assert!(refuse_network_only(Uuid::nil(), &[p]).is_err(), "{p} was accepted");
+            assert!(
+                refuse_network_only(Uuid::nil(), &[p]).is_err(),
+                "{p} was accepted"
+            );
         }
-        assert!(refuse_network_only(Uuid::nil(), &["edit any content", "use filtered_html"]).is_ok());
+        assert!(
+            refuse_network_only(Uuid::nil(), &["edit any content", "use filtered_html"]).is_ok()
+        );
     }
 
     /// Blogs that existed before blog roles get them from the migration,
