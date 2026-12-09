@@ -628,6 +628,10 @@ pub struct RequestState {
     /// plugin *can* write through the request-context host function is a separate
     /// field — the depth deliberately does not live there.)
     pub(crate) invocation_depth: u32,
+    /// The plugin whose `invoke` is dispatching this state, for the one call it
+    /// starts. `PluginState::with_db_policy` takes it out, so a tap or invoke the
+    /// callee starts in turn sees its own caller, never this one.
+    pub(crate) invoked_by: Option<String>,
     /// Where to publish the id of the plugin call this state is dispatched into.
     ///
     /// The queue drain sets this before dispatching a job so that, if it later
@@ -655,6 +659,7 @@ impl RequestState {
             context: HashMap::new(),
             services: Some(services),
             invocation_depth: 0,
+            invoked_by: None,
             invocation_sink: None,
             read_stages: vec![LIVE_STAGE_ID],
             language: None,
@@ -701,6 +706,7 @@ impl RequestState {
             context: HashMap::new(),
             services: None,
             invocation_depth: 0,
+            invoked_by: None,
             invocation_sink: None,
             read_stages: vec![LIVE_STAGE_ID],
             language: None,
