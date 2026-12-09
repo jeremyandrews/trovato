@@ -309,7 +309,7 @@ async fn list_content(
     };
     context.insert("bulk_form", &bulk_form_html);
     context.insert("bulk_form_id", BULK_FORM_ID);
-    if let Some(panel) = batch_panel(&state, &viewer, params.get("batch")).await {
+    if let Some(panel) = show_batch(&state, &session, &viewer, params.get("batch")).await {
         context.insert("batch", &panel);
     }
     let list = query.view(total, items.len(), Some(&sort));
@@ -1497,35 +1497,54 @@ impl BulkActionForm {
     }
 }
 
-/// The bulk action the list is showing, from its `?batch=<id>`: where it is
-/// and how it ended, for the panel above the table. Only the person who
-/// submitted it, or an administrator, sees it; an id that is not a batch, or not
-/// theirs, shows nothing.
-async fn batch_panel(
+/// The bulk action the list is showing, from its `?batch=<id>`.
+///
+/// A batch that has ended is told as a flash message, the way the list has
+/// always reported a bulk action, so it reads and is styled as every other
+/// outcome and is gone once read. A running one is returned for the progress
+/// panel above the table. Only the person who submitted the batch, or an
+/// administrator, sees either; an id that is not a batch, or not theirs, shows
+/// nothing.
+async fn show_batch(
     state: &AppState,
+    session: &Session,
     viewer: &crate::tap::UserContext,
     id: Option<&String>,
 ) -> Option<serde_json::Value> {
+    use crate::batch::BatchStatus;
+    use crate::i18n::UiMessage;
+
     let id = uuid::Uuid::parse_str(id?).ok()?;
     let operation = state.batch().get(id).await.ok().flatten()?;
     if operation.owner_id != viewer.id && !viewer.is_admin() {
         return None;
     }
-    let status = serde_json::to_value(operation.status).ok()?;
-    let finished = !matches!(
-        operation.status,
-        crate::batch::BatchStatus::Pending | crate::batch::BatchStatus::Running
-    );
-    Some(serde_json::json!({
-        "id": operation.id,
-        "status": status,
-        "finished": finished,
-        "processed": operation.progress.processed,
-        "total": operation.progress.total,
-        "percentage": operation.progress.percentage,
-        "error": operation.error,
-        "message_ui": operation.result.as_ref().and_then(|r| r.get("message_ui")),
-    }))
+    let progress = &operation.progress;
+    let message = match operation.status {
+        BatchStatus::Pending | BatchStatus::Running => {
+            return Some(serde_json::json!({
+                "id": operation.id,
+                "processed": progress.processed,
+                "total": progress.total,
+                "percentage": progress.percentage,
+            }));
+        }
+        BatchStatus::Complete => operation
+            .result
+            .as_ref()
+            .and_then(|r| r.get("message_ui"))
+            .and_then(|m| serde_json::from_value::<UiMessage>(m.clone()).ok())?,
+        BatchStatus::Failed => UiMessage::new("The bulk action stopped: {reason}")
+            .arg("reason", operation.error.unwrap_or_default())
+            .error(),
+        BatchStatus::Cancelled => {
+            UiMessage::new("The bulk action was cancelled after {processed} of {total} items.")
+                .arg("processed", progress.processed.to_string())
+                .arg("total", progress.total.to_string())
+        }
+    };
+    flash::set(session, flash::Level::Status, message).await;
+    None
 }
 
 /// Bulk operations on content items.

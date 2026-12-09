@@ -1,0 +1,1 @@
+Bulk actions on the content list, and every `/api/batch` call, now run in one executor in chunks of 100 as the submitting user, with a progress bar on the content list for a large selection; `/api/batch` answers 400 for a name nothing can run and 403 for one the caller may not.

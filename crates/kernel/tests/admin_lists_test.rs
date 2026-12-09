@@ -416,7 +416,10 @@ fn a_bulk_delete_names_how_many_items() {
         )
         .await;
         assert!(status.is_redirection(), "{status}");
-        assert_eq!(location, "/admin/content");
+        assert!(
+            location.starts_with("/admin/content?batch="),
+            "the list goes on to show the batch: {location}"
+        );
         assert!(!exists(app, a).await && !exists(app, b).await);
     });
 }
