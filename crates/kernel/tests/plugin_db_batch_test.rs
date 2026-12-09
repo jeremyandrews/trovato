@@ -403,7 +403,8 @@ fn upsert_delete_and_set_with_add_answer_and_a_guarded_delete_that_matches_nothi
         let answer = batch(app, &ops).await;
         assert_eq!(answer.body[0]["note"], "one");
         assert_eq!(answer.body[1]["note"], "two");
-        assert_eq!(answer.body[2..], [json!({"rows": 1}), json!({"rows": 0})]);
+        assert_eq!(answer.body[2], json!({"rows": 1}));
+        assert_eq!(answer.body[3], json!({"rows": 0}));
         assert_eq!(run.refundable(app).await, 105);
 
         let ops = json!([
