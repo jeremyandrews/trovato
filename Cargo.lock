@@ -5068,6 +5068,7 @@ dependencies = [
  "native-tls",
  "percent-encoding",
  "pin-project-lite",
+ "quinn",
  "rustls",
  "rustls-native-certs 0.8.5",
  "rustls-pki-types",
