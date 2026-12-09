@@ -972,9 +972,17 @@ differences:
   (`slide` or `fade`; a fade shows one slide at a time), `peek`, `autoplay`
   (off), `interval` and `pause_button`, which a `forces` constraint turns on
   with autoplay. Stopping on hover and focus is always on, not a setting.
+  A fade without dots draws its arrows whatever `arrows` says, since it has
+  no row a mouse could scroll. Left and Right move it when the track or a
+  control has the focus, never from a link inside a slide, which the move
+  would carry out of view. Autoplay without `loop` starts again from the
+  first slide when it reaches the end.
   Without script it is the scroll snap row: a `section` named for screen
   readers, a track with `tabindex="0"` and `role="group"` ("Slides"), each
   slide a `group` with `aria-roledescription="slide"` named "N of M".
+  The track is a `group`, not the `region` the list above names: the
+  `section` around it is already the carousel's named region, and a second
+  landmark inside it would only repeat it.
   The behaviour adds `aria-roledescription="carousel"`, the rotation button
   first, previous and next, a visible count ("3 of 12", "Slides 4 to 6 of
   12" with several in view) and a visually hidden `aria-live` region

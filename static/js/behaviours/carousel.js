@@ -88,8 +88,10 @@ function enhance(root, track, spread) {
   const data = root.dataset;
   const fade = spread && data.effect === "fade";
   const loop = data.loop === "true";
-  const arrows = !spread || data.arrows !== "false";
   const dots = spread && data.dots === "true";
+  // A fade has no row to scroll, so without dots its arrows are the only
+  // way a mouse moves it: they are drawn whatever the setting says.
+  const arrows = !spread || data.arrows !== "false" || (fade && !dots);
   const count = !spread || data.count !== "false";
   const perMove = Math.max(1, Number(data.perMove) || 1);
   const perViewMax = fade ? 1 : Math.max(1, Number(data.perViewMax) || 1);
@@ -109,7 +111,11 @@ function enhance(root, track, spread) {
 
   // The loop's clones: as many of the last slides before the first, and
   // of the first after the last, as can be in view or moved past at once.
-  const k = loop && !fade ? Math.min(n, Math.max(perViewMax, perMove)) : 0;
+  // A move forward from the last real start shows `perMove` slides past
+  // the end and leaves `perView` in view, one fewer than the two summed;
+  // the peek of the next slide needs one more.
+  const peek = root.classList.contains(`${prefix}--peek`);
+  const k = loop && !fade ? Math.min(n, perViewMax + perMove - 1 + (peek ? 1 : 0)) : 0;
   if (k) {
     track.prepend(...real.slice(n - k).map(cloneOf));
     track.append(...real.slice(0, k).map(cloneOf));
@@ -174,20 +180,23 @@ function enhance(root, track, spread) {
     if (fade) return 1;
     const width = real[0].getBoundingClientRect().width;
     if (!width) return 1;
-    return Math.max(1, Math.round((track.clientWidth + gap()) / (width + gap())));
+    // Whole slides in view: a peek shows part of one more, which is not
+    // counted; the small margin absorbs rounding in the layout.
+    return Math.max(1, Math.floor((track.clientWidth + gap()) / (width + gap()) + 0.05));
   };
   // How far `slot` is from the start of the track, in pixels along the
   // reading direction.
-  const offset = (slot) => {
+  const offset = (slot, slides = all()) => {
     const box = track.getBoundingClientRect();
-    const r = all()[slot].getBoundingClientRect();
+    const r = slides[slot].getBoundingClientRect();
     return rtl() ? box.right - r.right : r.left - box.left;
   };
   const nearest = () => {
     let best = 0;
     let distance = Infinity;
-    all().forEach((_, slot) => {
-      const d = Math.abs(offset(slot));
+    const slides = all();
+    slides.forEach((_, slot) => {
+      const d = Math.abs(offset(slot, slides));
       if (d < distance) {
         distance = d;
         best = slot;
@@ -220,6 +229,9 @@ function enhance(root, track, spread) {
     if (previous) previous.disabled = !loop && index <= 0;
     if (following) following.disabled = !loop && index >= lastStart();
     dotButtons.forEach((dot, i) => {
+      // Without the loop the row stops when its last slide is in view:
+      // a dot for a later start would select a slide it cannot reach.
+      dot.hidden = !loop && !fade && i > lastStart();
       const on = i === index;
       dot.setAttribute("aria-selected", String(on));
       dot.tabIndex = on ? 0 : -1;
@@ -242,6 +254,8 @@ function enhance(root, track, spread) {
     const isStill = still();
     root.toggleAttribute("data-still", isStill);
     for (const clone of track.querySelectorAll(":scope > [data-clone]")) clone.hidden = isStill;
+    // Hiding the focused control would drop the focus: give it to the track.
+    if (isStill && controls.contains(document.activeElement)) track.focus();
     controls.hidden = isStill;
     if (dotList) dotList.hidden = isStill;
     if (isStill) index = 0;
@@ -330,11 +344,14 @@ function enhance(root, track, spread) {
     dot.addEventListener("keydown", (event) => {
       const back = rtl() ? "ArrowRight" : "ArrowLeft";
       const forward = rtl() ? "ArrowLeft" : "ArrowRight";
+      // The dots there are: every slide, or without the loop each start
+      // the row can rest on.
+      const m = loop || fade ? n : lastStart() + 1;
       let to;
-      if (event.key === forward) to = (i + 1) % n;
-      else if (event.key === back) to = (i - 1 + n) % n;
+      if (event.key === forward) to = (i + 1) % m;
+      else if (event.key === back) to = (i - 1 + m) % m;
       else if (event.key === "Home") to = 0;
-      else if (event.key === "End") to = n - 1;
+      else if (event.key === "End") to = m - 1;
       else return;
       event.preventDefault();
       event.stopPropagation();
@@ -343,7 +360,10 @@ function enhance(root, track, spread) {
     });
   });
 
-  // Left and Right anywhere in the carousel but a form field.
+  // Left and Right on the track or a control. Never on a link or button
+  // inside a slide: the move would take its slide, and the focus with it,
+  // out of view, and so would the browser's own sideways scroll of the
+  // track, which is held back too. A form field keeps its arrows.
   root.addEventListener("keydown", (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.target.closest("input, textarea, select, [contenteditable]")) return;
@@ -351,6 +371,7 @@ function enhance(root, track, spread) {
     const forward = rtl() ? "ArrowLeft" : "ArrowRight";
     if (event.key !== back && event.key !== forward) return;
     event.preventDefault();
+    if (event.target !== track && !controls.contains(event.target)) return;
     go(event.key === forward ? perMove : -perMove);
   });
 
@@ -392,7 +413,10 @@ function enhance(root, track, spread) {
       rotation.setAttribute("aria-label", playing ? labels.stop : labels.start);
       rotation.textContent = playing ? "❚❚" : "▶";
     }
-    if (running) timer = setInterval(() => go(perMove), interval);
+    // Without the loop, rotation that reaches the end starts again from
+    // the first slide rather than stand still while it says it rotates.
+    const atEnd = () => !loop && index >= (fade ? n - 1 : lastStart());
+    if (running) timer = setInterval(() => (atEnd() ? goTo(0) : go(perMove)), interval);
   };
   if (rotation) {
     rotation.addEventListener("click", () => {
@@ -441,6 +465,8 @@ function enhance(root, track, spread) {
     heading = null;
     arrowText();
     layout();
+    // Still or not may have changed: rotation starts or stops with it.
+    rotate();
   }).observe(track);
 
   layout();

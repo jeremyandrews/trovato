@@ -154,7 +154,8 @@
 }
 
 .spread-carousel__controls[hidden],
-.spread-carousel__dots[hidden] { display: none; }
+.spread-carousel__dots[hidden],
+.spread-carousel__dot[hidden] { display: none; }
 
 /* Clones taken for the loop are never reached by keyboard or pointer. */
 .spread-carousel__slide[inert] { pointer-events: none; }

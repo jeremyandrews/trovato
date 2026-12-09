@@ -126,6 +126,11 @@ test.describe('carousel', () => {
     const state = await carousel(page);
     expect(state.count).toBe(`Slides 2 to 4 of ${STORIES}`);
     expect(state.live).toBe(`Slides 2 to 4 of ${STORIES}`);
+    // Arrows from a link inside a slide leave the slide where it is.
+    await page.locator('.spread-carousel__slide:not([data-clone])').nth(1).locator('a').first().focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(400);
+    expect((await carousel(page)).count).toBe(`Slides 2 to 4 of ${STORIES}`);
     // The carousel's roles.
     await expect(page.locator('[data-spread="carousel"]')).toHaveAttribute('aria-roledescription', 'carousel');
     await expect(page.locator('[data-spread="carousel"] [data-clone]').first()).toHaveAttribute('aria-hidden', 'true');
@@ -419,9 +424,17 @@ test.describe('tabs', () => {
     await page.keyboard.press('Enter');
     await expect(buttons.nth(2)).toHaveAttribute('aria-expanded', 'true');
     await expectNoAxeViolations(page, 'tabs 390');
-    // Wider again, the tab list comes back.
+    // Wider again, the tab list comes back with the focused section's tab
+    // selected and focused, and narrower again its button keeps both.
     await page.setViewportSize({ width: 1024, height: 844 });
-    await expect(page.locator('[role="tab"]')).toHaveCount(6);
+    const tabs = page.locator('[role="tab"]');
+    await expect(tabs).toHaveCount(6);
+    await expect(tabs.nth(2)).toHaveAttribute('aria-selected', 'true');
+    await expect(tabs.nth(2)).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(buttons).toHaveCount(6);
+    await expect(buttons.nth(2)).toHaveAttribute('aria-expanded', 'true');
+    await expect(buttons.nth(2)).toBeFocused();
     await context.close();
   });
 });
