@@ -99,9 +99,10 @@ impl Oklch {
     /// [`Self::MAX_CHROMA`], `H` 0 to 360. Anything else is `None`.
     pub fn parse(value: &str) -> Option<Self> {
         let inner = value.trim().strip_prefix("oklch(")?.strip_suffix(')')?;
+        let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
         let mut numbers = inner.split_whitespace().map(|n| {
-            n.bytes()
-                .all(|b| b.is_ascii_digit() || b == b'.')
+            let (whole, fraction) = n.split_once('.').unwrap_or((n, "0"));
+            (digits(whole) && digits(fraction))
                 .then(|| n.parse::<f64>().ok())
                 .flatten()
         });
@@ -522,6 +523,9 @@ mod tests {
             "oklch(NaN 0.1 20)",
             "oklch(0.5 0.1 inf)",
             "oklch(0.5 0.1 2e1)",
+            "oklch(1. 0.1 20)",
+            "oklch(0.5 .1 20)",
+            "oklch(0..5 0.1 20)",
             "oklch(0.5,0.1,20)",
             "OKLCH(0.5 0.1 20)",
             "oklch(0.5 0.1 20) red",

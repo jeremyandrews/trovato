@@ -413,7 +413,7 @@ pub const FIELDS: &[&str] = &[
 ];
 
 /// `#rrggbb`, lowercased.
-fn parse_accent(value: &str) -> Option<String> {
+pub(crate) fn parse_accent(value: &str) -> Option<String> {
     let hex = value.strip_prefix('#')?;
     (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| format!("#{}", hex.to_ascii_lowercase()))

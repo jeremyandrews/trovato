@@ -13,6 +13,7 @@
 
 use super::colour::{Oklch, Vision, linear_from_srgb, luminance, luminance_ratio as ratio};
 use super::palette::{Mode, Palette, SURFACES, Tokens};
+use super::settings::parse_accent;
 
 /// The lightness step the search moves by.
 pub const STEP: f64 = 0.001;
@@ -55,51 +56,52 @@ impl AdjustedAccent {
     }
 }
 
-/// `#rrggbb`.
+/// `#rrggbb`, as `ThemeSettings` stores it.
 fn from_hex(hex: &str) -> Option<Oklch> {
-    let digits = hex.strip_prefix('#').filter(|d| d.len() == 6)?;
-    let value = u32::from_str_radix(digits, 16).ok()?;
+    let value = u32::from_str_radix(&parse_accent(hex)?[1..], 16).ok()?;
     let rgb = [16, 8, 0].map(|shift| linear_from_srgb(f64::from((value >> shift) & 0xff) / 255.0));
     Some(Oklch::from_linear(rgb))
 }
 
-/// The luminance each [`Vision`] sees of a mode's surfaces, `--text` and
-/// `--page`, worked out once per mode rather than once per lightness tried.
+/// The luminance each [`Vision`] sees of a colour.
+fn seen(colour: Oklch) -> [f64; 6] {
+    Vision::ALL.map(|v| luminance(v.simulate(colour.to_linear())))
+}
+
+/// The luminance each [`Vision`] sees of a mode's surfaces and `--text`,
+/// worked out once per mode rather than once per lightness tried.
 struct Grounds {
     surfaces: [[f64; 5]; 6],
     text: [f64; 6],
-    page: [f64; 6],
 }
 
 impl Grounds {
     fn new(tokens: &Tokens) -> Self {
-        let seen = |colour: Oklch| Vision::ALL.map(|v| luminance(v.simulate(colour.to_linear())));
         let surfaces = tokens.surfaces().map(seen);
         Self {
             surfaces: std::array::from_fn(|v| surfaces.map(|s| s[v])),
             text: seen(tokens.text),
-            page: seen(tokens.page),
         }
     }
 
-    /// `--on-accent` for `accent`, and the least contrast it has on it in
-    /// any vision.
-    fn on_accent(&self, accent: &[f64; 6]) -> (OnAccent, f64) {
-        let least = |ground: &[f64; 6]| {
+    /// `--text` or `--page`, whichever has the more contrast on `accent` in
+    /// its worst vision. `--page` is a surface, so once the accent passes
+    /// on every surface it passes on `--page` too.
+    fn on_accent(&self, accent: &[f64; 6]) -> OnAccent {
+        let least = |ground: &dyn Fn(usize) -> f64| {
             (0..6)
-                .map(|v| ratio(ground[v], accent[v]))
+                .map(|v| ratio(ground(v), accent[v]))
                 .fold(f64::INFINITY, f64::min)
         };
-        let (text, page) = (least(&self.text), least(&self.page));
-        if text >= page {
-            (OnAccent::Text, text)
+        if least(&|v| self.text[v]) >= least(&|v| self.surfaces[v][0]) {
+            OnAccent::Text
         } else {
-            (OnAccent::Page, page)
+            OnAccent::Page
         }
     }
 
     fn check(&self, accent: Oklch) -> Result<OnAccent, String> {
-        let seen = Vision::ALL.map(|v| luminance(v.simulate(accent.to_linear())));
+        let seen = seen(accent);
         for (v, vision) in Vision::ALL.iter().enumerate() {
             for (name, surface) in SURFACES.iter().zip(self.surfaces[v]) {
                 let r = ratio(seen[v], surface);
@@ -112,14 +114,7 @@ impl Grounds {
                 }
             }
         }
-        let (on_accent, r) = self.on_accent(&seen);
-        if r < LINK_CONTRAST {
-            return Err(format!(
-                "neither --text nor --page reaches {LINK_CONTRAST}:1 on --accent (at best \
-                 {r:.2}:1)"
-            ));
-        }
-        Ok(on_accent)
+        Ok(self.on_accent(&seen))
     }
 }
 
@@ -138,14 +133,11 @@ pub fn adjust(palette: &Palette, input: Option<&str>) -> AdjustedAccent {
     let in_mode = |mode: Mode| {
         let tokens = palette.tokens(mode);
         let grounds = Grounds::new(tokens);
-        let own = |fallback: Option<String>| {
-            let seen = Vision::ALL.map(|v| luminance(v.simulate(tokens.accent.to_linear())));
-            ModeAccent {
-                accent: tokens.accent,
-                on_accent: grounds.on_accent(&seen).0,
-                moved: false,
-                fallback,
-            }
+        let own = |fallback: Option<String>| ModeAccent {
+            accent: tokens.accent,
+            on_accent: grounds.on_accent(&seen(tokens.accent)),
+            moved: false,
+            fallback,
         };
         match wanted {
             None => own(None),
@@ -291,5 +283,21 @@ mod tests {
         let reason = adjusted.light.fallback.unwrap();
         assert!(reason.contains("no lightness"), "{reason}");
         assert_eq!(adjusted.dark.fallback, None, "each mode on its own");
+    }
+
+    #[test]
+    fn an_input_not_written_rrggbb_falls_back() {
+        let palette = fixtures().remove(0);
+        for input in ["#+0ff00", "#0ff00", "0ff000", "#0ff00g"] {
+            let adjusted = adjust(&palette, Some(input));
+            for mode in Mode::ALL {
+                let got = adjusted.mode(mode);
+                assert_eq!(got.accent, palette.tokens(mode).accent, "{input}");
+                assert!(
+                    got.fallback.as_deref().unwrap().contains("#rrggbb"),
+                    "{input}"
+                );
+            }
+        }
     }
 }

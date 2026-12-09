@@ -26,7 +26,8 @@
 //! palette's OKLCH token sets since part (d) by `theme::palette`), and
 //! since B478b the display tokens (`[breakpoints]`, `[gap_scale]`,
 //! `color_tokens`, checked by `theme::tokens`). Every key is optional, so a
-//! theme written before still loads unchanged.
+//! theme written before still loads unchanged, except that since part (d) a
+//! palette must carry its token sets.
 //!
 //! Which theme each blog uses is stored in `site_config` (`theme_default`
 //! per blog, `theme_admin` for the network; see `theme::choice`), read at
@@ -643,6 +644,11 @@ post_list = "cards"
             "invented",
             "name = \"I\"\n[options]\nlogo = [\"x\"]\n",
         );
+        theme(
+            &root,
+            "pale",
+            "name = \"P\"\n[[palettes]]\nid = \"bare\"\nname = \"Bare\"\n",
+        );
         theme(&root, "fine", "name = \"Fine\"\n");
         let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
         let names: Vec<&str> = themes.iter().map(|t| t.machine_name.as_str()).collect();
@@ -662,6 +668,10 @@ post_list = "cards"
         assert!(
             reason("outside").unwrap().starts_with("[defaults]"),
             "{refused:?}"
+        );
+        assert_eq!(
+            reason("pale").as_deref(),
+            Some("palette bare has no light token set")
         );
         std::fs::remove_dir_all(&root).ok();
     }

@@ -703,8 +703,9 @@ scheduled theme changes, settings import and export (BL candidates later).
 - **Accent.** The owner picks one accent: from three suggested swatches (the chosen
   palette's own accent and the accents of the theme's other two palettes,
   each in the chosen palette's mode) or a colour input, always shown with its hex value and a plain
-  colour name (nearest of about 30 names, "deep teal", "brick red"). On write
-  the kernel derives a light and a dark variant by moving OKLCH lightness
+  colour name (nearest of about 30 names, "deep teal", "brick red"). From
+  it (stored as chosen; see "Part (d), first half") the kernel derives a
+  light and a dark variant by moving OKLCH lightness
   only (hue and chroma kept, chroma reduced only if the colour falls out of
   sRGB gamut), separately per mode, until:
   - links reach 4.5:1 against every surface of that mode;
