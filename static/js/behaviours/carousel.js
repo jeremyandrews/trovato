@@ -267,6 +267,13 @@ function enhance(root, track, spread) {
   // place among the real slides, and name the slide now first in view.
   const settle = () => {
     if (fade || still()) return;
+    // A move of ours still on its way: this is the end of an earlier
+    // scroll (the instant re-centre's own `scrollend` can arrive after the
+    // next move has begun), not the rest the move is heading for.
+    // A row at either end of its scroll has gone as far as it can.
+    const scrolled = Math.abs(track.scrollLeft);
+    const atLimit = scrolled < 2 || scrolled > track.scrollWidth - track.clientWidth - 2;
+    if (heading !== null && !atLimit && heading < all().length && Math.abs(offset(heading)) > 2) return;
     heading = null;
     let slot = nearest();
     if (k) {
@@ -279,6 +286,12 @@ function enhance(root, track, spread) {
     index = k ? realOf(slot) : Math.min(slot, lastStart());
     update();
   };
+  // The visitor's own scroll takes over from a move of ours.
+  for (const type of ["pointerdown", "touchstart", "wheel"]) {
+    track.addEventListener(type, () => {
+      heading = null;
+    }, { passive: true });
+  }
   if (hasScrollEnd) {
     track.addEventListener("scrollend", settle);
   } else {

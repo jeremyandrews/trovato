@@ -83,10 +83,13 @@ async function restsOn(page, n, root) {
   }, { timeout: 5000 }).toBe(n);
 }
 
-/** A touch swipe across the track: `dx` negative moves the finger left
- * (onward on a left to right page). */
-async function swipe(page, dx) {
+/** A touch swipe across most of a slide: `direction` -1 moves the finger
+ * left (onward on a left to right page). Most of a slide, because a
+ * synthetic gesture may carry no fling, and scroll snap then returns a
+ * drag of under half a slide to where it began. */
+async function swipe(page, direction) {
   const box = await page.locator('.spread-carousel__track').boundingBox();
+  const dx = Math.round(direction * box.width * 0.75);
   const client = await page.context().newCDPSession(page);
   await client.send('Input.synthesizeScrollGesture', {
     x: Math.round(box.x + box.width / 2),
@@ -156,13 +159,13 @@ test.describe('carousel', () => {
     expect(state.count).toBe(`${STORIES} of ${STORIES}`);
     expect(state.live).toBe(`Slide ${STORIES} of ${STORIES}`);
     // Swipe on: from the last slide to the first.
-    await swipe(page, -220);
+    await swipe(page, -1);
     await restsOn(page, 1);
     state = await carousel(page);
     expect(state.count).toBe(`1 of ${STORIES}`);
     expect(state.live).toBe(`Slide 1 of ${STORIES}`);
     // Swipe back: from the first slide to the last.
-    await swipe(page, 220);
+    await swipe(page, 1);
     await restsOn(page, STORIES);
     state = await carousel(page);
     expect(state.count).toBe(`${STORIES} of ${STORIES}`);
