@@ -14,7 +14,7 @@
 {% if not rows %}
 <p>{{ t(s="No custom fields defined.") }} <a href="/admin/structure/types/{{ content_type.machine_name }}/fields">{{ t(s="Add fields first") }}</a></p>
 {% else %}
-<p class="description">{{ t(s="Administrators can always see and change every field. Untick \"Anyone who can see the item\" to limit a row to the roles you tick. A role that may change a field must also be able to see it.") }}</p>
+<p class="description">{{ t(s="Administrators can always see and change every field. Untick the first column to limit a row to the roles you tick. A role that may change a field must also be able to see it.") }}</p>
 
 {#- The boxes are not form elements: each joins the pipeline form `form`
     (routes::admin_field_access, its id `form_id`) through its `form`
