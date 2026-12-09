@@ -956,3 +956,250 @@ fn a_table_tile_links_its_sorts_to_the_gather_page() {
         );
     });
 }
+
+/// The `script` tags of a page that are not a same origin file: none may be
+/// inline (the policy's `script-src 'self'`).
+fn inline_scripts(html: &str) -> usize {
+    html.match_indices("<script")
+        .filter(|(at, _)| {
+            let tag_end = html[*at..].find('>').map_or(html.len(), |e| at + e);
+            !html[*at..tag_end].contains(" src=\"/")
+        })
+        .count()
+}
+
+/// B478f: a carousel is a scroll snap row of labelled slides that works
+/// without script: a focusable, labelled track, each slide a group named
+/// "N of M", the settings for the `carousel` behaviour in data attributes
+/// and the labels it adds translated, and no control in the markup (the
+/// behaviour adds them). Its stylesheet and the kernel `carousel` module are
+/// on the page; no script is inline and no style attribute is written.
+#[test]
+fn a_carousel_is_a_scroll_snap_row_of_labelled_slides() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        for n in 1..=3 {
+            conference(
+                app,
+                &format!("Carousel conf {marker} {n}"),
+                serde_json::json!({ "field_city": format!("City {n}") }),
+            )
+            .await;
+        }
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "items_per_page": 10,
+                "spread": { "name": "carousel", "settings": {
+                    "per_view": { "base": 1, "lg": 2 },
+                    "autoplay": true,
+                    "dots": true,
+                } },
+                "row": { "lens": "card" },
+            }),
+        )
+        .await;
+        let html = get(app, &format!("/gather/{query_id}")).await;
+        let drawn = main_part(&html, &query_id);
+
+        assert!(
+            drawn.contains("<section class=\"spread spread--carousel spread-carousel--per-view-1 spread-carousel--lg-per-view-2\""),
+            "{drawn}"
+        );
+        assert!(
+            drawn.contains(&format!("aria-label=\"Spread gather {marker}\"")),
+            "the carousel is named by its title:\n{drawn}"
+        );
+        assert!(
+            drawn.contains("data-behaviour=\"carousel\" data-spread=\"carousel\" data-loop=\"true\""),
+            "loops by default:\n{drawn}"
+        );
+        assert!(
+            drawn.contains("data-autoplay=\"true\" data-interval=\"5000\" data-pause-button=\"true\""),
+            "autoplay forces the pause button:\n{drawn}"
+        );
+        assert!(drawn.contains("data-dots=\"true\""), "{drawn}");
+        assert!(drawn.contains("data-per-view-max=\"2\""), "{drawn}");
+        for label in [
+            "data-label-previous=\"Previous slide\"",
+            "data-label-next=\"Next slide\"",
+            "data-label-stop=\"Stop slide rotation\"",
+            "data-label-start=\"Start slide rotation\"",
+            "data-label-status=\"Slide {index} of {total}\"",
+        ] {
+            assert!(drawn.contains(label), "{label}:\n{drawn}");
+        }
+        assert!(
+            drawn.contains(&format!(
+                "class=\"spread__rows spread-carousel__track\" id=\"spread-rows-{query_id}\" tabindex=\"0\" role=\"group\" aria-label=\"Slides\""
+            )),
+            "the track scrolls by keyboard without script:\n{drawn}"
+        );
+        for n in 1..=3 {
+            assert!(
+                drawn.contains(&format!(
+                    "role=\"group\" aria-roledescription=\"slide\" aria-label=\"{n} of 3\""
+                )),
+                "slide {n}:\n{drawn}"
+            );
+            assert!(drawn.contains(&format!("Carousel conf {marker} {n}")));
+        }
+        assert!(!drawn.contains("<button"), "no control without script:\n{drawn}");
+        assert!(!drawn.contains("style=\""), "no inline style:\n{drawn}");
+        assert!(html.contains("/static/css/spreads/carousel.css"));
+        assert!(html.contains("<script type=\"module\" src=\"/static/js/behaviours/carousel.js\">"));
+        assert_eq!(inline_scripts(&html), 0, "no inline script:\n{html}");
+        assert!(
+            !html.contains("gallery.css") && !html.contains("lightbox.js") && !html.contains("tabs.js"),
+            "only the carousel's assets"
+        );
+    });
+}
+
+/// B478f: an accordion and tabs draw each row under a heading at the chosen
+/// level, the heading read from the chosen field (else the title): with no
+/// script they are headed sections, every panel shown. The kernel
+/// `accordion` and `tabs` modules, and only they, are attached.
+#[test]
+fn accordion_and_tabs_draw_headed_sections_from_the_chosen_field() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        conference(
+            app,
+            &format!("Sections conf {marker} 1"),
+            serde_json::json!({ "field_city": "Lucca" }),
+        )
+        .await;
+        conference(
+            app,
+            &format!("Sections conf {marker} 2"),
+            serde_json::json!({}),
+        )
+        .await;
+        let accordion = gather(
+            app,
+            &format!("{marker}_a"),
+            serde_json::json!({ "filters": [{
+                "exposed": false, "field": "title", "operator": "contains", "value": marker,
+            }] }),
+            serde_json::json!({
+                "format": "list",
+                "spread": { "name": "accordion", "settings": {
+                    "heading_field": "field_city", "open": "one",
+                } },
+                "row": { "lens": "summary" },
+            }),
+        )
+        .await;
+        let html = get(app, &format!("/gather/{accordion}")).await;
+        let drawn = main_part(&html, &accordion);
+        assert!(
+            drawn.contains("data-behaviour=\"accordion\" data-spread=\"accordion\" data-open=\"one\" data-first-open=\"true\""),
+            "{drawn}"
+        );
+        // Under the gather page's h2 title: the row headings are h3.
+        assert!(
+            drawn.contains("<h3 class=\"spread-accordion__heading\">Lucca</h3>"),
+            "the chosen field heads its row:\n{drawn}"
+        );
+        assert!(
+            drawn.contains(&format!(
+                "<h3 class=\"spread-accordion__heading\">Sections conf {marker} 2</h3>"
+            )),
+            "a row without the field is headed by its title:\n{drawn}"
+        );
+        assert_eq!(drawn.matches("class=\"spread-accordion__panel\"").count(), 2);
+        assert!(
+            !drawn.contains("<button") && !drawn.contains(" hidden"),
+            "every panel shown, no control, without script:\n{drawn}"
+        );
+        // A row's own heading sits below its accordion heading.
+        assert!(drawn.contains("<h4 class=\"lens__title\">"), "{drawn}");
+        assert!(html.contains("/static/js/behaviours/accordion.js"));
+        assert!(!html.contains("/static/js/behaviours/tabs.js"));
+        assert_eq!(inline_scripts(&html), 0);
+
+        let tabs = gather(
+            app,
+            &format!("{marker}_t"),
+            serde_json::json!({ "filters": [{
+                "exposed": false, "field": "title", "operator": "contains", "value": marker,
+            }] }),
+            serde_json::json!({
+                "format": "list",
+                "spread": { "name": "tabs", "settings": {
+                    "label_field": "field_city", "orientation": "vertical",
+                    "activation": "automatic", "accordion_below": "lg",
+                } },
+                "row": { "lens": "summary" },
+            }),
+        )
+        .await;
+        let html = get(app, &format!("/gather/{tabs}")).await;
+        let drawn = main_part(&html, &tabs);
+        assert!(
+            drawn.contains("spread-tabs--vertical\""),
+            "orientation is a class:\n{drawn}"
+        );
+        assert!(
+            drawn.contains("data-behaviour=\"tabs\" data-spread=\"tabs\" data-orientation=\"vertical\" data-activation=\"automatic\" data-accordion-below=\"1024\""),
+            "{drawn}"
+        );
+        assert_eq!(drawn.matches("<section class=\"spread-tabs__section\">").count(), 2);
+        assert!(drawn.contains("<h3 class=\"spread-tabs__heading\">Lucca</h3>"), "{drawn}");
+        assert!(!drawn.contains("role=\"tab"), "tabs are made by the behaviour:\n{drawn}");
+        assert!(html.contains("/static/js/behaviours/tabs.js"));
+        assert!(html.contains("/static/css/spreads/tabs.css"));
+        assert_eq!(inline_scripts(&html), 0);
+    });
+}
+
+/// B478f: a gallery's row with no image is drawn through its lens, inside
+/// the set the `lightbox` behaviour enhances, with its translated labels.
+/// A row with an image is a thumbnail linking to the file (the unit tests
+/// of `display::spread_render` read the row's image; a conference has no
+/// image field).
+#[test]
+fn a_gallery_row_without_an_image_is_drawn_through_its_lens() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        conference(
+            app,
+            &format!("Gallery conf {marker} 1"),
+            serde_json::json!({}),
+        )
+        .await;
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "spread": { "name": "gallery", "settings": { "columns": { "base": 3 } } },
+            }),
+        )
+        .await;
+        let html = get(app, &format!("/gather/{query_id}")).await;
+        let drawn = main_part(&html, &query_id);
+        assert!(
+            drawn.contains("data-behaviour=\"lightbox\" data-lightbox-set data-loop=\"true\""),
+            "{drawn}"
+        );
+        assert!(drawn.contains("data-label-close=\"Close\""), "{drawn}");
+        assert!(drawn.contains("spread-gallery--cols-3"), "{drawn}");
+        assert!(
+            drawn.contains("spread-gallery__cell spread-gallery__cell--text\"><article class=\"lens lens--card"),
+            "the row through the card lens:\n{drawn}"
+        );
+        assert!(!drawn.contains("data-lightbox-item"), "{drawn}");
+        assert!(html.contains("/static/js/behaviours/lightbox.js"));
+        assert!(html.contains("/static/css/spreads/gallery.css"));
+        assert_eq!(inline_scripts(&html), 0);
+    });
+}

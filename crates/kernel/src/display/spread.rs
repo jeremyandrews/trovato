@@ -829,7 +829,28 @@ mod tests {
     fn the_kernel_spreads_load_without_a_refusal() {
         check_kernel().unwrap();
         let names: Vec<&str> = all().iter().map(Spread::name).collect();
-        assert_eq!(names, [LIST, GRID, TABLE, LEGACY_TEMPLATE]);
+        assert_eq!(
+            names,
+            [
+                LIST,
+                GRID,
+                TABLE,
+                CAROUSEL,
+                GALLERY,
+                ACCORDION,
+                TABS,
+                LEGACY_TEMPLATE
+            ]
+        );
+        // The interactive spreads draw items through a lens; a module of
+        // their own they do not ship: the kernel behaviours enhance them.
+        for name in [CAROUSEL, GALLERY, ACCORDION, TABS] {
+            let spread = find(name).unwrap();
+            assert_eq!(spread.rows(), RowsAccepted::Items, "{name}");
+            assert!(spread.row_mode().lens() && !spread.row_mode().fields());
+            assert!(spread.module().is_none(), "{name}");
+            assert!(spread.offered());
+        }
         assert!(find(TABLE).unwrap().row_mode().fields());
         assert!(!find(TABLE).unwrap().row_mode().lens());
         assert!(!find(LEGACY_TEMPLATE).unwrap().offered());

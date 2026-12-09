@@ -872,3 +872,48 @@ fn bare(tree: &SpreadTree) -> String {
     html.push_str("</ul>");
     html
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_reads_each_shape_of_value() {
+        assert_eq!(plain_text(&Value::from("  Pisa ")), Some("Pisa".into()));
+        assert_eq!(
+            plain_text(&serde_json::json!({ "value": "<p>Fog &amp; <b>herons</b></p>", "format": "x" })),
+            Some("Fog & herons".into())
+        );
+        assert_eq!(plain_text(&serde_json::json!(["", "Lucca"])), Some("Lucca".into()));
+        assert_eq!(plain_text(&Value::from(2026)), Some("2026".into()));
+        assert_eq!(plain_text(&Value::from("   ")), None);
+        assert_eq!(plain_text(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_row_image_is_the_first_image_its_field_kept() {
+        let row = serde_json::json!({
+            "title": "Harbour",
+            "fields": { "field_image": ["a", "b"], "field_doc": "c" },
+            "files": {
+                "field_image": [
+                    { "id": "a", "url": "/files/a.pdf", "mime": "application/pdf" },
+                    { "id": "b", "url": "/files/b.jpg", "mime": "image/jpeg", "alt": " " },
+                ],
+                "field_secret": [{ "id": "s", "url": "/files/s.jpg", "mime": "image/jpeg" }],
+            },
+        });
+        let image = row_image(&row, "field_image", Some("Harbour")).unwrap();
+        assert_eq!(image.href, "/files/b.jpg");
+        assert_eq!(image.alt, "Harbour", "blank alt text: the label names the link");
+        assert_eq!(
+            row_image(&row, "fields.field_image", None).unwrap().alt,
+            "field_image"
+        );
+        // A field the field access pass took out of the row shows nothing,
+        // whatever files arrived beside it.
+        assert!(row_image(&row, "field_secret", None).is_none());
+        assert!(row_image(&row, "field_doc", None).is_none());
+    }
+}

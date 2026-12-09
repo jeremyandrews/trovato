@@ -947,6 +947,203 @@ mod tests {
     }
 
     #[test]
+    fn a_carousel_reads_its_slides_per_view_as_classes_and_its_widget() {
+        use crate::display::spread::CAROUSEL;
+        let carousel = find(CAROUSEL).unwrap();
+        let tokens = ThemeTokens::default();
+        let wrapper = WrapperConfig::default();
+        let settings = serde_json::json!({
+            "per_view": { "base": 1, "md": 2, "xl": 9 },
+            "per_move": 2,
+            "peek": true,
+        });
+        let tree = plan_spread(input(
+            carousel,
+            &settings,
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![]), row(1, vec![])],
+        ));
+        // 9 slides in view is out of the setting's domain: the default.
+        assert!(
+            tree.classes
+                .contains(&"spread-carousel--per-view-1".to_string()),
+            "{:?}",
+            tree.classes
+        );
+        assert!(
+            tree.classes
+                .contains(&"spread-carousel--md-per-view-2".to_string())
+                && tree
+                    .classes
+                    .contains(&"spread-carousel--lg-per-view-3".to_string()),
+            "the default per view: {:?}",
+            tree.classes
+        );
+        assert!(
+            tree.classes
+                .contains(&"spread-carousel--peek".to_string())
+        );
+        assert_eq!(tree.widget["per_view_max"], 3);
+        assert_eq!(tree.widget["per_move"], 2);
+        assert_eq!(tree.widget["slides"], 2);
+        assert_eq!(tree.widget["label"], "Posts", "named by the title");
+        assert!(tree.behaviours.contains(&Behaviour::Carousel));
+        assert_eq!(
+            tree.cell_widths,
+            [
+                ("base".to_string(), "100vw".to_string()),
+                ("md".to_string(), "50.00vw".to_string()),
+                ("lg".to_string(), "33.33vw".to_string())
+            ]
+        );
+
+        // A fade shows one slide at a time at every width, with no peek.
+        let fade = serde_json::json!({
+            "effect": "fade", "per_view": { "base": 3 }, "peek": true, "label": "Lead stories",
+        });
+        let tree = plan_spread(input(
+            carousel,
+            &fade,
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![])],
+        ));
+        assert!(
+            tree.classes
+                .contains(&"spread-carousel--per-view-1".to_string())
+        );
+        assert!(tree.classes.contains(&"spread-carousel--fade".to_string()));
+        assert!(!tree.classes.contains(&"spread-carousel--peek".to_string()));
+        assert_eq!(tree.widget["per_view_max"], 1);
+        assert_eq!(tree.widget["label"], "Lead stories", "its own label wins");
+    }
+
+    #[test]
+    fn autoplay_forces_the_pause_button() {
+        use crate::display::spread::CAROUSEL;
+        let carousel = find(CAROUSEL).unwrap();
+        let tokens = ThemeTokens::default();
+        let wrapper = WrapperConfig::default();
+        let settings = serde_json::json!({ "autoplay": true, "pause_button": false });
+        let tree = plan_spread(input(
+            carousel,
+            &settings,
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![])],
+        ));
+        assert_eq!(tree.settings["autoplay"], true);
+        assert_eq!(
+            tree.settings["pause_button"], true,
+            "WCAG 2.2.2: moving content can be stopped"
+        );
+        // Off by default: nothing moves unless asked.
+        let tree = plan_spread(input(
+            carousel,
+            &serde_json::Value::Null,
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![])],
+        ));
+        assert_eq!(tree.settings["autoplay"], false);
+        assert_eq!(tree.settings["loop"], true);
+    }
+
+    #[test]
+    fn gallery_accordion_and_tabs_name_their_behaviour_and_heading_level() {
+        use crate::display::spread::{ACCORDION, GALLERY, TABS};
+        let tokens = ThemeTokens::default();
+        let wrapper = WrapperConfig::default();
+        let gallery = find(GALLERY).unwrap();
+        let tree = plan_spread(input(
+            gallery,
+            &serde_json::json!({ "columns": { "base": 2, "lg": 5 }, "aspect_ratio": "4:3" }),
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![])],
+        ));
+        assert!(tree.behaviours.contains(&Behaviour::Lightbox));
+        for class in [
+            "spread-gallery--cols-2",
+            "spread-gallery--lg-cols-5",
+            "spread-gallery--gap-sm",
+            "spread-gallery--ratio-4-3",
+        ] {
+            assert!(
+                tree.classes.contains(&class.to_string()),
+                "{class}: {:?}",
+                tree.classes
+            );
+        }
+
+        // Rows sit under the title (h2 below the page's h1), so a row
+        // heading one level below is an h3; one grouping level puts it at h4.
+        let accordion = find(ACCORDION).unwrap();
+        let tree = plan_spread(input(
+            accordion,
+            &serde_json::Value::Null,
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![])],
+        ));
+        assert!(tree.behaviours.contains(&Behaviour::Accordion));
+        assert_eq!(tree.widget["heading_level"], 3);
+        let grouping = [level("title", GroupTransform::FirstLetter)];
+        let tree = plan_spread(input(
+            accordion,
+            &serde_json::json!({ "heading_level": 3 }),
+            &tokens,
+            &wrapper,
+            &grouping,
+            vec![row(0, vec!["a".into()])],
+        ));
+        assert_eq!(tree.widget["heading_level"], 5);
+
+        let tabs = find(TABS).unwrap();
+        let tree = plan_spread(input(
+            tabs,
+            &serde_json::json!({ "orientation": "vertical" }),
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![])],
+        ));
+        assert!(tree.behaviours.contains(&Behaviour::Tabs));
+        assert!(tree.classes.contains(&"spread-tabs--vertical".to_string()));
+        // The stock `md` breakpoint.
+        assert_eq!(tree.widget["accordion_below"], 768);
+        let tree = plan_spread(input(
+            tabs,
+            &serde_json::json!({ "accordion_below": "none" }),
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![])],
+        ));
+        assert_eq!(tree.widget["accordion_below"], 0);
+
+        // The spreads before these have no widget and no behaviour of their own.
+        let grid = find(GRID).unwrap();
+        let tree = plan_spread(input(
+            grid,
+            &serde_json::Value::Null,
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![])],
+        ));
+        assert!(tree.widget.is_empty());
+        assert!(tree.behaviours.is_empty());
+    }
+
+    #[test]
     fn rows_group_by_year_then_first_letter_with_relative_headings() {
         let list = find(LIST).unwrap();
         let tokens = ThemeTokens::default();

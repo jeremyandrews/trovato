@@ -929,6 +929,102 @@ these paths and differences:
   in the shared traversal budget, and their own spread or row; rows past
   the engine's largest page for a gather with an `offset`.
 
+### Where it is (B478f)
+
+The four interactive spreads shipped as section 4 describes, through the
+same mechanism as `list`, `grid` and `table`, with these paths and
+differences:
+
+- **Declarations.** `crates/kernel/spreads/{carousel,gallery,accordion,tabs}.spread.toml`,
+  templates `templates/spreads/<name>.html`, stylesheets
+  `static/css/spreads/<name>.css` (tabs also attach `accordion.css`, which
+  draws their narrow screen form). All four take item rows through a lens;
+  the carousel and gallery default to `card`, the accordion and tabs to
+  `summary`.
+- **Behaviours, not spread modules.** None of the four declares `module`.
+  The plan names the kernel behaviour each needs
+  (`spread_plan::spread_behaviour`: carousel `carousel`, gallery
+  `lightbox`, accordion `accordion`, tabs `tabs`), and the page attaches it
+  as it attaches a look's, once and only where used. So a carousel spread
+  and an `image_carousel` look share one script, and the closed set of
+  section 2 stays closed. The four modules in `static/js/behaviours/`
+  enhance both their look or lens group markup and the spread's; `tabs.js`
+  imports its narrow screen accordion from `accordion.js`. `module` stays
+  for plugin spreads (B478i).
+- **What the plan adds.** `SpreadTree::widget` carries what a template
+  reads beyond its settings: the name for screen readers (the `label`
+  setting, else the title, else the gather's label), the most slides in
+  view at any width (how many slides the loop clones at each end), the
+  slides moved by one press, the row heading level of an accordion or tabs
+  (their `heading_level` setting, relative to where the rows sit, so the
+  row's own lens heading is one below it) and the width in CSS pixels, from
+  the theme's breakpoints, below which tabs are an accordion. A row gains
+  `label` (the chosen field as plain text, else the title) and, in a
+  gallery, `image` (the first image of the chosen field, else of the type's
+  first image field), both read from the gather's own row: its fields
+  already cut by the field access pass, its files already resolved by the
+  gather in one batch. A field the pass removed shows no image whatever
+  files arrived beside it. Nothing is loaded and no plugin is called
+  (`performance_test`,
+  `a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows`).
+- **Carousel.** Settings: `label`, `loop` (on), `arrows` (on), `dots`,
+  `count` (on), `per_view` per breakpoint (1 to 4), `per_move`, `effect`
+  (`slide` or `fade`; a fade shows one slide at a time), `peek`, `autoplay`
+  (off), `interval` and `pause_button`, which a `forces` constraint turns on
+  with autoplay. Stopping on hover and focus is always on, not a setting.
+  Without script it is the scroll snap row: a `section` named for screen
+  readers, a track with `tabindex="0"` and `role="group"` ("Slides"), each
+  slide a `group` with `aria-roledescription="slide"` named "N of M".
+  The behaviour adds `aria-roledescription="carousel"`, the rotation button
+  first, previous and next, a visible count ("3 of 12", "Slides 4 to 6 of
+  12" with several in view) and a visually hidden `aria-live` region
+  ("Slide 3 of 12"), off while rotating and polite otherwise (the track's
+  `aria-live` follows it); with dots, a `tablist` of dots and slides as
+  `tabpanel`s. The loop is the one section 4 describes: clones as many as
+  can be in view or moved past at once, `inert` and `aria-hidden`, and on
+  `scrollend` (a short debounce of `scroll` where the event is missing) a
+  move without animation from a clone to the same place among the real
+  slides. Moves use `scrollTo`, never `scrollBy`: with
+  `scroll-snap-stop: always` (one slide a swipe), a relative scroll stops at
+  the next slide. When every slide fits in view nothing moves and no clone
+  or control shows. Focus entering anything but the rotation button stops
+  rotation until the button is pressed; focus arriving on the button only
+  holds it, so pressing the button decides.
+- **Gallery.** Settings: `label`, `image_field`, `caption_field`, `columns`
+  per breakpoint, `gap`, `aspect_ratio` (1:1), `show_captions` and `loop`.
+  Each thumbnail links to the full image; a row without an image is drawn
+  through its lens. The lightbox is one native `dialog` per page, shared
+  with the image look's lightbox links (`base.css` styles it): close,
+  previous, next and the counter, named by the caption or "Image N of M",
+  focus on close when it opens, Tab and Shift+Tab wrapped inside, Escape
+  closing it, focus back on the thumbnail. The set is read at each opening,
+  so rows a `load_more` appends join it.
+- **Accordion.** Settings: `heading_field`, `heading_level`, `open` (`many`
+  or `one`) and `first_open` (on). Not `details`, as section 4 says: a
+  heading over a panel, which the behaviour turns into a button inside the
+  heading. With `one`, opening a panel closes the others; the open one can
+  still be closed, so no button is ever `aria-disabled`.
+- **Tabs.** Settings: `label`, `label_field`, `heading_level`,
+  `orientation`, `activation` (manual by default) and `accordion_below`
+  (`md` by default, or `none`). Each section stays a heading over its panel
+  in the markup; the behaviour builds the tab list at and above the width
+  and the accordion below it, and redraws when the width crosses it.
+- **Grouping.** The gallery and the accordion draw group headings as the
+  grid does. A carousel and tabs draw their rows in one run, without group
+  headings: one row of slides or one tab list has no place for them.
+- **Browser checks.** `tests/admin-a11y/specs/spreads.spec.mjs` runs in the
+  "Admin accessibility" job over photo stories `scripts/seed-stories.sh`
+  writes (called by `seed-site.sh`): each spread by keyboard alone, the
+  carousel by touch at 390 pixels (a swipe from the last slide lands on the
+  first, and back), with script refused, with reduced motion and with
+  autoplay, the lightbox's focus trap, and axe on each page.
+  `tests/admin-a11y/b478f-spreads.mjs` takes the screenshots in
+  `docs/screenshots/b478f/`.
+- **Not yet:** a carousel or tabs whose rows a `load_more` or `show_more`
+  pager changes after the page is drawn (the carousel counts the slides it
+  found); the image set a thumbnail should draw (B478h, the original file
+  until then).
+
 ---
 
 ## 5. Image sets
