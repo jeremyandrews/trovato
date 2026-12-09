@@ -148,6 +148,22 @@ Who is affected: every site with API tokens or MCP clients. The migration (`2026
 
 How to find out: `SELECT name, user_id FROM api_tokens;` lists them. After the upgrade, issue a replacement at `/user/tokens` (or `POST /api/v1/tokens` from a `full` token or a browser session) with `{"name": "...", "scopes": ["content:write"], "apply": true, "expires_in_days": 90}`; use `full` only for a client that must administer the site or manage tokens. Rolling back to the previous release ignores the new columns, so a rolled back token acts as its whole user again.
 
+### A Markdown text format, and ODT uploads
+
+**Who is affected:** every site; nothing existing changes. **Check before
+you upgrade:** nothing to look up.
+
+**What changed.** A built in text format `markdown` is added, rendered by the
+kernel's Markdown renderer and cleaned by its Markdown sanitizer, with the
+permission `use markdown`. The upgrade grants that permission to every role
+that holds `use filtered_html`, so those editors see Markdown in the format
+selector; grant it to other roles on the permissions screen. A site that
+already made its own format named `markdown` keeps it as it is. OpenDocument
+text files (`.odt`) can be uploaded; HTML still cannot. Plugins that declare the
+new `doc-convert` host interface can convert a stored DOCX, ODT, PDF or text
+file to Markdown (see `docs/plugin-capabilities.md`); the optional site config
+key `doc_convert` sets its limits.
+
 ### The largest upload is configurable
 
 **Who is affected:** every site; nothing changes unless you act. **Check before

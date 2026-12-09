@@ -79,3 +79,45 @@ database, Redis, configuration or logging are set up.
 All pure Rust, permissively licensed and maintained: `zip` (deflate through
 `zlib-rs`, the feature set the kernel already uses), `quick-xml`, `html5ever`,
 `lopdf` (PDF objects, last released 2026, MIT) and `png` (re-encoding PDF image samples; already in the lock file) and `serde` (for the report).
+
+## The kernel service (B297c)
+
+`services::doc_convert::DocConvertService::convert_file(file_id, options)`
+converts a stored file. It reads the file row, checks that the stored MIME type
+is one it converts (DOCX, ODT, PDF, `text/plain`) and that `detect` on the bytes
+agrees, reads the bytes through `FileStorage::read` (local or S3), and runs
+`trovato_doc_convert::convert` through `tokio::task::spawn_blocking` under a
+time limit. A panic is caught and becomes `Malformed`; a conversion still
+running at the limit is abandoned (its thread cannot be stopped, nothing waits
+for it and its result is dropped) and reported as `TimedOut`. Each extracted
+image is saved through `FileService::store` as a permanent file owned by the
+source file's owner, and its Markdown reference becomes the image's public URL;
+an image the site does not accept is dropped from the Markdown with the
+reference, never left broken. The source file is only read.
+
+The result is `DocConversion {markdown, images (file ids), report}`. Failures
+are `NotFound`, `TooLarge` (input, pages or ZIP limits), `NeedsOcr` (a PDF with
+no text layer, its own outcome and not a failure of the file), `Malformed`,
+`Unsupported` and `TimedOut`.
+
+### Settings
+
+The site config key `doc_convert` is a JSON object, every key optional:
+
+| Key | Default |
+| --- | --- |
+| `max_input_bytes` | 10 MiB, the crate's default |
+| `max_pages` | 500, the crate's default |
+| `time_limit_secs` | 60 |
+
+A caller's options can make `max_pages` and `max_input_bytes` tighter, never
+looser, and `save_images: false` drops images instead of saving them. HTML is
+not an uploadable type, so conversion of a stored file never sees HTML as a
+stored type; HTML conversion stays on the command line.
+
+### The plugin interface
+
+The `doc-convert` host interface (`convert-file`) wraps the service. The
+acting user must be able to view the file (the file route's rule); from cron or
+the queue worker the plugin must declare `item_background`, else the call is
+`denied`. See [plugin-capabilities.md](../plugin-capabilities.md).
