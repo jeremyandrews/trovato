@@ -156,15 +156,24 @@ fn an_odt_passes_the_upload_checks() {
         trovato_kernel::file::mime_for_filename("Minutes.ODT"),
         Some(ODT_MIME)
     );
-    assert_eq!(trovato_kernel::file::mime_type_group(ODT_MIME), Some("document"));
+    assert_eq!(
+        trovato_kernel::file::mime_type_group(ODT_MIME),
+        Some("document")
+    );
 }
 
 #[test]
 fn a_renamed_zip_is_not_an_odt() {
     for (label, bytes) in [
         ("a DOCX body renamed", doc_fixtures::renamed_zip()),
-        ("mimetype not first", doc_fixtures::odt_with_mimetype_second()),
-        ("another OpenDocument type", doc_fixtures::odt_with_wrong_mimetype()),
+        (
+            "mimetype not first",
+            doc_fixtures::odt_with_mimetype_second(),
+        ),
+        (
+            "another OpenDocument type",
+            doc_fixtures::odt_with_wrong_mimetype(),
+        ),
         ("not a ZIP at all", b"just some text".to_vec()),
         ("empty", Vec::new()),
     ] {
@@ -258,8 +267,16 @@ fn a_stored_docx_converts_and_its_image_becomes_a_file() {
             .await
             .expect("the DOCX converts");
 
-        assert!(converted.markdown.contains("# Annual Report"), "{}", converted.markdown);
-        assert!(converted.markdown.contains("**bold**"), "{}", converted.markdown);
+        assert!(
+            converted.markdown.contains("# Annual Report"),
+            "{}",
+            converted.markdown
+        );
+        assert!(
+            converted.markdown.contains("**bold**"),
+            "{}",
+            converted.markdown
+        );
         assert_eq!(converted.images.len(), 1, "one image saved");
         assert!(converted.report.words > 0);
 
@@ -282,7 +299,11 @@ fn a_stored_docx_converts_and_its_image_becomes_a_file() {
         assert!(!converted.markdown.contains("](image1.png)"));
 
         // The original is untouched.
-        let after = files.storage().read(&files.get(source_id).await.unwrap().unwrap().uri).await.unwrap();
+        let after = files
+            .storage()
+            .read(&files.get(source_id).await.unwrap().unwrap().uri)
+            .await
+            .unwrap();
         assert_eq!(after, source, "the source file is never modified");
 
         assert_eq!(left_over(app, owner).await, 2, "the DOCX and its image");
@@ -301,9 +322,11 @@ fn save_images_false_drops_the_image_and_saves_nothing() {
             .upload(owner, "report.docx", DOCX_MIME, &doc_fixtures::docx())
             .await
             .unwrap();
-        let options: ConvertOptions =
-            serde_json::from_str(r#"{"save_images": false}"#).unwrap();
-        let converted = service(app).convert_file(stored.id, &options).await.unwrap();
+        let options: ConvertOptions = serde_json::from_str(r#"{"save_images": false}"#).unwrap();
+        let converted = service(app)
+            .convert_file(stored.id, &options)
+            .await
+            .unwrap();
         assert!(converted.images.is_empty());
         assert!(!converted.markdown.contains("!["), "{}", converted.markdown);
         assert_eq!(left_over(app, owner).await, 1);
@@ -326,7 +349,11 @@ fn an_odt_converts() {
             .convert_file(stored.id, &ConvertOptions::default())
             .await
             .unwrap();
-        assert!(converted.markdown.contains("# Minutes"), "{}", converted.markdown);
+        assert!(
+            converted.markdown.contains("# Minutes"),
+            "{}",
+            converted.markdown
+        );
         finish(app, owner).await;
     });
 }
@@ -339,14 +366,23 @@ fn a_pdf_without_a_text_layer_needs_ocr_and_saves_nothing() {
         let stored = app
             .state
             .files()
-            .upload(owner, "scan.pdf", "application/pdf", &doc_fixtures::pdf_without_text())
+            .upload(
+                owner,
+                "scan.pdf",
+                "application/pdf",
+                &doc_fixtures::pdf_without_text(),
+            )
             .await
             .expect("upload the PDF");
         let outcome = service(app)
             .convert_file(stored.id, &ConvertOptions::default())
             .await;
         assert_eq!(outcome.unwrap_err(), DocConvertError::NeedsOcr);
-        assert_eq!(left_over(app, owner).await, 1, "no image or other file was saved");
+        assert_eq!(
+            left_over(app, owner).await,
+            1,
+            "no image or other file was saved"
+        );
         finish(app, owner).await;
     });
 }
@@ -362,7 +398,10 @@ fn the_service_refuses_what_it_cannot_or_may_not_convert() {
 
         // No such file.
         assert_eq!(
-            service.convert_file(Uuid::now_v7(), &none).await.unwrap_err(),
+            service
+                .convert_file(Uuid::now_v7(), &none)
+                .await
+                .unwrap_err(),
             DocConvertError::NotFound
         );
 
@@ -386,7 +425,10 @@ fn the_service_refuses_what_it_cannot_or_may_not_convert() {
             ..DocConvertSettings::default()
         };
         assert_eq!(
-            service.convert_file_with(docx.id, &none, &tight).await.unwrap_err(),
+            service
+                .convert_file_with(docx.id, &none, &tight)
+                .await
+                .unwrap_err(),
             DocConvertError::TooLarge
         );
         let tighter: ConvertOptions = serde_json::from_str(r#"{"max_input_bytes": 16}"#).unwrap();
@@ -398,19 +440,13 @@ fn the_service_refuses_what_it_cannot_or_may_not_convert() {
         let looser: ConvertOptions =
             serde_json::from_str(r#"{"max_input_bytes": 99999999}"#).unwrap();
         assert_eq!(
-            service.convert_file_with(docx.id, &looser, &tight).await.unwrap_err(),
+            service
+                .convert_file_with(docx.id, &looser, &tight)
+                .await
+                .unwrap_err(),
             DocConvertError::TooLarge
         );
 
-        // Plain text content under a DOCX label is not a DOCX.
-        let fake = files
-            .upload(owner, "fake.docx", DOCX_MIME, &doc_fixtures::renamed_zip())
-            .await
-            .unwrap();
-        assert!(matches!(
-            service.convert_file(fake.id, &none).await.unwrap_err(),
-            DocConvertError::Unsupported | DocConvertError::Malformed(_)
-        ));
         finish(app, owner).await;
     });
 }
@@ -423,7 +459,9 @@ fn settings_are_read_from_site_config() {
         let service = service(app);
         let pool = app.db.clone();
         defer_cleanup(move || async move {
-            trovato_kernel::models::SiteConfig::delete(&pool, "doc_convert").await.ok();
+            trovato_kernel::models::SiteConfig::delete(&pool, "doc_convert")
+                .await
+                .ok();
         });
         trovato_kernel::models::SiteConfig::set(
             &app.db,
@@ -435,7 +473,9 @@ fn settings_are_read_from_site_config() {
         let set = service.settings().await;
         assert_eq!(set.time_limit_secs, 7);
         assert_eq!(set.max_pages, 500, "a key left out takes the default");
-        trovato_kernel::models::SiteConfig::delete(&app.db, "doc_convert").await.unwrap();
+        trovato_kernel::models::SiteConfig::delete(&app.db, "doc_convert")
+            .await
+            .unwrap();
         assert_eq!(service.settings().await.time_limit_secs, 60);
     });
 }

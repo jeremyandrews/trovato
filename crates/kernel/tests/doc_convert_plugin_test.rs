@@ -162,12 +162,24 @@ fn the_owner_converts_their_file_and_the_images_are_saved() {
         let images = ok["images"].as_array().unwrap();
         assert_eq!(images.len(), 1);
         let image: Uuid = images[0].as_str().unwrap().parse().unwrap();
-        let row = app.state.files().get(image).await.unwrap().expect("the image is a file");
+        let row = app
+            .state
+            .files()
+            .get(image)
+            .await
+            .unwrap()
+            .expect("the image is a file");
         assert_eq!(row.owner_id, owner);
         assert!(ok["report"]["words"].as_u64().unwrap() > 0);
 
         // Options reach the service: a tighter size limit refuses the file.
-        let out = call(app, as_user(owner), &file.to_string(), r#"{"max_input_bytes": 16}"#).await;
+        let out = call(
+            app,
+            as_user(owner),
+            &file.to_string(),
+            r#"{"max_input_bytes": 16}"#,
+        )
+        .await;
         assert_eq!(out["error"], "too-large", "{out}");
         assert_eq!(out["code"], host_errors::ERR_DOC_TOO_LARGE);
 
@@ -219,7 +231,13 @@ fn a_background_call_needs_item_background() {
         let ok = out.get("ok").unwrap_or_else(|| panic!("a refusal: {out}"));
         assert!(ok["markdown"].as_str().unwrap().contains("Annual Report"));
         // A file that does not exist is `not-found` there: no user to protect.
-        let out = call(app, UserContext::background(), &Uuid::now_v7().to_string(), "").await;
+        let out = call(
+            app,
+            UserContext::background(),
+            &Uuid::now_v7().to_string(),
+            "",
+        )
+        .await;
         assert_eq!(out["error"], "not-found", "{out}");
         finish(app, owner).await;
 

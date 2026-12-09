@@ -118,8 +118,7 @@ pub fn register_doc_convert_functions(linker: &mut Linker<PluginState>) -> Resul
                     let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
                         return host_errors::ERR_MEMORY_MISSING;
                     };
-                    if !(0..=256).contains(&id_len) || !(0..=MAX_OPTIONS_BYTES).contains(&opt_len)
-                    {
+                    if !(0..=256).contains(&id_len) || !(0..=MAX_OPTIONS_BYTES).contains(&opt_len) {
                         return host_errors::ERR_PARAM_DESERIALIZE;
                     }
                     let Ok(id) = read_string_from_memory(&memory, &caller, id_ptr, id_len) else {
@@ -135,8 +134,14 @@ pub fn register_doc_convert_functions(linker: &mut Linker<PluginState>) -> Resul
                             if usize::try_from(out_max_len).is_ok_and(|max| json.len() > max) {
                                 return host_errors::ERR_DOC_TOO_LARGE;
                             }
-                            write_string_to_memory(&memory, &mut caller, out_ptr, out_max_len, &json)
-                                .unwrap_or(host_errors::ERR_PARAM3_READ)
+                            write_string_to_memory(
+                                &memory,
+                                &mut caller,
+                                out_ptr,
+                                out_max_len,
+                                &json,
+                            )
+                            .unwrap_or(host_errors::ERR_PARAM3_READ)
                         }
                         Err(code) => code,
                     }

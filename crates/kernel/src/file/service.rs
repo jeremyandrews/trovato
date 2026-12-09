@@ -1409,13 +1409,21 @@ fn validate_magic_bytes(data: &[u8], declared_mime: &str) -> Result<()> {
         "application/pdf" => &["application/pdf"],
         "application/zip" => &["application/zip"],
         "application/gzip" => &["application/gzip"],
-        // Office formats (docx/xlsx) are ZIP archives internally.
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
-            &["application/zip"]
-        }
-        // Legacy Office formats have OLE magic bytes detected as application/x-ole-storage
+        // Office formats (docx/xlsx) are ZIP archives internally. The sniffer
+        // names a document that has the Office parts by its own type, which is
+        // as good a match as the plain ZIP it names one that has not (B297c: a
+        // DOCX with `word/document.xml` was refused as a mismatch of itself).
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => &[
+            "application/zip",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => &[
+            "application/zip",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ],
+        // An ODT is a ZIP with a stored `mimetype` entry first: checked by hand.
         ODT_MIME => return validate_odt(data),
+        // Legacy Office formats have OLE magic bytes detected as application/x-ole-storage
         "application/msword" | "application/vnd.ms-excel" => return Ok(()),
         // Text-based formats have no reliable magic bytes
         "text/plain" | "text/csv" => return Ok(()),

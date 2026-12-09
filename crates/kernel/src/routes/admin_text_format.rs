@@ -333,9 +333,9 @@ fn format_form(
                     FilterKind::None,
                     FilterKind::Markdown,
                 ]
-                    .iter()
-                    .map(|k| (k.as_str().to_string(), k.label().to_string()))
-                    .collect(),
+                .iter()
+                .map(|k| (k.as_str().to_string(), k.label().to_string()))
+                .collect(),
             )
             .title("Filter")
             .description(

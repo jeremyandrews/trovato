@@ -16,14 +16,14 @@ pub const ODT_MIME: &str = "application/vnd.oasis.opendocument.text";
 pub const DOCX_MIME: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
-/// A 1 by 1 PNG.
-pub const PNG: &[u8] = &[
-    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xFF, 0xFF, 0x3F,
-    0x00, 0x05, 0xFE, 0x02, 0xFE, 0xA7, 0x35, 0x81, 0x84, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
-    0x44, 0xAE, 0x42, 0x60, 0x82,
-];
+/// A 2 by 2 PNG the image decoder accepts, made with the image crate.
+pub fn png() -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode a PNG");
+    out.into_inner()
+}
 
 /// Write a ZIP from `(name, method, bytes)` entries, in order.
 pub fn zip(entries: &[(&str, CompressionMethod, &[u8])]) -> Vec<u8> {
@@ -68,7 +68,7 @@ pub fn docx() -> Vec<u8> {
         ("word/document.xml", d, body.as_bytes()),
         ("word/styles.xml", d, styles.as_bytes()),
         ("word/_rels/document.xml.rels", d, rels.as_bytes()),
-        ("word/media/image1.png", CompressionMethod::Stored, PNG),
+        ("word/media/image1.png", CompressionMethod::Stored, &png()),
     ])
 }
 
@@ -81,7 +81,11 @@ xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\
 <text:p>Hello</text:p></office:text></office:body></office:document-content>";
     zip(&[
         ("mimetype", CompressionMethod::Stored, ODT_MIME.as_bytes()),
-        ("content.xml", CompressionMethod::Deflated, content.as_bytes()),
+        (
+            "content.xml",
+            CompressionMethod::Deflated,
+            content.as_bytes(),
+        ),
     ])
 }
 

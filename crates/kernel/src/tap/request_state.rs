@@ -358,9 +358,8 @@ pub struct RequestServices {
 
     /// The document conversion service, for the `doc-convert` host interface
     /// (B297c). `Weak` and late-bound for the reason [`Self::item_service`] is.
-    pub(crate) doc_convert_service: Arc<
-        std::sync::OnceLock<std::sync::Weak<crate::services::doc_convert::DocConvertService>>,
-    >,
+    pub(crate) doc_convert_service:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::services::doc_convert::DocConvertService>>>,
 
     /// The site's rate limiter, for the per-plugin `mail` bucket.
     ///
