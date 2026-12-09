@@ -1015,11 +1015,15 @@ fn a_carousel_is_a_scroll_snap_row_of_labelled_slides() {
             "the carousel is named by its title:\n{drawn}"
         );
         assert!(
-            drawn.contains("data-behaviour=\"carousel\" data-spread=\"carousel\" data-loop=\"true\""),
+            drawn.contains(
+                "data-behaviour=\"carousel\" data-spread=\"carousel\" data-loop=\"true\""
+            ),
             "loops by default:\n{drawn}"
         );
         assert!(
-            drawn.contains("data-autoplay=\"true\" data-interval=\"5000\" data-pause-button=\"true\""),
+            drawn.contains(
+                "data-autoplay=\"true\" data-interval=\"5000\" data-pause-button=\"true\""
+            ),
             "autoplay forces the pause button:\n{drawn}"
         );
         assert!(drawn.contains("data-dots=\"true\""), "{drawn}");
@@ -1048,13 +1052,20 @@ fn a_carousel_is_a_scroll_snap_row_of_labelled_slides() {
             );
             assert!(drawn.contains(&format!("Carousel conf {marker} {n}")));
         }
-        assert!(!drawn.contains("<button"), "no control without script:\n{drawn}");
+        assert!(
+            !drawn.contains("<button"),
+            "no control without script:\n{drawn}"
+        );
         assert!(!drawn.contains("style=\""), "no inline style:\n{drawn}");
         assert!(html.contains("/static/css/spreads/carousel.css"));
-        assert!(html.contains("<script type=\"module\" src=\"/static/js/behaviours/carousel.js\">"));
+        assert!(
+            html.contains("<script type=\"module\" src=\"/static/js/behaviours/carousel.js\">")
+        );
         assert_eq!(inline_scripts(&html), 0, "no inline script:\n{html}");
         assert!(
-            !html.contains("gallery.css") && !html.contains("lightbox.js") && !html.contains("tabs.js"),
+            !html.contains("gallery.css")
+                && !html.contains("lightbox.js")
+                && !html.contains("tabs.js"),
             "only the carousel's assets"
         );
     });
@@ -1113,7 +1124,10 @@ fn accordion_and_tabs_draw_headed_sections_from_the_chosen_field() {
             )),
             "a row without the field is headed by its title:\n{drawn}"
         );
-        assert_eq!(drawn.matches("class=\"spread-accordion__panel\"").count(), 2);
+        assert_eq!(
+            drawn.matches("class=\"spread-accordion__panel\"").count(),
+            2
+        );
         assert!(
             !drawn.contains("<button") && !drawn.contains(" hidden"),
             "every panel shown, no control, without script:\n{drawn}"
@@ -1150,9 +1164,20 @@ fn accordion_and_tabs_draw_headed_sections_from_the_chosen_field() {
             drawn.contains("data-behaviour=\"tabs\" data-spread=\"tabs\" data-orientation=\"vertical\" data-activation=\"automatic\" data-accordion-below=\"1024\""),
             "{drawn}"
         );
-        assert_eq!(drawn.matches("<section class=\"spread-tabs__section\">").count(), 2);
-        assert!(drawn.contains("<h3 class=\"spread-tabs__heading\">Lucca</h3>"), "{drawn}");
-        assert!(!drawn.contains("role=\"tab"), "tabs are made by the behaviour:\n{drawn}");
+        assert_eq!(
+            drawn
+                .matches("<section class=\"spread-tabs__section\">")
+                .count(),
+            2
+        );
+        assert!(
+            drawn.contains("<h3 class=\"spread-tabs__heading\">Lucca</h3>"),
+            "{drawn}"
+        );
+        assert!(
+            !drawn.contains("role=\"tab"),
+            "tabs are made by the behaviour:\n{drawn}"
+        );
         assert!(html.contains("/static/js/behaviours/tabs.js"));
         assert!(html.contains("/static/css/spreads/tabs.css"));
         assert_eq!(inline_scripts(&html), 0);
@@ -1194,7 +1219,9 @@ fn a_gallery_row_without_an_image_is_drawn_through_its_lens() {
         assert!(drawn.contains("data-label-close=\"Close\""), "{drawn}");
         assert!(drawn.contains("spread-gallery--cols-3"), "{drawn}");
         assert!(
-            drawn.contains("spread-gallery__cell spread-gallery__cell--text\"><article class=\"lens lens--card"),
+            drawn.contains(
+                "spread-gallery__cell spread-gallery__cell--text\"><article class=\"lens lens--card"
+            ),
             "the row through the card lens:\n{drawn}"
         );
         assert!(!drawn.contains("data-lightbox-item"), "{drawn}");

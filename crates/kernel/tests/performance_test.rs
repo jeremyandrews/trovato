@@ -1566,7 +1566,10 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
         // carousel 5 cold, warm; carousel 20 cold, warm; gallery 5 cold, warm; gallery 20 cold, warm.
         for (i, visit) in visits.iter().enumerate() {
             let (marker, want) = if i < 4 {
-                ("class=\"spread-carousel__slide\"", if i < 2 { 5 } else { 20 })
+                (
+                    "class=\"spread-carousel__slide\"",
+                    if i < 2 { 5 } else { 20 },
+                )
             } else {
                 ("class=\"spread-gallery__cell", if i < 6 { 5 } else { 20 })
             };

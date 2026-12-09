@@ -981,10 +981,7 @@ mod tests {
             "the default per view: {:?}",
             tree.classes
         );
-        assert!(
-            tree.classes
-                .contains(&"spread-carousel--peek".to_string())
-        );
+        assert!(tree.classes.contains(&"spread-carousel--peek".to_string()));
         assert_eq!(tree.widget["per_view_max"], 3);
         assert_eq!(tree.widget["per_move"], 2);
         assert_eq!(tree.widget["slides"], 2);

@@ -675,11 +675,11 @@ fn named_rows(
         _ => return None,
     };
     let ctx = crate::settings_schema::ValidationContext::new(tokens);
-    let settings =
-        effective
-            .spread
-            .schema()
-            .read(&effective.settings, &ctx, &format!("gather_display:{gather}"));
+    let settings = effective.spread.schema().read(
+        &effective.settings,
+        &ctx,
+        &format!("gather_display:{gather}"),
+    );
     Some(Named {
         settings,
         label_field,
@@ -882,10 +882,15 @@ mod tests {
     fn plain_text_reads_each_shape_of_value() {
         assert_eq!(plain_text(&Value::from("  Pisa ")), Some("Pisa".into()));
         assert_eq!(
-            plain_text(&serde_json::json!({ "value": "<p>Fog &amp; <b>herons</b></p>", "format": "x" })),
+            plain_text(
+                &serde_json::json!({ "value": "<p>Fog &amp; <b>herons</b></p>", "format": "x" })
+            ),
             Some("Fog & herons".into())
         );
-        assert_eq!(plain_text(&serde_json::json!(["", "Lucca"])), Some("Lucca".into()));
+        assert_eq!(
+            plain_text(&serde_json::json!(["", "Lucca"])),
+            Some("Lucca".into())
+        );
         assert_eq!(plain_text(&Value::from(2026)), Some("2026".into()));
         assert_eq!(plain_text(&Value::from("   ")), None);
         assert_eq!(plain_text(&Value::Null), None);
@@ -906,7 +911,10 @@ mod tests {
         });
         let image = row_image(&row, "field_image", Some("Harbour")).unwrap();
         assert_eq!(image.href, "/files/b.jpg");
-        assert_eq!(image.alt, "Harbour", "blank alt text: the label names the link");
+        assert_eq!(
+            image.alt, "Harbour",
+            "blank alt text: the label names the link"
+        );
         assert_eq!(
             row_image(&row, "fields.field_image", None).unwrap().alt,
             "field_image"

@@ -293,8 +293,7 @@ macro_rules! kernel_spreads {
 
 /// Every `crates/kernel/spreads/<name>.spread.toml`, by name, in the order
 /// the gather builder offers them.
-pub const KERNEL_SPREAD_FILES: &[(&str, &str)] =
-    kernel_spreads![
+pub const KERNEL_SPREAD_FILES: &[(&str, &str)] = kernel_spreads![
     "list",
     "grid",
     "table",
@@ -842,7 +841,7 @@ mod tests {
                 LEGACY_TEMPLATE
             ]
         );
-        // The interactive spreads draw items through a lens; a module of
+        // The interactive spreads draw items through a lens; a script of
         // their own they do not ship: the kernel behaviours enhance them.
         for name in [CAROUSEL, GALLERY, ACCORDION, TABS] {
             let spread = find(name).unwrap();

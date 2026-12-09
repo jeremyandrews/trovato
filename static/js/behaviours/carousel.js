@@ -208,7 +208,7 @@ function enhance(root, track, spread) {
   const lastStart = () => Math.max(0, n - perView());
 
   const update = () => {
-    const many = perView();
+    const many = Math.min(perView(), n);
     const total = n;
     const from = index + 1;
     const to = loop ? ((index + many - 1) % n) + 1 : Math.min(n, index + many);
@@ -278,12 +278,19 @@ function enhance(root, track, spread) {
   // Move by `by` slides (negative is back), wrapping with the loop.
   const go = (by) => {
     if (still()) return;
+    // Never more than the slides out of view: two slides moved by four
+    // still move by one.
+    by = Math.sign(by) * Math.min(Math.abs(by), Math.max(1, n - perView()));
     if (fade) {
-      index = loop ? (index + by + n) % n : Math.max(0, Math.min(n - 1, index + by));
+      index = loop ? (((index + by) % n) + n) % n : Math.max(0, Math.min(n - 1, index + by));
       update();
       return;
     }
     if (k) {
+      // A whole turn is no move; a move of more slides than there are is
+      // the rest of a turn, never more than the clones reach.
+      by %= n;
+      if (by === 0) return;
       let from = heading ?? nearest();
       const canonical = k + realOf(from);
       if (canonical !== from) {
