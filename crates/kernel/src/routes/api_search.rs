@@ -30,7 +30,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
@@ -48,18 +48,18 @@ use crate::services::ai_provider::{
 use crate::state::AppState;
 use crate::tap::UserContext;
 
+/// The three endpoints take a query and a short list of result URLs; this is a
+/// generous ceiling for that, not a target. Nothing a legitimate client sends
+/// is anywhere close to it; it exists so a request body is never the unbounded
+/// thing a prompt is built from.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+
 /// Build the Scolta search API router.
 pub fn api() -> super::api::ApiRoutes {
     use super::api::doc;
     use axum::extract::DefaultBodyLimit;
     use axum::http::Method;
     use axum::routing::post;
-
-    /// The three endpoints take a query and a short list of result URLs; this
-    /// is a generous ceiling for that, not a target. Nothing a legitimate
-    /// client sends is anywhere close to it; it exists so a request body is
-    /// never the unbounded thing a prompt is built from.
-    const MAX_BODY_BYTES: usize = 64 * 1024;
 
     super::api::ApiRoutes::new("search")
         .route(
@@ -96,28 +96,49 @@ struct ExpandRequest {
 #[derive(Debug, Serialize)]
 struct ExpandResponse {
     terms: Vec<String>,
+    expand_primary_weight: f64,
 }
+
+impl ExpandResponse {
+    fn new(terms: Vec<String>) -> Self {
+        Self {
+            terms,
+            expand_primary_weight: EXPAND_PRIMARY_WEIGHT,
+        }
+    }
+}
+
+/// How much the original query's results count against the expansion's: the
+/// canonical bundle's `expand_primary_weight` (its server default is 0.5).
+const EXPAND_PRIMARY_WEIGHT: f64 = 0.5;
 
 /// Request for AI summary.
 ///
 /// No prompt text travels in this body: `results` names the search results the
 /// summary is about, by URL, and the server resolves and reads them itself
 /// ([`build_results_context`]). `deny_unknown_fields` so an old client sending
-/// `context` or `excerpts` (free text the server once trusted) gets a 400
-/// instead of being silently ignored.
+/// `excerpts` (free text the server once trusted) gets a 400. `context`, the
+/// canonical bundle's field, is accepted and never trusted.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SummarizeRequest {
     query: String,
     #[serde(default)]
     results: Vec<ResultRef>,
+    /// The excerpts the Scolta bundle builds in the browser. Never read as
+    /// prompt text: only the result URLs it names are used, and only when
+    /// `results` is empty ([`urls_in_context`]).
+    #[serde(default)]
+    context: Option<String>,
 }
 
 /// Request for follow-up conversation.
 ///
 /// `messages` is the conversation so far, oldest first; `results` is this
 /// turn's search results, by URL, the same as [`SummarizeRequest::results`].
-/// This is the one shape `scolta.js` sends; there is no second accepted shape.
+/// The fork sends `results`; the canonical bundle sends only `messages`, with
+/// its excerpts inside the user turns, which [`strip_browser_context`] takes
+/// out again.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FollowupRequest {
@@ -158,8 +179,14 @@ struct Message {
 async fn expand_query(
     State(state): State<AppState>,
     session: Session,
+    headers: HeaderMap,
     Json(body): Json<ExpandRequest>,
 ) -> Response {
+    let response = expand_inner(state, session, &body).await;
+    degrade_for_bundle(&headers, response, Stage::Expand { query: body.query })
+}
+
+async fn expand_inner(state: AppState, session: Session, body: &ExpandRequest) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
     if !settings.expand {
         return stage_off("Query expansion");
@@ -203,7 +230,7 @@ async fn expand_query(
             .search()
             .analytics()
             .count(&settings, Counter::ExpansionHit);
-        return Json(ExpandResponse { terms }).into_response();
+        return Json(ExpandResponse::new(terms)).into_response();
     }
     state
         .search()
@@ -269,7 +296,7 @@ async fn expand_query(
         }
     }
 
-    Json(ExpandResponse { terms }).into_response()
+    Json(ExpandResponse::new(terms)).into_response()
 }
 
 /// Cache tag for every stored query expansion, so the set can be dropped at once
@@ -309,6 +336,16 @@ pub fn expansion_cache_key(query: &str, site_name: &str, site_slogan: &str) -> S
 async fn summarize(
     State(state): State<AppState>,
     session: Session,
+    headers: HeaderMap,
+    body: Result<Json<SummarizeRequest>, JsonRejection>,
+) -> Response {
+    let response = summarize_inner(state, session, body).await;
+    degrade_for_bundle(&headers, response, Stage::Summarize)
+}
+
+async fn summarize_inner(
+    state: AppState,
+    session: Session,
     body: Result<Json<SummarizeRequest>, JsonRejection>,
 ) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
@@ -331,10 +368,14 @@ async fn summarize(
         return refusal;
     }
 
+    let mut refs = body.results;
+    if refs.is_empty()
+        && let Some(context) = &body.context
+    {
+        refs = urls_in_context(context, settings.ai_summary_top_n as usize);
+    }
     let context_text =
-        match build_results_context(state.db(), state.items(), &viewer, &settings, &body.results)
-            .await
-        {
+        match build_results_context(state.db(), state.items(), &viewer, &settings, &refs).await {
             Ok(text) => text,
             Err(e) => return e.into_response(),
         };
@@ -361,6 +402,16 @@ async fn summarize(
 async fn followup(
     State(state): State<AppState>,
     session: Session,
+    headers: HeaderMap,
+    body: Result<Json<FollowupRequest>, JsonRejection>,
+) -> Response {
+    let response = followup_inner(state, session, body).await;
+    degrade_for_bundle(&headers, response, Stage::Followup)
+}
+
+async fn followup_inner(
+    state: AppState,
+    session: Session,
     body: Result<Json<FollowupRequest>, JsonRejection>,
 ) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
@@ -371,11 +422,10 @@ async fn followup(
         Ok(v) => v,
         Err(refusal) => return refusal,
     };
-    let body = match body {
+    let mut body = match body {
         Ok(Json(value)) => value,
         Err(e) => return json_refusal(e),
     };
-
     // A role outside the two the prompt is built from is refused outright,
     // rather than let through uncounted: that is how an unbounded number of
     // turns under a role like "human" used to slip past the cap below.
@@ -405,6 +455,27 @@ async fn followup(
         .into_response();
     }
 
+    // The canonical bundle carries its excerpts inside the user turns. Take
+    // them out, keeping the URLs they name (newest turn first, so the current
+    // question's own results are not crowded out by the opening ones), before
+    // the last turn is checked or anything is sent: the prompt's search
+    // context is built here, from access checked items, never from what the
+    // browser pasted. A request that names `results` itself is the fork's or
+    // an API client's, and its words are left whole.
+    if body.results.is_empty() {
+        let limit = settings.ai_summary_top_n as usize;
+        let mut named = Vec::new();
+        for m in body
+            .messages
+            .iter_mut()
+            .rev()
+            .filter(|m| is_user_role(&m.role))
+        {
+            strip_browser_context(&mut m.content, &mut named, limit);
+        }
+        body.results = named;
+    }
+
     // The newest turn must be the visitor's follow-up question: a request
     // with no question, or one ending on an assistant turn, would spend a
     // provider call on nothing the length bound could check. The same length
@@ -413,11 +484,17 @@ async fn followup(
     let Some(last) = body.messages.last().filter(|m| is_user_role(&m.role)) else {
         return AppError::bad_request("A follow-up must end with a question").into_response();
     };
+    if last.content.trim().is_empty() {
+        return AppError::bad_request("A follow-up must end with a question").into_response();
+    }
     if let Some(refusal) = query_too_long(&last.content) {
         return refusal;
     }
 
     let mut user_prompt = conversation_text(&body.messages, &settings);
+    // The follow-ups still allowed after this one; the opening question is
+    // not a follow-up.
+    let remaining = (settings.max_followups as usize + 1).saturating_sub(user_turns);
 
     let results_context =
         match build_results_context(state.db(), state.items(), &viewer, &settings, &body.results)
@@ -438,6 +515,7 @@ async fn followup(
         prompts::FOLLOW_UP,
         &user_prompt,
         "response",
+        Some(("remaining", remaining)),
     )
     .await;
 
@@ -451,6 +529,160 @@ async fn followup(
     }
 
     response
+}
+
+// ============================================================================
+// The Scolta bundle contract
+// ============================================================================
+
+/// The user turn's marker before the excerpts the bundle builds in the browser.
+const BUNDLE_EXCERPTS_MARKER: &str = "\n\nSearch result excerpts:\n";
+/// The marker before the extra results a bundle follow-up appends.
+const BUNDLE_EXTRA_MARKER: &str = "\n\nAdditional search results for this follow-up:\n";
+
+/// Result URLs named in browser built excerpts, as [`ResultRef`]s.
+///
+/// The bundle puts each result's URL alone on a line of its context. Only
+/// the path of such a line is kept; the server resolves it and checks access
+/// itself, so the browser's text never reaches a prompt, only a reference
+/// that [`build_results_context`] verifies and bounds by `ai_summary_top_n`.
+fn urls_in_context(context: &str, limit: usize) -> Vec<ResultRef> {
+    let mut out = Vec::new();
+    collect_urls(context, &mut out, limit);
+    out
+}
+
+/// Append the distinct paths `context` names to `out`, stopping once `out`
+/// holds `limit`, so a long context costs no more than the quota.
+fn collect_urls(context: &str, out: &mut Vec<ResultRef>, limit: usize) {
+    for line in context.lines() {
+        if out.len() >= limit {
+            return;
+        }
+        let line = line.trim();
+        let path = if let Some(rest) = line
+            .strip_prefix("https://")
+            .or_else(|| line.strip_prefix("http://"))
+        {
+            rest.find('/').map(|i| &rest[i..])
+        } else if line.starts_with('/') {
+            Some(line)
+        } else {
+            None
+        };
+        let Some(path) = path else { continue };
+        if path.contains(char::is_whitespace) {
+            continue;
+        }
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        if path.len() > 2048 || out.iter().any(|r| r.url == path) {
+            continue;
+        }
+        out.push(ResultRef {
+            url: path.to_string(),
+        });
+    }
+}
+
+/// Cut the browser built excerpts out of a user turn, adding the result URLs
+/// they named to `named` (up to `limit`). What is left is the visitor's own
+/// words.
+fn strip_browser_context(content: &mut String, named: &mut Vec<ResultRef>, limit: usize) {
+    let Some(at) = [BUNDLE_EXCERPTS_MARKER, BUNDLE_EXTRA_MARKER]
+        .iter()
+        .filter_map(|m| content.find(m))
+        .min()
+    else {
+        return;
+    };
+    collect_urls(&content[at..], named, limit);
+    content.truncate(at);
+}
+
+/// Which stage a response belongs to, for the degraded answer.
+enum Stage {
+    Expand { query: String },
+    Summarize,
+    Followup,
+}
+
+/// Whether the request is a browser `fetch`, which is what the Scolta bundle
+/// makes. A browser always sends `Sec-Fetch-Dest: empty` for `fetch` and
+/// XHR; a script or other API client does not, and keeps the status codes.
+fn from_browser_fetch(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-dest")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"empty"))
+}
+
+/// Turn a refusal into the bundle's `degraded` answer (HTTP 200) so search
+/// carries on without the AI stage. A stage switched off (404), a permission
+/// refusal (401, 403), a spent budget (429) and a provider failure (503) are
+/// degraded; a malformed request (400) is not. A request that is not a browser
+/// fetch gets the response unchanged.
+fn degrade_for_bundle(headers: &HeaderMap, response: Response, stage: Stage) -> Response {
+    if !from_browser_fetch(headers) {
+        return response;
+    }
+    let reason = match response.status() {
+        StatusCode::NOT_FOUND => "disabled",
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "permission_denied",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        StatusCode::SERVICE_UNAVAILABLE => "ai_error",
+        _ => return response,
+    };
+    degraded_answer(stage, reason)
+}
+
+/// The bundle's degraded body for `stage`, HTTP 200.
+fn degraded_answer(stage: Stage, reason: &str) -> Response {
+    let body = match stage {
+        Stage::Expand { query } => serde_json::json!({
+            "terms": [query],
+            "expand_primary_weight": EXPAND_PRIMARY_WEIGHT,
+            "degraded": true,
+            "degraded_reason": reason,
+        }),
+        Stage::Summarize => serde_json::json!({
+            "degraded": true,
+            "degraded_reason": reason,
+        }),
+        Stage::Followup => serde_json::json!({
+            "response": "",
+            "remaining": 0,
+            "degraded": true,
+            "degraded_reason": reason,
+        }),
+    };
+    Json(body).into_response()
+}
+
+/// The answer to a request the rate limit middleware turned away, which never
+/// reaches the handlers above: the bundle's `rate_limited` degraded answer
+/// when `request` is a browser fetch to one of the three AI endpoints, and the
+/// ordinary 429 with `Retry-After` otherwise.
+pub async fn rate_limited_response(request: axum::extract::Request, retry_after: u64) -> Response {
+    let ordinary = || crate::middleware::rate_limit::rate_limit_response(retry_after);
+    if request.method() != axum::http::Method::POST || !from_browser_fetch(request.headers()) {
+        return ordinary();
+    }
+    let stage = match request.uri().path() {
+        "/api/v1/search/summarize" => Stage::Summarize,
+        "/api/v1/search/followup" => Stage::Followup,
+        "/api/v1/search/expand" => {
+            // The degraded expansion echoes the query, so the body is read
+            // (under the route's own size cap) to name it.
+            let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES).await else {
+                return ordinary();
+            };
+            match serde_json::from_slice::<ExpandRequest>(&bytes) {
+                Ok(body) => Stage::Expand { query: body.query },
+                Err(_) => return ordinary(),
+            }
+        }
+        _ => return ordinary(),
+    };
+    degraded_answer(stage, "rate_limited")
 }
 
 // ============================================================================
@@ -702,7 +934,7 @@ async fn json_ai_response(
     prompt_template: &str,
     user_prompt: &str,
 ) -> Response {
-    json_ai_response_with_key(state, caller, prompt_template, user_prompt, "summary").await
+    json_ai_response_with_key(state, caller, prompt_template, user_prompt, "summary", None).await
 }
 
 /// Return an AI response as JSON with a custom key.
@@ -712,6 +944,7 @@ async fn json_ai_response_with_key(
     prompt_template: &str,
     user_prompt: &str,
     key: &str,
+    extra: Option<(&str, usize)>,
 ) -> Response {
     let ai_providers = state.ai_providers();
     let Ok(Some(resolved)) = ai_providers
@@ -737,6 +970,9 @@ async fn json_ai_response_with_key(
 
     let mut result = serde_json::Map::new();
     result.insert(key.to_string(), serde_json::Value::String(content));
+    if let Some((name, value)) = extra {
+        result.insert(name.to_string(), value.into());
+    }
     Json(serde_json::Value::Object(result)).into_response()
 }
 

@@ -305,6 +305,14 @@
 
   // --- AI features ---
 
+  // The server answers a refused or switched off stage to a browser fetch as
+  // 200 with `degraded`, the shape the canonical Scolta bundle reads. This
+  // script keeps its own handling of the failures that status codes used to
+  // carry: a spent budget (429) is "limit reached", everything else a failure.
+  function degradedStatus(data) {
+    return data && data.degraded_reason === "rate_limited" ? 429 : 503;
+  }
+
   async function expandQuery(query) {
     const CONFIG = getConfig();
     const endpoints = getEndpoints();
@@ -324,6 +332,9 @@
       }
       const data = await resp.json();
       console.log("[scolta:expand] response:", data);
+      // A degraded answer is the server saying the stage cannot answer (off,
+      // refused, out of budget): no expansion, as a non 2xx answer used to mean.
+      if (data?.degraded) return null;
       const terms = Array.isArray(data) ? data : (Array.isArray(data?.terms) ? data.terms : null);
       return terms;
     } catch (e) {
@@ -373,6 +384,7 @@
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      if (data.degraded) throw new Error(`HTTP ${degradedStatus(data)}`);
       if (data.summary) {
         summaryEl.className = "scolta-ai-summary";
         const formatted = formatSummary(data.summary);
@@ -677,6 +689,7 @@
 
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      if (data.degraded) throw new Error(`HTTP ${degradedStatus(data)}`);
 
       if (data.response) {
         conversationMessages.push({ role: 'assistant', content: data.response });
