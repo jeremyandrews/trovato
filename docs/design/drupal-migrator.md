@@ -1,5 +1,10 @@
 # The Drupal migrator
 
+> **Target model.** This part reports fields on comments, tags and users as
+> unmapped because those records have no fields today. The
+> [everything-is-an-item](everything-is-an-item.md) design moves them into the
+> item model with fields; once its parts land, those fields become mappable.
+
 Status: part (a) of six. This part reads a site's structure; the rest is
 listed under "What comes later".
 

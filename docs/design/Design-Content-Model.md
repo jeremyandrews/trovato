@@ -7,6 +7,13 @@ stored and how a save moves through them. The shape follows one choice: keep
 every custom field in one column so that loading an item never joins a table
 per field.
 
+> **Target model.** This page describes the code as it is. Comments, category
+> tags, form submissions and user profiles are moving into the item model with
+> fields and generic field validation, as designed in
+> [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
+> the comment, category and field validation sections below describe the
+> current code, and that document describes the target.
+
 ---
 
 ## Items and the content type system

@@ -4,6 +4,39 @@ Trovato is a content management system written in Rust. It keeps content in Post
 
 The code is at https://github.com/jeremyandrews/trovato. The kernel enables and plugins implement, so a feature that only its own routes depend on is a plugin and not a kernel service.
 
+## Design principles
+
+These bind every design and every change, by a person or an agent. The
+reasoning and the plan that brings the code in line with the first one are in
+[everything-is-an-item.md](everything-is-an-item.md).
+
+1. **Everything that is content is an item.** Comments, category tags, form
+   submissions and user profiles are item types with fields, revisions,
+   access, stages, search indexing and tenancy, with no parallel system.
+   Definitions (content types, categories as containers, forms as
+   definitions, roles, text formats) are config. Generated runtime state
+   (sessions, tokens, logs, queues, caches) is neither. Credentials and
+   secrets (password hash, email address, second factor secrets, recovery
+   codes, tokens) stay in `users` and its sibling tables and are never copied
+   into an item.
+2. **Best in class, not a copy of an old system.** For each decision, survey
+   how the current releases of the leading systems solve it
+   (Drupal 10 and 11, WordPress, Ghost, Wagtail, Strapi, Directus, Payload),
+   name the best solution with a source, and choose it unless the design
+   records why not.
+3. **Every item query is fast at scale.** Design for 100,000,000 items per
+   install, one post with 1,000,000 comments, a category with 1,000,000 tags
+   and a form with 10,000,000 submissions. Keyset pagination only, maintained
+   counts, an index for each hot query. Performance is never a reason to keep
+   content out of the item model.
+4. **Access applies on every read path:** gathers, search, feeds, sitemaps,
+   the JSON API, MCP and the page cache.
+5. **Never build or extend something the plan will throw away.**
+
+Until the parts of [everything-is-an-item.md](everything-is-an-item.md) land,
+comments, tags and the data kept about a user still live in tables of their
+own; build nothing new on those tables.
+
 ## The core model
 
 Everything is an item. A blog post, a page and a product listing are items. Each item has an item type, and any type can carry extra fields. Gather is the query engine that lists items by filter, sort and relationship, without writing SQL. Plugins extend the system through taps, which are named points where the kernel calls into them. A site is built from item types, gathers, tiles, categories and plugins, mostly without new code.
@@ -45,6 +78,7 @@ Everything is an item. A blog post, a page and a product listing are items. Each
 |----------|--------|
 | [Architecture](Architecture.md) | Components, the stack in detail, the database schema |
 | [Content model](Design-Content-Model.md) | Items, fields, revisions, stages, categories |
+| [Everything is an item](everything-is-an-item.md) | Comments, tags, form submissions and profiles as items; generic field validation; the part plan (design) |
 | [Gather query engine](Design-Query-Engine.md) | How Gather builds and runs queries |
 | [Plugin and tap system](Design-Plugin-System.md) | Loading, the sandbox, taps, the host boundary |
 | [Plugin SDK](Design-Plugin-SDK.md) | The types, macros and host functions a plugin builds against |
