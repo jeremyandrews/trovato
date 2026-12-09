@@ -10,7 +10,7 @@
 //! # Access
 //!
 //! In a request the acting user must be able to view the file: the rule the
-//! file route serves it by (the files they uploaded, the files an item they
+//! file route serves it by (a file they uploaded that no item references, a file an item they
 //! may view references, every file for a user who administers files). From
 //! cron or the queue worker there is no user, so the plugin must declare
 //! `item_background`; it then reads any file, as the background principal reads
@@ -48,6 +48,7 @@ async fn convert_file(
     state: &PluginState,
     file_id: &str,
     options_json: &str,
+    out_max_len: i32,
 ) -> Result<String, i32> {
     let options: ConvertOptions = if options_json.trim().is_empty() {
         ConvertOptions::default()
@@ -86,12 +87,19 @@ async fn convert_file(
         .convert_file(file_id, &options)
         .await
         .map_err(|e| code_for(&e))?;
-    serde_json::to_string(&serde_json::json!({
-        "markdown": conversion.markdown,
-        "images": conversion.images,
-        "report": conversion.report,
-    }))
-    .map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
+    // Refuse rather than truncate (a cut is invalid JSON), and take back the
+    // images a caller that gets no result would never learn of.
+    match serde_json::to_string(&conversion) {
+        Ok(json) if usize::try_from(out_max_len).is_ok_and(|max| json.len() <= max) => Ok(json),
+        other => {
+            convert.discard_images(&conversion.images).await;
+            Err(if other.is_ok() {
+                host_errors::ERR_DOC_TOO_LARGE
+            } else {
+                host_errors::ERR_SERIALIZE_FAILED
+            })
+        }
+    }
 }
 
 /// Register the `doc-convert` host interface.
@@ -128,21 +136,15 @@ pub fn register_doc_convert_functions(linker: &mut Linker<PluginState>) -> Resul
                     else {
                         return host_errors::ERR_PARAM2_OR_OUTPUT;
                     };
-                    match convert_file(caller.data(), &id, &options).await {
-                        Ok(json) => {
-                            // Refuse rather than truncate: a cut is invalid JSON.
-                            if usize::try_from(out_max_len).is_ok_and(|max| json.len() > max) {
-                                return host_errors::ERR_DOC_TOO_LARGE;
-                            }
-                            write_string_to_memory(
-                                &memory,
-                                &mut caller,
-                                out_ptr,
-                                out_max_len,
-                                &json,
-                            )
-                            .unwrap_or(host_errors::ERR_PARAM3_READ)
-                        }
+                    match convert_file(caller.data(), &id, &options, out_max_len).await {
+                        Ok(json) => write_string_to_memory(
+                            &memory,
+                            &mut caller,
+                            out_ptr,
+                            out_max_len,
+                            &json,
+                        )
+                        .unwrap_or(host_errors::ERR_PARAM3_READ),
                         Err(code) => code,
                     }
                 })

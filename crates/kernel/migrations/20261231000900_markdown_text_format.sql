@@ -9,7 +9,7 @@
 -- working on this schema (expand now, contract later).
 --
 -- `ON CONFLICT DO NOTHING`: a site that already made a format named
--- `markdown` keeps it as it is.
+-- `markdown` keeps it as it is, and no role is granted anything for it.
 --
 -- trovato:contract 0.106.0: the filter check is replaced by a wider one; every value the previous release writes (escape, html, none) still passes it, and no ON CONFLICT names the constraint
 
@@ -31,4 +31,5 @@ INSERT INTO role_permissions (role_id, permission)
 SELECT DISTINCT role_id, 'use markdown'
 FROM role_permissions
 WHERE permission = 'use filtered_html'
+  AND EXISTS (SELECT 1 FROM text_format WHERE format = 'markdown' AND filter = 'markdown')
 ON CONFLICT DO NOTHING;

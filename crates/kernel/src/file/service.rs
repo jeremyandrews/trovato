@@ -1465,7 +1465,8 @@ fn validate_odt(data: &[u8]) -> Result<()> {
         && {
             let extra = u16::from_le_bytes([data[28], data[29]]) as usize;
             let start = 30 + NAME.len() + extra;
-            data.get(start..start + ODT_MIME.len()) == Some(ODT_MIME.as_bytes())
+            u32::from_le_bytes([data[22], data[23], data[24], data[25]]) as usize == ODT_MIME.len()
+                && data.get(start..start + ODT_MIME.len()) == Some(ODT_MIME.as_bytes())
         };
     if ok {
         Ok(())

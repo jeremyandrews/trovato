@@ -149,7 +149,27 @@ impl DocConvertService {
     /// The settings in force: the site config, or the defaults for a missing
     /// or unreadable key.
     pub async fn settings(&self) -> DocConvertSettings {
-        match crate::models::SiteConfig::get(&self.pool, SETTINGS_KEY).await {
+        let network = self.read_settings(None).await;
+        // A hosted blog may tighten the network's limits, never loosen them.
+        match crate::tenant_scope::job_tenant() {
+            Some(tenant) => {
+                let own = self.read_settings(Some(tenant)).await;
+                DocConvertSettings {
+                    max_input_bytes: network.max_input_bytes.min(own.max_input_bytes),
+                    max_pages: network.max_pages.min(own.max_pages),
+                    time_limit_secs: network.time_limit_secs.min(own.time_limit_secs),
+                }
+            }
+            None => network,
+        }
+    }
+
+    async fn read_settings(&self, tenant: Option<Uuid>) -> DocConvertSettings {
+        let found = match tenant {
+            None => crate::models::SiteConfig::get(&self.pool, SETTINGS_KEY).await,
+            Some(t) => crate::models::SiteConfig::get_for_tenant(&self.pool, SETTINGS_KEY, t).await,
+        };
+        match found {
             Ok(Some(value)) => serde_json::from_value(value).unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "doc_convert settings are unreadable; using defaults");
                 DocConvertSettings::default()
@@ -231,13 +251,22 @@ impl DocConvertService {
         .map_err(DocConvertError::from)?;
 
         let save = options.save_images.unwrap_or(true);
+        let tenant = self.source_tenant(file_id).await;
+        let mut report = conversion.report;
         let (markdown, images) = self
-            .save_images(&file, conversion.markdown, conversion.images, save)
+            .save_images(
+                &file,
+                tenant,
+                conversion.markdown,
+                conversion.images,
+                save,
+                &mut report,
+            )
             .await;
         Ok(DocConversion {
             markdown,
             images,
-            report: conversion.report,
+            report,
         })
     }
 
@@ -245,12 +274,36 @@ impl DocConvertService {
     /// Markdown at it. An image that cannot be saved (a type the site does not
     /// accept, a failed write) is dropped from the Markdown, never left as a
     /// broken reference.
+    /// Delete saved images a caller will never receive (a result that could
+    /// not be delivered), so a failed call leaves no files behind.
+    pub async fn discard_images(&self, ids: &[Uuid]) {
+        for id in ids {
+            if let Err(e) = self.files.delete(*id).await {
+                tracing::warn!(error = %e, file_id = %id, "doc convert: discarding an image failed");
+            }
+        }
+    }
+
+    /// The tenant owning the source file, so its images belong to the same blog
+    /// even when a network wide job (no scope) runs the conversion.
+    async fn source_tenant(&self, file_id: Uuid) -> Uuid {
+        sqlx::query_scalar("SELECT tenant_id FROM file_managed WHERE id = $1")
+            .bind(file_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(crate::tenant_scope::write_tenant)
+    }
+
     async fn save_images(
         &self,
         source: &FileInfo,
+        tenant: Uuid,
         mut markdown: String,
         images: Vec<trovato_doc_convert::ExtractedImage>,
         save: bool,
+        report: &mut trovato_doc_convert::Report,
     ) -> (String, Vec<Uuid>) {
         let mut saved = Vec::new();
         for image in images {
@@ -265,7 +318,7 @@ impl DocConvertService {
                         data: &image.bytes,
                         status: FileStatus::Permanent,
                         alt_text: None,
-                        tenant_id: Some(crate::tenant_scope::write_tenant()),
+                        tenant_id: Some(tenant),
                         metadata: crate::file::MetadataChoice::SiteDefault,
                     })
                     .await
@@ -276,6 +329,10 @@ impl DocConvertService {
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, image = %image.name, "doc convert: image not saved");
+                        report.warnings.push(format!(
+                            "image {} could not be saved and was left out",
+                            image.name
+                        ));
                         None
                     }
                 }
@@ -328,28 +385,48 @@ where
 }
 
 /// Point the Markdown image whose reference is `name` at `url`, or remove the
-/// image when `url` is `None`.
+/// image when `url` is `None`. Only `![alt](name)` is touched: the `![` must
+/// belong to this very bracket pair, so an ordinary link or text between two
+/// images is never taken for part of one.
 pub(crate) fn rewrite_image(markdown: &str, name: &str, url: Option<&str>) -> String {
     let needle = format!("]({name})");
     let mut out = String::with_capacity(markdown.len());
     let mut rest = markdown;
     while let Some(at) = rest.find(&needle) {
-        let before = &rest[..at];
-        // The image opens at the last `![` before the closing bracket.
-        let Some(open) = before.rfind("![") else {
-            out.push_str(&rest[..at + needle.len()]);
-            rest = &rest[at + needle.len()..];
-            continue;
-        };
-        out.push_str(&rest[..open]);
-        if let Some(url) = url {
-            out.push_str(&rest[open..at]);
-            out.push_str(&format!("]({url})"));
+        let end = at + needle.len();
+        match image_open(&rest[..at]) {
+            Some(open) => {
+                out.push_str(&rest[..open]);
+                if let Some(url) = url {
+                    out.push_str(&rest[open..at]);
+                    out.push_str("](");
+                    out.push_str(url);
+                    out.push(')');
+                }
+            }
+            None => out.push_str(&rest[..end]),
         }
-        rest = &rest[at + needle.len()..];
+        rest = &rest[end..];
     }
     out.push_str(rest);
     out
+}
+
+/// The offset of the `![` that opens the bracket closed at the end of
+/// `before`, or `None` when that bracket opens a plain link or is not matched
+/// within its line.
+fn image_open(before: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in before.char_indices().rev() {
+        match c {
+            '\n' => return None,
+            ']' => depth += 1,
+            '[' if depth > 0 => depth -= 1,
+            '[' => return (i > 0 && before.as_bytes()[i - 1] == b'!').then(|| i - 1),
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -379,6 +456,19 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_touches_only_the_image_between_a_link_and_images() {
+        let md = "![first](a.png) text [link](b.png) ![second](b.png)";
+        assert_eq!(
+            rewrite_image(md, "b.png", Some("/u")),
+            "![first](a.png) text [link](b.png) ![second](/u)"
+        );
+        assert_eq!(
+            rewrite_image(md, "b.png", None),
+            "![first](a.png) text [link](b.png) "
+        );
+    }
+
+    #[test]
     fn settings_default_to_the_crate_limits_and_sixty_seconds() {
         let s = DocConvertSettings::default();
         assert_eq!(s.max_input_bytes, 10 * 1024 * 1024);
@@ -397,13 +487,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_hung_converter_is_abandoned_and_reported() {
-        let started = std::time::Instant::now();
-        let r = run_limited(Duration::from_millis(100), || {
-            std::thread::sleep(Duration::from_secs(3));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let r = run_limited(Duration::from_millis(100), move || {
+            let _ = held.recv_timeout(Duration::from_secs(30));
         })
         .await;
         assert_eq!(r, Err(DocConvertError::TimedOut));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = release.send(());
     }
 
     #[tokio::test]

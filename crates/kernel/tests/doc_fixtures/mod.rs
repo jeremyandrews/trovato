@@ -115,6 +115,16 @@ pub fn odt_with_wrong_mimetype() -> Vec<u8> {
     )])
 }
 
+/// A ZIP whose first entry reads `application/vnd.oasis.opendocument.text-template`:
+/// the ODT type as a prefix only.
+pub fn odt_with_template_mimetype() -> Vec<u8> {
+    zip(&[(
+        "mimetype",
+        CompressionMethod::Stored,
+        b"application/vnd.oasis.opendocument.text-template",
+    )])
+}
+
 /// A one page PDF that draws a rectangle and no text: it needs OCR.
 pub fn pdf_without_text() -> Vec<u8> {
     let content = "72 600 200 40 re f";

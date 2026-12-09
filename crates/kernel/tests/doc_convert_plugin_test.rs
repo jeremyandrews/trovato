@@ -83,7 +83,10 @@ fn without_capability() -> &'static TestApp {
             assert!(manifest.contains("item_background = true"));
             manifest.replace("item_background = true", "")
         });
-        build(Some(dir))
+        // The module is compiled into the app; the copy is not needed again.
+        let app = build(Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app
     })
 }
 

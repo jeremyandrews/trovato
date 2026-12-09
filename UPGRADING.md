@@ -158,7 +158,7 @@ kernel's Markdown renderer and cleaned by its Markdown sanitizer, with the
 permission `use markdown`. The upgrade grants that permission to every role
 that holds `use filtered_html`, so those editors see Markdown in the format
 selector; grant it to other roles on the permissions screen. A site that
-already made its own format named `markdown` keeps it as it is. OpenDocument
+already made its own format named `markdown` keeps that row but gets no grant for it; `markdown` is now a reserved built in name, so rename or recreate it. OpenDocument
 text files (`.odt`) can be uploaded; HTML still cannot. Plugins that declare the
 new `doc-convert` host interface can convert a stored DOCX, ODT, PDF or text
 file to Markdown (see `docs/plugin-capabilities.md`); the optional site config

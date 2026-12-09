@@ -174,6 +174,10 @@ fn a_renamed_zip_is_not_an_odt() {
             "another OpenDocument type",
             doc_fixtures::odt_with_wrong_mimetype(),
         ),
+        (
+            "a type that only starts with the ODT type",
+            doc_fixtures::odt_with_template_mimetype(),
+        ),
         ("not a ZIP at all", b"just some text".to_vec()),
         ("empty", Vec::new()),
     ] {
