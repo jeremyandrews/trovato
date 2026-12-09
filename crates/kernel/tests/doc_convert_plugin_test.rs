@@ -4,10 +4,11 @@
 //!
 //! `plugins/test_doc_convert` takes `{"file_id": ...}` on `tap_queue_worker`
 //! and reports what `host::convert_file` answered. The suite drives it as a
-//! request user (the file's owner, then another user, then an administrator)
-//! and as the background principal, with the plugin as shipped (it declares
-//! `item_background`) and with a copy of the same module whose manifest drops
-//! that capability.
+//! request user (the file's owner, then another user) and as the background
+//! principal, both by dispatching the tap and through the real queue worker
+//! (`CronService::drain_plugin_queues`, whose services carry the conversion
+//! service), with the plugin as shipped (it declares `item_background`) and
+//! with a copy of the same module whose manifest drops that capability.
 //!
 //! Every file a test stores is deleted again and counted.
 //!
@@ -250,6 +251,94 @@ fn a_background_call_needs_item_background() {
         // A request in the same app still works for the owner.
         let out = call(app, as_user(owner), &file.to_string(), "").await;
         assert!(out.get("ok").is_some(), "{out}");
+        finish(app, owner).await;
+    });
+}
+
+// =============================================================================
+// Through the real queue worker
+// =============================================================================
+
+const QUEUE: &str = "b297c_convert";
+
+fn queue_result_key() -> String {
+    format!("plugin.{PLUGIN}.queue_result")
+}
+
+/// Queue one conversion for `tap_queue_worker`, drain the queue until the
+/// fixture has answered it, and return the answer. The services this runs
+/// with are the ones `CronService` builds for background dispatch, not the
+/// request path's.
+async fn through_queue(app: &TestApp, file_id: &str) -> Value {
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1 AND queue_name = $2")
+            .bind(PLUGIN)
+            .bind(QUEUE)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM site_config WHERE key = $1")
+            .bind(queue_result_key())
+            .execute(&pool)
+            .await
+            .ok();
+    });
+    let nonce = Uuid::now_v7().simple().to_string();
+    sqlx::query(
+        "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(PLUGIN)
+    .bind(QUEUE)
+    .bind(json!({ "nonce": nonce, "file_id": file_id, "options": "" }))
+    .bind(chrono::Utc::now().timestamp())
+    .execute(&app.db)
+    .await
+    .expect("queue the job");
+    for _ in 0..240 {
+        app.state
+            .cron()
+            .drain_plugin_queues()
+            .await
+            .expect("drain the plugin queue");
+        let stored = trovato_kernel::models::SiteConfig::get(&app.db, &queue_result_key())
+            .await
+            .ok()
+            .flatten();
+        let answer: Option<Value> = match stored {
+            Some(Value::String(text)) => serde_json::from_str(&text).ok(),
+            other => other,
+        };
+        if let Some(answer) = answer
+            && answer.get("nonce").and_then(Value::as_str) == Some(nonce.as_str())
+        {
+            return answer;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("tap_queue_worker never answered the conversion job");
+}
+
+/// The queue worker's services carry the conversion service, and
+/// `item_background` decides whether the background principal may use it.
+#[test]
+fn the_real_queue_worker_converts_only_with_item_background() {
+    run_test(async {
+        let app = capable();
+        let (owner, file) = owner_with_docx(app).await;
+        let answer = through_queue(app, &file.to_string()).await;
+        let ok = answer
+            .get("ok")
+            .unwrap_or_else(|| panic!("the queue worker was refused: {answer}"));
+        assert!(ok["markdown"].as_str().unwrap().contains("# Annual Report"));
+        finish(app, owner).await;
+
+        let app = without_capability();
+        let (owner, file) = owner_with_docx(app).await;
+        let answer = through_queue(app, &file.to_string()).await;
+        assert_eq!(answer["error"], "denied", "{answer}");
+        assert_eq!(answer["code"], host_errors::ERR_DOC_DENIED);
         finish(app, owner).await;
     });
 }

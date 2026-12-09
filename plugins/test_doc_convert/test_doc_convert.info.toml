@@ -13,7 +13,7 @@ weight = 0
 # so it declares `item_background`. The suite also loads a renamed copy with
 # `item_background` removed, to see the background call refused. `logging`
 # because the #[plugin_tap] macro references the logging import on its error
-# paths.
+# paths, and `variables` for the answer a suite waits on after draining the queue.
 [capabilities]
-host_interfaces = ["logging", "doc-convert"]
+host_interfaces = ["logging", "doc-convert", "variables"]
 item_background = true

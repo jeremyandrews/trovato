@@ -1383,11 +1383,6 @@ impl CronService {
         self.items = Some(items);
     }
 
-    /// Set the gather service `tap_cron` and `tap_queue_worker` reach the
-    /// `query` host interface with.
-    ///
-    /// Wired from `AppState`, which owns the one `GatherService` request
-    /// dispatch already binds, so a background read runs the same seam.
     /// Set the conversion service `tap_cron` and `tap_queue_worker` reach the
     /// `doc-convert` host interface with.
     pub fn set_doc_convert_service(
@@ -1397,6 +1392,11 @@ impl CronService {
         self.doc_convert = Some(service);
     }
 
+    /// Set the gather service `tap_cron` and `tap_queue_worker` reach the
+    /// `query` host interface with.
+    ///
+    /// Wired from `AppState`, which owns the one `GatherService` request
+    /// dispatch already binds, so a background read runs the same seam.
     pub fn set_gather_service(&mut self, gather: Arc<GatherService>) {
         self.gather = Some(gather);
     }
