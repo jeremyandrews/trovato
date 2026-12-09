@@ -83,22 +83,31 @@ async function restsOn(page, n, root) {
   }, { timeout: 5000 }).toBe(n);
 }
 
-/** A touch swipe across most of a slide: `direction` -1 moves the finger
- * left (onward on a left to right page). Most of a slide, because a
- * synthetic gesture may carry no fling, and scroll snap then returns a
- * drag of under half a slide to where it began. */
+/** A swipe across most of a slide: `direction` -1 moves the finger left
+ * (onward on a left to right page). Most of a slide, because a synthetic
+ * gesture may carry no fling, and scroll snap then returns a drag of under
+ * half a slide to where it began. A touch gesture first; headless Chromium
+ * on Linux (CI) pans nothing for a synthetic touch, on any page, with or
+ * without script, so there the same drag is sent as the compositor's own
+ * scroll gesture, which still drives the row's scroll, its `scrollend` and
+ * the loop's re-centre. */
 async function swipe(page, direction) {
-  const box = await page.locator('.spread-carousel__track').boundingBox();
-  const dx = Math.round(direction * box.width * 0.75);
+  const track = page.locator('.spread-carousel__track');
+  const box = await track.boundingBox();
   const client = await page.context().newCDPSession(page);
-  await client.send('Input.synthesizeScrollGesture', {
+  const gesture = (source) => client.send('Input.synthesizeScrollGesture', {
     x: Math.round(box.x + box.width / 2),
     y: Math.round(box.y + Math.min(box.height / 2, 120)),
-    xDistance: dx,
+    xDistance: Math.round(direction * box.width * 0.75),
     yDistance: 0,
-    gestureSourceType: 'touch',
     speed: 1200,
+    ...(source ? { gestureSourceType: source } : {}),
   });
+  const before = await track.evaluate((t) => t.scrollLeft);
+  await gesture('touch');
+  await page.waitForTimeout(300);
+  const after = await track.evaluate((t) => t.scrollLeft);
+  if (after === before) await gesture(null);
 }
 
 test.describe('carousel', () => {
