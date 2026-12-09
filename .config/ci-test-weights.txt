@@ -189,6 +189,8 @@ trovato-kernel::feed_shared_atom_test 5.0
 trovato-kernel::feed_test 9.2 0.6
 trovato-kernel::field_access_plugin_test 4.6
 trovato-kernel::field_access_rest_test 14.6 0.4
+trovato-kernel::field_access_rules_test 4.0
+trovato-kernel::field_access_screen_test 4.0
 trovato-kernel::field_access_seam_test 3.9
 trovato-kernel::field_access_write_test 6.7
 trovato-kernel::field_index_template_test 1.4
