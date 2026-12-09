@@ -7612,3 +7612,591 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
+
+// =============================================================================
+// Part 9 (BG4l): a blog's own item types, gathers and text formats
+// =============================================================================
+
+use trovato_kernel::content::CreateContentTypeError;
+use trovato_kernel::content::text_format::{self, FilterKind, TextFormat};
+
+/// A machine name no other run uses, at most 32 bytes (an item type's limit).
+fn bg4l_name(tag: &str) -> String {
+    format!("bg4l_{tag}_{}", short_suffix())
+}
+
+fn field_json(name: &str) -> serde_json::Value {
+    json!({ "fields": [{
+        "field_name": name,
+        "field_type": { "Text": { "max_length": null } },
+        "label": name,
+        "required": false,
+        "cardinality": 1,
+    }] })
+}
+
+/// Put a type of the network's in place for the test, and remove it after.
+async fn network_type(app: &TestApp, name: &str, field: &str) {
+    app.state
+        .content_types()
+        .replace(name, "BG4l network type", None, field_json(field))
+        .await
+        .expect("create the network type");
+    let (db, registry, name) = (
+        app.db.clone(),
+        app.state.content_types().clone(),
+        name.to_string(),
+    );
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&name)
+            .execute(&db)
+            .await;
+        registry.invalidate(&name);
+    });
+}
+
+/// `name` created as `tenant`'s own type.
+async fn own_type(app: &TestApp, tenant: Uuid, name: &str, field: &str) {
+    tenant_scope::scope(
+        scope_of(tenant),
+        app.state
+            .content_types()
+            .create(name, "BG4l blog type", None, field_json(field)),
+    )
+    .await
+    .expect("create the blog's own type");
+}
+
+/// An item of `item_type` on `tenant`'s blog.
+async fn typed_item_on(
+    app: &TestApp,
+    tenant: Uuid,
+    item_type: &str,
+    author: Uuid,
+) -> Result<Uuid, String> {
+    tenant_scope::scope(scope_of(tenant), async {
+        app.state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: item_type.to_string(),
+                    title: "bg4l item".to_string(),
+                    author_id: author,
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({})),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: Some("bg4l".to_string()),
+                },
+                &admin_context(),
+            )
+            .await
+            .map(|item| item.id)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
+async fn has_type(app: &TestApp, tenant: Option<Uuid>, name: &str) -> bool {
+    let lookup = async { app.state.content_types().get(name).is_some() };
+    match tenant {
+        Some(tenant) => tenant_scope::scope(scope_of(tenant), lookup).await,
+        None => lookup.await,
+    }
+}
+
+/// A type one blog creates is unknown on another blog and outside any: the
+/// registry, the listing, the item write and the admin screens all answer as
+/// for a missing type; the owning blog's own role administers it.
+#[test]
+fn a_blogs_own_item_type_is_unknown_on_another_blog() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, admin_cookies_b) = {
+            let (id, _) = admin_on(app, NETWORK_HOST).await;
+            (id, ())
+        };
+        let _ = admin_cookies_b;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-ua", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4l-ub", admin).await;
+        let name = bg4l_name("only_a");
+        own_type(app, tenant_a, &name, "a_field").await;
+
+        assert!(has_type(app, Some(tenant_a), &name).await, "A has its type");
+        assert!(!has_type(app, Some(tenant_b), &name).await, "B has A's type");
+        assert!(!has_type(app, None, &name).await, "the network has A's type");
+        for (tenant, expected) in [(tenant_a, true), (tenant_b, false), (Uuid::nil(), false)] {
+            let listed = tenant_scope::scope(scope_of(tenant), async {
+                app.state
+                    .content_types()
+                    .list()
+                    .iter()
+                    .any(|t| t.machine_name == name)
+            })
+            .await;
+            assert_eq!(listed, expected, "listing on {tenant}");
+        }
+        // The database answer agrees with the cache's.
+        let on_b = tenant_scope::scope(scope_of(tenant_b), async {
+            trovato_kernel::models::ItemType::find_by_type(&app.db, &name).await
+        })
+        .await
+        .expect("find on B");
+        assert!(on_b.is_none(), "B's database lookup finds A's type");
+
+        // An item of the type: A's write works, B's is refused as a missing type.
+        assert!(typed_item_on(app, tenant_a, &name, admin).await.is_ok());
+        assert!(typed_item_on(app, tenant_b, &name, admin).await.is_err());
+        let forced = tenant_scope::scope(scope_of(tenant_b), async {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, tenant_id, stage_id) \
+                 VALUES ($1, $2, 'x', $3, 1, 1, 1, $4, $5)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(&name)
+            .bind(admin)
+            .bind(tenant_b)
+            .bind(LIVE_STAGE_ID)
+            .execute(&app.db)
+            .await
+        })
+        .await;
+        assert!(forced.is_err(), "the database stored B's item of A's type");
+
+        // The admin screens: A's owner administers A's type; nobody sees it on B.
+        let owner = account(app, "tyowner").await;
+        let author = account(app, "tyauthor").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        member_of(app, tenant_a, &author, &[blog_roles::AUTHOR]).await;
+        let owner_a = login_as(app, &host_a, &owner.name).await;
+        let author_a = login_as(app, &host_a, &author.name).await;
+        let fields = format!("/admin/structure/types/{name}/fields");
+        assert_eq!(raw_get(app, &host_a, &owner_a, "/admin/structure/types").await.0, StatusCode::OK);
+        assert_eq!(raw_get(app, &host_a, &owner_a, &fields).await.0, StatusCode::OK);
+        assert_eq!(
+            raw_get(app, &host_a, &author_a, "/admin/structure/types").await.0,
+            StatusCode::FORBIDDEN,
+            "an author administers no types"
+        );
+        // A network administrator on B: the type is not there.
+        let (_, admin_b) = admin_on(app, &host_b).await;
+        assert_eq!(raw_get(app, &host_b, &admin_b, &fields).await.0, StatusCode::NOT_FOUND);
+        // A's owner holds nothing on B.
+        let owner_on_b = login_as(app, &host_b, &owner.name).await;
+        assert_eq!(
+            raw_get(app, &host_b, &owner_on_b, "/admin/structure/types").await.0,
+            StatusCode::FORBIDDEN
+        );
+    });
+}
+
+/// Two blogs each own a type of one machine name with different fields; a
+/// blog's field edit stays on its blog; a blog type never takes a network
+/// name and a network type never takes a blog's.
+#[test]
+fn two_blogs_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_network() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4l-sa", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4l-sb", admin).await;
+        let name = bg4l_name("same");
+        own_type(app, tenant_a, &name, "a_field").await;
+        own_type(app, tenant_b, &name, "b_field").await;
+        let fields_on = |tenant: Uuid| {
+            let name = name.clone();
+            async move {
+                tenant_scope::scope(scope_of(tenant), async {
+                    app.state
+                        .content_types()
+                        .get(&name)
+                        .expect("the blog's type")
+                        .fields
+                        .iter()
+                        .map(|f| f.field_name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .await
+            }
+        };
+        assert_eq!(fields_on(tenant_a).await, vec!["a_field".to_string()]);
+        assert_eq!(fields_on(tenant_b).await, vec!["b_field".to_string()]);
+        // A's edit never reaches B.
+        tenant_scope::scope(
+            scope_of(tenant_a),
+            app.state
+                .content_types()
+                .add_field(&name, "a_more", "More", "text"),
+        )
+        .await
+        .expect("A adds a field");
+        assert_eq!(fields_on(tenant_a).await.len(), 2);
+        assert_eq!(fields_on(tenant_b).await, vec!["b_field".to_string()]);
+        // After a reload from the database the answers are the same.
+        app.state.content_types().reload_from_db().await.expect("reload");
+        assert_eq!(fields_on(tenant_a).await.len(), 2);
+        assert_eq!(fields_on(tenant_b).await, vec!["b_field".to_string()]);
+
+        // A blog's type never takes a network name.
+        let created = tenant_scope::scope(
+            scope_of(tenant_a),
+            app.state.content_types().create("page", "Mine", None, json!({})),
+        )
+        .await;
+        assert!(
+            matches!(created, Err(CreateContentTypeError::AlreadyExists { .. })),
+            "a blog type shadowed the network's page: {created:?}"
+        );
+        let raw = sqlx::query("INSERT INTO blog_item_type (tenant_id, type, label, plugin) VALUES ($1, 'page', 'x', 'core')")
+            .bind(tenant_a)
+            .execute(&app.db)
+            .await;
+        assert!(raw.is_err(), "the database stored a blog type named page");
+        // A network type never takes a name a blog owns.
+        let taken = sqlx::query("INSERT INTO item_type (type, label, plugin) VALUES ($1, 'x', 'core')")
+            .bind(&name)
+            .execute(&app.db)
+            .await;
+        assert!(taken.is_err(), "the network took a blog's name");
+        let created = app
+            .state
+            .content_types()
+            .create(&name, "Network", None, json!({}))
+            .await;
+        assert!(created.is_err(), "the network created a type a blog owns");
+    });
+}
+
+/// A network type works on every blog and no blog edits or deletes it, by
+/// the registry or by a blog role at the admin screens.
+#[test]
+fn a_network_item_type_serves_every_blog_and_no_blog_edits_it() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-na", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4l-nb", admin).await;
+        let name = bg4l_name("net");
+        network_type(app, &name, "net_field").await;
+        assert!(has_type(app, Some(tenant_a), &name).await);
+        assert!(has_type(app, Some(tenant_b), &name).await);
+        assert!(typed_item_on(app, tenant_a, &name, admin).await.is_ok());
+        assert!(typed_item_on(app, tenant_b, &name, admin).await.is_ok());
+
+        let registry = app.state.content_types();
+        let blocked = tenant_scope::scope(
+            scope_of(tenant_a),
+            registry.update(&name, "Renamed", None, json!({})),
+        )
+        .await;
+        assert!(blocked.is_err(), "a blog updated a network type");
+        let blocked = tenant_scope::scope(
+            scope_of(tenant_a),
+            registry.add_field(&name, "sneaky", "Sneaky", "text"),
+        )
+        .await;
+        assert!(blocked.is_err(), "a blog added a field to a network type");
+        let deleted = tenant_scope::scope(
+            scope_of(tenant_a),
+            trovato_kernel::models::ItemType::delete(&app.db, &name),
+        )
+        .await
+        .expect("delete runs");
+        assert!(!deleted, "a blog deleted a network type");
+        let still = registry.get(&name).expect("the network type");
+        assert_eq!(still.label, "BG4l network type");
+        assert_eq!(still.fields.len(), 1);
+
+        let owner = account(app, "netowner").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        for path in [
+            format!("/admin/structure/types/{name}/fields"),
+            format!("/admin/structure/types/{name}/edit"),
+        ] {
+            assert_eq!(
+                raw_get(app, &host_a, &cookies, &path).await.0,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        // Items of the network type stand in the way of deleting it, as before.
+        let delete_used = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&name)
+            .execute(&app.db)
+            .await;
+        assert!(delete_used.is_err(), "a type with items was deleted");
+    });
+}
+
+/// A blog's text format is its own and never unfiltered; its roles may hold
+/// the format's permission, other blogs' roles may not.
+#[test]
+fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-fa", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4l-fb", admin).await;
+        let name = bg4l_name("fmt");
+        let format = TextFormat {
+            format: name.clone(),
+            name: "A's format".to_string(),
+            weight: 5,
+            filter: FilterKind::Html,
+            allowed_tags: vec!["p".to_string(), "em".to_string()],
+            allowed_attributes: Default::default(),
+            convert_newlines: false,
+            convert_urls: false,
+        };
+        tenant_scope::scope(scope_of(tenant_a), async {
+            assert!(text_format::validate(&format, None).is_empty());
+            text_format::save(&app.db, &format).await.expect("save");
+        })
+        .await;
+        text_format::changed(&app.db).await;
+        let seen = |tenant: Option<Uuid>| async move {
+            let look = async { text_format::get(&name).is_some() };
+            match tenant {
+                Some(t) => tenant_scope::scope(scope_of(t), look).await,
+                None => look.await,
+            }
+        };
+        assert!(seen(Some(tenant_a)).await, "A's format is on A");
+        assert!(!seen(Some(tenant_b)).await, "A's format is on B");
+        assert!(!seen(None).await, "A's format is on the network");
+
+        // Never unfiltered, never a network name, whatever writes the row.
+        let unfiltered = TextFormat {
+            format: bg4l_name("raw"),
+            filter: FilterKind::None,
+            ..format.clone()
+        };
+        let problems = tenant_scope::scope(scope_of(tenant_a), async {
+            text_format::validate(&unfiltered, None)
+        })
+        .await;
+        assert!(problems.iter().any(|(field, _)| *field == "filter"), "{problems:?}");
+        let shadow = TextFormat {
+            format: "filtered_html".to_string(),
+            ..format.clone()
+        };
+        let problems = tenant_scope::scope(scope_of(tenant_a), async {
+            text_format::validate(&shadow, None)
+        })
+        .await;
+        assert!(problems.iter().any(|(field, _)| *field == "format"), "{problems:?}");
+        let raw = sqlx::query(
+            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+             VALUES ($1, $2, 'raw', 'none', 1, 1)",
+        )
+        .bind(tenant_a)
+        .bind(bg4l_name("rawdb"))
+        .execute(&app.db)
+        .await;
+        assert!(raw.is_err(), "the database stored an unfiltered blog format");
+        let raw = sqlx::query(
+            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+             VALUES ($1, 'full_html', 'raw', 'html', 1, 1)",
+        )
+        .bind(tenant_a)
+        .execute(&app.db)
+        .await;
+        assert!(raw.is_err(), "the database stored a blog format named full_html");
+
+        // The format's permission is the blog's roles' to hold, on that blog only.
+        let machine_a = machine_name_of(app, tenant_a).await;
+        let machine_b = machine_name_of(app, tenant_b).await;
+        let permission = format!("use {name}");
+        blog_roles::add_role(&app.db, &machine_a, "editors", &[permission.as_str()])
+            .await
+            .expect("A's role holds A's format permission");
+        assert!(
+            blog_roles::add_role(&app.db, &machine_b, "editors", &[permission.as_str()])
+                .await
+                .is_err(),
+            "B's role held A's format permission"
+        );
+        assert!(
+            blog_roles::add_role(&app.db, &machine_a, "bad", &["use full_html"])
+                .await
+                .is_err(),
+            "a blog role held use full_html"
+        );
+
+        // A blog role never edits a network format; the owner edits its own.
+        let owner = account(app, "fmtowner").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        assert_eq!(
+            raw_get(app, &host_a, &cookies, "/admin/config/formats").await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            raw_get(app, &host_a, &cookies, &format!("/admin/config/formats/{name}/edit")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            raw_get(app, &host_a, &cookies, "/admin/config/formats/filtered_html/edit").await.0,
+            StatusCode::NOT_FOUND
+        );
+        // The network's formats are untouched.
+        let network = text_format::list_network(&app.db).await.expect("list");
+        assert!(network.iter().all(|f| f.format != name));
+        assert!(network.iter().any(|f| f.format == "filtered_html"));
+
+        // Deleting the format removes the blog's grant only.
+        tenant_scope::scope(scope_of(tenant_a), text_format::delete(&app.db, &name))
+            .await
+            .expect("delete");
+        text_format::changed(&app.db).await;
+        assert!(!seen(Some(tenant_a)).await);
+    });
+}
+
+/// Deleting a blog deletes its own types and formats; the network's stay.
+#[test]
+fn deleting_a_blog_removes_its_own_definitions() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host, tenant) = seed_blog(app, "bg4l-del", admin).await;
+        let type_name = bg4l_name("gone");
+        own_type(app, tenant, &type_name, "f").await;
+        let format = TextFormat {
+            format: bg4l_name("gonef"),
+            name: "Gone".to_string(),
+            weight: 0,
+            filter: FilterKind::Escape,
+            allowed_tags: vec![],
+            allowed_attributes: Default::default(),
+            convert_newlines: false,
+            convert_urls: false,
+        };
+        tenant_scope::scope(scope_of(tenant), text_format::save(&app.db, &format))
+            .await
+            .expect("save the blog's format");
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM item_type")
+            .fetch_one(&app.db)
+            .await
+            .expect("count");
+        sqlx::query("DELETE FROM tenant WHERE id = $1")
+            .bind(tenant)
+            .execute(&app.db)
+            .await
+            .expect("delete the blog");
+        for table in ["blog_item_type", "blog_text_format"] {
+            let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} WHERE tenant_id = $1"
+            )))
+            .bind(tenant)
+            .fetch_one(&app.db)
+            .await
+            .expect("count");
+            assert_eq!(left, 0, "{table} kept the deleted blog's rows");
+        }
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM item_type")
+            .fetch_one(&app.db)
+            .await
+            .expect("count");
+        assert_eq!(before, after, "the network's types changed");
+        app.state.content_types().reload_from_db().await.expect("reload");
+        text_format::changed(&app.db).await;
+        assert!(!has_type(app, Some(tenant), &type_name).await);
+    });
+}
+
+/// A single site's definitions are the network's alone: nothing a blog owns
+/// shows outside a blog scope, and the stored network rows are unchanged.
+#[test]
+fn a_single_site_sees_only_the_networks_definitions() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host, tenant) = seed_blog(app, "bg4l-single", admin).await;
+        let name = bg4l_name("single");
+        own_type(app, tenant, &name, "f").await;
+        let unscoped: Vec<String> = app
+            .state
+            .content_types()
+            .list()
+            .into_iter()
+            .map(|t| t.machine_name)
+            .collect();
+        assert!(!unscoped.contains(&name));
+        let stored = trovato_kernel::models::ItemType::list(&app.db)
+            .await
+            .expect("list");
+        assert!(stored.iter().all(|t| t.type_name != name));
+        let stored_formats = text_format::list(&app.db).await.expect("list");
+        assert!(stored_formats.iter().any(|f| f.format == "filtered_html"));
+        // The seeded owner role holds the blog definition permissions; a
+        // network role cannot be given them as a blog permission elsewhere.
+        for permission in [
+            "administer blog item types",
+            "administer blog gathers",
+            "administer blog text formats",
+        ] {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM role_permissions rp JOIN roles r ON r.id = rp.role_id \
+                 WHERE r.tenant_id = $1 AND r.local_name = 'owner' AND rp.permission = $2)",
+            )
+            .bind(tenant)
+            .bind(permission)
+            .fetch_one(&app.db)
+            .await
+            .expect("owner permission");
+            assert!(held, "the owner role lacks {permission}");
+        }
+    });
+}
+
+/// A blog role never edits a shared gather, and its save of a gather named
+/// like a shared one leaves the shared one as it was.
+#[test]
+fn a_blog_role_never_edits_a_shared_gather() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-ga", admin).await;
+        let id = bg4l_name("gshared");
+        delete_gather_later(app, &id);
+        let shared = listing_gather(&id, None, &format!("/bg4l-{}/feed", short_suffix()));
+        app.state.gather().register_query(shared.clone()).await.expect("shared gather");
+
+        let mut mine = shared.clone();
+        mine.label = "Taken over by a blog".to_string();
+        let saved = tenant_scope::scope(scope_of(tenant_a), app.state.gather().register_query(mine)).await;
+        assert!(saved.is_err(), "a blog overwrote a shared gather");
+        let deleted = tenant_scope::scope(scope_of(tenant_a), app.state.gather().delete_query(&id))
+            .await
+            .expect("delete runs");
+        assert!(!deleted, "a blog deleted a shared gather");
+        let stored: String = sqlx::query_scalar("SELECT label FROM gather_query WHERE query_id = $1")
+            .bind(&id)
+            .fetch_one(&app.db)
+            .await
+            .expect("the shared gather's row");
+        assert_eq!(stored, shared.label);
+
+        let owner = account(app, "gowner").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        assert_eq!(raw_get(app, &host_a, &cookies, "/admin/gather").await.0, StatusCode::OK);
+        assert_eq!(
+            raw_get(app, &host_a, &cookies, &format!("/admin/gather/{id}/edit")).await.0,
+            StatusCode::NOT_FOUND
+        );
+    });
+}

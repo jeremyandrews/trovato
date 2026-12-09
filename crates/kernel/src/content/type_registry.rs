@@ -1,4 +1,31 @@
-//! Content type registry.
+//! Con        // Every row of both tables, whatever the current scope: the reload
+        // is the server's, not a request's.
+        let db_types = ItemType::list_network(&self.inner.pool).await?;
+        let blog_types = ItemType::list_blog_owned(&self.inner.pool).await?;
+        let stored: std::collections::HashSet<String> =
+            db_types.iter().map(|t| t.type_name.clone()).collect();
+        let stored_blog: std::collections::HashSet<(Uuid, String)> = blog_types
+            .iter()
+            .filter_map(|t| t.tenant_id.map(|b| (b, t.type_name.clone())))
+            .collect();
+        for db_type in db_types.iter().chain(blog_types.iter()) {
+            self.cache_row(db_type);
+        }
+        // A type deleted elsewhere (an import) leaves this server too. Every type,
+        // a plugin's included, is a row, so the rows are the whole list.
+        for name in self.inner.types.iter().map(|    pub fn type_names(&self) -> Vec<String> {
+        self.list().into_iter().map(|d| d.machine_name).collect()
+    }| (*k).clone()) {
+            if !stored.contains(&name) {
+                self.inner.types.invalidate(&name);
+            }
+        }
+        for key in self.inner.blog_types.iter().map(|(k, _v)| (*k).clone()) {
+            if !stored_blog.contains(&key) {
+                self.inner.blog_types.invalidate(&key);
+            }
+        }
+ent type registry.
 //!
 //! Manages content type definitions collected from plugins via tap_item_info
 //! and synced to the database. Holds them in a Moka cache whose entries never
@@ -12,6 +39,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use moka::sync::Cache;
+use uuid::Uuid;
 use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{info, warn};
 
@@ -30,6 +58,9 @@ const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 /// Far above the dozens of types typical of a large site. Sites exceeding
 /// this capacity can still evict entries by size.
 const MAX_CAPACITY: u64 = 500;
+
+/// Maximum entries in the cache of blogs' own content types, across all blogs.
+const MAX_BLOG_CAPACITY: u64 = 100_000;
 
 /// Registry of content types.
 ///
@@ -58,6 +89,13 @@ struct ContentTypeRegistryInner {
     /// "unknown type", as the gather query registry did before B349. The one
     /// other way out is `MAX_CAPACITY` eviction, which no real site reaches.
     types: Cache<String, ContentTypeDefinition>,
+
+    /// Every blog's own content types, by (blog, machine name) (hosted
+    /// tenancy part 9). A request on a blog's own host reads its blog's
+    /// entries first and the network's `types` after, from memory, with no
+    /// query; kept fresh the same way as `types`, by the writes, the
+    /// generation bump and the reload.
+    blog_types: Cache<(Uuid, String), ContentTypeDefinition>,
 
     /// How often the background task in `AppState::new` rereads the types
     /// (`CACHE_TTL_CONTENT_TYPES`).
@@ -158,8 +196,42 @@ pub enum CreateContentTypeError {
 }
 
 /// The columns every statement here reads back, in `ItemType`'s shape.
-const RETURNING_ITEM_TYPE: &str =
-    "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings";
+/// Where a write to an existing type goes: the table, the `RETURNING` list in
+/// `ItemType`'s shape, and the blog filter. On a blog's own host it is that
+/// blog's `blog_item_type` rows alone, so a network type, which has no row
+/// there, is not found and never edited by a blog; anywhere else it is the
+/// network's `item_type`.
+struct WriteTarget {
+    table: &'static str,
+    returning: &'static str,
+    blog: Option<Uuid>,
+}
+
+impl WriteTarget {
+    fn current() -> Self {
+        match crate::tenant_scope::blog_host_tenant() {
+            Some(blog) => Self {
+                table: "blog_item_type",
+                returning: "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings, tenant_id",
+                blog: Some(blog),
+            },
+            None => Self {
+                table: "item_type",
+                returning: "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings",
+                blog: None,
+            },
+        }
+    }
+
+    /// The `WHERE` clause naming the row, `type` being `$1` and the blog the
+    /// bind after `last_param`.
+    fn filter(&self, last_param: usize) -> String {
+        match self.blog {
+            Some(_) => format!("type = $1 AND tenant_id = ${}", last_param + 1),
+            None => "type = $1".to_string(),
+        }
+    }
+}
 
 /// The one rule for writing into `item_type.settings`: the top-level keys of
 /// the bound patch replace those keys, and every other key the row holds stays.
@@ -174,10 +246,10 @@ const RETURNING_ITEM_TYPE: &str =
 /// `persist_fields`, which owns `fields` alone; and plugin registration
 /// (`register_type`), which writes only `fields`, merged by
 /// [`merge_declared_fields_sql`].
-fn merge_settings_sql(patch_param: &str) -> String {
+fn merge_settings_sql(table: &str, patch_param: &str) -> String {
     format!(
-        "(CASE WHEN jsonb_typeof(item_type.settings) = 'object' \
-         THEN item_type.settings ELSE '{{}}'::jsonb END) || {patch_param}::jsonb"
+        "(CASE WHEN jsonb_typeof({table}.settings) = 'object' \
+         THEN {table}.settings ELSE '{{}}'::jsonb END) || {patch_param}::jsonb"
     )
 }
 
@@ -318,6 +390,7 @@ impl ContentTypeRegistry {
                 // time to live on this cache raced the very reload meant to
                 // refresh it (B332).
                 types: Cache::builder().max_capacity(MAX_CAPACITY).build(),
+                blog_types: Cache::builder().max_capacity(MAX_BLOG_CAPACITY).build(),
                 reload_interval: reload_interval.max(MIN_RELOAD_INTERVAL),
                 writes: tokio::sync::Mutex::new(()),
                 metrics,
@@ -441,7 +514,11 @@ impl ContentTypeRegistry {
             merge_declared_fields_sql("$7")
         );
         let row =
-            ItemType::upsert_plugin_declared(&self.inner.pool, input, &merge_settings_sql(&patch))
+            ItemType::upsert_plugin_declared(
+                &self.inner.pool,
+                input,
+                &merge_settings_sql("item_type", &patch),
+            )
                 .await?;
 
         // Cache the row as the database now holds it, not the declaration: the
@@ -524,9 +601,14 @@ impl ContentTypeRegistry {
 
     /// Get a content type by machine name (sync, cache-only).
     pub fn get(&self, type_name: &str) -> Option<ContentTypeDefinition> {
+        // On a blog's own host the blog's own types come first, then the
+        // network's; another blog's are not looked at.
+        let found = crate::tenant_scope::blog_host_tenant()
+            .and_then(|blog| self.inner.blog_types.get(&(blog, type_name.to_string())))
+            .or_else(|| self.inner.types.get(type_name));
         self.inner
             .metrics
-            .cache_lookup(CacheName::ContentType, self.inner.types.get(type_name))
+            .cache_lookup(CacheName::ContentType, found)
     }
 
     /// Get a content type by machine name with DB fallback on cache miss.
@@ -541,13 +623,16 @@ impl ContentTypeRegistry {
         // reload. No caller holds `writes` here.
         let _load = self.inner.writes.lock().await;
         // A preceding load or write may have filled the cache while we waited.
-        if let Some(def) = self.inner.types.get(type_name) {
+        if let Some(def) = crate::tenant_scope::blog_host_tenant()
+            .and_then(|blog| self.inner.blog_types.get(&(blog, type_name.to_string())))
+            .or_else(|| self.inner.types.get(type_name))
+        {
             return Ok(Some(def));
         }
         let db_type = ItemType::find_by_type(&self.inner.pool, type_name).await?;
         if let Some(db_type) = db_type {
             let def = self.definition_from_row(&db_type);
-            self.inner.types.insert(type_name.to_string(), def.clone());
+            self.cache_row(&db_type);
             Ok(Some(def))
         } else {
             Ok(None)
@@ -561,7 +646,19 @@ impl ContentTypeRegistry {
 
     /// List all content types.
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
-        self.inner.types.iter().map(|(_k, v)| v).collect()
+        let mut all: Vec<ContentTypeDefinition> =
+            self.inner.types.iter().map(|(_k, v)| v).collect();
+        if let Some(blog) = crate::tenant_scope::blog_host_tenant() {
+            all.extend(
+                self.inner
+                    .blog_types
+                    .iter()
+                    .filter(|(k, _v)| k.0 == blog)
+                    .map(|(_k, v)| v),
+            );
+        }
+        all
+    }|(_k, v)| v).collect()
     }
 
     /// List all content types (async version for API compatibility).
@@ -582,9 +679,11 @@ impl ContentTypeRegistry {
 
     /// Cache the definition a write just returned.
     fn cache_row(&self, row: &ItemType) {
-        self.inner
-            .types
-            .insert(row.type_name.clone(), self.definition_from_row(row));
+        let def = self.definition_from_row(row);
+        match row.tenant_id {
+            Some(blog) => self.inner.blog_types.insert((blog, row.type_name.clone()), def),
+            None => self.inner.types.insert(row.type_name.clone(), def),
+        }
     }
 
     /// Cache the definition a write just returned, and tell every other
@@ -702,25 +801,33 @@ impl ContentTypeRegistry {
         // One statement: the merge reads the column as it stands when the row
         // is written, so a field added concurrently is not lost between a read
         // here and a write.
+        let target = WriteTarget::current();
         let sql = format!(
-            "UPDATE item_type SET \
+            "UPDATE {table} SET \
                 label = $2, \
                 description = $3, \
                 has_title = true, \
-                title_label = COALESCE($4, item_type.title_label, 'Title'), \
+                title_label = COALESCE($4, {table}.title_label, 'Title'), \
                 settings = {merge} \
-             WHERE type = $1 \
-             {RETURNING_ITEM_TYPE}",
-            merge = merge_settings_sql("$5"),
+             WHERE {filter} \
+             {returning}",
+            table = target.table,
+            merge = merge_settings_sql(target.table, "$5"),
+            filter = target.filter(5),
+            returning = target.returning,
         );
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
-        let row = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+        let mut query = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(machine_name)
             .bind(label)
             .bind(description)
             .bind(title_label)
-            .bind(serde_json::Value::Object(patch))
+            .bind(serde_json::Value::Object(patch));
+        if let Some(blog) = target.blog {
+            query = query.bind(blog);
+        }
+        let row = query
             .fetch_optional(&self.inner.pool)
             .await
             .context("failed to update item_type")?
@@ -837,13 +944,21 @@ impl ContentTypeRegistry {
             "fields": serde_json::to_value(&def.fields).context("serialize fields")?,
         });
 
+        let target = WriteTarget::current();
         let sql = format!(
-            "UPDATE item_type SET settings = {merge} WHERE type = $1 {RETURNING_ITEM_TYPE}",
-            merge = merge_settings_sql("$2"),
+            "UPDATE {table} SET settings = {merge} WHERE {filter} {returning}",
+            table = target.table,
+            merge = merge_settings_sql(target.table, "$2"),
+            filter = target.filter(2),
+            returning = target.returning,
         );
-        let row = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+        let mut query = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(type_name)
-            .bind(&patch)
+            .bind(&patch);
+        if let Some(blog) = target.blog {
+            query = query.bind(blog);
+        }
+        let row = query
             .fetch_optional(&self.inner.pool)
             .await
             .context("failed to update item_type")?
@@ -1049,23 +1164,29 @@ impl ContentTypeRegistry {
 
     /// Get the number of registered content types.
     pub fn len(&self) -> usize {
-        self.inner.types.entry_count() as usize
+        (self.inner.types.entry_count() + self.inner.blog_types.entry_count()) as usize
     }
 
     /// Check if registry is empty.
     pub fn is_empty(&self) -> bool {
-        self.inner.types.entry_count() == 0
+        self.len() == 0
     }
 
     /// Invalidate cached content type.
     pub fn invalidate(&self, type_name: &str) {
         self.inner.types.invalidate(type_name);
+        if let Some(blog) = crate::tenant_scope::blog_host_tenant() {
+            self.inner
+                .blog_types
+                .invalidate(&(blog, type_name.to_string()));
+        }
     }
 
     /// Clear all cached content types. `get` answers `None` until the next
     /// [`Self::reload_from_db`], which is what a bump from another server runs.
     pub fn clear(&self) {
         self.inner.types.invalidate_all();
+        self.inner.blog_types.invalidate_all();
     }
 }
 

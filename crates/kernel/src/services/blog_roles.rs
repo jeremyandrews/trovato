@@ -72,6 +72,9 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "bypass group access",
     "view own blog mail",
     "administer blog members",
+    "administer blog item types",
+    "administer blog gathers",
+    "administer blog text formats",
     "use filtered_html",
     "use page builder",
 ];
@@ -131,8 +134,12 @@ fn validate_role_name(name: &str) -> Result<()> {
 }
 
 /// Refuse every network only permission in `permissions`.
-fn refuse_network_only(permissions: &[&str]) -> Result<()> {
-    if let Some(p) = permissions.iter().find(|p| is_network_only(p)) {
+fn refuse_network_only(tenant: Uuid, permissions: &[&str]) -> Result<()> {
+    // `use <format>` for a format the blog owns is its own, not the network's.
+    if let Some(p) = permissions
+        .iter()
+        .find(|p| is_network_only(p) && !crate::models::role::is_blog_format_permission(tenant, p))
+    {
         bail!("{p:?} is a network permission and no blog role may hold it");
     }
     Ok(())
@@ -159,7 +166,7 @@ pub async fn create_role_in(
     permissions: &[&str],
 ) -> Result<Uuid> {
     validate_role_name(name)?;
-    refuse_network_only(permissions)?;
+    refuse_network_only(tenant, permissions)?;
     // An existing row of the storage name is this blog's role only when it
     // belongs to this blog: a network role that happens to hold the name is
     // never updated, so it can never be given the blog role's permissions.
@@ -433,9 +440,9 @@ mod tests {
             "use stages",
             "use ai",
         ] {
-            assert!(refuse_network_only(&[p]).is_err(), "{p} was accepted");
+            assert!(refuse_network_only(Uuid::nil(), &[p]).is_err(), "{p} was accepted");
         }
-        assert!(refuse_network_only(&["edit any content", "use filtered_html"]).is_ok());
+        assert!(refuse_network_only(Uuid::nil(), &["edit any content", "use filtered_html"]).is_ok());
     }
 
     /// Blogs that existed before blog roles get them from the migration,

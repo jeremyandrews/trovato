@@ -33,6 +33,31 @@ use super::helpers::{
 /// The permission every route here takes.
 pub const PERMISSION: &str = "administer text formats";
 
+/// The permission that administers formats on a blog's own host: the blog's
+/// own formats only, never the network's.
+const BLOG_PERMISSION: &str = "administer blog text formats";
+
+/// Require `PERMISSION` on the network host and a single site, and on a blog's
+/// own host `BLOG_PERMISSION`, which opens the blog's own formats alone: a
+/// format named in the path that is not the blog's own (a network format, or
+/// another blog's) answers as a missing one.
+async fn require_format_admin(
+    state: &AppState,
+    session: &Session,
+    format: Option<&str>,
+) -> Result<User, Response> {
+    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        return require_permission(state, session, PERMISSION).await;
+    };
+    let user = require_permission(state, session, BLOG_PERMISSION).await?;
+    if let Some(format) = format
+        && !text_format::blog_owns(blog, format)
+    {
+        return Err(render_not_found());
+    }
+    Ok(user)
+}
+
 const BASE: &str = "/admin/config/formats";
 const FORMAT_FORM_ID: &str = "text_format_form";
 const DELETE_FORM_ID: &str = "text_format_delete_form";
@@ -100,7 +125,7 @@ struct FormatRow {
 
 /// GET /admin/config/formats
 async fn list_formats(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -488,7 +513,7 @@ async fn render_format_form(
 
 /// GET /admin/config/formats/add
 async fn add_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -521,7 +546,7 @@ async fn edit_form(
     session: Session,
     Path(format): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, Some(&format)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -563,7 +588,7 @@ async fn save(
     posted: PostedForm,
     editing: Option<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, editing.as_deref()).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -685,7 +710,7 @@ async fn delete_form(
     session: Session,
     Path(format): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, Some(&format)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -717,7 +742,7 @@ async fn delete_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, Some(&format)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };

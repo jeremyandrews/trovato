@@ -453,6 +453,12 @@ impl GatherService {
         served_here(query) && self.owner_admits(&query.query_id)
     }
 
+    /// Whether `query_id` is `blog`'s own gather (not a shared one, not another
+    /// blog's).
+    pub fn owned_by(&self, query_id: &str, blog: Uuid) -> bool {
+        self.owners.read().get(query_id) == Some(&blog)
+    }
+
     /// Whether the current scope sees `query_id`'s owner: always for a
     /// shared gather and outside a scope; otherwise only on the owning blog.
     fn owner_admits(&self, query_id: &str) -> bool {
@@ -669,14 +675,15 @@ impl GatherService {
         let stored = sqlx::query_scalar::<_, Option<Uuid>>(
             r#"
             INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid)
             ON CONFLICT (query_id) DO UPDATE SET
                 label = EXCLUDED.label,
                 description = EXCLUDED.description,
                 definition = EXCLUDED.definition,
                 display = EXCLUDED.display,
                 changed = EXCLUDED.changed
-            WHERE $10 OR gather_query.tenant_id IS NULL OR gather_query.tenant_id = $9
+            WHERE $10 OR gather_query.tenant_id = $9
+                OR (gather_query.tenant_id IS NULL AND $9 IS NULL)
             RETURNING tenant_id
             "#,
         )
@@ -3601,7 +3608,7 @@ impl GatherService {
         // tenancy part 5): the same rule as `register_query`'s update.
         let result = sqlx::query(
             "DELETE FROM gather_query WHERE query_id = $1 \
-             AND ($3 OR tenant_id IS NULL OR tenant_id = $2)",
+             AND ($3 OR tenant_id = $2::uuid OR (tenant_id IS NULL AND $2::uuid IS NULL))",
         )
         .bind(query_id)
         .bind(crate::tenant_scope::job_tenant())
@@ -3609,7 +3616,9 @@ impl GatherService {
         .execute(&self.pool)
         .await
         .context("failed to delete query")?;
-        if result.rows_affected() == 0 && !self.owner_admits(query_id) {
+        if result.rows_affected() == 0
+            && (!self.owner_admits(query_id) || crate::tenant_scope::blog_host_tenant().is_some())
+        {
             return Ok(false);
         }
 
