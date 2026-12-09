@@ -265,9 +265,9 @@ fn merge_settings_sql(table: &str, patch_param: &str) -> String {
 /// each existing field it does not declare (one an admin added, or one a newer
 /// plugin version stopped declaring) stays unchanged, and declared fields the
 /// row lacks are appended in declared order. Two keys of an existing field
-/// survive their replacement: `settings.access` (B531), the site's field limits, and `settings.filterable`, the site's
-/// "Filterable and
-/// sortable" choice (B207), which is the site's to make, not the plugin's. A
+/// survive their replacement: `settings.access` (B531), the site's field
+/// limits, and `settings.filterable`, the site's "Filterable and sortable"
+/// choice (B207); both are the site's to make, not the plugin's. A
 /// column that is not an object, or a `fields` that is not an array, is read as
 /// no fields, so a fresh or unreadable row gets the declared list as it is.
 ///

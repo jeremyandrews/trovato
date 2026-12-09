@@ -113,22 +113,6 @@ pub fn permission(operation: &str, item_type: &str, field: &str) -> String {
     format!("{operation} field {item_type} {field}")
 }
 
-/// Whether `name` is a field permission of `item_type`'s field `field`, of
-/// either operation.
-pub fn is_permission_of(name: &str, item_type: &str, field: &str) -> bool {
-    ["view", "edit"]
-        .iter()
-        .any(|op| name == permission(op, item_type, field))
-}
-
-/// Whether `name` is a field permission of any field of `item_type`.
-pub fn is_permission_of_type(name: &str, item_type: &str) -> bool {
-    ["view", "edit"].iter().any(|op| {
-        name.strip_prefix(&permission(op, item_type, ""))
-            .is_some_and(|field| !field.is_empty())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,21 +162,5 @@ mod tests {
             permission("view", "trip_day", "budget"),
             "view field trip_day budget"
         );
-        assert!(is_permission_of(
-            "edit field trip_day budget",
-            "trip_day",
-            "budget"
-        ));
-        assert!(!is_permission_of(
-            "edit field trip_day budget",
-            "trip_day",
-            "note"
-        ));
-        assert!(is_permission_of_type(
-            "view field trip_day budget",
-            "trip_day"
-        ));
-        assert!(!is_permission_of_type("view field trip_days x", "trip_day"));
-        assert!(!is_permission_of_type("view field trip_day ", "trip_day"));
     }
 }
