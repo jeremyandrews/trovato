@@ -1087,6 +1087,14 @@ async fn run_embed_job(
 /// How many batch jobs the kernel batch arm runs at once.
 const KERNEL_BATCH_CONCURRENCY: usize = 2;
 
+/// The batch a kernel batch job payload names.
+fn batch_id_of(payload: &serde_json::Value) -> Option<uuid::Uuid> {
+    payload
+        .get("batch_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+}
+
 /// Run one batch job: step the batch until it is done.
 ///
 /// The row's claim lease is pushed out after every chunk, so a long batch is
@@ -1099,11 +1107,7 @@ async fn run_batch_job(
     executor: Arc<crate::batch::BatchExecutor>,
     job: ClaimedJob,
 ) -> Result<JobOutcome> {
-    let batch_id = job
-        .payload
-        .get("batch_id")
-        .and_then(|v| v.as_str())
-        .and_then(|s| uuid::Uuid::parse_str(s).ok());
+    let batch_id = batch_id_of(&job.payload);
     let Some(batch_id) = batch_id else {
         // A kernel-produced payload is always well-formed; discard the rest.
         warn!(row_id = job.id, "malformed batch job payload; discarding");
@@ -2634,8 +2638,15 @@ impl CronService {
         let Some(executor) = self.batch_executor.clone() else {
             return Ok(stats);
         };
-        if let Err(e) = self.reap_exhausted_jobs(KERNEL_BATCH_PLUGIN).await {
-            warn!(error = %e, "failed to reap exhausted batch queue items");
+        // A batch whose last claim expired has no consumer left: fail it with
+        // the queue row, so it does not stay running until its record expires.
+        match self.reap_exhausted_jobs(KERNEL_BATCH_PLUGIN).await {
+            Ok(payloads) => {
+                for id in payloads.iter().filter_map(batch_id_of) {
+                    executor.abandon(id, ABANDONED_CLAIM_REASON).await;
+                }
+            }
+            Err(e) => warn!(error = %e, "failed to reap exhausted batch queue items"),
         }
         let mut processed: i64 = 0;
         while processed < MAX_QUEUE_ITEMS_PER_CYCLE {
@@ -2695,10 +2706,10 @@ impl CronService {
     ///
     /// Runs at the head of every drain, before any claim, so an abandoned row is
     /// retired in the same pass that would previously have re-dispatched it.
-    /// Returns the number of rows retired.
-    async fn reap_exhausted_jobs(&self, plugin_name: &str) -> Result<u64> {
+    /// Returns the payloads of the rows retired.
+    async fn reap_exhausted_jobs(&self, plugin_name: &str) -> Result<Vec<serde_json::Value>> {
         let now = chrono::Utc::now().timestamp();
-        let reaped = sqlx::query(
+        let reaped = sqlx::query_scalar::<_, serde_json::Value>(
             r#"
             UPDATE plugin_queue
             SET status = 'dead', dead_reason = $2, dead_at = $3,
@@ -2707,20 +2718,20 @@ impl CronService {
               AND status = 'claimed'
               AND locked_until <= $3
               AND attempts >= max_attempts
+            RETURNING payload
             "#,
         )
         .bind(plugin_name)
         .bind(ABANDONED_CLAIM_REASON)
         .bind(now)
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await
-        .context("failed to retire exhausted queue items")?
-        .rows_affected();
+        .context("failed to retire exhausted queue items")?;
 
-        if reaped > 0 {
+        if !reaped.is_empty() {
             warn!(
                 plugin = %plugin_name,
-                count = reaped,
+                count = reaped.len(),
                 "retired queue items abandoned at max attempts"
             );
         }

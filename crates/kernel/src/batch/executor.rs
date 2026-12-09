@@ -133,9 +133,15 @@ impl BatchExecutor {
         }
         let selection = action.parse_params(&params).map_err(SubmitError::Invalid)?;
         // Stored as read: each id once, a move's stage trimmed.
+        // The blog the request was scoped to travels with the batch, so a
+        // queued run sees the same rows the same request would have seen
+        // inline (a job row alone cannot say "the network host").
+        let scope = crate::tenant_scope::current();
         let params = serde_json::json!({
             "item_ids": selection.item_ids,
             "stage": selection.stage,
+            "tenant": scope.map(|s| s.tenant),
+            "network_host": scope.map(|s| s.network_host),
         });
         let operation = self
             .batch
@@ -203,6 +209,15 @@ impl BatchExecutor {
         ) {
             return Ok(Step::Done);
         }
+        // Run in the scope the batch was submitted in.
+        match stored_scope(&operation.params) {
+            Some(scope) => crate::tenant_scope::scope(scope, self.step_in(id, operation)).await,
+            None => self.step_in(id, operation).await,
+        }
+    }
+
+    /// [`Self::step`] for a batch that is read and runnable.
+    async fn step_in(&self, id: Uuid, operation: BatchOperation) -> Result<Step> {
         let Some(action) = self.registry.get(&operation.operation_type) else {
             return self.stop(id, "No bulk action has this name.").await;
         };
@@ -264,10 +279,6 @@ impl BatchExecutor {
                 .context("record progress")?;
             return Ok(Step::More);
         }
-        self.batch
-            .record_progress(id, processed as u64, total as u64, None, None)
-            .await
-            .context("record progress")?;
         let message = action.message(tally.succeeded, tally.failed);
         self.batch
             .complete(id, Some(tally.json(Some(&message))))
@@ -315,6 +326,14 @@ impl BatchExecutor {
             }
         }
     }
+}
+
+/// The scope a batch was submitted in, `None` for a submission outside any.
+fn stored_scope(params: &serde_json::Value) -> Option<crate::tenant_scope::Scope> {
+    Some(crate::tenant_scope::Scope {
+        tenant: serde_json::from_value(params.get("tenant")?.clone()).ok()?,
+        network_host: params.get("network_host")?.as_bool()?,
+    })
 }
 
 /// What a batch has done so far, kept in its `result` between chunks.

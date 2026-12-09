@@ -42,14 +42,12 @@ const DELETE_FORM_ID: &str = "content_delete_form";
 /// The bulk form, offering `actions` and, when there are any, the stages a
 /// move can target. Both option lists are `(value, label)`; the action labels
 /// are English sources the form templates translate, the stage labels data.
-fn bulk_form(actions: &[(String, String)], stages: &[(String, &str)]) -> crate::form::Form {
+fn bulk_form(actions: Vec<(String, String)>, stages: &[(String, &str)]) -> crate::form::Form {
     let mut form = crate::form::Form::new(BULK_FORM_ID)
         .action("/admin/content/bulk?confirm=delete")
         .element(
             "action",
-            FormElement::select(actions.to_vec())
-                .title("Bulk action")
-                .weight(0),
+            FormElement::select(actions).title("Bulk action").weight(0),
         );
     if !stages.is_empty() {
         // The target of "Move selected to stage"; the other actions ignore
@@ -298,7 +296,7 @@ async fn list_content(
             &state,
             &session,
             &user,
-            bulk_form(&bulk_options, &stage_options),
+            bulk_form(bulk_options, &stage_options),
             &[],
         )
         .await
@@ -1501,7 +1499,7 @@ impl BulkActionForm {
 ///
 /// A batch that has ended is told as a flash message, the way the list has
 /// always reported a bulk action, so it reads and is styled as every other
-/// outcome and is gone once read. A running one is returned for the progress
+/// outcome. It is set again on every visit to the URL while the batch record lives. A running one is returned for the progress
 /// panel above the table. Only the person who submitted the batch, or an
 /// administrator, sees either; an id that is not a batch, or not theirs, shows
 /// nothing.

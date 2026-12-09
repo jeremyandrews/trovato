@@ -153,9 +153,8 @@ impl PermissionService {
         {
             return Ok(cached);
         }
-        let access = self.load_access(user_id, anonymous).await?;
-        self.inner.user_cache.insert(key, access.clone());
-        Ok(access)
+
+        self.load_access(user_id, anonymous).await
     }
 
     /// A user's access read from the database now, bypassing the cache and
@@ -163,15 +162,11 @@ impl PermissionService {
     /// process takes effect on the very next call, not when the cache entry
     /// or the cross process invalidation catches up.
     pub async fn user_access_fresh(&self, user: &User) -> Result<UserAccess> {
-        let access = self.load_access(user.id, user.is_anonymous()).await?;
-        self.inner
-            .user_cache
-            .insert((crate::tenant_scope::tenant(), user.id), access.clone());
-        Ok(access)
+        self.load_access(user.id, user.is_anonymous()).await
     }
 
-    /// Read a user's permissions and role names from the database.
     async fn load_access(&self, user_id: Uuid, anonymous: bool) -> Result<UserAccess> {
+        let key = (crate::tenant_scope::tenant(), user_id);
         let on_blog = self.blog_assignments(user_id, anonymous).await?;
         let mut permissions = self.load_permissions(user_id, anonymous).await?;
         let network_roles = if anonymous {
@@ -199,11 +194,13 @@ impl PermissionService {
             }
             None => Arc::clone(&network_roles),
         };
-        Ok(UserAccess {
+        let access = UserAccess {
             permissions,
             roles,
             network_roles,
-        })
+        };
+        self.inner.user_cache.insert(key, access.clone());
+        Ok(access)
     }
 
     /// Load all permissions for a user from the database, bypassing the cache.

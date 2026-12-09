@@ -14,6 +14,7 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -78,7 +79,17 @@ async fn get(app: &TestApp, cookies: &str, uri: &str, ip: &str) -> (StatusCode, 
 /// Create `count` unpublished items of the test type as `author`, in order.
 async fn create_items(app: &TestApp, count: usize, author: Uuid) -> Vec<Uuid> {
     let service = UserContext::administrator(Uuid::nil(), vec![]);
-    let mut ids = Vec::with_capacity(count);
+    let ids = Arc::new(std::sync::Mutex::new(Vec::with_capacity(count)));
+    // Registered first, so items made before a failed creation are removed too.
+    let pool = app.db.clone();
+    let owned = Arc::clone(&ids);
+    common::defer_cleanup(move || async move {
+        let made = owned.lock().unwrap().clone();
+        let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+            .bind(&made)
+            .execute(&pool)
+            .await;
+    });
     for n in 0..count {
         let item = app
             .state
@@ -100,17 +111,9 @@ async fn create_items(app: &TestApp, count: usize, author: Uuid) -> Vec<Uuid> {
             )
             .await
             .expect("create");
-        ids.push(item.id);
+        ids.lock().unwrap().push(item.id);
     }
-    let pool = app.db.clone();
-    let owned = ids.clone();
-    common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
-            .bind(&owned)
-            .execute(&pool)
-            .await;
-    });
-    ids
+    ids.lock().unwrap().clone()
 }
 
 async fn published_among(app: &TestApp, ids: &[Uuid]) -> i64 {

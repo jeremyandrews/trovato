@@ -196,6 +196,7 @@ batch picked up again after a crash goes on where it stopped; `chunks` is
 additive to the result described above. The re-resolved permissions come from
 `PermissionService::user_context_fresh`, which reads the database and not the
 cache, because a role taken away must stop a run whatever the cache's TTL.
-`/admin/content` always redirects with the batch id, so there is no flash for a
-bulk action: the page shows the batch's sentence itself, and for a running one a
+`/admin/content` always redirects with the batch id, so the redirect carries no
+flash for a bulk action: the page shows the batch's sentence itself (as a flash
+rendered on each visit to that URL while the batch record lives), and for a running one a
 bar that `static/js/bulk-progress.js` moves, reloading when the run ends.

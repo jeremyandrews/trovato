@@ -21,6 +21,7 @@
   var text = panel.querySelector("[data-batch-text]");
   var cancel = panel.querySelector("[data-batch-cancel]");
   var sentence = panel.dataset.running || "";
+  var gone = false;
 
   function fill(progress) {
     return sentence
@@ -35,6 +36,11 @@
       headers: { "Accept": "application/json" }
     })
       .then(function (response) {
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          // Gone, expired or not ours to see: asking again will not change it.
+          gone = true;
+          throw new Error("HTTP " + response.status);
+        }
         if (!response.ok) { throw new Error("HTTP " + response.status); }
         return response.json();
       })
@@ -48,6 +54,10 @@
         window.setTimeout(poll, 800);
       })
       .catch(function () {
+        if (gone) {
+          if (cancel) { cancel.disabled = true; }
+          return;
+        }
         // A hiccup is not the end of the run: ask again, more slowly.
         window.setTimeout(poll, 3000);
       });
