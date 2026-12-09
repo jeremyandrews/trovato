@@ -243,13 +243,7 @@ impl<'de> Deserialize<'de> for TextSize {
     }
 }
 
-/// A palette a theme offers. Its light and dark token sets are part (d)'s;
-/// here only its id and name are read, and every other key is left for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Palette {
-    pub id: String,
-    pub name: String,
-}
+pub use super::palette::Palette;
 
 /// `[options]` in `theme.toml`: which structural options the theme offers,
 /// with which values, and which fonts. An option left out is not offered.
@@ -419,7 +413,7 @@ pub const FIELDS: &[&str] = &[
 ];
 
 /// `#rrggbb`, lowercased.
-fn parse_accent(value: &str) -> Option<String> {
+pub(crate) fn parse_accent(value: &str) -> Option<String> {
     let hex = value.strip_prefix('#')?;
     (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| format!("#{}", hex.to_ascii_lowercase()))
@@ -1050,16 +1044,7 @@ mod tests {
                 post_list: Some(PostList::Log),
                 ..Default::default()
             },
-            palettes: vec![
-                Palette {
-                    id: "bonaccia".into(),
-                    name: "Bonaccia".into(),
-                },
-                Palette {
-                    id: "burrasca".into(),
-                    name: "Burrasca".into(),
-                },
-            ],
+            palettes: crate::theme::palette::tests::fixtures()[..2].to_vec(),
             font_budget_kb: Some(250),
             font_budget_reason: "Literata roman and italic".into(),
             font_code: None,
@@ -1332,6 +1317,7 @@ mod tests {
             palettes: vec![Palette {
                 id: "masthead".into(),
                 name: "Masthead".into(),
+                ..crate::theme::palette::tests::fixtures().remove(2)
             }],
             ..Default::default()
         };
@@ -1387,6 +1373,7 @@ mod tests {
             palettes: vec![Palette {
                 id: "bonaccia".into(),
                 name: "Again".into(),
+                ..crate::theme::palette::tests::fixtures().remove(2)
             }],
             ..Default::default()
         };
