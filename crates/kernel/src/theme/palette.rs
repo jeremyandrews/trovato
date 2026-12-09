@@ -29,8 +29,10 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Light, then dark.
     pub const ALL: [Self; 2] = [Self::Light, Self::Dark];
 
+    /// `light` or `dark`, as `theme.toml` names its token sets.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Light => "light",
@@ -254,6 +256,7 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The token set for `mode`.
     pub fn tokens(&self, mode: Mode) -> &Tokens {
         match mode {
             Mode::Light => &self.light,

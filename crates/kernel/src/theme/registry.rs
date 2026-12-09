@@ -22,7 +22,8 @@
 //! extends (templates and static files fall back along the chain to stock,
 //! at most [`MAX_DEPTH`] deep, resolved through the discovered list only),
 //! `extra_only`, a font budget, and the settings it offers (`[options]`,
-//! `[defaults]`, `[[palettes]]`, checked against `theme::settings`), and
+//! `[defaults]`, `[[palettes]]`, checked against `theme::settings`, each
+//! palette's OKLCH token sets since part (d) by `theme::palette`), and
 //! since B478b the display tokens (`[breakpoints]`, `[gap_scale]`,
 //! `color_tokens`, checked by `theme::tokens`). Every key is optional, so a
 //! theme written before still loads unchanged.
@@ -540,7 +541,6 @@ featured_images = ["on", "off"]
 palette = "bonaccia"
 font_body = "literata"
 post_list = "cards"
-
 
 {}"#,
                 crate::theme::palette::tests::harbour_palettes_toml()

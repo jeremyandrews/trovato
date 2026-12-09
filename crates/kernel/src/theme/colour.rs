@@ -69,6 +69,7 @@ pub struct Oklab {
 }
 
 impl Oklab {
+    /// From linear sRGB, in gamut or not.
     pub fn from_linear(rgb: Rgb) -> Self {
         let [l, a, b] = mul(&OKLAB_FROM_LMS, mul(&LMS_FROM_LINEAR, rgb).map(f64::cbrt));
         Self { l, a, b }
@@ -115,6 +116,7 @@ impl Oklch {
         (l <= 1.0 && c <= Self::MAX_CHROMA && h <= 360.0).then_some(Self { l, c, h })
     }
 
+    /// From linear sRGB, hue 0 to 360.
     pub fn from_linear(rgb: Rgb) -> Self {
         let Oklab { l, a, b } = Oklab::from_linear(rgb);
         Self {
@@ -124,6 +126,7 @@ impl Oklch {
         }
     }
 
+    /// The same colour in OKLab.
     pub fn to_oklab(self) -> Oklab {
         let (sin, cos) = self.h.to_radians().sin_cos();
         Oklab {
@@ -138,6 +141,7 @@ impl Oklch {
         self.to_oklab().to_linear().map(|c| c.clamp(0.0, 1.0))
     }
 
+    /// Whether sRGB can show it.
     pub fn in_gamut(self) -> bool {
         self.to_oklab()
             .to_linear()
@@ -196,7 +200,7 @@ pub fn luminance_ratio(a: f64, b: f64) -> f64 {
 /// text on a light background, negative for the reverse.
 ///
 /// APCA W3 0.0.98G-4g (the SA98G constants), Myndex,
-/// https://github.com/Myndex/apca-w3/blob/master/src/apca-w3.js. Its
+/// <https://github.com/Myndex/apca-w3/blob/master/src/apca-w3.js>. Its
 /// luminance is its own: a plain 2.4 power of the encoded channels.
 pub fn apca_lc(text: Rgb, background: Rgb) -> f64 {
     let y = |rgb: Rgb| {
@@ -282,6 +286,7 @@ pub enum Vision {
 }
 
 impl Vision {
+    /// Every vision, typical first.
     pub const ALL: [Self; 6] = [
         Self::Typical,
         Self::Protanopia,
@@ -291,6 +296,7 @@ impl Vision {
         Self::Achromatopsia,
     ];
 
+    /// How a refusal names it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Typical => "typical vision",

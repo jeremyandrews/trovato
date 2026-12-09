@@ -46,6 +46,7 @@ pub struct AdjustedAccent {
 }
 
 impl AdjustedAccent {
+    /// The accent for `mode`.
     pub fn mode(&self, mode: Mode) -> &ModeAccent {
         match mode {
             Mode::Light => &self.light,
@@ -170,6 +171,8 @@ fn nearest(grounds: &Grounds, wanted: Oklch) -> Option<ModeAccent> {
     let steps = (1.0 / STEP).round() as i32;
     (0..=steps)
         .flat_map(|k| [k, -k])
+        // 0 and -0 are one lightness.
+        .skip(1)
         .map(|k| wanted.l + f64::from(k) * STEP)
         .filter(|l| (0.0..=1.0).contains(l))
         .find_map(|l| {
@@ -240,7 +243,8 @@ mod tests {
                         let seen = |c: Oklch| vision.simulate(c.to_linear());
                         for surface in t.surfaces() {
                             let ratio = contrast(seen(got.accent), seen(surface));
-                            assert!(ratio >= 4.5 && ratio >= 3.0, "{vision:?} {ratio}: {at}");
+                            // 4.5:1 for links, so UI parts have their 3:1.
+                            assert!(ratio >= 4.5, "{vision:?} {ratio}: {at}");
                         }
                         let ratio = contrast(seen(on_accent), seen(got.accent));
                         assert!(ratio >= 4.5, "--on-accent {vision:?} {ratio}: {at}");
