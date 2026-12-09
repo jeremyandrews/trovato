@@ -286,6 +286,7 @@ pub fn is_blog_format_permission(blog: Uuid, permission: &str) -> bool {
     // A format named like a network permission (`ai`, `stages`) never makes
     // that permission the blog's to hold.
     !NETWORK_ONLY_PERMISSIONS.contains(&permission)
+        && !KERNEL_PERMISSIONS.contains(&permission)
         && permission
             .strip_prefix("use ")
             .is_some_and(|format| crate::content::text_format::blog_owns(blog, format))

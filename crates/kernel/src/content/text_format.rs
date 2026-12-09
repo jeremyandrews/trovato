@@ -590,6 +590,7 @@ pub fn validate(format: &TextFormat, existing: Option<&TextFormat>) -> Vec<(&'st
             && (is_network_format(&format.format)
                 || permission_for(&format.format).is_some_and(|permission| {
                     crate::models::role::NETWORK_ONLY_PERMISSIONS.contains(&permission.as_str())
+                        || crate::models::role::KERNEL_PERMISSIONS.contains(&permission.as_str())
                 }))
         {
             problems.push((

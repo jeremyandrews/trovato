@@ -8,6 +8,7 @@
 -- deletes its types. The previous release never reads this table, so it never
 -- sees a blog's type; an item of a blog type is invisible to it as a type,
 -- not unreadable.
+-- trovato:contract 0.106.0: `item_type_fkey` is replaced by the triggers below, which hold the same rule; no write of the previous release depends on the constraint, only on the rule
 CREATE TABLE blog_item_type (
     tenant_id UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
     type VARCHAR(32) NOT NULL,
