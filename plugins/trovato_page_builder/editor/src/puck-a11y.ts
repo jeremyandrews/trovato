@@ -17,7 +17,7 @@ import { tr } from "./i18n";
 
 function patch(root: ParentNode): void {
   root.querySelectorAll<HTMLIFrameElement>("iframe#preview-frame:not([title])").forEach((frame) => {
-    frame.setAttribute("title", tr("Page layout preview"));
+    frame.setAttribute("title", tr("Layout preview"));
   });
   root.querySelectorAll<HTMLSelectElement>('select[class*="_ViewportControls-zoomSelect_"]:not([aria-label])').forEach((select) => {
     select.setAttribute("aria-label", tr("Zoom"));
