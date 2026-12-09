@@ -114,7 +114,7 @@ fn the_migration_grants_use_markdown_with_use_filtered_html() {
                 .unwrap();
         }
         sqlx::raw_sql(include_str!(
-            "../migrations/20261231000700_markdown_text_format.sql"
+            "../migrations/20261231000900_markdown_text_format.sql"
         ))
         .execute(&app.db)
         .await
