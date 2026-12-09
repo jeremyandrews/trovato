@@ -36,9 +36,12 @@ selects the component.
 The preview takes `{ "component": {...} }`, answered `{ html, stylesheets,
 scripts, errors }`, or `{ "components": [...] }`, at most 50, answered
 `{ "results": [...] }` in the same order. It needs **use page builder**: anyone
-else gets a refusal and no HTML. A component's zones are drawn as empty
-`pb-zone-slot` divs, where the editor mounts its drop zones; each child is
-previewed on its own.
+else gets a refusal and no HTML. One component is drawn whole, its zones'
+children included, as it always was. In a batch, which is what the editor
+sends, a component's zones are drawn as empty `pb-zone-slot` divs, where the
+editor mounts its drop zones, and each child is previewed on its own; each
+batched component's references are resolved as they would be were it sent
+alone.
 
 ## When a component cannot be shown
 

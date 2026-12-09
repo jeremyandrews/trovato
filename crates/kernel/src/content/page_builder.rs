@@ -66,6 +66,18 @@ static MD_HEADING_RE: LazyLock<Regex> =
 /// component renders.
 pub const STANDARD_STYLESHEET: &str = "/static/css/page-builder.css";
 
+tokio::task_local! {
+    /// The item whose page builder field is being drawn, set around the draw
+    /// by the item's display, so the log line of a component that cannot be
+    /// drawn names it.
+    pub static RENDERING_ITEM: Option<uuid::Uuid>;
+}
+
+/// The item [`RENDERING_ITEM`] names, if a draw is under way for one.
+fn rendering_item() -> Option<uuid::Uuid> {
+    RENDERING_ITEM.try_with(|id| *id).ok().flatten()
+}
+
 /// The template drawn in place of a component that could not be drawn, for a
 /// viewer who may compose layouts.
 pub const RENDER_ERROR_TEMPLATE: &str = "pb/render-error.html";
@@ -173,6 +185,12 @@ impl ResolvedReferences {
     pub fn insert(&mut self, key: &ReferenceKey, value: serde_json::Value) {
         self.0
             .insert(ReferenceKey::lookup_key(key.target, &key.id), value);
+    }
+
+    /// Whether `key` has been resolved already.
+    pub fn contains(&self, key: &ReferenceKey) -> bool {
+        self.0
+            .contains_key(&ReferenceKey::lookup_key(key.target, &key.id))
     }
 
     fn get(&self, target: ReferenceTarget, id: &str) -> Option<&serde_json::Value> {
@@ -594,6 +612,7 @@ impl Renderer<'_> {
         if self.tera.get_template(&def.template).is_err() {
             tracing::warn!(
                 component_type = %component.component_type,
+                item_id = ?rendering_item(),
                 template = %def.template,
                 "page builder component template not found, skipping"
             );
@@ -605,6 +624,7 @@ impl Renderer<'_> {
             Err(fatal) => {
                 tracing::error!(
                     component_type = %component.component_type,
+                    item_id = ?rendering_item(),
                     error = %fatal,
                     "accessibility validation failed, skipping component"
                 );
@@ -631,6 +651,10 @@ impl Renderer<'_> {
             }
         }
         context.insert("variant_classes", &variant_classes(def, &component.props));
+
+        // The sheets linked before the children's: a parent that cannot be
+        // drawn takes its children's sheets off with it.
+        let sheets_before = stylesheets.len();
 
         // Recursively render zone children BEFORE rendering parent. A child
         // that cannot be drawn is its own placeholder; only the depth limit
@@ -667,10 +691,12 @@ impl Renderer<'_> {
             Err(e) => {
                 tracing::error!(
                     component_type = %component.component_type,
+                    item_id = ?rendering_item(),
                     template = %def.template,
                     error = %format!("{:#}", anyhow::Error::from(e)),
                     "page builder component failed to render, skipping"
                 );
+                stylesheets.truncate(sheets_before);
                 return Ok(self.placeholder(def));
             }
         };
@@ -1617,6 +1643,63 @@ type = "text"
     /// B538: a component whose template fails hides only itself, at the top
     /// level and inside a zone: the components around it render, a visitor
     /// sees nothing in its place, an editor the placeholder naming it.
+    /// A parent that cannot be drawn takes off the sheets its children
+    /// linked: the page links nothing for components it does not show.
+    #[test]
+    fn a_failing_parent_links_none_of_its_childrens_sheets() {
+        let dir = std::env::temp_dir().join(format!("trovato-pb-styled-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("components")).unwrap();
+        std::fs::create_dir_all(dir.join("static")).unwrap();
+        std::fs::write(dir.join("static/styled.css"), ".styled {}").unwrap();
+        std::fs::write(dir.join("components/broken.component.toml"), BROKEN).unwrap();
+        std::fs::write(
+            dir.join("components/styled.component.toml"),
+            "type = \"Styled\"\nlabel = \"Styled\"\ncategory = \"content\"\nstylesheets = [\"styled.css\"]\n",
+        )
+        .unwrap();
+        let registry = ComponentRegistry::load(&[
+            crate::content::page_builder_components::PluginComponentSource {
+                name: "site".into(),
+                dir: dir.clone(),
+            },
+        ])
+        .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+        let mut tera = broken_tera();
+        let template = registry.get("Styled").unwrap().template.clone();
+        tera.add_raw_template(&template, r#"<p class="styled">Styled child</p>"#)
+            .unwrap();
+        let draw = |content: serde_json::Value| {
+            let page: PuckPage = serde_json::from_value(json!({ "content": content })).unwrap();
+            render_puck_page(
+                &page,
+                &tera,
+                &registry,
+                &ResolvedReferences::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let alone = draw(json!([{ "type": "Styled", "props": {} }]));
+        assert!(alone.html.contains("Styled child"), "{}", alone.html);
+        let sheet = alone
+            .stylesheets
+            .iter()
+            .find(|s| s.ends_with("styled.css"))
+            .expect("the child links its sheet when shown")
+            .clone();
+        let nested = draw(json!([{ "type": "Broken", "props": {}, "zones": {
+            "content": [{ "type": "Styled", "props": {} }]
+        } }]));
+        assert!(nested.html.contains("pb-render-error"), "{}", nested.html);
+        assert!(!nested.html.contains("Styled child"), "{}", nested.html);
+        assert!(
+            !nested.stylesheets.contains(&sheet),
+            "{:?}",
+            nested.stylesheets
+        );
+    }
+
     #[test]
     fn a_component_that_fails_to_render_hides_only_itself() {
         let registry = broken_registry();

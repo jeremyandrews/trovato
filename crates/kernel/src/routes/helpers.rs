@@ -1811,14 +1811,31 @@ pub async fn resolve_page_references(
     viewer: &UserContext,
     page: &crate::content::page_builder::PuckPage,
 ) -> PageReferences {
+    let mut out = PageReferences::default();
+    extend_page_references(state, viewer, page, &mut out).await;
+    out
+}
+
+/// Add `page`'s references, at most [`MAX_PAGE_REFERENCES`] of them, to
+/// `out`, resolving only those `out` does not hold yet: the preview resolves
+/// each batched component as it would be alone, and a reference two share
+/// once.
+pub async fn extend_page_references(
+    state: &AppState,
+    viewer: &UserContext,
+    page: &crate::content::page_builder::PuckPage,
+    out: &mut PageReferences,
+) {
     use crate::content::page_builder::collect_references;
     use crate::content::page_builder_components::ReferenceTarget;
 
-    let mut out = PageReferences::default();
     for key in collect_references(page, state.theme().components())
         .iter()
         .take(MAX_PAGE_REFERENCES)
     {
+        if out.resolved.contains(key) {
+            continue;
+        }
         match key.target {
             ReferenceTarget::Item => {
                 let Ok(id) = Uuid::parse_str(&key.id) else {
@@ -1871,7 +1888,6 @@ pub async fn resolve_page_references(
             }
         }
     }
-    out
 }
 
 /// Render a page builder value (a whole page, or a page of one component

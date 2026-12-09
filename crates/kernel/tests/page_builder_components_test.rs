@@ -1173,8 +1173,8 @@ async fn preview(app: &TestApp, cookies: &str, body: Value) -> (StatusCode, Stri
 }
 
 /// A batch is answered in order, one result per component, each what the
-/// single body answers for it; more than 50 is refused; the single body is
-/// answered as before.
+/// single body answers for it but for the canvas's zone slots; more than 50
+/// is refused; the single body is answered as before.
 #[test]
 fn a_batched_preview_answers_each_component_in_order() {
     run_test(async {
@@ -1234,8 +1234,30 @@ fn a_batched_preview_answers_each_component_in_order() {
             for key in ["html", "stylesheets", "scripts", "errors"] {
                 assert!(single.get(key).is_some(), "{key}: {body}");
             }
-            assert_eq!(single, results[i], "component {i}");
+            if i == 3 {
+                // The single body draws a component whole, zones included,
+                // as it always did: no canvas slots.
+                let html = single["html"].as_str().unwrap();
+                assert!(!html.contains("pb-zone-slot"), "{body}");
+                assert_eq!(single["errors"], results[i]["errors"], "{body}");
+                assert_eq!(single["stylesheets"], results[i]["stylesheets"], "{body}");
+            } else {
+                assert_eq!(single, results[i], "component {i}");
+            }
         }
+
+        // A single Columns still draws its zones' children.
+        let (status, body) = preview(
+            app,
+            &cookies,
+            json!({ "component": { "type": "Columns", "props": { "layout": "1/2+1/2" },
+                "zones": { "zone-0": [ { "type": "TextBlock", "props": { "content": "Inner delta" } } ],
+                           "zone-1": [] } } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("Inner delta"), "{body}");
+        assert!(!body.contains("pb-zone-slot"), "{body}");
 
         // Validation errors still come back, per component.
         let (_, body) = preview(

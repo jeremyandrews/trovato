@@ -649,6 +649,14 @@ enum PreviewRequest {
     },
 }
 
+/// `component` as a page of one, or `None` when it is not a component (the
+/// render that follows refuses it with the reason).
+fn parse_preview_page(
+    component: serde_json::Value,
+) -> Option<crate::content::page_builder::PuckPage> {
+    serde_json::from_value(serde_json::json!({ "root": {}, "content": [component] })).ok()
+}
+
 /// POST /api/v1/page-builder/preview — render components as a page would.
 ///
 /// The editor's canvas shows every component with this HTML, so the canvas
@@ -658,15 +666,15 @@ enum PreviewRequest {
 /// shows an editor. Each answer also carries the component's stylesheets and
 /// validation errors, so the editor can show them before a save refuses them.
 ///
-/// A component's zones are drawn as empty `pb-zone-slot` divs, one per zone
-/// it holds, for the canvas to mount its drop zones in; their children are
-/// previewed on their own.
-///
 /// The body is one component (`{ "component": ... }`, answered `{ html,
-/// stylesheets, scripts, errors }`) or a batch (`{ "components": [...] }`,
-/// at most 50, answered `{ "results": [ { html, stylesheets, scripts, errors
-/// } ] }` in order). A batch's references are resolved once for the whole
-/// batch, as a page's are.
+/// stylesheets, scripts, errors }`, drawn whole, zones and their children
+/// included, as it always was) or the canvas's batch (`{ "components": [...]
+/// }`, at most 50, answered `{ "results": [ { html, stylesheets, scripts,
+/// errors } ] }` in order). In a batch a component's zones are drawn as empty
+/// `pb-zone-slot` divs, one per zone it holds, for the canvas to mount its
+/// drop zones in; their children are previewed on their own. Each batched
+/// component's references are resolved as they would be were it sent alone,
+/// a reference two components share once.
 ///
 /// Requires `use page builder`. It takes no CSRF token: it changes nothing,
 /// and CSRF tokens are single use, so checking one would spend the token the
@@ -693,19 +701,25 @@ async fn preview_page_builder_component(
         ))
         .into_response();
     }
-    // One page of every component, so each reference is resolved once.
-    let whole = serde_json::json!({ "root": {}, "content": components });
-    let whole_page: crate::content::page_builder::PuckPage = match serde_json::from_value(whole) {
-        Ok(page) => page,
-        Err(e) => {
-            return crate::error::AppError::bad_request(format!(
-                "failed to parse page builder JSON: {e}"
-            ))
-            .into_response();
+    let mut references = crate::routes::helpers::PageReferences::default();
+    if batch {
+        // Each component as it would be resolved alone; its zones are slots
+        // on the canvas, so their children's references are not wanted.
+        for component in &components {
+            let mut top = component.clone();
+            if let Some(obj) = top.as_object_mut() {
+                obj.remove("zones");
+            }
+            let Some(page) = parse_preview_page(top) else {
+                continue;
+            };
+            crate::routes::helpers::extend_page_references(&state, &viewer, &page, &mut references)
+                .await;
         }
-    };
-    let references =
-        crate::routes::helpers::resolve_page_references(&state, &viewer, &whole_page).await;
+    } else if let Some(page) = components.first().cloned().and_then(parse_preview_page) {
+        crate::routes::helpers::extend_page_references(&state, &viewer, &page, &mut references)
+            .await;
+    }
     let mut results = Vec::with_capacity(components.len());
     for component in components {
         let page = serde_json::json!({ "root": {}, "content": [component] });
@@ -715,7 +729,7 @@ async fn preview_page_builder_component(
             &viewer,
             &page,
             &references,
-            true,
+            batch,
         ) {
             Ok(rendered) => results.push(serde_json::json!({
                 "html": rendered.html,
