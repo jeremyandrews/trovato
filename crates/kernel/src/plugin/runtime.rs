@@ -357,7 +357,6 @@ impl CompiledPlugin {
             .is_some_and(|c| c.user_directory)
     }
 
-<<<<<<< HEAD
     /// Whether this plugin declared the `mail_addresses` manifest capability.
     /// Absent `[capabilities]` yields `false` (deny).
     pub fn mail_addresses(&self) -> bool {
@@ -365,14 +364,14 @@ impl CompiledPlugin {
             .capabilities
             .as_ref()
             .is_some_and(|c| c.mail_addresses)
-=======
+    }
+
     /// Whether this plugin declared `host_interface` under `[capabilities]`.
     pub fn declares_host_interface(&self, host_interface: &str) -> bool {
         self.info
             .capabilities
             .as_ref()
             .is_some_and(|c| c.host_interfaces.iter().any(|i| i == host_interface))
->>>>>>> d9a1bb3f (Say so when a public site has no usable SITE_URL or no mail transport (work in progress, untested))
     }
 
     /// Whether this plugin declared the `mail_users` manifest capability — the
