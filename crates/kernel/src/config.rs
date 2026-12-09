@@ -583,6 +583,12 @@ pub struct Config {
     /// address. See [`crate::plugin_http_allow`].
     pub(crate) plugin_http_private_allow: crate::plugin_http_allow::PluginHttpAllow,
 
+    /// Plugins the operator allows to mail an address they supply
+    /// (`PLUGIN_MAIL_ADDRESS_ALLOW`), the second half of the double opt in for
+    /// `mail.send-to-address`. Empty (the default) grants none. See
+    /// [`crate::plugin_mail_allow`].
+    pub plugin_mail_address_allow: crate::plugin_mail_allow::PluginMailAddressAllow,
+
     /// SMTP host for email delivery. When None, email is disabled.
     pub smtp_host: Option<String>,
 
@@ -1017,6 +1023,14 @@ impl Config {
         )
         .map_err(|e| anyhow::anyhow!("PLUGIN_HTTP_PRIVATE_ALLOW: {e}"))?;
 
+        // The operator half of the double opt in for `mail.send-to-address`.
+        // A bad entry is a hard error for the same reason as above: a dropped
+        // entry would leave an operator believing a plugin can mail a guest.
+        let plugin_mail_address_allow = crate::plugin_mail_allow::PluginMailAddressAllow::parse(
+            &get("PLUGIN_MAIL_ADDRESS_ALLOW").unwrap_or_default(),
+        )
+        .map_err(|e| anyhow::anyhow!("PLUGIN_MAIL_ADDRESS_ALLOW: {e}"))?;
+
         let smtp_host = get("SMTP_HOST");
 
         let smtp_port = match get("SMTP_PORT") {
@@ -1218,6 +1232,7 @@ impl Config {
             cookie_same_site,
             disabled_plugins,
             plugin_http_private_allow,
+            plugin_mail_address_allow,
             smtp_host,
             smtp_port,
             smtp_username,
@@ -1982,6 +1997,37 @@ mod config_tests {
         );
     }
 
+    /// `PLUGIN_MAIL_ADDRESS_ALLOW` unset grants no plugin the right to mail an
+    /// address it supplies.
+    #[test]
+    fn plugin_mail_address_allow_defaults_empty() {
+        assert!(with_db(&[]).plugin_mail_address_allow.is_empty());
+    }
+
+    /// Named plugins are carried on the config.
+    #[test]
+    fn plugin_mail_address_allow_parses_names() {
+        let config = with_db(&[("PLUGIN_MAIL_ADDRESS_ALLOW", "booking, contact_form")]);
+        assert!(config.plugin_mail_address_allow.allows("booking"));
+        assert!(config.plugin_mail_address_allow.allows("contact_form"));
+        assert!(!config.plugin_mail_address_allow.allows("other"));
+    }
+
+    /// A malformed entry refuses startup naming the setting and the entry.
+    #[test]
+    fn plugin_mail_address_allow_malformed_entry_refuses_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("PLUGIN_MAIL_ADDRESS_ALLOW", "booking,Not A Plugin"),
+        ])
+        .expect_err("a malformed entry must fail startup");
+        let message = err.to_string();
+        assert!(
+            message.contains("PLUGIN_MAIL_ADDRESS_ALLOW"),
+            "got: {message}"
+        );
+        assert!(message.contains("Not A Plugin"), "got: {message}");
+    }
     /// `PLUGIN_HTTP_PRIVATE_ALLOW` unset keeps the allowlist empty: today's
     /// behaviour, no plugin reaches a private or loopback address (test h).
     #[test]

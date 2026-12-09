@@ -505,6 +505,7 @@ impl AppState {
         // installed on this deployment yet. One warning per start, naming
         // every such entry, so an operator sees a typo rather than silently
         // wondering why the plugin never reaches its destination.
+        let plugin_mail_allow = Arc::new(config.plugin_mail_address_allow.clone());
         let allow_unknown_plugins = config
             .plugin_http_private_allow
             .unknown_plugins(|name| discovered.contains_key(name));
@@ -757,7 +758,8 @@ impl AppState {
             crate::host::http::build_outbound_client(),
         )
         .with_plugin_runtime(plugin_runtime.clone())
-        .with_http_allow(plugin_http_allow.clone());
+        .with_http_allow(plugin_http_allow.clone())
+        .with_mail_address_allow(plugin_mail_allow.clone());
         let email = services::mail_slot::build_transport(
             &config.slots,
             smtp,
@@ -832,6 +834,7 @@ impl AppState {
             let tap_install_limiter = rate_limiter.clone();
             let tap_install_email = email.clone();
             let tap_install_http_allow = plugin_http_allow.clone();
+            let tap_install_mail_allow = plugin_mail_allow.clone();
             tokio::spawn(async move {
                 let http = crate::host::http::build_outbound_client();
                 // The sender drops only when `AppState::new` failed before
@@ -872,7 +875,8 @@ impl AppState {
                     )
                     .with_plugin_runtime(tap_install_dispatcher.runtime().clone())
                     .with_rate_limiter(tap_install_limiter.clone())
-                    .with_http_allow(tap_install_http_allow.clone());
+                    .with_http_allow(tap_install_http_allow.clone())
+                    .with_mail_address_allow(tap_install_mail_allow.clone());
                     if let Some(ref email) = tap_install_email {
                         install_services = install_services.with_email(email.clone());
                     }
@@ -1292,6 +1296,7 @@ impl AppState {
         // cron and queue-worker paths get it from `CronService` below.
         .with_rate_limiter(rate_limiter.clone())
         .with_http_allow(plugin_http_allow.clone())
+        .with_mail_address_allow(plugin_mail_allow.clone())
         // One registry for the whole process, so its parsed-key cache (B273)
         // is shared across every request-path plugin call.
         .with_crypto_keys(Arc::new(services::crypto_keys::CryptoKeyRegistry::new(
@@ -1384,6 +1389,7 @@ impl AppState {
         // `tap_queue_worker` dispatch honor the same per-plugin grants a
         // request-path call does.
         cron.set_http_allow(plugin_http_allow.clone());
+        cron.set_mail_address_allow(plugin_mail_allow.clone());
 
         // Create batch service
         let batch = Arc::new(BatchService::new(redis.clone()));

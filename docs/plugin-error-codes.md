@@ -198,10 +198,11 @@ the other two by B179).
 | -76 | `ERR_USER_NAME_INVALID` | `find-user-by-name`'s name was empty or longer than 255 characters | Pass a name within that range |
 | -77 | `ERR_USER_NAME_PREFIX_INVALID` | `find-users-by-name-prefix`'s prefix was empty or longer than 255 characters | Pass a prefix within that range |
 
-## Mail to Member Errors
+## Mail to Member and Address Errors
 
 Returned by `host::mail_send_to_user` (`trovato:kernel/mail` `send-to-user`,
-added by B73), besides the `ERR_MAIL_*` codes `mail_send_to_site_contacts`
+added by B73) and `host::mail_send_to_address` (`send-to-address`, added by
+B483), besides the `ERR_MAIL_*` codes `mail_send_to_site_contacts`
 returns for a malformed message (-52), no SMTP host (-50), a failed delivery
 (-54) and a spent bucket (-55).
 
@@ -210,6 +211,8 @@ returns for a malformed message (-52), no SMTP host (-50), a failed delivery
 | -56 | `ERR_MAIL_USERS_DENIED` | The plugin does not declare `mail_users = true` under `[capabilities]` | Declare it, if the plugin needs to mail members |
 | -57 | `ERR_MAIL_RECIPIENT_UNAVAILABLE` | No such user, the user is blocked, or the user has no address (one code for all three) | Do not retry |
 | -58 | `ERR_MAIL_OPTED_OUT` | The member unsubscribed from this plugin's mail | Do not retry; the member can resubscribe from their account page |
+| -59 | `ERR_MAIL_ADDRESS_DENIED` | `send-to-address` without both grants: the `mail_addresses = true` capability and the operator's `PLUGIN_MAIL_ADDRESS_ALLOW` (one code for both) | Declare the capability and ask the operator to name the plugin |
+| -66 | `ERR_MAIL_ADDRESS_INVALID` | The address is not exactly one plain mailbox (display name, list, control character, over 254 bytes, or not an address) | Fix the address; do not retry unchanged |
 
 ## Queue API Errors
 

@@ -297,6 +297,11 @@ pub struct RequestServices {
     /// production dispatch paths attach the one built from `Config` via
     /// [`RequestServices::with_http_allow`].
     pub(crate) http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
+    /// The operator allowlist (`PLUGIN_MAIL_ADDRESS_ALLOW`) naming the plugins
+    /// that may call `mail.send-to-address`. Defaults to empty (no plugin may);
+    /// production dispatch paths attach the one built from `Config` via
+    /// [`RequestServices::with_mail_address_allow`].
+    pub(crate) mail_address_allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
     /// Plugin runtime handle, enabling plugin-to-plugin invocation (FR-4a) from
     /// host functions. `None` in serviceless/test contexts; populated via
     /// [`RequestServices::with_plugin_runtime`] on production dispatch paths. When
@@ -397,6 +402,7 @@ impl RequestServices {
             ai_budgets,
             http,
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
@@ -425,6 +431,7 @@ impl RequestServices {
             ai_budgets,
             http,
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
@@ -569,6 +576,18 @@ impl RequestServices {
         self
     }
 
+    /// Attach the site's `PLUGIN_MAIL_ADDRESS_ALLOW` list. Builder-style,
+    /// applied everywhere [`Self::with_http_allow`] is. Without it no plugin
+    /// may call `mail.send-to-address`.
+    #[must_use]
+    pub(crate) fn with_mail_address_allow(
+        mut self,
+        allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
+    ) -> Self {
+        self.mail_address_allow = allow;
+        self
+    }
+
     /// Attach the registry of operator-held signing keys, enabling
     /// `crypto-api`'s `sign-jwt-es256` (B273).
     ///
@@ -603,6 +622,7 @@ impl std::fmt::Debug for RequestServices {
             )
             .field("http", &"reqwest::Client")
             .field("http_allow", &"PluginHttpAllowRuntime")
+            .field("mail_address_allow", &self.mail_address_allow)
             .field(
                 "plugin_runtime",
                 &self.plugin_runtime.as_ref().map(|_| "PluginRuntime"),
