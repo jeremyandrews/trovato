@@ -1136,6 +1136,8 @@ pub struct CronService {
     /// `CronService` on its own, which is today's behaviour: no plugin
     /// reaches a private or loopback address.
     http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
+    /// The operator list of plugins that may mail an address they supply.
+    mail_address_allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
     pagefind_enabled: bool,
     /// `true` in `host` tenancy mode, where the static (Pagefind) index is not
     /// built (hosted tenancy part 6): it is one bundle for the whole install,
@@ -1217,6 +1219,7 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             items: None,
             gather: None,
             doc_convert: None,
@@ -1249,6 +1252,7 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             items: None,
             gather: None,
             doc_convert: None,
@@ -1409,6 +1413,15 @@ impl CronService {
     /// at startup: the same `Arc` `tap_services` carries.
     pub(crate) fn set_http_allow(&mut self, allow: Arc<crate::host::http::PluginHttpAllowRuntime>) {
         self.http_allow = allow;
+    }
+
+    /// Attach the `PLUGIN_MAIL_ADDRESS_ALLOW` list, so `tap_cron` and
+    /// `tap_queue_worker` honour the same grants a request-path call does.
+    pub(crate) fn set_mail_address_allow(
+        &mut self,
+        allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
+    ) {
+        self.mail_address_allow = allow;
     }
 
     /// Wire in search, so cron prunes its analytics past the retention window.
@@ -2772,6 +2785,7 @@ impl CronService {
         )
         .with_plugin_runtime(dispatcher.runtime().clone())
         .with_http_allow(self.http_allow.clone())
+        .with_mail_address_allow(self.mail_address_allow.clone())
         // A fresh registry per background dispatch, not a shared one: a
         // background drain is not the hot path `sign-jwt-es256` is for, and
         // `CronService` has no long-lived place to hold one of its own.

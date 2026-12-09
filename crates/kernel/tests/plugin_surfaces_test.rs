@@ -62,14 +62,21 @@ fn the_plugin_contract_exposes_a_mail_interface() {
     );
 
     // And it is the *narrow* shape, which is the whole design: the caller does
-    // not name a recipient.
+    // not name a recipient, except through `send-to-address` (B483), which is
+    // opt in twice and says so in the contract.
     assert!(
         wit.contains("send-to-site-contacts"),
         "the mail interface sends to the site's own address"
     );
     assert!(
-        !wit.contains("send-to-address") && !wit.contains("send-mail:"),
-        "a caller-supplied recipient would make this a relay"
+        !wit.contains("send-mail:"),
+        "a free standing caller-supplied recipient would make this a relay"
+    );
+    assert!(
+        wit.contains("send-to-address")
+            && wit.contains("mail_addresses = true")
+            && wit.contains("PLUGIN_MAIL_ADDRESS_ALLOW"),
+        "the caller-supplied recipient is gated by the capability and the operator, and the contract says so"
     );
 }
 

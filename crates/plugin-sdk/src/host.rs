@@ -121,6 +121,9 @@ unsafe extern "C" {
 
     #[link_name = "send-to-user"]
     fn __mail_send_to_user(req_ptr: i32, req_len: i32) -> i32;
+
+    #[link_name = "send-to-address"]
+    fn __mail_send_to_address(req_ptr: i32, req_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1003,6 +1006,57 @@ pub fn mail_send_to_user(user_id: &str, subject: &str, body: &str) -> Result<(),
 pub fn mail_send_to_user(user_id: &str, subject: &str, body: &str) -> Result<(), i32> {
     serde_json::to_string(&UserMailRequestWire {
         user_id,
+        subject,
+        body,
+    })
+    .map(|_| ())
+    .map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)
+}
+
+/// The address mail request as it crosses the boundary.
+#[derive(serde::Serialize)]
+struct AddressMailRequestWire<'a> {
+    address: &'a str,
+    subject: &'a str,
+    body: &'a str,
+}
+
+/// Send a plain text message to one email address the plugin supplies.
+///
+/// Needs `mail` in `host_interfaces`, `mail_addresses = true` under
+/// `[capabilities]` **and** the operator naming the plugin in
+/// `PLUGIN_MAIL_ADDRESS_ALLOW`. The kernel adds a footer saying why the reader
+/// got the message. No attachments. Bounded per plugin and per recipient.
+///
+/// # Errors
+///
+/// [`ERR_MAIL_ADDRESS_DENIED`](crate::host_errors::ERR_MAIL_ADDRESS_DENIED)
+/// without both grants,
+/// [`ERR_MAIL_ADDRESS_INVALID`](crate::host_errors::ERR_MAIL_ADDRESS_INVALID)
+/// when the address is not exactly one plain mailbox,
+/// [`ERR_MAIL_RATE_LIMITED`](crate::host_errors::ERR_MAIL_RATE_LIMITED) past
+/// either bucket, and the codes `mail_send_to_site_contacts` returns for a
+/// malformed message, no SMTP host, or a failed delivery.
+#[cfg(target_arch = "wasm32")]
+pub fn mail_send_to_address(address: &str, subject: &str, body: &str) -> Result<(), i32> {
+    let request_json = serde_json::to_string(&AddressMailRequestWire {
+        address,
+        subject,
+        body,
+    })
+    .map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let result =
+        unsafe { __mail_send_to_address(request_json.as_ptr() as i32, request_json.len() as i32) };
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+/// Send to an address (stub for native testing, always succeeds).
+///
+/// Still builds the request, so a plugin's own tests exercise the encoding.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn mail_send_to_address(address: &str, subject: &str, body: &str) -> Result<(), i32> {
+    serde_json::to_string(&AddressMailRequestWire {
+        address,
         subject,
         body,
     })

@@ -441,6 +441,7 @@ async fn call_export_in_store(
     .with_item_background(plugin.item_background())
     .with_user_directory(plugin.user_directory())
     .with_mail_users(plugin.mail_users())
+    .with_mail_addresses(plugin.mail_addresses())
     .with_http_max_transfer(plugin.http_max_transfer());
     let mut store = Store::new(engine, plugin_state);
 

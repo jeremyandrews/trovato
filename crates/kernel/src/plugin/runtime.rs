@@ -81,6 +81,10 @@ pub struct PluginState {
     /// constructors; the production dispatch path sets it via
     /// [`PluginState::with_mail_users`].
     pub mail_users: bool,
+    /// Whether this plugin declared the `mail_addresses` manifest capability,
+    /// one half of the gate for `mail.send-to-address` (the operator's
+    /// `PLUGIN_MAIL_ADDRESS_ALLOW` is the other). Defaults to `false` (deny).
+    pub mail_addresses: bool,
     /// Effective total-transfer ceiling (bytes) for this plugin's streaming HTTP
     /// fetches (`http-open`/`http-read`, P11e / D-50). Already clamped to
     /// `[1, 16 MB]` by [`CompiledPlugin::http_max_transfer`]; the streaming host
@@ -158,6 +162,7 @@ impl PluginState {
             item_background: false,
             user_directory: false,
             mail_users: false,
+            mail_addresses: false,
             http_max_transfer: crate::host::http::DEFAULT_TRANSFER_CEILING,
             http_streams: HashMap::new(),
             next_http_handle: 1,
@@ -200,6 +205,14 @@ impl PluginState {
     #[must_use]
     pub fn with_mail_users(mut self, mail_users: bool) -> Self {
         self.mail_users = mail_users;
+        self
+    }
+
+    /// Record whether this plugin holds the `mail_addresses` manifest
+    /// capability. Builder-style, like [`Self::with_mail_users`].
+    #[must_use]
+    pub fn with_mail_addresses(mut self, mail_addresses: bool) -> Self {
+        self.mail_addresses = mail_addresses;
         self
     }
 
@@ -342,6 +355,15 @@ impl CompiledPlugin {
             .capabilities
             .as_ref()
             .is_some_and(|c| c.user_directory)
+    }
+
+    /// Whether this plugin declared the `mail_addresses` manifest capability.
+    /// Absent `[capabilities]` yields `false` (deny).
+    pub fn mail_addresses(&self) -> bool {
+        self.info
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| c.mail_addresses)
     }
 
     /// Whether this plugin declared the `mail_users` manifest capability — the

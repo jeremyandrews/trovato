@@ -828,6 +828,17 @@ pub const ERR_MAIL_RECIPIENT_UNAVAILABLE: i32 = -57;
 /// was sent; do not retry. Added by B73.
 pub const ERR_MAIL_OPTED_OUT: i32 = -58;
 
+/// The plugin called `send-to-address` without both grants: the
+/// `mail_addresses = true` capability in its manifest and a place in the
+/// operator's `PLUGIN_MAIL_ADDRESS_ALLOW`. One code for both, so a plugin
+/// cannot probe the operator setting. Nothing was sent. Added by B483.
+pub const ERR_MAIL_ADDRESS_DENIED: i32 = -59;
+
+/// `send-to-address` was given something other than exactly one plain
+/// mailbox: a display name, a list, a control character, too long, or not an
+/// address at all. Nothing was sent. Added by B483.
+pub const ERR_MAIL_ADDRESS_INVALID: i32 = -66;
+
 // =============================================================================
 // User directory errors (`trovato:kernel/user-api` `load-users`,
 // `find-user-by-name`, `find-users-by-name-prefix`) — added by B73, extended
