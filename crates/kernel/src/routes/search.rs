@@ -382,7 +382,20 @@ async fn search_html(
             .unwrap_or("Trovato")
             .to_string();
         let settings = crate::search::SearchSettings::load(state.db(), state.cache()).await;
-        context.insert("scolta_config", &settings.scolta_config(&site_name));
+        let mut scolta = settings.scolta_config(&site_name);
+        // The AI switch (B409b), as the site context just read it: with search
+        // AI off the browser asks for no expansion, summary or follow up.
+        let search_ai = context
+            .get("ai_allowed")
+            .and_then(|allowed| allowed.get("search"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !search_ai {
+            scolta.scoring.ai_expand_query = false;
+            scolta.scoring.ai_summarize = false;
+            scolta.scoring.ai_max_followups = 0;
+        }
+        context.insert("scolta_config", &scolta);
         return match state.theme().tera().render("search.html", &context) {
             Ok(html) => Html(html).into_response(),
             Err(e) => {

@@ -286,6 +286,19 @@ pub async fn inject_site_context(
     inject_site_context_for(state, session, &viewer, context, path).await;
 }
 
+/// The `ai_switch` value to judge the switch by, from the site settings as
+/// read (`None` when the read failed): a failed read is an unreadable
+/// setting, which refuses every AI feature, never an absent one, which would
+/// allow them all.
+pub(crate) fn ai_switch_value(
+    all_config: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> Option<serde_json::Value> {
+    match all_config {
+        Some(config) => config.get("ai_switch").cloned(),
+        None => Some(serde_json::Value::Null),
+    }
+}
+
 /// [`inject_site_context`] for a route that already holds the viewer's
 /// [`UserContext`].
 pub async fn inject_site_context_for(
@@ -296,7 +309,12 @@ pub async fn inject_site_context_for(
     path: &str,
 ) {
     // Load site name and slogan in a single query
-    let all_config = SiteConfig::all(state.db()).await.unwrap_or_default();
+    let all_config = SiteConfig::all(state.db()).await;
+    if let Err(e) = &all_config {
+        tracing::warn!(error = %e, "could not read the site settings");
+    }
+    let ai_switch = ai_switch_value(all_config.as_ref().ok());
+    let all_config = all_config.unwrap_or_default();
     let site_name = all_config
         .get("site_name")
         .and_then(|v| v.as_str())
@@ -468,9 +486,25 @@ pub async fn inject_site_context_for(
         .get(crate::services::ai_assistant::CONFIG_KEY)
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .unwrap_or_default();
-    context.insert("assistant_enabled", &assistant_config.enabled);
+    // The AI switch (B409b), from the same loaded config: a control whose
+    // feature is off is not drawn, rather than drawn and refused. A template
+    // reads `ai_allowed.<feature>` (`visitor_chat`, `assistant`, ...).
+    let (ai_status, _) = state.ai_providers().switch_view(ai_switch.as_ref());
+    let ai_allowed: std::collections::BTreeMap<&str, bool> = ai_status
+        .features
+        .iter()
+        .map(|(feature, status)| (feature.name(), status.allowed))
+        .collect();
+    let allowed = |feature: crate::services::ai_switch::AiFeature| {
+        ai_allowed.get(feature.name()).copied().unwrap_or(false)
+    };
+    let visitor_chat = allowed(crate::services::ai_switch::AiFeature::VisitorChat);
+    let assistant_enabled =
+        assistant_config.enabled && allowed(crate::services::ai_switch::AiFeature::Assistant);
+    context.insert("ai_allowed", &ai_allowed);
+    context.insert("assistant_enabled", &assistant_enabled);
     let mut assistant_scopes: std::collections::BTreeMap<String, String> = Default::default();
-    if assistant_config.enabled
+    if assistant_enabled
         && (viewer.is_admin()
             || (viewer.has_permission("use ai") && viewer.has_permission("use ai assistant")))
     {
@@ -548,6 +582,7 @@ pub async fn inject_site_context_for(
         current_item: current_item.as_ref(),
         route_args: route_args.as_ref(),
         assets: &tile_assets,
+        visitor_chat,
     };
     for region in &["header", "navigation", "sidebar", "footer"] {
         let region_html = state
@@ -1968,6 +2003,22 @@ fn is_local_path(url: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Site settings that could not be read refuse every AI feature; read
+    /// settings with no switch row allow them.
+    #[test]
+    fn unread_site_settings_refuse_every_ai_feature() {
+        assert_eq!(ai_switch_value(None), Some(serde_json::Value::Null));
+        assert!(
+            crate::services::ai_switch::parse_site(ai_switch_value(None).as_ref()).is_none(),
+            "an unreadable switch parses to no site setting, which refuses everything"
+        );
+        let read = std::collections::HashMap::new();
+        assert_eq!(ai_switch_value(Some(&read)), None);
+        assert!(
+            crate::services::ai_switch::parse_site(ai_switch_value(Some(&read)).as_ref()).is_some()
+        );
+    }
 
     #[test]
     fn only_a_path_on_this_site_is_a_landing() {

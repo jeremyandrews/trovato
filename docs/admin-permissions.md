@@ -323,7 +323,7 @@ cannot be changed.
 
 | Route | Method | Permission |
 |---|---|---|
-| The AI provider, budget, chat and assistant screens | GET, POST | `configure ai`, and `view ai usage` for usage reporting |
+| The AI provider, budget, chat and assistant screens, and AI on and off (`/admin/system/ai`) | GET, POST | `configure ai`, and `view ai usage` for usage reporting |
 
 ## Translation
 
