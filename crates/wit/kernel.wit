@@ -126,6 +126,26 @@ interface db {
     /// than 500 is refused whole with -82 (ERR_DB_BATCH_TOO_LARGE). Returns
     /// the rows written. Added by B80: a new function, no signature changed.
     insert-many: func(table: string, rows-json: string) -> result<u64, string>;
+
+    /// Run 1 to 50 writes in one transaction: all of them or none. `ops-json`
+    /// is an array of `{"op": "insert", "table", "data"}`, `{"op": "update",
+    /// "table", "set"?, "add"?, "where", "guard"?}`, `{"op": "delete",
+    /// "table", "where", "guard"?}` and `{"op": "upsert", "table", "data",
+    /// "conflict"}`, each taking what its single call takes. `add` maps a
+    /// column to an integer written as `col = col + n`, negative to subtract;
+    /// an update holds `set`, `add` or both. `guard: true` rolls the whole
+    /// batch back when that update or delete matches no row (-87,
+    /// ERR_DB_GUARD_UNMATCHED). A unique or exclusion violation rolls it back
+    /// with -88 (ERR_DB_CONSTRAINT). Every op passes its single call's checks
+    /// before anything runs, so one refusal writes nothing; more than 50 ops
+    /// or an answer too large for the output buffer (rolled back) is -82 and a
+    /// malformed op or an empty array is -14. Ops run in order and
+    /// cannot refer to one another's results, so a plugin that needs an id
+    /// supplies its own. Each statement has the single calls' timeout, and the
+    /// batch is rolled back past three times it. Returns a JSON array with one
+    /// entry per op: the row for insert and upsert, `{"rows": n}` for update
+    /// and delete. Added by B491: a new function, no signature changed.
+    batch: func(ops-json: string) -> result<string, string>;
     query-raw: func(sql: string, params-json: string) -> result<string, string>;
     execute-raw: func(sql: string, params-json: string) -> result<u64, string>;
 
@@ -226,6 +246,12 @@ interface plugin-api {
     invoke: func(plugin-name: string, function-name: string, payload: string)
         -> result<string, string>;
     plugin-exists: func(plugin-name: string) -> bool;
+
+    /// The name of the plugin whose `invoke` started the function now
+    /// running: the direct caller, not the first plugin of a chain. `none` in
+    /// a tap the kernel dispatched. The kernel sets it, so the callee cannot
+    /// be told otherwise. Added by B491: a new function, no signature changed.
+    caller: func() -> option<string>;
 }
 
 /// Structured logging.

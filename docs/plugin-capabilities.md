@@ -49,7 +49,7 @@ Two of them are how a plugin does ordinary website work without `raw_sql`:
   the item cache right.
 
 `db` covers the plugin's own tables: `select`, `insert`, `update` and `delete`
-with conditions, `upsert`, and `insert-many` up to 500 rows.
+with conditions, `upsert`, `insert-many` up to 500 rows, and `batch`, up to 50 writes in one transaction.
 
 `timer` sets, reads and cancels the plugin's own precise timers, and the
 kernel calls `tap_timer` when one is due. Its table, `scheduled_timer`, is on

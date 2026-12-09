@@ -23,9 +23,11 @@ The authoritative source is `crates/plugin-sdk/src/host_errors.rs`.
 | -13 | `ERR_SERIALIZE_FAILED` | Result serialization to JSON failed | Kernel bug — file issue |
 | -14 | `ERR_PARAM_DESERIALIZE` | JSON parameter deserialization failed | Check parameter JSON format |
 | -15 | `ERR_INVALID_IDENTIFIER` | Invalid table or column name | Names must match `[a-zA-Z_][a-zA-Z0-9_]*` |
-| -82 | `ERR_DB_BATCH_TOO_LARGE` | `insert-many` was given more than 500 rows, or `search-index-enqueue` more than 10,000 ids; nothing was written (added by B80; B218) | Split the batch |
+| -82 | `ERR_DB_BATCH_TOO_LARGE` | `insert-many` was given more than 500 rows, `batch` more than 50 ops or a `batch` answer too large for the output buffer (rolled back), or `search-index-enqueue` more than 10,000 ids; nothing was written (added by B80; B218) | Split the batch |
+| -87 | `ERR_DB_GUARD_UNMATCHED` | A guarded `update` or `delete` of `batch` matched no row; the whole batch was rolled back (added by B491) | Treat it as "the condition no longer holds", for example a balance that is too low |
+| -88 | `ERR_DB_CONSTRAINT` | A unique or exclusion constraint refused a write of `batch`; the whole batch was rolled back (added by B491) | Treat it as "this fact was already recorded" |
 
-An array `where` on `update` or `delete` that is empty, names an unknown op, or has an empty `in` list is `-14`, as are `insert-many` rows that disagree on their columns, and a `search-index-enqueue` argument that is not a JSON array of UUIDs.
+An array `where` on `update` or `delete` that is empty, names an unknown op, or has an empty `in` list is `-14`, as are a `batch` that is empty or holds a malformed op, an `update` op with neither `set` nor `add`, `insert-many` rows that disagree on their columns, and a `search-index-enqueue` argument that is not a JSON array of UUIDs.
 
 ## AI API Errors
 

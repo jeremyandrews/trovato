@@ -22,7 +22,9 @@
 //!   complete caller-side enforcement.
 //! - **No user/role awareness:** `invoke` is plugin-to-plugin trust. The target
 //!   function receives this request's `RequestState` (same user/context/services)
-//!   and performs its own user-level checks.
+//!   and performs its own user-level checks. It does learn which plugin called it,
+//!   through `caller`: the kernel carries the invoking plugin's name into the
+//!   callee's `PluginState`, where the callee cannot set it.
 //!
 //! # Recursion
 //!
@@ -183,7 +185,8 @@ pub fn register_plugin_api_functions(linker: &mut Linker<PluginState>) -> Result
                         .request
                         .services()
                         .and_then(|s| s.plugin_runtime().cloned());
-                    let state = caller.data().request.clone();
+                    let mut state = caller.data().request.clone();
+                    state.invoked_by = Some(caller.data().plugin_name.clone());
 
                     let result = match runtime {
                         Some(rt) => {
@@ -223,6 +226,25 @@ pub fn register_plugin_api_functions(linker: &mut Linker<PluginState>) -> Result
                     Some(rt) if plugin_is_invocable(rt.as_ref(), &name) => 1,
                     _ => 0,
                 }
+            },
+        )
+        .into_anyhow()?;
+
+    // caller(out_ptr, out_max_len) -> i32 (bytes written; 0 when no plugin invoked this call)
+    linker
+        .func_wrap(
+            "trovato:kernel/plugin-api",
+            "caller",
+            |mut caller: Caller<'_, PluginState>, out_ptr: i32, out_max_len: i32| -> i32 {
+                let _trace = HostCallGuard::new(&caller, "trovato:kernel/plugin-api", "caller");
+                let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
+                    return 0;
+                };
+                let Some(name) = caller.data().invoked_by.clone() else {
+                    return 0;
+                };
+                write_string_to_memory(&memory, &mut caller, out_ptr, out_max_len, &name)
+                    .unwrap_or(0)
             },
         )
         .into_anyhow()?;

@@ -175,6 +175,9 @@ unsafe extern "C" {
 
     #[link_name = "plugin-exists"]
     fn __plugin_exists(name_ptr: i32, name_len: i32) -> i32;
+
+    #[link_name = "caller"]
+    fn __plugin_caller(out_ptr: i32, out_max_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1921,6 +1924,22 @@ pub fn plugin_exists(plugin: &str) -> bool {
     r == 1
 }
 
+/// The plugin whose [`invoke`] started the function now running: the direct
+/// caller, not the first plugin of a chain. `None` in a tap the kernel
+/// dispatched. The kernel sets it, so a plugin can rely on it, for example to
+/// refuse a function to every caller but the one it trusts. Needs
+/// `host_interfaces = ["plugin-api"]`.
+#[cfg(target_arch = "wasm32")]
+pub fn invoke_caller() -> Option<String> {
+    let mut buf = vec![0u8; 256];
+    let n = unsafe { __plugin_caller(buf.as_mut_ptr() as i32, buf.len() as i32) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    String::from_utf8(buf).ok()
+}
+
 // --------------------------------------------------------------------------
 // Native stubs for testing — no actual DB access
 // --------------------------------------------------------------------------
@@ -1938,6 +1957,12 @@ pub fn invoke(_plugin: &str, _function: &str, _payload: &str) -> Result<String, 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn plugin_exists(_plugin: &str) -> bool {
     false
+}
+
+/// The invoking plugin (stub for native testing, always `None`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn invoke_caller() -> Option<String> {
+    None
 }
 
 /// Make an outbound HTTP request (stub for native testing, returns mock 200).
@@ -2214,6 +2239,9 @@ pub mod db {
 
         #[link_name = "insert-many"]
         fn __db_insert_many(t_ptr: i32, t_len: i32, r_ptr: i32, r_len: i32) -> i64;
+
+        #[link_name = "batch"]
+        fn __db_batch(o_ptr: i32, o_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2352,6 +2380,38 @@ pub mod db {
                 r.len() as i32,
             )
         })
+    }
+
+    /// Run 1 to 50 writes on the plugin's own tables in one transaction: all of
+    /// them or none. Each op is `{"op": "insert", "table", "data"}`,
+    /// `{"op": "update", "table", "set"?, "add"?, "where", "guard"?}`,
+    /// `{"op": "delete", "table", "where", "guard"?}` or
+    /// `{"op": "upsert", "table", "data", "conflict"}`, taking what the single
+    /// call takes. `add` maps a column to an integer delta written as
+    /// `col = col + n`. `guard: true` rolls the whole batch back when that
+    /// update or delete matches no row. Ops run in order and cannot refer to
+    /// one another's results. Returns one entry per op: the row for an insert
+    /// or upsert, `{"rows": n}` for an update or delete.
+    ///
+    /// # Errors
+    ///
+    /// A host error code; see [`crate::host_errors`], "Database". Nothing is
+    /// written on any of them: [`crate::host_errors::ERR_DB_GUARD_UNMATCHED`] for
+    /// a guard that matched no row, [`crate::host_errors::ERR_DB_CONSTRAINT`] for
+    /// a unique or exclusion violation, and
+    /// [`crate::host_errors::ERR_DB_BATCH_TOO_LARGE`] for more than 50 ops.
+    #[cfg(target_arch = "wasm32")]
+    pub fn batch(ops: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, i32> {
+        let o = serde_json::to_string(ops).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+        super::item_call(|out, max| unsafe {
+            __db_batch(o.as_ptr() as i32, o.len() as i32, out, max)
+        })
+    }
+
+    /// Batch (stub for native testing, answers one empty row per op).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn batch(ops: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, i32> {
+        Ok(ops.iter().map(|_| serde_json::json!({})).collect())
     }
 
     /// Select (stub for native testing, always no rows).
