@@ -871,10 +871,11 @@ fn is_upload(path: &str) -> bool {
     path.starts_with("/file/upload") || path.trim_end_matches('/') == "/api/v1/block-editor/upload"
 }
 
-/// The `/api/v1` path a deprecated unversioned `/api/...` alias stands for,
+/// The `/api/v1` path an unversioned `/api/...` path (an alias removed in B419d, still
+/// bucketed with its route so a probe of an old path costs what the new one does) stands for,
 /// or `None` for any other path (a `/api/v1` path included).
 fn versioned_api_path(path: &str) -> Option<String> {
-    let rest = path.strip_prefix(crate::routes::api::LEGACY_PREFIX)?;
+    let rest = path.strip_prefix("/api")?;
     if !rest.starts_with('/') || rest == "/v1" || rest.starts_with("/v1/") {
         return None;
     }

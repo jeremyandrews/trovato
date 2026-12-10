@@ -28,8 +28,7 @@ pub fn router() -> Router<AppState> {
 
 /// The search JSON API, under `/api/v1` ([`super::api`]).
 ///
-/// `GET /api/v1/search` is the one JSON search: the unversioned
-/// `/api/search` is its deprecated alias, answered by the same handler.
+/// `GET /api/v1/search` is the one JSON search.
 pub fn api() -> super::api::ApiRoutes {
     use super::api::doc;
     super::api::ApiRoutes::new("search")
@@ -44,13 +43,12 @@ pub fn api() -> super::api::ApiRoutes {
                      with Live beneath it, and returns only what the caller may view. Asks \
                      for `search content` and `access content`; refuses the same way either \
                      is missing.",
-                )
-                .alias(),
+                ),
         )
         .post(
             "/search/log",
             log_browser_search,
-            doc("Count a search the browser ran in Pagefind (analytics beacon)").alias(),
+            doc("Count a search the browser ran in Pagefind (analytics beacon)"),
         )
 }
 

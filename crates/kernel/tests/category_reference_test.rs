@@ -558,7 +558,8 @@ fn the_json_api_saves_tags_and_answers_422_for_a_refused_value() {
             .fetch_one(&app.db)
             .await
             .unwrap();
-        let (status, body) = get_as(app, &format!("/api/item/{id}"), &cookies, "b72-tagapi").await;
+        let (status, body) =
+            get_as(app, &format!("/api/v1/item/{id}"), &cookies, "b72-tagapi").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(

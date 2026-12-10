@@ -193,7 +193,7 @@ fn a_declared_weaker_permission_is_refused_at_the_page_and_the_api() {
 
         for uri in [
             format!("/gather/{query_id}"),
-            format!("/api/query/{query_id}/execute"),
+            format!("/api/v1/query/{query_id}/execute"),
         ] {
             let (status, body) = get(app, &uri, &cookies).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");

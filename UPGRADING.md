@@ -2558,3 +2558,40 @@ they are today. A site that sets it must move its existing `uploads` and
 `static/pagefind` directories under `$DATA_DIR` first (as `uploads` and
 `pagefind`), or set `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` to the old places.
 See [read only root](docs/deployment/read-only-root.md).
+
+## The unversioned `/api/...` paths are gone, and the stage routes call tools
+
+**Who this affects:** any client that still calls a kernel JSON route at its
+old unversioned path (`/api/items`, `/api/item/{id}`, `/api/comment/{id}`,
+`/api/category`, `/api/tag`, `/api/tokens`, `/api/batch`, `/api/search`,
+`/api/query/{id}`, `/api/block-editor/...`, `/api/ai/assist`,
+`/api/openapi.json` and the rest of the deprecated aliases), and any client of
+the stage routes under `/api/v1/stages`.
+
+**What changed:**
+
+- Every deprecated alias answered `Deprecation: true` since the `/api/v1`
+  prefix arrived. They now answer 404. Use the same path under `/api/v1`.
+- `GET /api/v1/stages`, `GET /api/v1/stages/{id}/review`,
+  `POST /api/v1/stages/{id}/publish` and `POST /api/v1/stages/{id}/discard` are
+  adapters over the tools `stage_list`, `stage_review`, `stage_publish` and
+  `stage_discard`. The paths are unchanged; the answers differ:
+  - the list is `{data, total, page, per_page}`, not a bare array;
+  - a stale publish is `409` with `{error: "conflict", message, detail}`, the
+    fresh review under `detail` (it was `{error: "stale_review", message,
+    review}`);
+  - a refused request (a bad entity key) is `422` with the field error shape
+    (it was `400`);
+  - `preview` in a discard body must be `true` or `false`; any other value is
+    `400` and nothing is discarded;
+  - `discard` with `preview: true` answers the tool's description
+    (`{summary, details}`), not the bare preview;
+  - a publish or discard by an API token that does not hold the `apply` grant
+    is stored as a proposal and answers `202`; a browser session and a token
+    with `apply` still run it directly.
+- `/api/v1/openapi.json` now takes the request and response schemas of a route
+  that is an adapter from the tool registry (`x-tool`, `x-effect`).
+
+**To find out before upgrading** whether a client is affected, look in the web
+server's access log for `/api/` paths that do not start with `/api/v1/`; the
+responses to them already carry the `Deprecation` header.

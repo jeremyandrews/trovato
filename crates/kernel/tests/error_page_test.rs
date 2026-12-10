@@ -193,7 +193,7 @@ fn a_framework_rejection_is_app_error_too() {
         app.ensure_plugin_enabled("trovato_content_locking").await;
         let response = app
             .request(
-                Request::post("/api/lock/heartbeat")
+                Request::post("/api/v1/lock/heartbeat")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("x-forwarded-for", test_ip_for("b84-page"))
                     .body(Body::from("{not json"))

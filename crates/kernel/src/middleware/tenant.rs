@@ -126,9 +126,9 @@ impl TenantDirectory {
     }
 
     /// The host `tenant`'s own absolute URLs name: its primary domain, or
-    /// its first domain when none is marked primary. `None` for a tenant
-    /// with no domain (the default tenant, a blog not loaded yet). A
-    /// reference count, no allocation.
+    /// its first domain when none is marked primary. `None` for the default
+    /// tenant, whose address is `SITE_URL` whatever domains it answers on,
+    /// and for a blog not loaded yet. A reference count, no allocation.
     pub fn address_of(&self, tenant: uuid::Uuid) -> Option<Arc<str>> {
         self.map.read().addresses.get(&tenant).cloned()
     }
@@ -174,9 +174,13 @@ impl TenantDirectory {
         let map: HashMap<String, TenantContext> = rows
             .into_iter()
             .map(|(hostname, id, name, machine_name)| {
-                addresses
-                    .entry(id)
-                    .or_insert_with(|| Arc::from(hostname.as_str()));
+                // The network's address is `SITE_URL`, whatever names the
+                // default blog also answers on (the `BASE_DOMAIN` apex).
+                if id != DEFAULT_TENANT_ID {
+                    addresses
+                        .entry(id)
+                        .or_insert_with(|| Arc::from(hostname.as_str()));
+                }
                 (
                     hostname,
                     TenantContext {

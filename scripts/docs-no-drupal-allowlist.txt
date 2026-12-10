@@ -45,3 +45,7 @@ docs/design/everything-is-an-item.md | record owned by the account (Drupal's Pro
 docs/design/everything-is-an-item.md | **Survey.** Drupal Webform defines a form as config, stores each submission | BG11 design principle 2: surveys how a source system the importers read solves each decision
 docs/design/everything-is-an-item.md | data and content share one model and the admin; Drupal draws the same line | BG11 design principle 2: surveys how a source system the importers read solves each decision
 docs/design/everything-is-an-item.md | **Survey.** Drupal installs a module's config once and thereafter the site | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/groups.md | Drupal Group and Organic Groups). | a mapping from the source system an import file is written from
+docs/migrating-a-site.md | ## Migrating from Drupal Group or Organic Groups | a mapping from the source system an import file is written from
+docs/migrating-a-site.md | A reader that writes these records from a Drupal database is separate work; this | a mapping from the source system an import file is written from
+docs/migrating-a-site.md | Drupal states with no Trovato equivalent (a blocked OG membership, a group | a mapping from the source system an import file is written from

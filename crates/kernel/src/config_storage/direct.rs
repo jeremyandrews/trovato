@@ -963,6 +963,7 @@ impl DirectConfigStorage {
                 sticky: r.sticky != 0,
                 created: r.created,
                 changed: r.changed,
+                comment_mode: r.comment_mode,
             })
         }))
     }
@@ -1159,8 +1160,8 @@ impl DirectConfigStorage {
         sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
-                              promote, sticky, stage_id, language, item_group_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                              promote, sticky, stage_id, language, item_group_id, comment_mode)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $15)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 fields = EXCLUDED.fields,
@@ -1169,7 +1170,8 @@ impl DirectConfigStorage {
                 promote = EXCLUDED.promote,
                 sticky = EXCLUDED.sticky,
                 created = COALESCE($14, item.created),
-                changed = EXCLUDED.changed
+                changed = EXCLUDED.changed,
+                comment_mode = COALESCE($15, item.comment_mode)
             "#,
         )
         .bind(item.id)
@@ -1186,6 +1188,10 @@ impl DirectConfigStorage {
         .bind(&item.language)
         .bind(item.id) // item_group_id: its own logical item
         .bind(declared_created)
+        .bind(
+            crate::content::comment_settings::CommentOverride::parse(item.comment_mode.as_deref())
+                .as_stored(),
+        )
         .execute(&mut *tx)
         .await
         .context("failed to save item")?;
@@ -1259,6 +1265,7 @@ impl DirectConfigStorage {
                     sticky: r.sticky != 0,
                     created: r.created,
                     changed: r.changed,
+                    comment_mode: r.comment_mode,
                 })
             })
             .collect())

@@ -87,7 +87,7 @@ impl StoredUser {
 /// that could create, change or delete an account could change one blog B's
 /// people sign in with. Accounts are imported in a run for the network's own
 /// site, the default tenant, which is what `trovato import` is without a blog.
-fn require_network(run: &Run<'_>) -> Result<()> {
+pub(crate) fn require_network(run: &Run<'_>) -> Result<()> {
     if run.tenant != crate::models::tenant::DEFAULT_TENANT_ID {
         anyhow::bail!(
             "accounts belong to the whole network, not one blog; import user records for the \

@@ -503,3 +503,10 @@ join, count, list or reason about another blog's group or grouped item.
   with.
 - A deleted user's cached grants are not retired; nobody can sign in as
   them, and the entries expire within the hour.
+
+## Import and export
+
+`trovato import` takes group types, memberships, open invitations and content
+relationships, and `trovato export groups` writes them (`docs/design/import.md`,
+"Groups"; `docs/migrating-a-site.md` for a worked example and the mapping from
+Drupal Group and Organic Groups).

@@ -228,3 +228,25 @@ Planned: every kernel JSON route becomes a thin adapter over the invoker
 | `stage_publish` | write | `publish stages` (a stale review is a conflict carrying the fresh review) |
 | `stage_discard` | destructive | `publish stages` |
 | `proposal_get` | read | `access content` (a caller sees only its own proposals) |
+
+## JSON routes as adapters (B419d, in progress)
+
+A kernel JSON route is declared with `ApiRoutes::tool(method, path, binding,
+doc)` instead of a handler. `ToolBinding` names the tool and says which path
+parameters and query parameters become which input fields, and which body field
+(if any) asks for a description instead of the call. The one adapter
+(`routes/api_tools.rs`) builds the input, calls `tools::invoke` with channel
+`api` and maps the answer: the output, a proposal (`202`), a conflict with its
+detail (`409`) or the typed error. It holds no access check, validation or
+write.
+
+The router guard (`tests/tools_surface_guard_test.rs`) lists the declared
+routes under `/api/` and fails on any that is neither an adapter nor on the
+allowlist in `tools/surface_allowlist.rs`; a route not yet ported is on the
+test's `pending` list, which it prints. Ported so far: the four stage routes.
+`/api/v1/openapi.json` takes an adapter's request and response schemas from the
+registry. The deprecated unversioned `/api/...` aliases are removed.
+
+Parity: `GET /api/v1/tools` and MCP `tools/list` are both projections of
+`tools::catalog`, and a test on each side compares it with the catalog for the
+same caller.

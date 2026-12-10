@@ -1214,7 +1214,30 @@ async fn validate_references(
         Err(_) => storage.field_kinds().unwrap_or(&none).clone(),
     };
     validate_item_type_fields(parsed, &kinds, failures);
+    validate_item_comment_modes(parsed, failures);
     validate_item_field_values(pool, parsed, &kinds, failures).await;
+}
+
+/// Refuse an imported item whose `comment_mode` is not one the item form
+/// offers, rather than store it as "inherit" and leave comments as the type
+/// has them.
+fn validate_item_comment_modes(
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::ITEM).into_iter().flatten() {
+        if let ConfigEntity::Item(item) = &pe.entity
+            && let Some(mode) = &item.comment_mode
+            && !["inherit", "open", "closed", "hidden"].contains(&mode.as_str())
+        {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!(
+                    "comment_mode '{mode}' is not one of inherit, open, closed or hidden"
+                ),
+            });
+        }
+    }
 }
 
 /// Refuse an imported item type whose field definitions the kernel cannot
