@@ -232,7 +232,7 @@ async fn make_item(app: &'static TestApp, title: &str, body: &str) -> Uuid {
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({ "field_body": { "value": body } })),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02", "field_body": { "value": body } })),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("scolta contract test".to_string()),

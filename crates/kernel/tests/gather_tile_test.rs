@@ -72,7 +72,11 @@ async fn published(
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(fields),
+                fields: Some(if item_type == "conference" {
+                    common::with_conference_dates(fields)
+                } else {
+                    fields
+                }),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("gather tile test".to_string()),

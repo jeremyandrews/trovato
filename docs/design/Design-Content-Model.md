@@ -11,8 +11,9 @@ per field.
 > tags, form submissions and user profiles are moving into the item model with
 > fields and generic field validation, as designed in
 > [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
-> the comment, category and field validation sections below describe the
-> current code, and that document describes the target.
+> the comment and category sections below describe the current code, and that
+> document describes the target. Field constraints (part 1 of its plan) are in
+> the field validation section; rules across fields are not yet.
 
 ---
 
@@ -117,27 +118,81 @@ last saved it.
 
 ### Field validation
 
-Validation runs in Rust in the kernel, not in a plugin. It has three layers.
+Validation runs in Rust in the kernel, not in a plugin. One function judges
+an item's field values on every write,
+`content::item_checks::check_item` (`crates/kernel/src/content/item_checks.rs`).
+It runs, in order:
 
-1. **Shape.** `check_json` and `check_value_shape` judge each value against
-   its field type: a number for `Integer`, a permitted text format for
-   `TextLong`, a valid address for `Link`, an allowed key for `List`, digits
-   and separators for `Telephone`.
-2. **Counts and references.** `check_field_values`
-   (`crates/kernel/src/content/field_values.rs`) checks the number of values
-   against the field's `cardinality`, and checks that every value of a
-   `CategoryReference` names a tag of that field's category. One query answers
-   the tag lookup for the whole set.
-3. **Files and pages.** File references are checked and recorded in the same
-   transaction as the save, and page builder content is validated against its
-   component registry.
+1. **Plugin kinds.** Each plugin field kind's `tap_field_validate`, which may
+   refuse a value or normalise the ones it accepts.
+2. **Constraints.** `content::constraints::check`
+   (`crates/kernel/src/content/constraints.rs`), the only place a field's
+   declared constraints are judged (below).
+3. **Shape, counts and references.** `check_field_values`
+   (`crates/kernel/src/content/field_values.rs`) checks each value's shape
+   (`check_value_shape`: a valid address for `Link`, an allowed key for
+   `List`, digits and separators for `Telephone`), the number of values
+   against the field's `cardinality`, and that every value of a
+   `CategoryReference` names a tag of that field's category. One query
+   answers the tag lookup for the whole set.
 
-Every write path reaches the same checks: the admin forms, the item JSON API,
-plugin `save-item`, config import and `trovato import`. They judge writes
-only. A field that a write leaves as it was is not judged again, so an item
-saved before a field's cardinality was lowered stays editable. The refusal
-is `InvalidFieldValues`, which the item API answers with 422 and plugin
-`save-item` answers with `ERR_ITEM_INVALID_FIELDS`.
+File references are checked and recorded in the same transaction as the save,
+and page builder content is validated against its component registry. The
+JSON shape check (`check_json`: a number for `Integer`, a permitted text
+format for `TextLong`) and the form parser run before the service, on the
+JSON API and the forms.
+
+**Constraints.** A field's constraints are stored in its definition's
+`settings.constraints`, a JSON object, so a definition written as a struct
+literal keeps compiling and a stored type needs no migration. `required` is
+the definition's own `required` flag, and a `Text` field's `max_length` in its
+type is the default `max_length`.
+
+| Constraint | Field types | Meaning |
+|---|---|---|
+| `required` | every field type | a value is present and not empty (an empty string, an empty array, or a `TextLong` whose `value` is blank is empty) |
+| `min_length`, `max_length` | `Text`, `TextLong` (the text, not the markup), `Email`, `Link` (the URI), `Telephone` | Unicode scalar count, after trimming |
+| `min`, `max` | `Integer`, `Float`, `Date` (an ISO date or date time, compared as dates; the bounds are `YYYY-MM-DD`) | inclusive bounds |
+| `pattern` | `Text`, `Email`, `Telephone`, `Link` | a `regex` crate expression, anchored to the whole value, at most 1 KB; compiled expressions, and the refusal of one that does not compile, are kept in a bounded process-wide cache |
+| `allowed_values` | `Text`, `Integer` | the value is one of a list; a `List` field keeps its own `settings.allowed_values` |
+
+A field holding several values has each judged; an empty value is judged by
+`required` alone. A definition whose constraints cannot be used (an unknown
+key, a constraint on a type it does not apply to, a pattern over 1 KB or that
+does not compile, a minimum above its maximum) is refused when it is saved,
+by `field_definition_problem`, the one gate the admin field form, a plugin's
+type declaration and config import share. One stored before that gate existed
+is judged without the unusable constraint, with a warning.
+
+**What is judged.** Every write path reaches `check_item`: `ItemService`
+create and update (the admin and item forms, the item JSON API, MCP, plugin
+`save-item`), `trovato import` (`ItemService::check_imported_fields`) and
+config import of items (the pure part, `check_values`, with the categories of
+the set it imports). On a create every field is judged. On an update a field
+the write leaves as it was is not judged again, so an item saved before a
+field became required or got a shorter `max_length` stays editable while the
+edit leaves that field alone.
+
+**Under the row lock.** An update is judged twice. The first judgement, before
+the write transaction, runs everything above and gives a form its answer. The
+write transaction then locks the item row (`SELECT ... FOR UPDATE`, its first
+statement), builds the save over what it reads there (the item row for a Live
+save, the revision a draft or a stage save continues), and runs the kernel's
+pure checks again with those values as the stored ones, rolling back on a
+refusal (`LockedCheck::run`). The copy the update started from can come from
+the in-process item cache and be stale; the locked row cannot. Plugin
+`tap_field_validate` runs only in the first judgement, because a plugin call
+must not hold a pooled connection.
+
+**One refusal.** A refusal is `InvalidFieldValues`, a list of
+`FieldValueError { field, code, message }`, with `code` one of `required`,
+`min_length`, `max_length`, `min`, `max`, `pattern`, `allowed_values`,
+`cardinality` or `shape`. Each message is built by one function per code from
+the field's label. The admin form shows each message beside its field, the
+item API answers 422 with a detail per refusal carrying its code, MCP answers
+an invalid input naming each field (`/fields/<name>`) with its code and
+message, plugin `save-item` answers `ERR_ITEM_INVALID_FIELDS`, and `trovato
+import` and config import report the record with the messages.
 
 ### Saving an item
 
@@ -150,9 +205,11 @@ for item writes. A create or update runs in this order:
 2. Fire `tap_item_presave` with the title, fields and status. Each plugin may
    return changed fields, which are merged into the input.
 3. Check the page builder content, owned category references, field values
-   and file references, after presave so that what is stored is what passed.
+   (`check_item`, above) and file references, after presave so that what is
+   stored is what passed.
 4. Write the `item` row and a new `item_revision` row in one transaction, and
-   point `current_revision_id` at the new revision.
+   point `current_revision_id` at the new revision. An update locks the item
+   row first and judges its field values again against it.
 5. Write the URL alias, purge the CDN tags for the item, and fire
    `tap_item_insert` or `tap_item_update`. These are notifications: a
    handler's answer is not read and a failure is logged.

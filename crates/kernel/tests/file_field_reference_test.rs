@@ -132,7 +132,7 @@ async fn create_conference(
                 status: Some(status),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(fields),
+                fields: Some(common::with_conference_dates(fields)),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: None,
@@ -153,7 +153,7 @@ fn update_with(status: Option<i16>, fields: Option<serde_json::Value>) -> Update
         status,
         promote: None,
         sticky: None,
-        fields,
+        fields: fields.map(common::with_conference_dates),
         log: None,
     }
 }
