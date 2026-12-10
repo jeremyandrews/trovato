@@ -178,7 +178,7 @@ fn article_of(html: &str, id: Uuid) -> &str {
 fn assert_subject_only(html: &str, id: Uuid, subject: &str) {
     let article = article_of(html, id);
     assert!(
-        article.contains(&format!("<h3 class=\"comment__subject\">{subject}</h3>")),
+        article.contains(&format!("<span class=\"comment__subject\">{subject}</span>")),
         "the subject must render: {article}"
     );
     assert!(
