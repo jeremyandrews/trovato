@@ -510,7 +510,7 @@ expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROO
 mkshard "$WORK/u/7" 910 300 false 20 10 1
 expect "summary: a table of the shards and the suite" 0 sb summary "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/1 "$WORK"/u/7
 tb_has "summary: a shard's row" "| 3 | 900 s | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
-tb_has "summary: a slow runner's row" "| 2 | 692 s | 900 s | 1200 s | 58% | yes | 78 s | 1.300 | 60 s |"
+tb_has "summary: a slow runner's row" "| 2 | 882 s | 900 s | 1200 s | 74% | yes | 78 s | 1.300 | 60 s |"
 tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
 tb_has "summary: the suite's row" "| All | | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
 expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-such-shard"

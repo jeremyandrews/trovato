@@ -318,10 +318,13 @@ cmd_target() {
 # shard_work <dir>: `<wall seconds> <normalized seconds> <building seconds>
 # <index> <targets' normalized seconds>` of one shard's two integration
 # passes. The wall seconds are pass-1.time and pass-2.time. The normalized
-# seconds are what they would have been on the weights' runner: the time
-# that is not a target's own (building and linking in the first pass, the
-# script's setup in both) divided by the runner index, and each target's
-# time over both passes divided by its calibration (measure).
+# seconds count each target's time over both passes divided by its
+# calibration (measure), and the time that is not a target's own (building
+# and linking in the first pass, the script's setup in both) as it was:
+# building took the same on both kinds of runner (356 and 350 s on
+# indexes 0.75 and 1.11, run 47707548921), so dividing it by an index
+# measured on the tests would put the noise back. A cold cache changes the
+# building, which is why such a shard is reported and not failed.
 shard_work() {
   local d=$1 p1 p2 m
   p1=$(seconds "$d/pass-1.time") || exit 1
@@ -334,7 +337,7 @@ shard_work() {
       split(m, f, " "); idx = f[1]
       build = p1 - t1; if (build < 0) build = 0
       other = p1 + p2 - wall; if (other < 0) other = 0
-      printf "%d %d %d %.3f %d\n", p1 + p2 + 0.5, other / idx + tests + 0.5, build + 0.5, idx, tests + 0.5
+      printf "%d %d %d %.3f %d\n", p1 + p2 + 0.5, other + tests + 0.5, build + 0.5, idx, tests + 0.5
     }' "$TMP/measure"
 }
 
@@ -354,7 +357,7 @@ EOF
   # few seconds of `cargo metadata` and partitioning.
   echo "  pass 1: ${p1} s, of which ${build} s building, linking and setting up"
   echo "  pass 2: ${p2} s"
-  echo "  normalized: the time that is not a target's own divided by the runner index, plus ${tests} s of targets, each divided by its calibration"
+  echo "  normalized: the time that is not a target's own, as measured, plus ${tests} s of targets, each divided by its calibration"
   echo "its ten most expensive targets, both passes, in wall time:"
   awk 'NR <= 10 { printf "  %8.1f s  %s\n", $1, $2 }' "$TMP/targets"
   if [ "$total" -le "${limit%.*}" ]; then
