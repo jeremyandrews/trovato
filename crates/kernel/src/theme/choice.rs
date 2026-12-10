@@ -35,8 +35,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::compile::{COMPILER, compile, is_sheet_hash, sheet_hash};
-use super::palette::Palette;
+use super::compile::{COMPILER, SheetPalette, compile, is_sheet_hash, sheet_hash};
 use super::registry::{ADMIN_THEME_KEY, DEFAULT_THEME_KEY, STOCK, ThemeInfo};
 use super::settings::{ThemeSchema, ThemeSettings};
 use super::sheet::SheetRef;
@@ -66,9 +65,10 @@ pub const CSS_PREFIX: &str = "theme_css.";
 pub struct BlogTheme {
     pub theme: String,
     pub settings: Arc<ThemeSettings>,
-    /// The theme's palette the settings chose; `None` for a theme without
-    /// palettes, whose sheet has no colour.
-    pub palette: Option<Arc<Palette>>,
+    /// The theme's palette the settings chose, with their accent adjusted
+    /// to it; `None` for a theme without palettes, whose sheet has no
+    /// colour.
+    pub palette: Option<Arc<SheetPalette>>,
     /// The per blog sheet its pages link (`/_theme/{sha256}.css`).
     pub sheet: SheetRef,
 }
@@ -77,7 +77,7 @@ impl BlogTheme {
     /// `theme` with `settings` and their palette in `schema`, linking the
     /// sheet this binary compiles from them, with no stored row behind it.
     pub fn compiled(theme: String, settings: Arc<ThemeSettings>, schema: &ThemeSchema) -> Self {
-        let palette = schema.palette(&settings).cloned().map(Arc::new);
+        let palette = SheetPalette::new(schema, &settings).map(Arc::new);
         Self {
             sheet: SheetRef::compiled(&settings, palette.as_deref()),
             theme,
@@ -314,11 +314,7 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
             };
             let saved = own.settings.get(theme.as_str()).copied();
             let settings = read_settings(tenant, info(&theme), saved);
-            let palette = info(&theme)
-                .schema
-                .palette(&settings)
-                .cloned()
-                .map(Arc::new);
+            let palette = SheetPalette::new(&info(&theme).schema, &settings).map(Arc::new);
             let sheet = blog_sheet(
                 &settings,
                 palette.as_deref(),
@@ -360,10 +356,11 @@ pub fn stored_sheet(value: &Value) -> Option<(String, u64, i64)> {
 /// supplies the settings revision, and is marked to be brought up to date
 /// on first serve when it does not hold this hash from this compiler and the
 /// blog has saved settings. One compile per blog per map rebuild, a few
-/// microseconds each.
+/// microseconds each, after the accent adjustment of a blog with a palette
+/// ([`SheetPalette::new`], about 0.1 ms in a release build).
 fn blog_sheet(
     settings: &ThemeSettings,
-    palette: Option<&Palette>,
+    palette: Option<&SheetPalette>,
     saved: bool,
     css: Option<&Value>,
 ) -> SheetRef {
@@ -629,7 +626,10 @@ pub async fn write(
                 .unwrap_or_else(ThemeInfo::stock);
             let settings = ThemeSettings::validate(&theme.schema, &value)
                 .map_err(|e| WriteError::Refused(e.message))?;
-            let css = compile(&settings, theme.schema.palette(&settings));
+            let css = compile(
+                &settings,
+                SheetPalette::new(&theme.schema, &settings).as_ref(),
+            );
             sheet = Some((name, sheet_hash(&css)));
             settings.to_stored()
         }

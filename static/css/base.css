@@ -37,7 +37,7 @@
     /* Surfaces and the text on fills. */
     --surface: white;
     --on-primary: white;
-    --on-danger: white;
+    --on-danger: var(--on-primary);
     --on-hero: white;
     --on-hero-muted: rgba(255, 255, 255, 0.6);
     --gradient-primary: linear-gradient(var(--primary), var(--primary));
@@ -66,13 +66,16 @@
     --rule: #eee;
     --rule-strong: #ddd;
 
-    /* Controls: input borders, the secondary button fills and the input
-       focus ring, each its own property so a theme's palette can hold them
-       to their contrast (docs/design/themes.md, "Colour and contrast"). */
-    --control-border: #e5e7eb;
-    --button-secondary: #e5e7eb;
-    --button-secondary-hover: #d1d5db;
+    /* Controls, the skip link and the hero lens's fill, each its own
+       property so a theme's palette can hold it to its contrast
+       (docs/design/themes.md, "Colour and contrast"); by default the
+       property each rule read before, which a theme's sheet may set. */
+    --control-border: var(--gray-200);
+    --button-secondary: var(--gray-200);
+    --button-secondary-hover: var(--gray-300);
     --focus-ring: var(--primary-light);
+    --skip-link: var(--gray-900);
+    --hero-fill: var(--gray-900);
 
     /* Shape and motion. */
     --layout-gap: 2.5rem;
@@ -337,8 +340,8 @@ a {
     width: auto;
     height: auto;
     padding: 0.75rem 1.5rem;
-    background: var(--gradient-hero);
-    color: var(--on-hero);
+    background: var(--skip-link);
+    color: var(--on-primary);
     font-size: 1rem;
     font-weight: 600;
     text-decoration: none;
@@ -1431,7 +1434,7 @@ form select:focus {
     color: #fff;
     border-radius: 0.5rem;
     overflow: hidden;
-    background: #111827;
+    background: var(--hero-fill);
 }
 
 .lens--hero .lens-layout--overlay {

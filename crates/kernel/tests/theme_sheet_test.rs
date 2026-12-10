@@ -289,7 +289,8 @@ fn a_blog_with_no_saved_settings_links_the_stock_defaults_sheet() {
         assert_eq!(
             hash,
             trovato_kernel::theme::compile::sheet_hash(&trovato_kernel::theme::compile::compile(
-                &trovato_kernel::theme::settings::ThemeSettings::kernel_defaults()
+                &trovato_kernel::theme::settings::ThemeSettings::kernel_defaults(),
+                None,
             ))
         );
     });

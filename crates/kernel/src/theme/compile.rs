@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use super::accent::{AdjustedAccent, OnAccent, adjust};
 use super::colour::{Oklch, contrast};
 use super::palette::{Mode, Palette, Tokens};
-use super::settings::{Density, FontId, LineLength, Scheme, TextSize, ThemeSettings};
+use super::settings::{Density, FontId, LineLength, Scheme, TextSize, ThemeSchema, ThemeSettings};
 
 /// The compiler's version, stored beside each hash (`theme_css.<machine
 /// name>` = `{ "sha256", "compiler", "settings_rev" }`). Bump it whenever the
@@ -233,6 +233,10 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
     ("--primary-dark", "var(--accent)"),
     ("--primary-darker", "var(--accent)"),
     ("--focus-ring", "var(--accent)"),
+    ("--skip-link", "var(--accent)"),
+    // The hero lens draws white text on a black scrim over its image, so
+    // its fill stays dark in both modes.
+    ("--hero-fill", "oklch(0.21 0.03 265)"),
     // The adjusted accent is only just 4.5:1 on the surfaces, so any of it
     // mixed into the fill behind accent text would take it under.
     ("--primary-50", "var(--page)"),
@@ -292,6 +296,27 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
     ("--message-warn-border", "var(--warn)"),
 ];
 
+/// What a palette sheet is compiled from besides the settings: the palette
+/// the settings chose and the owner's accent adjusted to it in each mode.
+/// The adjustment is most of the cost of a compile, so the theme map works
+/// it out once per blog (`BlogTheme::palette`) and every compile of that
+/// blog's sheet reuses it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetPalette {
+    pub palette: Palette,
+    pub accent: AdjustedAccent,
+}
+
+impl SheetPalette {
+    /// The palette `settings` chose in `schema`, with their accent adjusted
+    /// to it; `None` for a theme without palettes.
+    pub fn new(schema: &ThemeSchema, settings: &ThemeSettings) -> Option<Self> {
+        let palette = schema.palette(settings)?.clone();
+        let accent = adjust(&palette, settings.accent.as_deref());
+        Some(Self { palette, accent })
+    }
+}
+
 /// One mode's colours: the palette's tokens with the adjusted accent, and
 /// what is drawn on the accent and on `--error`.
 struct ModeColours {
@@ -342,12 +367,11 @@ struct Colours {
 }
 
 impl Colours {
-    fn new(settings: &ThemeSettings, palette: &Palette) -> Self {
-        let adjusted = adjust(palette, settings.accent.as_deref());
+    fn new(settings: &ThemeSettings, sheet: &SheetPalette) -> Self {
         Self {
             scheme: settings.scheme,
-            light: ModeColours::new(palette, &adjusted, Mode::Light),
-            dark: ModeColours::new(palette, &adjusted, Mode::Dark),
+            light: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Light),
+            dark: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Dark),
         }
     }
 
@@ -476,10 +500,10 @@ fn write_rule(css: &mut String, indent: &str, selector: &str, declarations: &[De
     css.push_str("}\n");
 }
 
-/// Compile `settings` to the blog's stylesheet, with `palette` the theme's
-/// palette the settings chose (`None` for a theme without palettes). A pure
-/// function of the typed values: the same input always gives the same bytes.
-pub fn compile(settings: &ThemeSettings, palette: Option<&Palette>) -> String {
+/// Compile `settings` to the blog's stylesheet, with `palette` their
+/// [`SheetPalette`] (`None` for a theme without palettes). A pure function
+/// of the typed values: the same input always gives the same bytes.
+pub fn compile(settings: &ThemeSettings, palette: Option<&SheetPalette>) -> String {
     let colours = palette.map(|palette| Colours::new(settings, palette));
     let mut css = String::with_capacity(if colours.is_some() { 6144 } else { 512 });
     write_rule(
@@ -761,6 +785,14 @@ mod tests {
         contrast(rgb(fg), rgb(bg))
     }
 
+    /// `palette` with the accent of `settings` adjusted to it.
+    fn sheet_palette(palette: &Palette, settings: &ThemeSettings) -> SheetPalette {
+        SheetPalette {
+            palette: palette.clone(),
+            accent: adjust(palette, settings.accent.as_deref()),
+        }
+    }
+
     /// The sheet of `palette` with the owner's `scheme` and `accent`.
     fn palette_sheet(palette: &Palette, scheme: Scheme, accent: Option<&str>) -> String {
         let settings = ThemeSettings {
@@ -769,7 +801,7 @@ mod tests {
             accent: accent.map(str::to_string),
             ..ThemeSettings::kernel_defaults()
         };
-        compile(&settings, Some(palette))
+        compile(&settings, Some(&sheet_palette(palette, &settings)))
     }
 
     /// The mode the reader sees: the reader's choice, else the owner's fixed
@@ -869,6 +901,7 @@ mod tests {
                 ("--on-primary", "--primary-dark"),
                 ("--on-primary", "--gradient-primary"),
                 ("--on-primary", "--primary-darker"),
+                ("--on-primary", "--skip-link"),
                 ("--on-danger", "--danger"),
                 ("--gray-700", "--button-secondary"),
                 ("--gray-700", "--button-secondary-hover"),
@@ -948,7 +981,7 @@ mod tests {
     /// longest font stacks.
     #[test]
     fn every_valid_setting_compiles_small_and_fast() {
-        let mut cases: Vec<(ThemeSettings, Option<Palette>)> = every_compiled_combination()
+        let mut cases: Vec<(ThemeSettings, Option<SheetPalette>)> = every_compiled_combination()
             .into_iter()
             .map(|settings| (settings, None))
             .collect();
@@ -963,7 +996,8 @@ mod tests {
                         font_body: FontId::SystemSans,
                         ..ThemeSettings::kernel_defaults()
                     };
-                    cases.push((settings, Some(palette.clone())));
+                    let palette = sheet_palette(&palette, &settings);
+                    cases.push((settings, Some(palette)));
                 }
             }
         }
@@ -988,7 +1022,20 @@ mod tests {
             "slowest compile {slowest:?}"
         );
         assert!(largest <= 8 * 1024, "largest sheet {largest} bytes");
-        eprintln!("slowest compile {slowest:?}, largest sheet {largest} bytes");
+        let adjusting = repository_palettes()
+            .iter()
+            .flat_map(|palette| accents().into_iter().map(move |a| (palette.clone(), a)))
+            .map(|(palette, accent)| {
+                let start = std::time::Instant::now();
+                adjust(&palette, accent.as_deref());
+                start.elapsed()
+            })
+            .max()
+            .unwrap();
+        eprintln!(
+            "slowest compile {slowest:?}, largest sheet {largest} bytes, slowest accent \
+             adjustment {adjusting:?}"
+        );
     }
 
     /// The output is a pure function of the typed values: the same settings
@@ -1024,13 +1071,11 @@ mod tests {
             ..uncompiled.clone()
         };
         assert_eq!(
-            compile(&uncompiled, Some(palette)),
-            compile(&structural, Some(palette))
+            compile(&uncompiled, Some(&sheet_palette(palette, &uncompiled))),
+            compile(&structural, Some(&sheet_palette(palette, &structural)))
         );
         let sheets: std::collections::HashSet<String> = [
-            ThemeSettings {
-                ..uncompiled.clone()
-            },
+            uncompiled.clone(),
             ThemeSettings {
                 scheme: Scheme::Device,
                 ..uncompiled.clone()
@@ -1041,7 +1086,7 @@ mod tests {
             },
         ]
         .iter()
-        .map(|s| compile(s, Some(palette)))
+        .map(|s| compile(s, Some(&sheet_palette(palette, s))))
         .collect();
         assert_eq!(sheets.len(), 3);
         let all = every_compiled_combination();
@@ -1404,12 +1449,12 @@ mod tests {
                 let Ok(settings) = ThemeSettings::validate(&schema, &raw) else {
                     continue;
                 };
-                let palette = schema.palette(&settings);
-                let css = compile(&settings, palette);
+                let palette = SheetPalette::new(&schema, &settings);
+                let css = compile(&settings, palette.as_ref());
                 check_sheet(&css, if palette.is_some() { RULE_COUNT } else { 1 });
                 let (read, issues) = ThemeSettings::read(&schema, &settings.to_stored());
                 prop_assert!(issues.is_empty(), "{issues:?}");
-                prop_assert_eq!(&css, &compile(&read, schema.palette(&read)));
+                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(&schema, &read).as_ref()));
                 // A sheet made from the kernel defaults with only the
                 // compiled fields copied over is the same sheet: nothing
                 // else of the input reaches it.
@@ -1424,7 +1469,8 @@ mod tests {
                     accent: settings.accent.clone(),
                     ..ThemeSettings::kernel_defaults()
                 };
-                prop_assert_eq!(&css, &compile(&typed_only, palette));
+                let typed_palette = SheetPalette::new(&schema, &typed_only);
+                prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref()));
                 for value in raw.as_object().unwrap().values() {
                     if let Value::String(s) = value
                         && s.len() >= 2
@@ -1446,7 +1492,10 @@ mod tests {
         let mut runner = proptest::test_runner::TestRunner::deterministic();
         let strategy = settings_input();
         let schema = rich();
-        let defaults = compile(&schema.defaults, schema.palette(&schema.defaults));
+        let defaults = compile(
+            &schema.defaults,
+            SheetPalette::new(&schema, &schema.defaults).as_ref(),
+        );
         let mut compiled_values = 0;
         for _ in 0..2000 {
             let raw = strategy.new_tree(&mut runner).unwrap().current();
@@ -1454,7 +1503,7 @@ mod tests {
             // an empty object, or one whose values all equal the defaults,
             // validates without exercising them.
             if let Ok(settings) = ThemeSettings::validate(&schema, &raw)
-                && compile(&settings, schema.palette(&settings)) != defaults
+                && compile(&settings, SheetPalette::new(&schema, &settings).as_ref()) != defaults
             {
                 compiled_values += 1;
             }

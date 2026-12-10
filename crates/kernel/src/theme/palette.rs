@@ -456,7 +456,7 @@ pub(crate) mod tests {
             ),
             (
                 Mode::Light,
-                |t| t.ok = t.error,
+                |t| t.ok = oklch(0.54, 0.17, 27.0),
                 "--ok and --error are",
             ),
             (

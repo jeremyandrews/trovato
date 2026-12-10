@@ -16,8 +16,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use uuid::Uuid;
 
+use super::compile::SheetPalette;
 use super::compile::{compile, sheet_hash};
-use super::palette::Palette;
 use super::settings::ThemeSettings;
 
 /// `Cache-Control` of the current sheet.
@@ -49,7 +49,7 @@ pub struct SheetRef {
 impl SheetRef {
     /// The sheet of `settings` and their `palette` as this binary compiles
     /// it, with no stored row behind it.
-    pub fn compiled(settings: &ThemeSettings, palette: Option<&Palette>) -> Self {
+    pub fn compiled(settings: &ThemeSettings, palette: Option<&SheetPalette>) -> Self {
         Self {
             sha256: sheet_hash(&compile(settings, palette)),
             settings_rev: 0,
@@ -163,7 +163,7 @@ pub fn answer(
     tenant: Uuid,
     theme: &str,
     settings: &Arc<ThemeSettings>,
-    palette: Option<&Palette>,
+    palette: Option<&SheetPalette>,
     entry: &SheetRef,
     requested: &str,
 ) -> Answer {
