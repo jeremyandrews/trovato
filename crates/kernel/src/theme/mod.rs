@@ -16,6 +16,9 @@ pub mod sheet;
 pub mod tokens;
 mod viewer;
 
+#[cfg(test)]
+mod fonts_tests;
+
 pub use engine::{
     ActiveThemes, BrokenTemplate, RenderScope, TemplateParseError, ThemeEngine, current_blog_scope,
     current_render_scope, in_render_scope, render_markdown, scope_request, scope_request_for,
