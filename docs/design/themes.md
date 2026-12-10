@@ -1806,12 +1806,13 @@ primary button's hover, falling back to `--gray-900`), neither declared in
 its `:root`; both are colours a palette must set, so the sheet sets them.
 
 - **The compiler takes the palette.** `compile(settings, palette)`, where
-  `palette` is the theme's palette the settings chose
-  (`ThemeSchema::palette`), `None` for a theme without palettes, whose
-  sheet is byte for byte the part (c) sheet (one rule, no colour, whatever
-  scheme or accent is stored). The theme map resolves each blog's palette
-  once per rebuild (`BlogTheme::palette`), so the sheet route, a save and
-  the map compile the same input. Colours are written by `Oklch::css()`
+  `palette` is a `SheetPalette`: the theme's palette the settings chose
+  (`ThemeSchema::palette`) with the owner's accent adjusted to it
+  (`accent::adjust`), `None` for a theme without palettes, whose sheet is
+  byte for byte the part (c) sheet (one rule, no colour, whatever scheme or
+  accent is stored). The adjustment is most of the cost, so the theme map
+  works it out once per blog per rebuild (`BlogTheme::palette`) and a save
+  once; the sheet route reuses the map's. Colours are written by `Oklch::css()`
   with every number exact (`format!` on `f64`), so an adjusted accent at
   4.5:1 stays on its side of the threshold.
 - **What a palette sheet holds.** `:root`: the part (c) settings, then the
@@ -1840,18 +1841,26 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   `base.css` now reads it only for the default of `--focus-ring`, which the
   sheet sets to the accent. `--primary-darker` is the accent (a primary
   button keeps its fill on hover).
-- **`base.css`** gained, in its `:root` with the values its rules used:
-  `--control-border` (text input, select and textarea borders, `#e5e7eb`),
-  `--button-secondary` (`.button--secondary`, `.btn--secondary:hover`,
-  `#e5e7eb`), `--button-secondary-hover` (`.button--secondary:hover`,
-  `#d1d5db`: one property for both would have changed stock's hover),
-  `--focus-ring` (the input focus shadow, `var(--primary-light)`, which the
-  stock `theme.css` sets) and `--on-danger` (`.button--danger` text,
-  `white`). The skip link draws with `--gradient-hero` and `--on-hero`. The
-  hero lens's fallback fill is `#111827`, the value `--gray-900` had: its
-  text is always white on a black scrim, so it must not follow a palette's
-  text colour. A palette sheet sets them to `--text-faint`, the text mixed
-  into the surface at 8% and 14%, the accent and `--text` or `--page`.
+- **`base.css`** gained, in its `:root`, each defaulting to the property
+  its rule read before, so stock (whose `theme.css` sets `--gray-200`,
+  `--gray-300`, `--gray-900` and `--primary-light`) and any theme without
+  palettes draw exactly as before: `--control-border` (text input, select
+  and textarea borders, `var(--gray-200)`), `--button-secondary`
+  (`.button--secondary`, `.btn--secondary:hover`, `var(--gray-200)`),
+  `--button-secondary-hover` (`.button--secondary:hover`,
+  `var(--gray-300)`: one property for both would have changed stock's
+  hover), `--focus-ring` (the input focus shadow, `var(--primary-light)`),
+  `--on-danger` (`.button--danger` text, `var(--on-primary)`), `--skip-link`
+  (`var(--gray-900)`) and `--hero-fill` (the hero lens behind its image,
+  `var(--gray-900)`). A palette sheet sets them to `--text-faint`, the text
+  mixed into the surface at 8% and 14%, the accent, `--text` or `--page`,
+  the accent again (the skip link's text is `--on-primary`, so the accent
+  fill keeps it at 4.5:1) and a fixed dark `oklch(0.21 0.03 265)`, since the
+  hero's text is always white on a black scrim.
+- **Changed from the design: the skip link.** The design points it at
+  `--gradient-hero` and `--on-hero`, but stock's `--gradient-hero` is an
+  indigo gradient while its skip link is solid `--gray-900`, so that would
+  have changed stock; it got its own `--skip-link` instead.
 - **The fixtures' light state colours** were too light to be text (under
   4.5:1 on the page, where `.text-warn` and the account tables draw them):
   `--ok` is now `oklch(0.31 0.06 165)`, `--warn` `oklch(0.48 0.1 70)` and
@@ -1880,8 +1889,12 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   scheme, reader choice and device, resolving the compiler's own selectors
   by specificity and order; the adjusted accent and `--on-accent` per mode;
   the injection property test with the scheme, palette and accent among
-  the generated values. The slowest compile is 3.3 ms in a debug build
-  (the accent adjustment is most of it), the largest sheet 5,544 bytes.
+  the generated values. In a debug build the slowest compile is 47
+  microseconds and the slowest accent adjustment 3.0 ms (about 0.4 ms in
+  release, BG27da's figure); the largest sheet is 5,615 bytes raw.
+- **A theme that replaces `base.html`** (the `harbour` fixture does) gets
+  its sheet's colours but no reader control unless its template adds the
+  attribute, the script and the fieldset as the kernel's does.
   `tests/admin-a11y/bg27db-scheme.mjs` checks the same matrix, first paint
   and scripts off in Chromium against a server drawing with the
   `fixtures/bg27db/themes/marina` theme; it is run by hand.
