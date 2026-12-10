@@ -30,3 +30,19 @@ full local runs and in none of the 44 failed CI runs read for this work, so by
 this run's rule it is reported as not reproduced, with no change. Its forcing
 change shows the cause (the shared `redirects` counter) and is described in
 the pull request as a follow up.
+
+Rechecked after the token test moved to a Redis database of its own and the
+order test asserted the sorted order, with each fix taken out again:
+
+```
+test a_role_removed_mid_session_takes_effect_on_the_next_mcp_call ... FAILED
+thread 'a_role_removed_mid_session_takes_effect_on_the_next_mcp_call' (226232519) panicked at crates/kernel/tests/token_scopes_test.rs:378:9:
+the cache is stale, as on a server that has not heard of the change
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out; finished in 2.50s
+test a_roles_permissions_read_the_same_under_any_plan ... FAILED
+thread 'a_roles_permissions_read_the_same_under_any_plan' (226233319) panicked at crates/kernel/tests/user_role_assignment_test.rs:908:9:
+assertion `left == right` failed: sorted under a sequential scan
+  left: ["search content", "access content", "post comments"]
+ right: ["access content", "post comments", "search content"]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 1.32s
+```

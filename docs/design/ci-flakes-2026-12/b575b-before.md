@@ -48,7 +48,57 @@ broken build failed every test. Failures of listed tests:
 | `token_scopes_test::a_role_removed_mid_session_takes_effect_on_the_next_mcp_call` (line 345, before the retry loop was added) | 48240138196, 48287661989 |
 
 No other listed test failed in those runs. The Studio reproduced none of the
-flakes in 20 runs: it is several times faster than a four core runner, and
-each of the three fixed failures needs two things to land within a few
-milliseconds of each other. Each fixed cause is therefore proved by a forcing
-test instead ([b575b-red.md](b575b-red.md), [b575b-causes.md](b575b-causes.md)).
+flakes in 20 runs. Two of the three fixed failures need two things to land
+within milliseconds of each other (two removers of one file; a watcher poll
+between a cache warm and a read), which a machine several times faster than a
+four core runner rarely lines up. The third needs Postgres to change its plan
+for `role_permissions` between two reads, which follows the table's
+statistics as the suite fills it, not the machine's speed, and a run that
+starts from an empty database rarely reaches. Each fixed cause is therefore
+proved by a forcing test instead ([b575b-red.md](b575b-red.md),
+[b575b-causes.md](b575b-causes.md)).
+
+## What these runs do not show
+
+They ran each target in a process of its own, as CI's bundle does, but on a
+database of its own: they leave out the rows the targets before it in its
+shard leave behind. Twenty complete runs of a shard (every target, in the
+runner's order, twice) take about seven hours a shard here. The full shard
+check that was run is below: two runs of each shard holding a fixed test,
+with `scripts/ci-flake-hunt.sh` once it was on `main`, plus every CI run of
+this branch, each of which is one such run of all four shards.
+
+## Each listed test alone
+
+Each named test by itself (`--exact`), 20 runs of two passes on a fresh
+database, on the code before the fixes:
+
+| Target | Runs with a failure (of 20) | Failing tests |
+| --- | --- | --- |
+| import_job_test | 0 of 20 | none |
+| import_test | 0 of 20 | none |
+| performance_test | 0 of 20 | none |
+| plugin_mail_to_user_test | 0 of 20 | none |
+| tenant_isolation_test | 0 of 20 | none |
+| token_scopes_test | 0 of 20 | none |
+| user_directory_test | 0 of 20 | none |
+| zz_operator_cli_test | 0 of 20 | none |
+
+The listed targets named without a test (`plugin_mail_test`,
+`contact_form_test`, `zero_downtime_test`, `field_index_test`,
+`mail_queue_test`, `mail_slot_test`) ran alone as whole targets above.
+
+## Full shards
+
+Shard 1, `scripts/ci-flake-hunt.sh --runs 2 --shard 1` (fixed code):
+
+(not finished)
+
+Shard 2, `scripts/ci-flake-hunt.sh --runs 2 --shard 2` (fixed code):
+
+(not finished)
+
+Shard 3, `scripts/ci-flake-hunt.sh --runs 2 --shard 3` (fixed code):
+
+(not finished)
+

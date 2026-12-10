@@ -26,7 +26,11 @@ servers sweeping at once. S3 storage already took `NotFound` as removed.
 
 **Forcing test:** `file::storage::tests::concurrent_deletes_of_one_file_all_succeed`
 (unit test): eight removers released together by a barrier on one file, 200
-rounds. Red before the fix: 646 removals failed with the same message.
+rounds. It does not force the interleaving (a remover that finishes before
+the others check passes on the old code); it makes it near certain: 646 of
+1,600 removals failed with the same message before the fix, and every run of
+it failed. Forcing it exactly would need a hook between the check and the
+removal, which the fix removes.
 
 **Fix:** remove in one step, and take `NotFound` as the file already removed
 (logged as before).
@@ -75,9 +79,11 @@ the test depends on was gone.
 for some other user) landing between the removal and the read, and the
 watchers given `SETTLE` to hear of it. Red on the shared app.
 
-**Fix:** the test runs on a server of its own whose watcher polls once at
-start and then not for an hour (`set_poll_interval_for_tests`, which
-`plugin_write_clears_cache_test` uses for the same reason), built after the
-shared app so the shared app keeps its interval. That is what the test means:
-a server that has not heard of the change. The retry loop is removed; the
-foreign bump stays in the test as the proof.
+**Fix:** the test runs on a server of its own that reads its cache
+generations from a Redis database of its own (index 9), where nothing bumps
+them: every write in the process bumps the generations of the process's first
+state, the shared app's, which is built first. Its watcher polls as usual and
+finds nothing to clear, with no wait, no poll interval override and no timing
+involved. That is what the test means: a server that has not heard of the
+change. The retry loop is removed; the foreign bump stays in the test as the
+proof, and with the test back on the shared app it fails every time.
