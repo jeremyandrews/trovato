@@ -16,6 +16,22 @@ use trovato_test_utils::ScratchDb;
 
 const PASSWORD: &str = "demo-test-password-0";
 
+/// An app on a migrated scratch database of its own, with its own uploads
+/// directory; both go when the first two are dropped.
+async fn app(label: &str) -> (ScratchDb, tempfile::TempDir, TestApp) {
+    ScratchDb::drop_stale(label).await;
+    let db = ScratchDb::create(label).await;
+    trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+    let uploads = tempfile::tempdir().unwrap();
+    let (url, dir) = (db.url(), uploads.path().to_path_buf());
+    let app = TestApp::with_config(|c| {
+        c.database_url = url;
+        c.uploads_dir = dir;
+    })
+    .await;
+    (db, uploads, app)
+}
+
 /// A demo blog's posts, by what each holds.
 #[derive(Debug, PartialEq, Eq)]
 struct Blog {
@@ -26,12 +42,12 @@ struct Blog {
     with_place_conditions_position: i64,
     sticky: i64,
     categories: i64,
-    deepest_comment: i16,
+    deepest_comment: i32,
     most_comments: i32,
 }
 
 async fn blog(pool: &sqlx::PgPool, host: &str) -> Blog {
-    let row: (i64, i64, i64, i64, i64, i64, i64, i16, i32) = sqlx::query_as(
+    let row: (i64, i64, i64, i64, i64, i64, i64, i32, i32) = sqlx::query_as(
         "SELECT count(*), count(DISTINCT i.author_id), \
            count(DISTINCT extract(year FROM to_timestamp(i.created))), \
            count(*) FILTER (WHERE i.fields ? 'field_image'), \
@@ -39,7 +55,7 @@ async fn blog(pool: &sqlx::PgPool, host: &str) -> Blog {
              'field_position']), \
            count(*) FILTER (WHERE i.sticky = 1), \
            (SELECT count(*) FROM category_tag t WHERE t.tenant_id = d.tenant_id), \
-           COALESCE((SELECT max(c.depth) FROM comment c WHERE c.tenant_id = d.tenant_id), 0), \
+           COALESCE((SELECT max(c.depth) FROM comment c WHERE c.tenant_id = d.tenant_id), 0)::int, \
            max(i.comment_count) \
          FROM tenant_domain d JOIN item i ON i.tenant_id = d.tenant_id \
          WHERE d.hostname = $1 AND i.type = $2 GROUP BY d.tenant_id",
@@ -88,15 +104,7 @@ async fn rows(pool: &sqlx::PgPool) -> Vec<i64> {
 #[test]
 fn the_demo_writes_five_blogs_once() {
     run_test(async {
-        ScratchDb::drop_stale("demo").await;
-        let db = ScratchDb::create("demo").await;
-        let uploads = tempfile::tempdir().unwrap();
-        let (url, dir) = (db.url(), uploads.path().to_path_buf());
-        let app = TestApp::with_config(|c| {
-            c.database_url = url;
-            c.uploads_dir = dir;
-        })
-        .await;
+        let (_db, _uploads, app) = app("demo").await;
         let assets = common::project_root().join("assets/demo");
         let pool = &app.db;
 
@@ -197,15 +205,7 @@ fn the_demo_writes_five_blogs_once() {
 #[test]
 fn the_demo_refuses_a_database_it_did_not_write() {
     run_test(async {
-        ScratchDb::drop_stale("demorefuse").await;
-        let db = ScratchDb::create("demorefuse").await;
-        let uploads = tempfile::tempdir().unwrap();
-        let (url, dir) = (db.url(), uploads.path().to_path_buf());
-        let app = TestApp::with_config(|c| {
-            c.database_url = url;
-            c.uploads_dir = dir;
-        })
-        .await;
+        let (_db, _uploads, app) = app("demorefuse").await;
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status) \
              VALUES (gen_random_uuid(), 'someone', 'x', 'someone@example.invalid', 1)",
