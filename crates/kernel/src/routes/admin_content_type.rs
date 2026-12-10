@@ -171,6 +171,8 @@ struct ContentTypeFormData {
     promote_default: Option<String>,
     sticky_default: Option<String>,
     moderation: Option<String>,
+    sitemap: Option<String>,
+    sitemap_exclude_field: Option<String>,
     preview_mode: Option<String>,
     comment_mode: Option<String>,
     comment_threading: Option<String>,
@@ -205,6 +207,8 @@ impl ContentTypeFormData {
             promote_default: get("promote_default"),
             sticky_default: get("sticky_default"),
             moderation: get("moderation"),
+            sitemap: get("sitemap"),
+            sitemap_exclude_field: get("sitemap_exclude_field"),
             preview_mode: get("preview_mode"),
             comment_mode: get("comment_mode"),
             comment_threading: get("comment_threading"),
@@ -243,6 +247,11 @@ impl ContentTypeFormData {
                 serde_json::Value::Bool(self.switch(key)),
             );
         }
+        settings.insert("sitemap".to_string(), self.sitemap.is_some().into());
+        settings.insert(
+            "sitemap_exclude_field".to_string(),
+            self.exclude_field().into(),
+        );
         settings.insert(
             crate::services::anonymous_release::SETTING.to_string(),
             serde_json::Value::Bool(self.allow_anonymous_release.is_some()),
@@ -255,6 +264,14 @@ impl ContentTypeFormData {
             settings.insert(key.to_string(), value);
         }
         serde_json::Value::Object(settings)
+    }
+
+    /// The field that leaves a page out of the sitemap, empty for none.
+    fn exclude_field(&self) -> &str {
+        self.sitemap_exclude_field
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
     }
 
     /// The preview mode this submission asks for; an unknown value is the
@@ -292,6 +309,8 @@ impl ContentTypeFormData {
         }
         values[crate::services::anonymous_release::SETTING] =
             serde_json::Value::Bool(self.allow_anonymous_release.is_some());
+        values["sitemap"] = self.sitemap.is_some().into();
+        values["sitemap_exclude_field"] = self.exclude_field().into();
         values[crate::content::preview::SETTING] =
             serde_json::Value::from(self.preview_mode().as_str());
         for (key, value) in self.comment_settings().to_settings() {
@@ -301,6 +320,48 @@ impl ContentTypeFormData {
     }
 }
 
+/// The checkbox fields of content type `type_name` (none on the add page), as
+/// `(machine name, label)`.
+fn boolean_fields_of(state: &AppState, type_name: Option<&str>) -> Vec<(String, String)> {
+    type_name
+        .and_then(|name| state.content_types().get(name))
+        .map(|def| {
+            def.fields
+                .iter()
+                .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Boolean))
+                .map(|f| (f.field_name.clone(), f.label.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The options of the sitemap exclusion select: none, then each checkbox field.
+fn sitemap_field_options(boolean_fields: &[(String, String)]) -> Vec<(String, String)> {
+    std::iter::once((String::new(), "None".to_string()))
+        .chain(boolean_fields.iter().cloned())
+        .collect()
+}
+
+/// The refusal of `field` as the sitemap's exclusion field of `type_name`
+/// (none on the add page), unless it is empty or one of the type's own
+/// checkbox fields.
+fn sitemap_field_error(
+    state: &AppState,
+    type_name: Option<&str>,
+    field: &str,
+) -> Option<ValidationError> {
+    (!field.is_empty()
+        && !boolean_fields_of(state, type_name)
+            .iter()
+            .any(|(name, _)| name == field))
+    .then(|| {
+        ValidationError::field(
+            "sitemap_exclude_field",
+            "Choose one of this content type's checkbox fields.",
+        )
+    })
+}
+
 /// The content type add and edit form, showing `values`. On the edit form
 /// the machine name is read only. `cancel` is the Cancel link beside the
 /// button.
@@ -308,6 +369,7 @@ fn content_type_form(
     action: &str,
     editing: bool,
     values: &serde_json::Value,
+    boolean_fields: &[(String, String)],
     cancel: String,
 ) -> crate::form::Form {
     let mut machine_name = FormElement::textfield()
@@ -502,6 +564,35 @@ fn content_type_form(
                 ),
         )
         .element(
+            "sitemap_settings",
+            FormElement::fieldset()
+                .title("Sitemap")
+                .weight(7)
+                .child(
+                    "sitemap",
+                    FormElement::checkbox()
+                        .title("List this type's pages in the sitemap")
+                        .default_value(
+                            values
+                                .get("sitemap")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(true),
+                        )
+                        .weight(0),
+                )
+                .child(
+                    "sitemap_exclude_field",
+                    FormElement::select(sitemap_field_options(boolean_fields))
+                        .title("Leave a page out of the sitemap when this field is checked")
+                        .description(
+                            "One of this type's checkbox fields. Empty lists every page of the \
+                             type.",
+                        )
+                        .default_value(value_or(values, "sitemap_exclude_field", ""))
+                        .weight(1),
+                ),
+        )
+        .element(
             "op",
             FormElement::submit("Save content type")
                 .suffix(cancel)
@@ -551,12 +642,13 @@ async fn render_content_type_form(
         Some(type_name) => format!("/admin/structure/types/{type_name}/edit"),
         None => "/admin/structure/types/add".to_string(),
     };
+    let boolean_fields = boolean_fields_of(state, editing);
     let cancel = cancel_link(state, user, "/admin/structure/types").await;
     let form_html = match admin_form::render(
         state,
         session,
         user,
-        content_type_form(&action, editing.is_some(), values, cancel),
+        content_type_form(&action, editing.is_some(), values, &boolean_fields, cancel),
         errors,
     )
     .await
@@ -605,6 +697,7 @@ async fn add_content_type_submit(
     if form.label.trim().is_empty() {
         errors.push(ValidationError::field("label", "Name is required."));
     }
+    errors.extend(sitemap_field_error(&state, None, form.exclude_field()));
 
     if form.machine_name.trim().is_empty() {
         errors.push(ValidationError::field(
@@ -734,6 +827,15 @@ async fn edit_content_type_form(
             .as_ref()
             .is_none_or(|it| crate::services::anonymous_release::type_allows(&it.settings)),
     );
+    let setting = |key: &str| db_type.as_ref().and_then(|it| it.settings.get(key));
+    values["sitemap"] = setting("sitemap")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+        .into();
+    values["sitemap_exclude_field"] = setting("sitemap_exclude_field")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .into();
     values[crate::content::preview::SETTING] = serde_json::Value::from(
         crate::content::preview::PreviewMode::of(db_type.as_ref().map(|it| &it.settings)).as_str(),
     );
@@ -774,6 +876,11 @@ async fn edit_content_type_submit(
     if form.label.trim().is_empty() {
         errors.push(ValidationError::field("label", "Name is required."));
     }
+    errors.extend(sitemap_field_error(
+        &state,
+        Some(&type_name),
+        form.exclude_field(),
+    ));
 
     let form_state = match admin_form::check(
         &state,

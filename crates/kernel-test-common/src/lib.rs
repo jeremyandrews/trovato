@@ -1562,3 +1562,14 @@ pub fn form_fields(html: &str, form_id: &str) -> String {
         urlencoding::encode(&form_build_id(html, form_id))
     )
 }
+
+/// The paths of the item chunks a sitemap index lists, in order: `/sitemap.xml`
+/// is an index since B501, and a test that looks for an item reads each chunk.
+pub fn sitemap_chunk_paths(index: &str) -> Vec<String> {
+    index
+        .split("<loc>")
+        .skip(1)
+        .filter_map(|part| part.split("</loc>").next())
+        .filter_map(|loc| loc.find("/sitemap-items-").map(|at| loc[at..].to_string()))
+        .collect()
+}
