@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// One account's TOTP enrolment, confirmed or not.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct UserTotp {
     /// The owning account. Primary key: one factor per account.
     pub user_id: Uuid,
@@ -27,6 +27,18 @@ pub struct UserTotp {
     pub last_used_step: i64,
     /// When setup started.
     pub created_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for UserTotp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserTotp")
+            .field("user_id", &self.user_id)
+            .field("secret", &"<redacted>")
+            .field("confirmed_at", &self.confirmed_at)
+            .field("last_used_step", &self.last_used_step)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 impl UserTotp {

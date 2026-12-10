@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// One issued recovery code.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct UserRecoveryCode {
     /// Row identifier.
     pub id: Uuid,
@@ -21,6 +21,17 @@ pub struct UserRecoveryCode {
     pub code_hash: Vec<u8>,
     /// When this code was spent. `NULL` means still usable.
     pub used_at: Option<DateTime<Utc>>,
+}
+
+impl std::fmt::Debug for UserRecoveryCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserRecoveryCode")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("code_hash", &"<redacted>")
+            .field("used_at", &self.used_at)
+            .finish()
+    }
 }
 
 impl UserRecoveryCode {
