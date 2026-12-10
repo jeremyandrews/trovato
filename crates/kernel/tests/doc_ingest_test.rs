@@ -113,6 +113,8 @@ struct Env {
     owner: Uuid,
     owner_name: String,
     cookies: String,
+    /// Accounts made through [`Env::user`], removed with the rest.
+    extras: std::sync::Arc<std::sync::Mutex<Vec<Uuid>>>,
 }
 
 impl Env {
@@ -157,6 +159,7 @@ impl Env {
             owner,
             owner_name,
             cookies,
+            extras: Default::default(),
         };
         // Registered at creation, so a failing assert still cleans up.
         let (pool, state, ty, owner) = (
@@ -166,11 +169,22 @@ impl Env {
             owner,
         );
         let name = env.owner_name.clone();
-        defer_cleanup(move || async move { purge(&pool, &state, &ty, owner, &name).await });
+        let extras = env.extras.clone();
+        defer_cleanup(move || async move {
+            let more = extras.lock().unwrap().clone();
+            purge(&pool, &state, &ty, owner, &name, &more).await;
+        });
         if mapped {
             env.map("field_doc", "field_md").await;
         }
         env
+    }
+
+    /// A second account holding `permissions`, removed with the test.
+    async fn user(&self, prefix: &str, permissions: &[&str]) -> (Uuid, String) {
+        let made = common::user_holding(self.app, prefix, permissions).await;
+        self.extras.lock().unwrap().push(made.0);
+        made
     }
 
     async fn map(&self, source: &str, target: &str) {
@@ -260,6 +274,42 @@ impl Env {
         .unwrap()
     }
 
+    /// Take this type's only waiting job out of the queue, unrun.
+    async fn take_job(&self) -> Value {
+        let mut jobs = self.jobs().await;
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        let job = jobs.remove(0);
+        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1 AND payload->>'item_id' = $2")
+            .bind(PLUGIN)
+            .bind(job["item_id"].as_str().unwrap())
+            .execute(&self.app.db)
+            .await
+            .unwrap();
+        job
+    }
+
+    /// Run one job's worker now, as the queue runner would (the background
+    /// principal, the real services), without draining anything else.
+    async fn run_job(&self, job: &Value) -> trovato_kernel::tap::DispatchOutcome {
+        let state = RequestState::new(
+            UserContext::background(),
+            self.app.state.tap_services().clone(),
+        );
+        self.app
+            .state
+            .tap_dispatcher()
+            .dispatch_to_plugin_outcome("tap_queue_worker", &job.to_string(), PLUGIN, state)
+            .await
+    }
+
+    async fn revisions(&self, item: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM item_revision WHERE item_id = $1")
+            .bind(item)
+            .fetch_one(&self.app.db)
+            .await
+            .unwrap()
+    }
+
     /// Run the queue until none of this type's jobs is left.
     async fn drain(&self) {
         for _ in 0..60 {
@@ -304,42 +354,44 @@ impl Env {
 
     /// Remove everything this test made and prove none of it is left.
     async fn finish(self) {
+        // Taken before the items go, so the counts below can name them.
+        let item_ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE type = $1")
+            .bind(&self.item_type)
+            .fetch_all(&self.app.db)
+            .await
+            .unwrap();
+        let extras = self.extras.lock().unwrap().clone();
         purge(
             &self.app.db,
             &self.app.state,
             &self.item_type,
             self.owner,
             &self.owner_name,
+            &extras,
         )
         .await;
+        let strings: Vec<String> = item_ids.iter().map(|id| id.to_string()).collect();
+        let mut accounts = extras.clone();
+        accounts.push(self.owner);
         let left: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM doc_ingest_mapping WHERE item_type = $1) \
-                  + (SELECT count(*) FROM doc_ingest_status WHERE item_id IN \
-                        (SELECT id FROM item WHERE type = $1)) \
+                  + (SELECT count(*) FROM doc_ingest_status WHERE item_id = ANY($4)) \
                   + (SELECT count(*) FROM item WHERE type = $1) \
                   + (SELECT count(*) FROM plugin_queue WHERE plugin_name = $2 \
-                        AND payload->>'item_id' IN (SELECT id::text FROM item WHERE type = $1)) \
-                  + (SELECT count(*) FROM file_managed WHERE owner_id = $3) \
-                  + (SELECT count(*) FROM users WHERE id = $3)",
+                        AND payload->>'item_id' = ANY($5)) \
+                  + (SELECT count(*) FROM file_managed WHERE owner_id = ANY($3)) \
+                  + (SELECT count(*) FROM item_type WHERE type = $1) \
+                  + (SELECT count(*) FROM users WHERE id = ANY($3))",
         )
         .bind(&self.item_type)
         .bind(PLUGIN)
-        .bind(self.owner)
+        .bind(&accounts)
+        .bind(&item_ids)
+        .bind(&strings)
         .fetch_one(&self.app.db)
         .await
         .unwrap();
         assert_eq!(left, 0, "the test left rows behind");
-        // Queue rows of the removed items carry their ids in the payload.
-        let jobs: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM plugin_queue WHERE plugin_name = $1 \
-             AND payload->>'item_id' NOT IN (SELECT id::text FROM item)",
-        )
-        .bind(PLUGIN)
-        .fetch_one(&self.app.db)
-        .await
-        .unwrap();
-        // Another test's jobs may be in flight in this binary; none of ours is.
-        let _ = jobs;
     }
 }
 
@@ -350,6 +402,7 @@ async fn purge(
     item_type: &str,
     owner: Uuid,
     owner_name: &str,
+    extras: &[Uuid],
 ) {
     let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE type = $1")
         .bind(item_type)
@@ -400,6 +453,16 @@ async fn purge(
         .bind(owner_name)
         .execute(pool)
         .await;
+    for extra in extras {
+        let _ = sqlx::query("DELETE FROM user_roles WHERE user_id = $1")
+            .bind(extra)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(extra)
+            .execute(pool)
+            .await;
+    }
 }
 
 async fn get_as(app: &TestApp, cookies: &str, path: &str) -> (StatusCode, String) {
@@ -480,7 +543,7 @@ fn the_admin_page_is_gated_and_lists_add_and_removes_mappings() {
         let app = env.app;
 
         // A user without the permission is refused, on the page and the posts.
-        let (_, plain) = common::user_holding(app, "dingest-plain", &["access content"]).await;
+        let (_, plain) = env.user("dingest-plain", &["access content"]).await;
         let (status, _) = get_as(app, &plain, BASE).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = post_form(app, &plain, BASE, "_token=x".to_string()).await;
@@ -490,8 +553,7 @@ fn the_admin_page_is_gated_and_lists_add_and_removes_mappings() {
         );
 
         // A holder of the permission alone (not an administrator) gets in.
-        let (_, holder) =
-            common::user_holding(app, "dingest-holder", &["administer doc ingest"]).await;
+        let (_, holder) = env.user("dingest-holder", &["administer doc ingest"]).await;
         let (status, html) = get_as(app, &holder, BASE).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert!(html.contains("No document is converted yet"));
@@ -677,6 +739,19 @@ fn replacing_the_file_queues_again_and_the_old_job_is_skipped() {
         assert_eq!((file, status.as_str()), (second, "converted"));
         assert_eq!(words, Some(1));
 
+        // The old job delivered again, after the new one ran (the queue is at
+        // least once): it finds the field holds another file and writes nothing.
+        let before = env.revisions(item).await;
+        let outcome = env.run_job(&jobs[0]).await;
+        assert!(
+            matches!(outcome, trovato_kernel::tap::DispatchOutcome::Ok(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(env.revisions(item).await, before, "the old job wrote");
+        let (text_after, _) = env.target(item).await.unwrap();
+        assert_eq!(text_after, text);
+        assert_eq!(env.status(item).await.unwrap().0, second);
+
         env.finish().await;
     });
 }
@@ -694,7 +769,14 @@ fn a_docx_converts_into_the_target_field_as_markdown_and_the_write_queues_nothin
             .upload("report.docx", DOCX_MIME, &doc_fixtures::docx())
             .await;
         let item = env.create(1, Some(file)).await;
-        env.drain().await;
+        // Run the one job by itself, so a job its own write queued would be
+        // left in the queue for the assertion below to see.
+        let job = env.take_job().await;
+        let outcome = env.run_job(&job).await;
+        assert!(
+            matches!(outcome, trovato_kernel::tap::DispatchOutcome::Ok(_)),
+            "{outcome:?}"
+        );
 
         let (text, format) = env.target(item).await.expect("the target was written");
         assert_eq!(format, "markdown");
@@ -797,6 +879,52 @@ fn a_transient_failure_traps_so_the_queue_retries() {
 // The item form
 // ---------------------------------------------------------------------------
 
+/// POST `/system/ajax` as the page's script does: the status, the next token
+/// the response carries, and the body.
+async fn post_ajax(
+    app: &TestApp,
+    cookies: &str,
+    token: &str,
+    build_id: &str,
+    trigger: &str,
+) -> (StatusCode, String, Value) {
+    let response = app
+        .request_with_cookies(
+            Request::post("/system/ajax")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-CSRF-Token", token)
+                .body(Body::from(
+                    json!({"form_build_id": build_id, "trigger": trigger, "values": {}})
+                        .to_string(),
+                ))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    let next = response
+        .headers()
+        .get("X-CSRF-Token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, next, body)
+}
+
+/// The build id and the AJAX token of an item form's page.
+fn form_tokens(html: &str, item_type: &str) -> (String, String) {
+    let form = common::form_in(html, &format!("item_edit_{item_type}")).expect("the item form");
+    let build_id = common::input_value_in(form, "_form_build_id").unwrap();
+    let token = common::input_value_in(form, "_ajax_token")
+        .or_else(|| common::input_value_in(form, "_token"))
+        .unwrap();
+    (build_id, token)
+}
+
 #[test]
 fn the_item_form_shows_the_status_and_the_button_queues_again() {
     run_test(async {
@@ -821,76 +949,117 @@ fn the_item_form_shows_the_status_and_the_button_queues_again() {
         assert!(html.contains("Convert to Markdown again"));
         assert!(env.jobs().await.is_empty());
 
-        // The button is the page's own ajax trigger.
-        let form =
-            common::form_in(&html, &format!("item_edit_{}", env.item_type)).expect("the item form");
-        let build_id = common::input_value_in(form, "_form_build_id").unwrap();
-        let token = common::input_value_in(form, "_ajax_token")
-            .or_else(|| common::input_value_in(form, "_token"))
-            .unwrap();
-        let trigger = format!("doc_ingest_reconvert:{item}:field_doc");
+        // The button is the page's own ajax trigger; it queues the item the
+        // form edits.
+        let (build_id, token) = form_tokens(&html, &env.item_type);
+        let trigger = "doc_ingest_reconvert:field_doc";
         assert!(
             html.contains(&format!("data-ajax-trigger=\"{trigger}\"")),
             "{html}"
         );
-        let response = env
-            .app
-            .request_with_cookies(
-                Request::post("/system/ajax")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("X-CSRF-Token", &token)
-                    .body(Body::from(
-                        json!({"form_build_id": build_id, "trigger": trigger, "values": {}})
-                            .to_string(),
-                    ))
-                    .unwrap(),
-                &env.cookies,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        let (status, _, answer) =
+            post_ajax(env.app, &env.cookies, &token, &build_id, trigger).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
         let html = answer["commands"][0]["html"].as_str().unwrap_or("");
         assert!(html.contains("queued"), "{answer}");
         assert_eq!(env.jobs().await.len(), 1, "the button queued one job");
         env.drain().await;
         assert_eq!(env.status(item).await.unwrap().1, "converted");
-
-        // A trigger naming an item of another type does nothing.
-        let other = Env::new(true).await;
-        let other_file = other
-            .upload("o.docx", DOCX_MIME, &docx_of(&["otherword"]))
-            .await;
-        let other_item = other.create(1, Some(other_file)).await;
-        other.drain().await;
-        let response = env
-            .app
-            .request_with_cookies(
-                Request::post("/system/ajax")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("X-CSRF-Token", &token)
-                    .body(Body::from(
-                        json!({"form_build_id": build_id,
-                               "trigger": format!("doc_ingest_reconvert:{other_item}:field_doc"),
-                               "values": {}})
-                        .to_string(),
-                    ))
-                    .unwrap(),
-                &env.cookies,
-            )
-            .await;
-        let _ = response.status();
-        assert!(
-            other.jobs().await.is_empty(),
-            "a forged trigger queued a job"
-        );
-        other.finish().await;
+        let (text, _) = env.target(item).await.unwrap();
+        assert!(text.contains("formword"));
 
         env.finish().await;
     });
 }
+
+#[test]
+fn the_button_cannot_reach_an_item_the_user_may_not_edit() {
+    run_test(async {
+        serial().await;
+        let env = Env::new(true).await;
+        let ty = env.item_type.clone();
+        let (editor, cookies) = env
+            .user(
+                "dingest-editor",
+                &["access content", &format!("edit own {ty}")],
+            )
+            .await;
+        // Item A is the editor's own; item B is somebody else's, same type,
+        // published, so the editor may view it but not edit it.
+        let file_a = env
+            .upload("a.docx", DOCX_MIME, &docx_of(&["editorword"]))
+            .await;
+        let file_b = env
+            .upload("b.docx", DOCX_MIME, &docx_of(&["otherword"]))
+            .await;
+        let a = env
+            .app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: ty.clone(),
+                    title: "Editor item".into(),
+                    author_id: editor,
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({ "field_doc": file_a.to_string() })),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".into()),
+                    log: None,
+                },
+                &admin_ctx(),
+            )
+            .await
+            .unwrap()
+            .id;
+        let b = env.create(1, Some(file_b)).await;
+        env.drain().await;
+        assert!(env.jobs().await.is_empty());
+
+        let (status, html) = get_as(env.app, &cookies, &format!("/item/{a}/edit")).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let (build_id, token) = form_tokens(&html, &ty);
+
+        // A trigger that names the other item is not a trigger of this plugin
+        // any more: the item comes from the form, so B cannot be named.
+        let forged = format!("doc_ingest_reconvert:{b}:field_doc");
+        let (status, next, answer) = post_ajax(env.app, &cookies, &token, &build_id, &forged).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["commands"], json!([]), "{answer}");
+        assert!(env.jobs().await.is_empty(), "a forged trigger queued a job");
+
+        // The honest trigger, with the next token, queues the form's own item
+        // and only that one.
+        assert!(!next.is_empty(), "the response carries the next token");
+        let (status, _, answer) = post_ajax(
+            env.app,
+            &cookies,
+            &next,
+            &build_id,
+            "doc_ingest_reconvert:field_doc",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let jobs = env.jobs().await;
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert_eq!(jobs[0]["item_id"], a.to_string());
+        assert_eq!(jobs[0]["file_id"], file_a.to_string());
+        let untouched: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM doc_ingest_status WHERE item_id = $1 AND status = 'queued'",
+        )
+        .bind(b)
+        .fetch_one(&env.app.db)
+        .await
+        .unwrap();
+        assert_eq!(untouched, 0, "the other item was touched");
+
+        env.finish().await;
+    });
+}
+
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Convert existing

@@ -98,7 +98,7 @@ pub fn tap_menu() -> Vec<MenuRoute> {
 /// The one queue, drained one job at a time per worker.
 #[plugin_tap]
 pub fn tap_queue_info() -> Value {
-    json!([{ "name": QUEUE, "concurrency": 2 }])
+    json!([{ "name": QUEUE, "concurrency": 1 }])
 }
 
 /// Serve the admin routes.
@@ -126,6 +126,13 @@ fn rows(sql: &str, params: &[Value]) -> Vec<Value> {
     }
 }
 
+/// Like [`rows`], but a failed query is an error, for the places where reading nothing
+/// must not be taken for "there is nothing".
+fn try_rows(sql: &str, params: &[Value]) -> Result<Vec<Value>, String> {
+    let json = host::query_raw(sql, params).map_err(|code| format!("query failed: {code}"))?;
+    serde_json::from_str(&json).map_err(|e| format!("unreadable rows: {e}"))
+}
+
 fn text<'a>(row: &'a Value, key: &str) -> &'a str {
     row.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -147,18 +154,23 @@ struct Mapping {
     target: String,
 }
 
-fn enabled_mappings(item_type: &str) -> Vec<Mapping> {
-    rows(
+fn enabled_mappings_checked(item_type: &str) -> Result<Vec<Mapping>, String> {
+    Ok(try_rows(
         "SELECT source_field, target_field FROM doc_ingest_mapping \
          WHERE item_type = $1 AND enabled ORDER BY source_field",
         &[json!(item_type)],
-    )
+    )?
     .iter()
     .map(|row| Mapping {
         source: text(row, "source_field").to_string(),
         target: text(row, "target_field").to_string(),
     })
-    .collect()
+    .collect())
+}
+
+/// The enabled mappings of a type; a failed read is no mappings.
+fn enabled_mappings(item_type: &str) -> Vec<Mapping> {
+    enabled_mappings_checked(item_type).unwrap_or_default()
 }
 
 /// The recorded state of one item's source field.
@@ -303,12 +315,11 @@ fn record_failed(item_id: &str, source: &str, file_id: &str, reason: &str) {
 }
 
 fn record_converted(item_id: &str, source: &str, file_id: &str, words: i64, warnings: i64) {
+    // Only the row of this very file: a newer upload has its own row now.
     let _ = host::execute_raw(
-        "INSERT INTO doc_ingest_status (item_id, source_field, file_id, status, words, warnings, reason) \
-         VALUES ($1::uuid, $2, $3::uuid, 'converted', $4, $5, NULL) \
-         ON CONFLICT (item_id, source_field) DO UPDATE SET file_id = EXCLUDED.file_id, \
-         status = 'converted', words = EXCLUDED.words, warnings = EXCLUDED.warnings, \
-         reason = NULL, changed = EXTRACT(EPOCH FROM NOW())::bigint",
+        "UPDATE doc_ingest_status SET status = 'converted', words = $4, warnings = $5, \
+         reason = NULL, changed = EXTRACT(EPOCH FROM NOW())::bigint \
+         WHERE item_id = $1::uuid AND source_field = $2 AND file_id = $3::uuid",
         &[
             json!(item_id),
             json!(source),
@@ -361,11 +372,19 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
         return skipped("superseded");
     }
     // The mapping may have been removed or changed since the job was queued.
-    let still_mapped = enabled_mappings(&item.item_type)
+    let still_mapped = enabled_mappings_checked(&item.item_type)?
         .iter()
         .any(|m| m.source == source && m.target == target);
     if !still_mapped {
+        forget(&item_id, &source);
         return skipped("mapping gone");
+    }
+    // A job delivered twice, or after the work was done: converting again would
+    // save the document's images again for the same Markdown. The button and a
+    // new upload record `queued` first, so they are never mistaken for this.
+    if status_of(&item_id, &source).is_some_and(|s| s.status == "converted" && s.file_id == file_id)
+    {
+        return skipped("already converted");
     }
 
     let converted = match host::convert_file(&file_id, "") {
@@ -439,7 +458,7 @@ fn item_id_in(action: &str) -> Option<String> {
 }
 
 /// The status block shown under a mapped File field.
-fn status_block(item_id: &str, source: &str, status: Option<&Status>) -> String {
+fn status_block(source: &str, status: Option<&Status>) -> String {
     let line = match status {
         None => "No conversion has run for this document.".to_string(),
         Some(s) => match s.status.as_str() {
@@ -461,7 +480,7 @@ fn status_block(item_id: &str, source: &str, status: Option<&Status>) -> String 
     format!(
         "<div id=\"doc-ingest-status-{source}\" class=\"doc-ingest-status\" data-status=\"{state}\">\
          <p>{line}</p>\
-         <button type=\"button\" class=\"button button--secondary\" data-ajax-trigger=\"{TRIGGER}:{item_id}:{source}\">\
+         <button type=\"button\" class=\"button button--secondary\" data-ajax-trigger=\"{TRIGGER}:{source}\">\
          Convert to Markdown again</button></div>",
         source = escape_html(source),
         state = escape_html(status.map_or("none", |s| s.status.as_str())),
@@ -494,7 +513,7 @@ pub fn tap_form_alter(mut form: Value) -> Value {
         let status = status_of(&item_id, &mapping.source);
         form["elements"][format!("doc_ingest_status_{}", mapping.source)] = json!({
             "type": "markup",
-            "value": status_block(&item_id, &mapping.source, status.as_ref()),
+            "value": status_block(&mapping.source, status.as_ref()),
             "weight": weight + 1,
         });
     }
@@ -502,8 +521,8 @@ pub fn tap_form_alter(mut form: Value) -> Value {
 }
 
 /// The "Convert to Markdown again" button. The kernel has checked the token and
-/// that the editor may edit the form's item; this re-checks the trigger names
-/// a mapped file of an item of the form's type.
+/// that the editor may edit the form's item, and passes that item's id; this
+/// checks the trigger names a mapped file field of it.
 #[plugin_tap]
 pub fn tap_form_ajax(input: Value) -> Value {
     let trigger = input.get("trigger").and_then(Value::as_str).unwrap_or("");
@@ -513,8 +532,10 @@ pub fn tap_form_ajax(input: Value) -> Value {
     else {
         return json!({});
     };
-    let mut parts = rest.splitn(2, ':');
-    let (Some(item_id), Some(source)) = (parts.next(), parts.next()) else {
+    let source = rest;
+    // The item is the one the form edits, which the kernel checked the user may
+    // edit. A trigger never names an item, so it cannot reach another.
+    let Some(item_id) = input.get("item_id").and_then(Value::as_str) else {
         return json!({});
     };
     let form_type = input
@@ -540,7 +561,7 @@ pub fn tap_form_ajax(input: Value) -> Value {
     };
     enqueue(&item_id, source, &mapping.target, &file_id);
     let status = status_of(&item_id, source);
-    let block = status_block(&item_id, source, status.as_ref());
+    let block = status_block(source, status.as_ref());
     json!({ "commands": [{
         "command": "replace",
         "selector": format!("#doc-ingest-status-{source}"),
