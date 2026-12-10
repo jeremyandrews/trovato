@@ -673,7 +673,7 @@ fn admin_page(request: &ApiRequest, error: Option<&str>) -> ApiResponse {
     let mut response = ApiResponse::themed("Document ingest", String::new());
     match chosen {
         None if types.is_empty() => {
-            body.push_str("<p>No content type has both a File field and a long text field.</p>")
+            body.push_str("<p>No content type has both a File field and a long text field.</p>");
         }
         None => {
             body.push_str(&format!(
