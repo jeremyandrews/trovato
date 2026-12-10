@@ -1,0 +1,26 @@
+# B575b forcing tests, red before their fixes
+
+Run on the Mac Studio against a private postgres:16 and redis:7, commit
+before the fixes (forcing tests only), `RUST_TEST_THREADS=4`.
+
+```
+cargo test -p trovato-kernel --lib concurrent_deletes_of_one_file
+test file::storage::tests::concurrent_deletes_of_one_file_all_succeed ... FAILED
+646 failed: ["local://race-0.json: failed to delete file: No such file or directory (os error 2)", ...]
+
+test an_import_of_several_redirects_bumps_the_cache_once ... FAILED
+---- an_import_of_several_redirects_bumps_the_cache_once stdout ----
+thread 'an_import_of_several_redirects_bumps_the_cache_once' (224337073) panicked at crates/kernel/tests/import_test.rs:900:9:
+    an_import_of_several_redirects_bumps_the_cache_once
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 2.37s
+test a_role_removed_mid_session_takes_effect_on_the_next_mcp_call ... FAILED
+thread 'a_role_removed_mid_session_takes_effect_on_the_next_mcp_call' (224337499) panicked at crates/kernel/tests/token_scopes_test.rs:349:9:
+the cache is stale, as on a server that has not heard of the change
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out; finished in 2.37s
+test a_roles_permissions_read_the_same_under_any_plan ... FAILED
+thread 'a_roles_permissions_read_the_same_under_any_plan' (224337982) panicked at crates/kernel/tests/user_role_assignment_test.rs:907:9:
+assertion `left == right` failed: one order under either plan
+  left: ["search content", "access content", "post comments"]
+ right: ["access content", "post comments", "search content"]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 1.35s
+```

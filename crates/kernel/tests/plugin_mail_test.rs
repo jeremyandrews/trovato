@@ -351,12 +351,17 @@ fn with_no_smtp_configured_the_plugin_is_told_so() {
 
 /// Leave the fixture plugin disabled so it does not load in other test binaries.
 ///
-/// A test rather than a teardown hook, because the harness has none; it runs last
-/// by name, and the tests it follows do not depend on the plugin staying enabled.
+/// A test rather than a teardown hook, because the harness has none. The name
+/// does not make it run last (tests run in parallel), so it builds both apps
+/// before it disables the plugin; the tests then read only the apps they built.
 #[test]
 fn zz_leaves_the_fixture_plugin_disabled() {
     common::run_test(async {
+        // Both apps built first: tests run in parallel, and an app that read
+        // `plugin_status` after the update would start without the plugin
+        // and answer its routes with 404.
         let fixture = with_smtp();
+        let _ = without_smtp();
         disable_plugin(&fixture.app).await;
     });
 }

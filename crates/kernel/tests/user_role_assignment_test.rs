@@ -872,3 +872,38 @@ fn a_superuser_can_still_edit_and_delete_another_superuser() {
         assert!(!exists(app, target_id).await);
     });
 }
+
+/// A role's permissions come back in one order whatever plan Postgres picks
+/// for the read. B575b: `get_permissions` had no order, so a sequential scan
+/// gave the order the rows were written in and an index scan the key's order,
+/// and the plan changes with the table's statistics: the tenant isolation
+/// test saw a blog's author grants "change" between two reads of the same
+/// rows. Forced here by turning one plan off and then the other.
+#[test]
+fn a_roles_permissions_read_the_same_under_any_plan() {
+    run_test(async {
+        let app = shared_app().await;
+        let role = Role::create(&app.db, &format!("b575b-order-{}", Uuid::now_v7().simple()))
+            .await
+            .unwrap();
+        common::track_test_role(&app.db, role.id);
+        // Written in an order that is not the key's.
+        for permission in ["search content", "access content", "post comments"] {
+            Role::add_permission(&app.db, role.id, permission)
+                .await
+                .unwrap();
+        }
+        let mut reads = Vec::new();
+        for settings in [
+            "SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; \
+             SET LOCAL enable_indexonlyscan = off",
+            "SET LOCAL enable_seqscan = off",
+        ] {
+            let mut tx = app.db.begin().await.unwrap();
+            sqlx::raw_sql(settings).execute(&mut *tx).await.unwrap();
+            reads.push(Role::get_permissions(&mut *tx, role.id).await.unwrap());
+            tx.rollback().await.unwrap();
+        }
+        assert_eq!(reads[0], reads[1], "one order under either plan");
+    });
+}

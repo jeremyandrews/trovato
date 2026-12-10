@@ -614,7 +614,11 @@ fn markup_a_visitor_types_comes_back_escaped() {
 #[test]
 fn zz_leaves_the_plugin_disabled() {
     common::run_test(async {
+        // Both apps built first: tests run in parallel, and an app that read
+        // `plugin_status` after the update would start without the plugin
+        // and answer its routes with 404.
         let fixture = fixture();
+        let _ = no_mail_app();
         sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
             .bind(PLUGIN)
             .execute(&fixture.app.db)

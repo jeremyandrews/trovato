@@ -1044,6 +1044,42 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Two servers removing the same file at once (an import's upload: the
+    /// command that handed it over, and a server's sweep of finished jobs)
+    /// both succeed: a file another remover took first is removed, not an
+    /// error. B575b: the check for the file and its removal were two steps, and
+    /// a remover that lost the race between them failed with "No such file".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_deletes_of_one_file_all_succeed() {
+        let dir = std::env::temp_dir().join(format!("trovato-deletes-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = std::sync::Arc::new(LocalFileStorage::new(&dir, "https://example.com"));
+        const REMOVERS: usize = 8;
+        let mut failures = Vec::new();
+        for round in 0..200 {
+            let uri = format!("local://race-{round}.json");
+            storage.write(&uri, b"{}\n").await.unwrap();
+            let start = std::sync::Arc::new(tokio::sync::Barrier::new(REMOVERS));
+            let removers: Vec<_> = (0..REMOVERS)
+                .map(|_| {
+                    let (storage, start, uri) = (storage.clone(), start.clone(), uri.clone());
+                    tokio::spawn(async move {
+                        start.wait().await;
+                        storage.delete(&uri).await
+                    })
+                })
+                .collect();
+            for remover in removers {
+                if let Err(e) = remover.await.unwrap() {
+                    failures.push(format!("{uri}: {e:#}"));
+                }
+            }
+            assert!(!storage.exists(&uri).await.unwrap(), "{uri} is gone");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(failures.is_empty(), "{} failed: {failures:?}", failures.len());
+    }
+
     #[tokio::test]
     async fn an_unusable_uploads_directory_is_refused_by_name() {
         // A path under a regular file can never be created.

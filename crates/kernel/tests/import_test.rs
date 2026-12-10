@@ -870,7 +870,24 @@ fn an_import_of_several_redirects_bumps_the_cache_once() {
         .await
         .unwrap_or(0);
 
+        // Other tests in this process write redirects and run imports while
+        // this one runs, and each of their writes bumps the same counter: as
+        // many bumps as this import has records, landing during it.
+        let others = tokio::spawn({
+            let redis = app.state.redis().clone();
+            async move {
+                for _ in 0..RECORDS {
+                    trovato_kernel::cache::generation::bump_now(
+                        &redis,
+                        &[trovato_kernel::cache::generation::CacheKind::Redirects],
+                    )
+                    .await
+                    .expect("another writer's bump");
+                }
+            }
+        });
         let report = run(app, &lines, false).await.expect("imports");
+        others.await.expect("the other writers");
         assert_eq!(report.of("redirect").created, RECORDS);
 
         let after = trovato_kernel::cache::generation::current(
