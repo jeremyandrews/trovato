@@ -239,11 +239,10 @@ fn a_plugin_json_route_that_is_not_a_tool_is_refused() {
     assert!(refused[0].reason.contains("tap_tools"), "{refused:?}");
 }
 
-/// No source file of the kernel, the SDK or a plugin mentions the removed
-/// `tap_api` (outside the upgrade notes and the changelog, which say what was
-/// removed).
+/// No source file of the kernel, the SDK or a plugin mentions a removed tap or
+/// type (the upgrade notes and the changelog say what was removed).
 #[test]
-fn tap_api_is_gone_from_the_source() {
+fn the_removed_taps_are_gone_from_the_source() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut hits = Vec::new();
     for dir in ["crates", "plugins"] {
