@@ -617,5 +617,5 @@ job that runs. Each shard's table is
 its job summary and the `flake-hunt-shard-N` artifact, with every pass's
 log. The job may go red; the workflow does not, and it never runs on a pull
 request. `scripts/ci-flake-hunt-test.sh` tests the script itself with
-stand-ins for the shard script, psql and Redis.
+stand-ins for the shard script, the Postgres client and Redis.
 
