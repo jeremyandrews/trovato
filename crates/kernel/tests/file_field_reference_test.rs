@@ -114,19 +114,6 @@ async fn upload_png(app: &TestApp, owner: Uuid) -> (Uuid, String) {
     (up.id, path)
 }
 
-/// `fields` with the conference type's required dates added when it lacks
-/// them: the type marks `field_start_date` and `field_end_date` required, and
-/// every write judges that (this file is not about required fields).
-fn with_conference_dates(mut fields: serde_json::Value) -> serde_json::Value {
-    if let Some(map) = fields.as_object_mut() {
-        map.entry("field_start_date")
-            .or_insert_with(|| serde_json::json!("2026-05-01"));
-        map.entry("field_end_date")
-            .or_insert_with(|| serde_json::json!("2026-05-02"));
-    }
-    fields
-}
-
 /// Create a conference as `user` with `fields`.
 async fn create_conference(
     app: &TestApp,
@@ -145,7 +132,7 @@ async fn create_conference(
                 status: Some(status),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(with_conference_dates(fields)),
+                fields: Some(common::with_conference_dates(fields)),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: None,
@@ -166,7 +153,7 @@ fn update_with(status: Option<i16>, fields: Option<serde_json::Value>) -> Update
         status,
         promote: None,
         sticky: None,
-        fields: fields.map(with_conference_dates),
+        fields: fields.map(common::with_conference_dates),
         log: None,
     }
 }

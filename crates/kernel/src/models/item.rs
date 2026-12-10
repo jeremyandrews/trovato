@@ -853,67 +853,90 @@ impl Item {
             id,
             author_id,
             Some(title),
-            Some(fields),
+            Some(fields.clone()),
             log,
             moderation_state,
             None,
         )
         .await
-        .map(|(revision_id, _, _)| revision_id)
+    }
+
+    /// Lock the item row `id` (`FOR UPDATE`) in the caller's transaction, as
+    /// its own statement: `false` when the request's blog has no such item.
+    ///
+    /// A revision or stage pointer the save builds on is read by the next
+    /// statement, which at `READ COMMITTED` takes its snapshot once the lock
+    /// is granted, so it sees whatever the writer that held the lock committed.
+    /// Read in the locking statement itself, it would come from the snapshot
+    /// taken before the wait: a revision writer does not change the item row,
+    /// so nothing would make PostgreSQL read it again.
+    async fn lock_item_row(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool> {
+        let locked: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT 1 FROM item WHERE id = $1{} FOR UPDATE",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .context("failed to lock the item row")?;
+        Ok(locked.is_some())
     }
 
     /// [`Self::insert_forward_revision`] built over the revision it continues
     /// as read under the item's row lock: the latest revision of its Live
-    /// history. `title` and `fields` the write leaves `None` are that
-    /// revision's; with `check`, given `fields` are judged again against its
-    /// fields, and nothing is written on a refusal. Returns the revision's
-    /// id, title and fields.
+    /// history (the item row when it has none). `title` and `fields` the write
+    /// leaves `None` are that revision's; with `check`, given `fields` are
+    /// judged again against its fields, and nothing is written on a refusal.
+    /// Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_forward_revision_checked(
         pool: &PgPool,
         id: Uuid,
         author_id: Uuid,
         title: Option<&str>,
-        fields: Option<&serde_json::Value>,
+        fields: Option<serde_json::Value>,
         log: Option<&str>,
         moderation_state: &str,
         check: Option<&crate::content::item_checks::LockedCheck>,
-    ) -> Result<(Uuid, String, serde_json::Value)> {
+    ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut tx = pool
             .begin()
             .await
             .context("failed to start a forward revision")?;
-        // The item row locked, with the revision the draft continues; only an
-        // item the request's blog can see takes one.
-        let continued: Option<(
-            String,
-            serde_json::Value,
-            Option<String>,
-            Option<serde_json::Value>,
-        )> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT i.title, i.fields, r.title, r.fields FROM item i \
+        // Only an item the request's blog can see takes a revision.
+        if !Self::lock_item_row(&mut tx, id).await? {
+            anyhow::bail!("item not found: {id}");
+        }
+        let continued = if check.is_some() || title.is_none() || fields.is_none() {
+            let row: (String, serde_json::Value) = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) FROM item i \
                  LEFT JOIN LATERAL (SELECT ir.title, ir.fields FROM ({newest}) w \
                  JOIN item_revision ir ON ir.id = w.rid ORDER BY w.at DESC, w.ord DESC LIMIT 1) r \
-                 ON true WHERE i.id = $1{tenant} FOR UPDATE OF i",
-            newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
-            tenant = crate::tenant_scope::sql_filter("i.tenant_id")
-        )))
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .context("failed to lock the item for a forward revision")?;
-        let Some((item_title, item_fields, latest_title, latest_fields)) = continued else {
-            anyhow::bail!("item not found: {id}");
+                 ON true WHERE i.id = $1",
+                newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
+            )))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .context("failed to read the revision a forward revision continues")?;
+            Some(row)
+        } else {
+            None
         };
-        let previous = latest_fields.unwrap_or(item_fields);
-        if let (Some(check), Some(fields)) = (check, fields) {
-            check.run(&mut tx, fields, &previous).await?;
+        if let (Some(check), Some(fields), Some((_, previous))) = (check, &fields, &continued) {
+            check.run(&mut tx, fields, previous).await?;
         }
-        let title = title
-            .map(str::to_string)
-            .unwrap_or_else(|| latest_title.unwrap_or(item_title));
-        let fields = fields.cloned().unwrap_or(previous);
+        let (title, fields) = match continued {
+            Some((latest_title, latest_fields)) => (
+                title.map_or(latest_title, str::to_string),
+                fields.unwrap_or(latest_fields),
+            ),
+            None => (
+                title.unwrap_or_default().to_string(),
+                fields.unwrap_or_default(),
+            ),
+        };
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id) \
              SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id FROM item WHERE id = $2{}",
@@ -936,7 +959,7 @@ impl Item {
         tx.commit()
             .await
             .context("failed to commit a forward revision")?;
-        Ok((revision_id, title, fields))
+        Ok(revision_id)
     }
 
     /// Record a revision of item `id` made in `stage` and point the stage's
@@ -964,7 +987,7 @@ impl Item {
             author_id,
             Some(title),
             status,
-            Some(fields),
+            Some(fields.clone()),
             log,
             moderation_state,
             base,
@@ -988,7 +1011,7 @@ impl Item {
         author_id: Uuid,
         title: Option<&str>,
         status: i16,
-        fields: Option<&serde_json::Value>,
+        fields: Option<serde_json::Value>,
         log: Option<&str>,
         moderation_state: Option<&str>,
         base: Option<Uuid>,
@@ -997,36 +1020,39 @@ impl Item {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let mut tx = pool.begin().await.context("failed to start a stage save")?;
-        // The item row locked, with the stage's pending revision of it; the
-        // revision takes its item's blog, and another blog's item takes none.
-        let continued: Option<(
-            String,
-            serde_json::Value,
-            Option<String>,
-            Option<serde_json::Value>,
-        )> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT i.title, i.fields, r.title, r.fields FROM item i \
+        // The revision takes its item's blog; another blog's item takes none.
+        if !Self::lock_item_row(&mut tx, id).await? {
+            anyhow::bail!("item not found: {id}");
+        }
+        let continued = if check.is_some() || title.is_none() || fields.is_none() {
+            let row: (String, serde_json::Value) = sqlx::query_as(
+                "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) FROM item i \
                  LEFT JOIN stage_item_revision p ON p.item_id = i.id AND p.stage_id = $2 \
                  LEFT JOIN item_revision r ON r.id = p.revision_id \
-                 WHERE i.id = $1{} FOR UPDATE OF i",
-            crate::tenant_scope::sql_filter("i.tenant_id")
-        )))
-        .bind(id)
-        .bind(stage)
-        .fetch_optional(&mut *tx)
-        .await
-        .context("failed to lock the item for a stage save")?;
-        let Some((item_title, item_fields, pending_title, pending_fields)) = continued else {
-            anyhow::bail!("item not found: {id}");
+                 WHERE i.id = $1",
+            )
+            .bind(id)
+            .bind(stage)
+            .fetch_one(&mut *tx)
+            .await
+            .context("failed to read the version a stage save continues")?;
+            Some(row)
+        } else {
+            None
         };
-        let previous = pending_fields.unwrap_or(item_fields);
-        if let (Some(check), Some(fields)) = (check, fields) {
-            check.run(&mut tx, fields, &previous).await?;
+        if let (Some(check), Some(fields), Some((_, previous))) = (check, &fields, &continued) {
+            check.run(&mut tx, fields, previous).await?;
         }
-        let title = title
-            .map(str::to_string)
-            .unwrap_or_else(|| pending_title.unwrap_or(item_title));
-        let fields = fields.cloned().unwrap_or(previous);
+        let (title, fields) = match continued {
+            Some((pending_title, pending_fields)) => (
+                title.map_or(pending_title, str::to_string),
+                fields.unwrap_or(pending_fields),
+            ),
+            None => (
+                title.unwrap_or_default().to_string(),
+                fields.unwrap_or_default(),
+            ),
+        };
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
              log, moderation_state, tenant_id, stage_id) \

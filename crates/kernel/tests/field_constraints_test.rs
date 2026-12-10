@@ -32,8 +32,8 @@ use common::{TestApp, run_test, shared_app, test_ip_for};
 use serde_json::{Value, json};
 use trovato_kernel::content::InvalidFieldValues;
 use trovato_kernel::host;
-use trovato_kernel::models::UpdateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::{CreateItem, Item, UpdateItem};
 use trovato_kernel::plugin::limits::ResourceLimits;
 use trovato_kernel::plugin::{DbPolicy, PluginState};
 use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
@@ -63,6 +63,17 @@ fn probe_fields() -> Value {
 
 /// A probe type of its own, removed with every item of it when the test ends.
 async fn probe_type(app: &TestApp) -> String {
+    probe_type_with(app, json!({})).await
+}
+
+/// A content moderated probe type: a save is a transition, and a draft over
+/// a published item is a revision ahead of it.
+async fn moderated_probe_type(app: &TestApp) -> String {
+    probe_type_with(app, json!({ "moderation": true })).await
+}
+
+/// [`probe_type`] with `settings` beside its fields.
+async fn probe_type_with(app: &TestApp, mut settings: Value) -> String {
     let name = format!("fc_{}", &Uuid::now_v7().simple().to_string()[20..]);
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -82,6 +93,10 @@ async fn probe_type(app: &TestApp) -> String {
             .await
             .unwrap_or_default();
         for id in ids {
+            let _ = sqlx::query("DELETE FROM stage_item_revision WHERE item_id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
             let _ = sqlx::query("UPDATE item SET current_revision_id = NULL WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
@@ -100,9 +115,10 @@ async fn probe_type(app: &TestApp) -> String {
                 .await;
         }
     });
+    settings["fields"] = probe_fields();
     app.state
         .content_types()
-        .replace(&name, &name, None, json!({ "fields": probe_fields() }))
+        .replace(&name, &name, None, settings)
         .await
         .expect("register type");
     name
@@ -453,6 +469,47 @@ fn the_json_api_refuses_min_pattern_and_required() {
     });
 }
 
+/// An item created through the service with no `fields` at all is judged as
+/// one with none: the required `name` refuses it, as an empty map does.
+#[test]
+fn a_create_without_fields_is_refused_for_a_required_field() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = probe_type(app).await;
+        let title = format!("fc no fields {}", Uuid::now_v7().simple());
+        let result = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: item_type.clone(),
+                    title: title.clone(),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: None,
+                    sticky: None,
+                    fields: None,
+                    stage_id: None,
+                    language: None,
+                    log: None,
+                },
+                &admin(),
+            )
+            .await;
+        assert_eq!(count_titled(app, &title).await, 0, "stored without name");
+        let err = result.expect_err("a create without the required name is refused");
+        let invalid = err
+            .downcast_ref::<InvalidFieldValues>()
+            .unwrap_or_else(|| panic!("refused as invalid field values: {err:#}"));
+        let refused: Vec<(&str, &str)> = invalid
+            .0
+            .iter()
+            .map(|e| (e.field.as_str(), e.message.as_str()))
+            .collect();
+        assert_eq!(refused, vec![("name", "Name is required.")]);
+    });
+}
+
 // =============================================================================
 // Updates
 // =============================================================================
@@ -602,6 +659,254 @@ fn an_update_is_judged_again_against_the_locked_row() {
     });
 }
 
+/// An edit of `title` and `fields`, leaving everything else as it is.
+fn edit(title: Option<&str>, fields: Option<Value>) -> UpdateItem {
+    UpdateItem {
+        author_id: None,
+        created: None,
+        stage_id: None,
+        title: title.map(str::to_string),
+        status: None,
+        promote: None,
+        sticky: None,
+        fields,
+        log: None,
+    }
+}
+
+/// A published item of `item_type` with `fields`, created through the
+/// service so it has its revision (removed with the type).
+async fn published(app: &TestApp, item_type: &str, fields: Value) -> Uuid {
+    app.state
+        .items()
+        .create(
+            CreateItem {
+                item_type: item_type.to_string(),
+                title: format!("fc published {}", Uuid::now_v7().simple()),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                promote: None,
+                sticky: None,
+                fields: Some(fields),
+                stage_id: None,
+                language: None,
+                log: None,
+            },
+            &admin(),
+        )
+        .await
+        .expect("create the item")
+        .id
+}
+
+/// A stage of its own, removed with what was saved in it when the test ends.
+async fn test_stage(app: &TestApp) -> Uuid {
+    let id = common::create_test_stage(app, "fc").await;
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM stage_item_revision WHERE stage_id = $1",
+            "UPDATE item SET current_revision_id = NULL WHERE current_revision_id IN \
+             (SELECT id FROM item_revision WHERE stage_id = $1)",
+            "DELETE FROM item_revision WHERE stage_id = $1",
+            "DELETE FROM stage_config WHERE tag_id = $1",
+            "DELETE FROM category_tag WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&pool).await;
+        }
+    });
+    id
+}
+
+/// Wait until some backend is blocked by the backend `holder`.
+async fn wait_until_blocked_by(app: &TestApp, holder: i32) {
+    for _ in 0..1000 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("nothing waited for the row lock of backend {holder}");
+}
+
+/// The title and fields of the revision `stage` points at for `id`.
+async fn pending_of(app: &TestApp, stage: Uuid, id: Uuid) -> (String, Value) {
+    sqlx::query_as(
+        "SELECT r.title, r.fields FROM stage_item_revision p \
+         JOIN item_revision r ON r.id = p.revision_id \
+         WHERE p.stage_id = $1 AND p.item_id = $2",
+    )
+    .bind(stage)
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
+}
+
+/// A stage save that waited for the item's row lock builds on the stage's
+/// revision as the lock holder committed it, not as the save read it before
+/// waiting. The title-only edit of a moderated type is filled with the fields
+/// of the revision it read first (rank 3); the holder moved the stage to a
+/// revision with rank 7 meanwhile, and the saved revision must carry 7.
+#[test]
+fn a_stage_save_continues_the_revision_committed_while_it_waited() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = moderated_probe_type(app).await;
+        let stage = test_stage(app).await;
+        let items = app.state.items();
+        let id = published(
+            app,
+            &item_type,
+            json!({ "code": "ok", "rank": 2, "name": "Ada" }),
+        )
+        .await;
+        items
+            .update_in_stage(
+                id,
+                edit(
+                    None,
+                    Some(json!({ "code": "ok", "rank": 3, "name": "Ada" })),
+                ),
+                stage,
+                &admin(),
+            )
+            .await
+            .expect("the stage's first edit saves")
+            .expect("the item is there");
+        assert_eq!(pending_of(app, stage, id).await.1["rank"], json!(3));
+
+        // Another writer holds the row lock and moves the stage on.
+        let mut tx = app.db.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let moved = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+             stage_id, tenant_id) \
+             SELECT $1, $2, $3, 'fc moved', 1, $4, 1, $5, tenant_id FROM item WHERE id = $2",
+        )
+        .bind(moved)
+        .bind(id)
+        .bind(Uuid::nil())
+        .bind(json!({ "code": "ok", "rank": 7, "name": "Ada" }))
+        .bind(stage)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        Item::point_stage_at(&mut tx, stage, id, moved, None, Uuid::nil(), 1)
+            .await
+            .unwrap();
+
+        let title = format!("fc retitled {}", Uuid::now_v7().simple());
+        let editor = admin();
+        let save = items.update_in_stage(id, edit(Some(&title), None), stage, &editor);
+        let release = async {
+            wait_until_blocked_by(app, holder).await;
+            tx.commit().await.unwrap();
+        };
+        let (saved, ()) = tokio::join!(save, release);
+        saved
+            .expect("the stage save succeeds")
+            .expect("the item is there");
+
+        let (pending_title, fields) = pending_of(app, stage, id).await;
+        assert_eq!(pending_title, title);
+        assert_eq!(
+            fields["rank"],
+            json!(7),
+            "the save overwrote the revision committed while it waited: {fields}"
+        );
+        items.invalidate(id);
+    });
+}
+
+/// A draft saved ahead of the published revision is what a forward save
+/// continues, so a value the draft holds and the save leaves alone is not
+/// judged again: the published revision has `code` = `ok`, the draft
+/// `toolong` (stored before the constraint), and a title-only draft save
+/// keeps it. Changing it is judged.
+#[test]
+fn a_forward_save_judges_against_the_draft_it_continues() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = moderated_probe_type(app).await;
+        let items = app.state.items();
+        let id = published(
+            app,
+            &item_type,
+            json!({ "code": "ok", "rank": 2, "name": "Ada" }),
+        )
+        .await;
+        Item::insert_forward_revision(
+            &app.db,
+            id,
+            Uuid::nil(),
+            "fc draft",
+            &json!({ "code": "toolong", "rank": 2, "name": "Ada" }),
+            None,
+            "draft",
+        )
+        .await
+        .unwrap();
+        items.invalidate(id);
+
+        let title = format!("fc draft retitled {}", Uuid::now_v7().simple());
+        items
+            .update_moderated(id, edit(Some(&title), None), Some("draft"), &admin())
+            .await
+            .expect("a title-only draft save keeps the draft's value")
+            .expect("the item is there");
+        let (latest_title, fields): (String, Value) = sqlx::query_as(
+            "SELECT title, fields FROM item_revision WHERE item_id = $1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(latest_title, title);
+        assert_eq!(fields["code"], json!("toolong"), "{fields}");
+        assert_eq!(
+            stored_fields(app, id).await["code"],
+            json!("ok"),
+            "the published revision stays"
+        );
+
+        let err = items
+            .update_moderated(
+                id,
+                edit(
+                    None,
+                    Some(json!({ "code": "toolonger", "rank": 2, "name": "Ada" })),
+                ),
+                Some("draft"),
+                &admin(),
+            )
+            .await
+            .expect_err("changing the draft's value is judged");
+        let invalid = err
+            .downcast_ref::<InvalidFieldValues>()
+            .unwrap_or_else(|| panic!("refused as invalid field values: {err:#}"));
+        assert_eq!(invalid.0.len(), 1, "{invalid:?}");
+        assert_eq!(invalid.0[0].message, TOO_LONG);
+        items.invalidate(id);
+    });
+}
+
 // =============================================================================
 // Config import
 // =============================================================================
@@ -680,4 +985,24 @@ async fn config_import_refuses_the_same_value_with_the_same_message() {
         .await
         .expect("a value within the constraints imports");
     assert_eq!(stored(good).await.unwrap()["code"], json!("ok"));
+
+    // An item the database holds is judged as an update: a value stored
+    // before the constraint and imported again unchanged is not refused, a
+    // changed one is.
+    sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+        .bind(good)
+        .bind(json!({ "code": "toolong", "rank": 2, "name": "Ada" }))
+        .execute(pool)
+        .await
+        .unwrap();
+    let dir = set("again", good, "toolong");
+    import_config(&storage, pool, &dir.0, false)
+        .await
+        .expect("the stored value imported unchanged is not judged again");
+    let dir = set("changed", good, "toolonger");
+    let err = import_config(&storage, pool, &dir.0, false)
+        .await
+        .expect_err("a changed value is judged");
+    assert!(format!("{err:#}").contains(TOO_LONG), "{err:#}");
+    assert_eq!(stored(good).await.unwrap()["code"], json!("toolong"));
 }

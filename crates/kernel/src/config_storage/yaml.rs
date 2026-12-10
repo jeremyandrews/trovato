@@ -1288,16 +1288,17 @@ fn validate_item_type_fields(
 /// Put every imported item's field values in their canonical shape
 /// ([`crate::content::field_value::canonicalize_field_values`]: a
 /// Telephone's `e164`, a Link without its empty members), as every other
-/// write path does, then run them through the field value check the item
-/// service runs on every write
-/// ([`crate::content::field_values::check_field_values`]): cardinality, and
-/// that a `CategoryReference` field holds tags of its category. Before the
-/// first write, so a refused value imports nothing, and what is written is
-/// what passed.
+/// write path does, then run them through the judgement every item write
+/// gets ([`crate::content::item_checks::check_values`]): constraints, shape,
+/// cardinality, and that a `CategoryReference` field holds tags of its
+/// category. Before the first write, so a refused value imports nothing, and
+/// what is written is what passed. An item the database already holds is
+/// judged as an update: a value it keeps as stored is not judged again.
 ///
 /// A type and a tag count when they are in the set or already in the
 /// database; the set wins, as it is what the import is about to write. One
-/// query for the types the set does not carry and one for the tags.
+/// query for the types the set does not carry, one for the tags and one for
+/// the stored items.
 async fn validate_item_field_values(
     pool: &PgPool,
     parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
@@ -1428,14 +1429,40 @@ async fn validate_item_field_values(
         }
     }
 
+    // An item the target already holds is an update: a value it keeps as
+    // stored is not judged again, as on every other write path.
+    let ids: Vec<Uuid> = items.iter().map(|(_, item)| item.id).collect();
+    let stored: HashMap<Uuid, serde_json::Value> =
+        match sqlx::query_as::<_, (Uuid, serde_json::Value)>(
+            "SELECT id, fields FROM item WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: items[0].0.filename.clone(),
+                    error: format!("failed to read the stored items the set updates: {e:#}"),
+                });
+                return;
+            }
+        };
+
     for (pe, item) in items {
         let Some(defs) = definitions.get(&item.item_type) else {
             continue;
         };
         // The one judgement every item write runs: constraints, then shape,
         // cardinality and categories.
-        let errors =
-            crate::content::item_checks::check_values(&item.fields, defs, None, &categories, kinds);
+        let errors = crate::content::item_checks::check_values(
+            &item.fields,
+            defs,
+            stored.get(&item.id),
+            &categories,
+            kinds,
+        );
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),

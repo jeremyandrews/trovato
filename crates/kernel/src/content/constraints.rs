@@ -26,7 +26,8 @@
 //! before that check is judged without the unusable constraint, with a
 //! warning, never refused for it.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::NaiveDate;
@@ -90,6 +91,7 @@ pub fn max_length_message(label: &str, max: usize) -> String {
 /// The message for a value below `bound`.
 pub fn min_message(label: &str, bound: &Bound) -> String {
     match bound {
+        Bound::Integer(n) => format!("{label} must be at least {n}."),
         Bound::Number(n) => format!("{label} must be at least {}.", number_text(*n)),
         Bound::Date(d) => format!("{label} must be on or after {d}."),
     }
@@ -98,6 +100,7 @@ pub fn min_message(label: &str, bound: &Bound) -> String {
 /// The message for a value above `bound`.
 pub fn max_message(label: &str, bound: &Bound) -> String {
     match bound {
+        Bound::Integer(n) => format!("{label} must be at most {n}."),
         Bound::Number(n) => format!("{label} must be at most {}.", number_text(*n)),
         Bound::Date(d) => format!("{label} must be on or before {d}."),
     }
@@ -133,21 +136,34 @@ fn number_text(n: f64) -> String {
 /// An inclusive `min` or `max`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Bound {
-    /// A number, for `Integer` and `Float`.
+    /// A whole number, for `Integer`: compared exactly, at any magnitude.
+    Integer(i64),
+    /// A number, for `Float`.
     Number(f64),
     /// A calendar date, for `Date`.
     Date(NaiveDate),
 }
 
-/// A field's usable constraints, read from its definition.
+/// A field's usable constraints, read from its definition; the allowed
+/// values are borrowed from it.
 #[derive(Debug, Default)]
-struct Constraints {
+struct Constraints<'a> {
     min_length: Option<usize>,
     max_length: Option<usize>,
     min: Option<Bound>,
     max: Option<Bound>,
     pattern: Option<Arc<Regex>>,
-    allowed_values: Option<Vec<Value>>,
+    allowed_values: Option<&'a [Value]>,
+}
+
+impl Constraints<'_> {
+    /// Whether any constraint reads a value's text.
+    fn reads_text(&self) -> bool {
+        self.min_length.is_some()
+            || self.max_length.is_some()
+            || self.pattern.is_some()
+            || self.allowed_values.is_some()
+    }
 }
 
 /// Which constraints a field type takes.
@@ -191,12 +207,13 @@ fn read_bound(field_type: &FieldType, value: &Value) -> Result<Bound, String> {
     match field_type {
         FieldType::Date => value
             .as_str()
-            .and_then(date_of_text)
+            .filter(|text| text.len() == 10)
+            .and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok())
             .map(Bound::Date)
             .ok_or_else(|| "must be a date, YYYY-MM-DD".to_string()),
         FieldType::Integer => value
             .as_i64()
-            .map(|n| Bound::Number(n as f64))
+            .map(Bound::Integer)
             .ok_or_else(|| "must be a whole number".to_string()),
         _ => value
             .as_f64()
@@ -212,8 +229,11 @@ fn date_of_text(text: &str) -> Option<NaiveDate> {
 }
 
 /// Compiled patterns, shared by the whole process and keyed by the pattern
-/// as written; cleared whole when it reaches [`PATTERN_CACHE_LIMIT`].
-static PATTERNS: LazyLock<Mutex<HashMap<String, Arc<Regex>>>> =
+/// as written, with the refusal of one that does not compile, so a stored
+/// unusable pattern is not compiled again on every write; cleared whole when
+/// it reaches [`PATTERN_CACHE_LIMIT`].
+type CompiledPattern = Result<Arc<Regex>, String>;
+static PATTERNS: LazyLock<Mutex<HashMap<String, CompiledPattern>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// How many compiled patterns [`PATTERNS`] holds at most.
@@ -232,26 +252,27 @@ fn compiled(pattern: &str) -> Result<Arc<Regex>, String> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(pattern)
     {
-        return Ok(Arc::clone(hit));
+        return hit.clone();
     }
-    let regex = regex::RegexBuilder::new(&format!("^(?:{pattern})$"))
+    // Compiled outside the lock: two writers missing at once may both
+    // compile, and the first one stored is kept.
+    let compiled = regex::RegexBuilder::new(&format!("^(?:{pattern})$"))
         .size_limit(1 << 20)
         .build()
         .map(Arc::new)
-        .map_err(|e| format!("does not compile: {e}"))?;
+        .map_err(|e| format!("does not compile: {e}"));
     let mut cache = PATTERNS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= PATTERN_CACHE_LIMIT {
+    if cache.len() >= PATTERN_CACHE_LIMIT && !cache.contains_key(pattern) {
         cache.clear();
     }
-    cache.insert(pattern.to_string(), Arc::clone(&regex));
-    Ok(regex)
+    cache.entry(pattern.to_string()).or_insert(compiled).clone()
 }
 
 /// Read `field`'s constraints: the usable ones, and a description of each
 /// unusable one.
-fn read(field: &FieldDefinition) -> (Constraints, Vec<String>) {
+fn read(field: &FieldDefinition) -> (Constraints<'_>, Vec<String>) {
     let mut constraints = Constraints::default();
     let mut problems = Vec::new();
     if let FieldType::Text {
@@ -269,9 +290,6 @@ fn read(field: &FieldDefinition) -> (Constraints, Vec<String>) {
     };
     let t = &field.field_type;
     for (key, value) in declared {
-        if value.is_null() {
-            continue;
-        }
         let applies = match key.as_str() {
             "min_length" | "max_length" => takes_length(t),
             "min" | "max" => takes_bounds(t),
@@ -282,6 +300,9 @@ fn read(field: &FieldDefinition) -> (Constraints, Vec<String>) {
                 continue;
             }
         };
+        if value.is_null() {
+            continue;
+        }
         if !applies {
             problems.push(format!("'{key}' does not apply to this field type"));
             continue;
@@ -297,8 +318,18 @@ fn read(field: &FieldDefinition) -> (Constraints, Vec<String>) {
                 .and_then(compiled)
                 .map(|r| constraints.pattern = Some(r)),
             _ => match value.as_array() {
+                Some(list)
+                    if matches!(t, FieldType::Integer)
+                        && list.iter().all(|v| integer_of(v).is_some()) =>
+                {
+                    constraints.allowed_values = Some(list.as_slice());
+                    Ok(())
+                }
+                Some(_) if matches!(t, FieldType::Integer) => {
+                    Err("must be a list of whole numbers".to_string())
+                }
                 Some(list) if list.iter().all(|v| v.is_string() || v.is_i64()) => {
-                    constraints.allowed_values = Some(list.clone());
+                    constraints.allowed_values = Some(list.as_slice());
                     Ok(())
                 }
                 _ => Err("must be a list of values".to_string()),
@@ -316,6 +347,7 @@ fn read(field: &FieldDefinition) -> (Constraints, Vec<String>) {
         constraints.max_length = None;
     }
     let inverted = match (&constraints.min, &constraints.max) {
+        (Some(Bound::Integer(a)), Some(Bound::Integer(b))) => a > b,
         (Some(Bound::Number(a)), Some(Bound::Number(b))) => a > b,
         (Some(Bound::Date(a)), Some(Bound::Date(b))) => a > b,
         _ => false,
@@ -341,18 +373,19 @@ pub fn definition_problem(field: &FieldDefinition) -> Option<String> {
 }
 
 /// Whether `value` holds nothing: null, blank text, an empty list, a
-/// `{"value": …}` wrapper (a `TextLong`, a `Telephone`) around nothing, a
-/// `Link` without a URI.
+/// `Link` without a URI, a `{"value": …}` wrapper (a `TextLong`, a
+/// `Telephone`) around nothing. A Link is judged by its `uri` alone, whatever
+/// other members it carries.
 pub fn is_empty(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => true,
         Some(Value::String(s)) => s.trim().is_empty(),
         Some(Value::Array(values)) => values.iter().all(|v| is_empty(Some(v))),
         Some(Value::Object(obj)) => {
-            if let Some(inner) = obj.get("value") {
-                is_empty(Some(inner))
-            } else if let Some(uri) = obj.get("uri") {
+            if let Some(uri) = obj.get("uri") {
                 is_empty(Some(uri))
+            } else if let Some(inner) = obj.get("value") {
+                is_empty(Some(inner))
             } else {
                 obj.is_empty()
             }
@@ -361,19 +394,35 @@ pub fn is_empty(value: Option<&Value>) -> bool {
     }
 }
 
-/// The text a length or pattern judges in one value of `field_type`: the
-/// text without markup of a `TextLong`, the URI of a `Link`, the entered
-/// number of a `Telephone`; `None` when the value holds no text.
-fn text_of(field_type: &FieldType, value: &Value) -> Option<String> {
+/// The text a length, pattern or allowed value judges in one value of
+/// `field_type`: the text without markup of a `TextLong`, the URI of a
+/// `Link`, the entered number of a `Telephone`, a number as it is written
+/// (the text a `Text` field shows for one); `None` when the value holds no
+/// text. Borrowed unless markup had to be removed or a number written out.
+fn text_of<'v>(field_type: &FieldType, value: &'v Value) -> Option<Cow<'v, str>> {
     let inner = match field_type {
         FieldType::Link => value.get("uri").unwrap_or(value),
         _ => value.get("value").unwrap_or(value),
     };
-    let text = inner.as_str()?;
-    Some(match field_type {
-        FieldType::TextLong => crate::content::page_meta::text_of(text),
-        _ => text.to_string(),
-    })
+    match inner {
+        Value::String(text) => Some(match field_type {
+            FieldType::TextLong => Cow::Owned(crate::content::page_meta::text_of(text)),
+            _ => Cow::Borrowed(text.as_str()),
+        }),
+        Value::Number(n) => Some(Cow::Owned(n.to_string())),
+        _ => None,
+    }
+}
+
+/// The whole number one value (or one allowed value) of an `Integer` field
+/// holds: a number without a fraction, or one written as text.
+fn integer_of(value: &Value) -> Option<i64> {
+    let inner = value.get("value").unwrap_or(value);
+    match inner {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 /// The number one value of a number field holds: a number, or a number
@@ -405,26 +454,32 @@ fn date_of(value: &Value) -> Option<NaiveDate> {
 /// check's to refuse).
 fn compare(value: &Value, bound: &Bound) -> Option<std::cmp::Ordering> {
     match bound {
+        // Exact for a whole number; a value with a fraction is compared as a
+        // number (its shape is another check's to refuse).
+        Bound::Integer(b) => match integer_of(value) {
+            Some(n) => Some(n.cmp(b)),
+            None => number_of(value)?.partial_cmp(&(*b as f64)),
+        },
         Bound::Number(b) => number_of(value)?.partial_cmp(b),
         Bound::Date(b) => Some(date_of(value)?.cmp(b)),
     }
 }
 
-/// Whether `value` is one of `allowed`, for a `Text` (the text) or `Integer`
-/// (the number) field.
-fn is_allowed(field_type: &FieldType, value: &Value, allowed: &[Value]) -> Option<bool> {
+/// Whether `value` is one of `allowed`, for a `Text` (its `text`) or
+/// `Integer` (the number) field.
+fn is_allowed(
+    field_type: &FieldType,
+    value: &Value,
+    text: Option<&str>,
+    allowed: &[Value],
+) -> Option<bool> {
     match field_type {
         FieldType::Integer => {
-            let n = number_of(value)?;
-            Some(allowed.iter().any(|a| match a {
-                Value::Number(a) => a.as_f64() == Some(n),
-                Value::String(a) => a.trim().parse::<f64>().ok() == Some(n),
-                _ => false,
-            }))
+            let n = integer_of(value)?;
+            Some(allowed.iter().any(|a| integer_of(a) == Some(n)))
         }
         _ => {
-            let text = text_of(field_type, value)?;
-            let text = text.trim();
+            let text = text?.trim();
             Some(allowed.iter().any(|a| match a {
                 Value::String(a) => a == text,
                 Value::Number(a) => a.to_string() == text,
@@ -482,18 +537,21 @@ pub fn check(
     let label = &field.label;
     let t = &field.field_type;
     let mut errors: Vec<FieldValueError> = Vec::new();
+    let mut seen: HashSet<(&'static str, String)> = HashSet::new();
     let mut refuse = |code: &'static str, message: String| {
-        let error = FieldValueError::coded(name, code, message);
-        if !errors.contains(&error) {
-            errors.push(error);
+        if seen.insert((code, message.clone())) {
+            errors.push(FieldValueError::coded(name, code, message));
         }
     };
+    let reads_text = constraints.reads_text();
     for v in form_values(value) {
         if is_empty(Some(v)) {
             continue;
         }
+        // The text is read once per value, and only when a constraint reads it.
+        let text = if reads_text { text_of(t, v) } else { None };
         if takes_length(t)
-            && let Some(text) = text_of(t, v)
+            && let Some(text) = &text
         {
             let count = text.trim().chars().count();
             if let Some(min) = constraints.min_length.filter(|min| count < *min) {
@@ -514,13 +572,13 @@ pub fn check(
             refuse(MAX, max_message(label, max));
         }
         if let Some(pattern) = &constraints.pattern
-            && let Some(text) = text_of(t, v)
+            && let Some(text) = &text
             && !pattern.is_match(text.trim())
         {
             refuse(PATTERN, pattern_message(label));
         }
-        if let Some(allowed) = &constraints.allowed_values
-            && is_allowed(t, v, allowed) == Some(false)
+        if let Some(allowed) = constraints.allowed_values
+            && is_allowed(t, v, text.as_deref(), allowed) == Some(false)
         {
             refuse(ALLOWED_VALUES, allowed_values_message(label, &shown(v)));
         }
@@ -850,5 +908,76 @@ mod tests {
         let first = compiled(&pattern).unwrap();
         let second = compiled(&pattern).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn integer_bounds_and_allowed_values_are_exact_at_any_magnitude() {
+        let top = 9_007_199_254_740_992_i64; // 2^53: the next integer has no f64 of its own
+        let f = field(FieldType::Integer, json!({ "max": top }));
+        assert!(codes(&f, json!(top)).is_empty());
+        assert_eq!(codes(&f, json!(top + 1)), vec![MAX]);
+        let one = field(FieldType::Integer, json!({ "allowed_values": [top] }));
+        assert_eq!(codes(&one, json!(top + 1)), vec![ALLOWED_VALUES]);
+        let inverted = field(FieldType::Integer, json!({ "min": top + 1, "max": top }));
+        assert!(definition_problem(&inverted).is_some());
+    }
+
+    #[test]
+    fn a_number_in_a_text_field_is_judged_as_its_text() {
+        let f = text(json!({ "pattern": "[a-z]+", "max_length": 3 }));
+        assert_eq!(codes(&f, json!(42)), vec![PATTERN]);
+        assert_eq!(codes(&f, json!(12345)), vec![MAX_LENGTH, PATTERN]);
+        let size = text(json!({ "allowed_values": ["7"] }));
+        assert!(codes(&size, json!(7)).is_empty());
+    }
+
+    #[test]
+    fn a_link_is_judged_by_its_uri_whatever_else_it_carries() {
+        let link = field(FieldType::Link, json!({ "max_length": 10 }));
+        assert_eq!(
+            codes(
+                &link,
+                json!({ "uri": "https://example.org/long", "value": "" })
+            ),
+            vec![MAX_LENGTH]
+        );
+        let mut required = field(FieldType::Link, json!({}));
+        required.required = true;
+        assert_eq!(
+            codes(&required, json!({ "uri": "", "value": "x" })),
+            vec![REQUIRED]
+        );
+    }
+
+    #[test]
+    fn a_date_bound_is_a_whole_date() {
+        for bound in ["2026-01-01garbage", "2026-01-01T00:00:00Z", "2026-1-1"] {
+            let f = field(FieldType::Date, json!({ "min": bound }));
+            assert!(definition_problem(&f).is_some(), "{bound}");
+        }
+        assert!(
+            definition_problem(&field(FieldType::Date, json!({ "min": "2026-01-01" }))).is_none()
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused_even_when_null_and_integer_lists_hold_integers() {
+        assert!(definition_problem(&text(json!({ "unique": null }))).is_some());
+        assert!(definition_problem(&text(json!({ "max_length": null }))).is_none());
+        let words = field(
+            FieldType::Integer,
+            json!({ "allowed_values": ["one", "two"] }),
+        );
+        assert!(definition_problem(&words).is_some());
+        let numbers = field(FieldType::Integer, json!({ "allowed_values": [1, "2"] }));
+        assert!(definition_problem(&numbers).is_none());
+        assert!(codes(&numbers, json!(2)).is_empty());
+    }
+
+    #[test]
+    fn a_pattern_that_does_not_compile_is_remembered() {
+        let pattern = format!("(unclosed-{}", uuid::Uuid::now_v7().simple());
+        let first = compiled(&pattern).unwrap_err();
+        assert_eq!(compiled(&pattern).unwrap_err(), first);
     }
 }

@@ -153,7 +153,7 @@ type is the default `max_length`.
 | `required` | every field type | a value is present and not empty (an empty string, an empty array, or a `TextLong` whose `value` is blank is empty) |
 | `min_length`, `max_length` | `Text`, `TextLong` (the text, not the markup), `Email`, `Link` (the URI), `Telephone` | Unicode scalar count, after trimming |
 | `min`, `max` | `Integer`, `Float`, `Date` (an ISO date or date time, compared as dates; the bounds are `YYYY-MM-DD`) | inclusive bounds |
-| `pattern` | `Text`, `Email`, `Telephone`, `Link` | a `regex` crate expression, anchored to the whole value, at most 1 KB, compiled once per process |
+| `pattern` | `Text`, `Email`, `Telephone`, `Link` | a `regex` crate expression, anchored to the whole value, at most 1 KB; compiled expressions, and the refusal of one that does not compile, are kept in a bounded process-wide cache |
 | `allowed_values` | `Text`, `Integer` | the value is one of a list; a `List` field keeps its own `settings.allowed_values` |
 
 A field holding several values has each judged; an empty value is judged by

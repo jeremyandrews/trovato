@@ -1224,8 +1224,12 @@ impl ItemService {
         // check every write runs, then the files the item will reference: any
         // it may not attach refuse the write, and the rest are indexed and
         // promoted in the item's own transaction.
+        //
+        // An item created without `fields` is stored with none, so it is
+        // judged as an empty map: a required field refuses it.
+        let fields = input.fields.get_or_insert_with(|| serde_json::json!({}));
         let (refs, _) = self
-            .checked_file_references(&input.item_type, input.fields.as_mut(), None)
+            .checked_file_references(&input.item_type, Some(fields), None)
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -2271,6 +2275,11 @@ impl ItemService {
         // presave tap. A denied field the submission left out is copied back
         // here, so a partial `fields` object cannot erase it.
         let mut draft_fields = None;
+        // What the fill below took from the latest revision, as read before
+        // the save's transaction: a stage or forward save that still carries
+        // it unchanged builds on the revision read under the row lock instead.
+        let mut filled_title = None;
+        let mut filled_fields = None;
         let mut moderated_state = None;
         let mut forward = false;
         if self.is_moderated(&existing.item_type).await {
@@ -2299,8 +2308,14 @@ impl ItemService {
                 .as_ref()
                 .filter(|r| Some(r.id) != existing.current_revision_id)
             {
-                input.title.get_or_insert_with(|| latest.title.clone());
-                input.fields.get_or_insert_with(|| latest.fields.clone());
+                if input.title.is_none() {
+                    input.title = Some(latest.title.clone());
+                    filled_title = Some(latest.title.clone());
+                }
+                if input.fields.is_none() {
+                    input.fields = Some(latest.fields.clone());
+                    filled_fields = Some(latest.fields.clone());
+                }
                 draft_fields = Some(latest.fields.clone());
             }
             forward = to == moderation::DRAFT && existing.is_published();
@@ -2398,14 +2413,18 @@ impl ItemService {
         // Each save below locks the item row first and judges the fields
         // again against what it reads there (`locked`): the copy `existing`
         // came from can be stale.
+        //
+        // A forward save continues the draft ahead of the published revision,
+        // so a field it leaves as the draft has it is the one not judged again.
+        let stored = if forward {
+            prior_fields
+        } else {
+            &existing.fields
+        };
         let (refs, locked) = match input.fields.as_mut() {
             Some(fields) => {
                 let (refs, locked) = self
-                    .checked_file_references(
-                        &existing.item_type,
-                        Some(fields),
-                        Some(&existing.fields),
-                    )
+                    .checked_file_references(&existing.item_type, Some(fields), Some(stored))
                     .await?;
                 self.authorize_new_file_references(Some(id), &refs, user)
                     .await?;
@@ -2413,6 +2432,17 @@ impl ItemService {
             }
             None => (None, None),
         };
+
+        // A stage or forward save given back only what the fill read leaves
+        // those to the revision it reads under the row lock, which may be newer.
+        if in_stage.is_some() || forward {
+            if input.title.is_some() && input.title == filled_title {
+                input.title = None;
+            }
+            if input.fields.is_some() && input.fields == filled_fields {
+                input.fields = None;
+            }
+        }
 
         if let Some(stage) = in_stage {
             let status = input.status.unwrap_or(existing.status);
@@ -2423,7 +2453,7 @@ impl ItemService {
                 user.id,
                 input.title.as_deref(),
                 status,
-                input.fields.as_ref(),
+                input.fields,
                 input.log.as_deref(),
                 moderated_state,
                 base,
@@ -2451,12 +2481,12 @@ impl ItemService {
         // the published revision; the taps that announce a change to the item
         // do not fire, because visitors see none.
         if forward {
-            let (revision_id, _, _) = Item::insert_forward_revision_checked(
+            let revision_id = Item::insert_forward_revision_checked(
                 &self.inner.pool,
                 id,
                 user.id,
                 input.title.as_deref(),
-                input.fields.as_ref(),
+                input.fields,
                 input.log.as_deref(),
                 moderation::DRAFT,
                 locked.as_ref(),

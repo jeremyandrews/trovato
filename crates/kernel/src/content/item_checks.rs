@@ -162,25 +162,22 @@ impl LockedCheck {
                 .into_iter()
                 .filter(|id| !self.categories.contains_key(id))
                 .collect();
-        let errors = if missing.is_empty() {
-            check_values(
-                fields,
-                &self.definitions,
-                Some(locked),
-                &self.categories,
-                &self.kinds,
-            )
+        let fetched;
+        let categories = if missing.is_empty() {
+            &self.categories
         } else {
-            let mut categories = self.categories.clone();
-            categories.extend(field_values::tag_categories(conn, &missing).await?);
-            check_values(
-                fields,
-                &self.definitions,
-                Some(locked),
-                &categories,
-                &self.kinds,
-            )
+            let mut all = self.categories.clone();
+            all.extend(field_values::tag_categories(conn, &missing).await?);
+            fetched = all;
+            &fetched
         };
+        let errors = check_values(
+            fields,
+            &self.definitions,
+            Some(locked),
+            categories,
+            &self.kinds,
+        );
         if errors.is_empty() {
             Ok(())
         } else {

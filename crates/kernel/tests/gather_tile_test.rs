@@ -73,7 +73,7 @@ async fn published(
                 promote: Some(0),
                 sticky: Some(0),
                 fields: Some(if item_type == "conference" {
-                    with_conference_dates(fields)
+                    common::with_conference_dates(fields)
                 } else {
                     fields
                 }),
@@ -1008,17 +1008,4 @@ fn the_tile_form_refuses_an_invalid_item_type() {
             "an invalid item type saved nothing"
         );
     });
-}
-
-/// `fields` with the conference type's required dates added when it lacks
-/// them: the type marks `field_start_date` and `field_end_date` required, and
-/// every write judges that (this file is not about required fields).
-fn with_conference_dates(mut fields: serde_json::Value) -> serde_json::Value {
-    if let Some(map) = fields.as_object_mut() {
-        map.entry("field_start_date")
-            .or_insert_with(|| serde_json::json!("2026-05-01"));
-        map.entry("field_end_date")
-            .or_insert_with(|| serde_json::json!("2026-05-02"));
-    }
-    fields
 }
