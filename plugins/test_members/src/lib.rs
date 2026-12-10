@@ -65,7 +65,9 @@ pub fn tap_tools() -> Vec<ToolDeclaration> {
             "body": {"type": "string"},
             "body_len": {"type": "integer", "minimum": 0}
         })))
-        .output_schema(object(serde_json::json!({"sent": {"type": "boolean"}, "code": any}))),
+        .output_schema(object(
+            serde_json::json!({"sent": {"type": "boolean"}, "code": any}),
+        )),
         // Mail one address (B483).
         ToolDeclaration::write(
             MAIL_ADDRESS,
@@ -78,7 +80,9 @@ pub fn tap_tools() -> Vec<ToolDeclaration> {
             "subject": {"type": "string"},
             "body": {"type": "string"}
         })))
-        .output_schema(object(serde_json::json!({"sent": {"type": "boolean"}, "code": any}))),
+        .output_schema(object(
+            serde_json::json!({"sent": {"type": "boolean"}, "code": any}),
+        )),
     ]
 }
 
@@ -107,23 +111,32 @@ pub fn tap_tool(request: ToolRequest) -> ToolResponse {
         }
         MAIL_USER => {
             if request.mode == ToolMode::Describe {
-                return ToolResponse::described(format!("Would mail the member {}.", field("user_id")));
+                return ToolResponse::described(format!(
+                    "Would mail the member {}.",
+                    field("user_id")
+                ));
             }
             let body = match request.input["body_len"].as_u64() {
                 Some(len) => "b".repeat(usize::try_from(len).unwrap_or(0)),
                 None => field("body"),
             };
-            ToolResponse::output(match host::mail_send_to_user(&field("user_id"), &field("subject"), &body) {
-                Ok(()) => serde_json::json!({ "sent": true }),
-                Err(code) => serde_json::json!({ "sent": false, "code": code }),
-            })
+            ToolResponse::output(
+                match host::mail_send_to_user(&field("user_id"), &field("subject"), &body) {
+                    Ok(()) => serde_json::json!({ "sent": true }),
+                    Err(code) => serde_json::json!({ "sent": false, "code": code }),
+                },
+            )
         }
         MAIL_ADDRESS => {
             if request.mode == ToolMode::Describe {
                 return ToolResponse::described(format!("Would mail {}.", field("address")));
             }
             ToolResponse::output(
-                match host::mail_send_to_address(&field("address"), &field("subject"), &field("body")) {
+                match host::mail_send_to_address(
+                    &field("address"),
+                    &field("subject"),
+                    &field("body"),
+                ) {
                     Ok(()) => serde_json::json!({ "sent": true }),
                     Err(code) => serde_json::json!({ "sent": false, "code": code }),
                 },

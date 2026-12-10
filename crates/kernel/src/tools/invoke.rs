@@ -155,11 +155,7 @@ impl std::ops::Deref for Found<'_> {
 
 /// The tool called `name`: the registry's first (a plugin cannot take a kernel
 /// name), then a live plugin tool.
-pub(super) fn find<'r>(
-    registry: &'r Registry,
-    state: &AppState,
-    name: &str,
-) -> Option<Found<'r>> {
+pub(super) fn find<'r>(registry: &'r Registry, state: &AppState, name: &str) -> Option<Found<'r>> {
     match registry.get(name) {
         Some(tool) => Some(Found::Kernel(tool)),
         None => state.plugin_tools().get(name).map(Found::Plugin),
@@ -217,9 +213,11 @@ async fn invoke_in_origin(
     );
     let recorded = span.clone();
     let started = Instant::now();
-    let result = run(registry, state, principal, channel, name, &input, mode, &origin)
-        .instrument(span)
-        .await;
+    let result = run(
+        registry, state, principal, channel, name, &input, mode, &origin,
+    )
+    .instrument(span)
+    .await;
     let outcome = match &result {
         Ok(_) => "ok",
         Err((_, error)) => error.kind(),
@@ -357,7 +355,9 @@ async fn run<'r>(
     // 9. Run the handler, or store the proposal.
     if proposes {
         let conversation = match origin {
-            Origin::Conversation(id, scope, scope_id) => Some((*id, scope.clone(), scope_id.clone())),
+            Origin::Conversation(id, scope, scope_id) => {
+                Some((*id, scope.clone(), scope_id.clone()))
+            }
             _ => None,
         };
         return propose(tool.clone(), ctx, input, conversation)

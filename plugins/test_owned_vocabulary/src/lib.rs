@@ -137,14 +137,20 @@ fn manages(club_id: &str, user_id: &str) -> bool {
 fn create_club(request: &ToolRequest) -> ToolResponse {
     let body = &request.input;
     let field = |name: &str| body.get(name).and_then(|v| v.as_str()).unwrap_or_default();
-    let (slug, club_id, vocabulary, label) =
-        (field("slug"), field("id"), field("vocabulary"), field("label"));
+    let (slug, club_id, vocabulary, label) = (
+        field("slug"),
+        field("id"),
+        field("vocabulary"),
+        field("label"),
+    );
     let owner_type = body
         .get("owner_type")
         .and_then(|v| v.as_str())
         .unwrap_or("club");
     if request.mode == ToolMode::Describe {
-        return ToolResponse::described(format!("Would create the club {slug} and its vocabulary {vocabulary}."));
+        return ToolResponse::described(format!(
+            "Would create the club {slug} and its vocabulary {vocabulary}."
+        ));
     }
 
     if let Err(code) = host::execute_raw(

@@ -420,9 +420,7 @@ fn redirect(request: &ApiRequest) -> ApiResponse {
 /// kernel's one invoker.
 #[plugin_tap]
 pub fn tap_tools() -> Vec<ToolDeclaration> {
-    let text_object = |props: serde_json::Value, required: &[&str]| {
-        serde_json::json!({"type": "object", "properties": props, "required": required})
-    };
+    let text_object = |props: serde_json::Value, required: &[&str]| serde_json::json!({"type": "object", "properties": props, "required": required});
     vec![
         ToolDeclaration::write(
             TOOL_WRITE_NOTE,
@@ -583,7 +581,9 @@ fn send_mail(request: &ToolRequest) -> ToolResponse {
     let text = |name: &str| fields[name].as_str().unwrap_or_default().to_string();
     let (subject, body) = (text("subject"), text("body"));
     if request.mode == ToolMode::Describe {
-        return ToolResponse::described(format!("Would send the site contacts a message: {subject}."));
+        return ToolResponse::described(format!(
+            "Would send the site contacts a message: {subject}."
+        ));
     }
     let attachments = if fields["attach"] == true {
         vec![MailAttachment::text("message.txt", body.clone())]
@@ -647,14 +647,22 @@ mod tests {
 
     #[test]
     fn a_write_with_no_slug_is_invalid() {
-        let answer = call(TOOL_WRITE_NOTE, serde_json::json!({"text": "t"}), ToolMode::Execute);
+        let answer = call(
+            TOOL_WRITE_NOTE,
+            serde_json::json!({"text": "t"}),
+            ToolMode::Execute,
+        );
         assert!(!answer.ok);
         assert_eq!(answer.error.unwrap().kind, "invalid_input");
     }
 
     #[test]
     fn an_unknown_tool_is_not_found_not_a_trap() {
-        let answer = call("test_plugin_api_nope", serde_json::json!({}), ToolMode::Execute);
+        let answer = call(
+            "test_plugin_api_nope",
+            serde_json::json!({}),
+            ToolMode::Execute,
+        );
         assert_eq!(answer.error.unwrap().kind, "not_found");
     }
 
@@ -664,7 +672,11 @@ mod tests {
             assert!(declaration.name.starts_with("test_plugin_api_"));
             let answer = call(&declaration.name, serde_json::json!({}), ToolMode::Describe);
             let not_found = answer.error.is_some_and(|e| e.kind == "not_found");
-            assert!(!not_found, "{} is declared but not answered", declaration.name);
+            assert!(
+                !not_found,
+                "{} is declared but not answered",
+                declaration.name
+            );
         }
     }
 
@@ -682,7 +694,6 @@ mod tests {
             String::new,
         );
     }
-
 
     #[test]
     fn the_menu_declares_its_page_routes_with_callbacks() {

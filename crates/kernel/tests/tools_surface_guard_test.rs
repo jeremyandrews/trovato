@@ -263,7 +263,11 @@ fn scan(dir: &std::path::Path, hits: &mut Vec<String>) {
         } else if path.ends_with("tools_surface_guard_test.rs") {
             continue;
         } else if let Ok(text) = std::fs::read_to_string(&path) {
-            for needle in [concat!("tap", "_api"), concat!("tap_assistant", "_tool"), concat!("AssistantTool", "Kind")] {
+            for needle in [
+                concat!("tap", "_api"),
+                concat!("tap_assistant", "_tool"),
+                concat!("AssistantTool", "Kind"),
+            ] {
                 if text.contains(needle) {
                     hits.push(format!("{} mentions {needle}", path.display()));
                 }

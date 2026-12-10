@@ -24,7 +24,9 @@ use trovato_sdk::types::{
     ToolDeclaration, ToolEffect, ToolFailure, ToolMode, ToolRequest, ToolResponse,
 };
 
-use super::definition::{Declared, Description, Effect, RawDescribe, RawExecute, Tool, ToolContext};
+use super::definition::{
+    Declared, Description, Effect, RawDescribe, RawExecute, Tool, ToolContext,
+};
 use super::error::ToolError;
 use super::registry::{is_valid_tool_name, registry};
 use crate::tap::RequestState;
@@ -201,12 +203,7 @@ fn parse(json: &str) -> Result<Vec<Value>, String> {
     }
 }
 
-fn register(
-    inner: &mut Inner,
-    plugin: &str,
-    raw: Value,
-    known_permission: &dyn Fn(&str) -> bool,
-) {
+fn register(inner: &mut Inner, plugin: &str, raw: Value, known_permission: &dyn Fn(&str) -> bool) {
     let shown = raw
         .get("name")
         .and_then(Value::as_str)
@@ -252,7 +249,10 @@ fn register(
         let owner = owner.clone();
         return reject(
             inner,
-            format!("{:?} is already declared by plugin '{owner}'", declaration.name),
+            format!(
+                "{:?} is already declared by plugin '{owner}'",
+                declaration.name
+            ),
         );
     }
     if declaration.effect != ToolEffect::Read && !declaration.describe {
@@ -265,7 +265,10 @@ fn register(
         );
     }
     if declaration.permission.trim().is_empty() {
-        return reject(inner, "a tool must name the permission it needs".to_string());
+        return reject(
+            inner,
+            "a tool must name the permission it needs".to_string(),
+        );
     }
     if !known_permission(&declaration.permission) {
         return reject(
@@ -349,10 +352,7 @@ async fn ask(
     request.channel = ctx.channel.as_str().to_string();
     request.proposal_id = ctx.proposal_id.map(|id| id.to_string());
     let payload = serde_json::to_string(&request).map_err(ToolError::internal)?;
-    let tap_state = RequestState::new(
-        (*ctx.user).clone(),
-        ctx.state.tap_services().clone(),
-    );
+    let tap_state = RequestState::new((*ctx.user).clone(), ctx.state.tap_services().clone());
     let result = ctx
         .state
         .tap_dispatcher()
@@ -360,7 +360,9 @@ async fn ask(
         .await
         .ok_or_else(|| ToolError::internal(format!("tap_tool of {plugin} did not run")))?;
     let answer = decode(&result.output).ok_or_else(|| {
-        ToolError::internal(format!("tap_tool of {plugin} did not answer a ToolResponse"))
+        ToolError::internal(format!(
+            "tap_tool of {plugin} did not answer a ToolResponse"
+        ))
     })?;
     if answer.ok {
         return Ok(answer);

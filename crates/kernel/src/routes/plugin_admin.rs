@@ -109,16 +109,28 @@ fn dropped_declarations(state: &AppState) -> Vec<DroppedDeclaration> {
             reason: r.reason,
         })
         .collect();
-    dropped.extend(state.assistant_scopes().rejections().iter().map(|r| DroppedDeclaration {
-        plugin: r.plugin.clone(),
-        declaration: format!("assistant scope {}", r.scope),
-        reason: r.reason.clone(),
-    }));
-    dropped.extend(state.menu_registry().rejections().iter().map(|r| DroppedDeclaration {
-        plugin: r.plugin.clone(),
-        declaration: format!("route {}", r.path),
-        reason: r.reason.clone(),
-    }));
+    dropped.extend(
+        state
+            .assistant_scopes()
+            .rejections()
+            .iter()
+            .map(|r| DroppedDeclaration {
+                plugin: r.plugin.clone(),
+                declaration: format!("assistant scope {}", r.scope),
+                reason: r.reason.clone(),
+            }),
+    );
+    dropped.extend(
+        state
+            .menu_registry()
+            .rejections()
+            .iter()
+            .map(|r| DroppedDeclaration {
+                plugin: r.plugin.clone(),
+                declaration: format!("route {}", r.path),
+                reason: r.reason.clone(),
+            }),
+    );
     dropped
 }
 

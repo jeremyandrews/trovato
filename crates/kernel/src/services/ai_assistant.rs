@@ -50,7 +50,6 @@ use sqlx::PgPool;
 use tracing::warn;
 use trovato_sdk::types::{AssistantContext, AssistantContextRequest};
 
-
 use crate::assistant::RegisteredScope;
 use crate::models::SiteConfig;
 use crate::models::assistant::{Conversation, TranscriptEntry, now as epoch_now};

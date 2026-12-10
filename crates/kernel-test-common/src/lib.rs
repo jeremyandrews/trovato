@@ -1615,7 +1615,11 @@ pub async fn call_tool(
         .header(header::CONTENT_TYPE, "application/json")
         .header(
             "x-forwarded-for",
-            format!("10.80.{}.{}", Uuid::new_v4().as_u128() % 250, Uuid::new_v4().as_u128() % 250),
+            format!(
+                "10.80.{}.{}",
+                Uuid::new_v4().as_u128() % 250,
+                Uuid::new_v4().as_u128() % 250
+            ),
         )
         .body(Body::from(input.to_string()))
         .expect("a tool request");

@@ -187,7 +187,13 @@ async fn create_club(
 ) -> (StatusCode, serde_json::Value) {
     let mut input = body;
     input["slug"] = serde_json::json!(slug);
-    common::call_tool(app, &creator.token, "test_owned_vocabulary_create_club", input).await
+    common::call_tool(
+        app,
+        &creator.token,
+        "test_owned_vocabulary_create_club",
+        input,
+    )
+    .await
 }
 
 /// A club with one vocabulary, made through the plugin; its slug, id and

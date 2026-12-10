@@ -111,7 +111,9 @@ fn the_invalid_scope_is_dropped_and_the_rejection_names_the_reason() {
             .expect("the drop must be recorded, not silent");
         assert_eq!(rejection.plugin, PLUGIN);
         assert!(
-            rejection.reason.contains("test_assistant_scope_no_such_tool"),
+            rejection
+                .reason
+                .contains("test_assistant_scope_no_such_tool"),
             "the reason must name the offending tool: {}",
             rejection.reason
         );
@@ -1002,7 +1004,11 @@ fn a_write_tool_proposes_and_changes_nothing() {
         set_config(app, base_config()).await;
         clear_widget_color(app).await;
         let recorder = use_provider(app, "open_ai_compatible").await;
-        recorder.push(calls("c1", "test_assistant_scope_set_widget_color", r#"{"color":"teal"}"#));
+        recorder.push(calls(
+            "c1",
+            "test_assistant_scope_set_widget_color",
+            r#"{"color":"teal"}"#,
+        ));
         recorder.push(says("I have proposed setting it to teal."));
 
         let admin = admin_who_may_configure(app, "asst_write").await;
@@ -1056,7 +1062,11 @@ fn applying_a_proposal_is_what_makes_the_change() {
         set_config(app, base_config()).await;
         clear_widget_color(app).await;
         let recorder = use_provider(app, "open_ai_compatible").await;
-        recorder.push(calls("c1", "test_assistant_scope_set_widget_color", r#"{"color":"teal"}"#));
+        recorder.push(calls(
+            "c1",
+            "test_assistant_scope_set_widget_color",
+            r#"{"color":"teal"}"#,
+        ));
         recorder.push(says("Proposed."));
 
         let admin = admin_who_may_configure(app, "asst_apply").await;
@@ -1128,7 +1138,11 @@ fn the_no_javascript_paths_redirect_and_discard_executes_nothing() {
         set_config(app, base_config()).await;
         clear_widget_color(app).await;
         let recorder = use_provider(app, "open_ai_compatible").await;
-        recorder.push(calls("c1", "test_assistant_scope_set_widget_color", r#"{"color":"crimson"}"#));
+        recorder.push(calls(
+            "c1",
+            "test_assistant_scope_set_widget_color",
+            r#"{"color":"crimson"}"#,
+        ));
         recorder.push(says("Proposed."));
 
         let admin = admin_who_may_configure(app, "asst_form").await;
@@ -1185,7 +1199,11 @@ fn somebody_elses_proposal_is_a_404() {
         set_config(app, base_config()).await;
         clear_widget_color(app).await;
         let recorder = use_provider(app, "open_ai_compatible").await;
-        recorder.push(calls("c1", "test_assistant_scope_set_widget_color", r#"{"color":"amber"}"#));
+        recorder.push(calls(
+            "c1",
+            "test_assistant_scope_set_widget_color",
+            r#"{"color":"amber"}"#,
+        ));
         recorder.push(says("Proposed."));
 
         let owner = admin_who_may_configure(app, "asst_owner").await;
@@ -1229,7 +1247,11 @@ fn a_bad_call_becomes_a_failed_result_and_the_loop_carries_on() {
         let recorder = use_provider(app, "open_ai_compatible").await;
         // Three ways to get it wrong, then an answer.
         recorder.push(calls("c1", "no_such_tool", "{}"));
-        recorder.push(calls("c2", "test_assistant_scope_set_widget_color", "{not json"));
+        recorder.push(calls(
+            "c2",
+            "test_assistant_scope_set_widget_color",
+            "{not json",
+        ));
         recorder.push(calls("c3", "test_assistant_scope_fail_loudly", "{}"));
         recorder.push(says("Sorry about that."));
 
@@ -1289,7 +1311,11 @@ fn the_tool_call_limit_stops_the_loop_and_says_so() {
         let recorder = use_provider(app, "open_ai_compatible").await;
         // The model never stops asking.
         for i in 0..6 {
-            recorder.push(calls(&format!("c{i}"), "test_assistant_scope_read_widget", "{}"));
+            recorder.push(calls(
+                &format!("c{i}"),
+                "test_assistant_scope_read_widget",
+                "{}",
+            ));
         }
 
         let admin = app
@@ -1370,7 +1396,11 @@ fn starting_over_closes_the_old_conversation_and_takes_a_fresh_snapshot() {
         set_config(app, base_config()).await;
         clear_widget_color(app).await;
         let recorder = use_provider(app, "open_ai_compatible").await;
-        recorder.push(calls("c1", "test_assistant_scope_set_widget_color", r#"{"color":"olive"}"#));
+        recorder.push(calls(
+            "c1",
+            "test_assistant_scope_set_widget_color",
+            r#"{"color":"olive"}"#,
+        ));
         recorder.push(says("Proposed."));
 
         let admin = admin_who_may_configure(app, "asst_reset").await;
@@ -1678,7 +1708,11 @@ fn the_whole_happy_path_works_in_the_anthropic_shape_too() {
         set_config(app, base_config()).await;
         clear_widget_color(app).await;
         let recorder = use_provider(app, "anthropic").await;
-        recorder.push(anthropic_calls("t1", "test_assistant_scope_read_widget", serde_json::json!({})));
+        recorder.push(anthropic_calls(
+            "t1",
+            "test_assistant_scope_read_widget",
+            serde_json::json!({}),
+        ));
         recorder.push(anthropic_calls(
             "t2",
             "test_assistant_scope_set_widget_color",
@@ -1707,7 +1741,10 @@ fn the_whole_happy_path_works_in_the_anthropic_shape_too() {
         // a tool result answered in the very next user turn.
         let requests = recorder.requests();
         assert!(requests[0]["system"].is_string(), "{:?}", requests[0]);
-        assert_eq!(requests[0]["tools"][0]["name"], "test_assistant_scope_read_widget");
+        assert_eq!(
+            requests[0]["tools"][0]["name"],
+            "test_assistant_scope_read_widget"
+        );
         assert!(requests[0]["tools"][0]["input_schema"].is_object());
 
         let messages = requests[1]["messages"].as_array().unwrap();
@@ -2348,7 +2385,11 @@ fn every_post_returns_a_fresh_token_that_the_next_post_can_use() {
         set_config(app, base_config()).await;
         clear_widget_color(app).await;
         let recorder = use_provider(app, "open_ai_compatible").await;
-        recorder.push(calls("c1", "test_assistant_scope_set_widget_color", r#"{"color":"teal"}"#));
+        recorder.push(calls(
+            "c1",
+            "test_assistant_scope_set_widget_color",
+            r#"{"color":"teal"}"#,
+        ));
         recorder.push(says("Proposed."));
 
         let admin = admin_who_may_configure(app, "asst_freshtoken").await;
@@ -2692,7 +2733,11 @@ async fn propose_color(
     arguments: &str,
 ) -> (Uuid, Uuid) {
     let recorder = use_provider(app, "open_ai_compatible").await;
-    recorder.push(calls("c1", "test_assistant_scope_set_widget_color", arguments));
+    recorder.push(calls(
+        "c1",
+        "test_assistant_scope_set_widget_color",
+        arguments,
+    ));
     recorder.push(says("Proposed."));
     let conversation = open_conversation(app, cookies, widget).await;
     send_message(app, cookies, conversation, "change the colour").await;

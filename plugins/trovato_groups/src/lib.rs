@@ -91,7 +91,9 @@ pub fn tap_admin_nav() -> Vec<AdminNavDefinition> {
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     let admin = |m: &str, p: &str, cb: &str, title: &str| {
-        MenuRoute::route(m, p, cb).title(title).permission(PERM_TYPES)
+        MenuRoute::route(m, p, cb)
+            .title(title)
+            .permission(PERM_TYPES)
     };
     vec![
         MenuRoute::route("GET", "/groups", "directory").title(s::DIRECTORY),

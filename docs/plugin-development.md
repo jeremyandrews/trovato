@@ -566,9 +566,9 @@ fn tap_cron(_input: serde_json::Value) -> Result<(), String> {
 
 ### Tap and route size limit
 
-A tap or a plugin-served route (`tap_api`) may send and receive up to
+A tap or a plugin-served route (`tap_page`) may send and receive up to
 **8 MiB** each way — the input the kernel hands it and the JSON (or, for
-`tap_api`, the body) it returns. Both directions share one ceiling,
+`tap_page`, the body) it returns. Both directions share one ceiling,
 `trovato_sdk::abi::PLUGIN_IO_MAX_BYTES`. Send or return more than that and the
 kernel refuses the call with a documented error rather than truncating it
 silently.
@@ -577,7 +577,7 @@ silently.
 field the kernel's old 64 KB cap already refused to render — and well inside
 the 64 MiB a plugin may use in total for its own code, data and working set in
 one call, so a call that uses the whole ceiling still leaves room to run.
-There is nothing to opt into: every tap and `tap_api` route gets the same
+There is nothing to opt into: every tap and `tap_page` route gets the same
 limit, and a plugin built against the current SDK gets it automatically (see
 `crates/plugin-sdk/src/abi.rs` for plugins built before this limit existed,
 which keep working at the old 64 KB ceiling until rebuilt).
@@ -1925,7 +1925,7 @@ is dropped (logged, not fatal) rather than sending the viewer somewhere else or
 shadowing an existing screen.
 
 For the admin page itself to pick up the kernel's chrome, serve it from a
-`tap_api` route under `/admin` and answer with `ApiResponse::themed(title,
+`tap_page` route under `/admin` and answer with `ApiResponse::themed(title,
 body)`, the same way any themed plugin page does. Gate the route on the same
 permission the link declares:
 
@@ -1933,14 +1933,14 @@ permission the link declares:
 #[plugin_tap]
 fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("GET", "/admin/groups", "groups_admin")
+        MenuRoute::route("GET", "/admin/groups", "groups_admin")
             .title("Groups")
             .permission("administer groups"),
     ]
 }
 
 #[plugin_tap]
-fn tap_api(request: ApiRequest) -> ApiResponse {
+fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "groups_admin" => ApiResponse::themed("Groups", "<p>…manage groups here…</p>"),
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
@@ -1953,7 +1953,7 @@ calls it:
 
 ```toml
 [taps]
-implements = ["tap_perm", "tap_menu", "tap_api", "tap_admin_nav"]
+implements = ["tap_perm", "tap_menu", "tap_page", "tap_admin_nav"]
 ```
 
 A page is an admin page when its path starts with `/admin`
@@ -1963,25 +1963,29 @@ plugin, gets the sidebar; a plugin page elsewhere does not.
 
 ---
 
-### Serving a Request Directly (`tap_api`), and Accepting a File
+### Serving a Request Directly (`tap_page`), and Accepting a File
 
-A `MenuRoute` with `handler_type = "api"` and a `callback` is not a page the
-theme renders — it is a request the kernel dispatches straight to your
-plugin's `tap_api`, with the method, path, query, params, body and caller
-already resolved:
+A `MenuRoute` with `handler_type = "route"` and a `callback` is a **page for a
+browser** (HTML, a form post, a redirect, a download): the kernel dispatches the
+request straight to your plugin's `tap_page`, with the method, path, query,
+params, body and caller already resolved. It is not how a plugin exposes an
+operation to a machine: that is a tool, declared in `tap_tools` (see
+[Exposing an operation as a tool](#exposing-an-operation-as-a-tool)). A route
+declared with `handler_type = "api"` is dropped at startup, with the reason
+shown on `/admin/plugins`.
 
 ```rust
 #[plugin_tap]
 fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("POST", "/my-plugin/upload", "upload_logo")
+        MenuRoute::route("POST", "/my-plugin/upload", "upload_logo")
             .title("Upload a logo")
             .permission("create my_article content"),
     ]
 }
 
 #[plugin_tap]
-fn tap_api(request: ApiRequest) -> ApiResponse {
+fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "upload_logo" => upload_logo(&request),
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
@@ -2036,7 +2040,7 @@ storage by accepting an upload nobody attaches.
 
 ### Serving a Form
 
-A `tap_api` page that takes input should not write its own `<form>`. Put the
+A `tap_page` page that takes input should not write its own `<form>`. Put the
 form in `ApiResponse::form` and the kernel builds, draws and checks it, the
 same way it does its own forms: `FormService::build` mints the token, runs
 `tap_form_alter` and saves the form's state for this visitor, the site's form
@@ -2121,7 +2125,7 @@ so a plugin built before them is unchanged.
 
 ### Showing a Status Message
 
-A `tap_api` answer can carry status messages for the visitor: "Subscribed.",
+A `tap_page` answer can carry status messages for the visitor: "Subscribed.",
 "Nothing was sent: the list is closed." The kernel shows them once, in the
 theme's `messages` block, where its own "Saved." messages go, on the next page
 it renders for that visitor. A themed answer is that page; an unthemed one (a
@@ -2153,9 +2157,9 @@ plugin built before it is unchanged.
 A route names the request headers it needs, and receives those and no others:
 
 ```rust
-MenuRoute::api("POST", "/shop/webhook", "webhook")
+MenuRoute::route("POST", "/shop/webhook", "webhook")
     .request_headers(["Stripe-Signature"]),
-MenuRoute::api("GET", "/shop/catalogue", "catalogue")
+MenuRoute::route("GET", "/shop/catalogue", "catalogue")
     .request_headers(["Accept-Language"]),
 ```
 
@@ -2220,7 +2224,7 @@ unchanged.
 
 Anything a visitor or an editor typed goes through `render::escape_html`
 (also `trovato_sdk::escape_html`) before it lands in HTML your plugin writes
-itself: the kernel does not sanitize a `tap_api` body or a view tap's string.
+itself: the kernel does not sanitize a `tap_page` body or a view tap's string.
 It replaces `&`, `<`, `>`, `"` and `'`. Added in 0.106.0 (B83b); before it
 each plugin carried its own copy.
 
@@ -2540,24 +2544,144 @@ operator chose.
 
 ---
 
-## Letting an assistant configure your plugin
+## Exposing an operation as a tool
 
-A person can configure your plugin by talking to it. You declare what is
-configurable, describe the thing being configured, and answer the model's tool
-calls; the kernel runs the conversation, and **every change the model wants to
-make becomes a proposal a person has to apply**.
+A plugin exposes an operation to machines in exactly one way: it declares a
+**tool** in the kernel's registry and answers it in one tap. Every tool reaches
+the JSON API (`GET /api/v1/tools`, `POST /api/v1/tools/{name}`), MCP and the AI
+Assistant through the same invoker, with the same input validation, permission
+check, write policy and audit as a kernel tool. Read
+[design/tools.md](design/tools.md) for the whole model.
 
-That last part is the whole design. A write tool is never executed because a
-model asked for it. The kernel calls it in `Describe` mode to find out what it
-would do, records a proposal, and only calls it in `Execute` mode when somebody
-clicks Apply on a card they have read. Your write tool has to honour that: in
-`Describe` mode it must change nothing.
-
-Three taps, all optional, all declared in your manifest:
+Two taps, both listed in `[taps] implements`:
 
 ```toml
 [taps]
-implements = ["tap_assistant_scopes", "tap_assistant_context", "tap_assistant_tool"]
+implements = ["tap_perm", "tap_tools", "tap_tool"]
+```
+
+`tap_tools` runs once at startup, without services, and returns the
+declarations:
+
+```rust
+#[plugin_tap]
+pub fn tap_tools() -> Vec<ToolDeclaration> {
+    vec![
+        ToolDeclaration::read(
+            "shop_list_orders",              // <plugin>_<action>
+            "List orders",
+            "List the caller's orders, newest first.",
+            "view own orders",               // a permission from your tap_perm, or a kernel one
+        )
+        .output_schema(serde_json::json!({
+            "type": "object",
+            "properties": {"orders": {"type": "array"}},
+            "required": ["orders"]
+        })),
+        ToolDeclaration::write(
+            "shop_cancel_order",
+            "Cancel an order",
+            "Cancel one of the caller's orders.",
+            "cancel own orders",
+        )
+        .input_schema(serde_json::json!({
+            "type": "object",
+            "properties": {"order": {"type": "string", "minLength": 1}},
+            "required": ["order"]
+        })),
+    ]
+}
+```
+
+A declaration is dropped, with its reason listed on `/admin/plugins` and the
+site still booting, when the name is not `<plugin>_<action>` (`[a-z][a-z0-9_]*`,
+at most 64 characters, starting with your plugin's own name and an underscore),
+when it clashes with a kernel tool or another plugin's, when a schema is not a
+JSON Schema object that compiles, when the permission is neither a kernel
+permission nor one you declare in `tap_perm`, or when a `write` or `destructive`
+tool does not declare that it answers `describe`.
+
+`tap_tool` answers one call. Only the invoker dispatches it, with services and
+the **caller's real permissions**, after it validated the input against your
+schema and checked the permission:
+
+```rust
+#[plugin_tap]
+pub fn tap_tool(request: ToolRequest) -> ToolResponse {
+    match request.tool.as_str() {
+        "shop_list_orders" => ToolResponse::output(serde_json::json!({"orders": orders_of(&request.user_id)})),
+        "shop_cancel_order" => {
+            let order = request.input["order"].as_str().unwrap_or_default();
+            match request.mode {
+                // Describe changes NOTHING. The summary is what a person reads
+                // before deciding to apply the change.
+                ToolMode::Describe => ToolResponse::described(format!("Cancel order {order}")),
+                ToolMode::Execute => match cancel(order, &request.user_id) {
+                    Ok(()) => ToolResponse::output(serde_json::json!({"cancelled": order})),
+                    Err(_) => ToolResponse::not_found("no such order"),
+                },
+            }
+        }
+        other => ToolResponse::not_found(format!("no such tool: {other}")),
+    }
+}
+```
+
+The request is `{tool, input, mode, user_id, channel, proposal_id}` and the
+answer `{ok, output, summary, error}`. A failure carries a kind: `not_found`,
+`invalid_input`, `forbidden` or `conflict` reach the caller as that error;
+anything else is an internal error whose message goes to the log.
+
+**The write policy is the kernel's, not yours.** A `write` or `destructive`
+call runs only for a person in a browser session or a token holding the `apply`
+grant; from MCP, the Assistant or any AI channel it is stored as a proposal a
+person applies at `/admin/proposals`. Your tool never sees that decision: it
+answers `describe` when the kernel stores the proposal, and `execute` when a
+person applies it, as that person. Because a describe must change nothing, each
+plugin proves it in a test with the SDK's contract helper:
+
+```rust
+#[test]
+fn the_write_tools_describe_without_changing_anything() {
+    assert_tools_describe_without_changing_anything(
+        &__inner_tap_tools(),
+        __inner_tap_tool,
+        |declaration| serde_json::json!({"order": "o-1"}), // a valid input
+        || snapshot_of_what_the_tools_change(),            // compared before and after
+    );
+}
+```
+
+Enabling or disabling a plugin adds or removes its tools from the registry
+without a restart for a plugin the running server loaded at startup; the
+registry's change counter (`PluginTools::change_count`) is what MCP turns into
+`notifications/tools/list_changed`.
+
+Replacing a JSON route: a route that served JSON (`ApiResponse::json`) becomes
+a tool; a route that served a page (`ApiResponse::themed`, a form, a redirect)
+stays a route, served by `tap_page`. The old path of a JSON route may stay only
+as a thin adapter declared through the registry.
+
+---
+
+## Letting an assistant configure your plugin
+
+A person can configure your plugin by talking to it. You declare what is
+configurable and describe the thing being configured; the model's actions are
+**tools** (see above), and **every change the model wants to make becomes a
+proposal a person has to apply**.
+
+That last part is the whole design. A write tool is never executed because a
+model asked for it. The invoker calls it in `describe` mode to find out what it
+would do, records a proposal, and only calls it in `execute` mode when somebody
+clicks Apply on a card they have read. Risk on the card comes from the tool's
+effect: a `destructive` tool is high risk.
+
+Two Assistant taps, both optional, plus the tools your scope names:
+
+```toml
+[taps]
+implements = ["tap_perm", "tap_assistant_scopes", "tap_assistant_context", "tap_tools", "tap_tool"]
 
 [capabilities]
 # `user-api` so a tool can check the caller's permission at the moment of the
@@ -2572,7 +2696,8 @@ from `implements` is silently dead. The whole example below is
 ### 1. Declare what can be configured
 
 `tap_assistant_scopes` runs once at startup, without services. Return a scope per
-configurable thing:
+configurable thing. A scope's `tools` are **names of registered tools**, the
+kernel's own or any plugin's:
 
 ```rust
 #[plugin_tap]
@@ -2587,19 +2712,10 @@ pub fn tap_assistant_scopes() -> Vec<AssistantScope> {
         .description("Configure a test widget")
         .prompt("You configure a test widget.")
         .suggestions(["What colour is the widget?", "Make it teal"])
-        .tool(AssistantTool::read("read_widget", "Read the widget's current colour."))
-        .tool(
-            AssistantTool::write(
-                "set_widget_color",
-                "Set the widget's colour.",
-                AssistantRisk::Normal,
-            )
-            .parameters(serde_json::json!({
-                "type": "object",
-                "required": ["color"],
-                "properties": {"color": {"type": "string"}}
-            })),
-        ),
+        .tools([
+            "test_assistant_scope_read_widget",
+            "test_assistant_scope_set_widget_color",
+        ]),
     ]
 }
 ```
@@ -2611,9 +2727,10 @@ you. `String` takes any opaque string of at most 128 bytes. `None` is a site-wid
 scope with no id.
 
 The registry validates each scope and **drops an invalid one with a warning
-rather than failing startup**: names must match `[a-z0-9_]+`, a scope name must
-be unique across every plugin, `parameters` must be a JSON Schema object with
-`"type": "object"`, and there are caps (32 tools, 6 suggestions, an 8 KiB
+rather than failing startup**: the scope name must match `[a-z0-9_]+` and be
+unique across every plugin, every tool must be registered (so a scope naming a
+tool nobody declared, or one whose plugin dropped it, is dropped with the tool's
+name in the reason), and there are caps (32 tools, 6 suggestions, an 8 KiB
 prompt). Dropped scopes are listed at `/admin/system/ai-assistant`, so check
 there first if a scope does not appear.
 
@@ -2644,54 +2761,16 @@ again to the site's configured cap, at a line boundary, and appends
 
 ### 3. Answer tool calls
 
-`tap_assistant_tool` runs with services and the caller's real permissions. It is
-called for a read tool as soon as the model asks, and for a write tool twice:
-once to describe, once to apply.
+Declare the tools in `tap_tools` and answer them in `tap_tool`, as above. The
+Assistant adds nothing to them: it calls them through the invoker on channel
+`assistant`, a read runs when the model asks, and a write becomes a proposal.
+`plugins/test_assistant_scope` shows a read, a write whose `describe` changes
+nothing, and a read that fails on purpose, because a tool saying no has to reach
+the model as a result rather than ending the turn.
 
-```rust
-#[plugin_tap]
-pub fn tap_assistant_tool(call: AssistantToolCall) -> AssistantToolResult {
-    // The kernel checked the scope's permission before opening the
-    // conversation. Check again here, because this is where the change happens.
-    if !host::current_user_has_permission(PERM) {
-        return AssistantToolResult::failed("You do not have permission to configure the widget.");
-    }
-
-    match call.tool.as_str() {
-        "read_widget" => AssistantToolResult::data(
-            serde_json::json!({"color": current_color()}).to_string(),
-        ),
-        "set_widget_color" => {
-            let color = call.arguments["color"].as_str().unwrap_or_default();
-            match call.mode {
-                // Describe changes NOTHING. The summary is the proposal card.
-                AssistantToolMode::Describe => AssistantToolResult::ok(
-                    format!("Would set the widget colour to {color}."),
-                    format!("Set widget color to {color}"),
-                ),
-                AssistantToolMode::Execute => {
-                    host::variables_set("color", color).ok();
-                    AssistantToolResult::ok(
-                        format!("The widget colour is now {color}."),
-                        format!("Widget color is now {color}"),
-                    )
-                }
-            }
-        }
-        other => AssistantToolResult::failed(format!("no such tool: {other}")),
-    }
-}
-```
-
-`content` is what the model reads; `summary` is the one sentence a person reads
-in the transcript, and a `Describe` **must** set it. The kernel truncates
-`content` to the site's cap and appends `[result truncated]`.
-
-A tool the scope did not declare is never dispatched. Arguments are checked
-against your schema for required keys and declared scalar types before you see
-them; anything deeper is yours to validate. A trap, a timeout or an unreadable
-result becomes `ok: false` with a generic message to the model and the detail in
-the log, so one broken tool does not end a conversation.
+A tool the scope did not name is never invoked. The invoker validates the whole
+input against your schema before you see it, and a refusal reaches the model as
+the tool's result, so one broken tool does not end a conversation.
 
 ### Writing a good scope
 

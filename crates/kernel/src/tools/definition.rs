@@ -319,9 +319,12 @@ impl Tool {
         describe: Option<RawDescribe>,
     ) -> Result<Self, String> {
         let mut input_schema = declared.input_schema;
-        if !input_schema.is_object() || input_schema.get("type").and_then(Value::as_str) != Some("object")
+        if !input_schema.is_object()
+            || input_schema.get("type").and_then(Value::as_str) != Some("object")
         {
-            return Err("input_schema must be a JSON Schema object with \"type\": \"object\"".into());
+            return Err(
+                "input_schema must be a JSON Schema object with \"type\": \"object\"".into(),
+            );
         }
         if !declared.output_schema.is_object() {
             return Err("output_schema must be a JSON Schema object".into());

@@ -464,7 +464,11 @@ fn a_form_shown_again_gets_the_headers_its_page_declares() {
 fn a_route_without_headers_is_served_as_before() {
     common::run_test(async {
         let response = app()
-            .request(Request::get("/tpa/headers/none").body(Body::empty()).unwrap())
+            .request(
+                Request::get("/tpa/headers/none")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let mut names: Vec<&str> = response

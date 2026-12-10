@@ -1088,7 +1088,11 @@ mod tests {
     #[test]
     fn every_registered_route_is_an_api_route_with_a_callback() {
         for entry in __inner_tap_menu() {
-            assert_eq!(entry.handler_type, "route", "{} must be routable", entry.path);
+            assert_eq!(
+                entry.handler_type, "route",
+                "{} must be routable",
+                entry.path
+            );
             assert!(
                 !entry.callback.is_empty(),
                 "{} needs a callback",

@@ -20,9 +20,8 @@ pub mod surface_allowlist;
 pub use definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};
 pub use error::ToolError;
 pub use invoke::{
-    descriptor_of,
-    Invoked, catalog, catalog_in, describe_tool, invoke, invoke_for_conversation, invoke_in,
-    user_context,
+    Invoked, catalog, catalog_in, describe_tool, descriptor_of, invoke, invoke_for_conversation,
+    invoke_in, user_context,
 };
 pub use plugin::{PluginTools, ToolRejection};
 pub use principal::{Channel, Credential, Mode, Principal};

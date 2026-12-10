@@ -162,7 +162,6 @@ fn subject(tag: &str) -> String {
     format!("{tag} {}", Uuid::now_v7().simple())
 }
 
-
 /// Ask the plugin to mail `address`; returns its JSON answer and raw text.
 async fn mail_address(
     app: &TestApp,

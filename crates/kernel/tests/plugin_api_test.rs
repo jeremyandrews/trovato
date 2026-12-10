@@ -305,7 +305,9 @@ fn an_anonymous_caller_is_refused_and_writes_nothing() {
             .request(
                 Request::post("/api/v1/tools/test_plugin_api_write_note")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"slug":"anon-forged","text":"should not land"}"#))
+                    .body(Body::from(
+                        r#"{"slug":"anon-forged","text":"should not land"}"#,
+                    ))
                     .unwrap(),
             )
             .await;
@@ -1017,7 +1019,9 @@ fn a_json_answering_plugin_route_is_unchanged_by_the_theme_seam() {
 
         let response = app
             .request_with_cookies(
-                Request::get("/tpa/headers/none").body(Body::empty()).unwrap(),
+                Request::get("/tpa/headers/none")
+                    .body(Body::empty())
+                    .unwrap(),
                 &cookies,
             )
             .await;

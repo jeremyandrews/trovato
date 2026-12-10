@@ -23,7 +23,6 @@
 
 mod common;
 
-
 use axum::http::StatusCode;
 use common::TestApp;
 use common::smtp_sink::{Envelope, SmtpSink};
@@ -37,7 +36,6 @@ const SITE_CONTACT: &str = "owner@example.test";
 /// The address the site sends *from*, which is a transport identity and not a
 /// contact address — asserted distinct so a bug that confuses the two shows up.
 const SITE_FROM: &str = "no-reply@example.test";
-
 
 /// Serializes the tests that write the site-wide `site_mail` key, the way
 /// `update_banner_test.rs` serializes the ones that write `update_status`. One
@@ -134,7 +132,6 @@ async fn disable_plugin(app: &TestApp) {
         .await
         .ok();
 }
-
 
 /// Call the plugin's mail tool as a signed in member (a tool needs a caller, so
 /// the visitor of the old public route is now a member holding only

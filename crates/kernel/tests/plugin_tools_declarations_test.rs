@@ -98,7 +98,10 @@ fn a_duplicate_a_bad_schema_and_unparsed_output_are_dropped_not_fatal() {
 #[test]
 fn disabling_a_plugin_removes_its_tools_and_counts_the_change() {
     let mut results = declared("widgets", &[declaration("widgets_list", "read", false)]);
-    results.extend(declared("gadgets", &[declaration("gadgets_list", "read", false)]));
+    results.extend(declared(
+        "gadgets",
+        &[declaration("gadgets_list", "read", false)],
+    ));
     let tools = PluginTools::from_tap_results(results);
     assert_eq!(tools.names(), ["gadgets_list", "widgets_list"]);
     let before = tools.change_count();

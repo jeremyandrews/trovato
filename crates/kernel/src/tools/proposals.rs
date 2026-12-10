@@ -607,7 +607,6 @@ pub async fn apply(
         },
     };
 
-
     let (state_now, text) = match &ran {
         Ok(text) => (APPLIED, text.clone()),
         Err(text) => (PROPOSED, text.clone()),

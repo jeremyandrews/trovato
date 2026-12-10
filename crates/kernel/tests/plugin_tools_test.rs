@@ -133,14 +133,22 @@ fn a_plugin_read_tool_runs_through_the_invoker_on_the_json_api() {
         let app = app();
         let (user, _) = writer(app, "pt_reader").await;
         let (_, raw) = token(app, user).await;
-        sqlx::query("INSERT INTO tpa_notes (user_id, slug, text, method) VALUES ($1, 'a', 'hello', 'x')")
-            .bind(user)
-            .execute(&app.db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO tpa_notes (user_id, slug, text, method) VALUES ($1, 'a', 'hello', 'x')",
+        )
+        .bind(user)
+        .execute(&app.db)
+        .await
+        .unwrap();
 
-        let (status, body) =
-            call(app, "POST", &format!("/api/v1/tools/{LIST}"), &raw, Some(json!({}))).await;
+        let (status, body) = call(
+            app,
+            "POST",
+            &format!("/api/v1/tools/{LIST}"),
+            &raw,
+            Some(json!({})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let rows = body["notes"].as_array().expect("notes").clone();
         assert_eq!(rows.len(), 1, "{body}");
@@ -211,8 +219,12 @@ fn a_plugin_write_over_mcp_becomes_a_proposal_that_applies_through_the_review_pa
         let principal = Principal::api_token(user, id);
 
         let admin_name = common::username("pt_admin");
-        app.create_test_admin(&admin_name, "test-password-123", &format!("{admin_name}@example.com"))
-            .await;
+        app.create_test_admin(
+            &admin_name,
+            "test-password-123",
+            &format!("{admin_name}@example.com"),
+        )
+        .await;
         let admin = common::user_id_of(app, &admin_name).await;
         let admin_cookies = app.login(&admin_name, "test-password-123").await;
         token(app, admin).await;
@@ -229,19 +241,29 @@ fn a_plugin_write_over_mcp_becomes_a_proposal_that_applies_through_the_review_pa
         .unwrap()
         .into_value();
         let proposal = proposed["proposal_id"].as_str().expect("a proposal");
-        assert!(proposed["summary"].as_str().unwrap().contains("mcp-note"), "{proposed}");
-        assert_eq!(note_count(app, user, "mcp-note").await, 0, "describe changed nothing");
+        assert!(
+            proposed["summary"].as_str().unwrap().contains("mcp-note"),
+            "{proposed}"
+        );
+        assert_eq!(
+            note_count(app, user, "mcp-note").await,
+            0,
+            "describe changed nothing"
+        );
         assert_eq!(note_count(app, admin, "mcp-note").await, 0);
 
         // A person applies it at the review page.
         let page = app
             .request_with_cookies(
-                Request::get(format!("/admin/proposals/{proposal}")).body(Body::empty()).unwrap(),
+                Request::get(format!("/admin/proposals/{proposal}"))
+                    .body(Body::empty())
+                    .unwrap(),
                 &admin_cookies,
             )
             .await;
         assert_eq!(page.status(), StatusCode::OK);
-        let html = String::from_utf8_lossy(&to_bytes(page.into_body(), 8_000_000).await.unwrap()).to_string();
+        let html = String::from_utf8_lossy(&to_bytes(page.into_body(), 8_000_000).await.unwrap())
+            .to_string();
         let form = common::form_fields(&html, "proposal_apply_form");
         let applied = app
             .request_with_cookies(
@@ -253,11 +275,12 @@ fn a_plugin_write_over_mcp_becomes_a_proposal_that_applies_through_the_review_pa
             )
             .await;
         assert!(applied.status().is_redirection(), "{}", applied.status());
-        let state: String = sqlx::query_scalar("SELECT state FROM tool_proposal WHERE id = $1::uuid")
-            .bind(proposal)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM tool_proposal WHERE id = $1::uuid")
+                .bind(proposal)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert_eq!(state, "applied");
         // The write ran as the person who applied it.
         assert_eq!(note_count(app, admin, "mcp-note").await, 1);
@@ -313,7 +336,10 @@ fn a_plugin_tool_obeys_its_permission_and_its_input_schema() {
             Mode::Execute,
         )
         .await;
-        assert!(matches!(refused, Err(ToolError::InvalidInput { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(ToolError::InvalidInput { .. })),
+            "{refused:?}"
+        );
     });
 }
 
@@ -338,11 +364,21 @@ fn disabling_a_plugin_removes_its_tools_without_a_restart() {
 
         app.state.set_plugin_enabled(PLUGIN, false);
         let (_, body) = call(app, "GET", "/api/v1/tools", &raw, None).await;
-        assert!(!names(&body).iter().any(|n| n.starts_with("test_plugin_api_")));
+        assert!(
+            !names(&body)
+                .iter()
+                .any(|n| n.starts_with("test_plugin_api_"))
+        );
         let (status, _) = call(app, "GET", &format!("/api/v1/tools/{WRITE}"), &raw, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) =
-            call(app, "POST", &format!("/api/v1/tools/{LIST}"), &raw, Some(json!({}))).await;
+        let (status, _) = call(
+            app,
+            "POST",
+            &format!("/api/v1/tools/{LIST}"),
+            &raw,
+            Some(json!({})),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(app.state.plugin_tools().change_count() > before);
 

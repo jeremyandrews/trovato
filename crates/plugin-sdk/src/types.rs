@@ -3381,7 +3381,13 @@ impl ToolDeclaration {
         description: impl Into<String>,
         permission: impl Into<String>,
     ) -> Self {
-        Self::with_effect(ToolEffect::Destructive, name, title, description, permission)
+        Self::with_effect(
+            ToolEffect::Destructive,
+            name,
+            title,
+            description,
+            permission,
+        )
     }
 
     /// Set the input schema.
@@ -3567,10 +3573,7 @@ pub fn assert_tools_describe_without_changing_anything<S, H, O>(
     S: Fn(&ToolDeclaration) -> serde_json::Value,
     O: Fn() -> String,
 {
-    for declaration in declarations
-        .iter()
-        .filter(|d| d.effect != ToolEffect::Read)
-    {
+    for declaration in declarations.iter().filter(|d| d.effect != ToolEffect::Read) {
         assert!(
             declaration.describe,
             "{} is {:?} and must declare that it describes",
@@ -3589,7 +3592,10 @@ pub fn assert_tools_describe_without_changing_anything<S, H, O>(
             declaration.name, answer.error
         );
         assert!(
-            answer.summary.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            answer
+                .summary
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
             "{} answered describe without a summary",
             declaration.name
         );

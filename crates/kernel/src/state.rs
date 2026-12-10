@@ -1026,7 +1026,9 @@ impl AppState {
         // boot.
         let plugin_tools = {
             let tools_state = RequestState::without_services(UserContext::anonymous());
-            let results = tap_dispatcher.dispatch("tap_tools", "{}", tools_state).await;
+            let results = tap_dispatcher
+                .dispatch("tap_tools", "{}", tools_state)
+                .await;
             let declared: std::collections::HashSet<String> = plugin_permissions
                 .permissions()
                 .iter()
@@ -1066,8 +1068,7 @@ impl AppState {
                     .map(|r| (r.plugin_name, r.output))
                     .collect(),
                 &|name| {
-                    crate::tools::registry().get(name).is_some()
-                        || plugin_tools.get(name).is_some()
+                    crate::tools::registry().get(name).is_some() || plugin_tools.get(name).is_some()
                 },
             );
             if !registry.is_empty() {
