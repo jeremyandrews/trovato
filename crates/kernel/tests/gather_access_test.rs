@@ -425,7 +425,7 @@ async fn post_adhoc(
     });
     let response = app
         .request_with_cookies(
-            Request::post("/api/gather/query")
+            Request::post("/api/v1/gather/query")
                 .header("content-type", "application/json")
                 .header("x-forwarded-for", test_ip_for(bucket))
                 .body(Body::from(body.to_string()))
@@ -604,7 +604,7 @@ fn named_gather_seeded_by_sql_cannot_read_users() {
 
         let response = app
             .request(
-                Request::get(format!("/api/query/{query_id}/execute"))
+                Request::get(format!("/api/v1/query/{query_id}/execute"))
                     .header("x-forwarded-for", test_ip_for(&query_id))
                     .body(Body::empty())
                     .unwrap(),
@@ -901,7 +901,7 @@ fn whole_fields_projection_drops_denied_fields() {
 
         let response = app
             .request(
-                Request::get(format!("/api/query/{query_id}/execute"))
+                Request::get(format!("/api/v1/query/{query_id}/execute"))
                     .header("x-forwarded-for", test_ip_for(&query_id))
                     .body(Body::empty())
                     .unwrap(),

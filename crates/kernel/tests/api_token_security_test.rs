@@ -2,7 +2,7 @@
 //! `api_token.created` and `api_token.revoked`: issuing or revoking an API
 //! token, a credential that signs its holder in, writes a security event.
 //!
-//! Before this, neither did. `POST /api/tokens` and `DELETE /api/tokens/{id}`
+//! Before this, neither did. `POST /api/v1/tokens` and `DELETE /api/v1/tokens/{id}`
 //! (what the `/user/tokens` page calls) wrote the token row and nothing else,
 //! and an administrator blocking an account deleted every token it held with
 //! no record of which went. The block's path is covered in
@@ -74,7 +74,7 @@ async fn create(
     name: &str,
 ) -> axum::response::Response {
     app.request_with_cookies(
-        Request::post("/api/tokens")
+        Request::post("/api/v1/tokens")
             .header("content-type", "application/json")
             .header("x-forwarded-for", ip)
             .header("x-csrf-token", csrf)
@@ -89,7 +89,7 @@ async fn create(
 
 async fn revoke(app: &TestApp, cookies: &str, ip: &str, csrf: &str, id: &str) -> StatusCode {
     app.request_with_cookies(
-        Request::delete(format!("/api/tokens/{id}"))
+        Request::delete(format!("/api/v1/tokens/{id}"))
             .header("x-forwarded-for", ip)
             .header("x-csrf-token", csrf)
             .body(Body::empty())

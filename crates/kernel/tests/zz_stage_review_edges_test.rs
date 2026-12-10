@@ -775,7 +775,7 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
                     &pool,
                     user,
                     "b429 edge",
-                    &trovato_kernel::auth_scope::TokenGrant::full(),
+                    &trovato_kernel::auth_scope::TokenGrant::full().apply(true),
                 )
                 .await
                 .expect("mint token");
@@ -838,7 +838,11 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_of(response).await;
-        assert_eq!(body["revisions"][0], seed.live.to_string(), "{body}");
+        assert_eq!(
+            body["details"]["revisions"][0],
+            seed.live.to_string(),
+            "{body}"
+        );
 
         let response = app
             .request(post(
@@ -850,9 +854,9 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
             .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body = json_of(response).await;
-        assert_eq!(body["error"], "stale_review", "{body}");
+        assert_eq!(body["error"], "conflict", "{body}");
         assert_eq!(
-            body["review"]["fingerprint"].as_str().map(str::len),
+            body["detail"]["fingerprint"].as_str().map(str::len),
             Some(64),
             "{body}"
         );
@@ -865,6 +869,70 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
             stage_of(&app.db, "item", seed.live).await,
             Some(LIVE_STAGE_ID)
         );
+    });
+}
+
+/// A discard whose `preview` is not a boolean is refused before anything is
+/// written, for a caller who may discard.
+#[test]
+fn a_discard_with_a_non_boolean_preview_is_refused_and_discards_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        let seed = staged_revision(&app.db, "b419dprev").await;
+        let (user, _) = common::user_holding(app, "b419d_prev", &["publish stages"]).await;
+        let (token, raw) = ApiToken::create(
+            &app.db,
+            user,
+            "b419d preview",
+            &trovato_kernel::auth_scope::TokenGrant::full().apply(true),
+        )
+        .await
+        .expect("mint token");
+        let (pool, id) = (app.db.clone(), token.id);
+        defer_cleanup(move || async move {
+            let _ = ApiToken::delete(&pool, id, user).await;
+        });
+        let response = app
+            .request(
+                Request::post(format!("/api/v1/stages/{}/discard", seed.stage))
+                    .header(header::AUTHORIZATION, format!("Bearer {raw}"))
+                    .header("x-forwarded-for", "10.42.9.3")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "entity": format!("revision:{}", seed.live),
+                            "preview": "true",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            pending_of(&app.db, seed.stage, seed.live).await,
+            Some(seed.revision),
+            "nothing was discarded"
+        );
+    });
+}
+
+/// An anonymous write is turned away as unauthenticated before its body is
+/// read, even when the body is not JSON.
+#[test]
+fn an_anonymous_write_is_refused_before_its_body_is_parsed() {
+    run_test(async {
+        let app = shared_app().await;
+        let response = app
+            .request(
+                Request::post(format!("/api/v1/stages/{}/discard", Uuid::new_v4()))
+                    .header("x-forwarded-for", "10.42.9.4")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not json"))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     });
 }
 

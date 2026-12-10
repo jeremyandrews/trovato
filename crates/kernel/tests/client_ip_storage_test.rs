@@ -311,7 +311,7 @@ async fn visit(app: &TestApp, ip: &str) -> Visit {
 
     let posted = app
         .request_with_cookies(
-            Request::post(format!("/api/item/{item_id}/comments"))
+            Request::post(format!("/api/v1/item/{item_id}/comments"))
                 .header("content-type", "application/json")
                 .header("x-forwarded-for", ip)
                 .header("X-CSRF-Token", &token)

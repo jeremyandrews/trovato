@@ -14,7 +14,7 @@
 //! These drive the real router. Each edit page is fetched and its form is
 //! submitted unchanged, the way a browser submits it (a textarea's newlines as
 //! CRLF, a number or date input's value sanitized, the first option of a select
-//! with none selected); the JSON route gets back exactly what `/api/item/{id}`
+//! with none selected); the JSON route gets back exactly what `/api/v1/item/{id}`
 //! returned. The stored `fields` must be byte for byte what they were, the new
 //! revision must hold the same fields, and the item page and the API must
 //! render the same before and after.
@@ -505,7 +505,7 @@ fn scrub(html: &str) -> String {
 async fn display_layers(app: &TestApp, cookies: &str, id: Uuid) -> (String, Value) {
     let page = scrub(&get(app, cookies, &format!("/item/{id}")).await);
     let mut api: Value =
-        serde_json::from_str(&get(app, cookies, &format!("/api/item/{id}")).await).unwrap();
+        serde_json::from_str(&get(app, cookies, &format!("/api/v1/item/{id}")).await).unwrap();
     api.as_object_mut().unwrap().remove("changed");
     (page, api)
 }
@@ -556,7 +556,7 @@ fn an_unchanged_save_is_a_no_op_for_every_field_type_and_path() {
                             .unwrap()
                             .1;
                         let api: Value = serde_json::from_str(
-                            &get(app, &cookies, &format!("/api/item/{id}")).await,
+                            &get(app, &cookies, &format!("/api/v1/item/{id}")).await,
                         )
                         .unwrap();
                         let body = json!({ "title": api["title"], "fields": api["fields"] });

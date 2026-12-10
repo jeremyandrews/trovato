@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The API token page, `/user/tokens`.
 //!
-//! `/api/tokens` could create, list and revoke tokens, and nothing on the site
+//! `/api/v1/tokens` could create, list and revoke tokens, and nothing on the site
 //! offered it: a person could not issue themselves a key through the interface.
 //! The page lists the user's tokens, creates one through the existing endpoint
 //! with the page's CSRF token (the raw value is shown once, in the browser, and
@@ -180,7 +180,7 @@ fn a_token_is_created_and_revoked_with_the_pages_csrf_token() {
         let csrf = csrf_from(&html);
         let response = app
             .request_with_cookies(
-                Request::post("/api/tokens")
+                Request::post("/api/v1/tokens")
                     .header("content-type", "application/json")
                     .header("x-forwarded-for", &ip)
                     .header("x-csrf-token", &csrf)
@@ -215,7 +215,7 @@ fn a_token_is_created_and_revoked_with_the_pages_csrf_token() {
         let csrf = csrf_from(&html);
         let response = app
             .request_with_cookies(
-                Request::delete(format!("/api/tokens/{id}"))
+                Request::delete(format!("/api/v1/tokens/{id}"))
                     .header("x-forwarded-for", &ip)
                     .header("x-csrf-token", &csrf)
                     .body(Body::empty())

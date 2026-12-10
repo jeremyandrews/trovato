@@ -14,6 +14,7 @@ mod invoke;
 mod principal;
 pub mod proposals;
 mod registry;
+pub mod surface_allowlist;
 
 pub use definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};
 pub use error::ToolError;
