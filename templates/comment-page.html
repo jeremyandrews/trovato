@@ -10,13 +10,13 @@
     <h1>{{ page_title }}</h1>
     <p class="comment-page__item"><a href="{{ item_path }}">{{ t(s="On {title}", title=item_title) }}</a></p>
 
-    {% if comment %}{% set shown = comment %}{% set shown_class = "" %}
+    {% if comment %}{% set shown = comment %}{% set shown_class = "" %}{% set shown_heading = 2 %}
     {% include "elements/comment-single.html" %}
     {% endif %}
 
     {# A preview: the comment being written, as it will read once posted. Saved
        only by the form's own button below. #}
-    {% if preview %}{% set shown = preview %}{% set shown_class = "comment--preview" %}
+    {% if preview %}{% set shown = preview %}{% set shown_class = "comment--preview" %}{% set shown_heading = 3 %}
     <section class="comment-preview" aria-labelledby="comment-preview-heading">
         <h2 id="comment-preview-heading">{{ t(s="Preview comment") }}</h2>
         {% include "elements/comment-single.html" %}

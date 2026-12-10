@@ -1303,33 +1303,50 @@ pub(crate) async fn render_thread(
     let (page, pages, window) = page_window(thread.len(), settings.per_page, requested_page);
     let shown = &thread[window];
 
-    // Author names, one cached lookup per distinct author on this page.
+    // Author names, one cached lookup per distinct author on this page, and
+    // per author of a comment a reply from depth 4 answers ("In reply to").
     // An author's name links to their account page when this viewer may read
     // it (B156): an active account, and `access user profiles`.
     let may_read_profiles = viewer.is_admin()
         || viewer.has_permission(super::user_profile::ACCESS_USER_PROFILES)
         || viewer.has_permission("administer users");
+    let depth_of = |comment: &Comment| if settings.threaded { comment.depth } else { 0 };
+    let authors: std::collections::HashMap<Uuid, Uuid> =
+        thread.iter().map(|c| (c.id, c.author_id)).collect();
+    let answered = |comment: &Comment| {
+        comment
+            .parent_id
+            .filter(|_| depth_of(comment) >= 4)
+            .and_then(|parent| authors.get(&parent).copied())
+    };
     let mut names: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
     let mut linked: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    for comment in shown {
-        if !names.contains_key(&comment.author_id)
-            && let Ok(Some(user)) = state.users().find_by_id(comment.author_id).await
+    let wanted: Vec<Uuid> = shown
+        .iter()
+        .flat_map(|comment| [Some(comment.author_id), answered(comment)])
+        .flatten()
+        .collect();
+    for author in wanted {
+        if !names.contains_key(&author)
+            && let Ok(Some(user)) = state.users().find_by_id(author).await
         {
             if may_read_profiles && user.is_active() && !user.is_anonymous() {
                 linked.insert(user.id);
             }
-            names.insert(comment.author_id, user.shown_name().to_string());
+            names.insert(author, user.shown_name().to_string());
         }
     }
+    let places = thread_places(&shown.iter().map(depth_of).collect::<Vec<_>>());
 
     // Edit and Delete links where the pages behind them would let the viewer
     // in, decided from the permissions already loaded: no query per comment.
     let rendered: Vec<serde_json::Value> = shown
         .iter()
-        .map(|comment| {
+        .zip(places)
+        .map(|(comment, (replies_follow, lists_closed))| {
             serde_json::json!({
                 "id": comment.id,
-                "depth": if settings.threaded { comment.depth } else { 0 },
+                "depth": depth_of(comment),
                 "created": comment.created,
                 "author_name": names.get(&comment.author_id),
                 // Plain text: the template prints it with autoescape on, never
@@ -1342,6 +1359,9 @@ pub(crate) async fn render_thread(
                 "tombstone": comment.tombstone,
                 "can_edit": crate::services::comment::permission_allows(comment, "edit", viewer),
                 "can_delete": crate::services::comment::permission_allows(comment, "delete", viewer),
+                "in_reply_to": answered(comment).and_then(|author| names.get(&author)),
+                "replies_follow": replies_follow,
+                "lists_closed": lists_closed,
             })
         })
         .collect();
@@ -1397,6 +1417,32 @@ pub(crate) async fn render_thread(
         Ok(html) => html,
         Err(e) => thread_render_failed(&template, &e, viewer),
     }
+}
+
+/// Where each comment of a page sits in the nested lists of
+/// `elements/comments.html`, from the page's depths in thread order: whether
+/// its replies follow (its `<li>` stays open around their `<ol>`), and how
+/// many reply lists close after it. A page that starts inside a thread
+/// starts its outer list there.
+pub(crate) fn thread_places(depths: &[i16]) -> Vec<(bool, usize)> {
+    // The depths of the comments whose reply lists are open, shallowest first.
+    let mut open: Vec<i16> = Vec::new();
+    depths
+        .iter()
+        .enumerate()
+        .map(|(n, &depth)| match depths.get(n + 1) {
+            Some(&next) if next > depth => {
+                open.push(depth);
+                (true, 0)
+            }
+            next => {
+                let kept = next.map_or(0, |&next| open.iter().take_while(|&&d| d < next).count());
+                let closed = open.len() - kept;
+                open.truncate(kept);
+                (false, closed)
+            }
+        })
+        .collect()
 }
 
 /// The permission whose holders are told a comment thread failed to render.

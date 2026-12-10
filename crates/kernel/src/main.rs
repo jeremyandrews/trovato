@@ -233,12 +233,17 @@ enum Commands {
         lock_timeout: u64,
     },
     /// Write a deterministic generated site of the given size into
-    /// DATABASE_URL, for performance tests and benchmarks (BG14). The same
-    /// options always write the same rows.
+    /// DATABASE_URL, for performance tests and benchmarks (BG14), or with
+    /// `--demo themes` the theme demo blogs. The same options always write
+    /// the same rows.
     Generate {
         /// Blog posts to write.
-        #[arg(long)]
-        items: u64,
+        #[arg(long, required_unless_present = "demo")]
+        items: Option<u64>,
+        /// Write a demo instead of a site of a size: `themes`, the five blogs
+        /// at `<name>.demo.test` the theme checks read, from `assets/demo/`.
+        #[arg(long, value_enum, conflicts_with_all = ["items", "comments"])]
+        demo: Option<generate::demo::Demo>,
         /// Comments in total, spread over the newest posts first
         /// (default: one per post).
         #[arg(long)]
@@ -911,6 +916,11 @@ async fn main() -> Result<()> {
             lock_timeout,
         }) => run_migrate_command(status, dry_run, lock_timeout).await,
         Some(Commands::Generate {
+            demo: Some(demo),
+            admin_password,
+            ..
+        }) => run_demo_command(demo, &admin_password).await,
+        Some(Commands::Generate {
             items,
             comments,
             tags,
@@ -919,7 +929,10 @@ async fn main() -> Result<()> {
             batch,
             parallel,
             admin_password,
+            ..
         }) => {
+            // Present: clap requires it without `--demo`.
+            let items = items.unwrap_or_default();
             let options = generate::GenerateOptions {
                 items,
                 comments: comments.unwrap_or(items),
@@ -992,6 +1005,36 @@ async fn run_generate_command(
     );
     // Bulk rows written straight to the database: the static search index is
     // rebuilt in full by the next cron run rather than item by item.
+    trovato_kernel::cron::request_search_index_rebuild(state.db()).await;
+    println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
+    Ok(())
+}
+
+/// `trovato generate --demo`: write a demo (`generate/demo.rs`).
+async fn run_demo_command(demo: generate::demo::Demo, admin_password: &str) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let state = AppState::new(&config)
+        .await
+        .context("failed to initialize application state")?;
+    let report = generate::demo::seed(
+        &state,
+        demo,
+        std::path::Path::new("assets/demo"),
+        admin_password,
+        config.runtime.network_host.as_deref(),
+    )
+    .await?;
+    if report.already_present {
+        println!("This database already holds this demo; nothing written.");
+        return Ok(());
+    }
+    println!(
+        "Wrote {} demo posts in {:.1} s: each blog answers at <name>.{}; demo_admin and every \
+         author sign in with the given password.",
+        report.phases.iter().map(|p| p.rows).sum::<u64>(),
+        report.total_seconds(),
+        generate::demo::BASE_DOMAIN,
+    );
     trovato_kernel::cron::request_search_index_rebuild(state.db()).await;
     println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
     Ok(())

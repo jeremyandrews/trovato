@@ -758,7 +758,17 @@ a {
 }
 
 .comments__list {
-    margin-bottom: 2rem;
+    margin: 0 0 2rem;
+}
+
+.comments__list,
+.comments__replies {
+    list-style: none;
+    padding: 0;
+}
+
+.comments__replies {
+    margin: 0;
 }
 
 .comments__empty {
@@ -789,11 +799,33 @@ a {
     border-inline-start-color: var(--primary);
 }
 
-.comment__header {
+.comment__heading {
     display: flex;
-    gap: 1rem;
+    flex-wrap: wrap;
+    gap: 0 1rem;
     align-items: baseline;
-    margin-bottom: 0.75rem;
+    margin: 0 0 0.75rem;
+    font-size: inherit;
+    font-weight: inherit;
+    letter-spacing: normal;
+    line-height: inherit;
+}
+
+.comment__subject {
+    flex-basis: 100%;
+    margin-top: 0.5rem;
+    font-size: 1.0625rem;
+    font-weight: 700;
+    color: var(--gray-900);
+}
+
+/* Markup from depth 4; shown where the indent stops showing the parent
+   (see "Comment depth"). */
+.comment__in-reply-to {
+    display: none;
+    margin: 0 0 0.5rem;
+    font-size: 0.8125rem;
+    color: var(--gray-600);
 }
 
 .comment__author {
@@ -960,9 +992,11 @@ form select:focus {
 /* ═══════════════════════════════════════════════════════════════
    COMMENT DEPTH
    A reply indents 2rem per level from the start edge (the right, in a
-   right to left language), up to depth 6; a deeper reply also carries comment--deep and stays at
-   the depth 6 indent. The cap on phones (depth 3 below 30rem) belongs to
-   the comment structure work in part (f), not to this sheet.
+   right to left language), up to depth 6; a deeper reply also carries
+   comment--deep, stays at the depth 6 indent and says whom it answers.
+   Below 30rem the indent stops at depth 3 (deeper indents leave too short a
+   line and scroll the page sideways at 320 pixels), and from depth 4 the
+   comment says whom it answers.
    ═══════════════════════════════════════════════════════════════ */
 .comment--depth-1 { margin-inline-start: 2rem; }
 .comment--depth-2 { margin-inline-start: 4rem; }
@@ -971,6 +1005,12 @@ form select:focus {
 .comment--depth-5 { margin-inline-start: 10rem; }
 .comment--depth-6,
 .comment--deep { margin-inline-start: 12rem; }
+.comment--deep > .comment__in-reply-to { display: block; }
+
+@media (max-width: 30rem) {
+    .comment--depth-4, .comment--depth-5, .comment--depth-6, .comment--deep { margin-inline-start: 6rem; }
+    .comment__in-reply-to { display: block; }
+}
 
 /* ═══════════════════════════════════════════════════════════════
    LOGIN CARD: the passkey block (templates/user/login.html)
