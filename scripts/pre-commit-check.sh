@@ -73,6 +73,7 @@ run_check "Migration compatibility rule" cargo test --all --lib migration_rule
 # The CI timing scripts and the test budget (mirrors CI: the Test job's
 # "Test the timing scripts" step). No database, no build.
 run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
+run_check "CI time budget gates on recorded timings" ./scripts/ci-time-budgets-test.sh
 # No SQL that writes, and no psql, in user facing Markdown (B341): every
 # setting the docs ask for has an admin page, a trovato command or a config
 # YAML file. The lines that stay are in scripts/docs-no-sql-allowlist.txt.
