@@ -341,11 +341,15 @@ fn the_same_bad_value_is_refused_the_same_way_on_every_path() {
         assert_eq!(count_titled(app, &title).await, 0, "JSON API stored it");
 
         // MCP `item_create`: a tool error naming the field, not an internal one.
+        // The MCP server answers the `ToolError` the tool returns
+        // (`trovato_mcp::server::call_named`), but stores every MCP write as a
+        // proposal a person applies (`proposals::runs_directly`), which runs
+        // the same tool; a channel that runs it at once gives its answer here.
         let title = format!("fc mcp {marker}");
         let refused = trovato_kernel::tools::invoke(
             &app.state,
             &Principal::session(admin_id),
-            Channel::Mcp,
+            Channel::Api,
             "item_create",
             json!({ "content_type": item_type, "title": title, "status": 1,
                     "fields": { "code": "toolong", "rank": 3, "name": "Ada" } }),

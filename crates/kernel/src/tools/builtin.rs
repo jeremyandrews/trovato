@@ -173,16 +173,41 @@ fn write_error(e: anyhow::Error) -> ToolError {
     {
         return ToolError::invalid(format!("/fields/{field}"), invalid.to_string());
     }
+    if let Some(invalid) = e.downcast_ref::<crate::content::InvalidFieldValues>()
+        && let Some(first) = invalid.0.first()
+    {
+        return invalid_field_values(invalid, &first.field);
+    }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
         None => internal(e),
     }
 }
 
+/// The invalid input for field values the one field check refused: at the
+/// first refused field's pointer, the message naming every refused field
+/// (`/fields/<name>`) with its code and message, so a caller can fix them
+/// all at once.
+fn invalid_field_values(invalid: &crate::content::InvalidFieldValues, first: &str) -> ToolError {
+    let message = invalid
+        .0
+        .iter()
+        .map(|v| {
+            let at = v.path.as_deref().unwrap_or(&v.field).replace('.', "/");
+            format!("/fields/{at} ({}): {}", v.code, v.message)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    ToolError::invalid(format!("/fields/{first}"), message)
+}
+
 /// An item-level access denial answers as "not found" so existence is not
-/// revealed; a write gate refusal is the permission error it is.
+/// revealed; a write gate or field check refusal is the error it is.
 fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
-    if e.is::<WriteDenied>() || e.is::<crate::content::PageBuilderInvalid>() {
+    if e.is::<WriteDenied>()
+        || e.is::<crate::content::PageBuilderInvalid>()
+        || e.is::<crate::content::InvalidFieldValues>()
+    {
         return write_error(e);
     }
     if e.to_string().contains("access denied") {

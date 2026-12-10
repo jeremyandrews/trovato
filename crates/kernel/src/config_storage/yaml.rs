@@ -1432,7 +1432,10 @@ async fn validate_item_field_values(
         let Some(defs) = definitions.get(&item.item_type) else {
             continue;
         };
-        let errors = field_values::check_field_values(&item.fields, defs, None, &categories, kinds);
+        // The one judgement every item write runs: constraints, then shape,
+        // cardinality and categories.
+        let errors =
+            crate::content::item_checks::check_values(&item.fields, defs, None, &categories, kinds);
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),

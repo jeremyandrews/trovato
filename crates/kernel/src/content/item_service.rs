@@ -14,8 +14,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::field_value;
-use super::field_values;
 use super::file_refs::{self, FileReferences};
+use super::item_checks::LockedCheck;
 use super::moderation;
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use crate::cache::generation::{CacheKind, bump};
@@ -1224,7 +1224,7 @@ impl ItemService {
         // check every write runs, then the files the item will reference: any
         // it may not attach refuse the write, and the rest are indexed and
         // promoted in the item's own transaction.
-        let refs = self
+        let (refs, _) = self
             .checked_file_references(&input.item_type, input.fields.as_mut(), None)
             .await?;
         self.authorize_new_file_references(None, &refs, user)
@@ -1295,6 +1295,7 @@ impl ItemService {
             .await?;
         self.checked_file_references(item_type, Some(fields), previous)
             .await
+            .map(|(refs, _)| refs)
     }
 
     /// Change a stored item from type `from` to type `to` inside the
@@ -2393,9 +2394,13 @@ impl ItemService {
         // A write that replaces `fields` has its changed values checked and
         // replaces the item's file references, in the same transaction; one
         // that leaves `fields` alone leaves them.
-        let refs = match input.fields.as_mut() {
+        //
+        // Each save below locks the item row first and judges the fields
+        // again against what it reads there (`locked`): the copy `existing`
+        // came from can be stale.
+        let (refs, locked) = match input.fields.as_mut() {
             Some(fields) => {
-                let refs = self
+                let (refs, locked) = self
                     .checked_file_references(
                         &existing.item_type,
                         Some(fields),
@@ -2404,34 +2409,25 @@ impl ItemService {
                     .await?;
                 self.authorize_new_file_references(Some(id), &refs, user)
                     .await?;
-                Some(refs)
+                (Some(refs), Some(locked))
             }
-            None => None,
+            None => (None, None),
         };
 
         if let Some(stage) = in_stage {
-            // The item is not saved past this point, so its title and fields
-            // are moved into the result rather than copied.
-            let title = input
-                .title
-                .take()
-                .unwrap_or_else(|| std::mem::take(&mut existing.title));
-            let fields = input
-                .fields
-                .take()
-                .unwrap_or_else(|| std::mem::take(&mut existing.fields));
             let status = input.status.unwrap_or(existing.status);
-            let revision_id = Item::insert_stage_revision(
+            let (revision_id, title, fields) = Item::insert_stage_revision_checked(
                 &self.inner.pool,
                 id,
                 stage,
                 user.id,
-                &title,
+                input.title.as_deref(),
                 status,
-                &fields,
+                input.fields.as_ref(),
                 input.log.as_deref(),
                 moderated_state,
                 base,
+                locked.as_ref(),
             )
             .await?;
             let mut staged = existing;
@@ -2455,14 +2451,15 @@ impl ItemService {
         // the published revision; the taps that announce a change to the item
         // do not fire, because visitors see none.
         if forward {
-            let revision_id = Item::insert_forward_revision(
+            let (revision_id, _, _) = Item::insert_forward_revision_checked(
                 &self.inner.pool,
                 id,
                 user.id,
-                input.title.as_deref().unwrap_or(&existing.title),
-                input.fields.as_ref().unwrap_or(&existing.fields),
+                input.title.as_deref(),
+                input.fields.as_ref(),
                 input.log.as_deref(),
                 moderation::DRAFT,
+                locked.as_ref(),
             )
             .await?;
             info!(item_id = %id, revision_id = %revision_id, "draft saved ahead of the published revision");
@@ -2481,6 +2478,7 @@ impl ItemService {
             input,
             refs.as_ref(),
             moderated_state,
+            locked.as_ref(),
         )
         .await?;
 
@@ -2808,9 +2806,11 @@ impl ItemService {
     /// The files `fields` references, for an item of `item_type`, after its
     /// values are put in their canonical shape
     /// ([`field_value::canonicalize_field_values`]: a Telephone's `e164`, a
-    /// Link without its empty members) and pass the one field value check
-    /// ([`field_values`]): `Err` carrying [`field_values::InvalidFieldValues`]
-    /// when they do not. `previous` is the stored field map on an update or
+    /// Link without its empty members) and pass the one judgement of a write
+    /// ([`crate::content::item_checks::check_item`]: constraints, shape,
+    /// cardinality, categories, plugin kinds): `Err` carrying
+    /// [`super::InvalidFieldValues`] when they do not. Returned with
+    /// them is the check an update runs again under its row lock. `previous` is the stored field map on an update or
     /// revert; a field the write leaves as it was is not judged again. One
     /// read of the type's field definitions serves all three, and the tags the
     /// write names are looked up in one query. See [`file_refs`].
@@ -2819,38 +2819,29 @@ impl ItemService {
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
-    ) -> Result<FileReferences> {
+    ) -> Result<(FileReferences, LockedCheck)> {
         let Some(fields) = fields else {
-            return Ok(FileReferences::default());
+            return Ok((FileReferences::default(), LockedCheck::default()));
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
-        if kinds.is_empty() {
-            // No plugin declares a kind: no tap to call, so the connection
-            // serves the check too.
-            field_values::validate_field_values(&mut conn, &definitions, fields, previous, &kinds)
-                .await?;
-            return Ok(file_refs::extract_file_references(fields, &definitions));
-        }
-        // Not held across a plugin call: a validate tap may itself need a
-        // pooled connection, and a connection waiting on one starves the pool.
-        drop(conn);
-        crate::content::field_kind_taps::validate(
+        let locked = crate::content::item_checks::check_item(
+            &self.inner.pool,
+            conn,
             &self.inner.dispatcher,
             &self.inner.tap_services,
             &kinds,
-            &definitions,
+            definitions,
             fields,
             previous,
         )
         .await?;
-        let fields = &*fields;
-        let mut conn = self.inner.pool.acquire().await?;
-        field_values::validate_field_values(&mut conn, &definitions, fields, previous, &kinds)
-            .await?;
-        Ok(file_refs::extract_file_references(fields, &definitions))
+        Ok((
+            file_refs::extract_file_references(fields, locked.definitions()),
+            locked,
+        ))
     }
 
     /// Refuse a write that adds a reference to a file `user` may not be served
