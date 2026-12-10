@@ -1928,7 +1928,11 @@ impl GatherService {
                 .await?;
             (rows, capped, None, None)
         } else {
-            self.fetch_access_filtered(
+            // Boxed: the access pass holds the planner, its windows and the
+            // checks' futures, and inline it pushes a debug build's test
+            // threads, which nest a whole request in one future, past their
+            // stack.
+            Box::pin(self.fetch_access_filtered(
                 &builder,
                 &viewer,
                 page,
@@ -1939,7 +1943,7 @@ impl GatherService {
                 &whole_fields_keys,
                 &output_keys,
                 context.page_at.as_deref(),
-            )
+            ))
             .await?
         };
 
@@ -2455,31 +2459,15 @@ impl GatherService {
         );
 
         if let Some(guard) = planner.guard_lookup() {
-            // Its position among all the candidates, in rank order, and its
-            // access columns, so the viewer's sight of it is checked again.
-            let all_sql = builder.build_window(0, i64::MAX as u64);
-            let row: Option<(i64, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT t._page_position, {access_object} FROM \
-                 (SELECT s.*, row_number() OVER () - 1 AS _page_position FROM ({all_sql}) s) t \
-                 WHERE t.id = $1 LIMIT 1"
-            )))
-            .bind(guard)
-            .fetch_optional(&mut **tx)
-            .await
-            .context("failed to execute page anchor lookup")?;
-            let found = match row {
-                Some((position, columns)) => {
-                    let visible = match access::access_item_from_row(&columns) {
-                        Some(item) => items
-                            .check_access(&item, "view", viewer)
-                            .await
-                            .unwrap_or(false),
-                        None => false,
-                    };
-                    u64::try_from(position).ok().map(|p| (p, visible))
-                }
-                None => None,
-            };
+            let found = Box::pin(Self::locate_guard(
+                builder,
+                items,
+                viewer,
+                tx,
+                &access_object,
+                guard,
+            ))
+            .await?;
             planner.confirm_guard(found);
         }
 
@@ -2487,6 +2475,125 @@ impl GatherService {
         // rank order, one query up to the scan cap, each decided by the same
         // `check_access` the page uses.
         let scan = planner.count_scan();
+        let (scanned_candidates, group_aware) = Box::pin(Self::scan_candidates(
+            builder,
+            items,
+            viewer,
+            tx,
+            &access_object,
+            scan,
+        ))
+        .await?;
+        planner.record_count_scan(scanned_candidates);
+
+        let (mut visible, visible_ids) = Box::pin(Self::read_windows(
+            builder,
+            items,
+            viewer,
+            tx,
+            &mut planner,
+            page_size,
+            group_aware,
+        ))
+        .await?;
+
+        let outcome = planner.outcome();
+        let access_capped = outcome.capped;
+        let visible_total = outcome.total;
+        let retry = outcome
+            .next
+            .as_ref()
+            .filter(|next| next.page == page)
+            .and_then(|next| next.anchor);
+        let fingerprint = if retry.is_some() || !outcome.anchors.is_empty() {
+            incoming_fingerprint.unwrap_or_else(make_fingerprint)
+        } else {
+            String::new()
+        };
+        let retry_at = retry.map(|a| a.to_token(&fingerprint));
+        let page_at_tokens: std::collections::BTreeMap<u32, String> = outcome
+            .anchors
+            .iter()
+            .map(|(page, anchor)| (*page, anchor.to_token(&fingerprint)))
+            .collect();
+        let access_paging = AccessPaging {
+            total_is_lower_bound: outcome.total_is_lower_bound,
+            next: outcome.next.as_ref().map(|next| next.page),
+            retry_at,
+            page_at: page_at_tokens,
+        };
+
+        self.apply_field_filtering(
+            tx,
+            items,
+            viewer,
+            &mut visible,
+            &visible_ids,
+            is_star,
+            field_map,
+            whole_fields_keys,
+            output_keys,
+        )
+        .await;
+
+        Ok((
+            visible,
+            access_capped,
+            Some(visible_total),
+            Some(access_paging),
+        ))
+    }
+
+    /// Where an anchor's guard row stands among the candidates now, and
+    /// whether `viewer` still sees it (B399); `None` when it is no longer a
+    /// candidate. Its own function so the access pass's poll frame stays
+    /// small: a debug build's test threads nest whole requests in one stack.
+    async fn locate_guard(
+        builder: &GatherQueryBuilder,
+        items: &ItemService,
+        viewer: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        access_object: &str,
+        guard: Uuid,
+    ) -> Result<Option<(u64, bool)>> {
+        // Its position among all the candidates, in rank order, and its
+        // access columns, so the viewer's sight of it is checked again.
+        let all_sql = builder.build_window(0, i64::MAX as u64);
+        let row: Option<(i64, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT t._page_position, {access_object} FROM \
+             (SELECT s.*, row_number() OVER () - 1 AS _page_position FROM ({all_sql}) s) t \
+             WHERE t.id = $1 LIMIT 1"
+        )))
+        .bind(guard)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("failed to execute page anchor lookup")?;
+        Ok(match row {
+            Some((position, columns)) => {
+                let visible = match access::access_item_from_row(&columns) {
+                    Some(item) => items
+                        .check_access(&item, "view", viewer)
+                        .await
+                        .unwrap_or(false),
+                    None => false,
+                };
+                u64::try_from(position).ok().map(|p| (p, visible))
+            }
+            None => None,
+        })
+    }
+
+    /// The counting scan (B399): the access columns of the candidates in
+    /// `scan`, in rank order, each decided by `check_access`; and whether
+    /// group rules can apply to `viewer`, which the windows reuse.
+    async fn scan_candidates(
+        builder: &GatherQueryBuilder,
+        items: &ItemService,
+        viewer: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        access_object: &str,
+        scan: paging::Window,
+    ) -> Result<(Vec<paging::Candidate>, bool)> {
         let scan_sql = builder.build_window(scan.offset, scan.limit);
         let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT {access_object} FROM ({scan_sql}) t"
@@ -2537,8 +2644,20 @@ impl GatherService {
                 });
             }
         }
-        planner.record_count_scan(scanned_candidates);
+        Ok((scanned_candidates, group_aware))
+    }
 
+    /// Read the windows `planner` names and offer it each row (B399),
+    /// returning the rows the page keeps and their item ids.
+    async fn read_windows(
+        builder: &GatherQueryBuilder,
+        items: &ItemService,
+        viewer: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        planner: &mut paging::PagePlanner,
+        page_size: usize,
+        group_aware: bool,
+    ) -> Result<(Vec<serde_json::Value>, Vec<Uuid>)> {
         let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
         // The item id of each visible row, whether or not the projection keeps
         // an `id` column: the field decisions need the item's group context.
@@ -2591,52 +2710,7 @@ impl GatherService {
             }
             planner.end_window(window.limit, got);
         }
-
-        let outcome = planner.outcome();
-        let access_capped = outcome.capped;
-        let visible_total = outcome.total;
-        let retry = outcome
-            .next
-            .as_ref()
-            .filter(|next| next.page == page)
-            .and_then(|next| next.anchor);
-        let fingerprint = if retry.is_some() || !outcome.anchors.is_empty() {
-            incoming_fingerprint.unwrap_or_else(make_fingerprint)
-        } else {
-            String::new()
-        };
-        let retry_at = retry.map(|a| a.to_token(&fingerprint));
-        let page_at_tokens: std::collections::BTreeMap<u32, String> = outcome
-            .anchors
-            .iter()
-            .map(|(page, anchor)| (*page, anchor.to_token(&fingerprint)))
-            .collect();
-        let access_paging = AccessPaging {
-            total_is_lower_bound: outcome.total_is_lower_bound,
-            next: outcome.next.as_ref().map(|next| next.page),
-            retry_at,
-            page_at: page_at_tokens,
-        };
-
-        self.apply_field_filtering(
-            tx,
-            items,
-            viewer,
-            &mut visible,
-            &visible_ids,
-            is_star,
-            field_map,
-            whole_fields_keys,
-            output_keys,
-        )
-        .await;
-
-        Ok((
-            visible,
-            access_capped,
-            Some(visible_total),
-            Some(access_paging),
-        ))
+        Ok((visible, visible_ids))
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
