@@ -1829,6 +1829,31 @@ impl AppState {
             tenant_domains
                 .clone()
                 .spawn_refresh(state.db().clone(), TENANT_DOMAIN_REFRESH);
+            // Which catalogue plugins each blog runs (hosted tenancy part 10).
+            // Without it a blog would run every plugin, the ones it disabled
+            // included, so a failed read stops the start.
+            crate::plugin::blog_plugins::reload(state.db())
+                .await
+                .context("failed to load per blog plugin enabling")?;
+            // A bump reloads at once; this bounds how long a missed one
+            // lasts, and ends with the state.
+            let weak = Arc::downgrade(&state.inner);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(TENANT_DOMAIN_REFRESH);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let db = inner.db.clone();
+                    drop(inner);
+                    if let Err(e) = crate::plugin::blog_plugins::reload(&db).await {
+                        warn!(error = %e, "periodic reload of per blog plugin enabling failed");
+                    }
+                }
+            });
         }
 
         // The themes in use (`theme::registry`), read once here.
@@ -1962,6 +1987,18 @@ impl AppState {
                     return false;
                 }
             }
+            CacheKind::BlogPlugins => {
+                // As at startup: only a blog's own host reads it, which only
+                // host resolution has.
+                if matches!(
+                    self.runtime().tenant_resolution,
+                    crate::middleware::TenantResolution::Host
+                ) && let Err(e) = crate::plugin::blog_plugins::reload(self.db()).await
+                {
+                    warn!(error = %e, "failed to reload per blog plugin enabling after a bump");
+                    return false;
+                }
+            }
             CacheKind::GroupTypes => {
                 let rules = self.inner.items.group_rules();
                 if let Err(e) = rules.reload().await {
@@ -2018,13 +2055,28 @@ impl AppState {
         self.inner.plugin_static_dirs.get(name)
     }
 
-    /// Check if a plugin is enabled at runtime.
+    /// Check if a plugin is enabled at runtime, in the current scope: enabled
+    /// network wide and, on a blog's own host, run by that blog
+    /// (`plugin::blog_plugins`, hosted tenancy part 10). A plugin a blog does
+    /// not run is disabled there exactly as one disabled network wide is.
     pub fn is_plugin_enabled(&self, plugin: &str) -> bool {
         self.inner.enabled_plugins.read().contains(plugin)
+            && crate::plugin::blog_plugins::active_here(plugin)
     }
 
-    /// Get a snapshot of the enabled plugin names.
+    /// Get a snapshot of the enabled plugin names, in the current scope (see
+    /// [`Self::is_plugin_enabled`]).
     pub fn enabled_plugins(&self) -> std::collections::HashSet<String> {
+        let mut enabled = self.inner.enabled_plugins.read().clone();
+        if crate::tenant_scope::blog_host_tenant().is_some() {
+            enabled.retain(|plugin| crate::plugin::blog_plugins::active_here(plugin));
+        }
+        enabled
+    }
+
+    /// The plugins enabled network wide, whatever the current scope: the
+    /// catalogue a blog is offered from.
+    pub fn network_enabled_plugins(&self) -> std::collections::HashSet<String> {
         self.inner.enabled_plugins.read().clone()
     }
 

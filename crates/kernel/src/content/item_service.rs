@@ -1038,7 +1038,7 @@ impl ItemService {
     ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
         let mut results = Vec::new();
-        for handler in dispatcher.registry().get_handlers(tap) {
+        for handler in dispatcher.registry().get_handlers(tap).iter() {
             let plugin = handler.plugin.info.name.as_str();
             if reentry::is_handling_write(plugin) {
                 continue;
@@ -3721,6 +3721,7 @@ impl ItemService {
             .dispatcher
             .registry()
             .get_handlers("tap_item_access")
+            .iter()
         {
             for (item_type, fields) in &handler.plugin.info.access.fields {
                 if !fields.is_empty() {
@@ -3793,11 +3794,12 @@ impl ItemService {
         // its call fails (a declared value too large for its input, a trap)
         // it cannot have said no, so it counts as a Deny. A plugin that reads
         // no field keeps the rule every tap has: a failed call is no answer.
-        let declaring: std::collections::HashSet<&str> = self
+        let handlers = self
             .inner
             .dispatcher
             .registry()
-            .get_handlers("tap_item_access")
+            .get_handlers("tap_item_access");
+        let declaring: std::collections::HashSet<&str> = handlers
             .iter()
             .filter(|h| !h.plugin.info.access.fields_for(item_type).is_empty())
             .map(|h| h.plugin.info.name.as_str())

@@ -184,6 +184,11 @@ const PROTECTED_TABLES: &[&str] = &[
     "plugin_migration",
     "plugin_permission",
     "plugin_status",
+    // Which plugins each blog runs, and how each is offered to blogs (hosted
+    // tenancy part 10): the operator's and the blog owner's to change, never
+    // a plugin's.
+    "plugin_blog_policy",
+    "plugin_tenant",
     "recovery_codes",
     "recovery_email_challenges",
     "role_permissions",

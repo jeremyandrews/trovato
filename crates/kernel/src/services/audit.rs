@@ -209,6 +209,9 @@ impl AuditTrail {
         self.inner
             .as_ref()
             .is_some_and(|inner| inner.enabled_plugins.read().contains(AUDIT_LOG_PLUGIN))
+            // A blog that does not run the audit log stores no row of it
+            // (hosted tenancy part 10).
+            && crate::plugin::blog_plugins::active_here(AUDIT_LOG_PLUGIN)
     }
 
     /// Record one content audit row, when `trovato_audit_log` is enabled.

@@ -115,6 +115,11 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     "administer blog item types",
     "administer blog gathers",
     "administer blog text formats",
+    // Enable and disable, on the blog, the catalogue plugins offered to blogs
+    // (hosted tenancy part 10, `plugin::blog_plugins`). Never install,
+    // upgrade or remove plugin code, which stays the operator's. Granted by
+    // no migration but the blog owner seeding.
+    "administer blog plugins",
     // Content moderation (B158, `content::moderation`): one permission per
     // transition of the Editorial workflow, named as Drupal names them, and
     // the latest (draft) revision of an item ahead of its published one, with

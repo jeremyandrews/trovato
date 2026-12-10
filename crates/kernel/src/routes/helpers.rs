@@ -1572,7 +1572,10 @@ fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Optio
             .is_ok()
             .then(|| query.label.clone());
     }
-    let menu = state.menu_registry().get(path)?;
+    let menu = state
+        .menu_registry()
+        .get(path)
+        .filter(|menu| crate::plugin::blog_plugins::active_here(&menu.plugin))?;
     let is_page = menu.handler_type == "page"
         && menu.method.eq_ignore_ascii_case("GET")
         && !menu.path.contains('{')

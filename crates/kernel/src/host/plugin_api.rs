@@ -267,8 +267,13 @@ pub(crate) async fn do_invoke(
     // Inbound payload cap — reject before any dispatch work.
     check_payload_size(payload.len())?;
 
-    // Target must be installed + enabled (present in the runtime).
-    let Some(plugin) = runtime.get_plugin(target) else {
+    // Target must be installed + enabled (present in the runtime) and, on a
+    // blog's own host, run by the blog (hosted tenancy part 10): a plugin
+    // the blog does not run is not found, as an absent one.
+    let Some(plugin) = runtime
+        .get_plugin(target)
+        .filter(|_| crate::plugin::blog_plugins::active_here(target))
+    else {
         return Err(format!("{ERR_TARGET_NOT_FOUND}: {target}"));
     };
 
@@ -344,7 +349,10 @@ pub(crate) async fn do_invoke(
 /// runtime) **and** exposing ≥1 public function (design §3.5 — invocability-aware,
 /// not a plain installed-check).
 pub(crate) fn plugin_is_invocable(runtime: &PluginRuntime, name: &str) -> bool {
-    match runtime.get_plugin(name) {
+    match runtime
+        .get_plugin(name)
+        .filter(|_| crate::plugin::blog_plugins::active_here(name))
+    {
         Some(plugin) => plugin
             .info
             .capabilities
