@@ -308,14 +308,17 @@ fn an_expired_token_fails_on_the_next_call() {
     });
 }
 
-/// A server of this file's own whose cache watcher does not poll while its
-/// tests run: what a server that has not yet heard of another's change is.
+/// A server of this file's own that hears no other server's change: what a
+/// server that has not yet heard of another's change is.
 ///
 /// The shared app's watcher clears its whole permission cache on every
 /// permissions bump in the process, and the other tests here bump one every
 /// time they make a user or a role, so a stale entry set up on it lasted only
-/// until the next poll (B575b). Built after the shared app, so the shared
-/// app's own watcher keeps its usual interval.
+/// until the next poll (B575b). This server reads its cache generations from
+/// a Redis database of its own (index 9), where nothing bumps them: every
+/// write in the process bumps the generations of the process's first state,
+/// the shared app's, which is built first for that reason. Its watcher polls
+/// as usual and finds nothing to clear, so no wait or timing is involved.
 fn quiet_server() -> &'static TestApp {
     static QUIET: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
     QUIET.get_or_init(|| {
@@ -323,18 +326,10 @@ fn quiet_server() -> &'static TestApp {
         std::thread::spawn(move || {
             handle.block_on(async {
                 let _ = shared_app().await;
-                trovato_kernel::cache::generation::set_poll_interval_for_tests(
-                    std::time::Duration::from_secs(3600),
-                );
-                let app = TestApp::with_config(|_| {}).await;
-                trovato_kernel::cache::generation::set_poll_interval_for_tests(
-                    std::time::Duration::ZERO,
-                );
-                // A watcher's first poll runs at once and may clear what
-                // changed since its baseline; let it finish before a test
-                // warms the cache, so no later poll can clear it.
-                tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
-                app
+                let mut url = url::Url::parse(&trovato_test_utils::env::redis_url())
+                    .expect("REDIS_URL is a URL");
+                url.set_path("/9");
+                TestApp::with_config(move |config| config.redis_url = url.to_string()).await
             })
         })
         .join()

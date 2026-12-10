@@ -1061,8 +1061,16 @@ mod tests {
     /// a remover that lost the race between them failed with "No such file".
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn concurrent_deletes_of_one_file_all_succeed() {
+        /// Removes the test's directory however the test ends.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("trovato-deletes-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _scratch = Scratch(dir.clone());
         let storage = std::sync::Arc::new(LocalFileStorage::new(&dir, "https://example.com"));
         const REMOVERS: usize = 8;
         let mut failures = Vec::new();
@@ -1086,7 +1094,6 @@ mod tests {
             }
             assert!(!storage.exists(&uri).await.unwrap(), "{uri} is gone");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(
             failures.is_empty(),
             "{} failed: {failures:?}",

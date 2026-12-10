@@ -897,13 +897,15 @@ fn a_roles_permissions_read_the_same_under_any_plan() {
         for settings in [
             "SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; \
              SET LOCAL enable_indexonlyscan = off",
-            "SET LOCAL enable_seqscan = off",
+            "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off",
         ] {
             let mut tx = app.db.begin().await.unwrap();
             sqlx::raw_sql(settings).execute(&mut *tx).await.unwrap();
             reads.push(Role::get_permissions(&mut *tx, role.id).await.unwrap());
             tx.rollback().await.unwrap();
         }
-        assert_eq!(reads[0], reads[1], "one order under either plan");
+        let sorted = ["access content", "post comments", "search content"];
+        assert_eq!(reads[0], sorted, "sorted under a sequential scan");
+        assert_eq!(reads[1], sorted, "sorted under an index scan");
     });
 }
