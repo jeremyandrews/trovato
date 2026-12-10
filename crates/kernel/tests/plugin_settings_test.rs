@@ -33,10 +33,13 @@ fn settings_app() -> &'static TestApp {
         std::thread::spawn(move || {
             handle.block_on(async {
                 let root = common::project_root();
-                common::boot_with_plugins_enabled(&["trovato_captcha"], |config| {
-                    config.templates_dirs = vec![root.join("templates")];
-                    config.plugins_dirs = vec![root.join("plugins")];
-                })
+                common::boot_with_plugins_enabled(
+                    &["trovato_captcha", "trovato_cdn_purge_cloudflare"],
+                    |config| {
+                        config.templates_dirs = vec![root.join("templates")];
+                        config.plugins_dirs = vec![root.join("plugins")];
+                    },
+                )
                 .await
             })
         })
