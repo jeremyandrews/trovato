@@ -287,48 +287,15 @@ pub fn bump(kind: CacheKind) {
 
 /// [`bump`] for several kinds at once.
 pub fn bump_all(kinds: &[CacheKind]) {
-    record(kinds);
     if let Some(generations) = GLOBAL.get() {
         generations.bump_all(kinds);
     }
-}
-
-tokio::task_local! {
-    /// The bumps the task under [`record_bumps`] asked for, in order.
-    static RECORDED: Arc<Mutex<Vec<CacheKind>>>;
-}
-
-/// Note `kinds` for a [`record_bumps`] the current task runs under.
-fn record(kinds: &[CacheKind]) {
-    let _ = RECORDED.try_with(|recorded| {
-        recorded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(kinds);
-    });
-}
-
-/// Run `work` and return, with its output, every bump it asked for from its
-/// own task ([`bump`], [`bump_all`], [`clear_then_bump`], [`bump_now`]), in
-/// order. A bump from a task `work` spawned is not seen. For tests: the
-/// counters in Redis are shared by every writer in the process (and every
-/// server), so they cannot say what one piece of work bumped.
-#[doc(hidden)]
-pub async fn record_bumps<F: Future>(work: F) -> (F::Output, Vec<CacheKind>) {
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let output = RECORDED.scope(Arc::clone(&recorded), work).await;
-    let bumps = recorded
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    (output, bumps)
 }
 
 /// Bump `kinds` and wait for Redis to answer: for a command line process,
 /// which exits as soon as it is done, and so reports a failure rather than
 /// owing the bump.
 pub async fn bump_now(redis: &redis::Client, kinds: &[CacheKind]) -> anyhow::Result<()> {
-    record(kinds);
     increment(redis, GENERATION_KEY, kinds).await
 }
 

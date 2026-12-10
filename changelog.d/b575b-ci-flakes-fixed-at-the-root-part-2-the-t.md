@@ -1,9 +1,7 @@
-Four tests that failed now and then in CI were failing for a reason, and the reason is fixed rather than the test retried.
+Three tests that failed now and then in CI were failing for a reason, and the reason is fixed rather than the test retried.
 
 Removing an import's upload could fail with "No such file or directory" when two removers reached the same file at once, the server sweeping finished jobs and the `trovato import` command that handed the job over (`import_job_test::the_command_removes_its_upload_only_once_the_job_is_over`, three failed CI runs in a day). Local file storage checked that the file existed and then removed it, two steps another remover could take the file between; it now removes in one step and takes a file already gone as removed, which S3 storage already did.
 
 A role's permissions came back in whatever order Postgres read them: the order they were written under a sequential scan, sorted under an index scan, and the plan changes with the table's statistics. Two reads of the same rows could differ, so a config export of a role could change with nothing changed, and `tenant_isolation_test::a_blog_assigns_only_its_own_roles_and_keeps_the_networks` saw a blog's grants "change" (three failed CI runs). `Role::get_permissions` now returns them sorted.
 
 `token_scopes_test::a_role_removed_mid_session_takes_effect_on_the_next_mcp_call` set up a stale permission cache on the shared test app, whose cache watcher clears every permission entry whenever any test in the process changes a role, and a retry loop had been added around the setup to hide that. The test now runs on a server of its own whose watcher does not poll while it runs, and forces a foreign role change into the window to show it holds.
-
-`import_test::an_import_of_several_redirects_bumps_the_cache_once` read a Redis counter every import in the process bumps. It now counts the bumps its own import asks for (`cache::generation::record_bumps`, for tests), with other writers' bumps landing during it on purpose.

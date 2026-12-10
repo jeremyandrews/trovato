@@ -1080,7 +1080,11 @@ mod tests {
             assert!(!storage.exists(&uri).await.unwrap(), "{uri} is gone");
         }
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(failures.is_empty(), "{} failed: {failures:?}", failures.len());
+        assert!(
+            failures.is_empty(),
+            "{} failed: {failures:?}",
+            failures.len()
+        );
     }
 
     #[tokio::test]

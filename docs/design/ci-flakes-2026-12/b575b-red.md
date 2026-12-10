@@ -24,3 +24,9 @@ assertion `left == right` failed: one order under either plan
  right: ["access content", "post comments", "search content"]
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 1.35s
 ```
+
+The `import_test` forcing change above was reverted: the test failed 0 of 20
+full local runs and in none of the 44 failed CI runs read for this work, so by
+this run's rule it is reported as not reproduced, with no change. Its forcing
+change shows the cause (the shared `redirects` counter) and is described in
+the pull request as a follow up.
