@@ -2008,6 +2008,31 @@ mod tests {
         }
     }
 
+    /// A plugin's blog content table (hosted tenancy part 10) stays open to
+    /// its plugin on a blog host, read and written by item id: a book's
+    /// outline and a document's status save there, as they did before the
+    /// table named its blog. A statement that also names a per blog table
+    /// is still refused.
+    #[tokio::test]
+    async fn a_plugin_blog_content_table_stays_open_on_a_blog_host() {
+        for table in crate::tenant_scope::PLUGIN_BLOG_TABLES {
+            let write = format!("INSERT INTO {table} (item_id) VALUES ($1::uuid)");
+            let read = format!("SELECT * FROM {table} WHERE item_id = $1::uuid");
+            let joined = format!("SELECT t.* FROM {table} t JOIN item i ON i.id = t.item_id");
+            let (write, read, joined) = crate::tenant_scope::scope(on_blog(), async {
+                (
+                    refuse_raw_per_blog_on_blog_host(&write),
+                    refuse_raw_per_blog_on_blog_host(&read),
+                    refuse_raw_per_blog_on_blog_host(&joined),
+                )
+            })
+            .await;
+            assert_eq!(write, Ok(()), "{table}");
+            assert_eq!(read, Ok(()), "{table}");
+            assert_eq!(joined, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
+        }
+    }
+
     #[tokio::test]
     async fn plugin_sql_is_unchanged_off_a_blog_host() {
         // No scope (default mode, cron, CLI) and the network host pass.

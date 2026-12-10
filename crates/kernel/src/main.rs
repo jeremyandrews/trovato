@@ -341,6 +341,31 @@ enum BlogAction {
         /// The blog's machine name.
         machine_name: String,
     },
+    /// The catalogue plugins a blog runs.
+    Plugin {
+        #[command(subcommand)]
+        action: BlogPluginAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogPluginAction {
+    /// Enable a catalogue plugin on a blog, live without a restart. Only a
+    /// `blog_choice` or `operator_assigned` plugin is switched per blog.
+    Enable {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The plugin's machine name.
+        plugin: String,
+    },
+    /// Disable a catalogue plugin on a blog, live without a restart. Its
+    /// data on the blog is kept.
+    Disable {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The plugin's machine name.
+        plugin: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -797,6 +822,17 @@ enum PluginAction {
     Disable {
         /// Plugin machine name.
         name: String,
+    },
+    /// Set how a catalogue plugin is offered to blogs in `host` mode, live
+    /// without a restart: `blog_choice` (each blog enables it for itself),
+    /// `required` (on for every blog, the default), `network_only` (never
+    /// on a blog) or `operator_assigned` (only on the blogs the operator
+    /// enables it for, with `trovato blog plugin enable`; no blog sees it).
+    Policy {
+        /// Plugin machine name.
+        name: String,
+        /// `blog_choice`, `required`, `network_only` or `operator_assigned`.
+        policy: String,
     },
 }
 
@@ -1915,6 +1951,27 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         PluginAction::Disable { name } => {
             plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
         }
+        PluginAction::Policy { name, policy } => {
+            let parsed = plugin::blog_plugins::BlogPolicy::parse(&policy).with_context(|| {
+                format!(
+                    "unknown policy {policy:?}: use blog_choice, required, network_only or \
+                     operator_assigned"
+                )
+            })?;
+            let changed = plugin::blog_plugins::set_policy(&pool, &name, parsed).await?;
+            println!(
+                "{name} is {parsed} on blogs{}.",
+                if changed { "" } else { " (it already was)" }
+            );
+            if changed {
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                );
+                purge_edge_from_cli(&config).await?;
+            }
+            return Ok(());
+        }
     }
 
     // Install and migrate may write any table a plugin's migrations touch.
@@ -2305,6 +2362,33 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
         }
         BlogAction::Enable { machine_name } => {
             set_blog_enabled(&pool, &config, &machine_name, true).await?;
+        }
+        BlogAction::Plugin { action } => {
+            let (machine_name, plugin_name, enable) = match action {
+                BlogPluginAction::Enable {
+                    machine_name,
+                    plugin,
+                } => (machine_name, plugin, true),
+                BlogPluginAction::Disable {
+                    machine_name,
+                    plugin,
+                } => (machine_name, plugin, false),
+            };
+            let changed =
+                plugin::blog_plugins::set_for_blog(&pool, &machine_name, &plugin_name, enable)
+                    .await?;
+            println!(
+                "{plugin_name} is {} on {machine_name}{}.",
+                if enable { "enabled" } else { "disabled" },
+                if changed { "" } else { " (it already was)" }
+            );
+            if changed {
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                );
+                purge_edge_from_cli(&config).await?;
+            }
         }
     }
     Ok(())
@@ -3277,6 +3361,25 @@ async fn clear_caches(config: &Config, kinds: &[CacheKind]) -> Result<()> {
 /// [`clear_caches`] after a command's write, saying what happened in a line
 /// fit for the terminal: the write has happened either way, so a Redis that
 /// cannot be reached is reported rather than turned into a failure.
+/// Send the edge cache purge a change queued in this process now: the
+/// command ends before a server's drain would run, and the queue is this
+/// process's own. A change to which plugins a blog runs queues a purge of
+/// everything, since a cached page may carry what a plugin rendered.
+async fn purge_edge_from_cli(config: &Config) -> Result<()> {
+    let state = AppState::new(config)
+        .await
+        .context("failed to initialize application state")?;
+    if trovato_kernel::edge_cache::drain_now(&state).await
+        == trovato_kernel::edge_cache::DrainOutcome::Failed
+    {
+        eprintln!(
+            "A purge plugin could not take the edge cache purge; a CDN may serve pages \
+             from before the change until they expire."
+        );
+    }
+    Ok(())
+}
+
 async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
     match clear_caches(config, kinds).await {
         Ok(()) => {

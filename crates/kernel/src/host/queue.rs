@@ -358,7 +358,12 @@ async fn owner_shares_queue(
     queue: &str,
     sender: &str,
 ) -> bool {
-    let Some(plugin) = runtime.get_plugin(owner) else {
+    // On a blog that does not run the owner (hosted tenancy part 10) it is
+    // absent, and an absent owner shares nothing.
+    let Some(plugin) = runtime
+        .get_plugin(owner)
+        .filter(|_| crate::plugin::blog_plugins::active_here(owner))
+    else {
         return false;
     };
     // Only a tap the manifest registers may run, as in every other dispatch.

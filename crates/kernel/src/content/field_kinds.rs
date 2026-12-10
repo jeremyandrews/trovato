@@ -105,19 +105,25 @@ impl FieldKinds {
         )
     }
 
-    /// The kind named `name`, when its plugin is loaded and declared it.
+    /// The kind named `name`, when its plugin is loaded, declared it and runs
+    /// in the current scope: on a blog that does not run the plugin (hosted
+    /// tenancy part 10) its kinds are unavailable, as an absent plugin's are.
     pub fn get(&self, name: &str) -> Option<&RegisteredKind> {
-        self.by_name.get(name)
+        self.by_name
+            .get(name)
+            .filter(|k| crate::plugin::blog_plugins::active_here(&k.plugin))
     }
 
-    /// Every kind, in name order.
+    /// Every kind of a plugin that runs in the current scope, in name order.
     pub fn iter(&self) -> impl Iterator<Item = &RegisteredKind> {
-        self.by_name.values()
+        self.by_name
+            .values()
+            .filter(|k| crate::plugin::blog_plugins::active_here(&k.plugin))
     }
 
-    /// Whether no plugin declared a kind.
+    /// Whether no plugin that runs in the current scope declared a kind.
     pub fn is_empty(&self) -> bool {
-        self.by_name.is_empty()
+        self.iter().next().is_none()
     }
 
     /// The kinds of the plugins `keep` accepts.
@@ -678,6 +684,49 @@ mod tests {
         FieldKind::new("p:k", "K")
             .part(FieldKindPart::new("a", "A", PartInput::number()).required())
             .part(FieldKindPart::new("b", "B", PartInput::text()))
+    }
+
+    /// On a blog that does not run the declaring plugin (hosted tenancy part
+    /// 10) its kinds are not found and not listed, as an absent plugin's;
+    /// on the blog that runs it, and outside a blog, they are.
+    #[tokio::test]
+    async fn a_kind_is_unavailable_on_a_blog_that_does_not_run_its_plugin() {
+        use crate::plugin::blog_plugins::{self, BlogPolicy};
+        let (kinds, problems) = FieldKinds::build(vec![(
+            "bg4m_unit_kinds".to_string(),
+            vec![
+                FieldKind::new("bg4m_unit_kinds:point", "Point")
+                    .part(FieldKindPart::new("lat", "Latitude", PartInput::number()).required()),
+            ],
+        )]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        blog_plugins::set_for_tests(
+            &[("bg4m_unit_kinds", BlogPolicy::BlogChoice)],
+            &[(a, "bg4m_unit_kinds")],
+        );
+        let on = |blog: uuid::Uuid| {
+            let kinds = kinds.clone();
+            crate::tenant_scope::scope(
+                crate::tenant_scope::Scope {
+                    tenant: blog,
+                    network_host: false,
+                },
+                async move {
+                    (
+                        kinds.get("bg4m_unit_kinds:point").is_some(),
+                        kinds.iter().count(),
+                        kinds.is_empty(),
+                    )
+                },
+            )
+        };
+        assert_eq!(on(a).await, (true, 1, false), "the blog that runs it");
+        assert_eq!(on(b).await, (false, 0, true), "a blog that does not");
+        assert!(
+            kinds.get("bg4m_unit_kinds:point").is_some(),
+            "outside a blog"
+        );
     }
 
     #[test]

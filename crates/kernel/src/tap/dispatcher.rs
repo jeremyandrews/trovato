@@ -126,7 +126,7 @@ impl TapDispatcher {
         }
 
         let mut outcomes = Vec::with_capacity(handlers.len());
-        for handler in handlers {
+        for handler in handlers.iter() {
             let input = input_for(&handler.plugin.info);
             let output = match self
                 .invoke_handler(tap_name, &input, handler, state.clone())
