@@ -30,4 +30,3 @@ docs/security/REVIEW-BRIEF.md | executes as `DROP TABLE t` in | Security review 
 docs/testing-ci.md | `CREATE TABLE IF NOT EXISTS` is not safe | Contributor note on the test harness's own schema setup
 docs/tutorial/OUTLINE.md | Every `psql` command named a database | The tutorial's internal plan, read by its maintainers, describing the tutorial's past
 docs/tutorial/part-08-production-ready.md | `psql` bumps no counter | Warns against hand SQL; does not instruct it
-docs/performance/test-suite.md | psql "$DATABASE_URL" -tAc 'SHOW max_connections' | Reads a server setting for a contributor's local test run; writes nothing
