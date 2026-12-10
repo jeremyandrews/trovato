@@ -1,12 +1,12 @@
 //! The bundled fonts against the kernel's font table (part (e) of
 //! docs/design/themes.md): each web face's files are on disk and weigh what
-//! the table says, cover Latin Extended A, and `static/fonts/metrics.toml`
-//! holds the fallback overrides recomputed from them.
+//! the table says, cover Latin Extended A but for their recorded gaps, and
+//! `static/fonts/metrics.toml` holds the fallback overrides recomputed from
+//! them.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::compile::{SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 use super::settings::FontId;
 
 /// A system face a web face falls back to while it loads.
@@ -18,8 +18,11 @@ struct Fallback {
 
 // `head.unitsPerEm` and `OS/2.xAvgCharWidth` of the Monotype faces Windows
 // and macOS both ship, as published in each font's own tables (Arial 5.01.2x,
-// Georgia 5.00x-4, Courier New 5.00.2x, read from /System/Library/Fonts/Supplemental
-// on macOS 27; the same values Microsoft ships).
+// Georgia 5.00x-4, Courier New 5.00.2x, read from
+// /System/Library/Fonts/Supplemental on macOS 27). Their `xAvgCharWidth` is
+// the weighted average `avg_char_width` computes (904.46, 901.99 and 1229).
+// The overrides need no other fallback metric: ascent, descent and line gap
+// are the web face's.
 const ARIAL: Fallback = Fallback {
     name: "Arial",
     units_per_em: 2048.0,
@@ -36,26 +39,60 @@ const COURIER_NEW: Fallback = Fallback {
     avg_char_width: 1229.0,
 };
 
+fn fallback(font: FontId) -> Fallback {
+    match font {
+        FontId::AtkinsonHyperlegibleNext | FontId::PublicSans => ARIAL,
+        FontId::Literata | FontId::SourceSerif4 | FontId::Fraunces | FontId::Newsreader => GEORGIA,
+        FontId::JetbrainsMono => COURIER_NEW,
+        FontId::SystemSans | FontId::SystemSerif => unreachable!("a system stack loads no file"),
+    }
+}
+
+/// The code points of Latin Extended A (U+0100 to U+017F) each upstream
+/// face lacks, as shipped; docs/design/themes.md names the languages they
+/// touch.
+const GAPS: &[(FontId, &str, &str)] = &[
+    (
+        FontId::AtkinsonHyperlegibleNext,
+        "roman",
+        "ĈĉĔĕĜĝĤĥĨĩĬĭĴĵĸĿŀŉŊŋŌōŎŏŖŗŜŝŦŧŨũŬŭſ",
+    ),
+    (
+        FontId::AtkinsonHyperlegibleNext,
+        "italic",
+        "ĈĉĔĕĜĝĤĥĨĩĬĭĴĵĸĿŀŉŊŋŌōŎŏŖŗŜŝŦŧŨũŬŭſ",
+    ),
+    (FontId::Literata, "roman", "ſ"),
+    (FontId::Literata, "italic", "ſ"),
+    (FontId::SourceSerif4, "roman", "ĬĭĲĳŦŧ"),
+    (FontId::SourceSerif4, "italic", "ĬĭĲĳŦŧ"),
+    (FontId::Fraunces, "roman", "ŉſ"),
+    (FontId::Fraunces, "italic", "đŉſ"),
+    (FontId::Newsreader, "roman", "Ĳĳŉſ"),
+    (FontId::Newsreader, "italic", "Ĳĳŉſ"),
+    (FontId::PublicSans, "roman", "Ĳĳŉſ"),
+    (FontId::PublicSans, "italic", "Ĳĳŉſ"),
+    (FontId::JetbrainsMono, "roman", "Ĳĳ"),
+];
+
 fn fonts_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../static/fonts")
 }
 
-/// Every file the font table says a web face loads: its roman, and its
-/// italic when it has one, with the size the table gives it.
-fn files() -> Vec<(FontId, &'static str, u32, PathBuf)> {
-    let mut files = Vec::new();
-    for &font in FontId::ALL.iter().filter(|f| f.face().web) {
-        let face = font.face();
-        for (style, kb) in [("roman", face.roman_kb), ("italic", face.italic_kb)] {
-            if style == "roman" || kb > 0 {
-                let path = fonts_dir()
-                    .join(font.as_str())
-                    .join(format!("{style}.woff2"));
-                files.push((font, style, kb, path));
-            }
-        }
-    }
-    files
+fn path(font: FontId, style: &str) -> PathBuf {
+    fonts_dir()
+        .join(font.as_str())
+        .join(format!("{style}.woff2"))
+}
+
+/// Every web face's roman and italic file found on disk.
+fn files() -> Vec<(FontId, &'static str, PathBuf)> {
+    FontId::ALL
+        .iter()
+        .filter(|f| f.face().web)
+        .flat_map(|&font| ["roman", "italic"].map(|style| (font, style, path(font, style))))
+        .filter(|(_, _, path)| path.is_file())
+        .collect()
 }
 
 /// The OpenType font a bundled WOFF2 file unpacks to.
@@ -77,15 +114,10 @@ fn metrics_toml() -> String {
         "# The metric matched fallback of every bundled face, as ratios (1.0 is 100%).\n\
          # Written by `UPDATE_FONT_METRICS=1 cargo test -p trovato-kernel --lib fonts_tests`.\n",
     );
-    for (font, style, _, path) in files() {
+    for (font, style, path) in files() {
         let sfnt = open(&path);
         let face = parse(&sfnt);
-        let fallback = match font.stack() {
-            SYSTEM_SERIF => GEORGIA,
-            SYSTEM_SANS => ARIAL,
-            SYSTEM_MONO => COURIER_NEW,
-            other => unreachable!("a web face falls back to a system stack, not {other}"),
-        };
+        let fallback = fallback(font);
         let em = f64::from(face.units_per_em());
         let size_adjust =
             (avg_char_width(&face) / em) / (fallback.avg_char_width / fallback.units_per_em);
@@ -105,41 +137,93 @@ fn metrics_toml() -> String {
     toml
 }
 
-/// `OS/2.xAvgCharWidth`, which `ttf-parser` does not expose: the second
-/// field of the table, after its version.
+/// The average advance of Latin text in font units: `xAvgCharWidth` as
+/// version 1 of the OS/2 table defined it, the lowercase letters and the
+/// space weighted by their frequency in English. The field's later meaning,
+/// the mean of every glyph, measures a font's coverage rather than its text.
 fn avg_char_width(face: &ttf_parser::Face<'_>) -> f64 {
-    let os2 = face
-        .raw_face()
-        .table(ttf_parser::Tag::from_bytes(b"OS/2"))
-        .expect("an OS/2 table");
-    f64::from(i16::from_be_bytes([os2[2], os2[3]]))
+    const WEIGHTS: [(char, u16); 27] = [
+        ('a', 64),
+        ('b', 14),
+        ('c', 27),
+        ('d', 35),
+        ('e', 100),
+        ('f', 20),
+        ('g', 14),
+        ('h', 42),
+        ('i', 63),
+        ('j', 3),
+        ('k', 6),
+        ('l', 35),
+        ('m', 20),
+        ('n', 56),
+        ('o', 56),
+        ('p', 17),
+        ('q', 4),
+        ('r', 49),
+        ('s', 56),
+        ('t', 71),
+        ('u', 31),
+        ('v', 10),
+        ('w', 18),
+        ('x', 3),
+        ('y', 18),
+        ('z', 2),
+        (' ', 166),
+    ];
+    let advance = |c: char| {
+        face.glyph_index(c)
+            .and_then(|g| face.glyph_hor_advance(g))
+            .map_or(0.0, f64::from)
+    };
+    WEIGHTS
+        .iter()
+        .map(|&(c, w)| advance(c) * f64::from(w))
+        .sum::<f64>()
+        / 1000.0
 }
 
 #[test]
 fn the_font_table_weighs_the_bundled_files() {
-    for (font, style, kb, path) in files() {
-        let font = font.as_str();
-        let bytes = std::fs::metadata(&path)
-            .unwrap_or_else(|e| panic!("{font} {style}: {}: {e}", path.display()))
-            .len();
-        assert_eq!(
-            u64::from(kb),
-            bytes.div_ceil(1000),
-            "{font} {style}: the table's KB against {bytes} bytes"
+    for &font in FontId::ALL.iter().filter(|f| f.face().web) {
+        let face = font.face();
+        assert!(
+            path(font, "roman").is_file(),
+            "{} has no roman",
+            font.as_str()
         );
+        for (style, kb) in [("roman", face.roman_kb), ("italic", face.italic_kb)] {
+            let bytes = std::fs::metadata(path(font, style)).map_or(0, |m| m.len());
+            assert_eq!(
+                u64::from(kb),
+                bytes.div_ceil(1000),
+                "{} {style}: the table's KB against {bytes} bytes on disk",
+                font.as_str()
+            );
+        }
     }
 }
 
 #[test]
-fn every_bundled_face_covers_latin_extended_a() {
-    for (font, style, _, path) in files() {
-        let font = font.as_str();
+fn every_bundled_face_lacks_only_its_recorded_latin_extended_a_gaps() {
+    let files = files();
+    assert_eq!(files.len(), GAPS.len(), "one recorded gap list per file");
+    for (font, style, path) in files {
         let sfnt = open(&path);
         let face = parse(&sfnt);
-        let missing: Vec<char> = ('\u{100}'..='\u{17f}')
+        let missing: String = ('\u{100}'..='\u{17f}')
             .filter(|&c| face.glyph_index(c).is_none())
             .collect();
-        assert!(missing.is_empty(), "{font} {style} lacks {missing:?}");
+        let recorded = GAPS
+            .iter()
+            .find(|(f, s, _)| *f == font && *s == style)
+            .map(|(_, _, gaps)| *gaps);
+        assert_eq!(
+            Some(missing.as_str()),
+            recorded,
+            "{} {style}",
+            font.as_str()
+        );
     }
 }
 
