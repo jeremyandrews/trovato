@@ -391,7 +391,7 @@ pub(crate) async fn instantiate_and_call_export(
     epoch_deadline: u64,
     wallclock_ceiling: Duration,
 ) -> std::result::Result<String, ExportCallError> {
-    // Gander's plugin choke point: every tap and every plugin-to-plugin call
+    // The telemetry plugin choke point: every tap and every plugin-to-plugin call
     // is one span and one count here, and feeds `tap_duration_seconds`.
     let span = tracing::trace_span!(
         target: crate::telemetry::TARGET,
