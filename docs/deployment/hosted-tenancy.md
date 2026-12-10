@@ -345,6 +345,58 @@ Not yet per blog: two blogs owning a gather with one machine name, the display
 lens settings of a type, the static search index job (it reads the network's
 types), and an import record for types.
 
+## Plugins per blog
+
+The plugins installed on the install are the network's catalogue. Only the
+operator installs, upgrades and removes plugin code and enables or disables a
+plugin for the whole install (`trovato plugin install|enable|disable`, the
+network's `/admin/plugins`); no blog role reaches any of that. Each catalogue
+plugin then has a policy that says how blogs get it:
+
+```sh
+trovato plugin policy trovato_book blog_choice
+trovato plugin policy trovato_audit_log network_only
+trovato plugin policy jibnotes_site operator_assigned
+trovato plugin policy trovato_comments required
+```
+
+- `required` (the default, and what every plugin is after the upgrade): on for
+  every blog, and no blog can switch it off. Every blog runs exactly what it
+  ran before until the operator changes a policy.
+- `blog_choice`: off on a blog until the blog enables it. The blog's `owner`
+  role holds `administer blog plugins`, which switches it on that blog only
+  (the blog's plugin screen arrives with the admin screens).
+- `network_only`: runs on the network host, the CLI and network wide jobs,
+  never on a blog's own host, and no blog is offered it.
+- `operator_assigned`: runs only on the blogs the operator enables it for,
+  for one site's own plugin (a project's website, say). No blog's own roles
+  see it, enable it or disable it, not even on a blog it runs on.
+
+The operator switches a `blog_choice` or `operator_assigned` plugin on one
+blog with:
+
+```sh
+trovato blog plugin enable jibnotes trovato_book
+trovato blog plugin disable jibnotes trovato_book
+```
+
+A change reaches every server within a poll, with no restart. On a blog that
+does not run a plugin, the plugin is absent: its routes answer the not found
+page, it adds nothing to forms, menus or gathers, none of its taps, cron work
+for the blog or queued jobs from the blog run, and it stores nothing there.
+Disabling a plugin on a blog keeps what it stored there; enabling it again
+finds it. A plugin's migrations still run once per install, since the code is
+shared.
+
+A plugin's own table that holds one blog's content (`book_page`,
+`item_translation`, `editing_lock`, `doc_ingest_status`) names its blog in
+`tenant_id`, taken from the item each row is about. Plugin SQL over those
+tables is refused on a blog's own host, as over the kernel's per blog tables,
+until the host scopes plugin storage itself. Plugin cache entries, variables
+and jobs were already per blog.
+
+Plugin code a blog uploads itself is not supported before 1.0.
+
 ## Disabling a blog
 
 ```sh
