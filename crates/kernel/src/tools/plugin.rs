@@ -3,7 +3,7 @@
 //! A plugin returns its tools from `tap_tools`, which the kernel gathers once
 //! at boot, and answers a call through `tap_tool`, which only the invoker
 //! dispatches (the handlers built here are private to this module's closures
-//! and run by [`super::invoke`]). A declaration that breaks a rule is dropped,
+//! and run by [`super::invoke()`]). A declaration that breaks a rule is dropped,
 //! with the reason kept in [`PluginTools::rejections`] for the plugins admin
 //! page, and never fails a boot: the same stance the Assistant scope registry
 //! takes.
