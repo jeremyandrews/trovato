@@ -2,20 +2,21 @@
 
 use crate::redis_conn::BoundedRedis;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
 use redis::Client as RedisClient;
 use sqlx::PgPool;
 
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::middleware::language::LanguageSet;
 
 use crate::assistant::AssistantRegistry;
 use crate::batch::BatchService;
 use crate::cache::CacheLayer;
-use crate::config::{CacheConfig, Config};
+use crate::config::Config;
 use crate::config_storage::{ConfigStorage, DirectConfigStorage};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
@@ -35,7 +36,7 @@ use crate::search::SearchService;
 use crate::search::sentiment::SentimentQueue;
 use crate::services;
 use crate::stage::StageService;
-use crate::tap::{RequestServices, TapDispatcher, TapRegistry};
+use crate::tap::{DispatchOutcome, RequestServices, TapDispatcher, TapRegistry};
 use crate::theme::ThemeEngine;
 
 /// Shared application state.
@@ -183,6 +184,10 @@ struct AppStateInner {
     /// AI Assistant configuration service.
     ai_assistant: Arc<services::ai_assistant::AssistantService>,
 
+    /// The site's AI profile: guidance beneath the chatbot's and the
+    /// Assistant's core prompts.
+    ai_profile: Arc<services::ai_profile::AiProfileService>,
+
     /// Theme engine for template rendering.
     theme: Arc<ThemeEngine>,
 
@@ -268,6 +273,11 @@ struct AppStateInner {
     /// Email delivery service (available when SMTP_HOST is configured).
     email: Option<Arc<services::email::EmailService>>,
 
+    /// What is wrong with the startup settings (`crate::site_problems`).
+    site_problems: crate::site_problems::SiteProblems,
+    /// When account mail last logged that it was withheld (Unix seconds).
+    mail_warned_at: std::sync::atomic::AtomicI64,
+
     /// What the email service above was built from, without the secrets, for
     /// the site settings page to show.
     smtp_summary: crate::config::SmtpSummary,
@@ -275,6 +285,10 @@ struct AppStateInner {
     /// The operator's provider choice for every slot, as read at startup. Nothing
     /// at runtime changes it.
     slots: crate::slots::SlotChoices,
+
+    /// The geocoding service behind the `geo` host interface and the
+    /// `geo.geocode` slot.
+    geo: Arc<services::geo::GeoService>,
 
     // --- Optional services (available when their plugins are enabled) ---
     /// Audit logging service.
@@ -364,8 +378,8 @@ impl AppState {
         // The `full_html` sanitizer keeps a form action on this origin.
         crate::content::set_site_origin(&config.site_url);
 
-        // Load cache configuration from environment
-        let cache_config = CacheConfig::from_env();
+        // The `CACHE_TTL*` settings, resolved with the rest of the configuration.
+        let cache_config = config.cache.clone();
 
         // Create PostgreSQL pool
         let db = db::create_pool(config)
@@ -454,7 +468,10 @@ impl AppState {
             &config.uploads_dir,
             &config.files_url,
         )?;
-        let files = Arc::new(FileService::new(db.clone(), file_storage));
+        let files = Arc::new(
+            FileService::new(db.clone(), file_storage)
+                .with_upload_ceiling(config.runtime.upload_max_file_size),
+        );
 
         let direct_storage =
             Arc::new(DirectConfigStorage::new(db.clone()).with_files(files.clone()));
@@ -494,6 +511,7 @@ impl AppState {
         // installed on this deployment yet. One warning per start, naming
         // every such entry, so an operator sees a typo rather than silently
         // wondering why the plugin never reaches its destination.
+        let plugin_mail_allow = Arc::new(config.plugin_mail_address_allow.clone());
         let allow_unknown_plugins = config
             .plugin_http_private_allow
             .unknown_plugins(|name| discovered.contains_key(name));
@@ -596,6 +614,10 @@ impl AppState {
             .map(|(name, (_, dir))| (name.clone(), dir.clone()))
             .collect();
         enabled_plugin_dirs.sort();
+        // The kernel's spreads are compiled in: one that does not load, or a
+        // name declared twice, stops the start. Plugin `spreads/`
+        // directories are reserved for B478i and not read yet.
+        crate::display::spread::check_kernel().context("failed to load the kernel spreads")?;
         let page_builder_components = Arc::new(
             crate::content::page_builder_components::ComponentRegistry::load(
                 &enabled_plugin_dirs
@@ -742,7 +764,8 @@ impl AppState {
             crate::host::http::build_outbound_client(),
         )
         .with_plugin_runtime(plugin_runtime.clone())
-        .with_http_allow(plugin_http_allow.clone());
+        .with_http_allow(plugin_http_allow.clone())
+        .with_mail_address_allow(plugin_mail_allow.clone());
         let email = services::mail_slot::build_transport(
             &config.slots,
             smtp,
@@ -758,6 +781,36 @@ impl AppState {
                 config.mail.clone(),
             ))
         });
+
+        // The geocoding service (`geo.geocode` slot, `SLOT_GEO_GEOCODE`). The
+        // providers are the operator's choice, each with the minimum interval
+        // its manifest declared; the cache and the pace live in the service.
+        let geo_providers: Vec<services::geo::GeoProvider> = config
+            .slots
+            .providers(crate::slots::GEO_GEOCODE)
+            .iter()
+            .map(|p| services::geo::GeoProvider {
+                provider: p.clone(),
+                min_interval: match p {
+                    crate::slots::Provider::Plugin(name) => enabled_discovered
+                        .get(name)
+                        .and_then(|(info, _)| {
+                            info.slots.min_interval_ms.get(crate::slots::GEO_GEOCODE)
+                        })
+                        .map_or(std::time::Duration::ZERO, |ms| {
+                            std::time::Duration::from_millis(*ms)
+                        }),
+                    crate::slots::Provider::Builtin => std::time::Duration::ZERO,
+                },
+            })
+            .collect();
+        let geo = Arc::new(services::geo::GeoService::new(
+            db.clone(),
+            geo_providers,
+            tap_dispatcher.clone(),
+            slot_services.clone(),
+            config.geocode_cache_days,
+        ));
 
         use crate::tap::{RequestServices, RequestState, UserContext};
 
@@ -787,6 +840,7 @@ impl AppState {
             let tap_install_limiter = rate_limiter.clone();
             let tap_install_email = email.clone();
             let tap_install_http_allow = plugin_http_allow.clone();
+            let tap_install_mail_allow = plugin_mail_allow.clone();
             tokio::spawn(async move {
                 let http = crate::host::http::build_outbound_client();
                 // The sender drops only when `AppState::new` failed before
@@ -827,7 +881,8 @@ impl AppState {
                     )
                     .with_plugin_runtime(tap_install_dispatcher.runtime().clone())
                     .with_rate_limiter(tap_install_limiter.clone())
-                    .with_http_allow(tap_install_http_allow.clone());
+                    .with_http_allow(tap_install_http_allow.clone())
+                    .with_mail_address_allow(tap_install_mail_allow.clone());
                     if let Some(ref email) = tap_install_email {
                         install_services = install_services.with_email(email.clone());
                     }
@@ -835,22 +890,26 @@ impl AppState {
                     install_services.set_gather_service(&gather);
                     let install_state =
                         RequestState::new(UserContext::anonymous(), install_services);
-                    // dispatch_to_plugin returns None when the plugin does not
-                    // export tap_install (harmless) OR when the WASM call fails
-                    // (the dispatcher already logs an error in that case). The
-                    // claim stands either way — to retry, set
+                    // The claim stands whatever happens; to retry, set
                     // tap_install_called = FALSE in plugin_status and restart.
-                    let result = tap_install_dispatcher
-                        .dispatch_to_plugin("tap_install", "{}", plugin_name, install_state)
-                        .await;
-                    if result.is_some() {
-                        info!(plugin = %plugin_name, "tap_install dispatched");
-                    } else {
-                        warn!(
-                            plugin = %plugin_name,
-                            "tap_install not implemented or failed — check error log; \
-                             reset tap_install_called = FALSE in plugin_status to retry"
-                        );
+                    match tap_install_dispatcher
+                        .dispatch_to_plugin_outcome("tap_install", "{}", plugin_name, install_state)
+                        .await
+                    {
+                        DispatchOutcome::Ok(_) => {
+                            info!(plugin = %plugin_name, "tap_install dispatched");
+                        }
+                        DispatchOutcome::NoHandler => {
+                            debug!(plugin = %plugin_name, "plugin does not export tap_install");
+                        }
+                        failed => {
+                            warn!(
+                                plugin = %plugin_name,
+                                outcome = ?failed,
+                                "tap_install failed; reset tap_install_called = FALSE in \
+                                 plugin_status to retry"
+                            );
+                        }
                     }
                 }
             });
@@ -878,6 +937,7 @@ impl AppState {
             method: "GET".to_string(),
             handler_type: "page".to_string(),
             local_task: false,
+            request_headers: Vec::new(),
         });
 
         let menu_registry = Arc::new(menu_registry);
@@ -1064,7 +1124,11 @@ impl AppState {
 
         // Create AI provider service (also backs gather semantic search and
         // item-index embedding generation, so it is built before both).
-        let ai_providers = Arc::new(services::ai_provider::AiProviderService::new(db.clone()));
+        let ai_providers = Arc::new(services::ai_provider::AiProviderService::with_operator(
+            db.clone(),
+            &config.ai_operator,
+        )?);
+        tracing::info!(operator = %config.ai_operator, "loaded TROVATO_AI");
 
         // Create the pgvector store. Always constructable; it self-reports
         // availability (false when the extension is absent) and degrades
@@ -1212,6 +1276,7 @@ impl AppState {
         // `&AppState`, because it needs the tap dispatcher, the scope registry,
         // the provider service and the budget service all at once.
         let ai_assistant = Arc::new(services::ai_assistant::AssistantService::new(db.clone()));
+        let ai_profile = Arc::new(services::ai_profile::AiProfileService::new(db.clone()));
 
         // Build shared RequestServices for tap dispatch.
         // This gives plugins access to DB, cache, AI, and HTTP from host functions.
@@ -1237,6 +1302,7 @@ impl AppState {
         // cron and queue-worker paths get it from `CronService` below.
         .with_rate_limiter(rate_limiter.clone())
         .with_http_allow(plugin_http_allow.clone())
+        .with_mail_address_allow(plugin_mail_allow.clone())
         // One registry for the whole process, so its parsed-key cache (B273)
         // is shared across every request-path plugin call.
         .with_crypto_keys(Arc::new(services::crypto_keys::CryptoKeyRegistry::new(
@@ -1288,6 +1354,15 @@ impl AppState {
         // shared, weak cell.
         tap_services.set_gather_service(&gather);
         tap_services.set_group_service(&groups);
+        tap_services.set_geo_service(&geo);
+
+        // The document conversion service, for the `doc-convert` host interface.
+        // Cron holds the strong reference, as the services hold it weakly.
+        let doc_convert = Arc::new(services::doc_convert::DocConvertService::new(
+            db.clone(),
+            files.clone(),
+        ));
+        tap_services.set_doc_convert_service(&doc_convert);
 
         // Late-bind the item-access seam into the gather service (Story 3.4):
         // gather is constructed before ItemService, so it holds a OnceLock the
@@ -1315,10 +1390,12 @@ impl AppState {
         // And the gather service, so `query` from `tap_cron` and
         // `tap_queue_worker` runs on the same one request dispatch binds above.
         cron.set_gather_service(gather.clone());
+        cron.set_doc_convert_service(doc_convert.clone());
         // Same allowlist runtime `tap_services` carries, so `tap_cron` and
         // `tap_queue_worker` dispatch honor the same per-plugin grants a
         // request-path call does.
         cron.set_http_allow(plugin_http_allow.clone());
+        cron.set_mail_address_allow(plugin_mail_allow.clone());
 
         // Create batch service
         let batch = Arc::new(BatchService::new(redis.clone()));
@@ -1507,7 +1584,9 @@ impl AppState {
                     None
                 }
                 None => {
-                    tracing::error!("JWT_SECRET is not configured; OAuth2 disabled");
+                    tracing::info!(
+                        "OAuth2 is off: set JWT_SECRET (32 bytes or more) to turn it on"
+                    );
                     None
                 }
             }
@@ -1568,11 +1647,12 @@ impl AppState {
 
         // Spawn background cache reload tasks for collection caches.
         // These periodically reload all entries from the database so that
-        // external changes (CLI config import, second server) become visible
-        // within the TTL window.
+        // external changes (CLI config import, second server whose generation
+        // bump this one missed) become visible within one reload interval. The
+        // caches themselves never expire their entries (B332, B349).
         {
             let ct = content_types.clone();
-            let interval = cache_config.ttl_content_types;
+            let interval = ct.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1592,7 +1672,7 @@ impl AppState {
             if let Err(e) = rules.reload().await {
                 warn!(error = %e, "failed to load group types");
             }
-            let interval = cache_config.ttl_content_types;
+            let interval = content_types.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1660,6 +1740,7 @@ impl AppState {
                 ai_budgets,
                 ai_chat,
                 ai_assistant,
+                ai_profile,
                 theme,
                 forms,
                 files,
@@ -1681,9 +1762,16 @@ impl AppState {
                 session_registry,
                 recovery_flows,
                 recovery_providers,
+                mail_warned_at: std::sync::atomic::AtomicI64::new(0),
+                site_problems: crate::site_problems::detect(
+                    &config.site_url,
+                    email.is_some(),
+                    &config.smtp_from_email,
+                ),
                 email,
                 smtp_summary: config.smtp_summary(),
                 slots: config.slots.clone(),
+                geo,
                 audit,
                 content_lock,
                 image_styles,
@@ -1761,6 +1849,11 @@ impl AppState {
         // a bump from any server clears that cache here. A single server runs
         // this too; it then only ever sees its own bumps.
         crate::cache::generation::init(state.redis());
+        let writer = state.clone();
+        crate::cache::generation::set_local_clear(move |kind| {
+            let state = writer.clone();
+            async move { state.clear_local_cache(kind).await }
+        });
         let watched = state.clone();
         crate::cache::generation::spawn_watcher_from(
             state.redis().clone(),
@@ -1832,6 +1925,8 @@ impl AppState {
                 }
             }
             CacheKind::SiteConfig => {
+                services::ai_switch::invalidate();
+                services::ai_profile::invalidate();
                 self.front_page().clear();
                 self.gather().clear_site_settings();
                 self.items().view_counter().clear();
@@ -2143,6 +2238,11 @@ impl AppState {
         &self.inner.ai_assistant
     }
 
+    /// Get the AI profile service.
+    pub fn ai_profile(&self) -> &Arc<services::ai_profile::AiProfileService> {
+        &self.inner.ai_profile
+    }
+
     /// Get the file service.
     pub fn files(&self) -> &Arc<FileService> {
         &self.inner.files
@@ -2244,9 +2344,63 @@ impl AppState {
         self.inner.email.as_ref()
     }
 
+    /// What is wrong with the startup settings.
+    pub fn site_problems(&self) -> &crate::site_problems::SiteProblems {
+        &self.inner.site_problems
+    }
+
+    /// The problems to show the request being handled: none unless it reached
+    /// the site at a public address.
+    pub fn visible_site_problems(&self) -> Option<&crate::site_problems::SiteProblems> {
+        (self.inner.site_problems.any() && crate::site_problems::request_public_host().is_some())
+            .then_some(&self.inner.site_problems)
+    }
+
+    /// Whether account mail must not be sent on the request being handled: it
+    /// reached the site at a public address and the settings cannot send mail
+    /// whose links open. Logs one warning when so.
+    pub fn account_mail_unavailable(&self) -> bool {
+        let Some(problems) = self.visible_site_problems() else {
+            return false;
+        };
+        // An anonymous visitor can trigger this on every attempt, so the
+        // warning is given at most once a minute.
+        let now = chrono::Utc::now().timestamp();
+        let last = self.inner.mail_warned_at.load(Ordering::Relaxed);
+        if now - last >= 60
+            && self
+                .inner
+                .mail_warned_at
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                site_url = %problems.site_url,
+                site_address_unusable = problems.site_address,
+                no_mail_transport = problems.no_mail,
+                "account mail not sent: SITE_URL is unset or loopback, or no mail transport is configured"
+            );
+        }
+        true
+    }
+
+    /// The email service for account mail (verification, reset, new account
+    /// notice): none when [`Self::account_mail_unavailable`].
+    pub fn account_mail(&self) -> Option<&Arc<services::email::EmailService>> {
+        if self.account_mail_unavailable() {
+            return None;
+        }
+        self.email()
+    }
+
     /// The operator's provider choice for every slot.
     pub fn slots(&self) -> &crate::slots::SlotChoices {
         &self.inner.slots
+    }
+
+    /// The geocoding service (`geo.geocode` slot).
+    pub fn geo(&self) -> &Arc<services::geo::GeoService> {
+        &self.inner.geo
     }
 
     /// The SMTP configuration the email service was built from, without the
@@ -2503,6 +2657,19 @@ impl AppState {
             plugins,
             optional,
             circuit_breakers,
+            configuration: HealthConfiguration {
+                site_url: self.inner.site_problems.site_address.then(|| {
+                    format!(
+                        "SITE_URL is unset or loopback ({})",
+                        self.inner.site_problems.site_url
+                    )
+                }),
+                mail: self
+                    .inner
+                    .site_problems
+                    .no_mail
+                    .then(|| "no mail transport".to_string()),
+            },
         }
     }
 }
@@ -2529,6 +2696,19 @@ pub struct HealthReport {
     pub optional: Vec<(String, ServiceHealth)>,
     /// Circuit breaker states for external services.
     pub circuit_breakers: Vec<(String, CircuitBreakerHealth)>,
+    /// Settings that make the site misbehave without making it unavailable.
+    pub configuration: HealthConfiguration,
+}
+
+/// Configuration problems in a [`HealthReport`]: each entry is `null` when the
+/// setting is fine. A misconfiguration is not an outage, so these never change
+/// the probe's status word.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HealthConfiguration {
+    /// What is wrong with `SITE_URL`.
+    pub site_url: Option<String>,
+    /// What is wrong with the mail setup.
+    pub mail: Option<String>,
 }
 
 /// Circuit breaker health status.

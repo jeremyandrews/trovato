@@ -11,11 +11,40 @@
         return window.trovatoText ? window.trovatoText(source, args) : String(source).replace(/\{([a-z_]+)\}/g, function (m, k) { return args && Object.prototype.hasOwnProperty.call(args, k) ? String(args[k]) : m; });
     };
 
-    var MAX_FILE_SIZE = 10 * 1024 * 1024;
+    // The limit is the server's: the widget carries it (`data-max-size`), or
+    // asks for it once (`/file/upload-limit`). The check below is a convenience;
+    // the server checks again, and its answer is the one that counts.
+    var limitRequest = null;
+    function requestLimit() {
+        if (!limitRequest) {
+            limitRequest = Trovato.fetchJson('/file/upload-limit').catch(function() { return null; });
+        }
+        return limitRequest;
+    }
+
+    // 25 MiB, 2000 bytes: whole units, as the server writes sizes.
+    function humanSize(bytes) {
+        var units = [[1073741824, 'GiB'], [1048576, 'MiB'], [1024, 'KiB']];
+        for (var i = 0; i < units.length; i++) {
+            if (bytes >= units[i][0] && bytes % units[i][0] === 0) {
+                return (bytes / units[i][0]) + ' ' + units[i][1];
+            }
+        }
+        return bytes + ' bytes';
+    }
 
     function initFileUploadWidgets() {
         var widgets = document.querySelectorAll('.file-upload-widget');
         widgets.forEach(initWidget);
+        // The standalone dropzone template: its hint names the limit the server
+        // reports for this person when the page did not supply one.
+        document.querySelectorAll('[data-fill-upload-limit]').forEach(function (note) {
+            requestLimit().then(function (found) {
+                if (found && found.max_size_text) {
+                    note.textContent = '\u00b7 ' + tr('Max {size}', { size: found.max_size_text });
+                }
+            });
+        });
     }
 
     function initWidget(widget) {
@@ -26,6 +55,35 @@
         var fileInput = widget.querySelector('.file-upload-widget__file');
         var statusSpan = widget.querySelector('.file-upload-widget__status');
         var removeBtn = widget.querySelector('.file-upload-widget__remove');
+
+        // What this person may upload: from the widget, else from the server.
+        var limit = null;
+        if (widget.dataset.maxSize) {
+            var byMime = {};
+            try { byMime = JSON.parse(widget.dataset.maxSizeByMime || '{}'); } catch (e) { byMime = {}; }
+            limit = { max_size: Number(widget.dataset.maxSize), by_mime: byMime };
+        } else {
+            requestLimit().then(function(found) {
+                if (!found || !found.max_size) return;
+                limit = found;
+                var note = widget.querySelector('.file-upload-widget__max');
+                if (!note) {
+                    var help = widget.querySelector('.form-item__description');
+                    if (!help) return;
+                    note = document.createElement('span');
+                    note.className = 'file-upload-widget__max';
+                    help.insertBefore(document.createTextNode(' '), help.firstChild);
+                    help.insertBefore(note, help.firstChild);
+                }
+                note.textContent = tr('Max {size}.', { size: found.max_size_text });
+            });
+        }
+
+        function maxFor(file) {
+            if (!limit) return null;
+            var typed = limit.by_mime && limit.by_mime[file.type];
+            return typed ? Math.min(typed, limit.max_size) : limit.max_size;
+        }
 
         fileInput.addEventListener('change', function(e) {
             if (e.target.files.length === 0) return;
@@ -44,8 +102,9 @@
         });
 
         function uploadFile(file) {
-            if (file.size > MAX_FILE_SIZE) {
-                statusSpan.textContent = tr('File too large (max 10 MB)');
+            var max = maxFor(file);
+            if (max !== null && file.size > max) {
+                statusSpan.textContent = tr('File too large (max {size})', { size: humanSize(max) });
                 statusSpan.className = 'file-upload-widget__status file-upload-widget__status--error';
                 return;
             }

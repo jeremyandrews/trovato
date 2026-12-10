@@ -204,7 +204,7 @@ it.
 | Plugin templates and static files (`/static/plugins/<plugin>/`) | developer | `crates/kernel/src/routes/static_files.rs` | no | not taught: plugin authors' reference, in plugin-development.md |
 | Asset manifest hashing and static MIME types | operator | `crates/kernel/src/routes/static_files.rs` | no | not taught: internal (no user or developer action) |
 | Admin CSS layering (`admin.css` over `base.css`), light and dark, RTL | admin/developer | `static/css/admin.css` | no | not taught: internal (no user or developer action) |
-| Page builder editor (Puck) and rendering | user/developer | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
+| Page builder editor (Puck) and rendering (default on) | user/developer | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
 | `format_date` in the request's language, `time=true`, RFC 3339 input | developer | `crates/kernel/src/theme/engine.rs` | no | not taught: Ritrovo's templates call no `format_date` |
 | `plain_text` for teasers and previews (`{{ body.value \| plain_text \| truncate(length=200) }}`): tags stripped, references decoded, escaped once; never `striptags`, which keeps a stored `&amp;` for autoescape to escape again (`&amp;amp;`) | developer | `crates/kernel/src/theme/engine.rs` | no | not taught: Ritrovo's templates print no teaser of stored markup |
 
@@ -512,7 +512,7 @@ it.
 | trovato_locale: interface strings with .po import | admin | `plugins/trovato_locale/trovato_locale.info.toml` | yes: demo/config/locale/it.po | P7.6 |
 | trovato_media: media entity over file_managed | admin | `plugins/trovato_media/trovato_media.info.toml` | no | not taught: Ritrovo uses file fields, not media entities |
 | trovato_oauth2: OAuth2 server with JWT (missing migration fixed in 0.105) | developer | `plugins/trovato_oauth2/trovato_oauth2.info.toml` | no | not taught: Ritrovo issues no OAuth2 tokens; P8.1 sets its `JWT_SECRET` |
-| trovato_page_builder: Puck page composition (default off) | user | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
+| trovato_page_builder: Puck page composition (default on) | user | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
 | trovato_record_ref: reference lightweight-record type (default off) | developer | `plugins/trovato_record_ref/trovato_record_ref.info.toml` | no | not taught: reference plugin for record types |
 | trovato_recovery_ref: reference tap_account_recovery (default off) | developer | `plugins/trovato_recovery_ref/trovato_recovery_ref.info.toml` | no | not taught: reference plugin for account recovery |
 | trovato_redirects: redirects with alias-change tracking | admin | `plugins/trovato_redirects/trovato_redirects.info.toml` | no | P8.6 |

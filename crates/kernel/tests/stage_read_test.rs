@@ -125,7 +125,7 @@ async fn switch(
 
 /// Search JSON for `q`: the result ids and the reported total.
 async fn search(app: &TestApp, cookies: &str, q: &str) -> (Vec<String>, i64) {
-    let (status, body) = get(app, &format!("/api/search?q={q}"), cookies).await;
+    let (status, body) = get(app, &format!("/api/v1/search?q={q}"), cookies).await;
     assert_eq!(status, StatusCode::OK, "search answers: {body}");
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     let ids = json["data"]
@@ -180,7 +180,7 @@ async fn execute(
     stage: Option<Uuid>,
     page: u32,
 ) -> serde_json::Value {
-    let mut path = format!("/api/query/{query_id}/execute?page={page}");
+    let mut path = format!("/api/v1/query/{query_id}/execute?page={page}");
     if let Some(stage) = stage {
         path.push_str(&format!("&stage={stage}"));
     }

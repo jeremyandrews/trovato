@@ -18,6 +18,7 @@ pub mod block_types;
 pub mod body_field;
 pub mod comment_settings;
 pub mod compound;
+pub mod datetime;
 pub(crate) mod field_kind_taps;
 pub mod field_kinds;
 pub mod field_value;
@@ -44,7 +45,8 @@ pub use block_render::render_blocks;
 pub use block_types::{BlockTypeDefinition, BlockTypeRegistry};
 pub use field_values::{FieldValueError, InvalidFieldValues};
 pub use filter::{
-    FilterPipeline, Policy, TextFilter, TrustedHtmlFilter, set_site_origin, strip_html,
+    FilterPipeline, MarkdownFilter, Policy, TextFilter, TrustedHtmlFilter, set_site_origin,
+    strip_html,
 };
 pub use form::{
     FieldMode, FormBuilder, LOG_WEIGHT, STATUS_WEIGHT, SUBMIT_WEIGHT, extract_reference_id,

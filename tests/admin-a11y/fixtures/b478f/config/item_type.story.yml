@@ -1,0 +1,25 @@
+type: story
+label: Story
+description: A photo story from around Tuscany (the B478f spread fixtures).
+has_title: true
+title_label: Title
+plugin: core
+settings:
+  fields:
+  - cardinality: 1
+    field_name: field_image
+    field_type: File
+    label: Photo
+    required: false
+  - cardinality: 1
+    field_name: field_place
+    field_type:
+      Text:
+        max_length: 120
+    label: Place
+    required: false
+  - cardinality: 1
+    field_name: field_body
+    field_type: TextLong
+    label: Story
+    required: false

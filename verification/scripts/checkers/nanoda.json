@@ -1,0 +1,9 @@
+{
+  "use_stdin": true,
+  "nat_extension": true,
+  "string_extension": true,
+  "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+  "unpermitted_axiom_hard_error": true,
+  "print_axioms": false,
+  "print_success_message": true
+}

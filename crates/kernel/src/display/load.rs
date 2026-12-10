@@ -34,6 +34,8 @@ pub struct Rendered {
     /// The stylesheets its page builder fields' components declared, for
     /// the page head.
     pub stylesheets: Vec<String>,
+    /// The ES modules its page builder fields' gather references need.
+    pub scripts: Vec<String>,
     /// The first page builder field's root values (`page_root`), `None`
     /// when the item has none.
     pub page_root: Option<Value>,
@@ -58,12 +60,17 @@ pub struct Request<'a> {
     pub language: &'a str,
     /// The stage the item is read from.
     pub stage: Option<Uuid>,
+    /// When the item was created, Unix seconds, for the `created` pseudo
+    /// field; `None` for an unsaved item.
+    pub created: Option<i64>,
+    /// When the shown revision was saved, Unix seconds, for `changed`.
+    pub changed: Option<i64>,
 }
 
 /// The field names of `fields` drawn by `resolved`, in the order the plan
 /// walks them, with the look each is drawn with (`None`: no look draws
 /// it).
-fn walked<'a>(
+pub(crate) fn walked<'a>(
     resolved: &'a ResolvedLens,
     fields: &'a Value,
     definitions: &'a [FieldDefinition],
@@ -92,7 +99,12 @@ fn walked<'a>(
                 .iter()
                 .find(|d| d.field_name == name)
                 .map(|d| &d.field_type);
-            let look = look.or_else(|| looks::look_for_value(field_type, value).map(String::from));
+            let look = look.or_else(|| match field_type {
+                Some(t) if resolved.lens != super::lens::FULL => {
+                    Some(looks::default_look(&resolved.lens, t).to_string())
+                }
+                _ => looks::look_for_value(field_type, value).map(String::from),
+            });
             Some((name, look))
         })
         .collect()
@@ -115,6 +127,7 @@ pub(crate) async fn render(
         files: page.files.clone(),
         references: page.references.clone(),
         field_kinds: state.field_kinds().clone(),
+        image_styles: state.image_styles().is_some(),
         ..Support::default()
     };
 
@@ -157,6 +170,7 @@ pub(crate) async fn render(
     // Page builder fields run their gathers, so they are drawn here, in the
     // order the plan walks them; the first one's root values are the page's.
     let mut stylesheets: Vec<String> = Vec::new();
+    let mut scripts: Vec<String> = Vec::new();
     let mut page_root: Option<Value> = None;
     for (name, look) in &walk {
         if look.as_deref() != Some("page_builder") || !visibility.allows(name) {
@@ -165,12 +179,33 @@ pub(crate) async fn render(
         let Some(value) = request.fields.get(name) else {
             continue;
         };
-        match crate::routes::helpers::render_page_builder_field(state, viewer, value).await {
+        // The item is named in the log line of a component that cannot be
+        // drawn (RENDERING_ITEM), and the span names it and the field.
+        let span = tracing::info_span!(
+            "page_builder_field",
+            item_id = ?request.id,
+            field = %name
+        );
+        match crate::content::page_builder::RENDERING_ITEM
+            .scope(
+                request.id,
+                tracing::Instrument::instrument(
+                    crate::routes::helpers::render_page_builder_field(state, viewer, value),
+                    span,
+                ),
+            )
+            .await
+        {
             Ok(rendered) => {
                 support.page_builder.insert(name.clone(), rendered.html);
                 for sheet in rendered.stylesheets {
                     if !stylesheets.contains(&sheet) {
                         stylesheets.push(sheet);
+                    }
+                }
+                for script in rendered.scripts {
+                    if !scripts.contains(&script) {
+                        scripts.push(script);
                     }
                 }
                 if page_root.is_none() {
@@ -183,9 +218,30 @@ pub(crate) async fn render(
         }
     }
 
+    // The category terms a category look draws, when the lens has one:
+    // one batch, each vocabulary through the viewer's read rule.
+    let mut term_ids: Vec<Uuid> = Vec::new();
+    let mut trail = false;
+    for (name, look) in &walk {
+        let Some(look) = look.as_deref().filter(|l| l.starts_with("category_")) else {
+            continue;
+        };
+        if !visibility.allows(name) {
+            continue;
+        }
+        trail |= look == "category_trail";
+        term_ids.extend(crate::content::file_refs::uuid_values(
+            request.fields.get(name),
+        ));
+    }
+    if !term_ids.is_empty() {
+        support.terms = super::listing::load_terms(state, viewer, &term_ids, trail).await;
+    }
+
     // Items drawn through a reference look: loaded only when the lens in use
     // has one, a batch per depth, each access checked before it is kept.
-    load_targets(state, viewer, &resolved, request, &mut support).await;
+    let wanted = targets_of(&resolved, request.fields, request.definitions);
+    load_targets(state, viewer, wanted, &mut support).await;
 
     let item = ItemData {
         id: request.id,
@@ -193,6 +249,11 @@ pub(crate) async fn render(
         title: request.title.to_string(),
         fields: request.fields.clone(),
         definitions: request.definitions.to_vec(),
+        meta: super::plan::ItemMeta {
+            created: request.created,
+            changed: request.changed,
+            ..super::plan::ItemMeta::default()
+        },
     };
     let context = Context {
         tenant: crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
@@ -200,6 +261,7 @@ pub(crate) async fn render(
         theme_settings: Some(state.theme().current_settings()),
         stage: request.stage,
         heading_level: 1,
+        now: chrono::Utc::now().timestamp(),
     };
     let input = DisplayInput {
         item: &item,
@@ -218,6 +280,7 @@ pub(crate) async fn render(
     Rendered {
         tree,
         stylesheets,
+        scripts,
         page_root,
     }
 }
@@ -244,7 +307,7 @@ pub(crate) fn targets_of(
     for (name, look) in walked(resolved, fields, definitions) {
         let through_lens = match look.as_deref() {
             Some("reference_lens") => true,
-            Some("reference_label") => false,
+            Some("reference_label" | "reference_id" | "reference_chips") => false,
             _ => continue,
         };
         let lens = resolved
@@ -275,14 +338,12 @@ pub(crate) fn targets_of(
 /// resolved yet are resolved in one more lookup, under the rule
 /// `/files/{path}` applies. Nothing is loaded when no reference look is in
 /// use, which is the generated default's case.
-async fn load_targets(
+pub(crate) async fn load_targets(
     state: &AppState,
     viewer: &UserContext,
-    resolved: &ResolvedLens,
-    request: Request<'_>,
+    mut wanted: Vec<Wanted>,
     support: &mut Support,
 ) {
-    let mut wanted = targets_of(resolved, request.fields, request.definitions);
     let mut drawn: Vec<Uuid> = Vec::new();
     for _depth in 0..=MAX_DEPTH {
         let ids: Vec<Uuid> = wanted
@@ -327,6 +388,11 @@ async fn load_targets(
                     title: item.title.clone(),
                     fields: item.fields.clone(),
                     definitions,
+                    meta: super::plan::ItemMeta {
+                        created: Some(item.created),
+                        changed: Some(item.changed),
+                        ..super::plan::ItemMeta::default()
+                    },
                 },
             );
         }

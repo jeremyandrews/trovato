@@ -1,0 +1,14 @@
+# The `link_button` look (docs/design/display.md, section 2).
+label = "Button"
+accepts = ["link"]
+
+[[settings]]
+name = "new_tab"
+label = "Open in a new tab"
+type = "select"
+default = "as_stored"
+options = [
+  { value = "as_stored", label = "As each link says" },
+  { value = "always", label = "Always" },
+  { value = "never", label = "Never" },
+]

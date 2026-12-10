@@ -51,11 +51,16 @@ struct Oracle {
 impl Oracle {
     /// `None` when `TROVATO_SPEC_BIN` is not set.
     fn start() -> Option<Self> {
+        Self::with_args(&[])
+    }
+
+    fn with_args(args: &[&str]) -> Option<Self> {
         let Ok(bin) = std::env::var("TROVATO_SPEC_BIN") else {
             eprintln!("skipped: TROVATO_SPEC_BIN is not set (see verification/README.md)");
             return None;
         };
         let mut child = Command::new(&bin)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -672,6 +677,27 @@ steps!(
 // ---------------------------------------------------------------------------
 
 #[test]
+fn the_lean_echo_preserves_serde_facts() {
+    let started = std::time::Instant::now();
+    let Some(oracle) = Oracle::with_args(&["--echo"]) else {
+        return;
+    };
+    let oracle = RefCell::new(oracle);
+    let config = Config {
+        failure_persistence: None,
+        ..Config::default()
+    };
+    TestRunner::new(config)
+        .run(&facts(), |facts| {
+            let expected = serde_json::to_value(&facts).expect("facts serialize");
+            prop_assert_eq!(oracle.borrow_mut().ask(&facts), expected);
+            Ok(())
+        })
+        .expect("Lean echoes the serde fields");
+    println!("serde echo property: {:?}", started.elapsed());
+}
+
+#[test]
 fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
     let Some(oracle) = Oracle::start() else {
         return;
@@ -912,4 +938,114 @@ fn a_blank_line_gets_an_error_answer_and_the_stream_stays_in_step() {
         serde_json::json!({"allowed": true, "step": "role_own_unpublished"}),
         "the answer after the blank lines is the next line's"
     );
+}
+
+#[test]
+fn the_lean_decoder_assigns_each_serde_field() {
+    let started = std::time::Instant::now();
+    let Ok(bin) = std::env::var("TROVATO_SPEC_BIN") else {
+        return;
+    };
+    let fixture_bin = std::path::Path::new(&bin).with_file_name("decode_fixture");
+    let mut child = Command::new(fixture_bin)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start the direct decode test");
+    let mut input = child.stdin.take().expect("fixture input");
+    let memberships = [
+        Membership::NotMember,
+        Membership::Pending,
+        Membership::Invited,
+        Membership::Active,
+    ];
+    for (i, &step) in EVERY_STEP.iter().enumerate() {
+        let own_type = GroupTypeFacts {
+            machine_name: "own type".into(),
+            private: i == 4,
+            governs: vec!["own operation".into()],
+            roles: vec![GroupRoleFacts {
+                name: "role name".into(),
+                scope: [
+                    RoleScope::Outsider,
+                    RoleScope::Insider,
+                    RoleScope::Individual,
+                ][i % 3],
+                site_roles: vec!["mapped role".into()],
+                admin: i == 5,
+                permissions: vec!["role permission".into()],
+            }],
+        };
+        let facts = AccessFacts {
+            operation: "operation".into(),
+            viewer: ViewerFacts {
+                id: Uuid::from_u128(1),
+                authenticated: i == 0,
+                admin: i == 1,
+                background: i == 2,
+                permissions: vec!["viewer permission".into()],
+                site_roles: vec!["viewer role".into()],
+            },
+            item: ItemFacts {
+                id: Uuid::from_u128(2),
+                author_id: Uuid::from_u128(3),
+                published: i == 3,
+                item_type: "item type".into(),
+            },
+            stage: if i == 12 {
+                StageFacts::Missing
+            } else {
+                StageFacts::Found {
+                    machine_name: "stage name".into(),
+                    visibility: [
+                        StageVisibilityFact::Public,
+                        StageVisibilityFact::Accessible,
+                        StageVisibilityFact::Internal,
+                    ][i % 3],
+                }
+            },
+            groups: if i == 12 {
+                GroupAccessFacts::Unreadable
+            } else {
+                GroupAccessFacts::Read {
+                    own_type: (i != 11).then_some(own_type),
+                    own_standing: Standing {
+                        membership: memberships[i % 4],
+                        roles: vec!["own role".into()],
+                    },
+                    listed_as_content: i == 6,
+                    groups: vec![GroupStanding {
+                        group_type: GroupTypeFacts {
+                            machine_name: "listed type".into(),
+                            private: i == 8,
+                            governs: vec!["listed operation".into()],
+                            roles: vec![],
+                        },
+                        standing: Standing {
+                            membership: memberships[(i + 1) % 4],
+                            roles: vec!["listed role".into()],
+                        },
+                    }],
+                }
+            },
+            plugins: vec![
+                PluginVerdict::Neutral,
+                PluginVerdict::Deny,
+                PluginVerdict::GrantUnpublished,
+                PluginVerdict::Grant,
+            ],
+        };
+        let decision = AccessDecision {
+            allowed: i == 7,
+            step,
+        };
+        writeln!(
+            input,
+            "{}",
+            serde_json::json!({"facts": facts, "decision": decision})
+        )
+        .expect("write fixture");
+    }
+    drop(input);
+    assert!(child.wait().expect("wait for decode test").success());
+    println!("direct decode fixtures: {:?}", started.elapsed());
 }

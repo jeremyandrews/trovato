@@ -23,9 +23,11 @@ The authoritative source is `crates/plugin-sdk/src/host_errors.rs`.
 | -13 | `ERR_SERIALIZE_FAILED` | Result serialization to JSON failed | Kernel bug — file issue |
 | -14 | `ERR_PARAM_DESERIALIZE` | JSON parameter deserialization failed | Check parameter JSON format |
 | -15 | `ERR_INVALID_IDENTIFIER` | Invalid table or column name | Names must match `[a-zA-Z_][a-zA-Z0-9_]*` |
-| -82 | `ERR_DB_BATCH_TOO_LARGE` | `insert-many` was given more than 500 rows, or `search-index-enqueue` more than 10,000 ids; nothing was written (added by B80; B218) | Split the batch |
+| -82 | `ERR_DB_BATCH_TOO_LARGE` | `insert-many` was given more than 500 rows, `batch` more than 50 ops or a `batch` answer too large for the output buffer (rolled back), or `search-index-enqueue` more than 10,000 ids; nothing was written (added by B80; B218) | Split the batch |
+| -87 | `ERR_DB_GUARD_UNMATCHED` | A guarded `update` or `delete` of `batch` matched no row; the whole batch was rolled back (added by B491) | Treat it as "the condition no longer holds", for example a balance that is too low |
+| -88 | `ERR_DB_CONSTRAINT` | A unique or exclusion constraint refused a write of `batch`; the whole batch was rolled back (added by B491) | Treat it as "this fact was already recorded" |
 
-An array `where` on `update` or `delete` that is empty, names an unknown op, or has an empty `in` list is `-14`, as are `insert-many` rows that disagree on their columns, and a `search-index-enqueue` argument that is not a JSON array of UUIDs.
+An array `where` on `update` or `delete` that is empty, names an unknown op, or has an empty `in` list is `-14`, as are a `batch` that is empty or holds a malformed op, an `update` op with neither `set` nor `add`, `insert-many` rows that disagree on their columns, and a `search-index-enqueue` argument that is not a JSON array of UUIDs.
 
 ## AI API Errors
 
@@ -39,6 +41,7 @@ An array `where` on `update` or `delete` that is empty, names an unknown op, or 
 | -25 | `ERR_AI_PROVIDER_ERROR` | Provider returned non-2xx error | Check provider status; review request parameters |
 | -26 | `ERR_AI_BUDGET_EXCEEDED` | Token budget exceeded for current period | Wait for budget reset or increase limit in admin |
 | -27 | `ERR_AI_PERMISSION_DENIED` | User lacks AI permission | Grant `use ai` or operation-specific permission |
+| -29 | `ERR_AI_DISABLED` | `ai_disabled`: AI is turned off by policy | Skip the work and log once per job |
 
 ## HTTP API Errors
 
@@ -166,6 +169,20 @@ Returned by the `trovato:kernel/group-api` host functions (B298c).
 | -113 | `ERR_GROUP_CONFLICT` | The join policy or the membership's state does not allow it: a closed group, a request already waiting, an invitation that expired, nothing to answer | Re read the membership and offer the action that fits |
 | -114 | `ERR_GROUP_LIMIT` | The group is at its `max_members` | Tell the user the group is full |
 
+## Document Conversion Errors
+
+Returned by `host::convert_file` (`trovato:kernel/doc-convert` `convert-file`, B297c). The WIT contract names each by a short code.
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -120 | `ERR_DOC_NOT_FOUND` (`not-found`) | No such file, the id is not a uuid, or its bytes are gone from storage | Check the id |
+| -121 | `ERR_DOC_TOO_LARGE` (`too-large`) | Over the site's `max_input_bytes` or `max_pages`, a ZIP bomb, or a result larger than the output buffer | Ask for a smaller document |
+| -122 | `ERR_DOC_NEEDS_OCR` (`needs-ocr`) | A PDF with no text layer; not a failure of the file | Offer OCR elsewhere, or keep the file as it is |
+| -123 | `ERR_DOC_MALFORMED` (`malformed`) | Not a valid document of its kind, or the converter failed on it | Tell the user the file is damaged |
+| -124 | `ERR_DOC_UNSUPPORTED` (`unsupported`) | A file type the converter does not handle | Convert only DOCX, ODT, PDF and plain text |
+| -125 | `ERR_DOC_TIMED_OUT` (`timed-out`) | The conversion passed the site's `time_limit_secs` and was abandoned | Try a smaller document |
+| -126 | `ERR_DOC_DENIED` (`denied`) | The acting user may not view the file, or a background call from a plugin without `item_background` | Check access, or declare `item_background` |
+
 ## User Directory Errors
 
 Returned by `host::load_users`, `host::find_user_by_name` and
@@ -181,10 +198,11 @@ the other two by B179).
 | -76 | `ERR_USER_NAME_INVALID` | `find-user-by-name`'s name was empty or longer than 255 characters | Pass a name within that range |
 | -77 | `ERR_USER_NAME_PREFIX_INVALID` | `find-users-by-name-prefix`'s prefix was empty or longer than 255 characters | Pass a prefix within that range |
 
-## Mail to Member Errors
+## Mail to Member and Address Errors
 
 Returned by `host::mail_send_to_user` (`trovato:kernel/mail` `send-to-user`,
-added by B73), besides the `ERR_MAIL_*` codes `mail_send_to_site_contacts`
+added by B73) and `host::mail_send_to_address` (`send-to-address`, added by
+B483), besides the `ERR_MAIL_*` codes `mail_send_to_site_contacts`
 returns for a malformed message (-52), no SMTP host (-50), a failed delivery
 (-54) and a spent bucket (-55).
 
@@ -193,6 +211,8 @@ returns for a malformed message (-52), no SMTP host (-50), a failed delivery
 | -56 | `ERR_MAIL_USERS_DENIED` | The plugin does not declare `mail_users = true` under `[capabilities]` | Declare it, if the plugin needs to mail members |
 | -57 | `ERR_MAIL_RECIPIENT_UNAVAILABLE` | No such user, the user is blocked, or the user has no address (one code for all three) | Do not retry |
 | -58 | `ERR_MAIL_OPTED_OUT` | The member unsubscribed from this plugin's mail | Do not retry; the member can resubscribe from their account page |
+| -59 | `ERR_MAIL_ADDRESS_DENIED` | `send-to-address` without both grants: the `mail_addresses = true` capability and the operator's `PLUGIN_MAIL_ADDRESS_ALLOW` (one code for both) | Declare the capability and ask the operator to name the plugin |
+| -66 | `ERR_MAIL_ADDRESS_INVALID` | The address is not exactly one plain mailbox (display name, list, control character, over 254 bytes, or not an address) | Fix the address; do not retry unchanged |
 
 ## Queue API Errors
 
@@ -202,9 +222,10 @@ parameter read, `-4` malformed payload JSON, `-5` DB insert failed. The additive
 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
-| -34 | `ERR_QUEUE_INVALID_PAYLOAD` | `enqueue` payload was not valid JSON | Serialize a valid JSON value |
+| -34 | `ERR_QUEUE_INVALID_PAYLOAD` | `enqueue` or `push-to` payload was not valid JSON | Serialize a valid JSON value |
 | -35 | `ERR_QUEUE_INVALID_OPTS` | `enqueue` opts were not a valid `{priority?, delay?}` object | Build opts with `QueueOptions` |
-| -36 | `ERR_QUEUE_INSERT_FAILED` | `enqueue` DB insert failed | Transient — the job was not enqueued; retry |
+| -36 | `ERR_QUEUE_INSERT_FAILED` | `enqueue` or `push-to` DB insert failed | Transient — the job was not enqueued; retry |
+| -42 | `ERR_QUEUE_PUSH_REFUSED` | `push-to` refused: the owner is not loaded, does not declare the queue, or does not list the caller in `shared_with` (added by B81a) | Ask the owner to list your plugin; nothing was stored |
 
 See [`plugin-queue.md`](plugin-queue.md) for queue semantics (at-least-once delivery, backoff, dead-lettering).
 

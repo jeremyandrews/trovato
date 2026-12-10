@@ -3,9 +3,10 @@
 //!
 //! A lens is a name. For each item type it may have a stored configuration;
 //! without one the kernel generates the default from the type's field list,
-//! so every lens works for every type the moment the type exists. Only
-//! `full` is a kernel lens in this release; the other core lenses arrive
-//! with the looks catalogue.
+//! so every lens works for every type the moment the type exists. The eight
+//! core lenses are the kernel's; a site builder adds a lens name by saving a
+//! configuration under it, and a type with none for that name draws the
+//! `summary` default.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -20,12 +21,131 @@ use crate::settings_schema::validate::{ItemField, ValidationContext};
 /// The lens the item page draws an item through.
 pub const FULL: &str = "full";
 
-/// The kernel's lens names.
-pub const KERNEL_LENSES: &[&str] = &[FULL];
+/// The longest label a lens entry may give, in characters.
+const MAX_LABEL: usize = 200;
+/// The blog listing's and the front page's teaser.
+pub const SUMMARY: &str = "summary";
+/// A grid or carousel cell.
+pub const CARD: &str = "card";
+/// One line: the title, linked.
+pub const COMPACT: &str = "compact";
+/// The first row, or a page builder hero: the image behind the title.
+pub const HERO: &str = "hero";
+/// An item referenced inside another, in a bordered box.
+pub const EMBED: &str = "embed";
+/// An RSS or Atom entry.
+pub const FEED: &str = "feed";
+/// A search result.
+pub const SEARCH_RESULT: &str = "search_result";
 
-/// The lens names that exist, for the settings schema's `lens` kind.
+/// The kernel's lens names.
+pub const KERNEL_LENSES: &[&str] = &[
+    FULL,
+    SUMMARY,
+    CARD,
+    COMPACT,
+    HERO,
+    EMBED,
+    FEED,
+    SEARCH_RESULT,
+];
+
+/// The lens names that exist, for the settings schema's `lens` kind: the
+/// kernel's, and every name a site builder saved a configuration under.
 pub fn lens_names() -> BTreeSet<String> {
-    KERNEL_LENSES.iter().map(|s| (*s).to_string()).collect()
+    let mut names: BTreeSet<String> = KERNEL_LENSES.iter().map(|s| (*s).to_string()).collect();
+    names.extend(super::store::stored_lens_names());
+    names
+}
+
+/// The pseudo fields a lens may list beside the type's fields, each with
+/// the type name its looks accept. Their values come from the item itself,
+/// not its fields, so field access does not apply to them; a type that
+/// declares a field of one of these names draws that field instead.
+pub const PSEUDO_FIELDS: &[(&str, &str)] = &[
+    ("title", "title"),
+    ("created", "date"),
+    ("changed", "date"),
+    ("author", "author"),
+    ("type", "type"),
+    ("read_more", "read_more"),
+    ("excerpt", "excerpt"),
+];
+
+/// The type name of `name` as a pseudo field of a type with `fields`, or
+/// `None` when it is not one (or the type declares a field of that name).
+pub fn pseudo_type(name: &str, fields: &[FieldDefinition]) -> Option<&'static str> {
+    if fields.iter().any(|f| f.field_name == name) {
+        return None;
+    }
+    PSEUDO_FIELDS
+        .iter()
+        .find(|(pseudo, _)| *pseudo == name)
+        .map(|(_, t)| *t)
+}
+
+/// How a field with several values shows them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValuesSetting {
+    /// Show only the first this many (after `offset`); none shows all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<u32>,
+    /// Skip this many first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: u32,
+    /// How the values are joined.
+    #[serde(default, skip_serializing_if = "is_default_join")]
+    pub join: Join,
+    /// The separator a `separator` join puts between values; none is the
+    /// look's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
+}
+
+impl ValuesSetting {
+    /// Whether it is the default: every value, joined the look's own way.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `values` cut by `offset` and `first`.
+    pub fn cut<T: Clone>(&self, values: &[T]) -> Vec<T> {
+        let skipped = values.iter().skip(self.offset as usize);
+        match self.first {
+            Some(n) => skipped.take(n as usize).cloned().collect(),
+            None => skipped.cloned().collect(),
+        }
+    }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_default_join(join: &Join) -> bool {
+    *join == Join::Separator
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// How several values are joined.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Join {
+    /// One after another, with the separator between.
+    #[default]
+    Separator,
+    /// A bulleted list.
+    Ul,
+    /// A numbered list.
+    Ol,
 }
 
 /// The most fields one lens configuration lists.
@@ -132,6 +252,54 @@ pub struct LensField {
     /// The layout region it is drawn in; none is `body`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+    /// Which values it shows and how they are joined.
+    #[serde(default, skip_serializing_if = "ValuesSetting::is_default")]
+    pub values: ValuesSetting,
+    /// Whether it is left out entirely (no wrapper, no label) when it has
+    /// nothing to show. On by default.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub hide_empty: bool,
+    /// A class from the look's declared classes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// Its label in the site's source language, instead of the field's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_text: Option<String>,
+    /// Display strings in other languages, by language code, then key: the
+    /// `label`, and any text setting of the look by its name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub translations: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl LensField {
+    /// An entry for `field`, drawn with `look` and `settings`, its label at
+    /// `label`, every other setting at its default.
+    pub fn new(
+        field: &str,
+        look: Option<&str>,
+        settings: Map<String, Value>,
+        label: LabelPosition,
+    ) -> Self {
+        Self {
+            field: field.to_string(),
+            look: look.map(str::to_string),
+            settings,
+            label,
+            group: None,
+            region: None,
+            values: ValuesSetting::default(),
+            hide_empty: true,
+            class: None,
+            label_text: None,
+            translations: BTreeMap::new(),
+        }
+    }
+
+    /// The entry drawn in `region`.
+    pub fn in_region(mut self, region: &str) -> Self {
+        self.region = Some(region.to_string());
+        self
+    }
 }
 
 /// One group of a lens configuration.
@@ -197,30 +365,280 @@ pub struct ResolvedLens {
 }
 
 impl ResolvedLens {
-    /// The default `lens` configuration for a type with `fields`: every field
-    /// in the type's field order, each through its type's default look with
-    /// an inline label, in one `stack`.
+    /// The configuration the kernel generates for `lens` on a type with
+    /// `fields`, when none is stored (`docs/design/display.md`, section 3):
+    ///
+    /// - `full`: every field in the type's field order, each through the
+    ///   look the item page drew it with, labels inline, in one `stack`;
+    /// - `summary` (and any name a site builder added): the title linked,
+    ///   the date, the author, the summary field or the body trimmed to 200
+    ///   characters at a word boundary, a "Read more" link;
+    /// - `card`: the first image field, the title linked, the summary
+    ///   trimmed to 160 characters;
+    /// - `compact`: the title linked;
+    /// - `hero`: the first image as the background, the title and summary
+    ///   over it;
+    /// - `embed`: the title, the first image and the summary;
+    /// - `feed`: the summary, then the body (an entry's content when the
+    ///   feed asks for full content);
+    /// - `search_result`: the title linked, the highlighted excerpt, the
+    ///   type and the date.
     pub fn generated(lens: &str, fields: &[FieldDefinition]) -> Self {
         Self {
             lens: lens.to_string(),
-            config: LensConfig {
-                layout: Layout::Stack,
-                fields: fields
-                    .iter()
-                    .map(|f| LensField {
-                        field: f.field_name.clone(),
-                        look: None,
-                        settings: Map::new(),
-                        label: LabelPosition::Inline,
-                        group: None,
-                        region: None,
-                    })
-                    .collect(),
-                groups: Vec::new(),
-            },
+            config: generated_config(lens, fields),
             generated: true,
             version: 0,
         }
+    }
+}
+
+/// The names of a summary field, in the order one is preferred: what
+/// content types declare for a hand written teaser.
+pub const SUMMARY_FIELD_NAMES: &[&str] = &[
+    "field_summary",
+    "summary",
+    "field_teaser",
+    "field_description",
+];
+
+/// The names of a body field, in the order one is preferred (BL-21: the
+/// field goes by two names).
+pub const BODY_FIELD_NAMES: &[&str] = &["field_body", "body"];
+
+/// The type's summary field: the first of [`SUMMARY_FIELD_NAMES`] it
+/// declares as text.
+pub fn summary_field(fields: &[FieldDefinition]) -> Option<&FieldDefinition> {
+    SUMMARY_FIELD_NAMES.iter().find_map(|name| {
+        fields.iter().find(|f| {
+            f.field_name == *name
+                && matches!(f.field_type, FieldType::Text { .. } | FieldType::TextLong)
+        })
+    })
+}
+
+/// The type's body: the first of [`BODY_FIELD_NAMES`] it declares as text,
+/// else its first long text field.
+pub fn body_field(fields: &[FieldDefinition]) -> Option<&FieldDefinition> {
+    BODY_FIELD_NAMES
+        .iter()
+        .find_map(|name| {
+            fields.iter().find(|f| {
+                f.field_name == *name
+                    && matches!(f.field_type, FieldType::Text { .. } | FieldType::TextLong)
+            })
+        })
+        .or_else(|| {
+            fields.iter().find(|f| {
+                matches!(f.field_type, FieldType::TextLong)
+                    && summary_field(fields).is_none_or(|s| s.field_name != f.field_name)
+            })
+        })
+}
+
+/// The type's first image field: the first File field whose name says it
+/// holds images, else its first File field. The image looks draw only the
+/// image files of whichever it is.
+pub fn image_field(fields: &[FieldDefinition]) -> Option<&FieldDefinition> {
+    let files = || {
+        fields
+            .iter()
+            .filter(|f| matches!(f.field_type, FieldType::File))
+    };
+    files()
+        .find(|f| {
+            let name = f.field_name.to_ascii_lowercase();
+            [
+                "image",
+                "photo",
+                "picture",
+                "cover",
+                "hero",
+                "thumbnail",
+                "media",
+            ]
+            .iter()
+            .any(|w| name.contains(w))
+        })
+        .or_else(|| files().next())
+}
+
+fn settings(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+/// The summary entry: the summary field whole when the type has one and it
+/// is filled in, else the body trimmed to `length` characters.
+fn summary_entry(
+    fields: &[FieldDefinition],
+    length: u32,
+    plain: bool,
+    ellipsis: &str,
+) -> Option<LensField> {
+    let summary = summary_field(fields);
+    let shown = body_field(fields).or(summary)?;
+    let mut s = serde_json::json!({ "length": length, "plain": plain, "ellipsis": ellipsis });
+    if let Some(summary) = summary
+        && summary.field_name != shown.field_name
+    {
+        s["summary_field"] = Value::String(summary.field_name.clone());
+    }
+    Some(LensField::new(
+        &shown.field_name,
+        Some("text_summary_or_trimmed"),
+        settings(s),
+        LabelPosition::Hidden,
+    ))
+}
+
+fn title_entry(heading_level: u8, link: bool) -> LensField {
+    LensField::new(
+        "title",
+        Some("title"),
+        settings(serde_json::json!({ "heading_level": heading_level, "link": link })),
+        LabelPosition::Hidden,
+    )
+}
+
+fn generated_config(lens: &str, fields: &[FieldDefinition]) -> LensConfig {
+    let hidden = LabelPosition::Hidden;
+    let mut out: Vec<LensField> = Vec::new();
+    let mut layout = Layout::Stack;
+    match lens {
+        FULL => {
+            out = fields
+                .iter()
+                .map(|f| {
+                    match (
+                        &f.field_type,
+                        f.settings.get("image_style").and_then(Value::as_str),
+                    ) {
+                        // A RecordReference field's `settings.image_style` moves
+                        // into its look ("Migrating field settings"): the look
+                        // that drew it, now holding the style as its setting.
+                        (FieldType::RecordReference(_), Some(style)) if !style.is_empty() => {
+                            LensField::new(
+                                &f.field_name,
+                                Some("record_reference_template"),
+                                settings(serde_json::json!({ "image_style": style })),
+                                LabelPosition::Inline,
+                            )
+                        }
+                        _ => LensField::new(&f.field_name, None, Map::new(), LabelPosition::Inline),
+                    }
+                })
+                .collect();
+        }
+        CARD => {
+            if let Some(image) = image_field(fields) {
+                let mut entry = LensField::new(
+                    &image.field_name,
+                    Some("image"),
+                    settings(serde_json::json!({ "link": "item" })),
+                    hidden,
+                );
+                entry.values.first = Some(1);
+                out.push(entry);
+            }
+            out.push(title_entry(2, true));
+            out.extend(summary_entry(fields, 160, true, "…"));
+        }
+        COMPACT => {
+            out.push(LensField::new(
+                "title",
+                Some("text_linked"),
+                Map::new(),
+                hidden,
+            ));
+        }
+        HERO => {
+            layout = Layout::Overlay;
+            if let Some(image) = image_field(fields) {
+                let mut entry = LensField::new(
+                    &image.field_name,
+                    Some("image_background"),
+                    Map::new(),
+                    hidden,
+                )
+                .in_region("media");
+                entry.values.first = Some(1);
+                out.push(entry);
+            }
+            out.push(title_entry(2, true).in_region("body"));
+            out.extend(summary_entry(fields, 200, true, "…").map(|e| e.in_region("body")));
+        }
+        EMBED => {
+            out.push(title_entry(2, true));
+            if let Some(image) = image_field(fields) {
+                let mut entry =
+                    LensField::new(&image.field_name, Some("image"), Map::new(), hidden);
+                entry.values.first = Some(1);
+                out.push(entry);
+            }
+            out.extend(summary_entry(fields, 200, true, "…"));
+        }
+        FEED => {
+            // The first field is the entry's summary; the rest are its
+            // content, printed when the feed asks for full content.
+            out.extend(summary_entry(fields, 300, true, "..."));
+            if let Some(body) = body_field(fields) {
+                out.push(LensField::new(
+                    &body.field_name,
+                    Some("text_formatted"),
+                    Map::new(),
+                    hidden,
+                ));
+            }
+        }
+        SEARCH_RESULT => {
+            out.push(title_entry(2, true));
+            out.push(LensField::new(
+                "excerpt",
+                Some("excerpt"),
+                Map::new(),
+                hidden,
+            ));
+            out.push(LensField::new(
+                "type",
+                Some("text_plain"),
+                Map::new(),
+                hidden,
+            ));
+            out.push(LensField::new(
+                "created",
+                Some("date"),
+                settings(serde_json::json!({ "preset": "medium" })),
+                hidden,
+            ));
+        }
+        // `summary`, and any lens a site builder named: the summary default.
+        _ => {
+            out.push(title_entry(2, true));
+            out.push(LensField::new(
+                "created",
+                Some("date"),
+                settings(serde_json::json!({ "preset": "long" })),
+                hidden,
+            ));
+            out.push(LensField::new("author", Some("author"), Map::new(), hidden));
+            // Plain text, as both teasers it replaces were: a cut never
+            // leaves a tag open and never carries a heading into a list.
+            out.extend(summary_entry(fields, 200, true, "…"));
+            out.push(LensField::new(
+                "read_more",
+                Some("read_more"),
+                Map::new(),
+                hidden,
+            ));
+        }
+    }
+    LensConfig {
+        layout,
+        fields: out,
+        groups: Vec::new(),
     }
 }
 
@@ -244,6 +662,7 @@ pub fn field_type_name(field_type: &FieldType) -> &'static str {
         FieldType::Link => "link",
         FieldType::List => "list",
         FieldType::Telephone => "telephone",
+        FieldType::DateTime => "datetime",
         FieldType::Plugin { .. } => "plugin",
         _ => "other",
     }
@@ -350,12 +769,11 @@ pub fn is_lens_name(name: &str) -> bool {
 pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> Vec<LensError> {
     let mut errors = Vec::new();
     let mut fail = |path: String, message: String| errors.push(LensError { path, message });
-    if !lens_names().contains(lens) {
+    if !is_lens_name(lens) {
         fail(
             String::new(),
             format!(
-                "there is no lens '{lens}'; the lenses are {}",
-                KERNEL_LENSES.join(", ")
+                "'{lens}' is not a lens name: lowercase letters, digits and underscores, starting with a letter"
             ),
         );
     }
@@ -372,13 +790,21 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
         );
     }
     let regions = config.layout.regions();
-    let item_fields: Vec<ItemField> = fields
+    let mut item_fields: Vec<ItemField> = fields
         .iter()
         .map(|f| ItemField {
             name: f.field_name.clone(),
             field_type: field_type_name(&f.field_type).to_string(),
         })
         .collect();
+    for (pseudo, type_name) in PSEUDO_FIELDS {
+        if pseudo_type(pseudo, fields).is_some() {
+            item_fields.push(ItemField {
+                name: (*pseudo).to_string(),
+                field_type: (*type_name).to_string(),
+            });
+        }
+    }
     let look_types = looks::accepted_types();
     let lens_names = lens_names();
 
@@ -431,13 +857,24 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
     for (i, entry) in config.fields.iter().enumerate() {
         let path = format!("fields.{i}");
         let definition = fields.iter().find(|f| f.field_name == entry.field);
-        if !seen.insert(entry.field.as_str()) {
+        // A field may be shown twice, each time through a different look
+        // (the `feed` lens's summary and content are both the body); never
+        // twice the same way.
+        let look = entry.look.clone().unwrap_or_else(|| {
+            definition
+                .map(|d| super::looks::default_look(lens, &d.field_type).to_string())
+                .unwrap_or_default()
+        });
+        if !seen.insert((entry.field.clone(), look)) {
             fail(
                 format!("{path}.field"),
                 format!("field '{}' is listed twice", entry.field),
             );
         }
-        let field_type = definition.map(|d| field_type_name(&d.field_type));
+        let pseudo = pseudo_type(&entry.field, fields);
+        let field_type = definition
+            .map(|d| field_type_name(&d.field_type))
+            .or(pseudo);
         if let Some(schema) = FIELD.as_ref() {
             let ctx = ValidationContext {
                 item_fields: Some(&item_fields),
@@ -461,15 +898,85 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
         }
         let look_name = match (&entry.look, definition) {
             (Some(look), _) => Some(look.clone()),
-            (None, Some(def)) => Some(looks::default_look_for_type(&def.field_type).to_string()),
-            (None, None) => None,
+            (None, Some(def)) => Some(looks::default_look(lens, &def.field_type).to_string()),
+            (None, None) => pseudo.and_then(pseudo_default_look).map(str::to_string),
         };
         match look_name.as_deref().and_then(looks::find) {
             Some(look) => {
                 let ctx = ValidationContext {
                     lenses: Some(&lens_names),
+                    item_fields: Some(&item_fields),
                     ..ValidationContext::default()
                 };
+                if let Some(class) = &entry.class
+                    && !look.classes().iter().any(|c| c == class)
+                {
+                    fail(
+                        format!("{path}.class"),
+                        format!(
+                            "look '{}' declares no class '{class}'{}",
+                            look.name(),
+                            if look.classes().is_empty() {
+                                String::new()
+                            } else {
+                                format!("; it declares {}", look.classes().join(", "))
+                            }
+                        ),
+                    );
+                }
+                if look.name() == "date_custom"
+                    && let Some(pattern) = entry.settings.get("pattern").and_then(Value::as_str)
+                    && !super::format::valid_pattern(pattern)
+                {
+                    fail(
+                        format!("{path}.settings.pattern"),
+                        format!(
+                            "a letter outside a date token; the tokens are {}",
+                            super::format::DATE_TOKENS.join(", ")
+                        ),
+                    );
+                }
+                for (language, strings) in &entry.translations {
+                    for key in strings.keys() {
+                        let text_setting = look.schema().setting(key).is_some_and(|s| {
+                            matches!(s.kind, crate::settings_schema::FieldKind::Text { .. })
+                        });
+                        if key != "label" && !text_setting {
+                            fail(
+                                format!("{path}.translations.{language}.{key}"),
+                                "only the label and the look's text settings are translated".into(),
+                            );
+                        }
+                    }
+                    // A translated setting is held to the same rules as the
+                    // setting it replaces.
+                    let mut translated = entry.settings.clone();
+                    for (key, text) in strings {
+                        if key != "label" {
+                            translated.insert(key.clone(), Value::String(text.clone()));
+                        }
+                    }
+                    if let Err(problems) = look.schema().validate(&Value::Object(translated), &ctx)
+                    {
+                        for problem in problems {
+                            if strings.contains_key(&problem.path) {
+                                fail(
+                                    format!("{path}.translations.{language}.{}", problem.path),
+                                    problem.message,
+                                );
+                            }
+                        }
+                    }
+                    if strings
+                        .get("label")
+                        .is_some_and(|l| l.chars().count() > MAX_LABEL)
+                    {
+                        fail(
+                            format!("{path}.translations.{language}.label"),
+                            format!("at most {MAX_LABEL} characters"),
+                        );
+                    }
+                }
                 if let Err(problems) = look
                     .schema()
                     .validate(&Value::Object(entry.settings.clone()), &ctx)
@@ -484,6 +991,30 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
                 "settings need a look that declares them".into(),
             ),
             None => {}
+        }
+        if entry.values.first == Some(0) {
+            fail(format!("{path}.values.first"), "must be at least 1".into());
+        }
+        if entry
+            .values
+            .separator
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > 16)
+        {
+            fail(
+                format!("{path}.values.separator"),
+                "at most 16 characters".into(),
+            );
+        }
+        if entry
+            .label_text
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > MAX_LABEL)
+        {
+            fail(
+                format!("{path}.label_text"),
+                format!("at most {MAX_LABEL} characters"),
+            );
         }
         if let Some(group) = &entry.group
             && !group_names.contains(group.as_str())
@@ -506,6 +1037,20 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
         }
     }
     errors
+}
+
+/// The look a pseudo field of type `type_name` is drawn with when its entry
+/// names none.
+pub fn pseudo_default_look(type_name: &str) -> Option<&'static str> {
+    Some(match type_name {
+        "title" => "title",
+        "date" => "date",
+        "author" => "author",
+        "type" => "text_plain",
+        "read_more" => "read_more",
+        "excerpt" => "excerpt",
+        _ => return None,
+    })
 }
 
 fn group_kind_name(kind: GroupKind) -> &'static str {
@@ -543,26 +1088,36 @@ pub fn read_lenient(
     let groups: HashSet<String> = config.groups.iter().map(|g| g.name.clone()).collect();
     let regions = config.layout.regions();
     config.fields.retain(|entry| {
-        let known = fields.iter().any(|f| f.field_name == entry.field);
+        let known = fields.iter().any(|f| f.field_name == entry.field)
+            || pseudo_type(&entry.field, fields).is_some();
         if !known {
             tracing::warn!(lens = %owner, field = %entry.field, "lens names a field the type no longer has; left out");
         }
         known
     });
-    let mut seen = HashSet::new();
-    config
-        .fields
-        .retain(|entry| seen.insert(entry.field.clone()));
     for entry in &mut config.fields {
-        let Some(def) = fields.iter().find(|f| f.field_name == entry.field) else {
-            continue;
+        let type_name = match fields.iter().find(|f| f.field_name == entry.field) {
+            Some(def) => field_type_name(&def.field_type),
+            None => match pseudo_type(&entry.field, fields) {
+                Some(t) => t,
+                None => continue,
+            },
         };
         if let Some(look) = &entry.look
-            && !looks::find(look).is_some_and(|l| l.accepts(&def.field_type))
+            && !looks::find(look).is_some_and(|l| l.accepts_name(type_name))
         {
             tracing::warn!(lens = %owner, field = %entry.field, look = %look, "lens names a look that cannot draw the field; its default look is used");
             entry.look = None;
             entry.settings = Map::new();
+        }
+        if let Some(class) = &entry.class
+            && !entry
+                .look
+                .as_deref()
+                .and_then(looks::find)
+                .is_some_and(|l| l.classes().iter().any(|c| c == class))
+        {
+            entry.class = None;
         }
         if entry.group.as_ref().is_some_and(|g| !groups.contains(g)) {
             tracing::warn!(lens = %owner, field = %entry.field, "lens names a group it does not declare; drawn without it");
@@ -586,6 +1141,20 @@ pub fn read_lenient(
         }
         group.heading_level = group.heading_level.clamp(2, 6);
     }
+    // As validation keys it: a field listed again through another look
+    // stays (the `feed` lens's summary and content are both the body); the
+    // same field the same way again is left out.
+    let mut seen = HashSet::new();
+    config.fields.retain(|entry| {
+        let look = entry.look.clone().unwrap_or_else(|| {
+            fields
+                .iter()
+                .find(|f| f.field_name == entry.field)
+                .map(|d| looks::default_look(lens, &d.field_type).to_string())
+                .unwrap_or_default()
+        });
+        seen.insert((entry.field.clone(), look))
+    });
     config
 }
 
@@ -689,12 +1258,12 @@ mod tests {
             ]
         }))
         .unwrap();
-        let errors: Vec<String> = validate("card", &config, &fields())
+        let errors: Vec<String> = validate("Not A Lens", &config, &fields())
             .iter()
             .map(ToString::to_string)
             .collect();
         let has = |needle: &str| errors.iter().any(|e| e.contains(needle));
-        assert!(has("there is no lens 'card'"), "{errors:?}");
+        assert!(has("is not a lens name"), "{errors:?}");
         assert!(has("fields.0.field"), "{errors:?}");
         assert!(has("fields.1.look"), "{errors:?}");
         assert!(has("fields.2.settings.size"), "{errors:?}");
@@ -727,5 +1296,145 @@ mod tests {
         assert_eq!(read.fields.len(), 1);
         assert_eq!(read.fields[0].look, None);
         assert_eq!(read.fields[0].group, None);
+    }
+
+    /// A saved lens showing one field through two looks keeps both when it
+    /// is read back, as validation accepted it: the saved `feed` keeps its
+    /// summary and its content.
+    #[test]
+    fn a_saved_field_under_two_looks_reads_back_whole() {
+        let generated = generated_config(FEED, &blog());
+        assert_eq!(generated.fields.len(), 2, "{:?}", generated.fields);
+        assert!(validate(FEED, &generated, &blog()).is_empty());
+        let read = read_lenient("blog", FEED, generated.clone(), &blog());
+        assert_eq!(read.fields, generated.fields);
+    }
+
+    fn blog() -> Vec<FieldDefinition> {
+        vec![
+            FieldDefinition::new("field_body", FieldType::TextLong).label("Body"),
+            FieldDefinition::new("field_summary", FieldType::Text { max_length: None })
+                .label("Summary"),
+            FieldDefinition::new("field_image", FieldType::File).label("Image"),
+            FieldDefinition::new("field_tags", FieldType::CategoryReference("tags".into()))
+                .label("Tags"),
+        ]
+    }
+
+    fn plan_of(lens: &str, fields: &[FieldDefinition]) -> Vec<(String, Option<String>)> {
+        ResolvedLens::generated(lens, fields)
+            .config
+            .fields
+            .iter()
+            .map(|f| (f.field.clone(), f.look.clone()))
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        expected
+            .iter()
+            .map(|(f, l)| ((*f).to_string(), Some((*l).to_string())))
+            .collect()
+    }
+
+    /// Every core lens works with no configuration: each generated default
+    /// is valid for a typical type, and draws what section 3 lists.
+    #[test]
+    fn every_core_lens_generates_a_valid_default() {
+        let fields = blog();
+        for lens in KERNEL_LENSES {
+            let resolved = ResolvedLens::generated(lens, &fields);
+            assert!(resolved.generated, "{lens}");
+            let errors = validate(lens, &resolved.config, &fields);
+            assert!(errors.is_empty(), "{lens}: {errors:?}");
+        }
+        assert_eq!(
+            plan_of(SUMMARY, &fields),
+            pairs(&[
+                ("title", "title"),
+                ("created", "date"),
+                ("author", "author"),
+                ("field_body", "text_summary_or_trimmed"),
+                ("read_more", "read_more"),
+            ])
+        );
+        assert_eq!(
+            plan_of(CARD, &fields),
+            pairs(&[
+                ("field_image", "image"),
+                ("title", "title"),
+                ("field_body", "text_summary_or_trimmed"),
+            ])
+        );
+        assert_eq!(
+            plan_of(COMPACT, &fields),
+            pairs(&[("title", "text_linked")])
+        );
+        assert_eq!(
+            plan_of(FEED, &fields),
+            pairs(&[
+                ("field_body", "text_summary_or_trimmed"),
+                ("field_body", "text_formatted")
+            ])
+        );
+        assert_eq!(
+            plan_of(SEARCH_RESULT, &fields),
+            pairs(&[
+                ("title", "title"),
+                ("excerpt", "excerpt"),
+                ("type", "text_plain"),
+                ("created", "date"),
+            ])
+        );
+        let hero = ResolvedLens::generated(HERO, &fields);
+        assert_eq!(hero.config.layout, Layout::Overlay);
+        assert_eq!(
+            hero.config.fields[0].look.as_deref(),
+            Some("image_background")
+        );
+        let embed = plan_of(EMBED, &fields);
+        assert!(embed.iter().any(|(f, _)| f == "field_image"), "{embed:?}");
+        // The summary field, when the type has one, is read before the body.
+        let summary = &ResolvedLens::generated(SUMMARY, &fields).config.fields[3];
+        assert_eq!(
+            summary.settings.get("summary_field"),
+            Some(&Value::from("field_summary"))
+        );
+    }
+
+    /// A type with no body, image or summary still gets a teaser: its title.
+    #[test]
+    fn a_bare_type_still_gets_every_lens() {
+        let fields: Vec<FieldDefinition> = Vec::new();
+        for lens in KERNEL_LENSES {
+            let resolved = ResolvedLens::generated(lens, &fields);
+            assert!(
+                validate(lens, &resolved.config, &fields).is_empty(),
+                "{lens}"
+            );
+        }
+        assert_eq!(plan_of(CARD, &fields), pairs(&[("title", "title")]));
+    }
+
+    /// A RecordReference field's `settings.image_style` moves into its look
+    /// in the generated `full` ("Migrating field settings").
+    #[test]
+    fn a_reference_image_style_moves_into_its_look() {
+        let mut related =
+            FieldDefinition::new("field_related", FieldType::RecordReference("page".into()));
+        related.settings = serde_json::json!({ "image_style": "thumbnail" });
+        let fields = vec![
+            related,
+            FieldDefinition::new("field_other", FieldType::RecordReference("page".into())),
+        ];
+        let resolved = ResolvedLens::generated(FULL, &fields);
+        assert!(validate(FULL, &resolved.config, &fields).is_empty());
+        let moved = &resolved.config.fields[0];
+        assert_eq!(moved.look.as_deref(), Some("record_reference_template"));
+        assert_eq!(
+            moved.settings.get("image_style"),
+            Some(&Value::from("thumbnail"))
+        );
+        assert_eq!(resolved.config.fields[1].look, None, "no style, no change");
     }
 }

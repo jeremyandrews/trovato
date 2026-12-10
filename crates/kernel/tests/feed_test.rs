@@ -2287,3 +2287,48 @@ fn a_rendered_page_advertises_only_feeds_it_serves() {
         );
     });
 }
+
+/// A feed without full content plans and draws only its entries' summary:
+/// the body after it is never formatted. With full content, both.
+#[test]
+fn a_summary_only_feed_draws_only_the_summary() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        let row = || trovato_kernel::display::listing::Row {
+            id: Some(uuid::Uuid::now_v7()),
+            item_type: "b478d_feed_probe".to_string(),
+            title: "Probe".to_string(),
+            fields: serde_json::json!({
+                "field_summary": "The short summary.",
+                "field_body": { "value": format!("<p>{}</p>", "long body ".repeat(5_000)), "format": "plain_text" },
+            }),
+            meta: trovato_kernel::display::plan::ItemMeta::default(),
+            files: std::collections::HashMap::new(),
+        };
+        let viewer = trovato_kernel::tap::UserContext::anonymous();
+        let stages = [trovato_kernel::models::stage::LIVE_STAGE_ID];
+        let drawn = |first: Option<usize>| {
+            let mut options = trovato_kernel::display::listing::Options::new(
+                trovato_kernel::display::lens::FEED,
+                "en",
+                &stages,
+            );
+            options.templates = false;
+            options.first_entries = first;
+            trovato_kernel::display::listing::render(&app.state, &viewer, vec![row()], options)
+        };
+        let summary_only = drawn(Some(1)).await;
+        let fields: Vec<String> = summary_only.rows[0]
+            .tree
+            .lens
+            .fields()
+            .map(|f| f.field.clone())
+            .collect();
+        assert_eq!(fields.len(), 1, "{fields:?}");
+        assert!(!summary_only.rows[0].tree.lens.html().contains("long body"));
+
+        let full = drawn(None).await;
+        assert_eq!(full.rows[0].tree.lens.fields().count(), 2);
+        assert!(full.rows[0].tree.lens.html().contains("long body"));
+    });
+}

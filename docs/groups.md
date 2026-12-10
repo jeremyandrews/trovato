@@ -263,7 +263,9 @@ type. Group ids never reach the SQL: a viewer in 2,000 groups gets a
 predicate the size of one in one.
 
 An entry's key carries everything it was computed from:
-`group:grants:{user}:{type}:{hash}:{user epoch}:{type epoch}`. The hash
+`group:grants:{user}:{type}:{hash}:{user epoch}:{type epoch}`, and on a
+blog in `host` mode `group:grants:blog:{blog}:{user}:...` (see "Groups
+inside a blog"). The hash
 covers the type's config, the viewer's site roles and the revision of the
 rule that computed the entry, so a release that changes what the grants mean
 never reads an entry the previous one wrote. The epochs are two
@@ -289,8 +291,8 @@ that cannot be reached is a miss.
 
 | Table | Columns |
 |---|---|
-| `group_type` | `machine_name` (key), `label`, `config` (the settings above, as JSON), `created`, `changed` |
-| `group_relationship` | `id`, `group_id` (the group item), `kind` (`member` or `content`), `target_type` (`user` or `item`), `target_id`, `owner_id`, `state` (`active`, `pending`, `invited`), `created`, `data` (JSON); unique on group, kind, target type and target |
+| `group_type` | `machine_name`, `label`, `config` (the settings above, as JSON), `created`, `changed`, `tenant_id` (NULL for a network type, else the blog that owns it); the machine name is unique among the network's types and within each blog's |
+| `group_relationship` | `id`, `group_id` (the group item), `kind` (`member` or `content`), `target_type` (`user` or `item`), `target_id`, `owner_id`, `state` (`active`, `pending`, `invited`), `created`, `data` (JSON), `tenant_id` (the group's blog); unique on group, kind, target type and target |
 | `group_membership_role` | `relationship_id`, `role`: the individual roles of one membership |
 | `group_stats` | `group_id` (key), `member_count` (active members), `content_count`, `last_activity`; every change moves the counts by what it added or removed, so a write costs the same in a group of any size |
 
@@ -383,6 +385,112 @@ Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
 `invite`, `accept`, `decline`, `expire`, `role_change`, `content_add` or
 `content_remove`.
 
+## Field tiers per group
+
+A field can be shown or hidden by the roles a viewer holds in the groups that
+hold the item, so one person can see more on one group's items than on
+another's. A site builder does this with a plugin that implements
+`tap_field_access`; the stock reference plugin `trovato_field_access_ref`
+does it from its `field_rules` variable.
+
+For every decision about a real item the kernel sends the plugin an `item`
+block: the groups holding the item (and the item itself when it is a group),
+each with the group's type, whether the viewer is an active member and every
+role of the type the viewer holds there. The roles follow the item access rule:
+the type's anonymous floor (nothing in a private type), the outsider roles
+mapped from the viewer's site roles when they are not an active member, and
+as an active member the insider roles mapped from their site roles and the
+individual roles assigned to them. Because the floor is part of everyone's
+roles, a signed in person who belongs to nothing holds at least what an
+anonymous visitor holds on an item the anonymous visitor may view, so a field
+open to anonymous is open to them. They also hold any outsider role mapped
+from their own site roles, so a field that needs such a role is visible to them
+and hidden from anonymous; for rules that name only roles the floor grants, the
+tiers are equal.
+
+A travel site whose trips are groups: type `trip` has the individual roles
+`family` and `crew`, and a `trip_day` item holds a `public_note`, a
+`family_note` and a `private_note`. With the reference plugin enabled:
+
+```json
+{
+  "group_role_rules": {
+    "trip_day": {
+      "family_note": ["trip/family", "trip/crew"],
+      "private_note": ["trip/crew"]
+    }
+  }
+}
+```
+
+stored as the plugin variable `field_rules`. Someone who is `crew` on trip A
+and `family` on trip B sees all three notes on a day of A and only the public
+and family notes on a day of B. A signed in person who belongs to neither, and
+an anonymous visitor, see the public note on both. The same tier holds on the
+item page, `GET /api/v1/item/<id>`, Gather listings, search snippets, the MCP
+`item_get` tool, the edit form, and the save, which refuses a change to a
+field the viewer's roles in the item's own groups do not allow.
+
+A rule that needs a group role denies when the item is in no group, and when
+the group facts cannot be read (the plugin then sees `groups: []`). A decision
+about a type alone, with no item (a create form outside any group), carries no
+block, so such a rule denies there; a create made inside a group sends that
+group as `relation: "content"`.
+
+## Groups inside a blog
+
+In `host` mode (hosted tenancy, `docs/design/hosted-tenancy.md`) groups work
+inside each blog as they do on a single site, and nothing on one blog can
+join, count, list or reason about another blog's group or grouped item.
+
+- **Types, network or per blog.** A type saved on the network host, from the
+  CLI or on a single site is the network's (`group_type.tenant_id` NULL) and
+  every blog sees it. A type saved on a blog's own host is that blog's, seen
+  there only: another blog cannot list, read or create a group of it, and
+  may own a type of the same machine name with its own settings, which its
+  own groups follow. A blog cannot save or delete a network type or take a
+  network type's name, and the network cannot take a name a blog owns (a
+  trigger holds this under concurrency). Every blog sees a network type, so
+  a network type may not hold any blog's groups as its content. A type's
+  item type is still the network's until item types are per blog. Deleting
+  a blog deletes its own types.
+- **Relationships on the group's blog.** A group is an item, so it is its
+  blog's. Every write locks the group under the request's blog filter
+  (`GroupService::lock_group_on_blog`, the one check every path uses), so
+  another blog's group is refused exactly as a missing one is. An item put
+  in a group, or created into one, must be on the group's blog, or it is
+  refused exactly as a missing item is. A member is any user (readers join
+  groups whether or not they belong to the blog), and the membership is
+  stored on the group's blog (`group_relationship.tenant_id`). A trigger
+  holds the table to the same rule whatever writes it: a relationship is on
+  its group's blog and a grouped item on that blog too.
+- **Counts and lists per blog.** A group's counts, the members list, a
+  user's "my groups" and the groups of an item read the request's blog only.
+- **Caches per blog.** A grant entry computed on a blog is keyed by the blog
+  and computed from the viewer's memberships of that blog's groups alone; a
+  blog type's epoch names its blog. A network type's epoch, and every key on
+  a single site and the network host, are the keys they were, so a single
+  site's cache behaves exactly as before. The user epoch stays per user: a
+  membership change on any blog retires that user's entries on every blog.
+- **The blog first.** Every listing that carries the group predicate
+  (Gather, search, the sitemap) puts the blog filter before it. The blog
+  filter is the wall and group rules only narrow what it admits: failing
+  closed, a group rule never has to hide another blog's row.
+- **Roles.** Group role mapping and `bypass group access` read the
+  viewer's roles on the current blog: their network wide roles plus the
+  roles they hold on that blog (hosted tenancy part 8). A type on a blog
+  whose outsider or insider role maps to `author` admits that blog's
+  authors, and an author of another blog is not one there. A blog's owner
+  holds `bypass group access` on their blog and not on any other. The rule
+  itself is unchanged: it reads the site role names and permissions of the
+  viewer it is given, which are the blog's.
+- **Plugins.** A plugin's own SQL over the group tables is refused on a blog
+  host, as over every per blog table; the `group-api` host calls answer per
+  blog. The `trovato_groups` directory, content tab and counts read the
+  tables with their own SQL, so on a blog host they show nothing until they
+  move to host calls; on the network host the directory lists the network's
+  types only.
+
 ## Known limits
 
 - `tap_item_access` is not asked about a governed grouped item: the group
@@ -395,3 +503,10 @@ Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
   with.
 - A deleted user's cached grants are not retired; nobody can sign in as
   them, and the entries expire within the hour.
+
+## Import and export
+
+`trovato import` takes group types, memberships, open invitations and content
+relationships, and `trovato export groups` writes them (`docs/design/import.md`,
+"Groups"; `docs/migrating-a-site.md` for a worked example and the mapping from
+Drupal Group and Organic Groups).

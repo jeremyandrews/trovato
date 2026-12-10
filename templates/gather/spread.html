@@ -1,0 +1,69 @@
+{#
+  The kernel wrapper drawn around every spread (docs/design/display.md,
+  section 4, "The kernel wrapper"): the title, the exposed filter form with
+  its reset link, the header, the result summary, the spread or the empty
+  text, the pager and the footer. Every decision is the plan's
+  (crate::display::spread_plan); this template only draws `display`.
+
+  Context:
+    display          the spread tree (SpreadTree)
+    spread_html      the spread drawn through spreads/<name>.html
+    query            the gather
+    exposed_filter_form  the exposed filter form, drawn; empty for none
+    term             the term a term page is about, when it is one
+#}
+<div class="gather-query gather-query--{{ query.query_id }} spread-wrapper spread-wrapper--{{ display.spread }}" data-query-id="{{ query.query_id }}"{% if display.pager.kind == "show_more" and display.row_count > display.pager.show %} data-behaviour="show_more" data-show-rows="{{ display.pager.show }}"{% endif %}>
+    {% if display.title %}
+    <h{{ display.title.level }} class="gather-query__title">{{ display.title.label }}</h{{ display.title.level }}>
+    {% endif %}
+
+    {% if display.title and query.description %}
+    <p class="gather-query__description">{{ query.description }}</p>
+    {% endif %}
+
+    {% if exposed_filter_form %}
+    {{ exposed_filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::gather::exposed_filter_form); every value is escaped by the form templates #}
+    {% endif %}
+
+    {% if display.header_html %}
+    <div class="gather-query__header">{{ display.header_html | safe }}</div> {# SAFE: the display's header through the filtered_html text format (FilterPipeline), its tokens escaped before filtering #}
+    {% endif %}
+
+    {% if display.summary %}
+    {# The data attributes let the load_more behaviour recount the rows shown after it appends a page. #}
+    <p class="gather-query__summary" aria-live="polite" data-from="{{ display.summary.from }}" data-to="{{ display.summary.to }}" data-total="{{ display.summary.total }}" data-template="{{ t(s="Showing {from} to {to} of {total}", from="{from}", to="{to}", total="{total}") }}">{{ t(s="Showing {from} to {to} of {total}", from=display.summary.from, to=display.summary.to, total=display.summary.total) }}</p>
+    {% endif %}
+
+    {% if display.empty %}
+    <p class="gather-empty">{% if display.empty_text %}{{ display.empty_text }}{% else %}{{ t(s="No results found.") }}{% endif %}</p>
+    {% else %}
+    <div class="gather-query__content">
+        {{ spread_html | safe }} {# SAFE: the spread template's output (spreads/<name>.html, checked by the display template lint), which prints only the plan's row and cell html #}
+    </div>
+    {% endif %}
+
+    {% if display.pager.kind == "full" and display.pager.links %}
+    {% set pager = display.pager.links %}
+    {% include "gather/pager.html" %}
+    {% elif display.pager.kind == "mini" and display.pager.links %}
+    <nav class="pager pager--mini" aria-label="{{ t(s="Pagination") }}">
+        <ul class="pager__items">
+            {% if display.pager.links.prev_url %}<li class="pager__item pager__item--previous"><a href="{{ display.pager.links.prev_url }}" rel="prev">{{ t(s="Previous") }}</a></li>{% endif %}
+            {% if display.pager.links.next_url %}<li class="pager__item pager__item--next"><a href="{{ display.pager.links.next_url }}" rel="next">{{ t(s="Next") }}</a></li>{% endif %}
+        </ul>
+    </nav>
+    {% elif display.pager.kind == "load_more" and display.pager.next_url %}
+    <p class="spread-load-more"><a class="button spread-load-more__link" href="{{ display.pager.next_url }}" rel="next" data-behaviour="load_more" data-target="#{{ display.rows_id }}">{{ t(s="Load more") }}</a></p>
+    {% elif display.pager.kind == "show_more" %}
+    {% if display.row_count > display.pager.show %}
+    <p class="spread-show-more"><button type="button" class="button spread-show-more__button" hidden>{{ t(s="Show all") }}</button></p>
+    {% endif %}
+    {% if display.pager.more_url %}
+    <p class="spread-show-more__all"><a href="{{ display.pager.more_url }}">{{ t(s="See every result") }}</a></p>
+    {% endif %}
+    {% endif %}
+
+    {% if display.footer_html %}
+    <div class="gather-query__footer">{{ display.footer_html | safe }}</div> {# SAFE: the display's footer through the filtered_html text format (FilterPipeline), its tokens escaped before filtering #}
+    {% endif %}
+</div>

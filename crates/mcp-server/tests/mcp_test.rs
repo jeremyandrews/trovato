@@ -1121,3 +1121,37 @@ fn search_needs_search_content_as_the_http_routes_do() {
         with.cleanup(ctx).await;
     });
 }
+
+#[test]
+fn a_revoked_token_is_refused_the_resource_lists_too() {
+    use trovato_kernel::auth_scope::TokenGrant;
+    use trovato_kernel::models::api_token::ApiToken;
+    run_test(async {
+        let ctx = shared_app().await;
+        let caller = ctx.caller_holding(&["access content"]).await;
+        let (token, raw) = ApiToken::create(
+            ctx.state.db(),
+            caller.user_id,
+            "mcp revoked",
+            &TokenGrant::full(),
+        )
+        .await
+        .expect("mint a token");
+        let server = trovato_mcp::server::TrovatoMcpServer::new(ctx.state.clone(), raw);
+        assert!(server.list_resource_models().await.is_ok());
+        assert!(server.list_resource_template_models().await.is_ok());
+
+        ApiToken::delete(ctx.state.db(), token.id, caller.user_id)
+            .await
+            .expect("revoke");
+        assert!(
+            server.list_resource_models().await.is_err(),
+            "a revoked token lists no resources"
+        );
+        assert!(
+            server.list_resource_template_models().await.is_err(),
+            "a revoked token lists no resource templates"
+        );
+        caller.cleanup(ctx).await;
+    });
+}

@@ -689,6 +689,8 @@ async fn every_known_host_interface_except_pending_is_registered() {
         (func (param i32 i32) (result i32)))
       (import "trovato:kernel/group-api" "is-member"
         (func (param i32 i32) (result i32)))
+      (import "trovato:kernel/geo" "geocode"
+        (func (param i32 i32 i32 i32) (result i32)))
       (memory (export "memory") 1))
     "#;
 
@@ -721,6 +723,8 @@ async fn every_known_host_interface_except_pending_is_registered() {
         "vocabulary",
         "timer",
         "group-api",
+        "geo",
+        "doc-convert",
     ]
     .into_iter()
     .collect();
@@ -1333,6 +1337,7 @@ fn db_probe_state(plugin: &str) -> PluginState {
             item_background: false,
             user_directory: false,
             mail_users: false,
+            mail_addresses: false,
             http_max_transfer: None,
             public_functions: vec![],
         }),
@@ -1483,6 +1488,7 @@ async fn raw_probe_state(plugin: &str) -> PluginState {
             item_background: false,
             user_directory: false,
             mail_users: false,
+            mail_addresses: false,
             http_max_transfer: None,
             public_functions: vec![],
         }),

@@ -12,7 +12,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::lens::{GroupKind, LabelPosition, Layout};
+use super::behaviour::Behaviour;
+use super::lens::{GroupKind, Join, LabelPosition, Layout};
 
 /// What [`super::plan_display`] returns: one item seen through one lens.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -23,6 +24,9 @@ pub struct DisplayTree {
     /// with (`lens:<type>.<lens>`), nested lenses included, sorted: a
     /// change to any of them changes what this response shows.
     pub cache_tags: Vec<String>,
+    /// The kernel behaviours its looks and groups need, nested lenses
+    /// included: what the page attaches, each once.
+    pub behaviours: std::collections::BTreeSet<Behaviour>,
 }
 
 /// One item seen through one lens.
@@ -36,6 +40,9 @@ pub struct LensNode {
     pub item_type: String,
     /// The item's title, as a referenced item's linked label shows it.
     pub title: String,
+    /// The item's address: its alias when the page resolved one, else
+    /// `/item/<id>`; empty for an unsaved item.
+    pub url: String,
     /// The lens layout.
     pub layout: Layout,
     /// The layout's regions in drawing order; `stack` has one, `body`.
@@ -152,6 +159,15 @@ pub struct FieldNode {
     /// The values the look draws, prepared from the item and the data
     /// loaded for it, already cut to what the viewer may see.
     pub values: Prepared,
+    /// How several values are joined.
+    pub join: Join,
+    /// The separator a `separator` join puts between values; `None` is the
+    /// look's own.
+    pub separator: Option<String>,
+    /// Whether it draws nothing at all when it has nothing to show.
+    pub hide_empty: bool,
+    /// A class from the look's declared classes.
+    pub class: Option<String>,
     /// The field drawn. Filled by [`super::draw`].
     pub html: String,
 }
@@ -225,8 +241,70 @@ pub enum Prepared {
         /// Each section.
         sections: Vec<Section>,
     },
+    /// Email addresses (`contact_link` on an Email field).
+    Emails {
+        /// Each address as stored.
+        addresses: Vec<String>,
+    },
+    /// The values a template look draws, one object per value, each
+    /// already formatted ([`super::prepare`]).
+    Values {
+        /// Each value.
+        values: Vec<Value>,
+    },
     /// Nothing the look can draw.
     Empty,
+}
+
+impl FieldNode {
+    /// What the field says as plain text, values joined with `, `, for a
+    /// reader that is not a page (the static search index): the text its
+    /// look draws, without the markup. Telephone numbers, files and other
+    /// items say nothing here.
+    pub fn plain_text(&self) -> String {
+        let text = crate::content::page_meta::plain_text;
+        let separator = self
+            .settings
+            .get("separator")
+            .and_then(Value::as_str)
+            .unwrap_or(" – ");
+        let parts: Vec<String> = match &self.values {
+            Prepared::Formatted { html } | Prepared::PageBuilder { html } => vec![text(html)],
+            Prepared::Plain { text: t } | Prepared::ListLabels { text: t } => vec![text(t)],
+            Prepared::Links { links } => links.iter().map(|l| text(&l.title)).collect(),
+            Prepared::Emails { addresses } => addresses.clone(),
+            Prepared::Values { values } => values
+                .iter()
+                .filter_map(|v| value_text(v, separator))
+                .collect(),
+            _ => Vec::new(),
+        };
+        parts
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// One prepared value's text: its `text`, a range's start and end joined
+/// by `separator`, or its markup's text.
+fn value_text(value: &Value, separator: &str) -> Option<String> {
+    if let Some(start) = value.get("start_text").and_then(Value::as_str) {
+        return Some(match value.get("end_text").and_then(Value::as_str) {
+            Some(end) => format!("{start}{separator}{end}"),
+            None => start.to_string(),
+        });
+    }
+    // A value's `text` is the text itself, not markup.
+    if let Some(t) = value.get("text").and_then(Value::as_str) {
+        return Some(t.to_string());
+    }
+    value
+        .get("html")
+        .and_then(Value::as_str)
+        .map(crate::content::page_meta::plain_text)
 }
 
 /// One stored Link value.

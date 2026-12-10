@@ -21,7 +21,7 @@ use crate::error::AppError;
 use crate::form::FormElement;
 use crate::middleware::language::ResolvedLanguage;
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{CreateItem, UpdateItem, UrlAlias};
+use crate::models::{CreateItem, Item, UpdateItem, UrlAlias};
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -409,9 +409,7 @@ pub fn api() -> super::api::ApiRoutes {
         .get(
             "/content-types",
             list_content_types,
-            doc("List content type machine names")
-                .paged(100, 100)
-                .alias(),
+            doc("List content type machine names").paged(100, 100),
         )
         .get(
             "/items",
@@ -421,22 +419,18 @@ pub fn api() -> super::api::ApiRoutes {
                 .query("status", "Status filter: 1 published, 0 unpublished")
                 .query("author_id", "Author UUID filter")
                 .query("include", "`author` to embed each item's author")
-                .paged(20, 100)
-                .alias(),
+                .paged(20, 100),
         )
         .get(
             "/items/{type}",
             list_items_by_type,
-            doc("List the items of one content type")
-                .paged(20, 100)
-                .alias(),
+            doc("List the items of one content type").paged(20, 100),
         )
         .get(
             "/item/{id}",
             get_item_api,
             doc("Get a single content item by ID")
-                .query("include", "`author` to embed the item's author")
-                .alias(),
+                .query("include", "`author` to embed the item's author"),
         )
 }
 
@@ -463,21 +457,54 @@ pub(crate) async fn field_modes_for(
     user: &UserContext,
     item_type: &str,
     content_type: &trovato_sdk::types::ContentTypeDefinition,
-    creating: bool,
+    item: Option<&Item>,
 ) -> std::collections::HashMap<String, FieldMode> {
+    let creating = item.is_none();
     let names: Vec<String> = content_type
         .fields
         .iter()
         .map(|f| f.field_name.clone())
         .collect();
-    let may_view = state
-        .items()
-        .field_access_decisions(user, item_type, &names, "view")
-        .await;
-    let may_edit = state
-        .items()
-        .field_access_decisions(user, item_type, &names, "edit")
-        .await;
+    // The item's own group context decides both, so the form shows what the
+    // viewer's roles in the item's groups allow; a new item has none yet.
+    let (may_view, may_edit) = match item {
+        Some(item) => {
+            // One read of the group facts serves both operations, so they
+            // agree on one membership snapshot.
+            let block = state.items().field_access_block(item.id, user).await;
+            let items = state.items();
+            (
+                items
+                    .field_access_decisions_for(
+                        user,
+                        &item.item_type,
+                        &names,
+                        "view",
+                        block.as_ref(),
+                    )
+                    .await,
+                items
+                    .field_access_decisions_for(
+                        user,
+                        &item.item_type,
+                        &names,
+                        "edit",
+                        block.as_ref(),
+                    )
+                    .await,
+            )
+        }
+        None => (
+            state
+                .items()
+                .field_access_decisions(user, item_type, &names, "view")
+                .await,
+            state
+                .items()
+                .field_access_decisions(user, item_type, &names, "edit")
+                .await,
+        ),
+    };
     names
         .into_iter()
         .map(|name| {
@@ -539,7 +566,7 @@ async fn view_item(
         if !names.is_empty() {
             let allowed: std::collections::HashSet<String> = state
                 .items()
-                .accessible_fields(&user, &item.item_type, &names, "view")
+                .accessible_fields_of(&user, &item, &names, "view")
                 .await
                 .into_iter()
                 .collect();
@@ -568,6 +595,7 @@ async fn view_item(
     let crate::display::load::Rendered {
         tree: display,
         stylesheets: page_stylesheets,
+        scripts: page_scripts,
         page_root,
     } = crate::display::load::render(
         &state,
@@ -581,6 +609,8 @@ async fn view_item(
             lens: crate::display::lens::FULL,
             language: &active_language,
             stage: Some(item.stage_id),
+            created: Some(item.created),
+            changed: Some(item.changed),
         },
         &page,
     )
@@ -711,7 +741,14 @@ async fn view_item(
     context.insert("children", &children_html);
     // The planned display tree the `lens/full*` templates walk.
     context.insert("display", &display);
+    context.insert(
+        "display_behaviours",
+        &crate::display::behaviour::scripts(&display.behaviours),
+    );
     context.insert("page_stylesheets", &page_stylesheets);
+    // What the page builder's gather references draw needs, after the
+    // item's own behaviours.
+    super::helpers::merge_page_assets(&mut context, &[], &page_scripts);
     // The page's root values (declared defaults when it has no page builder
     // content), for the item and page templates and every tile on the page.
     context.insert(
@@ -2435,6 +2472,7 @@ async fn preview_revision(
     let crate::display::load::Rendered {
         tree,
         stylesheets: page_stylesheets,
+        scripts: page_scripts,
         page_root,
     } = render_item_fields(
         &state,
@@ -2448,6 +2486,8 @@ async fn preview_revision(
             lens: crate::display::lens::FULL,
             language: &item.language,
             stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
         },
     )
     .await;
@@ -2465,6 +2505,7 @@ async fn preview_revision(
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("fields_html", &fields_html);
     context.insert("page_stylesheets", &page_stylesheets);
+    super::helpers::merge_page_assets(&mut context, &[], &page_scripts);
     if let Some(page_root) = &page_root {
         context.insert("page_root", page_root);
     }
@@ -2527,7 +2568,7 @@ async fn latest_version(
     if let Some(fields) = revision.fields.as_object_mut() {
         let names: Vec<String> = fields.keys().cloned().collect();
         let visible: std::collections::HashSet<String> = items
-            .accessible_fields(&viewer, &item.item_type, &names, "view")
+            .accessible_fields_of(&viewer, &item, &names, "view")
             .await
             .into_iter()
             .collect();
@@ -2536,6 +2577,7 @@ async fn latest_version(
     let crate::display::load::Rendered {
         tree,
         stylesheets: page_stylesheets,
+        scripts: page_scripts,
         page_root,
     } = render_item_fields(
         &state,
@@ -2549,6 +2591,8 @@ async fn latest_version(
             lens: crate::display::lens::FULL,
             language: &item.language,
             stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
         },
     )
     .await;
@@ -2572,6 +2616,7 @@ async fn latest_version(
     context.insert("latest_state", &latest_state);
     context.insert("fields_html", &fields_html);
     context.insert("page_stylesheets", &page_stylesheets);
+    super::helpers::merge_page_assets(&mut context, &[], &page_scripts);
     if let Some(page_root) = &page_root {
         context.insert("page_root", page_root);
     }

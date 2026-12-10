@@ -153,17 +153,25 @@ the access pass, loads `includes`, and returns a `GatherResult` with the rows,
 A viewer reaches a stored gather in these places:
 
 - `/gather/{query_id}`, and a gather's own `canonical_url` and route aliases,
-  render HTML. The renderer picks the first template that exists of
-  `gather/query--{query_id}.html`, `gather/query--{format}.html` and
-  `gather/query.html`, and falls back to plain HTML when the theme has none.
-  How rows are to be laid out and drawn, and the bugs in this path today, are
-  in [display.md](display.md).
+  render HTML. The page draws the gather through its spread (`list`, `grid`,
+  `table`) inside the kernel wrapper (`gather/spread.html`: title, exposed
+  form, header, summary, rows or empty text, pager, footer), each row through
+  a lens or as fields through looks; a display with only a `format` is read
+  as a spread. A gather with its own `gather/query--{query_id}.html`, or a
+  theme's `gather/query--{format}.html` for a display that names no spread,
+  keeps rendering that template as before. See [display.md](display.md),
+  section 4.
+- The display may also name `exposed_sorts` (the fields a visitor may sort
+  by, as `?sort=` and `?order=`, anything else meaning the gather's own sort)
+  and an `offset` (rows skipped before the first page).
 - `/api/v1/query/{query_id}/execute` returns JSON, `/api/v1/queries` lists the
   gathers the caller may run, and `POST /api/v1/gather/query` runs an unsaved
   definition for an administrator.
 - A declared `feed` serves RSS and Atom.
-- A tile, a route alias, the MCP tools and a plugin through the `query` host
-  interface run the same pipeline.
+- A tile, a page builder gather reference, a route alias, the MCP tools and a
+  plugin through the `query` host interface run the same pipeline. A tile and
+  a page builder reference fetch only the rows they show: their row count is
+  the page size the gather runs with.
 
 Gather definitions and distinct value lists are cached in memory per server
 and cleared across servers by the `Gather` cache generation. Result rows are
@@ -352,6 +360,10 @@ fixtures, standing in for a site's own tables.
 }
 ```
 
+The `EXISTS` form below is the general statement, which the builder emits for a
+deep page or a definition the keyed read (next example) does not cover. A
+shallow page of this very definition is the keyed read.
+
 ```sql
 SELECT "item".* FROM "item" WHERE "item"."status" = '1'
   AND EXISTS(SELECT 1 FROM "test_follow" AS "f"
@@ -465,6 +477,7 @@ ORDER BY "cnt"."n" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 The count query is `SELECT COUNT(*) FROM "item" INNER JOIN ...` with the same
 join, which is one row per item because `test_count` is unique on `item_id`.
 
+<<<<<<< HEAD
 *In the builder.* Add a relationship, leave its kind on "Join", pick the count
 table and fill the fields. On the sort row, set "Table" to `cnt`. The select
 offers the base table and the joins, never an "Only when a matching row exists"
@@ -474,6 +487,44 @@ relationship; the sort then saves with `table_alias`.
 (`LIMIT 20 OFFSET 20`) ends `... AND "f"."follower_id" = '<viewer uuid>')
 ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 20 OFFSET 20`, and the
 count is:
+=======
+**A page of the follow feed is read through its keys.** With `EXISTS` and
+`ORDER BY created DESC LIMIT 20`, PostgreSQL walks the created index backwards
+testing each row: fast when the followed authors post often, a scan of most of
+the table when they rarely do, and its statistics cannot tell which. So when
+the relationship's keys are one owner's (the registered table has a unique key
+whose other columns the conditions pin to a value, here `(follower_id,
+followed_id)` with `follower_id` pinned), every other relationship is an
+`exists`, the sorts are plain base columns, and the window is at most 1,000 rows
+deep, the builder reads the page from one index probe per key instead:
+
+```sql
+SELECT "item".* FROM "item" WHERE "item"."status" = '1'
+  AND "item"."id" IN (
+    SELECT "x"."id"
+    FROM (SELECT "f"."followed_id" AS "key" FROM "test_follow" AS "f"
+          WHERE "f"."follower_id" = '<viewer uuid>') AS "gather_keys"
+    INNER JOIN LATERAL (
+      SELECT "item"."created", "item"."id" FROM "item"
+      WHERE "item"."status" = '1' AND "item"."author_id" = "gather_keys"."key"
+      ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21) AS "x" ON TRUE
+    ORDER BY "x"."created" DESC, "x"."id" DESC LIMIT 21 OFFSET 0)
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21
+```
+
+The probe's `LIMIT` is `offset + limit`. The rows are the same rows in the same
+order; the work is bounded by the number of keys, whichever authors post. The
+shape knows nothing about follows: any `exists` whose keys the registry says are
+one owner's gets it. A deeper page, a count, an `exists` named by a filter
+(`or` groups, `not_exists`) stay `EXISTS`. Measured at 1,000,000 items, 100,000
+users and 500 follows each: [Relationship gathers at
+scale](../benchmarks/gather-relationships.md). A relationship gather that sorts
+and filters on `item.author_id` is served by the migration's
+`idx_item_author_published_created`; a plugin's own base table needs the matching index.
+
+**Page two and the count** of the follow feed: page two is the same keyed page
+(`LIMIT 40` per key, `LIMIT 20 OFFSET 20`), and the count is:
+>>>>>>> origin/main
 
 ```sql
 SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1'

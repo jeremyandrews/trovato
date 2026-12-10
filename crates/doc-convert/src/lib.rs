@@ -10,6 +10,8 @@ mod docx;
 mod html;
 mod model;
 mod odt;
+mod pdf;
+mod pdf_layout;
 mod text;
 mod xml;
 mod zipread;
@@ -29,7 +31,7 @@ pub enum DocKind {
     Html,
     /// Plain text.
     PlainText,
-    /// PDF (recognised, not yet converted).
+    /// PDF with a text layer.
     Pdf,
 }
 
@@ -116,6 +118,8 @@ pub enum ConvertError {
     Malformed(String),
     /// The format is recognised but not converted.
     Unsupported(DocKind),
+    /// A paginated document has more pages than `max_pages` (the limit).
+    TooManyPages(u32),
     /// The document has no text layer and would need OCR.
     NeedsOcr,
 }
@@ -129,6 +133,7 @@ impl fmt::Display for ConvertError {
             }
             ConvertError::Malformed(m) => write!(f, "malformed document: {m}"),
             ConvertError::Unsupported(k) => write!(f, "{k} conversion is not supported"),
+            ConvertError::TooManyPages(n) => write!(f, "document has more than {n} pages"),
             ConvertError::NeedsOcr => f.write_str("document has no text layer and needs OCR"),
         }
     }
@@ -213,17 +218,24 @@ fn detect_zip(bytes: &[u8]) -> Option<DocKind> {
 /// [`ConvertError::TooLarge`] when the input exceeds `max_input_bytes`
 /// (checked before any parsing), [`ConvertError::ZipBomb`] when a ZIP
 /// container breaks its limits, [`ConvertError::Malformed`] when the bytes
-/// are not a valid document, and [`ConvertError::Unsupported`] for PDF.
+/// are not a valid document, [`ConvertError::TooManyPages`] and [`ConvertError::NeedsOcr`] for a PDF over the page limit or without a text layer.
 pub fn convert(bytes: &[u8], kind: DocKind, limits: &Limits) -> Result<Conversion, ConvertError> {
     if bytes.len() as u64 > limits.max_input_bytes {
         return Err(ConvertError::TooLarge);
     }
+    let mut pages = None;
     let mut doc = match kind {
         DocKind::Docx => docx::read(bytes, limits)?,
         DocKind::Odt => odt::read(bytes, limits)?,
         DocKind::Html => html::read(bytes)?,
         DocKind::PlainText => text::read(bytes),
-        DocKind::Pdf => return Err(ConvertError::Unsupported(DocKind::Pdf)),
+        DocKind::Pdf => {
+            // A dependency that panics on hostile bytes must not take the caller down.
+            let (d, n) = std::panic::catch_unwind(|| pdf::read(bytes, limits))
+                .unwrap_or_else(|_| Err(ConvertError::Malformed("unreadable PDF".into())))?;
+            pages = Some(n);
+            d
+        }
     };
     doc.cap_tables();
     let markdown = model::render(&doc);
@@ -232,7 +244,7 @@ pub fn convert(bytes: &[u8], kind: DocKind, limits: &Limits) -> Result<Conversio
         markdown,
         images: doc.images,
         report: Report {
-            pages: None,
+            pages,
             words,
             warnings: doc.warnings,
         },

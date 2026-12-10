@@ -13,3 +13,4 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 trovato-sdk-macros = { path = "../plugin-sdk-macros" }
+trovato-money.workspace = true

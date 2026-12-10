@@ -24,6 +24,7 @@ use axum::{
 };
 
 use crate::edge_cache::tags::SITE;
+use crate::middleware::PluginBody;
 use crate::middleware::language::{LanguageSource, ResolvedLanguageSource};
 use crate::session::SESSION_COOKIE_NAME;
 use crate::state::AppState;
@@ -332,6 +333,16 @@ pub async fn set_cache_headers(
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+    }
+
+    // A plugin's own `Cache-Control` stands only on a response no visitor's
+    // session or credentials went into; otherwise the rules below decide.
+    if response.extensions().get::<PluginBody>().is_some()
+        && (has_session_cookie
+            || has_authorization
+            || response.headers().contains_key(header::SET_COOKIE))
+    {
+        response.headers_mut().remove(header::CACHE_CONTROL);
     }
 
     let settings = &state.runtime().edge_cache;

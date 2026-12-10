@@ -139,6 +139,11 @@ pub struct ConfigItem {
     /// Unix timestamp when changed (default: current time).
     #[serde(default)]
     pub changed: i64,
+
+    /// The item's own comment setting, `open`, `closed` or `hidden`. Absent
+    /// follows its type on insert and keeps what the item has on re-import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_mode: Option<String>,
 }
 
 /// One language's translation of a content item, as a config file.
@@ -634,6 +639,13 @@ pub trait ConfigStorage: Send + Sync {
     /// only.
     fn plugins(&self) -> Option<&PluginConfigSet> {
         None
+    }
+
+    /// The largest file a `file` entity may carry: the process's upload
+    /// ceiling (`UPLOAD_MAX_FILE_SIZE`). A config set has no uploader, so the
+    /// limits an administrator sets per role and type do not apply to it.
+    fn upload_ceiling(&self) -> u64 {
+        crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE
     }
 
     /// The field kinds the loaded plugins declare, when this storage runs

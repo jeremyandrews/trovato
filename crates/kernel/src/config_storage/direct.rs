@@ -136,7 +136,7 @@ impl DirectConfigStorage {
             .as_deref()
             .with_context(|| format!("file {} has no bytes to store", file.id))?;
         self.files()?
-            .store(StoreFile {
+            .store_within_ceiling(StoreFile {
                 id: file.id,
                 owner_id: Uuid::nil(),
                 filename: &file.filename,
@@ -585,6 +585,11 @@ impl DirectConfigStorage {
     }
 
     async fn save_variable(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        if key == "ai_switch" {
+            return crate::services::ai_provider::AiProviderService::from_env(self.pool.clone())?
+                .import_switch(serde_json::from_value(value.clone())?)
+                .await;
+        }
         sqlx::query(
             r#"
             INSERT INTO site_config (tenant_id, key, value, updated)
@@ -606,6 +611,10 @@ impl DirectConfigStorage {
     }
 
     async fn delete_variable(&self, key: &str) -> Result<bool> {
+        if key == "ai_switch" {
+            self.save_variable(key, &serde_json::json!({})).await?;
+            return Ok(true);
+        }
         let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
             .bind(key)
             .bind(crate::models::tenant::DEFAULT_TENANT_ID)
@@ -954,6 +963,7 @@ impl DirectConfigStorage {
                 sticky: r.sticky != 0,
                 created: r.created,
                 changed: r.changed,
+                comment_mode: r.comment_mode,
             })
         }))
     }
@@ -1150,8 +1160,8 @@ impl DirectConfigStorage {
         sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
-                              promote, sticky, stage_id, language, item_group_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                              promote, sticky, stage_id, language, item_group_id, comment_mode)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $15)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 fields = EXCLUDED.fields,
@@ -1160,7 +1170,8 @@ impl DirectConfigStorage {
                 promote = EXCLUDED.promote,
                 sticky = EXCLUDED.sticky,
                 created = COALESCE($14, item.created),
-                changed = EXCLUDED.changed
+                changed = EXCLUDED.changed,
+                comment_mode = COALESCE($15, item.comment_mode)
             "#,
         )
         .bind(item.id)
@@ -1177,6 +1188,10 @@ impl DirectConfigStorage {
         .bind(&item.language)
         .bind(item.id) // item_group_id: its own logical item
         .bind(declared_created)
+        .bind(
+            crate::content::comment_settings::CommentOverride::parse(item.comment_mode.as_deref())
+                .as_stored(),
+        )
         .execute(&mut *tx)
         .await
         .context("failed to save item")?;
@@ -1250,6 +1265,7 @@ impl DirectConfigStorage {
                     sticky: r.sticky != 0,
                     created: r.created,
                     changed: r.changed,
+                    comment_mode: r.comment_mode,
                 })
             })
             .collect())
@@ -1260,7 +1276,7 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, name, created FROM roles WHERE id = $1",
+            "SELECT id, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
         .fetch_optional(&self.pool)
@@ -1275,13 +1291,29 @@ impl DirectConfigStorage {
     /// arrives under the id its file names.
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let old: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM roles WHERE name = $1 AND id <> $2")
-                .bind(&role.name)
+        // A blog's own role is the blog's, never a config entity: an import
+        // naming its id is refused before anything is written, or the rekey
+        // below would move a network role's grants onto the blog's role.
+        let blog: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT tenant_id FROM roles WHERE id = $1 FOR UPDATE")
                 .bind(role.id)
                 .fetch_optional(&mut *tx)
                 .await
-                .context("failed to look up the role by name")?;
+                .context("failed to look up the role by id")?;
+        if let Some(Some(_)) = blog {
+            anyhow::bail!(
+                "role {} is a blog's own role and is not imported as a network role",
+                role.id
+            );
+        }
+        let old: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND tenant_id IS NULL",
+        )
+        .bind(&role.name)
+        .bind(role.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to look up the role by name")?;
         if let Some(old) = old {
             // Free the name for the row being saved.
             sqlx::query("UPDATE roles SET name = '__rekey_' || id::text WHERE id = $1")
@@ -1291,7 +1323,8 @@ impl DirectConfigStorage {
         }
         sqlx::query(
             "INSERT INTO roles (id, name, created) VALUES ($1, $2, $3) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created",
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created \
+             WHERE roles.tenant_id IS NULL",
         )
         .bind(role.id)
         .bind(&role.name)
@@ -1328,7 +1361,8 @@ impl DirectConfigStorage {
 
     async fn delete_role(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
-        let r = sqlx::query("DELETE FROM roles WHERE id = $1")
+        // A blog's own role is the blog's, never a config entity.
+        let r = sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id IS NULL")
             .bind(uuid)
             .execute(&self.pool)
             .await
@@ -1337,11 +1371,12 @@ impl DirectConfigStorage {
     }
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows: Vec<crate::models::Role> =
-            sqlx::query_as("SELECT id, name, created FROM roles ORDER BY name")
-                .fetch_all(&self.pool)
-                .await
-                .context("failed to list roles")?;
+        let rows: Vec<crate::models::Role> = sqlx::query_as(
+            "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list roles")?;
         Ok(rows.into_iter().map(ConfigEntity::Role).collect())
     }
 
@@ -1794,6 +1829,14 @@ impl ConfigStorage for DirectConfigStorage {
 
     fn plugins(&self) -> Option<&PluginConfigSet> {
         self.plugins.as_deref()
+    }
+
+    fn upload_ceiling(&self) -> u64 {
+        self.files
+            .as_ref()
+            .map_or(crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE, |files| {
+                files.upload_ceiling()
+            })
     }
 }
 

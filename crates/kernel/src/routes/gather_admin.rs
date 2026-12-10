@@ -54,15 +54,6 @@ const BASE_TABLE_OPTIONS: &[(&str, &str)] = &[
     ("gather_query", "Gather queries"),
 ];
 
-/// The display formats the builder offers. "List of items", not "List": the
-/// word alone is also a verb, and a translator could not tell which.
-const DISPLAY_FORMAT_OPTIONS: &[(&str, &str)] = &[
-    ("table", "Table"),
-    ("unformatted", "Unformatted"),
-    ("list", "List of items"),
-    ("grid", "Grid"),
-];
-
 /// Why the builder will not save a definition it cannot show.
 const BUILDER_CANNOT_SHOW: &str = "This gather uses filter groups or a summary \
     (group_by, aggregates, having, distinct), which this builder cannot show. Saving \
@@ -375,7 +366,8 @@ fn builder_html(
 ) -> Option<String> {
     let mut context = tera::Context::new();
     context.insert("base_table_options", BASE_TABLE_OPTIONS);
-    context.insert("display_format_options", DISPLAY_FORMAT_OPTIONS);
+    context.insert("spread_options", &spread_options());
+    context.insert("row_options", &row_options());
     context.insert("definition", page.definition);
     context.insert("unindexed_fields", page.unindexed);
     text.scope(|| {
@@ -386,6 +378,173 @@ fn builder_html(
     })
     .map_err(|e| tracing::error!(error = %e, "failed to render the gather builder"))
     .ok()
+}
+
+/// The spreads the builder offers, `(name, label)`, in the registry's
+/// order: every kernel spread but the one older `custom` formats read as.
+fn spread_options() -> Vec<(String, String)> {
+    crate::display::spread::all()
+        .iter()
+        .filter(|s| s.offered())
+        .map(|s| (s.name().to_string(), s.label().to_string()))
+        .collect()
+}
+
+/// How each row may be drawn, `(value, label)`: as the spread chooses,
+/// as the gather's fields through their looks, or through a lens.
+fn row_options() -> Vec<(String, String)> {
+    let mut options = vec![
+        (String::new(), "As the spread draws it".to_string()),
+        (
+            "fields".to_string(),
+            "Its values, one per field".to_string(),
+        ),
+    ];
+    options.extend(
+        crate::display::lens::lens_names()
+            .into_iter()
+            .map(|lens| (format!("lens:{lens}"), format!("Through a lens: {lens}"))),
+    );
+    options
+}
+
+/// The input name prefix of a spread's settings in the query editor.
+fn spread_prefix(name: &str) -> String {
+    format!("spread.{name}.")
+}
+
+/// `element` and its children renamed under `prefix`.
+fn prefixed(mut element: FormElement, prefix: &str) -> FormElement {
+    element.children = std::mem::take(&mut element.children)
+        .into_iter()
+        .map(|(name, child)| (format!("{prefix}{name}"), prefixed(child, prefix)))
+        .collect();
+    element
+}
+
+/// The settings form of every spread the builder offers, generated from
+/// each spread's settings schema (`settings_schema::form::build_form`), its
+/// inputs named `spread.<name>.<setting path>`. Only the chosen spread's is
+/// shown (`gather-builder.js`); the others are hidden and not read.
+fn spread_settings_element(display_json: &str) -> FormElement {
+    let display: Option<QueryDisplay> = serde_json::from_str(display_json).ok();
+    let current = display
+        .as_ref()
+        .map(|d| match &d.layout.spread {
+            Some(spread) => spread.name.clone(),
+            None => crate::display::spread::spread_for_format(&d.format).to_string(),
+        })
+        .unwrap_or_else(|| crate::display::spread::TABLE.to_string());
+    let tokens = crate::theme::tokens::ThemeTokens::default();
+    let ctx = crate::settings_schema::ValidationContext::new(&tokens);
+    let mut container = FormElement::container().weight(7);
+    for spread in crate::display::spread::all().iter().filter(|s| s.offered()) {
+        let stored = display
+            .as_ref()
+            .and_then(|d| d.layout.spread.as_ref())
+            .filter(|c| c.name == spread.name())
+            .map(|c| c.settings.clone())
+            .unwrap_or(serde_json::Value::Null);
+        let values = spread.schema().read(&stored, &ctx, "gather builder");
+        let form = crate::settings_schema::form::build_form(
+            spread.schema(),
+            &values,
+            &ctx,
+            "spread_settings",
+            "",
+        );
+        let prefix = spread_prefix(spread.name());
+        let mut fieldset = FormElement::fieldset()
+            .title(format!("{} settings", spread.label()))
+            .attribute("data-spread-settings", spread.name().to_string());
+        if spread.name() != current {
+            fieldset = fieldset.attribute("hidden", "hidden");
+        }
+        for (name, element) in form.elements {
+            fieldset = fieldset.child(format!("{prefix}{name}"), prefixed(element, &prefix));
+        }
+        container = container.child(format!("spread_settings_{}", spread.name()), fieldset);
+    }
+    container
+}
+
+/// The chosen spread's settings as the query editor posted them, checked
+/// strictly against its schema, into `display`; then the display's spread,
+/// row and wrapper checked and `format` written to match the spread
+/// (`display::spread::validate_display`). Each refusal is placed beside its
+/// control.
+fn read_spread_settings(
+    posted: &PostedForm,
+    display: &mut QueryDisplay,
+    query_id: &str,
+    definition: &QueryDefinition,
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    let tokens = crate::theme::tokens::ThemeTokens::default();
+    if let Some(choice) = display.layout.spread.clone() {
+        let Some(spread) = crate::display::spread::find(&choice.name).filter(|s| s.offered())
+        else {
+            return vec![ValidationError::form(format!(
+                "Spread '{}' does not exist.",
+                choice.name
+            ))];
+        };
+        let prefix = spread_prefix(spread.name());
+        let pairs: Vec<(String, String)> = posted
+            .0
+            .iter()
+            .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|k| (k.to_string(), v.clone())))
+            .collect();
+        // Settings come from the form when it was posted; a display posted
+        // without it (an older script) keeps the settings it carries.
+        if !pairs.is_empty() {
+            let current = choice.settings.as_object().cloned().unwrap_or_default();
+            let ctx = crate::settings_schema::ValidationContext::new(&tokens);
+            match crate::settings_schema::form::values_from_post(
+                spread.schema(),
+                &PostedForm(pairs),
+                &current,
+                &ctx,
+            ) {
+                Ok(settings) => {
+                    display.layout.spread = Some(crate::gather::SpreadChoice {
+                        name: choice.name.clone(),
+                        settings: serde_json::Value::Object(settings),
+                    });
+                }
+                Err(problems) => {
+                    return problems
+                        .iter()
+                        .map(|e| {
+                            ValidationError::field(
+                                format!(
+                                    "{prefix}{}",
+                                    crate::settings_schema::form::input_name(&e.path)
+                                ),
+                                e.message.clone(),
+                            )
+                        })
+                        .collect();
+                }
+            }
+        }
+    }
+    let query = GatherQuery {
+        query_id: query_id.to_string(),
+        label: String::new(),
+        description: None,
+        definition: definition.clone(),
+        display: display.clone(),
+        plugin: String::new(),
+        created: 0,
+        changed: 0,
+    };
+    errors.extend(
+        crate::display::spread::validate_display(display, &query, &tokens)
+            .into_iter()
+            .map(ValidationError::form),
+    );
+    errors
 }
 
 /// The query editor form for `page`.
@@ -458,6 +617,10 @@ fn query_form(
                 .weight(5),
         )
         .element("builder", FormElement::markup(builder).weight(6))
+        .element(
+            "spread_settings",
+            spread_settings_element(&values.display_json),
+        )
         .element("op", submit);
     if page.cannot_show {
         form = form.element(
@@ -538,7 +701,9 @@ fn read_query(
     // and footer.
     let display = match stored {
         Some(stored) => display_over_stored(&stored.display, &values.display_json),
-        None => serde_json::from_str(&values.display_json),
+        None => {
+            serde_json::from_str(&values.display_json).and_then(QueryDisplay::from_value_strict)
+        }
     };
     let mut display: QueryDisplay = match display {
         Ok(d) => d,
@@ -547,6 +712,7 @@ fn read_query(
             QueryDisplay::default()
         }
     };
+    unformatted_as_plain_list(&values.display_json, &mut display);
     errors.extend(
         GatherService::validate_definition(&definition)
             .into_iter()
@@ -746,8 +912,14 @@ async fn create_submit(
             ),
         ));
     }
-    let (definition, display, query_errors) = read_query(&values, None);
+    let (definition, mut display, query_errors) = read_query(&values, None);
     errors.extend(query_errors);
+    errors.extend(read_spread_settings(
+        &posted,
+        &mut display,
+        &values.query_id,
+        &definition,
+    ));
     errors.extend(
         state
             .gather()
@@ -869,8 +1041,14 @@ async fn save_submit(
     if values.label.is_empty() {
         errors.push(ValidationError::field("label", "Label is required."));
     }
-    let (definition, display, query_errors) = read_query(&values, Some(&existing));
+    let (definition, mut display, query_errors) = read_query(&values, Some(&existing));
     errors.extend(query_errors);
+    errors.extend(read_spread_settings(
+        &posted,
+        &mut display,
+        &id,
+        &definition,
+    ));
     errors.extend(
         state
             .gather()
@@ -924,6 +1102,28 @@ async fn save_submit(
     }
 }
 
+/// "Unformatted", which an older builder offered and no release could
+/// save, posted without a spread: the `list` spread with style `plain`
+/// (`docs/design/display.md`, section 4). `format` itself already reads it
+/// as `list`.
+fn unformatted_as_plain_list(submitted_json: &str, display: &mut QueryDisplay) {
+    let Ok(submitted) = serde_json::from_str::<serde_json::Value>(submitted_json) else {
+        return;
+    };
+    let unformatted =
+        submitted.get("format").and_then(serde_json::Value::as_str) == Some("unformatted");
+    if unformatted
+        && submitted
+            .get("spread")
+            .is_none_or(serde_json::Value::is_null)
+    {
+        display.layout.spread = Some(crate::gather::SpreadChoice {
+            name: crate::display::spread::LIST.to_string(),
+            settings: serde_json::json!({ "style": "plain" }),
+        });
+    }
+}
+
 /// The display a save submits, laid over the stored one: each top-level key the
 /// submitted JSON object carries replaces the stored key, and every key it
 /// leaves out keeps its stored value.
@@ -944,9 +1144,9 @@ fn display_over_stored(
         }
     } else {
         // Not an object: let deserialization say what is wrong with it.
-        return serde_json::from_value(submitted);
+        return QueryDisplay::from_value_strict(submitted);
     }
-    serde_json::from_value(merged)
+    QueryDisplay::from_value_strict(merged)
 }
 
 /// Clone a gather query.

@@ -193,7 +193,7 @@ fn a_declared_weaker_permission_is_refused_at_the_page_and_the_api() {
 
         for uri in [
             format!("/gather/{query_id}"),
-            format!("/api/query/{query_id}/execute"),
+            format!("/api/v1/query/{query_id}/execute"),
         ] {
             let (status, body) = get(app, &uri, &cookies).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
@@ -264,15 +264,27 @@ fn every_seeded_admin_listing_runs_for_an_administrator() {
             let definition: QueryDefinition =
                 serde_json::from_value(definition).expect("definition parses");
             assert!(definition.stage_aware, "{query_id} is seeded stage aware");
-            let result = run_as(app, &definition, Some(admin()))
-                .await
-                .unwrap_or_else(|e| panic!("{query_id} runs: {e:#}"));
-            assert!(
-                result.total >= result.items.len() as u64,
-                "{query_id}: counted {} for a page of {}",
-                result.total,
-                result.items.len()
-            );
+            // The count and the page are two statements, and other tests in
+            // the binary write these tables (the audit log above all), so a
+            // row can land between them. An undercount the gather makes
+            // happens on every run; one a concurrent write makes does not
+            // repeat, so three tries tell them apart.
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let result = run_as(app, &definition, Some(admin()))
+                    .await
+                    .unwrap_or_else(|e| panic!("{query_id} runs: {e:#}"));
+                if result.total >= result.items.len() as u64 {
+                    break;
+                }
+                assert!(
+                    tries < 3,
+                    "{query_id}: counted {} for a page of {}, {tries} times",
+                    result.total,
+                    result.items.len()
+                );
+            }
         }
         for query_id in ["core.comment_list", "core.url_aliases"] {
             let query = app.state.gather().get_query(query_id).expect("registered");

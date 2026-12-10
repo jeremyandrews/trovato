@@ -1,0 +1,15 @@
+[package]
+name = "trovato-money"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Currency amounts in integer minor units"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

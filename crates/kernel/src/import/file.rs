@@ -146,13 +146,48 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
             .await
             .with_context(|| format!("'{path}'"))?;
     }
-    let data = storage.read(&uri).await.map_err(|e| {
+    // The limit this record's owner and type would have met as an upload, read in
+    // the run's transaction so an owner or role the same file creates counts.
+    let limit = run
+        .state
+        .files()
+        .upload_limit_in(&mut run.tx, r.owner_id, &r.mime_type)
+        .await?;
+    // Open the object for its size and read it only when the limit allows it,
+    // so a refusal costs no more than the size lookup, whatever the file's size.
+    let opened = storage.read_stream(&uri, None).await.map_err(|e| {
         if is_not_found(&e) {
             anyhow::anyhow!("'{path}' not found in the file store")
         } else {
             e.context(format!("failed to read '{path}'"))
         }
     })?;
+    if opened.total > limit {
+        let size = opened.total;
+        if run.skip_upload_limits {
+            run.warnings.push(format!(
+                "'{path}' is {size} bytes, over the limit of {} for its owner and type; \
+                 registered anyway because of --skip-upload-limits",
+                crate::file::format_size(limit)
+            ));
+        } else {
+            return Err(super::UploadLimitRefused(format!(
+                "'{path}' is too large: {size} bytes (max {}); \
+                 raise the limit on /admin/config/media, or import with --skip-upload-limits",
+                crate::file::format_size(limit)
+            ))
+            .into());
+        }
+    }
+    let data = {
+        use tokio_stream::StreamExt;
+        let mut stream = opened.stream;
+        let mut data = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            data.extend_from_slice(&chunk.with_context(|| format!("failed to read '{path}'"))?);
+        }
+        data
+    };
     FileService::validate_file(filename, &r.mime_type, &data)
         .with_context(|| format!("'{path}' is not a valid {}", r.mime_type))?;
 

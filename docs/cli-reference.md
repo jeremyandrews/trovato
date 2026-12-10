@@ -19,6 +19,11 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
+| `trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]` | Create a blog, seed its owner, author and moderator roles, and make the owner its member holding `owner`. |
+| `trovato blog domain add <machine_name> <hostname>` | Route a further host name to an existing blog; only `default` may take the `BASE_DOMAIN` apex. |
+| `trovato blog member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a blog holding one or more of its roles (the same answer whether or not the account exists); list the blog's members. |
+| `trovato blog role add <machine_name> <role> [--permission <p>]...` | Add a role of the blog's own, or permissions to one; a network only permission is refused. |
+| `trovato blog disable <machine_name>` / `enable <machine_name>` | Disable a blog (503 "not available" to all but its members) or enable it again, live. |
 | `trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the blogs, or show or set one blog's own sending limits. |
 | `trovato mail suppress <address> [--detail <note>]` / `suppressed <address>` / `unsuppress <address>` | Stop all mail to an address from every blog, say whether it is stopped, or allow it again. |
 | `trovato queue-runner enable [--poll-interval-secs <n>]` / `disable` / `show` | Turn the resident queue runner on or off, as **Reports > Cron** does. |
@@ -29,7 +34,8 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
-| `trovato import <file> [--dry-run] [--in-process] [--blog <name>]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates; inside the running server when there is one. |
+| `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
+| `trovato export groups [--output <file>]` | Write the site's groups (types, groups, memberships with roles, open invitations, content relationships) as import records. |
 | `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks). |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
 
@@ -209,8 +215,9 @@ trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <hos
 
 Creates a blog (BG4 part a, hosted tenancy): a tenant row, its primary domain
 under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`, when `BASE_DOMAIN` is
-set), an optional custom domain, and a membership for `--owner` (an existing
-username). Serves at once, with no restart, see
+set), an optional custom domain, the blog's own `owner`, `author` and
+`moderator` roles, and a membership for `--owner` (an existing username)
+holding `owner` there. Serves at once, with no restart, see
 [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md). Only
 meaningful once `TENANT_RESOLUTION_METHOD=host`; a single-site install never
 needs this command.
@@ -219,6 +226,56 @@ needs this command.
 domain is refused if it is `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`,
 or a reserved name. There is no admin screen for this yet; the CLI is the
 only way to create a blog today.
+
+## `trovato blog domain add`
+
+```
+trovato blog domain add <machine_name> <hostname>
+```
+
+Adds `hostname` to an existing blog as a further, non-primary domain,
+served with no restart (running servers pick it up within a poll), through `services::tenant_service::add_domain`.
+It is refused for the same names `blog create --domain` refuses, and for a
+name another blog already holds (the error names that blog). One exception:
+`default`, the network itself, may take the bare `BASE_DOMAIN`, so the
+network's front page answers there too
+([the network's own front page](deployment/hosted-tenancy.md#the-networks-own-front-page)).
+`NETWORK_HOST` is refused for every blog. The blog's address, and the
+network's (`SITE_URL`), stay as they were.
+
+## `trovato blog member`, `role`, `disable` and `enable`
+
+```
+trovato blog member add <machine_name> <username_or_email> --role <role> [--role <role>]...
+trovato blog member list <machine_name>
+trovato blog role add <machine_name> <role> [--permission <permission>]...
+trovato blog disable <machine_name>
+trovato blog enable <machine_name>
+```
+
+Hosted tenancy part 8, through `services::blog_roles`, the functions the
+admin screens will call. A blog's roles are ordinary roles that belong to
+that blog: they grant their permissions on that blog only, and a group
+type maps to them by name there.
+
+- `member add` makes the account with that exact username or email a member
+  of the blog holding each `--role` (at least one, each one of the blog's
+  own roles). It prints the same line whether or not such
+  an account exists, so it never tells anyone which accounts the network
+  has. An unknown role or blog is an error.
+- `member list` prints each active member's username, email and roles on
+  the blog, from the blog's own memberships only.
+- `role add` creates the blog's role, or adds permissions to it. A network
+  only permission (`administer site`, `administer users`, `administer text
+  formats`, `administer themes`, `use full_html`, stages, and the rest of
+  `models::role::NETWORK_ONLY_PERMISSIONS`) is refused, and nothing is
+  written.
+- `disable` makes the blog answer `503` "not available" to every visitor but
+  its own members, who still sign in on its host and read its content;
+  `enable` restores it. Both are live on every server within a poll.
+
+The default tenant is the network itself and is refused by all of these;
+its roles are the network's (`trovato user role-add`).
 
 ## `trovato cache clear`
 
@@ -455,7 +512,7 @@ above.
 ## `trovato import`
 
 ```
-trovato import <file> [--dry-run] [--in-process] [--blog <machine_name>]
+trovato import <file> [--dry-run] [--in-process] [--blog <machine_name>] [--skip-upload-limits]
 ```
 
 Imports content from another site, keeping each record's id and its created
@@ -508,6 +565,18 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   first. A server is running when one holds the import workers' advisory lock
   in the site's database, so a command pointed at another database never
   hands its file to this site's server.
+- **Upload limits.** A `file` record's file is held to the limit an upload by
+  its `owner_id` would meet: the owner's role limits or the site wide limit,
+  capped by the limit of the file's type group and by the ceiling
+  (`UPLOAD_MAX_FILE_SIZE`; see `/admin/config/media`). A file over it is
+  refused on its own: the summary prints `Refused line <n>: ...` naming the
+  size and the limit, the rest of the file is imported as usual, and the
+  command exits nonzero so a script does not read a partial import as a clean
+  one. `--skip-upload-limits` registers such a file anyway and prints a
+  `Warning:` line for each; the files are already in the store, so the limit
+  only decides whether they are registered. The flag runs the import in the
+  command's own process, as `--in-process` does, because a server's import job
+  does not carry it.
 - `--in-process` imports in the command's own process even when a server is
   running (an offline load, a fresh install). The database ends the same
   either way.

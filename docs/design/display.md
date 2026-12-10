@@ -61,7 +61,7 @@ settings, palettes and tokens see [themes.md](themes.md).
 ## What exists today
 
 Each item here is a fact at `ddfc48d3`. The ones marked **bug** are listed in
-[KNOWN-ISSUES.md](../../KNOWN-ISSUES.md#the-display-layer-is-not-built) with
+[KNOWN-ISSUES.md](../../KNOWN-ISSUES.md#the-display-layer-is-only-partly-built) with
 the plan item that fixes them.
 
 ### Gather display
@@ -136,7 +136,7 @@ the plan item that fixes them.
 - Field types are those of `FieldType`
   (`crates/plugin-sdk/src/types.rs:243`): Text, TextLong, Integer, Float,
   Boolean, RecordReference, File, Date, Email, Compound, Blocks, PageBuilder,
-  CategoryReference, Link, List, Telephone. There is no image type: an image is
+  CategoryReference, Link, List, Telephone, DateTime. There is no image type: an image is
   a File value whose file is `image/*`.
 - Teasers are built four separate ways today:
   - the promoted listing on the front page, `render_promoted_listing`
@@ -418,6 +418,7 @@ look implements them:
 | Integer, Float | `number`, `number_compact`, `percent`, `currency` | Thousands separator by locale, scale (decimals), prefix and suffix; compact (1.2k); percent; currency code. |
 | Boolean | `boolean_label`, `boolean_icon`, `boolean_if_true` | Label pair (Yes/No or custom); icon with a text alternative; shown only when true. |
 | Date | `date`, `date_custom`, `date_relative`, `date_iso`, `date_range`, `date_badge` | Preset (short, medium, long); custom pattern from a fixed token set; relative ("3 days ago") with granularity and a `<time datetime>` always present; ISO 8601; a range from a start and end field with same day collapse; a calendar badge (day over month). |
+| DateTime | `datetime` | The wall clock time in the field's own zone with the zone's abbreviation (`Tuesday 1 December 2026, 22:00 EST`), in a `<time>` element carrying the UTC instant. A template can read `value`, `zone` and `utc`. |
 | Email, Telephone | `contact_link`, `contact_plain` | `mailto:` and `tel:` links, or plain text. |
 | Link | `link`, `link_button`, `link_url` | Title or URL as text, trim, `rel` (`nofollow`, `noopener`, `sponsored`, `ugc`), new tab (adds `noopener` and a visually hidden "opens in a new tab"); as a button styled link; the URL only. |
 | List | `list_label`, `list_key`, `list_chips` | The allowed value's label, its key, or chips. |
@@ -445,8 +446,11 @@ can only use `text_plain`. The `field` setting kind resolves against this row
 schema, not only against an item type.
 
 **Migrating field settings.** A RecordReference field's `settings.image_style`
-becomes the lens configuration of that field in `full`: `reference_lens` with
-the image look on the named style. The setting is still read for one release.
+becomes the lens configuration of that field in `full`: the
+`record_reference_template` look that draws it today, with the style as its
+`image_style` setting, so the item page stays byte identical. A site builder
+who wants the target drawn through a lens chooses `reference_lens` with an
+image look on that style. The field setting is still read for one release.
 
 **Referenced items are access checked first.** A referenced item reaches
 `DisplayInput` only after the viewer's item access allows viewing it, the
@@ -502,7 +506,7 @@ A lens configuration holds:
 | `hero` | First image as background, eager and `fetchpriority="high"`, title and summary overlaid. | A first row, a page builder hero. |
 | `embed` | Title, first image, summary, in a bordered box. | An item referenced inside another. |
 | `feed` | Title, summary; the body too when the feed asks for full content. | RSS and Atom. |
-| `search_result` | Title linked, highlighted excerpt, type, date. | The server drawn search page, and the client side results. The excerpt and its highlighting depend on the search terms, so they stay query time work (the server's snippet renderer, Pagefind's excerpt in the browser). What the lens decides beyond them (which fields show, their looks' text, such as the formatted date and the type label) is written into the index as each item's result metadata by B478d, and the client draws title, metadata and the query time excerpt in the lens's order. No rendered markup is stored in the index. |
+| `search_result` | Title linked, highlighted excerpt, type, date. | The server drawn search page, and the client side results. The excerpt and its highlighting depend on the search terms, so they stay query time work (the server's snippet renderer, Pagefind's excerpt in the browser). What the lens decides beyond them (which fields show, their looks' text, such as the formatted date and the type label) is written into the index as each item's result metadata by B478d, and the client draws title, metadata and the query time excerpt in the lens's order. No rendered markup is stored in the index. The server drawn page loads the results' items, in one batch and cut by the viewer's item and field access, only for a type whose lens names an item field. |
 
 Site builders add lens names in the admin (for example `sidebar_teaser`); a
 new name starts with the `summary` default for every type.
@@ -543,6 +547,90 @@ so they are not removed, and the display layer gives their use cases a
 declared form instead (lens presets, layouts and template overrides). Any
 later dispatch happens outside the plan, so "no tap is called by the plan"
 stays true.
+
+### Where it is (B478d)
+
+The catalogue above shipped as written, with these paths and differences:
+
+- **Declarations.** `crates/kernel/looks/<name>.look.toml`, 52 of them,
+  compiled in (`looks.rs`, `kernel_looks!`) and read with
+  `deny_unknown_fields`: `label`, `accepts` (type names, plus the pseudo
+  fields `title`, `type`, `author`, `read_more`, `excerpt`), `draw`
+  (`kernel` for the looks that wrap the item page's renderers, a template
+  otherwise), `values` (`each` or `all`), `behaviour`, `classes`, and the
+  settings schema of section 1. `looks::load` takes a list of sources, so
+  plugin looks (B478i) are a second source; a name declared twice is refused
+  in both, naming both sources. Templates are `templates/looks/<name>.html`;
+  the template lint allows `| safe` only on a prepared `value.html`.
+- **Prepared values.** `prepare.rs` turns stored values into what each
+  template look prints (text, addresses, formatted numbers and dates, and
+  markup only for text through its own format or a search snippet);
+  `format.rs` holds the trimming (`trim_text`, `trim_html`, balanced and
+  entity aware) and the locale formatting. The plan reads no clock: the
+  request time is `Context::now`, in a fragment cache key only when a field
+  draws a relative date.
+- **Generic settings.** `LensField` carries `values` (`first`, `offset`,
+  `join` separator, `ul` or `ol`, `separator`), `hide_empty`, `class`,
+  `label_text` and `translations` (per language, the label and any text
+  setting). A field may be listed twice under two different looks (the
+  `feed` lens's summary and content are both the body).
+- **Lenses.** `lens.rs` holds the eight core lenses and their generated
+  defaults; a stored configuration may name any well formed lens, which is
+  how a site builder adds one (`lens_names` lists the kernel's and the
+  stored ones). `full` keeps the item page's own look per value when a field
+  names none, so it stays byte identical; every other lens uses each type's
+  first catalogue look. The `summary` and `feed` summaries are plain text
+  (`text_summary_or_trimmed` with `plain`), as both teasers they replaced
+  were: a cut never leaves a tag open. Lens templates are
+  `templates/lens/<lens>.html`; a `full` row in a list uses
+  `lens/full--in-list.html` (a linked heading over the fields).
+- **Listings.** `listing.rs` draws rows through a lens in one batch (files,
+  referenced items, category terms with their pages and trails, link
+  aliases), resolving each type's lens once and each row's template from
+  the theme's templates directly. `post_list.rs` reads the theme's
+  `post_list`: `log` and `sections` draw `summary`, `cards` and `grid`
+  `card`, `dense` and `titles` `compact`, `full` `full`; the list image only
+  in `log`, `cards`, `sections` and `grid` with `featured_images` on;
+  `titles` grouped by year, `sections` by up to four categories with the
+  rest after them under no heading. The front page's promoted list
+  (`routes/front.rs`), every item gather in `list` format
+  (`routes/gather.rs`, printed by `gather/query--blog_listing.html` and
+  `gather/query--list.html` as `post_list`), feeds (`routes/feed.rs`,
+  `EntryText::from_lens`: the first field is the summary, the rest the
+  content) and the search page (`routes/search.rs`) draw through it.
+  `gather/row.html` remains for a list of rows that are not items.
+- **Search index.** `cron/pagefind.rs` writes the `search_result` lens's
+  fields other than title and excerpt as `lens_<field>` metadata, their
+  order as `lens`; `static/js/scolta.js` draws them in that order in place
+  of the type badge and the raw date.
+- **Typed columns.** `columns.rs` types every key of a gather's rows
+  (`row_schema`) and limits an untyped one to `text_plain`; spreads (B478e)
+  are its first reader.
+- **Behaviours.** `behaviour.rs` and `static/js/behaviours/*.js`; a page
+  attaches the modules its tree needs through `display_behaviours` in
+  `base.html`.
+- **The RecordReference migration** is as "Migrating field settings" in
+  section 2 records it: the look that drew the field,
+  `record_reference_template`, with the style as its `image_style` setting.
+- **Images** draw the original file (or the named image style, when the
+  image styles plugin is enabled to serve it) until image
+  sets (B478h); `image_set` is declared and not read yet.
+- **Alt text.** An image whose file has no alt text is decorative
+  (`alt=""`), unless it is the only content of a link (`link` set to
+  `item`, `file` or `lightbox`), when the item's title names the link.
+- **Links.** `link_url` and `link_button`, opening a new tab, say so to
+  screen readers (`opens in a new tab`, translated). The default `link`
+  look does too once any of its settings departs from the defaults; with
+  none set it is drawn exactly as `full` drew it before, without the hint,
+  so `full` stays byte identical.
+- **Teasers draw only what they name.** Stored values no field declares are
+  appended to the generated `full` lens only; a teaser lens never draws
+  them. A summary entry whose body the item lacks or the viewer may not
+  see is drawn from its `summary_field` instead. Within one listing, a row
+  storing its text as `body` and another as `field_body` both show it.
+- **Category labels in lists** (`category_*` looks, `sections`) come from
+  one batched load that honours the tenant and owned vocabulary rules
+  (`listing::load_terms`).
 
 ---
 
@@ -709,11 +797,262 @@ Authoring Practices pattern:
 pseudo fields and an on page table of contents, which documentation sites
 want, are left to a plugin or a later release.
 
-**Carousel looping.** Looping uses inert clones: the module adds clones of the
-first and last slides with `inert` and `aria-hidden="true"`, moves by buttons,
+**Carousel looping.** Looping uses clones: the module adds clones of the
+first and last slides with `aria-hidden="true"`, moves by buttons,
 keys and swipe, and when a move lands on a clone, re-centres on the real slide
 on `scrollend` without animation. The visible count is always the real
 slide's index plus one. Without a loop, arrows are disabled at the ends.
+
+
+### Where it is (B478e)
+
+The mechanism and the three core spreads shipped as section 4 describes, with
+these paths and differences:
+
+- **Declarations.** `crates/kernel/spreads/<name>.spread.toml`, compiled in
+  (`display/spread.rs`, `kernel_spreads!`) and read with
+  `deny_unknown_fields`: the keys of the table above, plus `offered` (false
+  for `legacy_template`, which the builder never lists). `spread::load`
+  takes a list of sources and refuses a name declared twice, naming both
+  files; the kernel set is checked at startup (`spread::check_kernel`, from
+  `AppState::new`). A plugin's `spreads/` directory is reserved
+  (`PLUGIN_SPREADS_DIR`) and not read until B478i. `cell_width` accepts
+  `100vw` or `100vw / <integer setting>`, resolved per breakpoint
+  (`Spread::cell_widths`) for image sets to read.
+- **Stored display.** `QueryDisplay` gains, by addition and flattened into
+  the same JSON object, `spread`, `row`, `wrapper` (`title`, `grouping`,
+  `summary`, `hide_empty`, `pager`, `show_more_count`), `exposed_sorts` and
+  `offset` (`gather/types.rs`, `DisplayLayout`). Each is omitted when unset,
+  so a display that names none serializes as before. Every writer writes
+  `format` beside `spread` (`spread::format_for`), so the previous release
+  draws the same gather in its old format. `format: "unformatted"` reads as
+  `list`; the builder saves a posted "Unformatted" as `list` with style
+  `plain`. The builder stores a spread only once one, or one of its
+  settings, is chosen there, so saving a gather that has only a `format`
+  keeps it (and a blog list's theme shape). The new parts are read
+  tolerantly: an unknown key is ignored and an unknown value is read as its
+  default with a warning, so a display a later release writes never makes
+  a gather unreadable after a rollback. A display read to be saved (the
+  builder's save) is read strictly instead
+  (`QueryDisplay::from_value_strict`), so a value this release cannot read
+  is refused there rather than stored as its default. A spread is refused
+  on save for rows it does not accept: a `grid`, which draws items, over
+  records or a summary.
+- **`exposed_sorts` and `offset` are on the display**, not the definition the
+  section names: both are about what a page shows, the definition is shared
+  by the JSON API, feeds and plugins, and the display already travels with
+  every reader that draws. An `offset` is a window: the gather runs from its
+  first row for `offset` plus the rows of the pages up to the one shown, and
+  drops the first `offset` (`routes::gather::run_gather`), so it stays
+  correct with every access pass the engine applies. The window is bounded
+  by the engine's largest page (`MAX_ITEMS_PER_PAGE`, 100 rows), and the
+  total counts only the rows after the offset within it, the same on every
+  page, so the pager ends where the rows do.
+- **Reading `format`** (`spread::effective`) is as section 4 says, with one
+  addition: a `list` of items with no stored spread keeps the theme's
+  `post_list` shape (lens, image, year or category groups, the `post-list`
+  classes), so every blog listing looks as it did under B478d.
+- **Planning.** `display/spread_plan.rs` turns the rows into a `SpreadTree`
+  (`plan_spread`): settings read leniently (a bad value logged once and its
+  default used, never an error page), the classes the settings produce, the
+  grouping sections with their headings, columns with sort links and
+  `aria-sort`, the summary, the empty state and the pager. It is pure and
+  unit tested. It is a separate tree from `plan_display`'s, which plans one
+  item; `display/spread_render.rs` fills it (rows through `listing::render`
+  for a lens, or each field through its look for fields rows) and draws it.
+  A lens draws each row from the whole item, so a gather drawn through a
+  lens is fetched without its field list (`spread::fetched`); its filters,
+  sorts and access are unchanged. The first rows lens leads the gather: it
+  draws the first rows of page one only.
+- **Grouping.** Up to three levels (`MAX_GROUPING_LEVELS`). `order: "rows"`
+  orders groups by their first row in the gather's order, which is the
+  newest row when the gather sorts newest first; `order: "key"` sorts by the
+  key. Month and day keys read `2026-12` and `2026-12-08`. Headings are
+  relative: the title sits one below the place the spread is drawn (an
+  `h2` under a page's `h1`), the first group level one below the title,
+  and each row's own heading one below the deepest group.
+- **The wrapper** is `templates/gather/spread.html`: title (with tokens),
+  description, exposed form (its "Clear" link is the reset), header,
+  summary, the spread or the empty text, the pager and the footer. Header
+  and footer go through `filtered_html` after their tokens are filled with
+  escaped values. `PagerStyle::Infinite` reads as `load_more`. `show_more`
+  draws every fetched row, hides those after the first N with
+  `data-more`, and the `show_more` behaviour reveals them and focuses the
+  first; without JavaScript every row shows. `load_more` appends the next
+  page's rows into the same list or table. `hide_empty` never hides a
+  wrapper holding an exposed form, so a visitor who filtered down to
+  nothing can widen the filter. A visitor's chosen sort comes first and the
+  gather's own sorts follow as tie-breakers, so pages do not repeat rows.
+- **The table** takes its default sort from the gather's first sort; it has
+  no separate `default_sort` setting. Its caption is always present: the
+  `caption` setting, else the title, else the gather's label, visually
+  hidden unless `caption_visible`.
+- **Grid classes** (`spread-grid--md-cols-3` and the like) are written for
+  the stock breakpoint widths in `static/css/spreads/grid.css`; a theme that
+  moves its breakpoints moves them in its own stylesheet. The builder checks
+  settings against the stock theme tokens.
+- **Templates.** A spread draws through `spreads/<name>--<gather id>.html`
+  when the theme has it, else the template its declaration names
+  (`Spread::template_suggestions`). `templates/spreads/{list,grid,table}.html`,
+  under the template lint (`| safe` only on a row's or a cell's plan made html).
+  `templates/gather/query.html` no longer prints `content`; the stock
+  `query--list.html` and `query--table.html` are gone. A gather's own
+  `gather/query--{id}.html`, and a theme's `gather/query--{format}.html` for a
+  display that names no spread, still render as before.
+- **Tiles and page builder references.** A gather tile reads `spread`, `row`
+  and `offset` from its own config (`models::tile::gather_tile_layout`) and
+  draws through a spread when its gather stores a spread or a row, is a
+  `grid`, or the tile names a spread or row; a gather with only a `list` or
+  `table` format keeps the tile's list of linked titles, because a `table`
+  chosen for a gather's own page is no sidebar, and a tile with no rows and
+  no empty text draws nothing under its title. A table in a tile or a
+  reference links its sortable headings to the gather's own page, sorted. Each drawing of a
+  gather has its own rows id, so a tile and the gather's page do not share
+  one. Both run their
+  gather with their row count as the page size, so only the rows shown are
+  fetched (`routes::helpers::resolve_gather_reference`). A page builder
+  reference gives its template `html` beside `rows`, and the page attaches
+  the modules its rows' behaviours need (`RenderedPage::scripts`).
+  References take no per reference overrides and are not yet counted in the
+  shared traversal budget of section 6.
+- **Assets.** Each spread's stylesheets and its behaviours' modules are
+  collected per page (tiles included, through `TileAssets`) and printed once
+  each by `base.html`, modules as `type="module"`; nothing is inline.
+- **Cost.** A grid of 5 or 20 posts through `card`, and a table of 5 or 20,
+  run the same statements the same number of times with no plugin calls
+  (`performance_test`, `a_grid_and_a_table_cost_the_same_at_5_and_20_rows`).
+- **`load_more`** appends the next page's rows and recounts the result
+  summary, a polite live region, from the page it loaded.
+- **Not yet:** the exposed form placed in a tile; behaviours attached to
+  rows `load_more` appends (a trimmed text's toggle in a new row); checking
+  `exposed_sorts` fields against the gather and field access when saved (a
+  visitor's choice is already limited to the list); page builder references
+  in the shared traversal budget, and their own spread or row; rows past
+  the engine's largest page for a gather with an `offset`.
+
+### Where it is (B478f)
+
+The four interactive spreads shipped as section 4 describes, through the
+same mechanism as `list`, `grid` and `table`, with these paths and
+differences:
+
+- **Declarations.** `crates/kernel/spreads/{carousel,gallery,accordion,tabs}.spread.toml`,
+  templates `templates/spreads/<name>.html`, stylesheets
+  `static/css/spreads/<name>.css` (tabs also attach `accordion.css`, which
+  draws their narrow screen form). All four take item rows through a lens;
+  the carousel and gallery default to `card`, the accordion and tabs to
+  `summary`.
+- **Behaviours, not spread modules.** None of the four declares `module`.
+  The plan names the kernel behaviour each needs
+  (`spread_plan::spread_behaviour`: carousel `carousel`, gallery
+  `lightbox`, accordion `accordion`, tabs `tabs`), and the page attaches it
+  as it attaches a look's, once and only where used. So a carousel spread
+  and an `image_carousel` look share one script, and the closed set of
+  section 2 stays closed. The four modules in `static/js/behaviours/`
+  enhance both their look or lens group markup and the spread's; `tabs.js`
+  imports its narrow screen accordion from `accordion.js`. `module` stays
+  for plugin spreads (B478i).
+- **What the plan adds.** `SpreadTree::widget` carries what a template
+  reads beyond its settings: the name for screen readers (the `label`
+  setting, else the title, else the gather's label), the most slides in
+  view at any width (how many slides the loop clones at each end), the
+  slides moved by one press, the row heading level of an accordion or tabs
+  (their `heading_level` setting, relative to where the rows sit, so the
+  row's own lens heading is one below it) and the width in CSS pixels, from
+  the theme's breakpoints, below which tabs are an accordion. A row gains
+  `label` (the chosen field as plain text, else the title) and, in a
+  gallery, `image` (the first image of the chosen field, else of the type's
+  first image field), both read from the gather's own row: its fields
+  already cut by the field access pass, its files already resolved by the
+  gather in one batch. A field the pass removed shows no image whatever
+  files arrived beside it. Nothing is loaded and no plugin is called
+  (`performance_test`,
+  `a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows`).
+- **Carousel.** Settings: `label`, `loop` (on), `arrows` (on), `dots`,
+  `count` (on), `per_view` per breakpoint (1 to 4), `per_move`, `effect`
+  (`slide` or `fade`; a fade shows one slide at a time), `peek`, `autoplay`
+  (off), `interval` and `pause_button`, which a `forces` constraint turns on
+  with autoplay. Stopping on hover and focus is always on, not a setting.
+  A carousel or tabs is one widget over its page's rows, so its rows are
+  never trimmed by the `show_more` pager (its link to every result stays)
+  and `load_more` is drawn as the `mini` pager's previous and next links:
+  slides appended after the loop's clones, or sections after a tab list
+  built once, would sit outside the widget. The accordion takes rows
+  loaded in place: `load_more` appends the next page's items into the
+  accordion (`data-rows-list`) and announces them (`display:rows-added`),
+  and the behaviour gives each a closed button under the one open rule.
+  A fade without dots draws its arrows whatever `arrows` says, since it has
+  no row a mouse could scroll. Left and Right move it when the track or a
+  control has the focus, never from a link inside a slide, which the move
+  would carry out of view. Autoplay without `loop` starts again from the
+  first slide when it reaches the end.
+  The clones are not `inert`: with several slides in view the row often
+  rests with a clone in view (at the last real slide, the first slides
+  follow it as clones), and an inert card there could not be clicked. A
+  clone's links and buttons are out of the tab order (keyboard users reach
+  them on the real slide) and a click on one clicks its twin on the real
+  slide, so behaviours bound there run.
+  Without script it is the scroll snap row: a `section` named for screen
+  readers, a track with `tabindex="0"` and `role="group"` ("Slides"), each
+  slide a `group` with `aria-roledescription="slide"` named "N of M".
+  The track is a `group`, not the `region` the list above names: the
+  `section` around it is already the carousel's named region, and a second
+  landmark inside it would only repeat it.
+  The behaviour adds `aria-roledescription="carousel"`, the rotation button
+  first, previous and next, a visible count ("3 of 12", "Slides 4 to 6 of
+  12" with several in view) and a visually hidden `aria-live` region
+  ("Slide 3 of 12"), off while rotating and polite otherwise (the track's
+  `aria-live` follows it); with dots, a `tablist` of dots and slides as
+  `tabpanel`s. The loop is the one section 4 describes: clones as many as
+  can be in view or moved past at once, `aria-hidden`, and on
+  `scrollend` (a short debounce of `scroll` where the event is missing) a
+  move without animation from a clone to the same place among the real
+  slides. Moves use `scrollTo`, never `scrollBy`: with
+  `scroll-snap-stop: always` (one slide a swipe), a relative scroll stops at
+  the next slide. When every slide fits in view nothing moves and no clone
+  or control shows. Focus entering the carousel, the rotation button included,
+  stops rotation until the button is pressed; a pointer press on the
+  button is a press, not focus arriving, so the click decides.
+- **Gallery.** Settings: `label`, `image_field`, `caption_field`, `columns`
+  per breakpoint, `gap`, `aspect_ratio` (1:1), `show_captions` and `loop`.
+  Each thumbnail links to the full image; a row without an image is drawn
+  through its lens. The lightbox is one native `dialog` per page, shared
+  with the image look's lightbox links (`base.css` styles it): close,
+  previous, next and the counter, named by the caption or "Image N of M",
+  focus on close when it opens, Tab and Shift+Tab wrapped inside, Escape
+  closing it, focus back on the thumbnail. The set is read at each opening,
+  so rows a `load_more` appends join it.
+- **Accordion.** Settings: `heading_field`, `heading_level`, `open` (`many`
+  or `one`) and `first_open` (on). Not `details`, as section 4 says: a
+  heading over a panel, which the behaviour turns into a button inside the
+  heading. With `one`, opening a panel closes the others; the open one can
+  still be closed, so no button is ever `aria-disabled`.
+- **Tabs.** Settings: `label`, `label_field`, `heading_level`,
+  `orientation`, `activation` (manual by default) and `accordion_below`
+  (`md` by default, or `none`). Each section stays a heading over its panel
+  in the markup; the behaviour builds the tab list at and above the width
+  and the accordion below it, and redraws when the width crosses it,
+  keeping the shown section and the focus. With manual activation the
+  arrows move the tab stop with the focus; focus leaving the tab list gives
+  it back to the selected tab, so Tab and Shift+Tab return to the tab whose
+  panel is shown.
+- **Grouping.** The gallery and the accordion draw group headings as the
+  grid does. A carousel and tabs draw their rows in one run, without group
+  headings: one row of slides or one tab list has no place for them.
+- **Browser checks.** `tests/admin-a11y/specs/spreads.spec.mjs` runs in the
+  "Admin accessibility" job over photo stories `scripts/seed-stories.sh`
+  writes (called by `seed-site.sh`): each spread by keyboard alone, the
+  carousel by touch at 390 pixels (a swipe from the last slide lands on the
+  first, and back; where a synthetic touch pans nothing at all, as in
+  headless Chromium on Linux, a plain scroller asked first says so and the
+  same drag is sent as a scroll gesture), with script refused, with reduced motion and with
+  autoplay, the lightbox's focus trap, and axe on each page.
+  `tests/admin-a11y/b478f-spreads.mjs` takes the screenshots in
+  `docs/screenshots/b478f/`.
+- **Not yet:** a carousel or tabs whose rows a `load_more` or `show_more`
+  pager changes after the page is drawn (the carousel counts the slides it
+  found); the image set a thumbnail should draw (B478h, the original file
+  until then).
 
 ---
 
@@ -906,13 +1245,15 @@ Departures from the text above:
 - The JSON-LD blocks follow the cleaned markup, printed with `<`, `>` and `&`
   as JSON escapes and their keys in the parsed value's order.
 - `tabs` and `accordion` groups are drawn as headed sections until the
-  behaviours exist; pseudo fields and page builder gather references in the
-  shared budget come with spreads (B478e). Until spreads, no gather draws an
-  item through a lens, so no traversal passes through a gather yet.
+  behaviours exist. Pseudo fields and page builder gather references in the
+  shared budget were left for spreads, and B478e did not take them on (see
+  "Where it is (B478e)", section 4): a gather draws its rows through a lens
+  from B478e, each row planned with its own budget, and a reference's
+  gather is not counted in the page's.
 - An item drawn through a nested lens draws its fields, links and files,
   but not its own record reference template or page builder fields: those
-  need the item's own page resolution and gathers, which come with spreads
-  and the shared budget (B478e).
+  need the item's own page resolution and gathers, and wait for the shared
+  budget, which spreads (B478e) did not add.
 - `lens_config` is not tenant scoped, as `text_format` is not.
 - The byte identity proof is a set of snapshots taken on the old renderer
   before any of this changed (`crates/kernel/tests/item_render_parity_test.rs`,

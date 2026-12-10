@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The API token page, `/user/tokens`.
 //!
-//! `/api/tokens` could create, list and revoke tokens, and nothing on the site
+//! `/api/v1/tokens` could create, list and revoke tokens, and nothing on the site
 //! offered it: a person could not issue themselves a key through the interface.
 //! The page lists the user's tokens, creates one through the existing endpoint
 //! with the page's CSRF token (the raw value is shown once, in the browser, and
@@ -76,14 +76,20 @@ fn the_token_page_lists_the_users_tokens() {
     run_test(async {
         let app = shared_app().await;
         let (user_id, cookies, ip) = signed_in_user(app).await;
-        let (_, first_raw) = ApiToken::create(&app.db, user_id, "b69 deploy key", None)
-            .await
-            .expect("create token");
+        let (_, first_raw) = ApiToken::create(
+            &app.db,
+            user_id,
+            "b69 deploy key",
+            &trovato_kernel::auth_scope::TokenGrant::full(),
+        )
+        .await
+        .expect("create token");
         let (_, second_raw) = ApiToken::create(
             &app.db,
             user_id,
             "b69 reporting key",
-            Some(chrono::Utc::now() + chrono::Duration::days(30)),
+            &trovato_kernel::auth_scope::TokenGrant::full()
+                .expires_at(chrono::Utc::now() + chrono::Duration::days(30)),
         )
         .await
         .expect("create token");
@@ -113,9 +119,14 @@ fn the_token_page_shows_only_the_users_own_tokens() {
         let (_, cookies, ip) = signed_in_user(app).await;
         let (other_id, _, _) = signed_in_user(app).await;
         let other_name = format!("b69 someone else {}", Uuid::now_v7().simple());
-        ApiToken::create(&app.db, other_id, &other_name, None)
-            .await
-            .expect("create token");
+        ApiToken::create(
+            &app.db,
+            other_id,
+            &other_name,
+            &trovato_kernel::auth_scope::TokenGrant::full(),
+        )
+        .await
+        .expect("create token");
 
         let (status, html) = get_page(app, "/user/tokens", &cookies, &ip).await;
         assert_eq!(status, StatusCode::OK);
@@ -169,12 +180,17 @@ fn a_token_is_created_and_revoked_with_the_pages_csrf_token() {
         let csrf = csrf_from(&html);
         let response = app
             .request_with_cookies(
-                Request::post("/api/tokens")
+                Request::post("/api/v1/tokens")
                     .header("content-type", "application/json")
                     .header("x-forwarded-for", &ip)
                     .header("x-csrf-token", &csrf)
                     .body(Body::from(
-                        serde_json::json!({ "name": name, "expires_in_days": 30 }).to_string(),
+                        serde_json::json!({
+                            "name": name,
+                            "scopes": ["content:read"],
+                            "expires_in_days": 30
+                        })
+                        .to_string(),
                     ))
                     .unwrap(),
                 &cookies,
@@ -199,7 +215,7 @@ fn a_token_is_created_and_revoked_with_the_pages_csrf_token() {
         let csrf = csrf_from(&html);
         let response = app
             .request_with_cookies(
-                Request::delete(format!("/api/tokens/{id}"))
+                Request::delete(format!("/api/v1/tokens/{id}"))
                     .header("x-forwarded-for", &ip)
                     .header("x-csrf-token", &csrf)
                     .body(Body::empty())

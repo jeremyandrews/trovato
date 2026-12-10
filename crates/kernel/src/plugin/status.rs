@@ -31,6 +31,15 @@ pub async fn get_all_statuses(pool: &PgPool) -> Result<Vec<PluginStatus>> {
     Ok(rows)
 }
 
+/// Whether the named plugin has a status row marking it disabled.
+pub async fn is_disabled(pool: &PgPool, name: &str) -> Result<bool> {
+    let status = sqlx::query_scalar::<_, i16>("SELECT status FROM plugin_status WHERE name = $1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await?;
+    Ok(status == Some(STATUS_DISABLED))
+}
+
 /// Get names of all enabled plugins.
 pub async fn get_enabled_names(pool: &PgPool) -> Result<Vec<String>> {
     let rows = sqlx::query("SELECT name FROM plugin_status WHERE status = $1 ORDER BY name")

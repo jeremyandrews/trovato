@@ -1,0 +1,9 @@
+# The `author` look (docs/design/display.md, section 2).
+label = "Byline"
+accepts = ["author"]
+
+[[settings]]
+name = "link"
+label = "Link to the author"
+type = "boolean"
+default = true

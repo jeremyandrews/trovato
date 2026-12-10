@@ -63,9 +63,12 @@ pub fn invalidate_config_menus() {
 }
 
 /// Drop this server's cached config menus only: what another server's bump
-/// does here.
+/// does here. The cached alias answers for gather route paths go with them
+/// ([`crate::middleware::path_alias::clear_exact_alias_cache`]): every write
+/// that changes a URL alias comes through here.
 pub fn clear_local_config_menus() {
     CONFIG_MENUS.invalidate_all();
+    crate::middleware::path_alias::clear_exact_alias_cache();
 }
 
 /// One link of a navigation tree, as a template draws it.

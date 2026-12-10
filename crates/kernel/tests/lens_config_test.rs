@@ -367,6 +367,7 @@ fn a_file_two_lenses_down_is_drawn() {
                     sticky: false,
                     created: 1_773_480_413,
                     changed: 1_773_480_413,
+                    comment_mode: None,
                 },
             ))
             .await
@@ -401,5 +402,186 @@ fn a_file_two_lenses_down_is_drawn() {
 
         let (_, html) = drawn_fields(app, a.id).await;
         assert!(html.contains("chain-guide.pdf</a>"), "{html}");
+    });
+}
+
+const META_PAGE: &str = "lens_cfg_meta";
+const META_TARGET: &str = "lens_cfg_meta_target";
+
+/// A saved `full` lens draws what the page loads for it: the item's own
+/// created and changed dates, the category term a category look names, and
+/// a referenced item's dates through the lens it is drawn with.
+#[test]
+fn the_item_page_draws_its_dates_its_terms_and_a_target_s_dates() {
+    run_test(async {
+        let app = shared_app().await;
+        put_chain_type(app, META_TARGET, Vec::new()).await;
+        let page_fields = vec![
+            FieldDefinition::new("field_tags", FieldType::CategoryReference("tags".into()))
+                .label("Tags"),
+            FieldDefinition::new("field_ref", FieldType::RecordReference(META_TARGET.into()))
+                .label("Related"),
+        ];
+        put_chain_type(app, META_PAGE, page_fields.clone()).await;
+        let (author, _) = common::user_holding(app, "b478d_meta", &["access content"]).await;
+
+        let category = format!("b478d_meta_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        sqlx::query("INSERT INTO category (id, label) VALUES ($1, 'Harbour topics')")
+            .bind(&category)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let pool = app.db.clone();
+        let category_id = category.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM category WHERE id = $1")
+                .bind(&category_id)
+                .execute(&pool)
+                .await;
+        });
+        let term = app
+            .state
+            .categories()
+            .create_tag(trovato_kernel::models::CreateTag {
+                category_id: category.clone(),
+                label: "Regattas".to_string(),
+                description: None,
+                slug: None,
+                weight: Some(0),
+                parent_ids: None,
+            })
+            .await
+            .unwrap();
+
+        let target = put_chain_item(app, META_TARGET, author, serde_json::json!({})).await;
+        let page = put_chain_item(
+            app,
+            META_PAGE,
+            author,
+            serde_json::json!({
+                "field_tags": [term.id.to_string()],
+                "field_ref": [target.id.to_string()],
+            }),
+        )
+        .await;
+
+        let config: trovato_kernel::display::lens::LensConfig =
+            serde_json::from_value(serde_json::json!({
+                "fields": [
+                    { "field": "title", "look": "title" },
+                    { "field": "created", "look": "date_iso" },
+                    { "field": "changed", "look": "date_iso" },
+                    { "field": "field_tags", "look": "category_label" },
+                    { "field": "field_ref", "look": "reference_lens", "settings": { "lens": "summary" } }
+                ]
+            }))
+            .unwrap();
+        let saved =
+            trovato_kernel::display::store::save(&app.db, META_PAGE, "full", &config, &page_fields)
+                .await
+                .expect("save the lens configuration");
+        assert!(saved.is_ok(), "{saved:?}");
+
+        let (names, html) = drawn_fields(app, page.id).await;
+        assert!(
+            names.iter().any(|n| n.ends_with(" field-created")),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with(" field-changed")),
+            "{names:?}"
+        );
+        let iso = |ts: i64| {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .unwrap()
+                .format("%Y-%m-%d")
+                .to_string()
+        };
+        assert!(html.contains(&iso(page.created)), "{html}");
+        assert!(html.contains("Regattas"), "the readable term: {html}");
+        // The target, drawn through `summary`, shows its own date.
+        assert!(
+            html.contains("field--look-date field-created"),
+            "the target's date: {html}"
+        );
+    });
+}
+
+const SEARCH_TYPE: &str = "lens_cfg_search";
+
+/// A `search_result` lens a site builder gave an item field draws that
+/// field's value on the search page, for the result's own item; the
+/// generated lens draws no field.
+#[test]
+fn a_search_result_lens_draws_the_fields_it_names() {
+    run_test(async {
+        let app = shared_app().await;
+        let fields = vec![
+            FieldDefinition::new("field_venue", FieldType::Text { max_length: None })
+                .label("Venue"),
+        ];
+        put_chain_type(app, SEARCH_TYPE, fields.clone()).await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ =
+                trovato_kernel::display::store::delete(&pool, SEARCH_TYPE, "search_result").await;
+        });
+        let _ = trovato_kernel::display::store::delete(&app.db, SEARCH_TYPE, "search_result").await;
+        let token = format!("zqlens{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let item = put_chain_item(
+            app,
+            SEARCH_TYPE,
+            Uuid::nil(),
+            serde_json::json!({ "field_venue": "Quayside boathouse" }),
+        )
+        .await;
+        sqlx::query("UPDATE item SET title = $2 WHERE id = $1")
+            .bind(item.id)
+            .bind(format!("Harbour {token}"))
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        let search = |app: &'static TestApp, token: String| async move {
+            let response = app
+                .request(
+                    Request::get(format!("/search?q={token}"))
+                        .header("x-forwarded-for", "10.78.0.5")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 4_000_000)
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&bytes).to_string()
+        };
+
+        let html = search(app, token.clone()).await;
+        assert!(html.contains(&token), "the result: {html}");
+        assert!(!html.contains("Quayside boathouse"), "{html}");
+
+        let config: trovato_kernel::display::lens::LensConfig =
+            serde_json::from_value(serde_json::json!({
+                "fields": [
+                    { "field": "title", "look": "title" },
+                    { "field": "field_venue", "look": "text_plain" }
+                ]
+            }))
+            .unwrap();
+        let saved = trovato_kernel::display::store::save(
+            &app.db,
+            SEARCH_TYPE,
+            "search_result",
+            &config,
+            &fields,
+        )
+        .await
+        .expect("save the lens configuration");
+        assert!(saved.is_ok(), "{saved:?}");
+
+        let html = search(app, token.clone()).await;
+        assert!(html.contains("Quayside boathouse"), "the venue: {html}");
     });
 }

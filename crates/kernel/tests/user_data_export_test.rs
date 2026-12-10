@@ -463,7 +463,9 @@ async fn archive_round_trip(s3: bool) {
     let db = trovato_test_utils::ScratchDb::create("export").await;
     trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let app = TestApp::with_config(|config| {
+    // Boxed: the app builder's future is large, and held in this test's own
+    // future it overflows the test thread's 2 MiB stack in a debug build.
+    let app = Box::pin(TestApp::with_config(|config| {
         config.database_url = db.url();
         config.uploads_dir = tmp.path().into();
         config.smtp_host = Some("localhost".into());
@@ -481,7 +483,7 @@ async fn archive_round_trip(s3: bool) {
                 prefix: Some(format!("export-{}", Uuid::now_v7())),
             });
         }
-    })
+    }))
     .await;
     common::defer_cleanup(move || async move {
         drop((db, tmp));
@@ -687,12 +689,12 @@ async fn archive_round_trip(s3: bool) {
 
 #[test]
 fn local_archive_preserves_files_and_expires() {
-    run_test(archive_round_trip(false));
+    run_test(Box::pin(archive_round_trip(false)));
 }
 
 #[test]
 fn s3_archive_preserves_files_for_a_member_without_email() {
-    run_test(archive_round_trip(true));
+    run_test(Box::pin(archive_round_trip(true)));
 }
 
 /// Report a storage failure, then clean up a later successful export when

@@ -1,0 +1,4 @@
+# The `contact_link` look (docs/design/display.md, section 2).
+label = "Link"
+accepts = ["telephone", "email"]
+draw = "kernel"

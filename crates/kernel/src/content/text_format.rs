@@ -24,15 +24,15 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use super::filter::{
-    ConfiguredHtmlFilter, FilterPipeline, FilteredHtmlFilter, HtmlEscapeFilter, NewlineFilter,
-    TrustedHtmlFilter, UrlFilter,
+    AttributeDecl, ConfiguredHtmlFilter, FilterPipeline, FilteredHtmlFilter, HtmlEscapeFilter,
+    MarkdownFilter, NewlineFilter, TrustedHtmlFilter, UrlFilter,
 };
 
 /// The format every user may use, and the fallback for an unknown one.
 pub const PLAIN_TEXT: &str = "plain_text";
 
 /// The formats the kernel ships, which cannot be deleted.
-pub const BUILT_IN: [&str; 3] = ["plain_text", "filtered_html", "full_html"];
+pub const BUILT_IN: [&str; 4] = ["plain_text", "filtered_html", "full_html", "markdown"];
 
 /// Tags a format may never allow: ammonia removes their content whatever the
 /// allow list says, and refuses a list that names them.
@@ -49,6 +49,9 @@ pub enum FilterKind {
     /// Trusted rich HTML, cleaned by a fixed, permissive ammonia allowlist
     /// ([`super::TrustedHtmlFilter`]): never rendered raw, whatever wrote it.
     None,
+    /// Markdown, rendered by the kernel's one Markdown renderer and cleaned
+    /// by [`super::Policy::Markdown`] (added by B297c).
+    Markdown,
 }
 
 impl FilterKind {
@@ -58,6 +61,7 @@ impl FilterKind {
             FilterKind::Escape => "escape",
             FilterKind::Html => "html",
             FilterKind::None => "none",
+            FilterKind::Markdown => "markdown",
         }
     }
 
@@ -67,6 +71,7 @@ impl FilterKind {
             "escape" => Some(FilterKind::Escape),
             "html" => Some(FilterKind::Html),
             "none" => Some(FilterKind::None),
+            "markdown" => Some(FilterKind::Markdown),
             _ => None,
         }
     }
@@ -77,6 +82,7 @@ impl FilterKind {
             FilterKind::Escape => "Escape all HTML",
             FilterKind::Html => "Limit to allowed tags",
             FilterKind::None => "Trusted HTML (scripts and event handlers removed)",
+            FilterKind::Markdown => "Markdown",
         }
     }
 }
@@ -128,6 +134,7 @@ impl TextFormat {
                 &self.allowed_attributes,
             )),
             FilterKind::None => pipeline.add(TrustedHtmlFilter),
+            FilterKind::Markdown => pipeline.add(MarkdownFilter),
         };
         if self.convert_newlines {
             pipeline = pipeline.add(NewlineFilter);
@@ -147,22 +154,7 @@ pub fn permission_for(format: &str) -> Option<String> {
 /// The formats as the kernel defined them in code before they were stored:
 /// what the migration seeds, and what the registry holds until it is loaded.
 pub fn built_in() -> Vec<TextFormat> {
-    let tags: Vec<String> = FilteredHtmlFilter::ALLOWED_TAGS
-        .iter()
-        .map(|t| (*t).to_string())
-        .collect();
-    let attributes: BTreeMap<String, Vec<String>> = FilteredHtmlFilter::ALLOWED_TAGS
-        .iter()
-        .filter_map(|tag| {
-            let attrs = FilteredHtmlFilter::allowed_attributes(tag);
-            (!attrs.is_empty()).then(|| {
-                (
-                    (*tag).to_string(),
-                    attrs.iter().map(|a| (*a).to_string()).collect(),
-                )
-            })
-        })
-        .collect();
+    let (tags, attributes) = FilteredHtmlFilter::seeded();
     vec![
         TextFormat {
             format: "filtered_html".to_string(),
@@ -192,6 +184,16 @@ pub fn built_in() -> Vec<TextFormat> {
             allowed_tags: Vec::new(),
             allowed_attributes: BTreeMap::new(),
             convert_newlines: true,
+            convert_urls: false,
+        },
+        TextFormat {
+            format: "markdown".to_string(),
+            name: "Markdown".to_string(),
+            weight: 3,
+            filter: FilterKind::Markdown,
+            allowed_tags: Vec::new(),
+            allowed_attributes: BTreeMap::new(),
+            convert_newlines: false,
             convert_urls: false,
         },
     ]
@@ -420,7 +422,29 @@ pub fn validate(format: &TextFormat, existing: Option<&TextFormat>) -> Vec<(&'st
                     format!("Attributes are listed for <{tag}>, which is not an allowed tag."),
                 ));
             }
-            for attr in attrs {
+            let mut seen: Vec<String> = Vec::new();
+            for declared in attrs {
+                let decl = match AttributeDecl::parse(declared) {
+                    Ok(decl) => decl,
+                    Err(message) => {
+                        problems.push(("allowed_attributes", message));
+                        continue;
+                    }
+                };
+                let attr = decl.name.as_str();
+                if decl.to_string() != *declared {
+                    problems.push((
+                        "allowed_attributes",
+                        format!("Write '{declared}' as {decl}."),
+                    ));
+                }
+                if seen.iter().any(|s| s == attr) {
+                    problems.push((
+                        "allowed_attributes",
+                        format!("Declare {attr} once on <{tag}>: list {attr} once on <{tag}>."),
+                    ));
+                }
+                seen.push(decl.name.clone());
                 if !is_name(attr) {
                     problems.push((
                         "allowed_attributes",
@@ -492,15 +516,43 @@ pub fn parse_attributes(input: &str) -> Result<BTreeMap<String, Vec<String>>, St
             .trim_matches(|c| c == '<' || c == '>')
             .to_ascii_lowercase();
         let entry = map.entry(tag).or_default();
-        for attr in attrs.split(|c: char| c.is_whitespace() || c == ',') {
-            let attr = attr.trim().to_ascii_lowercase();
-            if !attr.is_empty() && !entry.contains(&attr) {
+        for token in split_declarations(attrs)? {
+            // One that does not parse stays as typed, for `validate` to refuse.
+            let attr = AttributeDecl::parse(&token).map_or(token, |d| d.to_string());
+            if !entry.contains(&attr) {
                 entry.push(attr);
             }
         }
     }
     map.retain(|_, attrs| !attrs.is_empty());
     Ok(map)
+}
+
+/// Split `attrs` at whitespace and commas outside double quotes, so a quoted
+/// list of values stays one declaration.
+fn split_declarations(attrs: &str) -> Result<Vec<String>, String> {
+    let (mut tokens, mut current, mut quoted) = (Vec::new(), String::new(), false);
+    for c in attrs.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            c if !quoted && (c.is_whitespace() || c == ',') => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if quoted {
+        return Err(format!("'{attrs}' has a quote that is never closed."));
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Ok(tokens)
 }
 
 /// The allowed attributes as the form shows them.
@@ -567,6 +619,89 @@ mod tests {
         assert!(parse_attributes("a href").is_err());
     }
 
+    #[test]
+    fn attribute_value_lists_round_trip_canonically() {
+        let attrs = parse_attributes(
+            "code: class=\"language-*  hljs hljs\", title\nspan: class=\"hljs-*\"",
+        )
+        .unwrap();
+        assert_eq!(attrs["code"], vec![r#"class="language-* hljs""#, "title"]);
+        assert_eq!(
+            format_attributes(&attrs),
+            "code: class=\"language-* hljs\" title\nspan: class=\"hljs-*\""
+        );
+        assert_eq!(parse_attributes(&format_attributes(&attrs)).unwrap(), attrs);
+        assert!(parse_attributes(r#"code: class="a b"#).is_err());
+    }
+
+    #[test]
+    fn validation_refuses_malformed_value_lists_with_what_to_type_instead() {
+        let cases = [
+            (r#"code: class class="a""#, "list class once on <code>"),
+            (r#"code: class="a" class="b""#, "list class once on <code>"),
+            (r#"code: class="""#, "write class alone"),
+            (r#"code: class="*""#, "write class alone"),
+            (r#"code: class="a*b""#, "only at the end"),
+            (r#"code: class="*a""#, "only at the end"),
+            (r#"code: class="a<b""#, "quote"),
+            (r#"code: style="color:red""#, "style attribute can never"),
+            (r#"code: onclick="x""#, "onclick attribute can never"),
+        ];
+        for (input, message) in cases {
+            let mut format = built_in()
+                .into_iter()
+                .find(|f| f.format == "filtered_html")
+                .unwrap();
+            format.allowed_attributes = parse_attributes(input).unwrap();
+            let problems: Vec<String> = validate(&format, None)
+                .into_iter()
+                .map(|(_, m)| m)
+                .collect();
+            assert!(
+                problems.iter().any(|m| m.contains(message)),
+                "{input}: {problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_refuses_a_declaration_that_is_not_stored_canonically() {
+        let mut format = built_in()
+            .into_iter()
+            .find(|f| f.format == "filtered_html")
+            .unwrap();
+        format.allowed_attributes = std::collections::BTreeMap::from([(
+            "code".to_string(),
+            vec![r#"class = "a a""#.to_string()],
+        )]);
+        let problems: Vec<String> = validate(&format, None)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect();
+        assert!(
+            problems.iter().any(|m| m.contains(r#"as class="a""#)),
+            "{problems:?}"
+        );
+    }
+    #[test]
+    fn the_seeded_filtered_html_declares_the_highlighting_classes() {
+        let seeded = built_in()
+            .into_iter()
+            .find(|f| f.format == "filtered_html")
+            .unwrap();
+        assert!(validate(&seeded, None).is_empty());
+        assert_eq!(
+            seeded.allowed_attributes["code"],
+            vec![r#"class="language-* hljs""#]
+        );
+        assert_eq!(
+            seeded.allowed_attributes["pre"],
+            vec![r#"class="language-*""#]
+        );
+        assert_eq!(seeded.allowed_attributes["span"], vec![r#"class="hljs-*""#]);
+        assert!(seeded.allowed_tags.iter().any(|t| t == "div"));
+        assert!(!seeded.allowed_attributes.contains_key("div"));
+    }
     #[test]
     fn validation_refuses_dangerous_or_malformed_formats() {
         let mut format = built_in()

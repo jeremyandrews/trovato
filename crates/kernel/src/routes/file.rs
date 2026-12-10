@@ -14,39 +14,41 @@ use uuid::Uuid;
 
 use crate::content::FileAccess;
 use crate::file::{
-    FileStream, MAX_FILE_SIZE, MAX_UPLOAD_BODY_SIZE, UploadRejected, UploadResult,
-    is_range_not_satisfiable, mime_for_filename, parse_range_header, resolve_mime_type,
+    FileStream, UploadRejected, UploadResult, format_size, is_range_not_satisfiable,
+    mime_for_filename, parse_range_header, resolve_mime_type,
 };
 use crate::state::AppState;
 
 /// Allowed image MIME types for block editor uploads.
 const BLOCK_EDITOR_IMAGE_TYPES: &[&str] = &["image/jpeg", "image/png", "image/gif", "image/webp"];
 
-/// Create the file router.
-pub fn router() -> Router<AppState> {
+/// Create the file router. `upload_body_limit` is the request body limit of the
+/// upload route ([`crate::file::FileService::upload_body_limit`]).
+pub fn router(upload_body_limit: usize) -> Router<AppState> {
     Router::new()
         .route(
             "/file/upload",
-            post(upload_file).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_SIZE)),
+            post(upload_file).layer(DefaultBodyLimit::max(upload_body_limit)),
         )
+        .route("/file/upload-limit", get(upload_limit_info))
         .route("/file/{id}", get(get_file_info))
         .route("/files/{*path}", get(serve_uploaded_file))
 }
 
 /// Create the block editor API router (gated by `block_editor` plugin).
-pub fn block_editor_api() -> super::api::ApiRoutes {
+pub fn block_editor_api(upload_body_limit: usize) -> super::api::ApiRoutes {
     use super::api::doc;
     super::api::ApiRoutes::new("block-editor")
         .route(
             axum::http::Method::POST,
             "/block-editor/upload",
-            post(block_editor_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_SIZE)),
-            doc("Upload an image from the block editor (multipart; `X-CSRF-Token`)").alias(),
+            post(block_editor_upload).layer(DefaultBodyLimit::max(upload_body_limit)),
+            doc("Upload an image from the block editor (multipart; `X-CSRF-Token`)"),
         )
         .post(
             "/block-editor/preview",
             block_editor_preview,
-            doc("Render blocks as the page will").alias(),
+            doc("Render blocks as the page will"),
         )
         .plugin("trovato_block_editor")
 }
@@ -84,12 +86,13 @@ async fn upload_file(
     }
 
     // Read the first `file` part.
-    let (filename, content_type, data) = match read_upload_part(&mut multipart, &["file"]).await {
-        Ok(part) => part,
-        Err((status, message)) => {
-            return crate::error::AppError::with_status(status, message).into_response();
-        }
-    };
+    let (filename, content_type, data) =
+        match read_upload_part(&mut multipart, &["file"], state.files().upload_ceiling()).await {
+            Ok(part) => part,
+            Err((status, message)) => {
+                return crate::error::AppError::with_status(status, message).into_response();
+            }
+        };
 
     // Validate we got a file
     let Some(filename) = filename else {
@@ -127,6 +130,37 @@ async fn upload_file(
                 warn!(error = %e, "file upload failed");
             }
             crate::error::AppError::with_status(status, e.to_string()).into_response()
+        }
+    }
+}
+
+/// The largest upload the signed in user may make, for a form script to show
+/// and check (`file-upload.js`, the block editor): the same number
+/// [`crate::file::FileService::upload_limit`] enforces.
+///
+/// GET /file/upload-limit
+///
+/// `{ "max_size": bytes, "max_size_text": "25 MiB", "by_mime": { mime: bytes } }`,
+/// where `by_mime` lists the types a type limit caps below `max_size`.
+async fn upload_limit_info(State(state): State<AppState>, session: Session) -> Response {
+    let user_id = match crate::routes::helpers::require_login_json(&state, &session).await {
+        Ok(user) => user.id,
+        Err(refusal) => return refusal.into_response(),
+    };
+    match state.files().upload_limit_summary(user_id).await {
+        Ok(summary) => Json(serde_json::json!({
+            "max_size": summary.max,
+            "max_size_text": summary.max_text(),
+            "by_mime": summary.by_mime,
+        }))
+        .into_response(),
+        Err(e) => {
+            warn!(error = %e, "failed to read the upload limits");
+            crate::error::AppError::with_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read the upload limits",
+            )
+            .into_response()
         }
     }
 }
@@ -458,13 +492,22 @@ async fn block_editor_upload(
         return refusal.into_response();
     }
 
-    let (filename, content_type, data) =
-        match read_upload_part(&mut multipart, &["image", "file"]).await {
-            Ok(part) => part,
-            Err((status, _)) => {
-                return (status, Json(serde_json::json!({ "success": 0 }))).into_response();
-            }
-        };
+    let (filename, content_type, data) = match read_upload_part(
+        &mut multipart,
+        &["image", "file"],
+        state.files().upload_ceiling(),
+    )
+    .await
+    {
+        Ok(part) => part,
+        Err((status, message)) => {
+            return (
+                status,
+                Json(serde_json::json!({ "success": 0, "message": message })),
+            )
+                .into_response();
+        }
+    };
 
     let Some(filename) = filename else {
         return (
@@ -514,10 +557,17 @@ async fn block_editor_upload(
         }
         Err(e) => {
             let status = upload_error_status(&e);
-            if status == StatusCode::INTERNAL_SERVER_ERROR {
+            let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
                 warn!(error = %e, "block editor image upload failed");
-            }
-            (status, Json(serde_json::json!({ "success": 0 }))).into_response()
+                "Upload failed".to_string()
+            } else {
+                e.to_string()
+            };
+            (
+                status,
+                Json(serde_json::json!({ "success": 0, "message": message })),
+            )
+                .into_response()
         }
     }
 }
@@ -557,18 +607,19 @@ async fn block_editor_preview(
 /// The first multipart part named one of `names`: its filename, declared
 /// content type and bytes, each `None` when absent.
 ///
-/// A body past the route's `MAX_UPLOAD_BODY_SIZE` limit can fail on reading the
+/// A body past the route's body limit (the ceiling plus the multipart overhead) can fail on reading the
 /// part or on reaching it; either way the answer is 413 saying the file is too
 /// large, not "no file" or "failed to read".
 async fn read_upload_part(
     multipart: &mut Multipart,
     names: &[&str],
+    ceiling: u64,
 ) -> Result<(Option<String>, Option<String>, Option<Vec<u8>>), (StatusCode, String)> {
     let refused = |e: axum::extract::multipart::MultipartError| {
         if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
             (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("File too large (max {MAX_FILE_SIZE} bytes)"),
+                format!("File too large (max {})", format_size(ceiling)),
             )
         } else {
             warn!(error = %e, "failed to read upload data");

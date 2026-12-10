@@ -47,7 +47,10 @@ const DELETE_FORM_ID: &str = "language_delete_form";
 const CUSTOM: &str = "custom";
 
 /// Common languages the add form offers: code, name in English, direction.
-const PREDEFINED: &[(&str, &str, &str)] = &[
+///
+/// Also the English names the AI profile writes a reply language rule with
+/// (`services::ai_profile`).
+pub const PREDEFINED_LANGUAGES: &[(&str, &str, &str)] = &[
     ("ar", "Arabic", "rtl"),
     ("ca", "Catalan", "ltr"),
     ("cs", "Czech", "ltr"),
@@ -235,7 +238,7 @@ async fn save_settings(
 
 /// The add form: a common language, or a code of the site's own.
 fn add_language_form(values: &[String; 5]) -> crate::form::Form {
-    let mut options: Vec<(String, String)> = PREDEFINED
+    let mut options: Vec<(String, String)> = PREDEFINED_LANGUAGES
         .iter()
         .map(|(code, name, _)| ((*code).to_string(), format!("{name} ({code})")))
         .collect();
@@ -427,8 +430,9 @@ async fn add_submit(
             values[2].clone(),
             direction.to_string(),
         )
-    } else if let Some((code, name, direction)) =
-        PREDEFINED.iter().find(|(code, _, _)| *code == values[0])
+    } else if let Some((code, name, direction)) = PREDEFINED_LANGUAGES
+        .iter()
+        .find(|(code, _, _)| *code == values[0])
     {
         (
             (*code).to_string(),

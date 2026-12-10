@@ -634,9 +634,9 @@ The CSP in full (`security_headers.rs:40-48`):
 ```
 default-src 'self';
 script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net;
-style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+style-src 'self' 'unsafe-inline';
 img-src 'self' data:;
-font-src 'self' https://fonts.gstatic.com;
+font-src 'self';
 connect-src 'self';
 frame-ancestors 'none'
 ```
@@ -682,7 +682,7 @@ served.
 
 **Where.** `crates/kernel/src/content/page_builder.rs`,
 `content/page_builder_components.rs`, `templates/pb/`,
-`plugins/trovato_page_builder` (off by default).
+`plugins/trovato_page_builder` (enabled on fresh installations).
 
 An editor supplies values that land inside a `style=` attribute on four
 components: `backgroundImage` and `backgroundColor` on hero, `backgroundColor`

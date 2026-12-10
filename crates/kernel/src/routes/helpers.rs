@@ -52,7 +52,32 @@ pub async fn session_user(state: &AppState, session: &Session) -> Option<User> {
         end_blocked_session(state, session, id).await;
         return None;
     }
+    let mut user = user;
+    attach_credential_grant(session, &mut user).await?;
     Some(user)
+}
+
+/// Put the request's token grant, if it came in by an API token, on `user`.
+///
+/// The token middleware leaves the grant it resolved for this request in the
+/// request's ephemeral session; a cookie session never holds one. A user acting
+/// through a grant without `full` is not an administrator here, so the
+/// handlers that read `user.is_admin` refuse them too, and
+/// [`user_context_for`] intersects their permissions with it. `None` when the
+/// stored grant cannot be read: refused, never widened.
+async fn attach_credential_grant(session: &Session, user: &mut User) -> Option<()> {
+    let grant = session
+        .get::<crate::auth_scope::TokenGrant>(crate::auth_scope::SESSION_TOKEN_GRANT)
+        .await
+        .ok()?;
+    if let Some(grant) = grant {
+        user.underlying_admin = user.is_admin;
+        if !grant.is_full() {
+            user.is_admin = false;
+        }
+        user.credential_grant = Some(grant);
+    }
+    Some(())
 }
 
 /// End the session of a blocked account: flush it, drop its device from the
@@ -100,6 +125,10 @@ async fn end_blocked_session(state: &AppState, session: &Session, user_id: Uuid)
 
 /// Whether `user` holds `permission`; an administrator holds every permission.
 async fn holds(state: &AppState, user: &User, permission: &str) -> bool {
+    // Through a token, the one intersection decides.
+    if user.credential_grant.is_some() {
+        return user_context_for(state, user).await.can(permission);
+    }
     user.is_admin
         || state
             .permissions()
@@ -286,6 +315,19 @@ pub async fn inject_site_context(
     inject_site_context_for(state, session, &viewer, context, path).await;
 }
 
+/// The `ai_switch` value to judge the switch by, from the site settings as
+/// read (`None` when the read failed): a failed read is an unreadable
+/// setting, which refuses every AI feature, never an absent one, which would
+/// allow them all.
+pub(crate) fn ai_switch_value(
+    all_config: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> Option<serde_json::Value> {
+    match all_config {
+        Some(config) => config.get("ai_switch").cloned(),
+        None => Some(serde_json::Value::Null),
+    }
+}
+
 /// [`inject_site_context`] for a route that already holds the viewer's
 /// [`UserContext`].
 pub async fn inject_site_context_for(
@@ -296,7 +338,12 @@ pub async fn inject_site_context_for(
     path: &str,
 ) {
     // Load site name and slogan in a single query
-    let all_config = SiteConfig::all(state.db()).await.unwrap_or_default();
+    let all_config = SiteConfig::all(state.db()).await;
+    if let Err(e) = &all_config {
+        tracing::warn!(error = %e, "could not read the site settings");
+    }
+    let ai_switch = ai_switch_value(all_config.as_ref().ok());
+    let all_config = all_config.unwrap_or_default();
     let site_name = all_config
         .get("site_name")
         .and_then(|v| v.as_str())
@@ -468,9 +515,25 @@ pub async fn inject_site_context_for(
         .get(crate::services::ai_assistant::CONFIG_KEY)
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .unwrap_or_default();
-    context.insert("assistant_enabled", &assistant_config.enabled);
+    // The AI switch (B409b), from the same loaded config: a control whose
+    // feature is off is not drawn, rather than drawn and refused. A template
+    // reads `ai_allowed.<feature>` (`visitor_chat`, `assistant`, ...).
+    let (ai_status, _) = state.ai_providers().switch_view(ai_switch.as_ref());
+    let ai_allowed: std::collections::BTreeMap<&str, bool> = ai_status
+        .features
+        .iter()
+        .map(|(feature, status)| (feature.name(), status.allowed))
+        .collect();
+    let allowed = |feature: crate::services::ai_switch::AiFeature| {
+        ai_allowed.get(feature.name()).copied().unwrap_or(false)
+    };
+    let visitor_chat = allowed(crate::services::ai_switch::AiFeature::VisitorChat);
+    let assistant_enabled =
+        assistant_config.enabled && allowed(crate::services::ai_switch::AiFeature::Assistant);
+    context.insert("ai_allowed", &ai_allowed);
+    context.insert("assistant_enabled", &assistant_enabled);
     let mut assistant_scopes: std::collections::BTreeMap<String, String> = Default::default();
-    if assistant_config.enabled
+    if assistant_enabled
         && (viewer.is_admin()
             || (viewer.has_permission("use ai") && viewer.has_permission("use ai assistant")))
     {
@@ -523,9 +586,18 @@ pub async fn inject_site_context_for(
         .get("item")
         .and_then(|value| serde_json::from_value(value.clone()).ok());
 
+    // The arguments of the gather route this page was reached by, when it was
+    // reached by one: the gather route puts them in the context as
+    // `route_args`, read back the same way, for a `gather_query` tile set to
+    // run its gather with them. `None` on every other page.
+    let route_args: Option<std::collections::HashMap<String, String>> = context
+        .get("route_args")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+
     // Load tiles for all regions filtered by request path and user roles, each
     // rendered for this viewer, in this language, from the menus built above,
     // with the page's root values.
+    let tile_assets = crate::services::tile::TileAssets::default();
     let tile_render = crate::services::tile::TileRenderContext {
         state,
         session,
@@ -537,6 +609,9 @@ pub async fn inject_site_context_for(
         current_path: &requested_path,
         translations: translations.as_deref(),
         current_item: current_item.as_ref(),
+        route_args: route_args.as_ref(),
+        assets: &tile_assets,
+        visitor_chat,
     };
     for region in &["header", "navigation", "sidebar", "footer"] {
         let region_html = state
@@ -546,6 +621,10 @@ pub async fn inject_site_context_for(
             .unwrap_or_default();
         context.insert(format!("{region}_tiles"), &region_html);
     }
+    // The stylesheets and modules the tiles' spreads need, beside the
+    // page's own.
+    let (stylesheets, scripts) = tile_assets.take();
+    merge_page_assets(context, &stylesheets, &scripts);
     // Keep sidebar_tiles for backwards compatibility (page.html uses it)
     context.insert("current_path", &path);
 
@@ -559,6 +638,33 @@ pub async fn inject_site_context_for(
         &active_language,
     )
     .await;
+}
+
+/// Add `stylesheets` and `scripts` to the page's per page collections,
+/// `page_stylesheets` (`<link rel="stylesheet">`) and `display_behaviours`
+/// (`<script type="module">`, same origin, as the Content Security Policy
+/// allows), each once and after what the page already holds. The one way a
+/// spread, a page builder component or a tile attaches an asset: only on a
+/// page that uses it.
+pub fn merge_page_assets(context: &mut tera::Context, stylesheets: &[String], scripts: &[String]) {
+    for (key, add) in [
+        ("page_stylesheets", stylesheets),
+        ("display_behaviours", scripts),
+    ] {
+        if add.is_empty() {
+            continue;
+        }
+        let mut list: Vec<String> = context
+            .get(key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        for item in add {
+            if !list.contains(item) {
+                list.push(item.clone());
+            }
+        }
+        context.insert(key, &list);
+    }
 }
 
 /// Render an admin template with common context: `enabled_plugins`, and
@@ -595,6 +701,7 @@ pub async fn render_admin_template(
         let token = crate::form::csrf::generate_csrf_token(&session).await;
         context.insert("csrf_token", &token);
     }
+    add_site_problems_banner(state, viewer, &mut context);
     // Ensure "errors" is always available for form templates that use form::errors().
     if context.get("errors").is_none() {
         let empty: Vec<String> = Vec::new();
@@ -608,6 +715,37 @@ pub async fn render_admin_template(
             tracing::error!(error = %e, template = %template, "failed to render template");
             render_server_error("This page could not be displayed.")
         }
+    }
+}
+
+/// Tell the people who can fix them (`administer site`) that a site reached at
+/// a public address has settings that cannot work, on every admin page
+/// (`crate::site_problems`): sets `site_problems` for `page--admin.html`.
+pub fn add_site_problems_banner(
+    state: &AppState,
+    viewer: &UserContext,
+    context: &mut tera::Context,
+) {
+    if viewer.can("administer site")
+        && let Some(problems) = state.visible_site_problems()
+    {
+        context.insert(
+            "site_problems",
+            &serde_json::json!({
+                "site_address": problems.site_address,
+                "no_mail": problems.no_mail,
+                "site_url": problems.site_url,
+                "host": crate::site_problems::request_public_host(),
+            }),
+        );
+    }
+}
+
+/// Tell a visitor on a page with a form that sends mail when this site cannot
+/// send it (`crate::site_problems`): sets `site_mail_notice` for the template.
+pub fn add_site_mail_notice(state: &AppState, context: &mut tera::Context) {
+    if state.visible_site_problems().is_some() {
+        context.insert("site_mail_notice", &true);
     }
 }
 
@@ -1067,7 +1205,13 @@ pub async fn admin_user_context(state: &AppState, user: &User) -> UserContext {
 /// [`PermissionService::user_context`](crate::permissions::PermissionService::user_context)
 /// and applies the web failure policy from [`permissions_or_deny_all`].
 pub async fn user_context_for(state: &AppState, user: &User) -> UserContext {
-    let access = state.permissions().user_access(user).await;
+    // A token request reads its roles from the database, not the process local
+    // cache, so a role removed elsewhere takes effect on the next call.
+    let access = if user.credential_grant.is_some() {
+        state.permissions().user_access_fresh(user).await
+    } else {
+        state.permissions().user_access(user).await
+    };
     // The role names ride on the same load; on a failure they are as empty as
     // the deny-all permission set, never guessed.
     let roles = access
@@ -1079,7 +1223,10 @@ pub async fn user_context_for(state: &AppState, user: &User) -> UserContext {
         state.metrics(),
         user.id,
     );
-    crate::permissions::context_from_permissions(user, permissions).with_roles(roles)
+    let context = crate::permissions::context_from_permissions(user, permissions).with_roles(roles);
+    // What a token may do is the user's permissions intersected with its grant;
+    // a person at a browser has no grant and is the user as they are.
+    crate::auth_scope::effective_rights(context, user.credential_grant.as_ref())
 }
 
 /// Get the current viewer's context from the session, with **real** permissions
@@ -1116,7 +1263,12 @@ pub async fn get_user_context(session: &Session, state: &AppState) -> UserContex
             end_blocked_session(state, session, id).await;
             anonymous_user_context(state).await
         }
-        Some(user) => user_context_for(state, &user).await,
+        Some(mut user) => {
+            if attach_credential_grant(session, &mut user).await.is_none() {
+                return anonymous_user_context(state).await;
+            }
+            user_context_for(state, &user).await
+        }
         // A deleted user is nobody, and nobody has the anonymous role.
         None => anonymous_user_context(state).await,
     }
@@ -1690,125 +1842,363 @@ const MAX_PAGE_REFERENCES: usize = 20;
 ///
 /// An item reference resolves to `{ id, title, type, url }` if the item exists
 /// and `viewer` may view it; a gather reference to `{ id, label, url, total,
-/// rows }` (the first page, at most the field's `limit` rows, each with its
-/// `url`) if the gather exists and `viewer` may run it. Anything else is left
+/// rows, html }` (the first page, the field's `limit` rows fetched and no
+/// more, each with its `url`; `html` the rows drawn through the gather's
+/// spread) if the gather exists and `viewer` may run it. Anything else is left
 /// out, and the template renders without it. The item page, the front page and
 /// the revision preview all render through here.
+///
+/// A component that cannot be drawn hides only itself; a viewer who may
+/// compose layouts sees a placeholder naming it.
 pub async fn render_page_builder_field(
     state: &AppState,
     viewer: &UserContext,
     value: &serde_json::Value,
 ) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
-    use crate::content::page_builder::{PuckPage, ResolvedReferences, collect_references};
-    use crate::content::page_builder_components::ReferenceTarget;
+    use crate::content::page_builder::PuckPage;
     use anyhow::Context as _;
 
     let page: PuckPage =
         serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
-    let mut resolved = ResolvedReferences::default();
-    for key in collect_references(&page, state.theme().components())
-        .iter()
-        .take(MAX_PAGE_REFERENCES)
-    {
-        match key.target {
-            ReferenceTarget::Item => {
-                let Ok(id) = Uuid::parse_str(&key.id) else {
-                    continue;
-                };
-                let Ok(Some(item)) = state.items().load(id).await else {
-                    continue;
-                };
-                if !state
-                    .items()
-                    .check_access(&item, "view", viewer)
-                    .await
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let language =
-                    crate::i18n::request_language().unwrap_or_else(|| state.default_language());
-                let id_string = id.to_string();
-                let urls = crate::models::UrlAlias::canonical_urls_for_ids(
-                    state.db(),
-                    std::slice::from_ref(&id_string),
-                    &[LIVE_STAGE_ID],
-                    &language,
-                )
-                .await;
-                let url = urls
-                    .get(&id_string)
-                    .cloned()
-                    .unwrap_or_else(|| format!("/item/{id}"));
-                resolved.insert(
-                    key,
-                    serde_json::json!({
-                        "id": item.id,
-                        "title": item.title,
-                        "type": item.item_type,
-                        "url": url,
-                    }),
-                );
+    let references = resolve_page_references(state, viewer, &page).await;
+    // Every reference resolved was this page's, in its order: its spreads
+    // are all of them, so the page is not parsed or walked again.
+    let keys: Vec<&crate::content::page_builder::ReferenceKey> =
+        references.spreads.iter().map(|(key, _, _)| key).collect();
+    render_with_spreads(state, viewer, value, &references, false, keys)
+}
+
+/// What a page's references resolved to for one viewer, and what each
+/// gather reference's spread needs attached: see
+/// [`resolve_page_references`].
+#[derive(Debug, Default)]
+pub struct PageReferences {
+    /// What each reference resolved to.
+    pub resolved: crate::content::page_builder::ResolvedReferences,
+    /// Each resolved gather reference's stylesheets and modules.
+    spreads: Vec<(
+        crate::content::page_builder::ReferenceKey,
+        Vec<String>,
+        Vec<String>,
+    )>,
+}
+
+/// Resolve `page`'s references as `viewer` sees them, at most
+/// `MAX_PAGE_REFERENCES` (20), each once: see [`render_page_builder_field`].
+pub async fn resolve_page_references(
+    state: &AppState,
+    viewer: &UserContext,
+    page: &crate::content::page_builder::PuckPage,
+) -> PageReferences {
+    let mut out = PageReferences::default();
+    for key in collect_references_capped(state, page) {
+        let resolution = resolve_reference(state, viewer, &key).await;
+        record(&mut out, key, resolution);
+    }
+    out
+}
+
+/// What one reference resolved to for one viewer: its template value, and
+/// for a gather its spread's stylesheets and modules. `None` when it is
+/// gone or the viewer may not see it.
+type Resolution = Option<(serde_json::Value, Option<(Vec<String>, Vec<String>)>)>;
+
+/// The references one preview request has resolved, each by its whole key
+/// (a gather's row limit included), a miss as well as a hit, so a batch
+/// resolves each reference at most once however many components hold it.
+#[derive(Debug, Default)]
+pub struct ReferenceCache(
+    std::collections::HashMap<crate::content::page_builder::ReferenceKey, Resolution>,
+);
+
+/// Resolve `page`'s references, at most `MAX_PAGE_REFERENCES` (20) of them
+/// as a page does, taking each `cache` already holds from it and adding the
+/// rest: the preview resolves each batched component as it would be alone.
+pub async fn resolve_page_references_cached(
+    state: &AppState,
+    viewer: &UserContext,
+    page: &crate::content::page_builder::PuckPage,
+    cache: &mut ReferenceCache,
+) -> PageReferences {
+    let mut out = PageReferences::default();
+    for key in collect_references_capped(state, page) {
+        let resolution = match cache.0.get(&key) {
+            Some(known) => known.clone(),
+            None => {
+                let resolution = resolve_reference(state, viewer, &key).await;
+                cache.0.insert(key.clone(), resolution.clone());
+                resolution
             }
-            ReferenceTarget::Gather => {
-                let Some(query) = state.gather().get_query(&key.id) else {
-                    continue;
-                };
-                if crate::gather::authorize_gather(viewer, &query).is_err() {
-                    continue;
-                }
-                let context = crate::gather::QueryContext {
-                    current_user_id: viewer.authenticated.then_some(viewer.id),
-                    viewer: Some(viewer.clone()),
-                    url_args: std::collections::HashMap::new(),
-                    language: None,
-                    ..Default::default()
-                };
-                let Ok(result) = state
-                    .gather()
-                    .execute(
-                        &key.id,
-                        1,
-                        std::collections::HashMap::new(),
-                        LIVE_STAGE_ID,
-                        &context,
-                    )
-                    .await
-                else {
-                    continue;
-                };
-                let rows: Vec<serde_json::Value> = result
-                    .items
-                    .into_iter()
-                    .take(key.limit as usize)
-                    .map(|mut row| {
-                        if let Some(id) = row.get("id").and_then(|v| v.as_str()).map(String::from)
-                            && let Some(obj) = row.as_object_mut()
-                        {
-                            obj.entry("url").or_insert_with(|| {
-                                serde_json::Value::String(format!(
-                                    "{}/item/{id}",
-                                    crate::i18n::request_language_prefix()
-                                ))
-                            });
-                        }
-                        row
-                    })
-                    .collect();
-                resolved.insert(
-                    key,
-                    serde_json::json!({
-                        "id": query.query_id,
-                        "label": query.label,
-                        "url": format!("/gather/{}", query.query_id),
-                        "total": result.total,
-                        "rows": rows,
-                    }),
-                );
+        };
+        record(&mut out, key, resolution);
+    }
+    out
+}
+
+/// `page`'s references, at most `MAX_PAGE_REFERENCES`, in page order.
+fn collect_references_capped(
+    state: &AppState,
+    page: &crate::content::page_builder::PuckPage,
+) -> Vec<crate::content::page_builder::ReferenceKey> {
+    let mut keys =
+        crate::content::page_builder::collect_references(page, state.theme().components());
+    keys.truncate(MAX_PAGE_REFERENCES);
+    keys
+}
+
+/// Add `key`'s resolution to `out`.
+fn record(
+    out: &mut PageReferences,
+    key: crate::content::page_builder::ReferenceKey,
+    resolution: Resolution,
+) {
+    let Some((value, spread)) = resolution else {
+        return;
+    };
+    out.resolved.insert(&key, value);
+    if let Some((sheets, scripts)) = spread {
+        out.spreads.push((key, sheets, scripts));
+    }
+}
+
+/// Resolve one reference as `viewer` sees it.
+async fn resolve_reference(
+    state: &AppState,
+    viewer: &UserContext,
+    key: &crate::content::page_builder::ReferenceKey,
+) -> Resolution {
+    use crate::content::page_builder_components::ReferenceTarget;
+
+    match key.target {
+        ReferenceTarget::Item => {
+            let id = Uuid::parse_str(&key.id).ok()?;
+            let item = state.items().load(id).await.ok()??;
+            if !state
+                .items()
+                .check_access(&item, "view", viewer)
+                .await
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            let language =
+                crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+            let id_string = id.to_string();
+            let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+                state.db(),
+                std::slice::from_ref(&id_string),
+                &[LIVE_STAGE_ID],
+                &language,
+            )
+            .await;
+            let url = urls
+                .get(&id_string)
+                .cloned()
+                .unwrap_or_else(|| format!("/item/{id}"));
+            Some((
+                serde_json::json!({
+                    "id": item.id,
+                    "title": item.title,
+                    "type": item.item_type,
+                    "url": url,
+                }),
+                None,
+            ))
+        }
+        ReferenceTarget::Gather => {
+            let reference = resolve_gather_reference(state, viewer, &key.id, key.limit).await?;
+            Some((
+                reference.value,
+                Some((reference.stylesheets, reference.scripts)),
+            ))
+        }
+    }
+}
+
+/// Render a page builder value (a whole page, or a page of one component
+/// the editor previews) with references already resolved by
+/// [`resolve_page_references`], for `viewer`. Links the stylesheets and
+/// modules of the gather references this value holds, and no others.
+/// `canvas` draws the top level components' zones as empty slots for the
+/// editor ([`crate::content::page_builder::render_puck_preview`]). Reads
+/// nothing.
+pub fn render_page_builder_with(
+    state: &AppState,
+    viewer: &UserContext,
+    value: &serde_json::Value,
+    references: &PageReferences,
+    canvas: bool,
+) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
+    use crate::content::page_builder::{PuckPage, collect_references};
+    use anyhow::Context as _;
+
+    let page: PuckPage =
+        serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
+    let keys = collect_references(&page, state.theme().components());
+    render_with_spreads(
+        state,
+        viewer,
+        value,
+        references,
+        canvas,
+        keys.iter().take(MAX_PAGE_REFERENCES).collect(),
+    )
+}
+
+/// [`render_page_builder_with`], linking the spreads of `keys` (the
+/// references `value` holds, in its order).
+fn render_with_spreads(
+    state: &AppState,
+    viewer: &UserContext,
+    value: &serde_json::Value,
+    references: &PageReferences,
+    canvas: bool,
+    keys: Vec<&crate::content::page_builder::ReferenceKey>,
+) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
+    let mut spread_stylesheets: Vec<String> = Vec::new();
+    let mut spread_scripts: Vec<String> = Vec::new();
+    for key in keys {
+        let Some((_, sheets, scripts)) = references.spreads.iter().find(|(k, _, _)| k == key)
+        else {
+            continue;
+        };
+        for sheet in sheets {
+            if !spread_stylesheets.contains(sheet) {
+                spread_stylesheets.push(sheet.clone());
+            }
+        }
+        for script in scripts {
+            if !spread_scripts.contains(script) {
+                spread_scripts.push(script.clone());
             }
         }
     }
-    state.theme().render_page_builder_content(value, &resolved)
+    let may_edit = crate::content::page_builder::may_edit_layout(viewer);
+    let mut rendered = if canvas {
+        state
+            .theme()
+            .render_page_builder_preview(value, &references.resolved, may_edit)?
+    } else {
+        state
+            .theme()
+            .render_page_builder_content(value, &references.resolved, may_edit)?
+    };
+    for sheet in spread_stylesheets {
+        if !rendered.stylesheets.contains(&sheet) {
+            rendered.stylesheets.push(sheet);
+        }
+    }
+    // Only when something was drawn, as the components' own stylesheets.
+    if !rendered.html.trim().is_empty() {
+        rendered.scripts = spread_scripts;
+    }
+    Ok(rendered)
+}
+
+/// A page builder gather reference resolved: what its template receives,
+/// and what the page attaches for its spread.
+#[derive(Debug, Clone)]
+pub struct GatherReference {
+    /// `{ id, label, url, total, rows, html }`.
+    pub value: serde_json::Value,
+    /// The stylesheets its spread needs.
+    pub stylesheets: Vec<String>,
+    /// The ES modules its rows' behaviours and its spread need.
+    pub scripts: Vec<String>,
+}
+
+/// A page builder gather reference as `viewer` sees it: `{ id, label, url,
+/// total, rows, html }` and the stylesheets and modules its spread needs, or
+/// `None` when the gather does not exist or `viewer` may not run it.
+///
+/// The reference's `limit` is the page size the gather runs with, so only the
+/// rows shown are fetched (`LIMIT` in the query, not a cut afterwards). `rows`
+/// each carry a `url`; `html` is the rows drawn through the gather's spread,
+/// without a pager, under a level 2 heading.
+pub async fn resolve_gather_reference(
+    state: &AppState,
+    viewer: &UserContext,
+    query_id: &str,
+    limit: u32,
+) -> Option<GatherReference> {
+    let query = state.gather().get_query(query_id)?;
+    if crate::gather::authorize_gather(viewer, &query).is_err() {
+        return None;
+    }
+    let context = crate::gather::QueryContext {
+        current_user_id: viewer.authenticated.then_some(viewer.id),
+        viewer: Some(viewer.clone()),
+        url_args: std::collections::HashMap::new(),
+        language: None,
+        ..Default::default()
+    };
+    let mut shown = query.clone();
+    shown.display.layout.wrapper.pager = Some(crate::gather::PagerKind::None);
+    let effective = crate::display::spread::effective(&shown);
+    let fetched = crate::display::spread::fetched(&shown, &effective.row);
+    let result = super::gather::run_gather(
+        state,
+        &fetched,
+        1,
+        std::collections::HashMap::new(),
+        &[LIVE_STAGE_ID],
+        &context,
+        None,
+        Some(limit.max(1)),
+    )
+    .await
+    .ok()?;
+    let mut rows: Vec<serde_json::Value> = result.items.clone();
+    for row in &mut rows {
+        if let Some(id) = row.get("id").and_then(|v| v.as_str()).map(String::from)
+            && let Some(obj) = row.as_object_mut()
+        {
+            obj.entry("url").or_insert_with(|| {
+                serde_json::Value::String(format!(
+                    "{}/item/{id}",
+                    crate::i18n::request_language_prefix()
+                ))
+            });
+        }
+    }
+    // The rows drawn through the gather's spread, as its own page draws
+    // them, without a pager: the same plan, the same cost. A sortable
+    // heading leads to the gather's own page, sorted.
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let drawn = crate::display::spread_render::render(
+        state,
+        crate::display::spread_render::Page {
+            query: &shown,
+            result: &result,
+            viewer,
+            language: &language,
+            stage_ids: &[LIVE_STAGE_ID],
+            heading_level: 2,
+            links: crate::display::spread_render::Links {
+                sort_prefix: format!("{}?", super::gather::gather_page_path(&query)),
+                ..Default::default()
+            },
+            term: None,
+            argument: None,
+            exposed_form: String::new(),
+            default_title: false,
+            instance: Some(format!("ref-{limit}")),
+        },
+        &effective,
+    )
+    .await;
+    Some(GatherReference {
+        value: serde_json::json!({
+            "id": query.query_id,
+            "label": query.label,
+            "url": format!("/gather/{}", query.query_id),
+            "total": result.total,
+            "rows": rows,
+            "html": drawn.html,
+        }),
+        stylesheets: drawn.stylesheets,
+        scripts: drawn.scripts,
+    })
 }
 
 /// An item's own address on the live site: its canonical alias when it has
@@ -1843,6 +2233,22 @@ fn is_local_path(url: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Site settings that could not be read refuse every AI feature; read
+    /// settings with no switch row allow them.
+    #[test]
+    fn unread_site_settings_refuse_every_ai_feature() {
+        assert_eq!(ai_switch_value(None), Some(serde_json::Value::Null));
+        assert!(
+            crate::services::ai_switch::parse_site(ai_switch_value(None).as_ref()).is_none(),
+            "an unreadable switch parses to no site setting, which refuses everything"
+        );
+        let read = std::collections::HashMap::new();
+        assert_eq!(ai_switch_value(Some(&read)), None);
+        assert!(
+            crate::services::ai_switch::parse_site(ai_switch_value(Some(&read)).as_ref()).is_some()
+        );
+    }
 
     #[test]
     fn only_a_path_on_this_site_is_a_landing() {

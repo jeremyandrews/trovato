@@ -555,16 +555,16 @@ impl GatherService {
         let _ = self.content_types.set(content_types);
     }
 
-    /// How each field of `item_type` is read in SQL, by field name: empty
-    /// when the type is unknown or the registry is not wired.
     /// Load `item_type`'s definition into the content type cache if it is
     /// not there, before the sync readers below look at it.
     ///
-    /// The registry's cache expires its entries (`time_to_live`), and
-    /// [`Self::field_kinds`] reads it without loading, being sync. Before this,
-    /// a gather run after an entry expired saw no field kinds: every field read
-    /// from `fields` as text, with no index, and a number compared as text.
-    /// Each async entry point calls this first; the entry it loads is fresh.
+    /// [`Self::field_kinds`] reads the registry without loading, being sync.
+    /// The registry's entries no longer expire on a clock (B332), so a stored
+    /// type is normally there; this still covers a type whose row another
+    /// server wrote and whose reload has not reached this server yet. When the
+    /// registry's cache expired its entries, a gather run after an expiry saw
+    /// no field kinds: every field read from `fields` as text, with no index,
+    /// and a number compared as text. Each async entry point calls this first.
     async fn load_content_type(&self, item_type: Option<&str>) {
         if let (Some(item_type), Some(types)) = (item_type, self.content_types.get())
             && types.get(item_type).is_none()
@@ -574,6 +574,8 @@ impl GatherService {
         }
     }
 
+    /// How each field of `item_type` is read in SQL, by field name: empty
+    /// when the type is unknown or the registry is not wired.
     pub fn field_kinds(&self, item_type: Option<&str>) -> HashMap<String, FieldKind> {
         let (Some(item_type), Some(types)) = (item_type, self.content_types.get()) else {
             return HashMap::new();
@@ -1786,10 +1788,21 @@ impl GatherService {
                 if record_ctx.is_none() && !plain_rows && builder_def.base_table == "item" =>
             {
                 let queried = builder_def.item_type.clone().map(|t| vec![t]);
-                items
+                let predicate = items
                     .group_rules()
                     .predicate_expr("view", &viewer, queried.as_deref())
-                    .await?
+                    .await?;
+                // A network wide gather on the network host lists every
+                // blog's rows, but the rules it reads are the network's
+                // types alone: a row a blog's own group type governs is left
+                // out, failing closed (hosted tenancy part 7).
+                let crosses_blogs = builder_def.network_wide
+                    && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
+                if crosses_blogs && !crate::group::skips_group_facts(&viewer) {
+                    Some(crate::group::GroupPredicate::outside_blog_types(predicate))
+                } else {
+                    predicate
+                }
             }
             _ => None,
         };
@@ -2435,6 +2448,9 @@ impl GatherService {
         let mut window = u64::from(per_page.max(1)) * u64::from(self.access.fetch_factor);
 
         let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
+        // The item id of each visible row, whether or not the projection keeps
+        // an `id` column: the field decisions need the item's group context.
+        let mut visible_ids: Vec<Uuid> = Vec::with_capacity(page_size);
         let mut scanned: u64 = 0;
         let mut round: u32 = 0;
         let mut exhausted = false;
@@ -2475,6 +2491,7 @@ impl GatherService {
                             .unwrap_or(false)
                     {
                         visible.push(row);
+                        visible_ids.push(item.id);
                     }
                 }
             } else {
@@ -2489,6 +2506,7 @@ impl GatherService {
                             .unwrap_or(false)
                     {
                         visible.push(row);
+                        visible_ids.push(item.id);
                     }
                 }
             }
@@ -2505,9 +2523,11 @@ impl GatherService {
         let access_capped = visible.len() < page_size && !exhausted;
 
         self.apply_field_filtering(
+            tx,
             items,
             viewer,
             &mut visible,
+            &visible_ids,
             is_star,
             field_map,
             whole_fields_keys,
@@ -2520,7 +2540,12 @@ impl GatherService {
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
     ///
-    /// One `field_access_decisions` dispatch per **distinct type** (N+1-free).
+    /// The group facts of the page are read once and the tap is dispatched
+    /// once per **distinct (type, group context)** (B485b), never once per row
+    /// when rows share a context ([`ItemService::field_access_decisions_page`]):
+    /// a viewer who holds different roles in the groups of two rows gets a
+    /// different decision on each. `item_ids` is the item id of each row of
+    /// `rows`, in order.
     /// For `SELECT item.*` rows, denied keys are dropped from the row's `fields`
     /// object. For explicit-field gathers, each row is rebuilt to only its
     /// originally-requested output keys minus denied dynamic fields — which also
@@ -2530,9 +2555,11 @@ impl GatherService {
     #[allow(clippy::too_many_arguments)] // Threaded query state; a struct would only obscure it.
     async fn apply_field_filtering(
         &self,
+        db: &mut sqlx::PgConnection,
         items: &ItemService,
         viewer: &UserContext,
         rows: &mut [serde_json::Value],
+        item_ids: &[Uuid],
         is_star: bool,
         field_map: &[(String, String)],
         whole_fields_keys: &[String],
@@ -2542,59 +2569,58 @@ impl GatherService {
             return;
         }
 
-        // Gather the field names to decide per type.
-        let mut fields_by_type: HashMap<String, HashSet<String>> = HashMap::new();
-        for row in rows.iter() {
+        // The field names to decide for each row. A row with no `type` has
+        // nothing to decide and is left as the projection made it.
+        let mut asked: Vec<(Uuid, String, Vec<String>)> = Vec::with_capacity(rows.len());
+        let mut asked_at: Vec<Option<usize>> = Vec::with_capacity(rows.len());
+        for (row, id) in rows.iter().zip(item_ids) {
             let Some(item_type) = row.get("type").and_then(|v| v.as_str()) else {
+                asked_at.push(None);
                 continue;
             };
-            let entry = fields_by_type.entry(item_type.to_string()).or_default();
+            let mut names: Vec<String> = Vec::new();
+            let mut note = |name: &str| {
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+            };
             if is_star {
                 if let Some(obj) = row.get("fields").and_then(|v| v.as_object()) {
                     for k in obj.keys() {
-                        entry.insert(k.clone());
+                        note(k);
                     }
                 }
             } else {
                 for (_out, item_field) in field_map {
-                    entry.insert(item_field.clone());
+                    note(item_field);
                 }
                 // A whole `fields` projection is decided per nested key, as the
                 // star case is.
                 for key in whole_fields_keys {
                     if let Some(obj) = row.get(key).and_then(|v| v.as_object()) {
                         for k in obj.keys() {
-                            entry.insert(k.clone());
+                            note(k);
                         }
                     }
                 }
             }
+            asked_at.push(Some(asked.len()));
+            asked.push((*id, item_type.to_string(), names));
         }
 
-        // One dispatch per type; a `false` decision means "drop this field".
-        let mut decisions_by_type: HashMap<String, HashMap<String, bool>> = HashMap::new();
-        for (item_type, names) in fields_by_type {
-            let names: Vec<String> = names.into_iter().collect();
-            let decisions = items
-                .field_access_decisions(viewer, &item_type, &names, "view")
-                .await;
-            decisions_by_type.insert(item_type, decisions);
-        }
+        // A `false` decision means "drop this field".
+        let decisions = items
+            .field_access_decisions_page_on(db, viewer, &asked, "view")
+            .await;
 
-        for row in rows.iter_mut() {
-            let item_type = row
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let decisions = decisions_by_type.get(&item_type);
+        for (row, at) in rows.iter_mut().zip(asked_at) {
             access::filter_row_fields(
                 row,
                 is_star,
                 field_map,
                 whole_fields_keys,
                 output_keys,
-                decisions,
+                at.map(|at| &decisions[at]),
             );
         }
     }
@@ -3129,6 +3155,23 @@ impl GatherService {
                 continue;
             }
 
+            if let Some(ai) = &self.ai_providers
+                && ai
+                    .ai_allowed(crate::services::ai_switch::AiFeature::Search)
+                    .await
+                    .is_err()
+            {
+                let mut keyword = filter;
+                if keyword
+                    .value
+                    .as_string()
+                    .is_some_and(|text| text.chars().any(char::is_alphanumeric))
+                {
+                    keyword.operator = FilterOperator::FullTextSearch;
+                }
+                resolved_filters.push(keyword);
+                continue;
+            }
             match self
                 .semantic_candidate_ids(&filter, definition_network_wide)
                 .await
@@ -3161,7 +3204,10 @@ impl GatherService {
     }
 
     /// What the usage log records a semantic filter's query embedding as.
-    const SEMANTIC_SEARCH_USAGE_SOURCE: &'static str = "kernel_semantic_search";
+    const SEMANTIC_SEARCH_USAGE_SOURCE: &'static str =
+        crate::services::ai_provider::KernelAiSource::SemanticFilter
+            .entry()
+            .0;
 
     /// Embed a semantic filter's query text and return the ranked candidate
     /// item ids from pgvector, or `None` on any degradation path.
@@ -4540,6 +4586,7 @@ pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
     "recovery_email_challenges",
     "webauthn_credentials",
     "user_tenant",
+    "user_tenant_role",
     "security_audit_log",
     "site_config",
     "form_state_cache",
@@ -6114,6 +6161,7 @@ mod tests {
             "recovery_email_challenges",
             "webauthn_credentials",
             "user_tenant",
+            "user_tenant_role",
             "security_audit_log",
             "site_config",
             "form_state_cache",

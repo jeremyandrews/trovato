@@ -1,0 +1,67 @@
+# The `gallery` spread (docs/design/display.md, section 4): each row's
+# image as a thumbnail in a grid, linked to the full image. Without script
+# the link opens the image; the kernel `lightbox` behaviour opens it in a
+# modal dialog with previous and next, a caption and a counter. A row with
+# no image is drawn through its lens instead.
+label = "Gallery"
+description = "Each row's image as a thumbnail, opening the full image with previous and next."
+rows = "items"
+row_mode = "lens"
+stylesheets = ["css/spreads/gallery.css"]
+cell_width = "100vw / columns"
+
+[[settings]]
+name = "label"
+label = "Name for screen readers"
+help = "Empty is the gather's title."
+type = "text"
+max_length = 120
+default = ""
+
+[[settings]]
+name = "image_field"
+label = "Image field"
+help = "Empty is the item type's first image field."
+type = "field"
+types = ["file"]
+default = ""
+
+[[settings]]
+name = "caption_field"
+label = "Caption field"
+help = "Empty is the item's title."
+type = "field"
+default = ""
+
+[[settings]]
+name = "columns"
+label = "Columns"
+type = "responsive"
+of = "integer"
+min = 1
+max = 6
+default = { base = 2, md = 3, lg = 4 }
+
+[[settings]]
+name = "gap"
+label = "Gap between thumbnails"
+type = "spacing"
+default = "sm"
+
+[[settings]]
+name = "aspect_ratio"
+label = "Thumbnail aspect ratio"
+type = "aspect_ratio"
+default = "1:1"
+
+[[settings]]
+name = "show_captions"
+label = "Show captions under the thumbnails"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "loop"
+label = "Loop: after the last image comes the first"
+type = "boolean"
+default = true

@@ -98,23 +98,30 @@ pub(super) async fn write_content(
     group_id: Uuid,
     item_id: Uuid,
 ) -> Result<()> {
-    let group: Option<i32> = sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1 FOR SHARE")
-        .bind(group_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .context("lock group")?;
-    if group.is_none() {
+    // The new item and the group are on one blog (hosted tenancy part 7):
+    // a group on another blog is refused as a missing one is.
+    let group: Option<Uuid> = sqlx::query_scalar(
+        "SELECT g.tenant_id FROM item g JOIN item i ON i.id = $2 AND i.tenant_id = g.tenant_id \
+         WHERE g.id = $1 FOR SHARE OF g",
+    )
+    .bind(group_id)
+    .bind(item_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("lock group")?;
+    let Some(tenant) = group else {
         return Err(GroupError::NotAGroup(group_id).into());
-    }
+    };
     sqlx::query(
         "INSERT INTO group_relationship \
-         (id, group_id, kind, target_type, target_id, owner_id, state, created) \
-         VALUES ($1, $2, 'content', 'item', $3, NULL, 'active', $4)",
+         (id, group_id, kind, target_type, target_id, owner_id, state, created, tenant_id) \
+         VALUES ($1, $2, 'content', 'item', $3, NULL, 'active', $4, $5)",
     )
     .bind(Uuid::now_v7())
     .bind(group_id)
     .bind(item_id)
     .bind(now())
+    .bind(tenant)
     .execute(&mut **tx)
     .await
     .context("add group content")?;
@@ -145,12 +152,15 @@ impl GroupService {
     // -----------------------------------------------------------------------
 
     async fn group_and_type(&self, group_id: Uuid) -> Result<(Item, GroupType)> {
-        let item = Item::find_by_id(&self.pool, group_id)
+        // Another blog's group is not a group here, as a missing one is not;
+        // its type is the one its own blog sees.
+        let (item, tenant) = Item::find_by_id_with_tenant(&self.pool, group_id)
             .await?
+            .filter(|(_, tenant)| crate::tenant_scope::admits(*tenant))
             .ok_or(GroupError::NotAGroup(group_id))?;
         let t = self
             .rules()
-            .types()
+            .types_for(tenant)
             .await?
             .get(&item.item_type)
             .cloned()
@@ -166,17 +176,18 @@ impl GroupService {
     /// The viewer's standing in a group: their membership and individual
     /// roles.
     pub async fn standing(&self, group_id: Uuid, user_id: Uuid) -> Result<Standing> {
-        let row: Option<(Uuid, String)> = sqlx::query_as(
-            "SELECT id, state FROM group_relationship WHERE group_id = $1 \
+        let row: Option<(Uuid, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
+                "SELECT id, state FROM group_relationship WHERE group_id = $1 \
              AND kind = 'member' AND target_type = 'user' AND target_id = $2 \
              AND (state <> 'invited' OR COALESCE((data->>'expires')::bigint, \
-                  9223372036854775807) > $3)",
-        )
-        .bind(group_id)
-        .bind(user_id)
-        .bind(now())
-        .fetch_optional(&self.pool)
-        .await?;
+                  9223372036854775807) > $3) /*TENANT*/",
+            )))
+            .bind(group_id)
+            .bind(user_id)
+            .bind(now())
+            .fetch_optional(&self.pool)
+            .await?;
         let Some((rel, state)) = row else {
             return Ok(Standing::default());
         };
@@ -247,7 +258,8 @@ impl GroupService {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<MemberRow>, i64)> {
-        let rows: Vec<MemberRow> = sqlx::query_as(
+        let tenant = crate::tenant_scope::sql_filter("gm.tenant_id");
+        let rows: Vec<MemberRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT gm.target_id AS user_id, u.name, gm.state, gm.created, \
                     NULLIF(gm.data->>'expires', '')::bigint AS expires, \
                     COALESCE((SELECT array_agg(r.role ORDER BY r.role) \
@@ -257,9 +269,9 @@ impl GroupService {
              WHERE gm.group_id = $1 AND gm.kind = 'member' AND gm.target_type = 'user' \
                AND ($2::text IS NULL OR gm.state = $2) \
                AND (gm.state <> 'invited' OR COALESCE((gm.data->>'expires')::bigint, \
-                    9223372036854775807) > $4) \
+                    9223372036854775807) > $4){tenant} \
              ORDER BY gm.created, u.name LIMIT $3 OFFSET $5",
-        )
+        )))
         .bind(group_id)
         .bind(state.map(MemberState::as_str))
         .bind(limit.clamp(1, 200))
@@ -268,13 +280,13 @@ impl GroupService {
         .fetch_all(&self.pool)
         .await
         .context("list members")?;
-        let total: i64 = sqlx::query_scalar(
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM group_relationship gm \
              WHERE gm.group_id = $1 AND gm.kind = 'member' AND gm.target_type = 'user' \
                AND ($2::text IS NULL OR gm.state = $2) \
                AND (gm.state <> 'invited' OR COALESCE((gm.data->>'expires')::bigint, \
-                    9223372036854775807) > $3)",
-        )
+                    9223372036854775807) > $3){tenant}",
+        )))
         .bind(group_id)
         .bind(state.map(MemberState::as_str))
         .bind(now())
@@ -292,7 +304,9 @@ impl GroupService {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<UserGroup>, i64)> {
-        let rows: Vec<UserGroup> = sqlx::query_as(
+        // The user's groups on the current request's blog only.
+        let tenant = crate::tenant_scope::sql_filter("gm.tenant_id");
+        let rows: Vec<UserGroup> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT g.id AS group_id, g.title, g.type AS group_type, gm.state, \
                     COALESCE(s.member_count, 0) AS member_count \
              FROM group_relationship gm JOIN item g ON g.id = gm.group_id \
@@ -300,9 +314,9 @@ impl GroupService {
              WHERE gm.kind = 'member' AND gm.target_type = 'user' AND gm.target_id = $1 \
                AND ($2::text IS NULL OR gm.state = $2) \
                AND (gm.state <> 'invited' OR COALESCE((gm.data->>'expires')::bigint, \
-                    9223372036854775807) > $4) \
+                    9223372036854775807) > $4){tenant} \
              ORDER BY g.title, g.id LIMIT $3 OFFSET $5",
-        )
+        )))
         .bind(user_id)
         .bind(state.map(MemberState::as_str))
         .bind(limit.clamp(1, 200))
@@ -311,13 +325,13 @@ impl GroupService {
         .fetch_all(&self.pool)
         .await
         .context("list a user's groups")?;
-        let total: i64 = sqlx::query_scalar(
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM group_relationship gm \
              WHERE gm.kind = 'member' AND gm.target_type = 'user' AND gm.target_id = $1 \
                AND ($2::text IS NULL OR gm.state = $2) \
                AND (gm.state <> 'invited' OR COALESCE((gm.data->>'expires')::bigint, \
-                    9223372036854775807) > $3)",
-        )
+                    9223372036854775807) > $3){tenant}",
+        )))
         .bind(user_id)
         .bind(state.map(MemberState::as_str))
         .bind(now())

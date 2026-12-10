@@ -50,6 +50,7 @@
       '    <div class="media-picker-upload-zone" id="media-picker-upload" style="display:none;">',
       '      <div class="media-picker-dropzone">',
       '        <p>' + escapeHtml(tr('Drag files here or click to upload')) + '</p>',
+      '        <p class="media-picker-limit"></p>',
       '        <input type="file" class="media-picker-file-input" multiple>',
       '      </div>',
       '    </div>',
@@ -138,6 +139,14 @@
     });
 
     // Upload: dropzone and file input
+    // Show what this person may upload before a file is chosen; the server
+    // checks the upload again and its answer is the one that counts.
+    Trovato.fetchJson('/file/upload-limit').then(function(found) {
+      var note = overlay.querySelector('.media-picker-limit');
+      if (note && found && found.max_size_text) {
+        note.textContent = tr('Max {size}', { size: found.max_size_text });
+      }
+    }).catch(function() {});
     var dropzone = overlay.querySelector('.media-picker-dropzone');
     var fileInput = overlay.querySelector('.media-picker-file-input');
 

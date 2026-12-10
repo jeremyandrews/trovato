@@ -62,7 +62,13 @@
 <section class="gather-section" aria-labelledby="gather-display-heading">
     <h2 id="gather-display-heading">{{ t(s="Display configuration") }}</h2>
 
-    {{ form::select(name="", id="display_format", label=t(s="Format"), options=display_format_options, value="table", translate_options=true, errors=errs) }}
+    {#- The spread the results are laid out with, and how each row is drawn
+        (docs/design/display.md, section 4). The chosen spread's settings
+        form, generated on the server from its settings schema, follows the
+        builder in the page's form (`data-spread-settings`). -#}
+    {{ form::select(name="", id="display_spread", label=t(s="Spread"), options=spread_options, value="table", translate_options=true, errors=errs) }}
+
+    {{ form::select(name="", id="display_row", label=t(s="Each row"), options=row_options, value="", translate_options=true, errors=errs) }}
 
     {{ form::field(name="", id="items_per_page", type="number", label=t(s="Items per page"), hint=t(s="Maximum: 100. Leave blank to use the site's items per page (Site settings)."), errors=errs, width="4", attrs='min="1" max="100"') }}
 

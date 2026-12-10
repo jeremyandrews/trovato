@@ -142,6 +142,23 @@ Rust by testing, which shows agreement on the cases tried, not on every input:
   to `AccessFacts` or a variant to `AccessStep` fails `cargo test` until the
   model follows. The differential test checks the file against the oracle.
 
+## What the JSON checks establish
+
+`facts_roundtrip` proves that decoding an encoded Lean request returns every original
+field, provided the three UUIDs already have their canonical spelling.
+`canonicalUuid_idem` proves that normalizing an accepted UUID a second time preserves it.
+`decision_roundtrip` covers every decision. Each enum has a constructor round trip
+and a proof that its renamed constructor names are distinct.
+
+The echo property feeds serde output through the Lean decoder and encoder and compares
+the resulting JSON values on every generated case. This tests round trip consistency
+with serde. The direct decode test checks field correspondence by inspecting Lean
+projections before encoding. Its thirteen serde fixtures distinguish Boolean fields
+by giving each its own true row and exercise every enum constructor. A matching swap
+in both codecs passes the echo and fails the projection test. A mistake confined to
+the encoder can pass the projection test and fail the echo. Serde, the test harness
+and its expected fixture values remain trusted. Generated cases provide sampled evidence.
+
 ## Building and running locally
 
 Install elan (`curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh`);
@@ -159,8 +176,26 @@ TROVATO_SPEC_BIN=$PWD/verification/.lake/build/bin/trovato_spec PROPTEST_CASES=2
 ```
 
 Without `TROVATO_SPEC_BIN` the differential test skips itself, so `cargo test`
-passes on a machine without Lean. CI's `Lean` workflow runs all of the above on
-every pull request and on `main` with 20,000 cases, and nightly with a million.
+passes on a machine without Lean.
+
+## Where it runs
+
+The job is defined once, in `.github/workflows/lean.yml`: the build, a grep for
+`sorry`, `admit` and `native_decide`, the axiom check and the differential
+test. The "CI" workflow calls it as its `Lean` job (the check reads
+`Lean / Lean proofs and differential test`), with 20,000 cases, on every pull
+request and every push to `main` that CI runs on. A red Lean job turns that CI
+run red like any other job: a proof no longer builds, a proof uses `sorry` or
+an axiom beyond Lean's standard three, or the Rust rule and the model disagree
+on some generated facts. The next section says what to do about each.
+
+`lean.yml` also runs on its own every night with a million cases, outside CI,
+so the nightly does not rerun the rest of CI. Read the failed step first. If the differential
+test reports a disagreement, the larger sample may have reached a case the CI
+run missed. Use the printed facts to reproduce it. For an installer, build or
+timeout failure, start with that step's log. Run it by hand with
+`gh workflow run lean.yml --ref <branch>` (add `-f cases=<n>` for another
+case count).
 
 ## When something fails
 
@@ -180,3 +215,33 @@ every pull request and on `main` with 20,000 cases, and nightly with a million.
   Add it to the Lean structure (and to `Trovato/Json.lean`), regenerate
   `schema.txt`, and decide whether the rule reads the new fact; if it does, the
   model's steps change too.
+
+
+## Nightly kernel checks
+
+The replay checker bundled with Lean rechecks each compiled project module in a
+fresh process, including its private declarations. The independent Rust kernel
+nanoda checks every project theorem and its transitive dependencies exported by
+Lean's bundled lean4export. The axiom allowlist contains `propext`,
+`Classical.choice` and `Quot.sound`. The nightly job caches binaries by source
+revision. A manual Lean workflow run enables the same steps with
+`-f independent_check=true`.
+
+From the verification directory, with elan, git, Python 3 and Cargo installed,
+run the following commands. The build verifies the Lean and nanoda commit pins.
+
+```sh
+lake build
+scratch=$(mktemp -d)
+git clone https://github.com/ammkrn/nanoda_lib "$scratch/nanoda"
+git -C "$scratch/nanoda" checkout --detach 7aa17cf6d5aca6a298db935f5a317076db2d1e25
+scripts/checkers/build.sh "$scratch/bin" "$scratch/nanoda"
+lake env python3 scripts/checkers/run.py "$scratch/bin" replay
+lake env python3 scripts/checkers/run.py "$scratch/bin" nanoda
+```
+
+A replay rejection names the declaration that Lean could not reconstruct.
+A nanoda rejection identifies the first rejected declaration in the exported
+dependency order. Reproduce with the pinned versions before changing a proof.
+A resource limit means the checker could not finish. An installation or export
+failure means the downstream kernel check did not run.

@@ -1,0 +1,13 @@
+{% extends "page--admin.html" %}
+{#- The confirmation step of turning all AI off (routes::admin_ai_switch): the
+    reason again, and one button. A plain form post, no script. -#}
+
+{% block page_title %}{{ t(s="Turn off all AI?") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Every AI feature stops at once until someone turns AI back on. Visitors and editors are no longer shown AI controls, and every administrator sees why on every admin page.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<div class="admin-card">
+    <p><strong>{{ t(s="Reason:") }}</strong> {{ reason }}</p>
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}

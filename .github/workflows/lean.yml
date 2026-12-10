@@ -6,26 +6,33 @@ name: Lean
 # checks the oracle's schema against verification/schema.txt.
 # verification/README.md says what is proven and what a failure here means.
 #
-# A workflow of its own so the nightly run, which asks for a million cases,
-# does not run the rest of CI with it.
+# CI calls this workflow (the `lean` job in ci.yml, B482), so every pull
+# request's and every push to main's CI run includes it with 20,000 cases and
+# fails when it fails. It has no push or pull_request trigger of its own, so a
+# pull request does not run it twice; ci.yml's triggers and Markdown filter
+# decide when it runs. The nightly run, which asks for a million cases, stays
+# here as a workflow of its own so it does not run the rest of CI with it.
 
 on:
-  push:
-    branches: [main]
-    # The same filter as ci.yml: Markdown alone cannot change a proof or the
-    # rule (see the comment there).
-    paths:
-      - '**'
-      - '!**/*.md'
-  pull_request:
-    branches: [main]
-    paths:
-      - '**'
-      - '!**/*.md'
+  workflow_call:
+    inputs:
+      cases:
+        description: PROPTEST_CASES for the differential test
+        type: number
+        default: 20000
   schedule:
     # Nightly, with PROPTEST_CASES=1000000.
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      independent_check:
+        description: Run the pinned proof checkers
+        type: boolean
+        default: false
+      cases:
+        description: PROPTEST_CASES for the differential test
+        type: number
+        default: 20000
 
 env:
   CARGO_TERM_COLOR: always
@@ -48,6 +55,11 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
+
+      - name: Validate differential test case count
+        env:
+          REQUESTED_CASES: ${{ github.event_name == 'schedule' && '1000000' || inputs.cases }}
+        run: python3 scripts/lean-case-count.py >> "$GITHUB_ENV"
 
       - name: Install elan
         run: |
@@ -87,7 +99,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       # Saved on main only, like every rust-cache in ci.yml (see the note on
-      # the Test job's).
+      # the Test job's). Called from ci.yml, github.ref is the caller's ref.
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -95,5 +107,37 @@ jobs:
       - name: Differential test
         env:
           TROVATO_SPEC_BIN: ${{ github.workspace }}/verification/.lake/build/bin/trovato_spec
-          PROPTEST_CASES: ${{ github.event_name == 'schedule' && '1000000' || '20000' }}
         run: cargo test -p trovato-kernel --test access_lean_differential_test -- --nocapture
+
+
+      - name: Cache proof checkers
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.independent_check)
+        id: checker-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/checker-bin
+          key: proof-checkers-${{ runner.os }}-${{ runner.arch }}-611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9-7aa17cf6d5aca6a298db935f5a317076db2d1e25-${{ hashFiles('verification/scripts/checkers/build.sh', 'verification/scripts/checkers/Replay.lean', 'verification/scripts/checkers/lakefile.toml') }}
+
+      - name: Check out nanoda
+        if: steps.checker-cache.outcome == 'success' && steps.checker-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: ammkrn/nanoda_lib
+          ref: 7aa17cf6d5aca6a298db935f5a317076db2d1e25
+          path: checker-src/nanoda
+          persist-credentials: false
+
+      - name: Build proof checkers
+        if: steps.checker-cache.outcome == 'success' && steps.checker-cache.outputs.cache-hit != 'true'
+        working-directory: verification
+        run: scripts/checkers/build.sh "$RUNNER_TEMP/checker-bin" "$GITHUB_WORKSPACE/checker-src/nanoda"
+
+      - name: Replay compiled declarations
+        if: steps.checker-cache.outcome == 'success'
+        working-directory: verification
+        run: lake env python3 scripts/checkers/run.py "$RUNNER_TEMP/checker-bin" replay
+
+      - name: Independently type check exported proofs
+        if: steps.checker-cache.outcome == 'success'
+        working-directory: verification
+        run: lake env python3 scripts/checkers/run.py "$RUNNER_TEMP/checker-bin" nanoda

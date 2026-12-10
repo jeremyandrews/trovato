@@ -340,6 +340,63 @@ pub fn gather_tile_items(config: &serde_json::Value) -> std::result::Result<u32,
     }
 }
 
+/// Whether a `gather_query` tile's config sets `"route_args": true`: its
+/// gather runs with the arguments of the gather route page it is shown on.
+/// Absent, or anything but `true`, is off.
+pub fn gather_tile_route_args(config: &serde_json::Value) -> bool {
+    config
+        .get("route_args")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// A `gather_query` tile's display overrides (`docs/design/display.md`,
+/// section 4, "Elsewhere"): `spread` (a name and settings), `row` (a lens,
+/// or fields) and `offset` (rows another spread on the page already shows).
+/// Each absent is the gather's own.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GatherTileLayout {
+    /// The spread the tile draws with.
+    pub spread: Option<crate::gather::SpreadChoice>,
+    /// How its rows are drawn.
+    pub row: Option<crate::gather::RowChoice>,
+    /// Rows skipped.
+    pub offset: Option<u32>,
+}
+
+/// A `gather_query` tile's display overrides, read from its config.
+///
+/// # Errors
+///
+/// A message naming the key, when `spread`, `row` or `offset` is there and
+/// not of its shape.
+pub fn gather_tile_layout(
+    config: &serde_json::Value,
+) -> std::result::Result<GatherTileLayout, String> {
+    let read = |key: &str| config.get(key).filter(|v| !v.is_null()).cloned();
+    let spread = read("spread")
+        .map(serde_json::from_value::<crate::gather::SpreadChoice>)
+        .transpose()
+        .map_err(|e| format!("spread: {e}"))?;
+    let row = read("row")
+        .map(serde_json::from_value::<crate::gather::RowChoice>)
+        .transpose()
+        .map_err(|e| format!("row: {e}"))?;
+    let offset = match read("offset") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "offset: not a whole number".to_string())?,
+        ),
+    };
+    Ok(GatherTileLayout {
+        spread,
+        row,
+        offset,
+    })
+}
+
 /// The item count typed into the tile form; left blank, the default.
 ///
 /// # Errors
@@ -560,6 +617,20 @@ mod tests {
         ] {
             assert!(gather_tile_items(&serde_json::json!({ "items": bad })).is_err());
         }
+    }
+
+    #[test]
+    fn gather_tile_route_args_is_off_unless_set_true() {
+        assert!(!gather_tile_route_args(&serde_json::json!({})));
+        assert!(!gather_tile_route_args(
+            &serde_json::json!({ "route_args": false })
+        ));
+        assert!(!gather_tile_route_args(
+            &serde_json::json!({ "route_args": "true" })
+        ));
+        assert!(gather_tile_route_args(
+            &serde_json::json!({ "route_args": true })
+        ));
     }
 
     #[test]

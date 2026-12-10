@@ -1,0 +1,40 @@
+# The `accordion` spread (docs/design/display.md, section 4): each row a
+# heading and a panel. Without script every panel is open under its
+# heading; the kernel `accordion` behaviour puts a button in each heading
+# that opens and closes its panel.
+label = "Accordion"
+description = "Each row under a heading that opens and closes it."
+rows = "items"
+row_mode = "lens"
+stylesheets = ["css/spreads/accordion.css"]
+cell_width = "100vw"
+
+[[settings]]
+name = "heading_field"
+label = "Heading field"
+help = "Empty is the item's title."
+type = "field"
+default = ""
+
+[[settings]]
+name = "heading_level"
+label = "Heading level"
+help = "Relative to where the accordion is drawn: 2 is one level below."
+type = "heading_level"
+default = 2
+
+[[settings]]
+name = "open"
+label = "How many may be open"
+type = "select"
+default = "many"
+options = [
+  { value = "many", label = "Any number" },
+  { value = "one", label = "One at a time" },
+]
+
+[[settings]]
+name = "first_open"
+label = "The first is open"
+type = "boolean"
+default = true

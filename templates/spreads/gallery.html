@@ -1,0 +1,31 @@
+{#
+  The `gallery` spread (crates/kernel/spreads/gallery.spread.toml): each
+  row's image as a thumbnail linking to the full image, so without script
+  the link opens it. The kernel `lightbox` behaviour
+  (static/js/behaviours/lightbox.js) opens the links of one gallery in a
+  modal dialog with previous and next, the caption and a counter, reading
+  the translated labels below. A row without an image is drawn through its
+  lens. Columns, gap and aspect ratio arrive as classes.
+#}
+{%- set s = display.settings -%}
+<div class="spread__rows spread-gallery-wrap" id="{{ display.rows_id }}" role="region" aria-label="{{ display.widget.label }}" data-behaviour="lightbox" data-lightbox-set data-loop="{{ s.loop }}" data-label-dialog="{{ t(s="Image {index} of {total}", index="{index}", total="{total}") }}" data-label-position="{{ t(s="{index} of {total}", index="{index}", total="{total}") }}" data-label-close="{{ t(s="Close") }}" data-label-previous="{{ t(s="Previous image") }}" data-label-next="{{ t(s="Next image") }}">
+{% for section in display.sections %}
+    {% for heading in section.headings %}
+    <h{{ heading.level }} class="spread__group-heading">{{ heading.label }}</h{{ heading.level }}>
+    {% endfor %}
+    <ul class="{{ display.classes | join(sep=" ") }}">
+        {% for row in section.rows %}
+        {% if row.image %}
+        <li class="spread-gallery__cell"{% if row.more %} data-more{% endif %}>
+            <figure class="spread-gallery__figure">
+                <a class="spread-gallery__link" href="{{ row.image.href }}" data-lightbox-item{% if row.label %} data-caption="{{ row.label }}"{% endif %}><img class="spread-gallery__image" src="{{ row.image.src }}" alt="{{ row.image.alt }}" loading="lazy" decoding="async"></a>
+                {% if s.show_captions and row.label %}<figcaption class="spread-gallery__caption">{{ row.label }}</figcaption>{% endif %}
+            </figure>
+        </li>
+        {% else %}
+        <li class="spread-gallery__cell spread-gallery__cell--text"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</li> {# SAFE: plan produced row html (lens template or looks) #}
+        {% endif %}
+        {% endfor %}
+    </ul>
+{% endfor %}
+</div>

@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::role::well_known;
+use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::models::{Role, User};
 
 /// Maximum entries in the permission cache.
@@ -29,7 +30,14 @@ pub struct UserAccess {
     pub permissions: HashSet<String>,
     /// The names of the user's roles: `anonymous user` for the anonymous user;
     /// every assigned role plus `authenticated user` for anyone signed in.
+    /// On a blog these are the user's effective roles there: the network wide
+    /// ones plus those assigned on that blog (hosted tenancy part 8).
     pub roles: Arc<Vec<String>>,
+    /// The network wide roles alone (with `authenticated user` or `anonymous
+    /// user`), whatever blog the request is for: what network settings that
+    /// name roles (the per-user rate limit) read, so a blog role named like a
+    /// network role is never mistaken for it there.
+    pub network_roles: Arc<Vec<String>>,
 }
 
 /// Permission service with TTL-based cached lookups.
@@ -77,6 +85,22 @@ impl PermissionService {
     /// - Anonymous users check only the anonymous role.
     /// - Authenticated users check their assigned roles + authenticated role.
     pub async fn user_has_permission(&self, user: &User, permission: &str) -> Result<bool> {
+        // A user acting through an API token without `full` has what the
+        // grant's scope allows of their own rights, never more (an
+        // administrator's flag is not carried: `is_admin` is clear).
+        if let Some(grant) = user.credential_grant.as_ref().filter(|g| !g.is_full()) {
+            let in_scope = grant
+                .ceiling()
+                .is_some_and(|c| crate::auth_scope::scope_grants(c, permission));
+            return Ok(in_scope
+                && (user.underlying_admin
+                    || self
+                        .user_access_fresh(user)
+                        .await?
+                        .permissions
+                        .contains(permission)));
+        }
+
         // Admins have all permissions
         if user.is_admin {
             return Ok(true);
@@ -102,6 +126,14 @@ impl PermissionService {
         Ok(self.user_access(user).await?.permissions)
     }
 
+    /// The anonymous role's permissions, through the same cache as everyone's.
+    pub async fn anonymous_permissions(&self) -> Result<HashSet<String>> {
+        Ok(self
+            .access_for(crate::models::user::ANONYMOUS_USER_ID, true)
+            .await?
+            .permissions)
+    }
+
     /// A user's permissions and role names, served from the TTL cache when it
     /// is warm, loaded together when it is not.
     ///
@@ -122,8 +154,22 @@ impl PermissionService {
             return Ok(cached);
         }
 
-        let permissions = self.load_permissions(user_id, anonymous).await?;
-        let roles = if anonymous {
+        self.load_access(user_id, anonymous).await
+    }
+
+    /// A user's access read from the database now, bypassing the cache and
+    /// refreshing it. A token request uses this, so a role removed in another
+    /// process takes effect on the very next call, not when the cache entry
+    /// or the cross process invalidation catches up.
+    pub async fn user_access_fresh(&self, user: &User) -> Result<UserAccess> {
+        self.load_access(user.id, user.is_anonymous()).await
+    }
+
+    async fn load_access(&self, user_id: Uuid, anonymous: bool) -> Result<UserAccess> {
+        let key = (crate::tenant_scope::tenant(), user_id);
+        let on_blog = self.blog_assignments(user_id, anonymous).await?;
+        let mut permissions = self.load_permissions(user_id, anonymous).await?;
+        let network_roles = if anonymous {
             vec![well_known::ANONYMOUS_ROLE_NAME.to_string()]
         } else {
             let mut names: Vec<String> = Role::get_user_roles(&self.inner.pool, user_id)
@@ -134,9 +180,24 @@ impl PermissionService {
             names.push(well_known::AUTHENTICATED_ROLE_NAME.to_string());
             names
         };
+        let network_roles = Arc::new(network_roles);
+        let roles = match on_blog {
+            Some(on_blog) => {
+                permissions.extend(on_blog.permissions);
+                let mut names = network_roles.to_vec();
+                for role in on_blog.roles {
+                    if !names.contains(&role) {
+                        names.push(role);
+                    }
+                }
+                Arc::new(names)
+            }
+            None => Arc::clone(&network_roles),
+        };
         let access = UserAccess {
             permissions,
-            roles: Arc::new(roles),
+            roles,
+            network_roles,
         };
         self.inner.user_cache.insert(key, access.clone());
         Ok(access)
@@ -149,8 +210,34 @@ impl PermissionService {
     /// [`UserContext`](crate::tap::UserContext) for an administrator pass the
     /// set to [`UserContext::administrator`](crate::tap::UserContext::administrator),
     /// which carries the column rather than adding anything to the set.
+    ///
+    /// On a blog the set includes what the user is assigned there, exactly as
+    /// the cached [`user_permissions`](Self::user_permissions) does.
     pub async fn load_user_permissions(&self, user: &User) -> Result<HashSet<String>> {
-        self.load_permissions(user.id, user.is_anonymous()).await
+        let anonymous = user.is_anonymous();
+        let on_blog = self.blog_assignments(user.id, anonymous).await?;
+        let mut permissions = self.load_permissions(user.id, anonymous).await?;
+        if let Some(on_blog) = on_blog {
+            permissions.extend(on_blog.permissions);
+        }
+        Ok(permissions)
+    }
+
+    /// What the user is assigned on the request's blog, or `None` outside a
+    /// blog (a single site, the network host's default tenant, which holds no
+    /// assignments) and for an anonymous visitor: then nothing is read, so a
+    /// single site's load is exactly the statements it always ran.
+    async fn blog_assignments(
+        &self,
+        user_id: Uuid,
+        anonymous: bool,
+    ) -> Result<Option<crate::models::role::BlogAssignments>> {
+        match crate::tenant_scope::tenant() {
+            Some(blog) if !anonymous && blog != DEFAULT_TENANT_ID => Ok(Some(
+                Role::blog_assignments(&self.inner.pool, user_id, blog).await?,
+            )),
+            _ => Ok(None),
+        }
     }
 
     /// The permission set behind [`load_user_permissions`](Self::load_user_permissions),
@@ -209,19 +296,29 @@ impl PermissionService {
     /// into an empty set. Callers that cannot propagate an error must choose a
     /// policy explicitly and say so — see
     /// [`routes::helpers::permissions_or_deny_all`](crate::routes::helpers::permissions_or_deny_all).
+    /// [`user_context`](Self::user_context) read from the database, not the
+    /// cache: for a credential whose rights must be current on every call.
+    pub async fn user_context_fresh(&self, user: &User) -> Result<crate::tap::UserContext> {
+        let access = self.user_access_fresh(user).await?;
+        Ok(context_from_permissions(user, access.permissions).with_roles(access.roles.to_vec()))
+    }
+
+    /// A user's permissions as the cache holds them.
     pub async fn user_context(&self, user: &User) -> Result<crate::tap::UserContext> {
         let access = self.user_access(user).await?;
         Ok(context_from_permissions(user, access.permissions).with_roles(access.roles.to_vec()))
     }
 
-    /// The names of the roles an authenticated user holds: every role assigned
-    /// to them, plus the `authenticated user` role every signed-in user has.
+    /// The names of the network wide roles a user holds: every role assigned
+    /// to them network wide, plus the `authenticated user` role every
+    /// signed-in user has. Never a role assigned on one blog: its caller, the
+    /// per-user rate limit, reads network settings that name roles.
     ///
     /// Read from the same cache entry as the permissions, because its caller is
     /// the per-user rate limit, which runs on every authenticated request.
     pub async fn user_role_names(&self, user_id: Uuid) -> Result<Arc<Vec<String>>> {
         let anonymous = user_id == crate::models::user::ANONYMOUS_USER_ID;
-        Ok(self.access_for(user_id, anonymous).await?.roles)
+        Ok(self.access_for(user_id, anonymous).await?.network_roles)
     }
 
     /// Invalidate the cache for a specific user, here and on every other server.
@@ -284,7 +381,7 @@ pub fn context_from_permissions(
     // travels as itself, so `has_permission` keeps answering what the roles
     // grant while `can()` answers what the user may do.
     let permissions: Vec<String> = permissions.into_iter().collect();
-    let ctx = if user.is_admin {
+    let ctx = if user.is_admin || user.underlying_admin {
         UserContext::administrator(user.id, permissions)
     } else {
         UserContext::authenticated(user.id, permissions)
@@ -321,6 +418,8 @@ mod tests {
             consent_date: None,
             consent_version: None,
             data_retention_days: None,
+            credential_grant: None,
+            underlying_admin: false,
             pass_changed: None,
         }
     }

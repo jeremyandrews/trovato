@@ -384,6 +384,7 @@ mod tests {
                 item_background: false,
                 user_directory: false,
                 mail_users: false,
+                mail_addresses: false,
                 http_max_transfer: None,
                 public_functions: vec![],
             }),

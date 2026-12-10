@@ -32,6 +32,7 @@ set -euo pipefail
 
 PLUGINS=(
   trovato_blog
+  trovato_page_builder
   trovato_search
   test_e2e_caller
   test_e2e_callee
@@ -44,6 +45,8 @@ PLUGINS=(
   test_recovery_bystander
   test_queue_result
   test_queue_worker
+  test_queue_owner
+  test_queue_sender
   test_item_writer
   test_site_queries
   test_item_deny
@@ -75,7 +78,22 @@ PLUGINS=(
   test_timer
   trovato_groups
   trovato_mail_postmark
+  trovato_geo_nominatim
+  test_geo_caller
+  test_geo_provider
+  test_doc_convert
   test_mail_slot_faulty
+  trovato_categories
+  trovato_comments
+  trovato_config_translation
+  trovato_content_translation
+  trovato_image_styles
+  trovato_locale
+  trovato_media
+  trovato_oauth2
+  trovato_redirects
+  trovato_seo
+  trovato_webhooks
 )
 
 if [ "${1:-}" = "--list" ]; then

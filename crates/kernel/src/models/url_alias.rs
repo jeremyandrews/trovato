@@ -241,6 +241,52 @@ impl UrlAlias {
         Ok(found)
     }
 
+    /// The alias stored at exactly one of `candidates` on `stage_id`, in one
+    /// of `languages`, preferring `language`, then the most recent: what an
+    /// alias must be to win over a gather route with a parameter (B415a).
+    ///
+    /// Unlike [`Self::resolve_path`], an alias in a language not listed is
+    /// never returned, so it cannot stand in front of a listed one at the same
+    /// path, and no language but `language` is preferred over another listed
+    /// one. `exact` is always true; `own_alias` is as `resolve_path` reads it.
+    pub async fn resolve_exact_in(
+        pool: &PgPool,
+        candidates: &[&str],
+        stage_id: Uuid,
+        language: &str,
+        languages: &[&str],
+    ) -> Result<Option<AliasMatch>> {
+        let found = sqlx::query_as::<_, AliasMatch>(AssertSqlSafe(
+            r#"
+            SELECT a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed,
+                   TRUE AS exact,
+                   (SELECT o.alias FROM url_alias o
+                     WHERE o.source = a.source AND o.stage_id = a.stage_id AND o.language = $2 /*TENANT_O*/
+                     ORDER BY o.created DESC, o.id DESC LIMIT 1) AS own_alias
+            FROM url_alias a
+            WHERE a.alias = ANY($1) AND a.language = ANY($3) AND a.stage_id = $4 /*TENANT_A*/
+            ORDER BY (a.language = $2) DESC, a.created DESC, a.id DESC
+            LIMIT 1
+            "#
+            .replace(
+                "/*TENANT_A*/",
+                &crate::tenant_scope::sql_filter("a.tenant_id"),
+            )
+            .replace(
+                "/*TENANT_O*/",
+                &crate::tenant_scope::sql_filter("o.tenant_id"),
+            ),
+        ))
+        .bind(candidates)
+        .bind(language)
+        .bind(languages)
+        .bind(stage_id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to resolve a path to an exact alias")?;
+        Ok(found)
+    }
+
     /// Find all URL aliases for a given source path.
     pub async fn find_by_source(pool: &PgPool, source: &str) -> Result<Vec<Self>> {
         Self::find_by_source_with_context(pool, source, LIVE_STAGE_ID, "en").await

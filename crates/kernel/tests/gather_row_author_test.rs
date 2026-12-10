@@ -8,7 +8,7 @@
 //! explicit field list) always carry `author_id`, exactly as they always
 //! carried `id` for `resolve_row_urls` (`gather_row_url_test.rs`) — the whole
 //! result set is resolved in one query, never one per row, through the same
-//! cached lookup the item page and `/api/item` use.
+//! cached lookup the item page and `/api/v1/item` use.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
@@ -74,6 +74,7 @@ fn display() -> QueryDisplay {
         canonical_url: None,
         routes: Vec::new(),
         feed: None,
+        layout: Default::default(),
     }
 }
 

@@ -632,6 +632,7 @@ fn a_gather_filters_on_promote_and_sorts_sticky_first() {
             canonical_url: None,
             routes: Vec::new(),
             feed: None,
+            layout: Default::default(),
         };
         let ctx = QueryContext {
             current_user_id: None,

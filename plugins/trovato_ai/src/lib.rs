@@ -269,24 +269,15 @@ pub fn tap_item_presave(input_json: serde_json::Value) -> serde_json::Value {
             continue;
         }
 
-        let request = AiRequest {
-            operation: AiOperationType::Chat,
-            provider_id: None,
-            model: None,
-            messages: vec![
-                AiMessage::system(
-                    "You are a content enrichment assistant. Respond with only the \
-                     requested content — no explanations, no markdown formatting, \
-                     no quotes around the text.",
-                ),
-                AiMessage::user(&prompt),
-            ],
-            input: None,
-            options: AiRequestOptions {
-                max_tokens: Some(500),
-                ..AiRequestOptions::default()
-            },
-        };
+        let request = AiRequest::chat(vec![
+            AiMessage::system(
+                "You are a content enrichment assistant. Respond with only the \
+                 requested content — no explanations, no markdown formatting, \
+                 no quotes around the text.",
+            ),
+            AiMessage::user(&prompt),
+        ])
+        .with_options(AiRequestOptions::new().with_max_tokens(500));
 
         match host::ai_request(&request) {
             Ok(response) => {
@@ -308,6 +299,14 @@ pub fn tap_item_presave(input_json: serde_json::Value) -> serde_json::Value {
                         ),
                     );
                 }
+            }
+            Err(trovato_sdk::host_errors::ERR_AI_DISABLED) => {
+                host::log(
+                    "info",
+                    "trovato_ai",
+                    "Skipping field rules because AI is turned off.",
+                );
+                break;
             }
             Err(code) => {
                 host::log(

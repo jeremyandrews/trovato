@@ -136,7 +136,10 @@ shape was not run for it. What it costs to set up, at 1M items of the type:
 
 - `item.filter_values JSONB` holds, for each item, the bare values of its
   type's marked fields: text as a JSON string, a number as a JSON number
-  (`trovato_field_numeric`), a list as its array. It is small (a few hundred
+  (`trovato_field_numeric`), a list as its array, a `DateTime` as the text of its
+  UTC instant (`utc`, written in UTC with a `Z`, so it sorts in time order; kind
+  `instant`, indexed like a text field and compared by Gather as an instant).
+  It is small (a few hundred
   bytes), so it stays in the row, uncompressed.
 - The trigger `item_filter_values` (`BEFORE INSERT OR UPDATE OF type,
   fields`) recomputes it from `fields` on every write, whoever writes. The
@@ -216,11 +219,10 @@ shape was not run for it. What it costs to set up, at 1M items of the type:
 - Ties in a sort keep PostgreSQL's order, which can differ between the
   indexed and the unindexed plan (as it could before between any two plans):
   a listing that needs a stable order sorts by a second key.
-- The content type and gather registries are caches whose entries expire.
-  Gather loads a type's definition before it reads the type's field kinds,
-  and the reconcile reads both registries from the database. Before that,
-  a gather run after the type's entry expired read every field from
-  `fields` as text, and a reconcile then would have dropped every index.
+- Gather loads a type's definition before reading its field kinds because a
+  type written on another server may still be missing from the local registry.
+  Reconciliation reads both types and gathers from the database so it sees all
+  the definitions needed to decide which indexes to keep.
 - A server learns that another server built or dropped an index on its next
   reconcile (a field or gather save, a cron run); until then it keeps reading
   as it did. A field unmarked on another server is read from the copy until

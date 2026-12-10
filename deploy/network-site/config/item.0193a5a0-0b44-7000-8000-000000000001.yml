@@ -1,0 +1,42 @@
+# The hosted network's own front page, a Basic Page (`page`). Load it with
+#   trovato config import deploy/network-site/config
+# and edit it afterwards in the item editor, or edit this file first.
+#
+# Check before importing: hosting@trovato.site, in the "Request an invite"
+# link and the last paragraph, is the one value meant to be changed.
+#
+# Featured sites: a site is listed only when its owner has opted in. Replace
+# the "None yet" line with one line per site, each in the same markup:
+#   <li><a href="https://jibnotes.trovato.blog">Jib notes</a>: notes on sailing small boats.</li>
+#
+# "Request an invite" is the single place a later invite request form at
+# /invite, and after 1.0 signup, takes over: change only that link.
+#
+# The body is Full HTML because the list and the invite block carry ids,
+# which Filtered HTML removes.
+id: 0193a5a0-0b44-7000-8000-000000000001
+type: page
+title: Sites built with Trovato
+language: en
+status: 1
+promote: false
+sticky: false
+comment_mode: hidden
+created: 1796688000
+changed: 1796688000
+fields:
+  body:
+    format: full_html
+    value: |
+      <p>Websites hosted on the Trovato network, run from Italy. Each site here chose to be featured. The network is in early preview: a handful of sites, added by hand.</p>
+      <h2>Featured sites</h2>
+      <ul id="featured-sites">
+      <li>None yet: the first sites are moving in now.</li>
+      </ul>
+      <div id="get-a-site">
+      <h2>Want a site here?</h2>
+      <p>Signup is by invite only. Tell us about the site you have in mind and we will be in touch.</p>
+      <p><a href="mailto:hosting@trovato.site">Request an invite</a></p>
+      </div>
+      <p>Trovato is an open source content management system; learn more at <a href="https://trovato.rs">trovato.rs</a>.</p>
+      <p>Questions: write to <a href="mailto:hosting@trovato.site">hosting@trovato.site</a>.</p>

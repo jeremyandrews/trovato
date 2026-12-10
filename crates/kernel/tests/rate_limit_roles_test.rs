@@ -138,9 +138,9 @@ async fn user_with_roles(app: &TestApp, labels: &[&str]) -> (Uuid, String) {
     (user_id, cookies)
 }
 
-/// `GET /api/tokens` from `ip`, with whatever credential `auth` adds.
+/// `GET /api/v1/tokens` from `ip`, with whatever credential `auth` adds.
 async fn api_get(app: &TestApp, ip: &str, auth: Option<(&str, &str)>) -> StatusCode {
-    let mut request = Request::get("/api/tokens").header("x-forwarded-for", ip);
+    let mut request = Request::get("/api/v1/tokens").header("x-forwarded-for", ip);
     if let Some((name, value)) = auth {
         request = request.header(name, value);
     }
@@ -251,9 +251,14 @@ fn a_token_request_gets_its_users_role_count() {
     run_test(async {
         let app = app();
         let (user_id, _) = user_with_roles(app, &["token"]).await;
-        let (_, raw) = ApiToken::create(&app.db, user_id, "b69 rate limit", None)
-            .await
-            .expect("create token");
+        let (_, raw) = ApiToken::create(
+            &app.db,
+            user_id,
+            "b69 rate limit",
+            &trovato_kernel::auth_scope::TokenGrant::full(),
+        )
+        .await
+        .expect("create token");
         let bearer = format!("Bearer {raw}");
 
         let (answered, statuses) =

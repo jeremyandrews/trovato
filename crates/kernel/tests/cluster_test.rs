@@ -630,7 +630,7 @@ async fn create_item(c: &Cluster, on: On, title: &str) -> String {
 }
 
 async fn item_title(c: &Cluster, on: On, id: &str) -> String {
-    let item = c.admin.get(on, &format!("/api/item/{id}")).await;
+    let item = c.admin.get(on, &format!("/api/v1/item/{id}")).await;
     item.json()["title"]
         .as_str()
         .unwrap_or_default()
@@ -917,7 +917,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
         .send_json(
             On::A,
             Method::POST,
-            "/api/category",
+            "/api/v1/category",
             &json!({"id": "cluster", "label": "Cluster"}),
             &csrf,
         )
@@ -928,7 +928,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
         .send_json(
             On::A,
             Method::POST,
-            "/api/tag",
+            "/api/v1/tag",
             &json!({"category_id": "cluster", "label": format!("Old {tag}")}),
             &csrf,
         )
@@ -940,7 +940,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
         term.body
     );
     let term_id = term.json()["id"].as_str().unwrap().to_string();
-    let _ = c.admin.get(On::B, &format!("/api/tag/{term_id}")).await;
+    let _ = c.admin.get(On::B, &format!("/api/v1/tag/{term_id}")).await;
     let renamed = format!("New {tag}");
     let csrf = c.admin.csrf(On::A).await;
     let put = c
@@ -948,14 +948,14 @@ async fn s04_content_writes_on_a_are_current_on_b() {
         .send_json(
             On::A,
             Method::PUT,
-            &format!("/api/tag/{term_id}"),
+            &format!("/api/v1/tag/{term_id}"),
             &json!({"label": renamed}),
             &csrf,
         )
         .await;
     assert_eq!(put.status, StatusCode::OK, "rename term: {}", put.body);
     let current = eventually(CURRENT_WITHIN, || async {
-        let t = c.admin.get(On::B, &format!("/api/tag/{term_id}")).await;
+        let t = c.admin.get(On::B, &format!("/api/v1/tag/{term_id}")).await;
         t.status == StatusCode::OK && t.json()["label"] == json!(renamed)
     })
     .await;
@@ -995,7 +995,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
     // the edit is what is measured.
     let present = eventually(Duration::from_secs(90), || async {
         c.admin
-            .get(On::B, &format!("/api/query/{query}"))
+            .get(On::B, &format!("/api/v1/query/{query}"))
             .await
             .status
             == StatusCode::OK
@@ -1021,7 +1021,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
     assert!(saved.status.is_redirection(), "save gather: {}", saved.body);
     let current = eventually(CURRENT_WITHIN, || async {
         c.admin
-            .get(On::B, &format!("/api/query/{query}"))
+            .get(On::B, &format!("/api/v1/query/{query}"))
             .await
             .json()["label"]
             == json!(new_label)
@@ -1080,12 +1080,21 @@ async fn s05_cache_invalidated_on_a_misses_on_b() {
     let Some(c) = cluster().await else { return };
 
     async fn followups(c: &Cluster, on: On) -> Value {
-        let page = c.admin.get(on, "/search").await;
-        let open = r#"<script id="scolta-config" type="application/json">"#;
-        let start = page.body.find(open).expect("config block") + open.len();
-        let end = page.body[start..].find("</script>").unwrap();
-        let config: Value = serde_json::from_str(page.body[start..start + end].trim()).unwrap();
-        config["scoring"]["AI_MAX_FOLLOWUPS"].clone()
+        // The settings form shows the cached settings. The search page's own
+        // config block is Pagefind mode's (B284), which an administrator never
+        // gets.
+        let page = c.admin.get_html(on, "/admin/config/search").await;
+        // Any attribute order: find the input tag, then its value.
+        let tag = Regex::new(r#"<input[^>]*name="max_followups"[^>]*>"#).unwrap();
+        let tag = tag
+            .find(&page.body)
+            .unwrap_or_else(|| panic!("max_followups field: {}", page.body))
+            .as_str();
+        let re = Regex::new(r#"value="(\d+)(?:\.0+)?""#).unwrap();
+        let found = re.captures(tag).expect("max_followups value")[1]
+            .parse::<u64>()
+            .unwrap();
+        json!(found)
     }
 
     let before = followups(&c, On::B).await;
@@ -1448,6 +1457,10 @@ async fn s12_fresh_boot_runs_tap_install_once() {
                 &name,
                 "-e",
                 &format!("DATABASE_URL={url}"),
+                // A plugin without tap_install is logged at DEBUG, and the
+                // test counts one line per plugin.
+                "-e",
+                "RUST_LOG=info,tower_http=warn,sqlx=warn,trovato_kernel::state=debug",
                 "node-a",
             ])
         })
@@ -1481,9 +1494,10 @@ async fn s12_fresh_boot_runs_tap_install_once() {
         .await
         .unwrap_or(0);
 
-    let dispatch =
-        Regex::new(r"tap_install (?:dispatched|not implemented or failed)[^\n]*plugin\S*?=(\w+)")
-            .unwrap();
+    let dispatch = Regex::new(
+        r"(?:tap_install (?:dispatched|failed)|plugin does not export tap_install)[^\n]*plugin\S*?=(\w+)",
+    )
+    .unwrap();
     let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
     let read_logs = || {
         let mut logs = String::new();
@@ -1542,7 +1556,7 @@ async fn s13_plugin_disable_waits_for_restart() {
     let _serial = SERIAL.lock().await;
     let Some(c) = cluster().await else { return };
     ensure_enabled(&c, "trovato_categories").await;
-    let probe = "/api/categories";
+    let probe = "/api/v1/categories";
     for on in [On::A, On::B] {
         assert_eq!(c.admin.get(on, probe).await.status, StatusCode::OK);
     }
@@ -1587,4 +1601,70 @@ async fn s13_plugin_disable_waits_for_restart() {
     ]);
     restart_node(&c.url, "node-a", On::A).await;
     restart_node(&c.url, "node-b", On::B).await;
+}
+
+/// A database CLI switch on node A stops real chat requests served by node B.
+#[tokio::test]
+async fn emergency_ai_off_reaches_the_other_node() {
+    let _serial = SERIAL.lock().await;
+    let Some(c) = cluster().await else { return };
+    let _warm = c.admin.get(On::B, "/health").await;
+    let actor = format!("b409a_{}", unique());
+    let cli_user = format!("USER={actor}");
+    let previous: Option<Value> = sqlx::query_scalar(
+        "SELECT value FROM site_config WHERE key = 'ai_switch' AND tenant_id = $1",
+    )
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+    .fetch_optional(&c.db)
+    .await
+    .unwrap();
+    let start = std::time::Instant::now();
+    compose(&[
+        "exec",
+        "-T",
+        "-e",
+        &cli_user,
+        "node-a",
+        "./trovato",
+        "ai",
+        "off",
+        "--reason",
+        "cluster propagation test",
+    ]);
+    let refused = eventually(Duration::from_secs(5), || async {
+        let csrf = c.admin.csrf(On::B).await;
+        let reply = c
+            .admin
+            .send_json(
+                On::B,
+                Method::POST,
+                "/api/v1/chat",
+                &json!({"message":"hello"}),
+                &csrf,
+            )
+            .await;
+        reply.status == StatusCode::SERVICE_UNAVAILABLE
+            && reply.body.contains("AI is turned off on this site.")
+    })
+    .await;
+    let elapsed = start.elapsed();
+    sqlx::query("DELETE FROM system_log WHERE log_type='ai_switch' AND context->>'changed_by'=$1")
+        .bind(format!("CLI {actor}"))
+        .execute(&c.db)
+        .await
+        .unwrap();
+    if let Some(value) = previous {
+        trovato_kernel::models::SiteConfig::set(&c.db, "ai_switch", value)
+            .await
+            .unwrap();
+    } else {
+        trovato_kernel::models::SiteConfig::delete(&c.db, "ai_switch")
+            .await
+            .unwrap();
+    }
+    assert!(
+        refused && elapsed <= Duration::from_secs(5),
+        "node B refusal after {elapsed:?}"
+    );
+    println!("node B refused after {elapsed:?}");
 }

@@ -226,7 +226,7 @@ async fn post_comment_status(app: &TestApp, cookies: &str, item_id: Uuid) -> i64
 
     let response = app
         .request_with_cookies(
-            Request::post(format!("/api/item/{item_id}/comments"))
+            Request::post(format!("/api/v1/item/{item_id}/comments"))
                 .header("content-type", "application/json")
                 .header("X-CSRF-Token", &token)
                 .body(Body::from(

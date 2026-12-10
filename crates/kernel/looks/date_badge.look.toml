@@ -1,0 +1,3 @@
+# The `date_badge` look (docs/design/display.md, section 2).
+label = "Calendar badge"
+accepts = ["date"]

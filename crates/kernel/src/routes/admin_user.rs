@@ -638,7 +638,7 @@ async fn words(
 /// with no password at all (`--no-password`); `Some` is checked by
 /// [`validate_password`]. Messages that name a value are in `admin`'s admin
 /// language.
-pub(crate) async fn new_account_problems(
+pub async fn new_account_problems(
     state: &AppState,
     admin: Option<&crate::models::User>,
     name: &str,
@@ -707,11 +707,7 @@ pub(crate) async fn new_account_problems(
 ///
 /// Access rules warn here rather than refuse: an administrator may knowingly
 /// create an account the public registration form would turn away.
-pub(crate) async fn access_rule_warning(
-    state: &AppState,
-    name: &str,
-    mail: &str,
-) -> Option<String> {
+pub async fn access_rule_warning(state: &AppState, name: &str, mail: &str) -> Option<String> {
     let blocked = crate::services::access_rule::blocked_types(
         state.db(),
         Some(name.trim()),
@@ -830,7 +826,7 @@ async fn add_user_submit(
             membership_committed(&state, user.id, &changed).await;
             admin_form::submitted(&state, &current_user, &form_state, &posted).await;
             tracing::info!(name = %values.name, "user created");
-            if values.notify {
+            if values.notify && !state.account_mail_unavailable() {
                 // After the answer, as every kernel mail is: the request does
                 // not wait on the mail server.
                 // In the blog's front end theme, as before: a spawned task
@@ -1304,6 +1300,17 @@ fn user_delete_form(user_id: uuid::Uuid, cancel: String) -> crate::form::Form {
     crate::form::Form::new(USER_DELETE_FORM_ID)
         .action(format!("/admin/people/{user_id}/delete"))
         .element(
+            "release_anonymous",
+            FormElement::checkbox()
+                .title("Keep this person's posts and comments on the site, without their name")
+                .description(
+                    "Leave this unticked to delete them with the account. Content whose type \
+                     does not allow release is deleted either way.",
+                )
+                .default_value(false)
+                .weight(0),
+        )
+        .element(
             "op",
             FormElement::submit("Delete")
                 .attribute("class", "button--danger")
@@ -1346,6 +1353,10 @@ async fn delete_user_form(
     let Ok(counts) = crate::services::user_erasure::preview(state.db(), user_id).await else {
         return render_server_error("Could not count the content affected by deletion.");
     };
+    let Ok(release) = state.users().release_preview(user_id).await else {
+        return render_server_error("Could not count the content that could be released.");
+    };
+    context.insert("release", &release);
     context.insert("impact", &counts);
     context.insert("account", &serde_json::json!({ "name": target_user.name }));
     context.insert("form", &form_html);
@@ -1400,11 +1411,18 @@ async fn delete_user(
     let user_ctx = admin_user_context(&state, &current_user).await;
     // Every session of the deleted account ends inside `delete`, as it does
     // for a self-service deletion (`routes::user_delete`).
-    match state
-        .users()
-        .delete(user_id, &user_ctx, state.session_registry())
-        .await
-    {
+    let deleted = if posted.get("release_anonymous").is_some() {
+        state
+            .users()
+            .delete_releasing(user_id, &user_ctx, state.session_registry())
+            .await
+    } else {
+        state
+            .users()
+            .delete(user_id, &user_ctx, state.session_registry())
+            .await
+    };
+    match deleted {
         Ok(true) => {
             admin_form::submitted(&state, &current_user, &form_state, &posted).await;
             tracing::info!(user_id = %user_id, "user deleted");
@@ -1716,6 +1734,7 @@ pub async fn cancel_account(
                     acting,
                     state.session_registry(),
                     method == CancelMethod::Reassign,
+                    false,
                 )
                 .await?;
         }

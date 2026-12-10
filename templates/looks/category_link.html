@@ -1,0 +1,2 @@
+{#- `category_link` look (docs/design/display.md, section 2): the term's label linked to its page. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}{% if value.href %}<a href="{{ value.href }}" rel="tag">{{ value.text }}</a>{% else %}{{ value.text }}{% endif %}{%- endfor -%}

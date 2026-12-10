@@ -44,9 +44,9 @@ static HSTS: HeaderValue = HeaderValue::from_static("max-age=31536000; includeSu
 static DEFAULT_CSP: HeaderValue = HeaderValue::from_static(
     "default-src 'self'; \
      script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; \
-     style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
+     style-src 'self' 'unsafe-inline'; \
      img-src 'self' data:; \
-     font-src 'self' https://fonts.gstatic.com; \
+     font-src 'self'; \
      connect-src 'self'; \
      frame-ancestors 'none'",
 );
@@ -198,6 +198,28 @@ pub(crate) fn apply(headers: &mut HeaderMap, security: &SecurityHeaders, is_http
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stock_theme_fetches_its_fonts_from_the_site_itself() {
+        let csp = DEFAULT_CSP.to_str().unwrap();
+        assert!(!csp.contains("fonts."), "{csp}");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let sheet = std::fs::read_to_string(root.join("static/css/theme.css")).unwrap();
+        assert!(
+            !sheet.contains("@import")
+                && !sheet.contains("url(http")
+                && !sheet.contains("url('http")
+        );
+        let fonts: Vec<&str> = sheet
+            .split("url('/static/fonts/")
+            .skip(1)
+            .map(|rest| rest.split('\'').next().unwrap())
+            .collect();
+        assert_eq!(fonts.len(), 13, "one file per family and script");
+        for font in fonts {
+            assert!(root.join("static/fonts").join(font).is_file(), "{font}");
+        }
+    }
 
     #[test]
     fn nosniff_header_value() {

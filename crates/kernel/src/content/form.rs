@@ -94,9 +94,13 @@ pub struct FormBuilder {
     /// missing checkbox reads as "unpublished" on submit, so the honest default
     /// is to omit it and let the submission say nothing about status.
     publish_allowed: bool,
+    layout_allowed: bool,
     /// The field kinds the loaded plugins declare: what a plugin kind's
     /// parts are. Empty unless the route says (`with_field_kinds`).
     field_kinds: crate::content::field_kinds::FieldKinds,
+    /// What the person the form is for may upload, shown on a file field
+    /// (`with_upload_limit`). `None` shows no size.
+    upload_limit: Option<crate::file::UploadLimitSummary>,
 }
 
 /// Weight of the title element: first.
@@ -121,8 +125,18 @@ impl FormBuilder {
             owner_hint: "Choose the owner first".to_string(),
             field_modes: std::collections::HashMap::new(),
             publish_allowed: false,
+            layout_allowed: false,
             field_kinds: Default::default(),
+            upload_limit: None,
         }
+    }
+
+    /// Tell a file field what the person the form is for may upload, so it
+    /// shows the limit the server enforces for them and a script can check a
+    /// chosen file against it.
+    pub fn with_upload_limit(mut self, limit: crate::file::UploadLimitSummary) -> Self {
+        self.upload_limit = Some(limit);
+        self
     }
 
     /// Give the builder the field kinds the loaded plugins declare, so a
@@ -145,6 +159,12 @@ impl FormBuilder {
     /// status rather than saying "unpublished".
     pub fn with_publish_allowed(mut self, allowed: bool) -> Self {
         self.publish_allowed = allowed;
+        self
+    }
+
+    /// Configure access to the page builder from the loaded viewer.
+    pub fn with_layout_access(mut self, user: &crate::tap::UserContext) -> Self {
+        self.layout_allowed = super::page_builder::may_edit_layout(user);
         self
     }
 
@@ -352,6 +372,9 @@ impl FormBuilder {
             let mut elements = vec![(name.clone(), widget)];
             if matches!(field.field_type, FieldType::TextLong) {
                 elements.push((format!("{name}_format"), self.format_select(value, mode)));
+            }
+            if matches!(field.field_type, FieldType::DateTime) {
+                elements.push((format!("{name}_zone"), self.zone_select(field, value, mode)));
             }
             if matches!(field.field_type, FieldType::Link) {
                 let mut title = FormElement::textfield()
@@ -584,6 +607,32 @@ impl FormBuilder {
             .collect()
     }
 
+    /// The time zone select beside a `DateTime` field's picker: every IANA
+    /// zone grouped by region, on the stored zone, else the field's default
+    /// zone, else UTC.
+    fn zone_select(
+        &self,
+        field: &FieldDefinition,
+        value: Option<&serde_json::Value>,
+        mode: FieldMode,
+    ) -> FormElement {
+        let zone = field_value::form_datetime_zone(value)
+            .unwrap_or_else(|| crate::content::datetime::default_zone(&field.settings));
+        let groups = crate::content::datetime::zone_option_groups();
+        let mut select = FormElement::select(Vec::new())
+            .title(format!("{} time zone", field.label))
+            .option_groups(groups)
+            .data_options()
+            .default_value(zone);
+        if field.required {
+            select = select.required();
+        }
+        if mode == FieldMode::ReadOnly {
+            select = select.disabled();
+        }
+        select
+    }
+
     /// The single value widget for `field`.
     ///
     /// `mode` is never [`FieldMode::Hidden`] here — the callers skip those
@@ -615,6 +664,15 @@ impl FormBuilder {
                 FormElement::checkbox().default_value(field_value::form_checked(value))
             }
             FieldType::Date => FormElement::input("date").default_value(text),
+            FieldType::DateTime => {
+                // A stored time with seconds needs a one second step, or the
+                // browser refuses the value it was given when it is saved again.
+                let mut e = FormElement::input("datetime-local");
+                if text.len() > 16 {
+                    e = e.attribute("step", "1");
+                }
+                e.default_value(text)
+            }
             FieldType::Email => FormElement::input("email").default_value(text),
             // Not `type="url"`: that input type refuses a local path like
             // `/item/<uuid>`, which a Link must accept.
@@ -691,8 +749,23 @@ impl FormBuilder {
                     .attribute("data-placeholder", self.default_placeholder.clone())
                     .default_value(text)
             }
-            FieldType::File => FormElement::widget("file").default_value(text),
+            FieldType::File => {
+                let mut element = FormElement::widget("file").default_value(text);
+                if let Some(limit) = &self.upload_limit {
+                    element = element
+                        .attribute("data-max-size", limit.max)
+                        .attribute("data-max-size-text", limit.max_text())
+                        .attribute("data-max-size-by-mime", limit.by_mime_json());
+                }
+                element
+            }
             FieldType::Blocks => FormElement::widget("blocks").default_value(text),
+            FieldType::PageBuilder if !self.layout_allowed || mode == FieldMode::ReadOnly => {
+                FormElement::textarea(4)
+                    .default_value(text)
+                    .disabled()
+                    .description("You do not have permission to edit this layout.")
+            }
             FieldType::PageBuilder => FormElement::widget("page_builder").default_value(text),
             FieldType::Compound {
                 allowed_types,

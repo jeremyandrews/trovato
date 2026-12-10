@@ -301,7 +301,7 @@ fn execute_api_refuses_without_the_permission_and_serves_the_holder() {
         let app = shared_app().await;
         common::hold_until_cleanup(MENUS.read().await);
         let fx = protected_gather(app, "execute").await;
-        let path = format!("/api/query/{}/execute", fx.query.query_id);
+        let path = format!("/api/v1/query/{}/execute", fx.query.query_id);
 
         let (status, _, body) = get(app, &path, "").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous: {body}");
@@ -326,7 +326,7 @@ fn query_definition_api_refuses_without_the_permission() {
         let app = shared_app().await;
         common::hold_until_cleanup(MENUS.read().await);
         let fx = protected_gather(app, "definition").await;
-        let path = format!("/api/query/{}", fx.query.query_id);
+        let path = format!("/api/v1/query/{}", fx.query.query_id);
 
         let (status, _, body) = get(app, &path, "").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous: {body}");
@@ -348,12 +348,12 @@ fn query_listing_omits_a_gather_the_viewer_may_not_run() {
         let fx = protected_gather(app, "listing").await;
         let id = format!("\"{}\"", fx.query.query_id);
 
-        let (status, _, body) = get(app, "/api/queries", "").await;
+        let (status, _, body) = get(app, "/api/v1/queries", "").await;
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains(&id), "anonymous listing names it: {body}");
 
         let (_, cookies) = user_holding(app, "gperm-list", &[PERMISSION]).await;
-        let (status, _, body) = get(app, "/api/queries", &cookies).await;
+        let (status, _, body) = get(app, "/api/v1/queries", &cookies).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(&id), "the holder's listing names it");
     });

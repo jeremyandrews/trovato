@@ -77,6 +77,9 @@ pub async fn track_session(
     let response = next.run(req).await;
 
     // Anonymous traffic is the overwhelming majority and touches nothing here.
+    // Identity alone is correct (B419c): this indexes a browser session by its
+    // user and decides no access. A token request has no cookie session, so it
+    // never reaches here with an ephemeral one.
     let Some(user_id) = session.get::<Uuid>(SESSION_USER_ID).await.ok().flatten() else {
         return response;
     };

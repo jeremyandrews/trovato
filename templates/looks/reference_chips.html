@@ -1,0 +1,2 @@
+{#- `reference_chips` look (docs/design/display.md, section 2): each viewable referenced item as a chip. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}{% if display.settings.link and value.href %}<a class="chip" href="{{ value.href }}">{{ value.text }}</a>{% else %}<span class="chip">{{ value.text }}</span>{% endif %}{%- endfor -%}

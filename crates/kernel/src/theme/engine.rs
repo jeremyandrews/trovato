@@ -396,7 +396,7 @@ pub fn render_markdown(text: &str, min_heading: usize) -> String {
 /// Covers 14 languages with genitive forms where applicable (e.g.,
 /// Polish uses genitive case for month names in dates: "marca" not "marzec").
 /// Unknown locales fall back to English.
-fn localized_month_name(month: u32, locale: &str) -> &'static str {
+pub(crate) fn localized_month_name(month: u32, locale: &str) -> &'static str {
     let primary = locale.split('-').next().unwrap_or(locale);
     let idx = month.saturating_sub(1).min(11) as usize;
     static EN: [&str; 12] = [
@@ -576,7 +576,7 @@ fn localized_month_name(month: u32, locale: &str) -> &'static str {
 /// - German:  "30. März 2026"
 /// - Japanese: "2026年3月30日"
 /// - Arabic:  "30 مارس 2026"
-fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> String {
+pub(crate) fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> String {
     let primary = locale.split('-').next().unwrap_or(locale);
     let day = dt.format("%-d").to_string();
     let month_num = dt.format("%-m").to_string();
@@ -596,7 +596,7 @@ fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> St
 }
 /// `date` (already localized) with the time of day: `{date}, {time}` in
 /// most languages, the 24 hour clock everywhere but English.
-fn format_date_time_localized(
+pub(crate) fn format_date_time_localized(
     date: &str,
     dt: &chrono::DateTime<chrono::Utc>,
     locale: &str,
@@ -762,6 +762,90 @@ fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
     }
 }
 
+/// Each loaded theme's own sheets along its `base` chain
+/// ([`chain_stylesheets`]), by machine name: the themes a render can be drawn
+/// by besides stock. Filled as [`ThemeEngine::with_themes`] loads them.
+type ChainTable = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
+
+/// The URL of `tenant`'s compiled sheet, `/_theme/{sha256}.css` (themes
+/// part (c)), read from the theme map.
+fn blog_sheet_url(map: &SharedMap, tenant: uuid::Uuid) -> String {
+    let sha256 = read_map(map).blog(tenant).sheet.sha256.clone();
+    format!("/_theme/{sha256}.css")
+}
+
+/// The stylesheets a page drawn in a render scope links before its page
+/// builder sheets, by part, in the order they are linked: see
+/// [`site_stylesheets`].
+#[derive(Debug, Clone, serde::Serialize)]
+struct SiteSheets {
+    /// The shared component sheet, `base.css`.
+    base: String,
+    /// The stock look, `theme.css`, when the stock theme draws the page.
+    theme_css: Option<String>,
+    /// Otherwise each theme's own sheet along its `base` chain, the farthest
+    /// base first.
+    chain: Vec<String>,
+    /// The blog's compiled sheet, outside `/admin`.
+    blog: Option<String>,
+}
+
+impl SiteSheets {
+    /// Every sheet, in the order `base.html` links them.
+    fn into_list(self) -> Vec<String> {
+        let mut out = vec![self.base];
+        out.extend(self.theme_css);
+        out.extend(self.chain);
+        out.extend(self.blog);
+        out
+    }
+}
+
+/// The stylesheets a page drawn in `scope` links before its page builder
+/// sheets: the shared `base.css`; the stock look `theme.css` when the stock
+/// theme draws it, otherwise each theme's own sheet along its `base` chain;
+/// then the blog's compiled sheet, outside `/admin`.
+///
+/// `base.html` links exactly these (`site_stylesheets()`, by part), and the
+/// page builder canvas links them for the blog's front end
+/// (`canvas_stylesheets()`, as one list), so the canvas is styled as the
+/// page is.
+fn site_stylesheets(
+    map: &SharedMap,
+    chains: &ChainTable,
+    scope: Option<RenderScope>,
+) -> SiteSheets {
+    let version = crate::update_status::running_version();
+    let theme = match scope {
+        None => super::registry::STOCK.to_string(),
+        Some(scope) if scope.admin => read_map(map).admin.clone(),
+        Some(scope) => read_map(map).blog(scope.tenant).theme.clone(),
+    };
+    let chain = match chains.read() {
+        Ok(table) => table.get(&theme).cloned(),
+        Err(poisoned) => poisoned.into_inner().get(&theme).cloned(),
+    };
+    let (theme_css, chain) = match chain {
+        // A theme that is loaded draws the page with its own sheets.
+        Some(chain) => (None, chain),
+        // The stock theme, and the stock set drawing for a theme that is
+        // not loaded ([`ThemeEngine::tera`]).
+        None => (
+            Some(format!("/static/css/theme.css?v={version}")),
+            Vec::new(),
+        ),
+    };
+    let blog = scope
+        .filter(|scope| !scope.admin)
+        .map(|scope| blog_sheet_url(map, scope.tenant));
+    SiteSheets {
+        base: format!("/static/css/base.css?v={version}"),
+        theme_css,
+        chain,
+        blog,
+    }
+}
+
 /// A theme's static files, each relative path with the content hash of the
 /// file served under it: the theme's own `static/` over its bases', the
 /// precedence `/static/themes/<machine name>/` serves with. Computed once,
@@ -835,6 +919,9 @@ pub struct ThemeEngine {
     /// Shared with each template set's `blog_stylesheet()` function, which
     /// links the request's blog's sheet.
     map: SharedMap,
+    /// Each loaded theme's chain sheets, shared with each template set's
+    /// `site_stylesheets()` and `canvas_stylesheets()` functions.
+    chains: ChainTable,
     /// The compiled per blog stylesheets served at `/_theme/{sha256}.css`
     /// (themes part (c)).
     sheets: super::sheet::SheetCache,
@@ -955,12 +1042,15 @@ impl ThemeEngine {
     ) -> Result<Self> {
         let mut tera = Self::build_tera(template_dirs, locale)?;
         let map = SharedMap::default();
+        let chains = ChainTable::default();
         Self::register_blog_stylesheet(&mut tera, map.clone());
+        Self::register_site_stylesheets(&mut tera, map.clone(), chains.clone());
         Ok(Self {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
             map,
+            chains,
             sheets: Default::default(),
             repairs: Default::default(),
             defaults: Self::stock_defaults(),
@@ -1024,6 +1114,7 @@ impl ThemeEngine {
             themes: Vec::new(),
             refused: Vec::new(),
             map: SharedMap::default(),
+            chains: ChainTable::default(),
             sheets: Default::default(),
             repairs: Default::default(),
             defaults: Self::stock_defaults(),
@@ -1055,13 +1146,39 @@ impl ThemeEngine {
             "blog_stylesheet",
             move |_: &std::collections::HashMap<String, tera::Value>| {
                 let url = match current_render_scope() {
-                    Some(scope) if !scope.admin => {
-                        let sha256 = read_map(&map).blog(scope.tenant).sheet.sha256.clone();
-                        format!("/_theme/{sha256}.css")
-                    }
+                    Some(scope) if !scope.admin => blog_sheet_url(&map, scope.tenant),
                     _ => String::new(),
                 };
                 Ok(tera::Value::String(url))
+            },
+        );
+    }
+
+    /// Register `site_stylesheets()` and `canvas_stylesheets()` on `tera`.
+    ///
+    /// `site_stylesheets()`: the sheets `base.html` links for the current
+    /// render, by part (`base`, `theme_css`, `chain`, `blog`:
+    /// [`site_stylesheets`]). `canvas_stylesheets()`: the sheets the
+    /// page builder canvas links, those a front end page of the current
+    /// render's blog links before its components' own, the standard
+    /// components' sheet last, whatever page (an `/admin` form) renders it.
+    fn register_site_stylesheets(tera: &mut Tera, map: SharedMap, chains: ChainTable) {
+        let (site_map, site_chains) = (map.clone(), chains.clone());
+        tera.register_function(
+            "site_stylesheets",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                let sheets = site_stylesheets(&site_map, &site_chains, current_render_scope());
+                serde_json::to_value(sheets).map_err(|e| tera::Error::msg(e.to_string()))
+            },
+        );
+        tera.register_function(
+            "canvas_stylesheets",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                let mut sheets = site_stylesheets(&map, &chains, current_blog_scope()).into_list();
+                sheets.push(crate::content::page_builder::STANDARD_STYLESHEET.to_string());
+                Ok(tera::Value::Array(
+                    sheets.into_iter().map(tera::Value::String).collect(),
+                ))
             },
         );
     }
@@ -1434,6 +1551,18 @@ impl ThemeEngine {
             .unwrap_or(&self.tera)
     }
 
+    /// The breakpoints, gap scale and colour tokens of the theme this request
+    /// renders with: what display settings are read against
+    /// (`theme::tokens`). The stock tokens for the stock theme.
+    pub fn current_tokens(&self) -> super::tokens::ThemeTokens {
+        let name = self.current_theme_name();
+        self.themes
+            .iter()
+            .find(|(info, _)| info.machine_name == name)
+            .map(|(info, _)| info.schema.tokens.clone())
+            .unwrap_or_default()
+    }
+
     /// The stock theme's Tera instance, whatever theme is active.
     pub fn stock_tera(&self) -> &Tera {
         &self.tera
@@ -1657,6 +1786,19 @@ impl ThemeEngine {
                     Self::register_theme_name(&mut tera, &info.machine_name);
                     Self::register_theme_assets(&mut tera, Some(&info));
                     Self::register_blog_stylesheet(&mut tera, self.map.clone());
+                    Self::register_site_stylesheets(
+                        &mut tera,
+                        self.map.clone(),
+                        self.chains.clone(),
+                    );
+                    match self.chains.write() {
+                        Ok(mut table) => {
+                            table.insert(info.machine_name.clone(), chain_stylesheets(&info))
+                        }
+                        Err(poisoned) => poisoned
+                            .into_inner()
+                            .insert(info.machine_name.clone(), chain_stylesheets(&info)),
+                    };
                     self.defaults.insert(
                         info.machine_name.clone(),
                         Arc::new(info.schema.defaults.clone()),
@@ -1704,6 +1846,13 @@ impl ThemeEngine {
     /// Get a mutable reference to Tera (for adding templates at runtime).
     pub fn tera_mut(&mut self) -> &mut Tera {
         &mut self.tera
+    }
+
+    /// Whether the active templates hold `name` (a theme's or the stock
+    /// one), looked up directly: no suggestion cache, so a template that is
+    /// usually absent costs no cache miss.
+    pub fn has_template(&self, name: &str) -> bool {
+        self.tera().get_template(name).is_ok()
     }
 
     /// Resolve the best template from a list of suggestions.
@@ -2185,6 +2334,9 @@ impl ThemeEngine {
     /// resolved to for this viewer (empty if it has none; see
     /// `routes::helpers::render_page_builder_field`).
     ///
+    /// A component that cannot be drawn hides only itself; `may_edit` (the
+    /// viewer may compose layouts) shows a placeholder naming it instead.
+    ///
     /// Call this from route handlers before passing content to Tera context.
     /// The rendered HTML string can then be output with `| safe` in templates,
     /// and the stylesheets linked in the page head.
@@ -2192,6 +2344,7 @@ impl ThemeEngine {
         &self,
         page_json: &serde_json::Value,
         references: &crate::content::page_builder::ResolvedReferences,
+        may_edit: bool,
     ) -> Result<crate::content::page_builder::RenderedPage> {
         let page: crate::content::page_builder::PuckPage =
             serde_json::from_value(page_json.clone())
@@ -2201,6 +2354,28 @@ impl ThemeEngine {
             self.tera(),
             &self.components,
             references,
+            may_edit,
+        )
+    }
+
+    /// [`Self::render_page_builder_content`] for the editor's canvas: the
+    /// top level components' zones drawn as empty slots
+    /// (`content::page_builder::render_puck_preview`).
+    pub fn render_page_builder_preview(
+        &self,
+        page_json: &serde_json::Value,
+        references: &crate::content::page_builder::ResolvedReferences,
+        may_edit: bool,
+    ) -> Result<crate::content::page_builder::RenderedPage> {
+        let page: crate::content::page_builder::PuckPage =
+            serde_json::from_value(page_json.clone())
+                .context("failed to parse page builder JSON")?;
+        crate::content::page_builder::render_puck_preview(
+            &page,
+            self.tera(),
+            &self.components,
+            references,
+            may_edit,
         )
     }
 

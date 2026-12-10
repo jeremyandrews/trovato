@@ -6,10 +6,13 @@
 //! lists it in `/api/v1/openapi.json`, so the document is generated from the
 //! router rather than kept beside it.
 //!
-//! A route that was served before the prefix existed keeps its old
-//! unversioned path, `/api/...`, as an alias ([`Doc::alias`]): the same
-//! handler, answered with a `Deprecation` header and marked deprecated in the
-//! document. The aliases are removed at 2.0.
+//! A route declared with [`ApiRoutes::tool`] is an adapter: it names a tool of
+//! the registry, maps the path, the query and the body onto the tool's input
+//! and calls [`crate::tools::invoke`] with the `api` channel. It holds no
+//! access check, validation or write. The router guard
+//! (`tests/tools_surface_guard_test.rs`) fails on a route under `/api/` that is
+//! neither an adapter nor listed in [`crate::tools::surface_allowlist`]. The
+//! unversioned `/api/...` aliases are gone.
 //!
 //! Plugin routes (`api` menu entries) are not declared here and keep their
 //! paths; [`super::route_metadata`] lists them beside these.
@@ -31,8 +34,46 @@ use crate::state::AppState;
 /// The prefix every kernel JSON endpoint is served under.
 pub const PREFIX: &str = "/api/v1";
 
-/// The unversioned prefix the deprecated aliases keep.
-pub const LEGACY_PREFIX: &str = "/api";
+/// How an adapter maps a request onto a tool's input.
+///
+/// The body (a JSON object, when there is one) is the base; `path` copies a
+/// path parameter into an input field, `query` copies a query parameter, and
+/// `preview` names a boolean body field that asks for a description instead of
+/// the call (`Mode::Describe`).
+#[derive(Debug, Clone, Copy)]
+pub struct ToolBinding {
+    /// The registered tool the route calls.
+    pub tool: &'static str,
+    /// `(path parameter, input field)`.
+    pub path: &'static [(&'static str, &'static str)],
+    /// `(query parameter, input field, kind)`.
+    pub query: &'static [(&'static str, &'static str, QueryKind)],
+    /// A body field that, when true, describes instead of executing.
+    pub preview: Option<&'static str>,
+}
+
+/// How a query parameter becomes a JSON value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryKind {
+    /// A string.
+    Text,
+    /// `true` or `1`.
+    Flag,
+    /// Repeatable: an array of strings.
+    List,
+}
+
+impl ToolBinding {
+    /// A binding for `tool` with no mapping beyond the body.
+    pub const fn new(tool: &'static str) -> Self {
+        Self {
+            tool,
+            path: &[],
+            query: &[],
+            preview: None,
+        }
+    }
+}
 
 /// The OpenAPI description of one route, declared beside it.
 #[derive(Debug, Clone)]
@@ -41,7 +82,6 @@ pub struct Doc {
     description: Option<String>,
     query: Vec<ParamMeta>,
     response_type: &'static str,
-    alias: bool,
 }
 
 /// Start the description of a route with its one-line summary.
@@ -51,7 +91,6 @@ pub fn doc(summary: &str) -> Doc {
         description: None,
         query: Vec::new(),
         response_type: "application/json",
-        alias: false,
     }
 }
 
@@ -91,13 +130,6 @@ impl Doc {
         self.response_type = "text/event-stream";
         self
     }
-
-    /// Keep the route's pre-`/api/v1` path, `/api` + its path, as a
-    /// deprecated alias.
-    pub fn alias(mut self) -> Self {
-        self.alias = true;
-        self
-    }
 }
 
 fn param(name: &str, location: &str, required: bool, description: &str) -> ParamMeta {
@@ -115,9 +147,7 @@ pub struct ApiRoutes {
     tag: &'static str,
     plugin: Option<&'static str>,
     v1: Router<AppState>,
-    legacy: Router<AppState>,
     docs: Vec<RouteMetadata>,
-    has_legacy: bool,
     children: Vec<ApiRoutes>,
 }
 
@@ -128,9 +158,7 @@ impl ApiRoutes {
             tag,
             plugin: None,
             v1: Router::new(),
-            legacy: Router::new(),
             docs: Vec::new(),
-            has_legacy: false,
             children: Vec::new(),
         }
     }
@@ -176,11 +204,54 @@ impl ApiRoutes {
     /// `route` answers; the served-paths test requests every listed path with
     /// its listed method.
     pub fn route(
+        self,
+        method: Method,
+        path: &str,
+        route: MethodRouter<AppState>,
+        doc: Doc,
+    ) -> Self {
+        self.declare(method, path, route, doc, None)
+    }
+
+    /// A route that is an adapter over the tool `binding` names: the only
+    /// kind of kernel JSON route besides the allowlisted surfaces.
+    ///
+    /// # Panics
+    ///
+    /// At startup, when `method` is one Axum cannot route, or when the
+    /// binding and the documentation name different query parameters.
+    #[allow(clippy::expect_used)] // a startup declaration, documented under Panics
+    pub fn tool(self, method: Method, path: &str, binding: ToolBinding, doc: Doc) -> Self {
+        let tool = binding.tool;
+        // The two declarations of a query parameter (the binding and the
+        // documentation) must name the same parameters.
+        let bound: Vec<&str> = binding.query.iter().map(|(p, _, _)| *p).collect();
+        let documented: Vec<&str> = doc.query.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            bound, documented,
+            "the query parameters of `{tool}` are bound and documented differently"
+        );
+        let path_fields: Vec<String> = binding.path.iter().map(|(_, f)| (*f).to_string()).collect();
+        let preview = binding.preview.map(str::to_string);
+
+        let filter = MethodFilter::try_from(method.clone())
+            .expect("an adapter answers a method Axum can route");
+        let route = super::api_tools::adapter(filter, binding);
+        let mut this = self.declare(method, path, route, doc, Some(tool));
+        if let Some(last) = this.docs.last_mut() {
+            last.path_fields = path_fields;
+            last.preview = preview;
+        }
+        this
+    }
+
+    fn declare(
         mut self,
         method: Method,
         path: &str,
         route: MethodRouter<AppState>,
         doc: Doc,
+        tool: Option<&'static str>,
     ) -> Self {
         assert!(
             path.starts_with('/') && !path.starts_with(PREFIX),
@@ -193,24 +264,6 @@ impl ApiRoutes {
             .collect();
         let parameters: Vec<ParamMeta> = path_params.into_iter().chain(doc.query).collect();
         let versioned = format!("{PREFIX}{path}");
-
-        if doc.alias {
-            let legacy = format!("{LEGACY_PREFIX}{path}");
-            self.legacy = self.legacy.route(&legacy, route.clone());
-            self.has_legacy = true;
-            self.docs.push(RouteMetadata {
-                method: method.to_string(),
-                path: legacy,
-                summary: doc.summary.clone(),
-                parameters: parameters.clone(),
-                response_type: doc.response_type.to_string(),
-                tags: vec![self.tag.to_string()],
-                deprecated: true,
-                description: Some(format!(
-                    "Deprecated alias of `{versioned}`, removed in 2.0."
-                )),
-            });
-        }
         self.v1 = self.v1.route(path, route);
         self.docs.push(RouteMetadata {
             method: method.to_string(),
@@ -221,6 +274,9 @@ impl ApiRoutes {
             tags: vec![self.tag.to_string()],
             deprecated: false,
             description: doc.description,
+            tool: tool.map(str::to_string),
+            path_fields: vec![],
+            preview: None,
         });
         self
     }
@@ -246,7 +302,7 @@ impl ApiRoutes {
         self
     }
 
-    /// The routes' OpenAPI descriptions: each versioned path and any alias.
+    /// The routes' OpenAPI descriptions: each versioned path.
     pub fn docs(&self) -> Vec<RouteMetadata> {
         let mut docs = self.docs.clone();
         for child in &self.children {
@@ -255,21 +311,15 @@ impl ApiRoutes {
         docs
     }
 
-    /// The router: every route under [`PREFIX`] with the version header, and
-    /// the aliases at their old paths with the `Deprecation` header too, each
-    /// behind its set's plugin gate.
+    /// The router: every route under [`PREFIX`] with the version header,
+    /// each behind its set's plugin gate.
     pub fn into_router(self, state: &AppState) -> Router<AppState> {
-        let (v1, legacy) = self.routers(state);
-        let mut router =
-            Router::new().nest(PREFIX, v1.layer(axum::middleware::from_fn(api_version)));
-        if let Some(legacy) = legacy {
-            router = router.merge(legacy.layer(axum::middleware::from_fn(deprecated_alias)));
-        }
-        router
+        let v1 = self.routers(state);
+        Router::new().nest(PREFIX, v1.layer(axum::middleware::from_fn(api_version)))
     }
 
-    /// The versioned routes (relative to [`PREFIX`]) and the aliases, gated.
-    fn routers(self, state: &AppState) -> (Router<AppState>, Option<Router<AppState>>) {
+    /// The versioned routes (relative to [`PREFIX`]), gated.
+    fn routers(self, state: &AppState) -> Router<AppState> {
         let plugin = self.plugin;
         let gate = |router: Router<AppState>| match plugin {
             Some(plugin) => router.route_layer(axum::middleware::from_fn_with_state(
@@ -283,16 +333,10 @@ impl ApiRoutes {
         } else {
             gate(self.v1)
         };
-        let mut legacy = self.has_legacy.then(|| gate(self.legacy));
         for child in self.children {
-            let (child_v1, child_legacy) = child.routers(state);
-            v1 = v1.merge(child_v1);
-            legacy = match (legacy, child_legacy) {
-                (Some(a), Some(b)) => Some(a.merge(b)),
-                (a, b) => a.or(b),
-            };
+            v1 = v1.merge(child.routers(state));
         }
-        (v1, legacy)
+        v1
     }
 }
 
@@ -319,15 +363,5 @@ async fn api_version(request: Request<Body>, next: Next) -> Response {
     response
         .headers_mut()
         .insert("x-api-version", HeaderValue::from_static("1"));
-    response
-}
-
-/// Mark an alias's answer deprecated (RFC 9745), and with the version it
-/// answers as.
-async fn deprecated_alias(request: Request<Body>, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    let headers = response.headers_mut();
-    headers.insert("x-api-version", HeaderValue::from_static("1"));
-    headers.insert("deprecation", HeaderValue::from_static("true"));
     response
 }

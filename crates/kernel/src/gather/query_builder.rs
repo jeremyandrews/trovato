@@ -39,6 +39,13 @@ struct ItemTable;
 /// GIN even where a B-tree walk in date order is twenty times faster.
 pub(crate) const CONTAINMENT_MIN_EQUALITIES: usize = 3;
 
+/// The deepest window (`offset + limit`) a keyed page reads: each key's probe
+/// returns that many rows, so a deeper page falls back to `EXISTS`.
+pub(crate) const KEYED_PAGE_MAX: u64 = 1000;
+
+/// The alias of the keys subquery in a keyed page; a name no base table takes.
+const KEYS_ALIAS: &str = "gather_keys";
+
 /// Query builder for Gather queries.
 pub struct GatherQueryBuilder {
     definition: QueryDefinition,
@@ -234,6 +241,9 @@ impl GatherQueryBuilder {
     /// The over-fetch/backfill loop (Story 3.4) calls this directly with growing
     /// windows over the same rank order, rather than page-at-a-time.
     pub fn build_window(&self, offset: u64, limit: u64) -> String {
+        if let Some(rel) = self.keyed_exists(offset, limit) {
+            return self.build_keyed_window(rel, offset, limit);
+        }
         let mut query = self.build_select();
 
         // ORDER BY
@@ -258,6 +268,12 @@ impl GatherQueryBuilder {
     /// The SELECT every window is cut from: projection, joins, every
     /// predicate, and any grouping. No order, no limit.
     fn build_select(&self) -> SelectStatement {
+        self.build_select_skipping(None)
+    }
+
+    /// [`Self::build_select`] without the unreferenced `exists` relationship
+    /// `skip` (a keyed page replaces it).
+    fn build_select_skipping(&self, skip: Option<&str>) -> SelectStatement {
         let mut query = Query::select();
 
         // SELECT fields
@@ -279,22 +295,16 @@ impl GatherQueryBuilder {
         // WHERE conditions
         self.add_filters(&mut query);
 
+        // Filter by tenant (multi-tenancy — injected automatically), ahead of
+        // the access predicate: the blog is the wall, group rules only
+        // narrow what it admits (hosted tenancy part 7).
+        self.add_tenant_filter(&mut query);
+
         // Mandatory item-access predicate (Story 3.4, SQL-expressible tier)
         self.add_access_predicate(&mut query);
 
         // Filter by stage (only for stage-aware tables like `item`)
         self.add_stage_filter(&mut query);
-
-        // Filter by tenant (multi-tenancy — injected automatically)
-        if let Some(tid) = self.tenant_id {
-            query.and_where(
-                Expr::col((
-                    Alias::new(&self.definition.base_table),
-                    Alias::new("tenant_id"),
-                ))
-                .eq(tid),
-            );
-        }
 
         // Filter by item_type if specified
         if let Some(ref item_type) = self.definition.item_type {
@@ -304,7 +314,7 @@ impl GatherQueryBuilder {
             );
         }
 
-        self.add_unreferenced_exists(&mut query);
+        self.add_unreferenced_exists(&mut query, skip);
 
         // GROUP BY / HAVING / DISTINCT
         self.add_aggregation(&mut query);
@@ -339,22 +349,14 @@ impl GatherQueryBuilder {
         // WHERE conditions
         self.add_filters(&mut query);
 
+        // Tenant filter (multi-tenancy), ahead of the access predicate.
+        self.add_tenant_filter(&mut query);
+
         // Mandatory item-access predicate (Story 3.4, SQL-expressible tier)
         self.add_access_predicate(&mut query);
 
         // Stage filter (only for stage-aware tables)
         self.add_stage_filter(&mut query);
-
-        // Tenant filter (multi-tenancy)
-        if let Some(tid) = self.tenant_id {
-            query.and_where(
-                Expr::col((
-                    Alias::new(&self.definition.base_table),
-                    Alias::new("tenant_id"),
-                ))
-                .eq(tid),
-            );
-        }
 
         // Item type filter
         if let Some(ref item_type) = self.definition.item_type {
@@ -364,9 +366,22 @@ impl GatherQueryBuilder {
             );
         }
 
-        self.add_unreferenced_exists(&mut query);
+        self.add_unreferenced_exists(&mut query, None);
 
         query.to_string(PostgresQueryBuilder)
+    }
+
+    /// `base.tenant_id = <blog>` when the query is scoped to a blog.
+    fn add_tenant_filter(&self, query: &mut SelectStatement) {
+        if let Some(tid) = self.tenant_id {
+            query.and_where(
+                Expr::col((
+                    Alias::new(&self.definition.base_table),
+                    Alias::new("tenant_id"),
+                ))
+                .eq(tid),
+            );
+        }
     }
 
     /// Push the SQL-expressible slice of item access into the query as a
@@ -889,6 +904,193 @@ impl GatherQueryBuilder {
         Expr::exists(sub)
     }
 
+    /// The `exists` relationship a page is read through its keys (B379b), if
+    /// the definition has the shape that allows it.
+    ///
+    /// With `EXISTS` and `ORDER BY created DESC LIMIT 20`, PostgreSQL walks the
+    /// sort index backwards and tests each row: fast when the matching rows are
+    /// common, a scan of most of the table when they are rare, and it cannot
+    /// tell which from its statistics. A keyed page does bounded work either
+    /// way: one index probe per key, each reading at most `offset + limit` rows
+    /// already in order, merged and cut to the window.
+    ///
+    /// The shape: the relationship's keys are a small list the viewer owns,
+    /// which the registry says by a unique key of the target whose columns but
+    /// `foreign_field` the relationship's conditions pin to one value (a user's
+    /// follows: `(follower_id, followed_id)` with `follower_id` pinned). Every
+    /// other relationship is a semi join too, the sorts are plain base columns
+    /// without a null order, the window is shallow ([`KEYED_PAGE_MAX`]), and
+    /// no translation, pending revision, grouping or relevance order is read.
+    fn keyed_exists(&self, offset: u64, limit: u64) -> Option<&QueryRelationship> {
+        let def = &self.definition;
+        if limit == 0
+            || def.relationships.is_empty()
+            || offset.saturating_add(limit) > KEYED_PAGE_MAX
+            || def.aggregation.is_set()
+            || self.language.is_some()
+            || self.pending_stage().is_some()
+            || def
+                .relevance_order
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            || def.sorts.is_empty()
+            || def
+                .relationships
+                .iter()
+                .any(|r| r.mode != RelationshipMode::Exists)
+            || def.sorts.iter().any(|s| {
+                s.table_alias.is_some()
+                    || s.nulls.is_some()
+                    || s.field.starts_with("fields.")
+                    || !is_safe_identifier(&s.field)
+            })
+        {
+            return None;
+        }
+        let referenced: HashSet<&str> = def
+            .all_filters()
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.operator,
+                    FilterOperator::Exists | FilterOperator::NotExists
+                )
+            })
+            .map(|f| f.field.as_str())
+            .collect();
+        def.relationships.iter().find(|rel| {
+            rel.local_table.is_none()
+                && !referenced.contains(rel.name.as_str())
+                && is_safe_identifier(&rel.local_field)
+                && !def
+                    .relationships
+                    .iter()
+                    .any(|child| child.local_table.as_deref() == Some(rel.name.as_str()))
+                && self.keys_are_pinned(rel)
+        })
+    }
+
+    /// Whether the conditions of `rel` pin all but `foreign_field` of one of
+    /// the target's unique keys to a single value, so the relationship's keys
+    /// are distinct and are the one owner's.
+    fn keys_are_pinned(&self, rel: &QueryRelationship) -> bool {
+        let Some(table) = super::joinable::joinable_table(&rel.target_table) else {
+            return false;
+        };
+        table.unique_keys.iter().any(|key| {
+            key.len() > 1
+                && key.contains(&rel.foreign_field)
+                && key
+                    .iter()
+                    .filter(|column| **column != rel.foreign_field)
+                    .all(|column| {
+                        rel.conditions.iter().any(|c| {
+                            c.field == *column
+                                && c.operator == FilterOperator::Equals
+                                && !c.exposed
+                                && c.table_alias.as_deref().is_none_or(|a| a == rel.name)
+                                && !matches!(c.value, FilterValue::List(_) | FilterValue::Null(()))
+                        })
+                    })
+        })
+    }
+
+    /// A page read through the keys of `rel` (see [`Self::keyed_exists`]):
+    ///
+    /// ```sql
+    /// SELECT base.* FROM base WHERE <every predicate but rel>
+    ///   AND base.id IN (SELECT x.id FROM (SELECT key FROM target ...) AS gather_keys
+    ///     INNER JOIN LATERAL (SELECT base.id, <sort columns> FROM base
+    ///       WHERE <every predicate but rel> AND base.local = gather_keys.key
+    ///       ORDER BY <sorts> LIMIT offset + limit) AS x ON TRUE
+    ///     ORDER BY <sorts> LIMIT limit OFFSET offset)
+    ///   ORDER BY <sorts> LIMIT limit
+    /// ```
+    fn build_keyed_window(&self, rel: &QueryRelationship, offset: u64, limit: u64) -> String {
+        let base = Alias::new(&self.definition.base_table);
+        let key = Alias::new("key");
+
+        // The viewer's keys, as `exists_subquery` would read them.
+        let mut keys = Query::select();
+        keys.expr_as(
+            Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))),
+            key.clone(),
+        );
+        keys.from_as(Alias::new(&rel.target_table), Alias::new(&rel.name));
+        for predicate in self.relationship_predicates(rel) {
+            keys.and_where(predicate);
+        }
+        if let Some(visible) = self.tenant_visibility(rel) {
+            keys.cond_where(visible);
+        }
+
+        // One key's first `offset + limit` rows, in order.
+        let mut probe = self.build_select_skipping(Some(&rel.name));
+        probe.clear_selects();
+        let mut columns: Vec<&str> = Vec::new();
+        for column in self
+            .definition
+            .sorts
+            .iter()
+            .map(|s| s.field.as_str())
+            .chain(std::iter::once("id"))
+        {
+            if !columns.contains(&column) {
+                columns.push(column);
+                probe.column((base.clone(), Alias::new(column)));
+            }
+        }
+        probe.and_where(
+            Expr::col((base.clone(), Alias::new(&rel.local_field)))
+                .equals((Alias::new(KEYS_ALIAS), key.clone())),
+        );
+        self.add_sorts(&mut probe);
+        probe.limit(offset + limit);
+
+        // The window of the merged probes.
+        let mut window = Query::select();
+        window.column((Alias::new("x"), Alias::new("id")));
+        window.from_subquery(keys, Alias::new(KEYS_ALIAS));
+        window.join_lateral(
+            sea_query::JoinType::InnerJoin,
+            probe,
+            Alias::new("x"),
+            Cond::all().add(SimpleExpr::Value(true.into())),
+        );
+        self.add_sorts_on(&mut window, "x");
+        window.limit(limit);
+        window.offset(offset);
+
+        let mut query = self.build_select_skipping(Some(&rel.name));
+        query.and_where(Expr::col((base, Alias::new("id"))).in_subquery(window));
+        self.add_sorts(&mut query);
+        query.limit(limit);
+        query.to_string(PostgresQueryBuilder)
+    }
+
+    /// The definition's sorts (plain base columns, see [`Self::keyed_exists`])
+    /// ending on the id, over the columns of the subquery `table`.
+    fn add_sorts_on(&self, query: &mut SelectStatement, table: &str) {
+        let direction = |d: &SortDirection| match d {
+            SortDirection::Asc => Order::Asc,
+            SortDirection::Desc => Order::Desc,
+        };
+        for sort in &self.definition.sorts {
+            query.order_by(
+                (Alias::new(table), Alias::new(&sort.field)),
+                direction(&sort.direction),
+            );
+        }
+        if let Some(last) = self.definition.sorts.last()
+            && last.field != "id"
+        {
+            query.order_by(
+                (Alias::new(table), Alias::new("id")),
+                direction(&last.direction),
+            );
+        }
+    }
+
     /// Whether a nested `exists` relationship is applied inside its parent.
     fn is_nested_exists(&self, rel: &QueryRelationship) -> bool {
         rel.local_table.as_deref().is_some_and(|local| {
@@ -900,7 +1102,7 @@ impl GatherQueryBuilder {
     }
 
     /// AND every `exists` relationship no filter names into the query.
-    fn add_unreferenced_exists(&self, query: &mut SelectStatement) {
+    fn add_unreferenced_exists(&self, query: &mut SelectStatement, skip: Option<&str>) {
         if !self
             .definition
             .relationships
@@ -925,6 +1127,7 @@ impl GatherQueryBuilder {
             if rel.mode == RelationshipMode::Exists
                 && !self.is_nested_exists(rel)
                 && !referenced.contains(rel.name.as_str())
+                && skip != Some(rel.name.as_str())
             {
                 query.and_where(self.exists_subquery(rel, 1));
             }
@@ -1412,6 +1615,7 @@ impl GatherQueryBuilder {
             FieldKind::Number => self.number_condition(key, filter),
             FieldKind::List => self.list_condition(key, filter),
             FieldKind::Text => self.text_with_number_condition(key, filter),
+            FieldKind::Instant => self.instant_condition(key, filter),
         }
     }
 
@@ -1474,6 +1678,64 @@ impl GatherQueryBuilder {
             FilterOperator::IsNotNull => Some(self.reader_expr(key, FieldKind::List).is_not_null()),
             _ => return None,
         })
+    }
+
+    /// A `DateTime` field compared by its UTC instant. A filter value is an
+    /// RFC 3339 instant, or a local time and a zone (`2026-12-01T22:00
+    /// America/New_York`), converted first; one that is neither (or names a
+    /// time that does not exist) matches nothing rather than widening the
+    /// results (a `not_in` list with no usable value drops the condition, as
+    /// for any other kind).
+    fn instant_condition(&self, key: &str, filter: &QueryFilter) -> Option<Option<SimpleExpr>> {
+        let expr = self.reader_expr(key, FieldKind::Instant);
+        let boundary = |v: &FilterValue| crate::content::datetime::filter_boundary(&v.as_string()?);
+        // A list member part way through a second matches no stored instant.
+        let instant = |v: &FilterValue| boundary(v).and_then(|(at, part)| (!part).then_some(at));
+        Some(Some(match &filter.operator {
+            FilterOperator::IsNull => expr.is_null(),
+            FilterOperator::IsNotNull => expr.is_not_null(),
+            FilterOperator::In | FilterOperator::NotIn => {
+                let values: Vec<String> = match &filter.value {
+                    FilterValue::List(items) => items.iter().filter_map(instant).collect(),
+                    v => instant(v).into_iter().collect(),
+                };
+                if values.is_empty() {
+                    return Some(if filter.operator == FilterOperator::In {
+                        Some(sql_false())
+                    } else {
+                        None
+                    });
+                }
+                if filter.operator == FilterOperator::In {
+                    expr.is_in(values)
+                } else {
+                    expr.is_not_in(values)
+                }
+            }
+            op => {
+                let Some((at, part)) = boundary(&filter.value) else {
+                    return Some(Some(sql_false()));
+                };
+                // Stored instants are whole seconds: against a boundary part
+                // way through one, `<` and `<=` both keep the second before
+                // it, `>` and `>=` both drop it, and `=` matches nothing.
+                match op {
+                    FilterOperator::Equals if part => sql_false(),
+                    FilterOperator::NotEquals if part => expr.is_not_null(),
+                    FilterOperator::GreaterThan | FilterOperator::GreaterOrEqual if part => {
+                        expr.gt(at)
+                    }
+                    FilterOperator::LessThan | FilterOperator::LessOrEqual if part => expr.lte(at),
+                    FilterOperator::Equals => expr.eq(at),
+                    FilterOperator::NotEquals => expr.ne(at),
+                    FilterOperator::GreaterThan => expr.gt(at),
+                    FilterOperator::LessThan => expr.lt(at),
+                    FilterOperator::GreaterOrEqual => expr.gte(at),
+                    FilterOperator::LessOrEqual => expr.lte(at),
+                    _ => return None,
+                }
+            }
+        }))
     }
 
     /// A text field compared with a number: compared with the number's text,
@@ -1568,19 +1830,33 @@ impl GatherQueryBuilder {
     /// are deliberately unaffected — this gather's language overlay is a
     /// display concern, not a filtering/sorting one.
     fn select_jsonb_extract_expr(&self, table: &str, path: &str) -> SimpleExpr {
-        let Some(mut base_sql) = self.jsonb_path_sql(table, path) else {
+        // A DateTime is projected whole (`value`, `zone` and `utc`), not
+        // unwrapped to its local text: the zone and the instant are what a
+        // row's reader needs to draw it.
+        // `field_kinds` describes the base item type, so only the base table
+        // (and its stage and translation overlays) is read that way; a joined
+        // table's field of the same name keeps its own shape.
+        let whole = |t: &str| {
+            (self.field_kinds.get(path) == Some(&FieldKind::Instant)
+                && (t == self.definition.base_table || t == "_sr" || t == "_tr")
+                && is_safe_identifier(t)
+                && is_safe_identifier(path))
+            .then(|| format!("{t}.fields->'{path}'"))
+        };
+        let path_sql = |t: &str| whole(t).or_else(|| self.jsonb_path_sql(t, path));
+        let Some(mut base_sql) = path_sql(table) else {
             return Self::cust_or_null(None);
         };
         // A stage's pending revision's value (B441), where it has one.
         if self.pending_applies_to(table)
-            && let Some(pending_sql) = self.jsonb_path_sql("_sr", path)
+            && let Some(pending_sql) = path_sql("_sr")
         {
             base_sql = format!(
                 "CASE WHEN \"_sr\".\"item_id\" IS NOT NULL THEN {pending_sql} ELSE {base_sql} END"
             );
         }
         if self.translation_applies_to(table)
-            && let Some(tr_sql) = self.jsonb_path_sql("_tr", path)
+            && let Some(tr_sql) = path_sql("_tr")
         {
             return Self::cust_or_null(Some(Self::coalesce_overlay(&tr_sql, &base_sql)));
         }
@@ -2064,6 +2340,38 @@ mod tests {
     use super::*;
     use crate::gather::types::{QueryField, QueryFilter, QuerySort};
     use crate::models::stage::LIVE_STAGE_ID;
+
+    /// A projection reads the base type's DateTime whole, but a joined table's
+    /// field of the same name is not that type's and keeps its own shape.
+    #[test]
+    fn only_the_base_table_projects_a_date_time_whole() {
+        use sea_query::{PostgresQueryBuilder, Query};
+        let builder =
+            GatherQueryBuilder::new(QueryDefinition::default(), LIVE_STAGE_ID).with_field_kinds(
+                HashMap::from([("field_when".to_string(), FieldKind::Instant)]),
+            );
+        let sql = |table: &str| {
+            Query::select()
+                .expr(builder.select_jsonb_extract_expr(table, "field_when"))
+                .to_string(PostgresQueryBuilder)
+        };
+        assert!(
+            sql("item").contains("item.fields->'field_when'"),
+            "{}",
+            sql("item")
+        );
+        assert!(!sql("item").contains("->>"), "{}", sql("item"));
+        assert!(
+            sql("r1").contains("->>") || sql("r1").contains("value"),
+            "{}",
+            sql("r1")
+        );
+        assert!(
+            !sql("r1").contains("r1.fields->'field_when')"),
+            "{}",
+            sql("r1")
+        );
+    }
 
     // ── P11g / D-54 GOLDEN-SQL FENCE ──
     //

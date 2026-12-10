@@ -1,0 +1,21 @@
+{% if release %}
+<h2>{{ t(s="If you keep your content as anonymous") }}</h2>
+<p>{{ t(s="If you tick the box below, the following is kept without your name and only the rest is deleted. If you leave it unticked, everything listed above is deleted.") }}</p>
+<ul>
+    <li>{{ t(s="{count} item released as anonymous.", plural="{count} items released as anonymous.", count=release.items) }}</li>
+    <li>{{ t(s="{count} comment released as anonymous.", plural="{count} comments released as anonymous.", count=release.comments) }}</li>
+    <li>{{ t(s="Files attached to released items are kept.") }}</li>
+</ul>
+{% if release.refusals | length > 0 %}
+<p>{{ t(s="Still deleted even if you tick the box, because something forbids their release as anonymous:") }}</p>
+<ul>
+    {% for r in release.refusals %}
+    {% if r.provider %}
+    <li>{{ t(s="Refused by the {name} policy: items {items}, comments {comments}.", name=r.label, items=r.items, comments=r.comments) }}</li>
+    {% else %}
+    <li>{{ t(s="The {name} content type does not allow it: items {items}, comments {comments}.", name=r.label, items=r.items, comments=r.comments) }}</li>
+    {% endif %}
+    {% endfor %}
+</ul>
+{% endif %}
+{% endif %}

@@ -128,8 +128,29 @@ pub(crate) async fn build_for(
     viewer: &UserContext,
     form: Form,
 ) -> Result<Form, Response> {
+    build_with(
+        state,
+        session,
+        viewer,
+        form,
+        std::collections::HashMap::new(),
+    )
+    .await
+}
+
+/// [`build_for`], saving `extra` in the form's state, where [`check`] hands
+/// it back with the submission of this one build: for a value a later step
+/// must keep exactly as an earlier step checked it.
+pub(crate) async fn build_with(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    form: Form,
+    extra: std::collections::HashMap<String, serde_json::Value>,
+) -> Result<Form, Response> {
     let mut form_state = FormState::new(form.form_id.clone(), "");
     form_state.user_id = Some(viewer.id);
+    form_state.extra = extra;
     state
         .forms()
         .build(

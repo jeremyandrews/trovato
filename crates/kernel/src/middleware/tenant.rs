@@ -98,6 +98,19 @@ struct Directory {
     /// Each blog's address host (hosted tenancy part 5): its primary domain,
     /// or its first domain (oldest, then by name) when none is primary.
     addresses: HashMap<uuid::Uuid, Arc<str>>,
+    /// The disabled blogs (`tenant.status = false`, hosted tenancy part 8),
+    /// each with what the gate needs to know about it.
+    disabled: HashMap<uuid::Uuid, DisabledBlog>,
+}
+
+/// What [`refuse_on_disabled_blog`] knows about one disabled blog: who may still
+/// use it. A struct rather than a bare set so a later reason (billing,
+/// abuse) is one more field here, read by the same gate.
+#[derive(Default)]
+struct DisabledBlog {
+    /// The blog's active members (`user_tenant`), who still sign in and read
+    /// its content.
+    members: std::collections::HashSet<uuid::Uuid>,
 }
 
 impl TenantDirectory {
@@ -113,11 +126,26 @@ impl TenantDirectory {
     }
 
     /// The host `tenant`'s own absolute URLs name: its primary domain, or
-    /// its first domain when none is marked primary. `None` for a tenant
-    /// with no domain (the default tenant, a blog not loaded yet). A
-    /// reference count, no allocation.
+    /// its first domain when none is marked primary. `None` for the default
+    /// tenant, whose address is `SITE_URL` whatever domains it answers on,
+    /// and for a blog not loaded yet. A reference count, no allocation.
     pub fn address_of(&self, tenant: uuid::Uuid) -> Option<Arc<str>> {
         self.map.read().addresses.get(&tenant).cloned()
+    }
+
+    /// Whether `tenant` is a disabled blog.
+    pub fn is_disabled(&self, tenant: uuid::Uuid) -> bool {
+        self.map.read().disabled.contains_key(&tenant)
+    }
+
+    /// Whether a request for `tenant` by `user` (`None`: nobody signed in)
+    /// may go on: always for an enabled blog, and for a disabled one only
+    /// when `user` is one of its members.
+    pub fn admits(&self, tenant: uuid::Uuid, user: Option<uuid::Uuid>) -> bool {
+        match self.map.read().disabled.get(&tenant) {
+            None => true,
+            Some(blog) => user.is_some_and(|user| blog.members.contains(&user)),
+        }
     }
 
     /// How many hostnames are currently routed, for tests and diagnostics.
@@ -146,9 +174,13 @@ impl TenantDirectory {
         let map: HashMap<String, TenantContext> = rows
             .into_iter()
             .map(|(hostname, id, name, machine_name)| {
-                addresses
-                    .entry(id)
-                    .or_insert_with(|| Arc::from(hostname.as_str()));
+                // The network's address is `SITE_URL`, whatever names the
+                // default blog also answers on (the `BASE_DOMAIN` apex).
+                if id != DEFAULT_TENANT_ID {
+                    addresses
+                        .entry(id)
+                        .or_insert_with(|| Arc::from(hostname.as_str()));
+                }
                 (
                     hostname,
                     TenantContext {
@@ -159,6 +191,22 @@ impl TenantDirectory {
                 )
             })
             .collect();
+        // The disabled blogs and their members: few blogs, read only on a
+        // reload, never per request.
+        let disabled_rows = sqlx::query_as::<_, (uuid::Uuid, Option<uuid::Uuid>)>(
+            "SELECT t.id, ut.user_id FROM tenant t \
+             LEFT JOIN user_tenant ut ON ut.tenant_id = t.id AND ut.is_active \
+             WHERE NOT t.status",
+        )
+        .fetch_all(pool)
+        .await?;
+        let mut disabled: HashMap<uuid::Uuid, DisabledBlog> = HashMap::new();
+        for (tenant, member) in disabled_rows {
+            let blog = disabled.entry(tenant).or_default();
+            if let Some(member) = member {
+                blog.members.insert(member);
+            }
+        }
         // The old snapshot is taken out under the write lock and dropped after
         // it is released, so readers never wait on freeing every old entry.
         let old = std::mem::replace(
@@ -166,6 +214,7 @@ impl TenantDirectory {
             Arc::new(Directory {
                 hosts: map,
                 addresses,
+                disabled,
             }),
         );
         drop(old);
@@ -261,6 +310,92 @@ pub async fn resolve_tenant(
     next.run(request).await
 }
 
+/// The disable gate (hosted tenancy part 8): a request for a disabled blog
+/// answers `503` with a plain "not available" page unless the session is one
+/// of the blog's members, who still sign in and read its content. `Some` is
+/// that refusal; `None` lets the request go on.
+///
+/// Called first thing by [`crate::middleware::check_maintenance`], the
+/// layer that already answers a site wide 503: inside the session layer (the
+/// gate reads the member from the session) and outside every handler, so no
+/// route of a disabled blog answers anyone else, and a request costs no
+/// layer of its own. For an enabled blog, or outside `host` mode, it reads
+/// nothing beyond the scope and the in-memory directory; only on a disabled
+/// blog does it load the session's account, to refuse a blocked one. The sign in and sign out routes (exactly those) and the
+/// static files stay reachable, or a member could never sign in on the
+/// blog's own host, where the session cookie lives.
+pub async fn refuse_on_disabled_blog(
+    state: &AppState,
+    session: &tower_sessions::Session,
+    path: &str,
+) -> Option<Response> {
+    let scope = crate::tenant_scope::current()?;
+    if scope.network_host || !state.tenant_domains().is_disabled(scope.tenant) {
+        return None;
+    }
+    if is_sign_in_route(path) || path.starts_with("/static/") {
+        return None;
+    }
+    // The signed in account as every handler sees it: a blocked or deleted
+    // account is no one, so a member blocked since signing in is refused
+    // like a visitor. Read only on a disabled blog.
+    let user = crate::routes::helpers::session_user(state, session)
+        .await
+        .map(|user| user.id);
+    if state.tenant_domains().admits(scope.tenant, user) {
+        return None;
+    }
+    Some(not_available())
+}
+
+/// The sign in and sign out routes a disabled blog's members need on its own
+/// host: exactly these routes, never a prefix, so nothing else stored under
+/// them (an owner's redirect, say) answers on a disabled blog. Each is an
+/// account route, which no redirect or alias may take.
+fn is_sign_in_route(path: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "/user/login",
+        "/user/login/json",
+        "/user/logout",
+        "/user/webauthn/login/start",
+        "/user/webauthn/login/finish",
+    ];
+    if EXACT.contains(&path) {
+        return true;
+    }
+    // `/user/external/{provider}/start` and `.../callback`.
+    let mut segments = path.split('/');
+    matches!(
+        (
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+        ),
+        (Some(""), Some("user"), Some("external"), Some(provider), Some("start" | "callback"), None)
+            if !provider.is_empty()
+    )
+}
+
+/// The answer for a disabled blog: a bare `503` "not available", never a
+/// `410`, marked [`PluginBody`](crate::middleware::PluginBody) so no themed
+/// page (the blog's name, its menus) is drawn around it, and never stored by
+/// a cache.
+fn not_available() -> Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        "not available",
+    )
+        .into_response();
+    response
+        .extensions_mut()
+        .insert(crate::middleware::PluginBody);
+    response
+}
+
 /// The answer for a host no blog claims: a bare `404`. Marked
 /// [`PluginBody`](crate::middleware::PluginBody) so the error-page layer
 /// outside this one leaves the body alone rather than drawing the network
@@ -346,6 +481,33 @@ fn resolve_from_header(request: &Request<Body>) -> TenantContext {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_blog_lets_through_the_sign_in_routes_exactly() {
+        for open in [
+            "/user/login",
+            "/user/login/json",
+            "/user/logout",
+            "/user/webauthn/login/start",
+            "/user/webauthn/login/finish",
+            "/user/external/github/start",
+            "/user/external/github/callback",
+        ] {
+            assert!(is_sign_in_route(open), "{open} should be reachable");
+        }
+        for closed in [
+            "/user/login/promo",
+            "/user/login/json/x",
+            "/user/logoutx",
+            "/user/external//start",
+            "/user/external/github/start/x",
+            "/user/webauthn/register/start",
+            "/user/register",
+            "/",
+        ] {
+            assert!(!is_sign_in_route(closed), "{closed} should be refused");
+        }
+    }
 
     /// Resolve the strategy from an explicit settings map, no globals involved.
     fn from_map(value: Option<&str>) -> TenantResolution {

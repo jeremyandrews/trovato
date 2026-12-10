@@ -15,7 +15,9 @@
 
 mod alias;
 mod comment;
+mod export;
 mod file;
+mod group;
 mod item;
 pub mod job;
 mod record;
@@ -34,6 +36,7 @@ use crate::cache::generation::CacheKind;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
+pub use export::export_groups;
 pub use record::RECORD_TYPES;
 use record::Record;
 
@@ -77,7 +80,46 @@ pub struct ImportReport {
     /// still something the operator must see and act on, since nothing here
     /// retries it.
     pub file_cleanup_warnings: Vec<String>,
+    /// Records refused because a file was over the upload limit that applies
+    /// to its owner and type. Each is refused on its own: the rest of the file
+    /// is still imported.
+    pub refused: Vec<ImportRefusal>,
+    /// What the operator should know of a record that was imported: a file
+    /// over its limit that `skip_upload_limits` let through.
+    pub warnings: Vec<String>,
 }
+
+/// One record an import refused and went on without: the file's line and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImportRefusal {
+    /// The file's line number, from 1.
+    pub line: usize,
+    /// Why the record was refused.
+    pub message: String,
+}
+
+/// What `trovato import` may be told beyond the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    /// Register files over the upload limit that applies to their owner and
+    /// type (`--skip-upload-limits`), with a warning in the report each. The
+    /// files are already in the store; the limit only guards what is written
+    /// to it.
+    pub skip_upload_limits: bool,
+}
+
+/// A `file` record refused for its size: the one error an import goes on
+/// after, because nothing was written for the record.
+#[derive(Debug)]
+pub(crate) struct UploadLimitRefused(pub(crate) String);
+
+impl std::fmt::Display for UploadLimitRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UploadLimitRefused {}
 
 impl ImportReport {
     /// Records written, of every type.
@@ -167,6 +209,15 @@ pub(crate) struct Run<'a> {
     /// rolled back import (a later line failing, or `--dry-run`) must not end
     /// a session for an account it did not, after all, delete.
     pub(crate) users_to_revoke_sessions: Vec<Uuid>,
+    /// `--skip-upload-limits`: a file over its limit is registered anyway.
+    pub(crate) skip_upload_limits: bool,
+    /// Warnings the records raised, for the report.
+    pub(crate) warnings: Vec<String>,
+    /// Group types a group record wrote or whose groups it touched: their
+    /// cached grants are dropped once the transaction has committed.
+    pub(crate) group_types: HashSet<(String, Option<Uuid>)>,
+    /// Users whose memberships a group record wrote, for the same.
+    pub(crate) group_users: HashSet<Uuid>,
 }
 
 /// What became of one record.
@@ -188,7 +239,17 @@ pub(crate) enum Outcome {
 /// anything, every cache kind is bumped once, so running servers serve the
 /// imported content on their next request.
 pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Result<ImportReport> {
-    import_from(state, Input::Read(input.lines()), dry_run, None).await
+    import_with(state, input, dry_run, ImportOptions::default()).await
+}
+
+/// [`import`] with `options`.
+pub async fn import_with(
+    state: &AppState,
+    input: impl BufRead,
+    dry_run: bool,
+    options: ImportOptions,
+) -> Result<ImportReport> {
+    import_from(state, Input::Read(input.lines()), dry_run, options, None).await
 }
 
 /// The lines an import reads: a file or stdin read in this process, or a
@@ -218,6 +279,7 @@ pub(crate) async fn import_from<R: BufRead>(
     state: &AppState,
     mut input: Input<R>,
     dry_run: bool,
+    options: ImportOptions,
     job: Option<&job::JobRun>,
 ) -> Result<ImportReport> {
     let default_language = crate::models::Language::get_default(state.db())
@@ -241,6 +303,10 @@ pub(crate) async fn import_from<R: BufRead>(
         deleted: HashSet::new(),
         file_bytes_to_remove: Vec::new(),
         users_to_revoke_sessions: Vec::new(),
+        skip_upload_limits: options.skip_upload_limits,
+        warnings: Vec::new(),
+        group_types: HashSet::new(),
+        group_users: HashSet::new(),
     };
     let mut report = ImportReport {
         dry_run,
@@ -262,6 +328,7 @@ pub(crate) async fn import_from<R: BufRead>(
         let record: Record = serde_json::from_str(text).map_err(|e| fail(e.to_string()))?;
         let bucket = record.bucket().map_err(|e| fail(e.to_string()))?;
         let key = (bucket, record.id());
+        let mut newly_touched = false;
         if let Record::Delete(_) = &record {
             if run.touched.contains(&key) {
                 return Err(fail(format!(
@@ -281,11 +348,24 @@ pub(crate) async fn import_from<R: BufRead>(
                 ))
                 .into());
             }
-            run.touched.insert(key);
+            newly_touched = run.touched.insert(key);
         }
-        let outcome = apply(&mut run, record)
-            .await
-            .map_err(|e| fail(format!("{e:#}")))?;
+        let outcome = match apply(&mut run, record).await {
+            Ok(outcome) => outcome,
+            // A file over its limit wrote nothing: refuse it, keep going.
+            Err(e) if e.downcast_ref::<UploadLimitRefused>().is_some() => {
+                // Nothing was written, so a later delete of it is still allowed.
+                if newly_touched {
+                    run.touched.remove(&key);
+                }
+                report.refused.push(ImportRefusal {
+                    line: number,
+                    message: format!("{e:#}"),
+                });
+                continue;
+            }
+            Err(e) => return Err(fail(format!("{e:#}")).into()),
+        };
         report.records += 1;
         if let Some(job) = job {
             job.progress(number);
@@ -299,6 +379,7 @@ pub(crate) async fn import_from<R: BufRead>(
         }
     }
 
+    report.warnings = std::mem::take(&mut run.warnings);
     if dry_run || report.changes() == 0 {
         run.tx
             .rollback()
@@ -336,6 +417,23 @@ pub(crate) async fn import_from<R: BufRead>(
         .commit()
         .await
         .context("failed to commit the import")?;
+
+    // This server's copy of the group types, and every cached grant computed
+    // from what the run changed. Other servers drop theirs on the cache bump
+    // below (`CacheKind::GroupTypes`).
+    if !run.group_types.is_empty() {
+        let rules = state.items().group_rules();
+        if let Err(e) = rules.reload().await {
+            warn!(error = %format!("{e:#}"), "import: failed to reload the group types");
+            rules.clear();
+        }
+        for (name, owner) in &run.group_types {
+            rules.forget_type(name, *owner).await;
+        }
+        for user in &run.group_users {
+            rules.forget_user(*user).await;
+        }
+    }
 
     // The `file_managed` rows are gone now, committed; remove the bytes
     // behind them, unless some other row has since claimed the same storage
@@ -463,6 +561,10 @@ async fn apply(run: &mut Run<'_>, record: Record) -> Result<Outcome> {
         Record::User(r) => user::import_user(run, r).await,
         Record::Tile(r) => tile::import_tile(run, r).await,
         Record::File(r) => file::import_file(run, r).await,
+        Record::GroupType(r) => group::import_group_type(run, r).await,
+        Record::Membership(r) => group::import_membership(run, r).await,
+        Record::Invitation(r) => group::import_invitation(run, r).await,
+        Record::Relationship(r) => group::import_relationship(run, r).await,
         Record::Delete(r) => match record::delete_kind(&r.kind)? {
             "item" => item::delete_item(run, r.id).await,
             "comment" => comment::delete_comment(run, r.id).await,
@@ -501,7 +603,7 @@ pub(crate) fn require_order(created: i64, changed: i64) -> Result<()> {
 
 /// Refuse a user id that is neither stored nor on an earlier line.
 pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Result<()> {
-    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1")
+    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
         .bind(id)
         .fetch_optional(&mut *run.tx)
         .await

@@ -27,16 +27,30 @@
 //! tap, and no spread or nested lens ever causes one. Its string output is
 //! cleaned by [`plugin_output::sanitize`] before any template sees it.
 //!
+//! Listings draw each row through a lens the same way, in batches
+//! ([`listing`]): the front page's promoted list and the blog listing
+//! through `summary` (or the shape the theme's `post_list` asks for), feeds
+//! through `feed`, search results through `search_result`.
+//!
 //! Display templates are checked by [`lint`] when they load: `safe` only on
 //! the tree's `html` and the sanitised `plugin_output`.
 
+pub mod behaviour;
+pub mod columns;
 pub mod draw;
+pub mod format;
 pub mod lens;
 pub mod lint;
+pub mod listing;
 pub mod load;
 pub mod looks;
 pub mod plan;
 pub mod plugin_output;
+pub mod post_list;
+pub mod prepare;
+pub mod spread;
+pub mod spread_plan;
+pub mod spread_render;
 pub mod store;
 pub mod tree;
 
@@ -59,5 +73,7 @@ pub fn item_template_suggestions(item_type: &str, id: uuid::Uuid) -> Vec<String>
     ]
 }
 
+#[cfg(test)]
+mod catalogue_tests;
 #[cfg(test)]
 mod tests;

@@ -210,3 +210,35 @@ test('a query of only short words still renders its hits', async () => {
   assert.equal(cardCount(), 4, el('scolta-results').innerHTML);
   assert.equal(headerCount(), 4);
 });
+
+test('a card draws the search_result lens metadata in the lens order', async () => {
+  // B478d: the index carries what the lens shows besides title and
+  // excerpt, `lens` naming the keys in order; the card draws them in that
+  // order instead of the type badge and the raw date.
+  hits = [
+    {
+      url: '/static/lens-0.html',
+      excerpt: 'the <mark>harbour</mark> at dawn',
+      content: 'The harbour at dawn.',
+      meta: {
+        title: 'Harbour notes',
+        url: '/item/lens-0',
+        type: 'blog',
+        date: '2030-01-15',
+        lens: 'created,type,bad key',
+        lens_type: 'Blog Post',
+        lens_created: 'Jan 15, 2030',
+      },
+    },
+  ];
+
+  await search('harbour');
+
+  const html = el('scolta-results').innerHTML;
+  const created = html.indexOf('scolta-result-lens--created">Jan 15, 2030<');
+  const type = html.indexOf('scolta-result-lens--type">Blog Post<');
+  assert.ok(created > 0 && type > created, html);
+  assert.ok(!html.includes('scolta-type-badge'), html);
+  assert.ok(!html.includes('2030-01-15'), html);
+  assert.ok(!html.includes('bad key'), html);
+});

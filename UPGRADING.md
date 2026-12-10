@@ -7,6 +7,48 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Page builder access
+
+**Who this affects:** every site. Fresh installations enable the
+`trovato_page_builder` plugin and get a Landing page content type. An existing
+site keeps the plugin state it recorded; a site that never recorded one gets
+the new default and so the plugin enabled.
+
+**What changed:** changing a layout now takes the `use page builder`
+permission on the item form, on the component list the editor loads
+(`GET /api/v1/page-builder/components`) and on every item write, whether or
+not the plugin is enabled. Without it, an editor sees the layout read only and
+can still change the title and other fields: the stored layout is kept. A
+tool write that changes the layout is refused with an error on the field.
+
+**The grant:** the upgrade grants `use page builder` once to every role that
+holds `create content`, `edit own content`, `edit any content`, a
+`create <type> content` permission, or an `edit own <type>` or
+`edit any <type>` permission, so no such role loses a layout it could edit.
+Administrators hold every permission already. A role whose edit access comes
+only from a plugin rule (a blog author's right to edit their own post, for
+example) is not granted it: select **use page builder** for that role on the
+People permissions screen and save.
+
+**To find out before upgrading** which roles the grant leaves out, list them;
+any role here whose members edit layouts through a plugin rule needs the
+permission granted by hand:
+
+```sql
+SELECT name FROM roles r WHERE NOT EXISTS (
+  SELECT 1 FROM role_permissions p WHERE p.role_id = r.id AND (
+    p.permission IN ('create content', 'edit own content', 'edit any content')
+    OR p.permission LIKE 'create % content'
+    OR p.permission LIKE 'edit % content'
+    OR p.permission LIKE 'edit own %'
+    OR p.permission LIKE 'edit any %'));
+```
+
+**To keep the old behaviour:** run `trovato plugin disable trovato_page_builder`
+to keep the plugin off (no Landing page type, no "Page layout" field choice),
+and grant `use page builder` to `authenticated user` to give every signed in
+editor the layout editor as before.
+
 ## Upgrading with no downtime, and rolling back
 
 These hold for every release from the one that added `trovato migrate` on.
@@ -98,6 +140,94 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### API tokens carry scopes; existing tokens become read only and expire within a year
+
+What changed: every API token now has a grant, a set of scopes (`content:read`, `content:write`, `full`), an optional tool allowlist, an `apply` bit and an expiry of at most one year. A token reaches only what its user's permissions and its scopes both allow, and a token without `full` is never an administrator and is refused account management (`/api/tokens`, `/user/...`), every `/admin` page and `/oauth/authorize`; an allowlist holds at most 32 exact names or `<owner>_*` patterns. A token that is revoked, expired or whose owner is blocked is refused on its next request, and the MCP server no longer caches permissions for a session.
+
+Who is affected: every site with API tokens or MCP clients. The migration (`20261231000700_api_token_scopes.sql`) gives each existing token `content:read`, no `apply`, no allowlist, and an expiry one year from the migration (an earlier expiry is kept; a token that never expired now does). A script that wrote, administered or managed tokens through a token breaks: its writes are refused, and `apply` is off.
+
+How to find out: `SELECT name, user_id FROM api_tokens;` lists them. After the upgrade, issue a replacement at `/user/tokens` (or `POST /api/v1/tokens` from a `full` token or a browser session) with `{"name": "...", "scopes": ["content:write"], "apply": true, "expires_in_days": 90}`; use `full` only for a client that must administer the site or manage tokens. Rolling back to the previous release ignores the new columns, so a rolled back token acts as its whole user again.
+
+### A Markdown text format, and ODT uploads
+
+**Who is affected:** every site; nothing existing changes. **Check before
+you upgrade:** nothing to look up.
+
+**What changed.** A built in text format `markdown` is added, rendered by the
+kernel's Markdown renderer and cleaned by its Markdown sanitizer, with the
+permission `use markdown`. The upgrade grants that permission to every role
+that holds `use filtered_html`, so those editors see Markdown in the format
+selector; grant it to other roles on the permissions screen. A site that
+already made its own format named `markdown` keeps that row but gets no grant for it; `markdown` is now a reserved built in name, so rename or recreate it. OpenDocument
+text files (`.odt`) can be uploaded; HTML still cannot. Plugins that declare the
+new `doc-convert` host interface can convert a stored DOCX, ODT, PDF or text
+file to Markdown (see `docs/plugin-capabilities.md`); the optional site config
+key `doc_convert` sets its limits.
+
+### The largest upload is configurable
+
+**Who is affected:** every site; nothing changes unless you act. **Check before
+you upgrade:** nothing to look up. A site that sets nothing accepts 10 MiB per
+file, exactly as before.
+
+**What changed.** The 10 MiB limit was a constant. It is now the ceiling,
+`UPLOAD_MAX_FILE_SIZE` (bytes, or a `KiB`, `MiB` or `GiB` suffix; default
+`10MiB`), and the server refuses to start when it is above `1GiB` or is not a
+size. Under it, an administrator can set lower limits on `/admin/config/media`:
+site wide, per file type group and per role. No limit there can be above the
+ceiling, and the forms say so. Config import holds a file to the ceiling only.
+
+**Memory.** An upload is held in memory while it is read and checked. Raise
+`UPLOAD_MAX_FILE_SIZE` only as far as concurrent uploads times the ceiling fit
+in the memory of the process; `INSTALL.md` has the variable.
+
+**`trovato import`.** A `file` record over the limit of its owner and type is
+now refused on its own, the rest of the file is imported, and the command exits
+nonzero. Before, no size was checked. `--skip-upload-limits` registers such a
+file with a warning. A migration that brings in files over 10 MiB needs the
+ceiling raised or that flag.
+
+**No migration, no new table.** The limits are one `site_config` row,
+`upload_limits`. Rolling back the binary leaves the row unread.
+
+### Groups are per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
+anyone with their own SQL that writes `group_type` with `ON CONFLICT
+(machine_name)` or reads the group tables from a plugin on a blog's host.
+Apart from such SQL, nobody running a single server with brief downtime at
+each release needs to act; that SQL must be changed (below) whatever the
+downtime.
+
+**What changed.** Hosted tenancy part 7
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes
+groups per blog. `20261231000100_incompatible_groups_per_tenant.sql` adds
+`tenant_id` to `group_type` (NULL, a network type every blog sees, for every
+existing row) and replaces its `machine_name` primary key with two partial
+unique indexes, `(machine_name) WHERE tenant_id IS NULL` and `(tenant_id,
+machine_name) WHERE tenant_id IS NOT NULL`. The previous release's group
+type save names the old key as its `ON CONFLICT` arbiter, so it would fail
+against the new schema; the migration is therefore named `_incompatible_`,
+and older binaries refuse to start against it. It also adds `tenant_id` to
+`group_relationship` (each existing row takes its group item's blog, so on a
+single site every row stays on the default tenant), removes any stored link
+of a group to an item on another blog (the item stays, outside the group),
+adds a trigger refusing a relationship not on its group's blog or a grouped
+item not on it, and adds an index on `(tenant_id, target_id, group_id)` for
+memberships. On a single site groups
+behave exactly as before. In `host` mode a plugin's own SQL over
+`group_type`, `group_relationship`, `group_stats` or `group_membership_role`
+is refused on a blog's host, so the `trovato_groups` directory, a group's
+content tab and its counts show nothing there for now.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that
+writes `group_type` with `ON CONFLICT (machine_name)` to name
+`(machine_name) WHERE tenant_id IS NULL`.
+
 ### Signed in users and members see at least what anonymous visitors see in a group (behavior change)
 
 **Behavior change.** **Who is affected:** a site with a group type that is not
@@ -122,6 +252,53 @@ and individual roles.
 **How to find out.** For each group type that is not private, look for an
 outsider role whose site roles include `anonymous user`. Every permission it
 grants is now granted to every viewer of that type's groups.
+
+### `tap_field_access` input gains an optional `item` block; field decisions carry group roles
+
+**Who is affected:** a plugin that implements `tap_field_access`, and a site
+that enables one. Nobody else.
+
+**What changed.** The `tap_field_access` input has a new optional field,
+`item`, present when the decision is about a real item: `{ groups: [{ group_id,
+group_type, relation, member, roles }] }`, the groups holding the item and the
+viewer's roles in each. It is skipped when absent and has a serde default, so a
+plugin built before it parses the input unchanged, and no existing field moved.
+The stock `trovato_field_access_ref` plugin adds `group_role_rules` to its
+`field_rules` (`{ "<item_type>": { "<field>": ["<group_type>/<role>"] } }`);
+existing rules are unchanged.
+
+The field access decision cache key now holds a hash of that block, so two
+items whose groups or viewer roles differ never share an entry. Every key
+changes: the cache is in memory, so nothing is migrated, and the first reads
+after the upgrade each ask the plugins once.
+
+**What to do.** Nothing. A plugin that wants per group tiers reads `item`.
+Rebuild a plugin against the new SDK to get the typed `FieldAccessItem`.
+
+**How to find out.** `git grep tap_field_access` in your plugins.
+
+### Geocoding through a plugin: the `geo.geocode` slot, `geocode_cache`, `GEOCODE_CACHE_DAYS`
+
+**What changed.** A plugin can now turn an address into coordinates through the
+`geo.geocode` provider slot and the new `geo` host interface. One migration adds
+the `geocode_cache` table (expand only: nothing reads it but the new service, so
+the previous release ignores it and a rollback leaves it in place). Two settings
+are new and both optional: `SLOT_GEO_GEOCODE` (`builtin` by default) and
+`GEOCODE_CACHE_DAYS` (30).
+
+**Who it affects.** Nobody, unless you choose a provider: with the default the
+slot answers "not available", nothing is cached and no address leaves the site.
+A site that sets `SLOT_GEO_GEOCODE=plugin:trovato_geo_nominatim` (or another
+provider) sends the addresses its plugins ask about to that vendor, which is a
+privacy decision to take first (see [docs/deployment/geocoding.md](docs/deployment/geocoding.md)),
+and must set the plugin's `contact_email` variable for the public Nominatim.
+
+**What to check first.** Nothing is required. A plugin you wrote that already
+declares a host interface named `geo` is not affected either (the name was
+refused before this release). To use it: enable the provider plugin, set
+`SLOT_GEO_GEOCODE`, restart. A chosen plugin that is missing, disabled or does
+not offer the slot stops the server at startup, naming it.
+
 
 ## v0.106.0 — 2026-12-06
 
@@ -2372,3 +2549,49 @@ The plugin creates its identity link table when enabled. Each provider starts
 disabled and email linking requires an explicit trust setting. Client secrets
 are resolved from the server environment. Set `COOKIE_SAME_SITE=lax` for the
 return from the provider. See [External login](docs/external-login.md).
+
+## `DATA_DIR`
+
+**Who this affects:** only a site that sets the new `DATA_DIR`. Nothing moves
+without it: with `DATA_DIR` unset, uploads and the search index stay where
+they are today. A site that sets it must move its existing `uploads` and
+`static/pagefind` directories under `$DATA_DIR` first (as `uploads` and
+`pagefind`), or set `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` to the old places.
+See [read only root](docs/deployment/read-only-root.md).
+
+## The unversioned `/api/...` paths are gone, and the stage routes call tools
+
+**Who this affects:** any client that still calls a kernel JSON route at its
+old unversioned path (`/api/items`, `/api/item/{id}`, `/api/comment/{id}`,
+`/api/category`, `/api/tag`, `/api/tokens`, `/api/batch`, `/api/search`,
+`/api/query/{id}`, `/api/block-editor/...`, `/api/ai/assist`,
+`/api/openapi.json` and the rest of the deprecated aliases), and any client of
+the stage routes under `/api/v1/stages`.
+
+**What changed:**
+
+- Every deprecated alias answered `Deprecation: true` since the `/api/v1`
+  prefix arrived. They now answer 404. Use the same path under `/api/v1`.
+- `GET /api/v1/stages`, `GET /api/v1/stages/{id}/review`,
+  `POST /api/v1/stages/{id}/publish` and `POST /api/v1/stages/{id}/discard` are
+  adapters over the tools `stage_list`, `stage_review`, `stage_publish` and
+  `stage_discard`. The paths are unchanged; the answers differ:
+  - the list is `{data, total, page, per_page}`, not a bare array;
+  - a stale publish is `409` with `{error: "conflict", message, detail}`, the
+    fresh review under `detail` (it was `{error: "stale_review", message,
+    review}`);
+  - a refused request (a bad entity key) is `422` with the field error shape
+    (it was `400`);
+  - `preview` in a discard body must be `true` or `false`; any other value is
+    `400` and nothing is discarded;
+  - `discard` with `preview: true` answers the tool's description
+    (`{summary, details}`), not the bare preview;
+  - a publish or discard by an API token that does not hold the `apply` grant
+    is stored as a proposal and answers `202`; a browser session and a token
+    with `apply` still run it directly.
+- `/api/v1/openapi.json` now takes the request and response schemas of a route
+  that is an adapter from the tool registry (`x-tool`, `x-effect`).
+
+**To find out before upgrading** whether a client is affected, look in the web
+server's access log for `/api/` paths that do not start with `/api/v1/`; the
+responses to them already carry the `Deprecation` header.

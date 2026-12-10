@@ -593,7 +593,7 @@ fn the_admin_form_and_the_json_api_store_normalised_values() {
         let fields = stored(app, id).await;
         assert_eq!(fields["loc"], json!({"lat": 1.234568, "lon": -2.5}));
         let api: Value =
-            serde_json::from_str(&get(app, &cookies, &format!("/api/item/{id}")).await).unwrap();
+            serde_json::from_str(&get(app, &cookies, &format!("/api/v1/item/{id}")).await).unwrap();
         assert_eq!(api["fields"]["loc"], fields["loc"], "read back as stored");
     });
 }
@@ -1186,6 +1186,7 @@ fn a_gather_condition_on_a_part_of_a_single_value_field_works() {
             canonical_url: None,
             routes: Vec::new(),
             feed: None,
+            layout: Default::default(),
         };
         let context = QueryContext {
             current_user_id: None,

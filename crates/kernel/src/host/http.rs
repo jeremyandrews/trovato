@@ -123,6 +123,12 @@ pub(crate) fn clamp_transfer_ceiling(declared: Option<u64>) -> u64 {
 /// bounded by the 150 s epoch. The epoch cuts CPU; this budget cuts the wire.
 const TRANSFER_BUDGET: Duration = Duration::from_millis(60_000);
 
+/// A URL for a log line: without its query or fragment, which may carry a
+/// visitor's data (an address sent to a geocoder).
+fn loggable_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or("")
+}
+
 /// Register HTTP host functions with the WASM linker.
 ///
 /// Provides `request` (one-shot, unchanged) plus the additive streaming trio
@@ -168,25 +174,21 @@ pub fn register_http_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             }
                         };
 
-                    // Validate URL (scheme, host, SSRF protections) and pick
-                    // the client: the default, or a plugin-allowlist entry's.
-                    let client = match resolve_outbound_client(
-                        &request.url,
-                        &plugin_name,
-                        &http,
-                        &http_allow,
-                    ) {
-                        Ok(c) => c,
-                        Err(code) => return code,
-                    };
-
-                    // Execute request
-                    let response = match execute_http_request(
-                        client,
-                        &request,
-                        &plugin_name,
-                        http_allow.has_entries_for(&plugin_name),
-                    )
+                    let response = match ProviderFence::run(services, &request.url, async {
+                        let client = resolve_outbound_client(
+                            &request.url,
+                            &plugin_name,
+                            &http,
+                            &http_allow,
+                        )?;
+                        execute_http_request(
+                            client,
+                            &request,
+                            &plugin_name,
+                            http_allow.has_entries_for(&plugin_name),
+                        )
+                        .await
+                    })
                     .await
                     {
                         Ok(r) => r,
@@ -267,13 +269,16 @@ pub fn register_http_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             }
                         };
 
-                    let stream =
-                        match open_stream(&http, &http_allow, &request, &plugin_name, max_transfer)
-                            .await
-                        {
-                            Ok(s) => s,
-                            Err(code) => return code,
-                        };
+                    let stream = match ProviderFence::run(
+                        services,
+                        &request.url,
+                        open_stream(&http, &http_allow, &request, &plugin_name, max_transfer),
+                    )
+                    .await
+                    {
+                        Ok(s) => s,
+                        Err(code) => return code,
+                    };
 
                     // Capture the metadata before the stream is moved into the
                     // Store; the handle is only known after insert, so the
@@ -479,10 +484,14 @@ pub fn allow_loopback_http_for_tests(url: &str) {
 }
 
 pub(crate) fn loopback_allowed_for_tests(url: &str) -> bool {
+    // The query string and fragment are not part of the destination: a mock
+    // whose endpoint takes its parameters in the query (a geocoder) is allowed
+    // by its path alone.
+    let destination = url.split(['?', '#']).next().unwrap_or(url);
     TEST_LOOPBACK_URLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(url.trim_end_matches('/'))
+        .contains(destination.trim_end_matches('/'))
 }
 
 /// Validate a URL for safe outbound use before sending (scheme + string/literal
@@ -566,6 +575,86 @@ fn resolve_outbound_client<'a>(
 // SSRF hardening: rebinding-safe resolver + per-hop redirect revalidation (p11i)
 // -----------------------------------------------------------------------------
 
+/// Destination snapshot carried through the HTTP client's redirect callbacks.
+struct ProviderFence {
+    disabled: Option<crate::services::ai_switch::AiDisabled>,
+    hosts: std::sync::Arc<std::collections::HashSet<String>>,
+}
+
+impl ProviderFence {
+    /// Snapshot the global restriction and, only while one applies, the
+    /// provider hosts it covers. Both reads come from process-wide caches, so
+    /// ordinary plugin HTTP costs no query and builds no client. A database
+    /// outage leaves the switch unreadable, which counts as off, but only the
+    /// last known provider hosts are fenced: other destinations stay reachable.
+    async fn load(services: &crate::tap::RequestServices, destination: &str) -> Result<Self, i32> {
+        let disabled = match services.ai_providers.as_deref() {
+            Some(ai) => ai.global_refusal().await,
+            None => match crate::services::ai_switch::AiSwitch::from_env(services.db.clone()) {
+                Ok(switch) => switch.peek(None).await,
+                // Startup refuses an invalid TROVATO_AI, so this only guards a
+                // context that skipped startup: treat it as off for providers.
+                Err(_) => Some(crate::services::ai_switch::AiDisabled::unavailable(None)),
+            },
+        };
+        let hosts = match disabled {
+            Some(_) => crate::services::ai_switch::provider_hosts(&services.db).await,
+            None => Default::default(),
+        };
+        let fence = Self { disabled, hosts };
+        if let Ok(url) = Url::parse(destination)
+            && let Some(refusal) = fence.refusal(&url)
+        {
+            refusal.warn("plugin_http");
+            return Err(host_errors::ERR_AI_DISABLED);
+        }
+        Ok(fence)
+    }
+
+    fn refusal(&self, url: &Url) -> Option<crate::services::ai_switch::AiDisabled> {
+        let host = crate::services::ai_switch::normalize_host(url.host_str()?);
+        self.hosts
+            .contains(&host)
+            .then(|| self.disabled.clone())
+            .flatten()
+    }
+
+    /// Re-read site policy before polling an in-flight request after an invalidation.
+    /// The periodic refresh also works while a cluster has lost Redis.
+    async fn run<T>(
+        services: &crate::tap::RequestServices,
+        url: &str,
+        send: impl Future<Output = Result<T, i32>>,
+    ) -> Result<T, i32> {
+        let mut changes = crate::services::ai_switch::changes();
+        let initial = Self::load(services, url).await?;
+        ACTIVE_PROVIDER_FENCE
+            .scope(std::cell::RefCell::new(initial), async {
+                tokio::pin!(send);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _=changes.changed()=>(),
+                        _=tokio::time::sleep(Duration::from_secs(1))=>(),
+                        result=&mut send=>return result,
+                    }
+                    let updated = Self::load(services, url).await?;
+                    ACTIVE_PROVIDER_FENCE.with(|policy| policy.replace(updated));
+                }
+            })
+            .await
+    }
+}
+
+tokio::task_local! { static ACTIVE_PROVIDER_FENCE: std::cell::RefCell<ProviderFence>; }
+
+fn redirect_refusal(url: &Url) -> Option<crate::services::ai_switch::AiDisabled> {
+    ACTIVE_PROVIDER_FENCE
+        .try_with(|f| f.borrow().refusal(url))
+        .ok()
+        .flatten()
+}
+
 /// Marker error meaning "this outbound request was denied by the SSRF fence"
 /// (a DNS-rebinding resolution or a redirect hop to a private/reserved target).
 ///
@@ -605,9 +694,13 @@ impl std::error::Error for TooManyRedirects {}
 /// original as a source; recovering the marker lets the two client-level SSRF
 /// layers report the same denial code as the pre-send string check.
 fn is_ssrf_block(err: &(dyn std::error::Error + 'static)) -> bool {
+    error_contains::<SsrfBlocked>(err)
+}
+
+fn error_contains<T: std::error::Error + 'static>(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(err);
     while let Some(e) = current {
-        if e.downcast_ref::<SsrfBlocked>().is_some() {
+        if e.downcast_ref::<T>().is_some() {
             return true;
         }
         current = e.source();
@@ -687,6 +780,10 @@ fn revalidating_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         // `previous()` includes the initial URL, so `> 10` matches reqwest's
         // default `Policy::limited(10)` (allow 10 redirects, deny the 11th).
+        if let Some(reason) = redirect_refusal(attempt.url()) {
+            reason.warn("plugin_http");
+            return attempt.error(reason);
+        }
         if attempt.previous().len() > 10 {
             return attempt.error(TooManyRedirects);
         }
@@ -720,6 +817,10 @@ fn revalidating_redirect_policy() -> reqwest::redirect::Policy {
 /// branch for a non-matching name.
 fn entry_redirect_policy(allow_host: String) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
+        if let Some(reason) = redirect_refusal(attempt.url()) {
+            reason.warn("plugin_http");
+            return attempt.error(reason);
+        }
         if attempt.previous().len() > 10 {
             return attempt.error(TooManyRedirects);
         }
@@ -1058,13 +1159,15 @@ async fn execute_http_request(
     }
 
     let response = crate::telemetry::send(req).await.map_err(|e| {
-        if is_ssrf_block(&e) {
+        if error_contains::<crate::services::ai_switch::AiDisabled>(&e) {
+            host_errors::ERR_AI_DISABLED
+        } else if is_ssrf_block(&e) {
             // A rebinding resolution or a redirect hop to a private target was
             // denied by the client-level SSRF layers; report it as the same
             // denial the pre-send string check uses.
             warn!(
                 plugin = %plugin_name,
-                url = %request.url,
+                url = %loggable_url(&request.url),
                 has_allowlist_entries,
                 "blocked HTTP request (rebinding or redirect to private target)"
             );
@@ -1072,14 +1175,14 @@ async fn execute_http_request(
         } else if e.is_timeout() {
             warn!(
                 plugin = %plugin_name,
-                url = %request.url,
+                url = %loggable_url(&request.url),
                 "HTTP request timed out"
             );
             host_errors::ERR_HTTP_TIMEOUT
         } else {
             warn!(
                 plugin = %plugin_name,
-                url = %request.url,
+                url = %loggable_url(&request.url),
                 error = %e,
                 "HTTP request failed"
             );
@@ -1094,7 +1197,7 @@ async fn execute_http_request(
     {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             content_length = content_length,
             max = MAX_RESPONSE_BODY,
             "HTTP response Content-Length exceeds limit"
@@ -1109,7 +1212,7 @@ async fn execute_http_request(
     let body = response.bytes().await.map_err(|e| {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             error = %e,
             "failed to read HTTP response body"
         );
@@ -1119,7 +1222,7 @@ async fn execute_http_request(
     if body.len() > MAX_RESPONSE_BODY {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             body_len = body.len(),
             max = MAX_RESPONSE_BODY,
             "HTTP response body too large"
@@ -1324,26 +1427,30 @@ async fn fetch_stream(
     // Bound the initial-response (connect + headers) phase by the per-read timeout.
     let response = match tokio::time::timeout(per_read_timeout, crate::telemetry::send(req)).await {
         Err(_) => {
-            warn!(plugin = %plugin_name, url = %request.url, "streaming HTTP open timed out");
+            warn!(plugin = %plugin_name, url = %loggable_url(&request.url), "streaming HTTP open timed out");
             return Err(host_errors::ERR_HTTP_TIMEOUT);
         }
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            return Err(if is_ssrf_block(&e) {
-                warn!(
-                    plugin = %plugin_name,
-                    url = %request.url,
-                    has_allowlist_entries,
-                    "blocked streaming HTTP open (rebinding or redirect to private target)"
-                );
-                host_errors::ERR_HTTP_INVALID_URL
-            } else if e.is_timeout() {
-                warn!(plugin = %plugin_name, url = %request.url, "streaming HTTP open timed out");
-                host_errors::ERR_HTTP_TIMEOUT
-            } else {
-                warn!(plugin = %plugin_name, url = %request.url, error = %e, "streaming HTTP open failed");
-                host_errors::ERR_HTTP_REQUEST_FAILED
-            });
+            return Err(
+                if error_contains::<crate::services::ai_switch::AiDisabled>(&e) {
+                    host_errors::ERR_AI_DISABLED
+                } else if is_ssrf_block(&e) {
+                    warn!(
+                        plugin = %plugin_name,
+                        url = %loggable_url(&request.url),
+                        has_allowlist_entries,
+                        "blocked streaming HTTP open (rebinding or redirect to private target)"
+                    );
+                    host_errors::ERR_HTTP_INVALID_URL
+                } else if e.is_timeout() {
+                    warn!(plugin = %plugin_name, url = %loggable_url(&request.url), "streaming HTTP open timed out");
+                    host_errors::ERR_HTTP_TIMEOUT
+                } else {
+                    warn!(plugin = %plugin_name, url = %loggable_url(&request.url), error = %e, "streaming HTTP open failed");
+                    host_errors::ERR_HTTP_REQUEST_FAILED
+                },
+            );
         }
     };
 
@@ -1353,7 +1460,7 @@ async fn fetch_stream(
     {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             content_length = content_length,
             max = max_transfer,
             "streaming HTTP Content-Length exceeds total-transfer ceiling"
@@ -1383,6 +1490,15 @@ async fn fetch_stream(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_logged_url_has_no_query_or_fragment() {
+        assert_eq!(
+            loggable_url("https://n.test/search?q=10%20Downing%20St#x"),
+            "https://n.test/search"
+        );
+        assert_eq!(loggable_url("https://n.test/a"), "https://n.test/a");
+    }
     use crate::plugin::PluginState;
     use crate::tap::RequestState;
 

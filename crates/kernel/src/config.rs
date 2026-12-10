@@ -11,11 +11,16 @@ const DEFAULT_CACHE_TTL: u64 = 60;
 
 /// Cache configuration loaded from `CACHE_TTL*` environment variables.
 ///
-/// Each per-cache TTL defaults to `CACHE_TTL` if its own variable is unset.
+/// The content type and gather query settings are reload intervals, not entry
+/// lifetimes (B332, B349); they keep their `CACHE_TTL_` names for
+/// compatibility. Each per-cache TTL defaults to `CACHE_TTL` if its own variable is unset.
 /// `CACHE_TTL` itself defaults to 60 seconds.
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
-    /// Content type registry reload interval.
+    /// How often each server rereads the content types from the database
+    /// (`CACHE_TTL_CONTENT_TYPES`), to pick up a type written elsewhere whose
+    /// generation bump it missed. Not an expiry: the registry's entries never
+    /// expire on a clock (B332).
     pub ttl_content_types: Duration,
     /// Gather query registry reload interval.
     pub ttl_gather_queries: Duration,
@@ -35,28 +40,26 @@ impl CacheConfig {
     /// Resolution: each `CACHE_TTL_<NAME>` falls back to `CACHE_TTL`,
     /// which itself defaults to 60 seconds.
     pub fn from_env() -> Self {
-        let global = Self::parse_env_u64("CACHE_TTL").unwrap_or(DEFAULT_CACHE_TTL);
-        Self {
-            ttl_content_types: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_CONTENT_TYPES").unwrap_or(global),
-            ),
-            ttl_gather_queries: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_GATHER_QUERIES").unwrap_or(global),
-            ),
-            ttl_permissions: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_PERMISSIONS").unwrap_or(global),
-            ),
-            ttl_users: Duration::from_secs(Self::parse_env_u64("CACHE_TTL_USERS").unwrap_or(300)),
-            ttl_items: Duration::from_secs(Self::parse_env_u64("CACHE_TTL_ITEMS").unwrap_or(300)),
-            ttl_categories: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_CATEGORIES").unwrap_or(300),
-            ),
-        }
+        Self::from_lookup(&env_lookup)
     }
 
-    /// Parse an environment variable as `u64`, returning `None` if unset or invalid.
-    fn parse_env_u64(name: &str) -> Option<u64> {
-        env::var(name).ok().and_then(|v| v.parse().ok())
+    /// Resolve the cache configuration from an arbitrary settings source,
+    /// with the same fallbacks as [`Self::from_env`].
+    pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let read = |name: &str| lookup(name).and_then(|v| v.parse::<u64>().ok());
+        let global = read("CACHE_TTL").unwrap_or(DEFAULT_CACHE_TTL);
+        Self {
+            ttl_content_types: Duration::from_secs(
+                read("CACHE_TTL_CONTENT_TYPES").unwrap_or(global),
+            ),
+            ttl_gather_queries: Duration::from_secs(
+                read("CACHE_TTL_GATHER_QUERIES").unwrap_or(global),
+            ),
+            ttl_permissions: Duration::from_secs(read("CACHE_TTL_PERMISSIONS").unwrap_or(global)),
+            ttl_users: Duration::from_secs(read("CACHE_TTL_USERS").unwrap_or(300)),
+            ttl_items: Duration::from_secs(read("CACHE_TTL_ITEMS").unwrap_or(300)),
+            ttl_categories: Duration::from_secs(read("CACHE_TTL_CATEGORIES").unwrap_or(300)),
+        }
     }
 }
 
@@ -88,6 +91,31 @@ pub(crate) fn parse_or<T: std::str::FromStr>(lookup: Lookup<'_>, name: &str, def
     lookup(name)
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default)
+}
+
+/// The upload ceiling from `UPLOAD_MAX_FILE_SIZE`: bytes or a `KiB`, `MiB` or
+/// `GiB` suffix, 10 MiB when unset or empty. A value that is not a size, or is
+/// above 1 GiB (an upload is held in memory), stops the process starting with
+/// a message that says why, rather than quietly running with another number.
+pub(crate) fn upload_ceiling_from(lookup: Lookup<'_>) -> Result<u64> {
+    use crate::file::limits::{
+        DEFAULT_UPLOAD_MAX_FILE_SIZE, MAX_UPLOAD_CEILING, UPLOAD_CEILING_VARIABLE, format_size,
+        parse_size,
+    };
+    let Some(raw) = lookup(UPLOAD_CEILING_VARIABLE).filter(|v| !v.trim().is_empty()) else {
+        return Ok(DEFAULT_UPLOAD_MAX_FILE_SIZE);
+    };
+    let bytes = parse_size(&raw).map_err(|e| anyhow::anyhow!("{UPLOAD_CEILING_VARIABLE}: {e}"))?;
+    if bytes > MAX_UPLOAD_CEILING {
+        anyhow::bail!(
+            "{UPLOAD_CEILING_VARIABLE} is {}, above the {} limit: an upload is held in memory, \
+             so a larger ceiling is refused (use a value up to {})",
+            format_size(bytes),
+            format_size(MAX_UPLOAD_CEILING),
+            format_size(MAX_UPLOAD_CEILING),
+        );
+    }
+    Ok(bytes)
 }
 
 /// The shortest `HEALTH_TOKEN` accepted: it is checked on requests that no
@@ -458,6 +486,13 @@ pub struct RuntimeConfig {
     /// `crate::middleware::edge_cache`.
     pub edge_cache: crate::middleware::EdgeCacheConfig,
 
+    /// The largest upload the process accepts, in bytes (`UPLOAD_MAX_FILE_SIZE`,
+    /// bytes or a `KiB`, `MiB` or `GiB` suffix; default 10 MiB, at most 1 GiB).
+    /// An administrator can set lower limits on `/admin/config/media`, never
+    /// higher ones. An upload is held in memory, so concurrent uploads times
+    /// this must fit in it.
+    pub upload_max_file_size: u64,
+
     /// Process-level overrides of the timer throttles (B278):
     /// `TIMER_MAX_CONCURRENT`, `TIMER_MAX_PER_PLUGIN`, `TIMER_MIN_REPEAT_SECS`
     /// and `TIMER_MAX_PAYLOAD_BYTES`. Each one set wins over the
@@ -548,6 +583,12 @@ pub struct Config {
     /// address. See [`crate::plugin_http_allow`].
     pub(crate) plugin_http_private_allow: crate::plugin_http_allow::PluginHttpAllow,
 
+    /// Plugins the operator allows to mail an address they supply
+    /// (`PLUGIN_MAIL_ADDRESS_ALLOW`), the second half of the double opt in for
+    /// `mail.send-to-address`. Empty (the default) grants none. See
+    /// [`crate::plugin_mail_allow`].
+    pub plugin_mail_address_allow: crate::plugin_mail_allow::PluginMailAddressAllow,
+
     /// SMTP host for email delivery. When None, email is disabled.
     pub smtp_host: Option<String>,
 
@@ -569,6 +610,10 @@ pub struct Config {
     /// Which providers fill each slot (`SLOT_MAIL_TRANSPORT`, `SLOT_MAIL_TRANSPORT_BULK`).
     /// Every slot on its built in provider unless the operator says otherwise.
     pub slots: crate::slots::SlotChoices,
+
+    /// Days a found geocoding answer is cached (`GEOCODE_CACHE_DAYS`, default 30;
+    /// at least 1). A `not_found` answer is cached for one day regardless.
+    pub geocode_cache_days: u32,
 
     /// Public site URL for constructing links in emails.
     pub site_url: String,
@@ -639,8 +684,19 @@ pub struct Config {
     /// Mail outbox, worker and limit settings (BG18). See [`MailConfig`].
     pub mail: MailConfig,
 
+    /// The operator's AI setting (`TROVATO_AI`: `on`, the default, `off`, or
+    /// `off:<features>`), fixed for the life of the process. The AI services
+    /// are built from it; a test steers one app's setting here rather than
+    /// through the environment, which every app in the process reads.
+    pub ai_operator: String,
+
     /// The configuration request handling reads. See [`RuntimeConfig`].
     pub runtime: RuntimeConfig,
+
+    /// The `CACHE_TTL*` settings the long-lived services read once, at
+    /// construction. Carried here so a caller (a test) can steer one app's
+    /// caches without setting a process-wide environment variable.
+    pub cache: CacheConfig,
 }
 
 /// Mail outbox, worker and limit settings (BG18, `docs/design/mail-queue.md`).
@@ -822,6 +878,54 @@ pub(crate) fn split_search_path_value(
     }
 }
 
+/// Log one WARN for each directory the server will write that it cannot
+/// create or write to, naming the setting to change. Never fails: search and
+/// uploads report the same problem when they run.
+pub fn warn_unwritable_dirs(config: &Config) {
+    let pagefind = &config.runtime.pagefind_output_dir;
+    // The index is built in a directory beside the output directory.
+    let build_parent = pagefind
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let mut dirs = vec![(pagefind.clone(), "PAGEFIND_OUTPUT_DIR")];
+    dirs.push((
+        build_parent,
+        "PAGEFIND_OUTPUT_DIR (the build directory beside it)",
+    ));
+    if matches!(config.file_storage, crate::file::StorageConfig::Local) {
+        dirs.push((config.uploads_dir.clone(), "UPLOADS_DIR"));
+    }
+    for (dir, setting) in dirs {
+        if let Err(e) = dir_is_writable(&dir) {
+            tracing::warn!(
+                path = %dir.display(),
+                error = %e,
+                "{setting} is not writable; set it, or DATA_DIR, to a writable directory"
+            );
+        }
+    }
+}
+
+/// Create `dir` if missing, then prove a file can be written in it.
+fn dir_is_writable(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    // `create_new` never opens, truncates or follows anything that exists, and
+    // the nanosecond suffix keeps servers sharing a volume apart.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let probe = dir.join(format!(
+        ".trovato-write-check-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    std::fs::remove_file(&probe)
+}
+
 impl Config {
     /// Load configuration from environment variables.
     ///
@@ -876,8 +980,12 @@ impl Config {
         let templates_dirs = settings.search_path("TEMPLATES_DIR", "./templates");
         let themes_dirs = settings.search_path("THEMES_DIR", "./themes");
         let static_dirs = settings.search_path("STATIC_DIR", "./static");
+        // `DATA_DIR` moves both writable defaults under one directory; an
+        // explicit `UPLOADS_DIR` or `PAGEFIND_OUTPUT_DIR` still wins.
+        let data_dir = get("DATA_DIR").map(PathBuf::from);
         let pagefind_output_dir = get("PAGEFIND_OUTPUT_DIR")
             .map(PathBuf::from)
+            .or_else(|| data_dir.as_ref().map(|d| d.join("pagefind")))
             .unwrap_or_else(|| {
                 static_dirs
                     .first()
@@ -888,6 +996,7 @@ impl Config {
 
         let uploads_dir = get("UPLOADS_DIR")
             .map(PathBuf::from)
+            .or_else(|| data_dir.as_ref().map(|d| d.join("uploads")))
             .unwrap_or_else(|| PathBuf::from("./uploads"));
 
         let files_url = get("FILES_URL").unwrap_or_else(|| "/files".to_string());
@@ -914,6 +1023,14 @@ impl Config {
         )
         .map_err(|e| anyhow::anyhow!("PLUGIN_HTTP_PRIVATE_ALLOW: {e}"))?;
 
+        // The operator half of the double opt in for `mail.send-to-address`.
+        // A bad entry is a hard error for the same reason as above: a dropped
+        // entry would leave an operator believing a plugin can mail a guest.
+        let plugin_mail_address_allow = crate::plugin_mail_allow::PluginMailAddressAllow::parse(
+            &get("PLUGIN_MAIL_ADDRESS_ALLOW").unwrap_or_default(),
+        )
+        .map_err(|e| anyhow::anyhow!("PLUGIN_MAIL_ADDRESS_ALLOW: {e}"))?;
+
         let smtp_host = get("SMTP_HOST");
 
         let smtp_port = match get("SMTP_PORT") {
@@ -939,6 +1056,8 @@ impl Config {
         // transport the operator did not choose.
         let slots = crate::slots::SlotChoices::from_settings(|k| get(k))
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let geocode_cache_days = parse_or(get, "GEOCODE_CACHE_DAYS", 30u32).clamp(1, 3650);
 
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
 
@@ -1001,6 +1120,15 @@ impl Config {
         };
         let shutdown_drain =
             Duration::from_secs(parse_or(get, "SHUTDOWN_DRAIN_SECS", default_drain));
+        // A value that is set but not Unicode is refused, as the switch itself
+        // refuses it, rather than read as unset and so as AI on.
+        let ai_operator = match get("TROVATO_AI") {
+            Some(value) => value,
+            None if (settings.get_os)("TROVATO_AI").is_some() => {
+                anyhow::bail!("invalid TROVATO_AI: the value is not valid Unicode")
+            }
+            None => "on".to_string(),
+        };
         let health_token = get("HEALTH_TOKEN").filter(|t| !t.trim().is_empty());
         // The probes have no rate limit, so the token must not be guessable.
         if let Some(token) = &health_token
@@ -1086,6 +1214,7 @@ impl Config {
                 .transpose()
                 .context("CRON_INTERVAL_SECS must be a valid non-negative integer")?,
             edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
+            upload_max_file_size: upload_ceiling_from(get)?,
             timer_overrides: crate::timer::TimerOverrides::from_lookup(get)?,
             serve_unmanaged_files,
         };
@@ -1103,6 +1232,7 @@ impl Config {
             cookie_same_site,
             disabled_plugins,
             plugin_http_private_allow,
+            plugin_mail_address_allow,
             smtp_host,
             smtp_port,
             smtp_username,
@@ -1110,6 +1240,7 @@ impl Config {
             smtp_encryption,
             smtp_from_email,
             slots,
+            geocode_cache_days,
             site_url,
             gather_max_page_size,
             language_negotiation_methods,
@@ -1121,8 +1252,10 @@ impl Config {
             migrate_on_start,
             shutdown_drain,
             health_token,
+            ai_operator,
             mail: MailConfig::from_lookup(get),
             runtime,
+            cache: CacheConfig::from_lookup(get),
         })
     }
 }
@@ -1258,6 +1391,29 @@ mod config_tests {
         let mut pairs = vec![("DATABASE_URL", "postgres://localhost/x")];
         pairs.extend_from_slice(extra);
         config_from(&pairs).expect("config resolves")
+    }
+
+    /// `TROVATO_AI`: unset is on; a value that is set but not Unicode fails
+    /// startup instead of being read as unset, which would turn AI on.
+    #[cfg(unix)]
+    #[test]
+    fn ai_operator_setting_refuses_a_non_unicode_value() {
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(with_db(&[]).ai_operator, "on");
+        assert_eq!(with_db(&[("TROVATO_AI", "off")]).ai_operator, "off");
+        let get =
+            |name: &str| (name == "DATABASE_URL").then(|| "postgres://localhost/x".to_string());
+        let get_os = |name: &str| match name {
+            "DATABASE_URL" => Some(std::ffi::OsString::from("postgres://localhost/x")),
+            "TROVATO_AI" => Some(std::ffi::OsString::from_vec(b"of\xfff".to_vec())),
+            _ => None,
+        };
+        let err = Config::from_settings(&Settings {
+            get: &get,
+            get_os: &get_os,
+        })
+        .expect_err("a non-Unicode TROVATO_AI is refused");
+        assert!(err.to_string().contains("TROVATO_AI"), "{err:#}");
     }
 
     /// `CRON_INTERVAL_SECS` (B178): unset or empty leaves the site setting in
@@ -1413,6 +1569,51 @@ mod config_tests {
             err.contains("CLIENT_IP_STORAGE") && err.contains("hashed"),
             "{err}"
         );
+    }
+
+    /// `DATA_DIR` unset leaves both writable defaults where they have always
+    /// been.
+    #[test]
+    fn data_dir_unset_keeps_the_defaults() {
+        let config = with_db(&[]);
+        assert_eq!(config.uploads_dir, PathBuf::from("./uploads"));
+        assert_eq!(
+            config.runtime.pagefind_output_dir,
+            PathBuf::from("./static/pagefind")
+        );
+    }
+
+    /// `DATA_DIR` set moves uploads and the search index under it.
+    #[test]
+    fn data_dir_moves_uploads_and_the_search_index() {
+        let config = with_db(&[("DATA_DIR", "/data")]);
+        assert_eq!(config.uploads_dir, PathBuf::from("/data/uploads"));
+        assert_eq!(
+            config.runtime.pagefind_output_dir,
+            PathBuf::from("/data/pagefind")
+        );
+    }
+
+    /// An explicit `UPLOADS_DIR` or `PAGEFIND_OUTPUT_DIR` wins over `DATA_DIR`.
+    #[test]
+    fn explicit_dirs_win_over_data_dir() {
+        let config = with_db(&[
+            ("DATA_DIR", "/data"),
+            ("UPLOADS_DIR", "/up"),
+            ("PAGEFIND_OUTPUT_DIR", "/pf"),
+        ]);
+        assert_eq!(config.uploads_dir, PathBuf::from("/up"));
+        assert_eq!(config.runtime.pagefind_output_dir, PathBuf::from("/pf"));
+    }
+
+    /// A directory that cannot be created is reported, not fatal.
+    #[test]
+    fn unwritable_dir_is_an_error_not_a_panic() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("plain-file");
+        std::fs::write(&file, b"").expect("file");
+        assert!(dir_is_writable(&file.join("sub")).is_err());
+        assert!(dir_is_writable(&tmp.path().join("a/b")).is_ok());
     }
 
     /// `PAGEFIND_OUTPUT_DIR` moves the index, say onto a volume every server
@@ -1796,6 +1997,37 @@ mod config_tests {
         );
     }
 
+    /// `PLUGIN_MAIL_ADDRESS_ALLOW` unset grants no plugin the right to mail an
+    /// address it supplies.
+    #[test]
+    fn plugin_mail_address_allow_defaults_empty() {
+        assert!(with_db(&[]).plugin_mail_address_allow.is_empty());
+    }
+
+    /// Named plugins are carried on the config.
+    #[test]
+    fn plugin_mail_address_allow_parses_names() {
+        let config = with_db(&[("PLUGIN_MAIL_ADDRESS_ALLOW", "booking, contact_form")]);
+        assert!(config.plugin_mail_address_allow.allows("booking"));
+        assert!(config.plugin_mail_address_allow.allows("contact_form"));
+        assert!(!config.plugin_mail_address_allow.allows("other"));
+    }
+
+    /// A malformed entry refuses startup naming the setting and the entry.
+    #[test]
+    fn plugin_mail_address_allow_malformed_entry_refuses_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("PLUGIN_MAIL_ADDRESS_ALLOW", "booking,Not A Plugin"),
+        ])
+        .expect_err("a malformed entry must fail startup");
+        let message = err.to_string();
+        assert!(
+            message.contains("PLUGIN_MAIL_ADDRESS_ALLOW"),
+            "got: {message}"
+        );
+        assert!(message.contains("Not A Plugin"), "got: {message}");
+    }
     /// `PLUGIN_HTTP_PRIVATE_ALLOW` unset keeps the allowlist empty: today's
     /// behaviour, no plugin reaches a private or loopback address (test h).
     #[test]
@@ -1893,5 +2125,50 @@ mod config_tests {
             ])
             .unwrap_or_else(|e| panic!("{good} must start up, got: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod upload_ceiling_tests {
+    use super::upload_ceiling_from;
+
+    fn ceiling(value: Option<&str>) -> anyhow::Result<u64> {
+        let value = value.map(str::to_string);
+        upload_ceiling_from(&move |name| {
+            assert_eq!(name, "UPLOAD_MAX_FILE_SIZE");
+            value.clone()
+        })
+    }
+
+    #[test]
+    fn unset_is_ten_mebibytes() {
+        assert_eq!(ceiling(None).unwrap(), 10 * 1024 * 1024);
+        assert_eq!(ceiling(Some("  ")).unwrap(), 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn bytes_and_suffixes_are_read() {
+        assert_eq!(ceiling(Some("2048")).unwrap(), 2048);
+        assert_eq!(ceiling(Some("64 KiB")).unwrap(), 64 * 1024);
+        assert_eq!(ceiling(Some("30MiB")).unwrap(), 30 * 1024 * 1024);
+        assert_eq!(ceiling(Some("1GiB")).unwrap(), 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn above_a_gibibyte_or_not_a_size_stops_startup_with_a_message() {
+        let message = ceiling(Some("2 GiB")).unwrap_err().to_string();
+        assert!(
+            message.contains("UPLOAD_MAX_FILE_SIZE") && message.contains("1 GiB"),
+            "{message}"
+        );
+        assert!(ceiling(Some("1025 MiB")).is_err());
+        assert!(
+            ceiling(Some("lots"))
+                .unwrap_err()
+                .to_string()
+                .contains("UPLOAD_MAX_FILE_SIZE")
+        );
+        assert!(ceiling(Some("0")).is_err());
     }
 }

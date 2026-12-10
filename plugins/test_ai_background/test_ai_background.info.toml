@@ -14,5 +14,5 @@ weight = 0
 # (P11c / D-40) authorizes an AI call from tap_cron. `logging` is present because
 # the #[plugin_tap] macro references the logging import.
 [capabilities]
-host_interfaces = ["logging", "ai-api"]
+host_interfaces = ["logging", "ai-api", "http"]
 ai_background = true

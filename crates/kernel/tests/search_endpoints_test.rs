@@ -99,6 +99,15 @@ fn the_search_page_does_not_override_the_endpoints() {
     run_test(async {
         let app = shared_app().await;
 
+        // The config block is Pagefind mode's (B284): publish the index's
+        // pointer, as a built index does, so the page is the browser's.
+        let dir = app.state.runtime().pagefind_output_dir.clone();
+        std::fs::create_dir_all(&dir).expect("create the output directory");
+        std::fs::write(dir.join("pagefind-entry.json"), "{}").expect("write the pointer");
+        common::defer_cleanup(move || async move {
+            let _ = std::fs::remove_file(dir.join("pagefind-entry.json"));
+        });
+
         let response = app
             .request(Request::get("/search").body(Body::empty()).unwrap())
             .await;

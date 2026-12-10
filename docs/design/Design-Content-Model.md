@@ -7,6 +7,13 @@ stored and how a save moves through them. The shape follows one choice: keep
 every custom field in one column so that loading an item never joins a table
 per field.
 
+> **Target model.** This page describes the code as it is. Comments, category
+> tags, form submissions and user profiles are moving into the item model with
+> fields and generic field validation, as designed in
+> [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
+> the comment, category and field validation sections below describe the
+> current code, and that document describes the target.
+
 ---
 
 ## Items and the content type system
@@ -87,7 +94,7 @@ The `fields` object is keyed by field name. A field's `FieldType` decides the
 stored shape, and the one place that knows each shape is
 `content::field_value`. The kinds are `Text`, `TextLong`, `Integer`, `Float`,
 `Boolean`, `RecordReference`, `CategoryReference`, `File`, `Date`, `Email`,
-`Link`, `List`, `Telephone`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
+`Link`, `List`, `Telephone`, `DateTime`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
 `FieldType` is `#[non_exhaustive]`, so a new kind is an addition.
 
 | Kind | Stored as |
@@ -99,6 +106,7 @@ stored shape, and the one place that knows each shape is
 | `CategoryReference(category)` | A JSON array of tag UUID strings, whatever the field's cardinality. |
 | `Link` | `{"uri": "...", "title": "...", "new_tab": true}`, the last two left out when empty. |
 | `Telephone` | `{"value": "as entered", "e164": "+..."}`, `e164` left out when no country prefix is recognisable. |
+| `DateTime` | `{"value": "2026-12-01T22:00", "zone": "America/New_York", "utc": "2026-12-02T03:00:00Z"}`: a wall clock time (`YYYY-MM-DDTHH:MM[:SS]`), an IANA zone and the UTC instant. A writer sends `value` and `zone`; the kernel computes `utc` on every write and ignores one it is sent. A zone the database does not know, a missing zone and a local time inside a spring forward gap are refused; a time that happens twice (a fall back overlap) is the earlier instant. Gather sorts and compares by `utc`; search does not index it. |
 | `Compound`, `Blocks` | A JSON array of `{type, weight, data}` sections. |
 | `PageBuilder` | A component tree: `{"root": {...}, "content": [...]}`. |
 

@@ -195,6 +195,16 @@ fn validate_sub_field(
                 ));
             }
         }
+        FieldType::DateTime => {
+            if !value.is_null()
+                && extract_str(value).is_none_or(|s| !s.is_empty())
+                && let Err(e) = crate::content::datetime::resolve_value(value)
+            {
+                errors.push(format!(
+                    "{field_label}: section {section_pos} '{label}' {e}"
+                ));
+            }
+        }
         FieldType::Boolean => {
             // Booleans are flexible — accept bool, number, or string "0"/"1"/"true"/"false"
         }
@@ -373,7 +383,14 @@ fn sanitize_compound_sections(
                 let mut filtered = serde_json::Map::new();
                 for (k, v) in data {
                     if allowed_keys.contains(k.as_str()) {
-                        filtered.insert(k.clone(), v.clone());
+                        let mut v = v.clone();
+                        let is_datetime = schema.fields.iter().any(|f| {
+                            f.field_name == *k && matches!(f.field_type, FieldType::DateTime)
+                        });
+                        if is_datetime {
+                            crate::content::field_value::canonicalize_datetime_value(&mut v);
+                        }
+                        filtered.insert(k.clone(), v);
                     }
                 }
                 serde_json::Value::Object(filtered)
@@ -1131,6 +1148,48 @@ mod tests {
         let errors = process_compound_fields(&mut fields, &field_defs);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("invalid compound field data"));
+    }
+
+    fn when_schema() -> SectionTypeSchema {
+        SectionTypeSchema {
+            machine_name: "when".to_string(),
+            label: "When".to_string(),
+            fields: vec![SectionFieldSchema {
+                field_name: "at".to_string(),
+                field_type: FieldType::DateTime,
+                label: "At".to_string(),
+                required: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_date_time_in_a_section_is_checked_and_its_instant_recomputed() {
+        let mut field_def = make_field_def(vec!["when"], None, None, vec![when_schema()]);
+        field_def.field_name = "body".to_string();
+        let defs = vec![field_def];
+        let process = |at: serde_json::Value| {
+            let json = serde_json::json!({"sections": [{"type": "when", "weight": 0, "data": {"at": at}}]});
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "body".to_string(),
+                serde_json::Value::String(json.to_string()),
+            );
+            let errors = process_compound_fields(&mut fields, &defs);
+            (errors, fields)
+        };
+        let (errors, _) =
+            process(serde_json::json!({"value": "2026-03-08T02:30", "zone": "America/New_York"}));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("does not exist"), "{errors:?}");
+        let (errors, fields) = process(
+            serde_json::json!({"value": "2026-12-01T22:00", "zone": "Europe/London", "utc": "bogus"}),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            fields["body"]["sections"][0]["data"]["at"]["utc"],
+            "2026-12-01T22:00:00Z"
+        );
     }
 
     #[test]

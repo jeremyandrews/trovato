@@ -10,9 +10,11 @@ implements = ["tap_menu", "tap_api"]
 weight = 0
 
 # `user-api` with `user_directory` for the load_users callback, and `mail`
-# with `mail_users` for the mail_user callback (B73). A test drops each
+# with `mail_users` for the mail_user callback (B73) and `mail_addresses` for
+# the mail_address callback (B483). A test drops each
 # capability from a copy of this manifest to see the refusal.
 [capabilities]
 host_interfaces = ["logging", "user-api", "mail"]
 user_directory = true
 mail_users = true
+mail_addresses = true
