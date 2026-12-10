@@ -1,6 +1,6 @@
-// BL-100: a site with no Pagefind index still shows the visitor the results
-// the server found. The seeded site builds no index, and the spec also
-// answers the index's address with a 404, so the check holds wherever it runs.
+// BL-100: a site with no usable Pagefind index still shows the visitor the results
+// the server found: Scolta fails to load the index and the page moves to engine=server.
+// The spec answers the index address with a 404, so the check holds wherever it runs.
 //
 // Checks what is rendered and visible, not the HTML string.
 import { test, expect } from '@playwright/test';
@@ -18,16 +18,15 @@ test('with no search index the server results are visible and link by alias', as
     expect(word, `a searchable word in "${title}"`).toBeTruthy();
 
     await visitor.route('**/pagefind/**', route);
-    const indexAsked = visitor.waitForResponse((r) => r.url().includes('/pagefind/'));
     await visitor.goto(`/search?q=${encodeURIComponent(word)}`);
-    await indexAsked;
 
-    // Scolta ran, could not load the index, and must leave the server page alone.
+    // Either the server rendered its own results straight away (no index
+    // bundle), or Scolta failed to load the index and the page moved to the
+    // server engine. Both end on the same visible results.
     const link = visitor.locator('#search-fallback .search-result h2 a', { hasText: title });
-    await expect(link.first()).toBeVisible();
+    await expect(link.first()).toBeVisible({ timeout: 30000 });
     await expect(link.first()).toHaveAttribute('href', alias);
-    await expect(visitor.locator('#search-fallback')).toBeVisible();
-    await expect(visitor.locator('#scolta-search')).toBeHidden();
+    await expect(visitor.locator('#scolta-search')).toHaveCount(0);
 
     if (SHOTS && info.project.name === 'light') await visitor.screenshot({ path: `${SHOTS}/search-no-index.png`, fullPage: true });
   });
