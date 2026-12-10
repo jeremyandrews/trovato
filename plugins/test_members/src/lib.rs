@@ -1,118 +1,136 @@
 //! B73 e2e fixture: a plugin that works with the site's **members** by id.
 //!
-//! One public `api` route per host function it exercises, each answering the
-//! host function's result, or its error code, as JSON, so a kernel test can
-//! drive the real wasm over HTTP and read back exactly what the plugin saw.
-//! The routes are public on purpose: the gate under test is the plugin's
-//! manifest capability, not a permission.
+//! One tool per host function it exercises, each answering the host
+//! function's result, or its error code, so a kernel test can drive the real
+//! wasm through the invoker and read back exactly what the plugin saw. The
+//! tools are open to anyone who may `access content` on purpose: the gate
+//! under test is the plugin's manifest capability, not a permission.
 
 use trovato_sdk::host;
 use trovato_sdk::prelude::*;
-use trovato_sdk::types::{ApiRequest, ApiResponse, MenuRoute};
 
-/// Register the routes.
+const LOAD_USERS: &str = "test_members_load_users";
+const FIND_BY_NAME: &str = "test_members_find_by_name";
+const FIND_BY_NAME_PREFIX: &str = "test_members_find_by_name_prefix";
+const MAIL_USER: &str = "test_members_mail_user";
+const MAIL_ADDRESS: &str = "test_members_mail_address";
+
+fn object(properties: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"type": "object", "properties": properties})
+}
+
+/// Declare the tools.
 #[plugin_tap]
-pub fn tap_menu() -> Vec<MenuRoute> {
+pub fn tap_tools() -> Vec<ToolDeclaration> {
+    let any = serde_json::json!({});
     vec![
-        // Public facts about users by id: `?ids=a,b,c`.
-        MenuRoute::route("GET", "/test-members/users", "load_users").title("Load users"),
-        // The one account named `?name=`, or null.
-        MenuRoute::route("GET", "/test-members/find-by-name", "find_by_name")
-            .title("Find a user by name"),
-        // Up to 10 accounts whose name starts with `?prefix=`.
-        MenuRoute::route(
-            "GET",
-            "/test-members/find-by-name-prefix",
-            "find_by_name_prefix",
+        // Public facts about users by id.
+        ToolDeclaration::read(
+            LOAD_USERS,
+            "Load users",
+            "Load public facts about users by id.",
+            "access content",
         )
-        .title("Find users by name prefix"),
-        // Mail one member: `?user_id=&subject=&body=`, or `&body_len=N` for a
-        // body of N bytes too long to put in a URL. A GET with a side effect,
-        // which only a test fixture may have: it keeps the test free of a
-        // session and a form token, neither of which is under test.
-        MenuRoute::route("GET", "/test-members/mail-user", "mail_user").title("Mail a member"),
-        // Mail one address: `?address=&subject=&body=`. Same shape and same
-        // reason for being a GET as the route above (B483).
-        MenuRoute::route("GET", "/test-members/mail-address", "mail_address")
-            .title("Mail an address"),
+        .input_schema(object(serde_json::json!({"ids": {"type": "string"}})))
+        .output_schema(object(serde_json::json!({"users": any, "code": any}))),
+        // The one account named `name`, or null.
+        ToolDeclaration::read(
+            FIND_BY_NAME,
+            "Find a user by name",
+            "Find the one account with a name.",
+            "access content",
+        )
+        .input_schema(object(serde_json::json!({"name": {"type": "string"}})))
+        .output_schema(object(serde_json::json!({"user": any, "code": any}))),
+        // Up to 10 accounts whose name starts with `prefix`.
+        ToolDeclaration::read(
+            FIND_BY_NAME_PREFIX,
+            "Find users by name prefix",
+            "Find up to ten accounts whose name starts with a prefix.",
+            "access content",
+        )
+        .input_schema(object(serde_json::json!({"prefix": {"type": "string"}})))
+        .output_schema(object(serde_json::json!({"users": any, "code": any}))),
+        // Mail one member: `body_len` is a body of that many bytes, for a body
+        // too long to put in a request by hand.
+        ToolDeclaration::write(
+            MAIL_USER,
+            "Mail a member",
+            "Send a message to one member.",
+            "access content",
+        )
+        .input_schema(object(serde_json::json!({
+            "user_id": {"type": "string"},
+            "subject": {"type": "string"},
+            "body": {"type": "string"},
+            "body_len": {"type": "integer", "minimum": 0}
+        })))
+        .output_schema(object(serde_json::json!({"sent": {"type": "boolean"}, "code": any}))),
+        // Mail one address (B483).
+        ToolDeclaration::write(
+            MAIL_ADDRESS,
+            "Mail an address",
+            "Send a message to one address.",
+            "access content",
+        )
+        .input_schema(object(serde_json::json!({
+            "address": {"type": "string"},
+            "subject": {"type": "string"},
+            "body": {"type": "string"}
+        })))
+        .output_schema(object(serde_json::json!({"sent": {"type": "boolean"}, "code": any}))),
     ]
 }
 
-/// Dispatch a request to its callback.
+/// Answer one tool call.
 #[plugin_tap]
-pub fn tap_page(request: ApiRequest) -> ApiResponse {
-    match request.callback.as_str() {
-        "load_users" => load_users(&request),
-        "find_by_name" => find_by_name(&request),
-        "find_by_name_prefix" => find_by_name_prefix(&request),
-        "mail_user" => mail_user(&request),
-        "mail_address" => mail_address(&request),
-        other => ApiResponse::error(404, &format!("no such callback: {other}")),
+pub fn tap_tool(request: ToolRequest) -> ToolResponse {
+    let field = |name: &str| request.input[name].as_str().unwrap_or_default().to_string();
+    match request.tool.as_str() {
+        LOAD_USERS => {
+            let ids = field("ids");
+            let ids: Vec<&str> = ids.split(',').filter(|id| !id.is_empty()).collect();
+            ToolResponse::output(match host::load_users(&ids) {
+                Ok(users) => serde_json::json!({ "users": users }),
+                Err(code) => serde_json::json!({ "code": code }),
+            })
+        }
+        FIND_BY_NAME => ToolResponse::output(match host::find_user_by_name(&field("name")) {
+            Ok(user) => serde_json::json!({ "user": user }),
+            Err(code) => serde_json::json!({ "code": code }),
+        }),
+        FIND_BY_NAME_PREFIX => {
+            ToolResponse::output(match host::find_users_by_name_prefix(&field("prefix")) {
+                Ok(users) => serde_json::json!({ "users": users }),
+                Err(code) => serde_json::json!({ "code": code }),
+            })
+        }
+        MAIL_USER => {
+            if request.mode == ToolMode::Describe {
+                return ToolResponse::described(format!("Would mail the member {}.", field("user_id")));
+            }
+            let body = match request.input["body_len"].as_u64() {
+                Some(len) => "b".repeat(usize::try_from(len).unwrap_or(0)),
+                None => field("body"),
+            };
+            ToolResponse::output(match host::mail_send_to_user(&field("user_id"), &field("subject"), &body) {
+                Ok(()) => serde_json::json!({ "sent": true }),
+                Err(code) => serde_json::json!({ "sent": false, "code": code }),
+            })
+        }
+        MAIL_ADDRESS => {
+            if request.mode == ToolMode::Describe {
+                return ToolResponse::described(format!("Would mail {}.", field("address")));
+            }
+            ToolResponse::output(
+                match host::mail_send_to_address(&field("address"), &field("subject"), &field("body")) {
+                    Ok(()) => serde_json::json!({ "sent": true }),
+                    Err(code) => serde_json::json!({ "sent": false, "code": code }),
+                },
+            )
+        }
+        other => ToolResponse::not_found(format!("no such tool: {other}")),
     }
-}
-
-/// Look up the users named in `?ids=` (comma separated) and answer
-/// `{users}` or `{code}`.
-fn load_users(request: &ApiRequest) -> ApiResponse {
-    let ids = request.query.get("ids").cloned().unwrap_or_default();
-    let ids: Vec<&str> = ids.split(',').filter(|id| !id.is_empty()).collect();
-    let answer = match host::load_users(&ids) {
-        Ok(users) => serde_json::json!({ "users": users }),
-        Err(code) => serde_json::json!({ "code": code }),
-    };
-    ApiResponse::json(&answer).unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
-}
-
-/// Look up the user named `?name=` and answer `{user}` (`null` for no match)
-/// or `{code}`.
-fn find_by_name(request: &ApiRequest) -> ApiResponse {
-    let name = request.query.get("name").cloned().unwrap_or_default();
-    let answer = match host::find_user_by_name(&name) {
-        Ok(user) => serde_json::json!({ "user": user }),
-        Err(code) => serde_json::json!({ "code": code }),
-    };
-    ApiResponse::json(&answer).unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
-}
-
-/// Look up users whose name starts with `?prefix=` and answer `{users}` or
-/// `{code}`.
-fn find_by_name_prefix(request: &ApiRequest) -> ApiResponse {
-    let prefix = request.query.get("prefix").cloned().unwrap_or_default();
-    let answer = match host::find_users_by_name_prefix(&prefix) {
-        Ok(users) => serde_json::json!({ "users": users }),
-        Err(code) => serde_json::json!({ "code": code }),
-    };
-    ApiResponse::json(&answer).unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
-}
-
-/// Send `?subject=` and `?body=` (or `?body_len=` bytes of `b`) to the member
-/// `?user_id=`, and answer `{sent: true}` or `{sent: false, code}`.
-///
-/// The plugin names a user, never an address, and gets back only whether it was
-/// sent or the code it was refused with.
-fn mail_user(request: &ApiRequest) -> ApiResponse {
-    let field = |name: &str| request.query.get(name).cloned().unwrap_or_default();
-    let body = match field("body_len").parse::<usize>() {
-        Ok(len) => "b".repeat(len),
-        Err(_) => field("body"),
-    };
-    let answer = match host::mail_send_to_user(&field("user_id"), &field("subject"), &body) {
-        Ok(()) => serde_json::json!({ "sent": true }),
-        Err(code) => serde_json::json!({ "sent": false, "code": code }),
-    };
-    ApiResponse::json(&answer).unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
-}
-
-/// Send `?subject=` and `?body=` to the address `?address=` through
-/// `send-to-address`, and answer `{sent: true}` or `{sent: false, code}`.
-fn mail_address(request: &ApiRequest) -> ApiResponse {
-    let field = |name: &str| request.query.get(name).cloned().unwrap_or_default();
-    let answer =
-        match host::mail_send_to_address(&field("address"), &field("subject"), &field("body")) {
-            Ok(()) => serde_json::json!({ "sent": true }),
-            Err(code) => serde_json::json!({ "sent": false, "code": code }),
-        };
-    ApiResponse::json(&answer).unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
 }
 
 #[cfg(test)]
@@ -121,16 +139,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_api_route_has_a_callback_the_dispatcher_knows() {
-        for route in __inner_tap_menu() {
-            let request = ApiRequest::new(&route.callback, "GET", &route.path, "", false);
-            assert_ne!(__inner_tap_page(request).status, 404, "{}", route.callback);
+    fn every_declared_tool_has_an_answer_the_dispatcher_knows() {
+        for declaration in __inner_tap_tools() {
+            assert!(declaration.name.starts_with("test_members_"));
+            let answer = __inner_tap_tool(ToolRequest::new(
+                declaration.name.clone(),
+                serde_json::json!({}),
+                ToolMode::Describe,
+                "00000000-0000-0000-0000-000000000001",
+            ));
+            let not_found = answer.error.is_some_and(|e| e.kind == "not_found");
+            assert!(!not_found, "{}", declaration.name);
         }
     }
 
     #[test]
-    fn an_unknown_callback_is_a_404_not_a_trap() {
-        let request = ApiRequest::new("nope", "GET", "/test-members/x", "", false);
-        assert_eq!(__inner_tap_page(request).status, 404);
+    fn an_unknown_tool_is_not_found_not_a_trap() {
+        let answer = __inner_tap_tool(ToolRequest::new(
+            "test_members_nope",
+            serde_json::json!({}),
+            ToolMode::Execute,
+            "u",
+        ));
+        assert_eq!(answer.error.unwrap().kind, "not_found");
+    }
+
+    #[test]
+    fn the_write_tools_describe_without_changing_anything() {
+        assert_tools_describe_without_changing_anything(
+            &__inner_tap_tools(),
+            __inner_tap_tool,
+            |_| serde_json::json!({"user_id": "u", "address": "a@example.com"}),
+            String::new,
+        );
     }
 }

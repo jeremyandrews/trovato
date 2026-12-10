@@ -15,6 +15,12 @@ use trovato_sdk::prelude::*;
 use trovato_sdk::render::escape_html;
 use trovato_sdk::types::{ApiRequest, ApiResponse, MailAttachment, MenuRoute};
 
+const TOOL_WRITE_NOTE: &str = "test_plugin_api_write_note";
+const TOOL_LIST_NOTES: &str = "test_plugin_api_list_notes";
+const TOOL_SEND_MAIL: &str = "test_plugin_api_send_mail";
+const TOOL_FILTER_TEXT: &str = "test_plugin_api_filter_text";
+const TOOL_SIGN_JWT: &str = "test_plugin_api_sign_jwt";
+
 /// The form [`show_pipeline_form`] serves through the kernel's form pipeline.
 const PIPELINE_FORM: &str = "test_plugin_api_note";
 
@@ -64,22 +70,12 @@ pub fn tap_admin_nav() -> Vec<AdminNavDefinition> {
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::route("POST", "/tpa/note/:slug", "write_note")
-            .title("Write a note")
-            .permission(PERM_WRITE),
-        // Public on purpose: the kernel must gate on what the entry says, not
-        // on whether an entry exists.
-        MenuRoute::route("GET", "/tpa/notes", "list_notes").title("List notes"),
         // A form that works with JavaScript switched off, which needs both
         // halves of the 0.101 surface: a token the plugin can render, and a
         // `_token` field the kernel will accept in place of a header. Public
         // and anonymous on purpose — that is the case a contact form is.
         MenuRoute::route("GET", "/tpa/form", "show_form").title("A form"),
         MenuRoute::route("POST", "/tpa/form", "submit_form").title("Submit the form"),
-        // Sends to the site's contact address through the `mail` host interface.
-        // Public, because the shape being exercised is a contact form: a visitor
-        // with no account reaching the site owner.
-        MenuRoute::route("POST", "/tpa/mail", "send_mail").title("Send mail"),
         // A form the kernel builds, renders and checks (`ApiResponse::form`,
         // B83b). The POST callback hears only of a submission that passed.
         MenuRoute::route("GET", "/tpa/pipeline", "show_pipeline_form")
@@ -99,13 +95,6 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         MenuRoute::route("POST", "/tpa/message", "send_message").title("Send a message"),
         MenuRoute::route("GET", "/tpa/themed-message", "show_themed_message")
             .title("A themed page with a message"),
-        // Filters posted text through a text format with the `text-format`
-        // host call (B71), as the caller. Public: the kernel decides which
-        // formats the caller may use, and an anonymous caller gets plain text.
-        MenuRoute::route("POST", "/tpa/filter", "filter_text").title("Filter text"),
-        // Signs a JWT with the `crypto-api` host call (B273). Public: the key
-        // mapping, not a permission, is what gates this.
-        MenuRoute::route("POST", "/tpa/sign-jwt", "sign_jwt").title("Sign a JWT"),
         // B182: a multipart form carrying a file. The kernel stores it through
         // `FileService` before dispatch and hands this route `ApiRequest::files`;
         // the plugin attaches the id to a `conference` item's `field_logo`
@@ -156,19 +145,14 @@ pub fn tap_menu() -> Vec<MenuRoute> {
 #[plugin_tap]
 pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
-        "write_note" => write_note(&request),
-        "list_notes" => list_notes(&request),
         "show_form" => show_form(&request),
         "submit_form" => submit_form(&request),
-        "send_mail" => send_mail(&request),
         "show_pipeline_form" => show_pipeline_form(&request),
         "submit_pipeline_form" => submit_pipeline_form(&request),
         "show_tree" => show_tree(),
         "show_themed" => show_themed(),
         "send_message" => send_message(),
         "show_themed_message" => show_themed_message(),
-        "filter_text" => filter_text(&request),
-        "sign_jwt" => sign_jwt(&request),
         "show_admin_dashboard" => show_admin_dashboard(),
         "upload_attachment" => upload_attachment(&request),
         "echo_upload" => echo_upload(&request),
@@ -317,75 +301,6 @@ fn show_admin_dashboard() -> ApiResponse {
     )
 }
 
-/// Send the submitted message to the site's contact address.
-///
-/// The plugin names no recipient: `mail_send_to_site_contacts` sends to the
-/// address the site configured, which is what stops this being a relay. On
-/// refusal the host error code is reported rather than swallowed, so the test can
-/// tell "not configured" from "sent".
-fn send_mail(request: &ApiRequest) -> ApiResponse {
-    let fields: serde_json::Value = request.json().unwrap_or_default();
-    let text = |name: &str| fields[name].as_str().unwrap_or_default().to_string();
-    let (subject, body) = (text("subject"), text("body"));
-    let attachments = if fields["attach"] == true {
-        vec![MailAttachment::text("message.txt", body.clone())]
-    } else {
-        Vec::new()
-    };
-
-    match host::mail_send_to_site_contacts(&subject, &body, &attachments) {
-        Ok(()) => ApiResponse::with_status(200, r#"{"sent":true}"#),
-        Err(code) => ApiResponse::json(&serde_json::json!({"sent": false, "code": code}))
-            .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
-    }
-}
-
-/// Sign `{key_ref, kid, claims}` with ES256 through `host::crypto_sign_jwt_es256`
-/// (B273) and answer `{jws}` or `{code}`.
-///
-/// `claims` travels as a raw JSON value, since a real caller's claim set (APNs,
-/// or anything else) has no shape this fixture should assume. `header` carries
-/// only `kid`: `JwtHeader` has no `alg` field, so this callback — unlike a raw
-/// WAT caller — cannot ask the host to override it even if it wanted to.
-fn sign_jwt(request: &ApiRequest) -> ApiResponse {
-    let body: serde_json::Value = match request.json() {
-        Ok(v) => v,
-        Err(e) => return ApiResponse::error(400, &format!("body is not JSON: {e}")),
-    };
-    let key_ref = body["key_ref"].as_str().unwrap_or_default();
-    let mut header = trovato_sdk::types::JwtHeader::default();
-    if let Some(kid) = body["kid"].as_str() {
-        header.kid = Some(kid.to_string());
-    }
-    let claims = body.get("claims").cloned().unwrap_or(serde_json::json!({}));
-
-    match host::crypto_sign_jwt_es256(key_ref, &header, &claims) {
-        Ok(jws) => ApiResponse::json(&serde_json::json!({ "jws": jws }))
-            .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
-        Err(code) => ApiResponse::json(&serde_json::json!({ "code": code }))
-            .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
-    }
-}
-
-/// Filter `{text, format}` through the kernel's text format, as the caller,
-/// and answer `{html}` or `{code}`.
-///
-/// This is the rule a plugin rendering user HTML follows: whatever it returns
-/// went through `host::filter_text` first.
-fn filter_text(request: &ApiRequest) -> ApiResponse {
-    let body: serde_json::Value = match request.json() {
-        Ok(v) => v,
-        Err(e) => return ApiResponse::error(400, &format!("body is not JSON: {e}")),
-    };
-    let text = body["text"].as_str().unwrap_or_default();
-    let format = body["format"].as_str().unwrap_or_default();
-    let answer = match host::filter_text(text, format) {
-        Ok(html) => serde_json::json!({ "html": html }),
-        Err(code) => serde_json::json!({ "code": code }),
-    };
-    ApiResponse::json(&answer).unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
-}
-
 /// Attach an uploaded file to a `conference` item's `field_logo` (B182).
 ///
 /// `request.files` is what proves the point: the kernel already stored the
@@ -499,30 +414,126 @@ fn redirect(request: &ApiRequest) -> ApiResponse {
     .with_message(StatusMessage::status("Redirected."))
 }
 
-/// Write a note owned by the authenticated caller — the write that had no
-/// surface before this existed.
-fn write_note(request: &ApiRequest) -> ApiResponse {
-    if !request.authenticated {
-        // Belt and braces: the kernel's permission gate already refused an
-        // anonymous caller, and a plugin should still not trust that.
-        return ApiResponse::error(401, "authentication required");
+/// The tools this plugin exposes to machines (B419e). Each is what a JSON route
+/// of this fixture used to be: a write the caller owns, a read, and three host
+/// call probes. They reach the JSON API, MCP and the Assistant through the
+/// kernel's one invoker.
+#[plugin_tap]
+pub fn tap_tools() -> Vec<ToolDeclaration> {
+    let text_object = |props: serde_json::Value, required: &[&str]| {
+        serde_json::json!({"type": "object", "properties": props, "required": required})
+    };
+    vec![
+        ToolDeclaration::write(
+            TOOL_WRITE_NOTE,
+            "Write a note",
+            "Write a note owned by the caller, replacing the one with the same slug.",
+            PERM_WRITE,
+        )
+        .idempotent(true)
+        .input_schema(text_object(
+            serde_json::json!({"slug": {"type": "string", "minLength": 1}, "text": {"type": "string"}}),
+            &["slug"],
+        ))
+        .output_schema(text_object(
+            serde_json::json!({
+                "written": {"type": "boolean"},
+                "slug": {"type": "string"},
+                "user_id": {"type": "string"},
+                "channel": {"type": "string"}
+            }),
+            &["written", "slug"],
+        )),
+        // Public on purpose: the tool must gate on what it declares.
+        ToolDeclaration::read(
+            TOOL_LIST_NOTES,
+            "List notes",
+            "List the caller's notes.",
+            "access content",
+        )
+        .output_schema(text_object(
+            serde_json::json!({"notes": {"type": "array"}}),
+            &["notes"],
+        )),
+        ToolDeclaration::write(
+            TOOL_SEND_MAIL,
+            "Send mail",
+            "Send a message to the site's contact address through the mail host interface.",
+            "access content",
+        )
+        .input_schema(text_object(
+            serde_json::json!({
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+                "attach": {"type": "boolean"}
+            }),
+            &[],
+        ))
+        .output_schema(text_object(
+            serde_json::json!({"sent": {"type": "boolean"}, "code": {"type": "integer"}}),
+            &["sent"],
+        )),
+        ToolDeclaration::read(
+            TOOL_FILTER_TEXT,
+            "Filter text",
+            "Filter text through a text format, as the caller.",
+            "access content",
+        )
+        .input_schema(text_object(
+            serde_json::json!({"text": {"type": "string"}, "format": {"type": "string"}}),
+            &[],
+        ))
+        .output_schema(text_object(
+            serde_json::json!({"html": {"type": "string"}, "code": {"type": "integer"}}),
+            &[],
+        )),
+        ToolDeclaration::read(
+            TOOL_SIGN_JWT,
+            "Sign a JWT",
+            "Sign claims with a key the operator mapped, through the crypto host interface.",
+            "access content",
+        )
+        .input_schema(text_object(
+            serde_json::json!({
+                "key_ref": {"type": "string"},
+                "kid": {"type": "string"},
+                "claims": {"type": "object"}
+            }),
+            &["key_ref"],
+        ))
+        .output_schema(text_object(
+            serde_json::json!({"jws": {"type": "string"}, "code": {"type": "integer"}}),
+            &[],
+        )),
+    ]
+}
+
+/// Answer one tool call. A write answers `describe` with a sentence and
+/// changes nothing.
+#[plugin_tap]
+pub fn tap_tool(request: ToolRequest) -> ToolResponse {
+    match request.tool.as_str() {
+        TOOL_WRITE_NOTE => write_note(&request),
+        TOOL_LIST_NOTES => list_notes(&request),
+        TOOL_SEND_MAIL => send_mail(&request),
+        TOOL_FILTER_TEXT => filter_text(&request),
+        TOOL_SIGN_JWT => sign_jwt(&request),
+        other => ToolResponse::not_found(format!("no such tool: {other}")),
+    }
+}
+
+/// Write a note owned by the caller: the write that had no surface before this
+/// existed.
+fn write_note(request: &ToolRequest) -> ToolResponse {
+    let Some(slug) = request.input["slug"].as_str().filter(|s| !s.is_empty()) else {
+        return ToolResponse::invalid("missing slug");
+    };
+    let text = request.input["text"].as_str().unwrap_or_default();
+    if request.mode == ToolMode::Describe {
+        return ToolResponse::described(format!("Would write the note {slug}."));
     }
 
-    let Some(slug) = request.params.get("slug") else {
-        return ApiResponse::error(400, "missing slug");
-    };
-
-    let body: serde_json::Value = match request.json() {
-        Ok(v) => v,
-        Err(e) => return ApiResponse::error(400, &format!("body is not JSON: {e}")),
-    };
-    let text = body
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    // Idempotent on (user, slug), so a re-delivered request updates rather than
+    // Idempotent on (user, slug), so a re-delivered call updates rather than
     // duplicating.
     let written = host::execute_raw(
         "INSERT INTO tpa_notes (user_id, slug, text, method) VALUES ($1::uuid, $2, $3, $4) \
@@ -531,33 +542,92 @@ fn write_note(request: &ApiRequest) -> ApiResponse {
             serde_json::json!(request.user_id),
             serde_json::json!(slug),
             serde_json::json!(text),
-            serde_json::json!(request.method),
+            serde_json::json!(request.channel),
         ],
     );
-
     match written {
-        Ok(_) => ApiResponse::json(&serde_json::json!({
+        Ok(_) => ToolResponse::output(serde_json::json!({
             "written": true,
             "slug": slug,
             "user_id": request.user_id,
-            // Echoed so the test can prove the request context crossed intact.
-            "query": request.query,
-        }))
-        .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
-        Err(code) => ApiResponse::error(500, &format!("write failed with code {code}")),
+            // Echoed so the test can prove the call context crossed intact.
+            "channel": request.channel,
+        })),
+        Err(code) => ToolResponse::failed("internal", format!("write failed with code {code}")),
     }
 }
 
 /// Read the caller's notes back.
-fn list_notes(request: &ApiRequest) -> ApiResponse {
+fn list_notes(request: &ToolRequest) -> ToolResponse {
     let rows = host::query_raw(
         "SELECT slug, text, method FROM tpa_notes WHERE user_id = $1::uuid ORDER BY slug",
         &[serde_json::json!(request.user_id)],
     );
-
     match rows {
-        Ok(json) => ApiResponse::with_status(200, json),
-        Err(code) => ApiResponse::error(500, &format!("read failed with code {code}")),
+        Ok(json) => {
+            let notes: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+            ToolResponse::output(serde_json::json!({ "notes": notes }))
+        }
+        Err(code) => ToolResponse::failed("internal", format!("read failed with code {code}")),
+    }
+}
+
+/// Send the message to the site's contact address.
+///
+/// The plugin names no recipient: `mail_send_to_site_contacts` sends to the
+/// address the site configured, which is what stops this being a relay. On
+/// refusal the host error code is reported rather than swallowed, so the test can
+/// tell "not configured" from "sent".
+fn send_mail(request: &ToolRequest) -> ToolResponse {
+    let fields = &request.input;
+    let text = |name: &str| fields[name].as_str().unwrap_or_default().to_string();
+    let (subject, body) = (text("subject"), text("body"));
+    if request.mode == ToolMode::Describe {
+        return ToolResponse::described(format!("Would send the site contacts a message: {subject}."));
+    }
+    let attachments = if fields["attach"] == true {
+        vec![MailAttachment::text("message.txt", body.clone())]
+    } else {
+        Vec::new()
+    };
+    match host::mail_send_to_site_contacts(&subject, &body, &attachments) {
+        Ok(()) => ToolResponse::output(serde_json::json!({"sent": true})),
+        Err(code) => ToolResponse::output(serde_json::json!({"sent": false, "code": code})),
+    }
+}
+
+/// Sign `{key_ref, kid, claims}` with ES256 through `host::crypto_sign_jwt_es256`
+/// (B273) and answer `{jws}` or `{code}`.
+///
+/// `claims` travels as a raw JSON value, since a real caller's claim set (APNs,
+/// or anything else) has no shape this fixture should assume. `header` carries
+/// only `kid`: `JwtHeader` has no `alg` field, so this tool, unlike a raw WAT
+/// caller, cannot ask the host to override it even if it wanted to.
+fn sign_jwt(request: &ToolRequest) -> ToolResponse {
+    let body = &request.input;
+    let key_ref = body["key_ref"].as_str().unwrap_or_default();
+    let mut header = trovato_sdk::types::JwtHeader::default();
+    if let Some(kid) = body["kid"].as_str() {
+        header.kid = Some(kid.to_string());
+    }
+    let claims = body.get("claims").cloned().unwrap_or(serde_json::json!({}));
+    match host::crypto_sign_jwt_es256(key_ref, &header, &claims) {
+        Ok(jws) => ToolResponse::output(serde_json::json!({ "jws": jws })),
+        Err(code) => ToolResponse::output(serde_json::json!({ "code": code })),
+    }
+}
+
+/// Filter `{text, format}` through the kernel's text format, as the caller,
+/// and answer `{html}` or `{code}`.
+///
+/// This is the rule a plugin rendering user HTML follows: whatever it returns
+/// went through `host::filter_text` first.
+fn filter_text(request: &ToolRequest) -> ToolResponse {
+    let text = request.input["text"].as_str().unwrap_or_default();
+    let format = request.input["format"].as_str().unwrap_or_default();
+    match host::filter_text(text, format) {
+        Ok(html) => ToolResponse::output(serde_json::json!({ "html": html })),
+        Err(code) => ToolResponse::output(serde_json::json!({ "code": code })),
     }
 }
 
@@ -566,19 +636,60 @@ fn list_notes(request: &ApiRequest) -> ApiResponse {
 mod tests {
     use super::*;
 
+    fn call(tool: &str, input: serde_json::Value, mode: ToolMode) -> ToolResponse {
+        __inner_tap_tool(ToolRequest::new(
+            tool,
+            input,
+            mode,
+            "00000000-0000-0000-0000-000000000001",
+        ))
+    }
+
     #[test]
-    fn the_menu_declares_twenty_three_api_routes_with_callbacks() {
+    fn a_write_with_no_slug_is_invalid() {
+        let answer = call(TOOL_WRITE_NOTE, serde_json::json!({"text": "t"}), ToolMode::Execute);
+        assert!(!answer.ok);
+        assert_eq!(answer.error.unwrap().kind, "invalid_input");
+    }
+
+    #[test]
+    fn an_unknown_tool_is_not_found_not_a_trap() {
+        let answer = call("test_plugin_api_nope", serde_json::json!({}), ToolMode::Execute);
+        assert_eq!(answer.error.unwrap().kind, "not_found");
+    }
+
+    #[test]
+    fn every_declared_tool_is_answered_and_names_the_plugin() {
+        for declaration in __inner_tap_tools() {
+            assert!(declaration.name.starts_with("test_plugin_api_"));
+            let answer = call(&declaration.name, serde_json::json!({}), ToolMode::Describe);
+            let not_found = answer.error.is_some_and(|e| e.kind == "not_found");
+            assert!(!not_found, "{} is declared but not answered", declaration.name);
+        }
+    }
+
+    #[test]
+    fn the_write_tools_describe_without_changing_anything() {
+        // The native test target has no host, so a describe that touched the
+        // database would trap here; it must answer from the input alone.
+        assert_tools_describe_without_changing_anything(
+            &__inner_tap_tools(),
+            __inner_tap_tool,
+            |declaration| match declaration.name.as_str() {
+                TOOL_WRITE_NOTE => serde_json::json!({"slug": "s", "text": "t"}),
+                _ => serde_json::json!({"subject": "s", "body": "b"}),
+            },
+            String::new,
+        );
+    }
+
+
+    #[test]
+    fn the_menu_declares_its_page_routes_with_callbacks() {
         let menus = __inner_tap_menu();
         let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "route").collect();
-        assert_eq!(api.len(), 23);
+        assert_eq!(api.len(), 18);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
-        assert_eq!(
-            api.iter()
-                .find(|m| m.callback == "write_note")
-                .unwrap()
-                .permission,
-            PERM_WRITE
-        );
         assert_eq!(
             api.iter()
                 .find(|m| m.callback == "upload_attachment")
@@ -623,24 +734,6 @@ mod tests {
     fn an_unknown_callback_is_a_404_not_a_trap() {
         let request = ApiRequest::new("nope", "GET", "/tpa/x", "", false);
         assert_eq!(__inner_tap_page(request).status, 404);
-    }
-
-    #[test]
-    fn an_anonymous_write_is_refused_by_the_plugin_too() {
-        let request = ApiRequest::new("write_note", "POST", "/tpa/note/x", "", false);
-        assert_eq!(__inner_tap_page(request).status, 401);
-    }
-
-    #[test]
-    fn a_write_with_no_slug_is_a_400() {
-        let request = ApiRequest::new(
-            "write_note",
-            "POST",
-            "/tpa/note/",
-            "00000000-0000-0000-0000-000000000001",
-            true,
-        );
-        assert_eq!(__inner_tap_page(request).status, 400);
     }
 
     #[test]

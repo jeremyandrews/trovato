@@ -6,7 +6,7 @@ default_enabled = false
 dependencies = []
 
 [taps]
-implements = ["tap_menu", "tap_page"]
+implements = ["tap_tools", "tap_tool"]
 weight = 0
 
 # `user-api` with `user_directory` for the load_users callback, and `mail`
