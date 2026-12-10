@@ -632,8 +632,11 @@ jobs:
       # The per-test budget: no test over 30 s unless .config/slow-tests.txt
       # says why. Unit tests are timed one by one by nextest's JUnit report,
       # integration tests one by one by libtest (see scripts/ci-test-shard.sh),
-      # doc tests one crate at a time. Both integration passes count, so a test
-      # that is only slow on a database that has been used once is caught too.
+      # doc tests one crate at a time. An integration test is held to the
+      # budget by its faster pass, divided by its target's calibration, so one
+      # slow pass on a busy runner does not fail it; and its slower pass alone
+      # fails at three times the budget, so a test that is only slow on a
+      # database that has been used once is caught too.
       #
       # Every report a shard should have is passed whether or not it exists,
       # and the script fails on a missing or empty one: a report that went
@@ -651,7 +654,8 @@ jobs:
           ./scripts/ci-slow-tests.sh $reports
 
       # The per target budget: each integration target's tests, their own
-      # times over both passes added together, against `target` in
+      # times in the faster pass doubled and divided by the target's
+      # calibration (the slower pass alone fails over the limit), against `target` in
       # .config/ci-budgets.txt or its `@target` line in
       # .config/slow-tests.txt. A target can stay under 30 s a test and still
       # grow by a minute a run from many tests (field_index_test reached 146
@@ -795,7 +799,8 @@ jobs:
       - name: Key the cache on the dev profile
         id: profile
         run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      # Restores main's cache, saves nothing (see the Test job).
+      # No cache key of its own and saves nothing: a scheduled or dispatched
+      # run usually starts cold, which only costs build minutes.
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false

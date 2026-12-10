@@ -189,6 +189,42 @@ for a in a1 a2; do
   fails "slow: $a with its slowest test off the allowlist grown to 36 s ($(echo "$t" | cut -c1-60)...)" "$(verdict $C slow "$WORK"/s/shard-1/pass-{1,2}.tests)"
 done
 
+# ── What the faster pass would hide, and what the calibration would ───────
+C=target-slow-47930242979
+for a in a1 a2; do
+  # A test that slows on a database used once: 4 s, then 95 s.
+  copy $C $a "$WORK/s"
+  echo "trovato-kernel::cache_test slows_on_a_used_database 4.000" >> "$WORK/s/shard-1/pass-1.tests"
+  echo "trovato-kernel::cache_test slows_on_a_used_database 95.000" >> "$WORK/s/shard-1/pass-2.tests"
+  fails "slow: $a with a test of 4 s in pass 1 and 95 s in pass 2" "$(verdict $C slow "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  # Five new tests of 2 s in pass 1 and 31 s in pass 2 in one target.
+  copy $C $a "$WORK/s"
+  for i in 1 2 3 4 5; do
+    echo "trovato-kernel::cache_test new_$i 2.000" >> "$WORK/s/shard-1/pass-1.tests"
+    echo "trovato-kernel::cache_test new_$i 31.000" >> "$WORK/s/shard-1/pass-2.tests"
+  done
+  fails "target: $a with five new tests costing 155 s in pass 2 alone" "$(verdict $C target "$WORK"/s/shard-1/pass-{1,2}.tests)"
+done
+# Every test slower by 1.6, which raises the runner index with it: the
+# normalized budget reads it as a slow runner, the wall ceiling does not.
+C=suite-48426778703
+copy $C a1 "$WORK/s"
+d="$WORK/s/shard-1"
+for p in 1 2; do
+  awk '{ $NF = sprintf("%.3f", $NF * 1.6) } { print }' "$d/pass-$p.txt" > "$d/x" && mv "$d/x" "$d/pass-$p.txt"
+  awk '{ printf "%d\n", $1 * 1.6 }' "$d/pass-$p.time" > "$d/x" && mv "$d/x" "$d/pass-$p.time"
+done
+fails "shard: a1 shard 1 with every target and pass 1.6 times slower" "$(verdict $C shard "$d" 1)"
+# A scale the fit would never write takes targets out of the index.
+mkdir -p "$WORK/c"
+cp "$FIX/$C/budgets.txt" "$FIX/$C/slow-tests.txt" "$WORK/c/"
+awk '/^[a-z_-]+::/ && NF == 2 { print $0, "1.0"; next } { print }' "$FIX/$C/weights.txt" > "$WORK/c/weights.txt"
+if BUDGETS="$WORK/c/budgets.txt" WEIGHTS="$WORK/c/weights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$FIX/$C"/a1/shard-{1,2,3,4} > "$WORK/out" 2>&1; then
+  fail "weights: a scale of 1.0 is refused"
+else
+  pass "weights: a scale of 1.0 is refused"
+fi
+
 echo
 if [ "$FAILS" -gt 0 ]; then
   echo "$FAILS check(s) failed"

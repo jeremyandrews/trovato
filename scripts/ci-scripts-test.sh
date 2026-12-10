@@ -297,6 +297,7 @@ suite_tolerance 5
 drift 2
 index_min 5
 shard4 1400
+shard_wall 2000
 suite 5000 | an older baseline
 suite 4000 | the baseline: the last line wins
 EOF
@@ -446,6 +447,7 @@ cat > "$WORK/sbudgets.txt" <<'EOF'
 target 60
 shard 1200
 shard4 1400
+shard_wall 2000
 drift 2
 suite_tolerance 5
 index_min 5

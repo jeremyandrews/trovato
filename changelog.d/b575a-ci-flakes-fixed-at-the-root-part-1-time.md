@@ -25,7 +25,10 @@ commit was run again. Replaying every gate on the timings of 372 attempts
 - Weights drift, the target budget and the slow test budget were tripped by
   one slow pass: a lock wait in `mail_queue_test`, four
   `zz_operator_cli_test` tests stalling for a minute in one pass. They now
-  take the faster of a shard's two passes, and are calibrated too.
+  take the faster of a shard's two passes, and are calibrated too. A test
+  whose slower pass alone is over three times its budget, a target whose
+  slower pass alone is over its limit, and a shard over 1500 s of wall time
+  (`shard_wall`) still fail, so neither statistic can hide a real slowdown.
 
 `scripts/ci-time-budgets-test.sh` runs the gates on pairs of attempts CI
 recorded and checks both that each pair gets one verdict and that a tenth

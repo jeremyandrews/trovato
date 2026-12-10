@@ -7,26 +7,39 @@
 # tests short") says what each gate is for and how to fix a red one.
 #
 #   ./scripts/ci-time-budgets.sh target <pass-1.tests> <pass-2.tests>
-#       Each integration target's tests, their own times over both passes
-#       added together, held to the `target` budget, or to twice its
-#       `@target` line in .config/slow-tests.txt.
+#       Each integration target's tests, their own times in its faster pass,
+#       doubled and divided by its calibration (below), held to the `target`
+#       budget, or to twice its `@target` line in .config/slow-tests.txt; the
+#       slower pass alone over that limit fails too.
 #   ./scripts/ci-time-budgets.sh shard <dir> <shard number>
 #       One shard's own work: both integration passes, the first of which
-#       builds and links its test binaries, held to its `shard<N>` budget,
-#       or `shard` when it has none, with
-#       the shard's ten most expensive targets. Reported, not failed, when
-#       the shard restored no exact cache.
+#       builds and links its test binaries, with each target divided by its
+#       calibration and the building as measured, held to its `shard<N>`
+#       budget, or `shard` when it has none; and its wall seconds held to
+#       `shard_wall`. Reported, not failed, when the shard restored no exact
+#       cache.
 #   ./scripts/ci-time-budgets.sh drift <dir>...
-#       Every shard's targets, divided by the shard's runner index (below),
-#       against their weights in .config/ci-test-weights.txt, by the `drift`
-#       factor.
+#       Every shard's targets, twice the faster pass divided by the
+#       calibration, against their weights in .config/ci-test-weights.txt,
+#       by the `drift` factor.
 #   ./scripts/ci-time-budgets.sh suite <dir>...
-#       Every shard's test time, both passes, divided by that shard's runner
-#       index (below) and added up, against the last `suite` baseline plus
+#       Every shard's test time, both passes, each target divided by its
+#       calibration and added up, against the last `suite` baseline plus
 #       `suite_tolerance` percent.
 #   ./scripts/ci-time-budgets.sh summary <dir>...
 #       A Markdown table of the shards and the suite against their budgets,
 #       for the job summary. Never fails on a budget.
+#   ./scripts/ci-time-budgets.sh calibration <dir>
+#       Each target's calibration in one shard, for scripts/ci-slow-tests.sh.
+#   ./scripts/ci-time-budgets.sh fit <dir>...
+#       The scale column of .config/ci-test-weights.txt, from many shards.
+#
+# The calibration of a target is `1 - scale + scale * index`: the index is
+# the shard's runner index, the median of measured time over weight of its
+# targets that carry no scale; the scale, the optional third column of a
+# target's weight (0 to under 0.8, none meaning 1), is the part of its time
+# that moves with the runner. A target that waits on its own timers has
+# scale 0 and is taken as measured.
 #
 # A <dir> is one shard's `test-timings-shard-N` artifact (or its
 # target/ci-timings): `pass-N.txt` from scripts/ci-test-shard.sh's
@@ -199,7 +212,9 @@ measure() {
         if (c[1] ~ /^@/) continue
         w[c[1]] = c[2] + 0
         if (n >= 3) {
-          if (c[3] !~ /^[0-9]+(\.[0-9]+)?$/ || c[3] + 0 > 1) { printf "::error::the scale of %s in the weights file is not a number from 0 to 1: %s\n", c[1], c[3] > "/dev/stderr"; bad = 1; exit 1 }
+          # `fit` writes scales under 0.8 only; a higher one would take a
+          # target that moves with the runner out of the index for nothing.
+          if (c[3] !~ /^[0-9]+(\.[0-9]+)?$/ || c[3] + 0 >= 0.8) { printf "::error::the scale of %s in the weights file must be a number from 0 to under 0.8, as scripts/ci-time-budgets.sh fit writes it: %s\n", c[1], c[3] > "/dev/stderr"; bad = 1; exit 1 }
           sc[c[1]] = c[3] + 0
         }
       }
@@ -278,12 +293,12 @@ cmd_target() {
   # (twice the faster pass: see measure), divided by its calibration.
   awk -v n="$n" -v cf="$TMP/calib" '
     BEGIN { while ((getline line < cf) > 0) { split(line, c, " "); cal[c[1]] = c[2] + 0 } }
-    { if (!($3 in lo) || $2 < lo[$3]) lo[$3] = $2; sum[$3] += $2; cnt[$3]++ }
+    { if (!($3 in lo) || $2 < lo[$3]) lo[$3] = $2; if (!($3 in up) || $2 > up[$3]) up[$3] = $2; sum[$3] += $2; cnt[$3]++ }
     END {
       for (k in lo) {
+        cf1 = ((k in cal) && cal[k] > 0) ? cal[k] : 1
         v = (cnt[k] == n) ? n * lo[k] : sum[k] * n / cnt[k]
-        if ((k in cal) && cal[k] > 0) v = v / cal[k]
-        printf "%.3f %s\n", v, k
+        printf "%.3f %s %.3f\n", v / cf1, k, up[k] / cf1
       }
     }' "$TMP/each" | sort -k1,1 -rn -k2,2 > "$TMP/targets"
   echo "targets with the most test time, $n times the faster report:"
@@ -301,11 +316,18 @@ cmd_target() {
       }
     }
     {
+      # The faster pass, doubled, against the budget; and the slower pass on
+      # its own against the same number: one pass costing what both may
+      # (a target that slows on a database used once, say) still fails.
       if ($2 in rec) {
         if ($1 > 2 * rec[$2])
           printf "%s took %.1f s of test time over both passes, over twice the %.1f s its @target line in .config/slow-tests.txt records. Make it faster, or write its new time and reason there: @target %s | %.1f | <reason>\n", $2, $1, rec[$2], $2, $1
+        else if ($3 > 2 * rec[$2])
+          printf "%s took %.1f s of test time in its slower pass alone, over twice the %.1f s its @target line in .config/slow-tests.txt records for both. Make it faster, or write its new time and reason there: @target %s | %.1f | <reason>\n", $2, $3, rec[$2], $2, 2 * $3
       } else if ($1 > limit) {
         printf "%s took %.1f s of test time over both passes, over the %s s target budget (.config/ci-budgets.txt). Make it faster, or add to .config/slow-tests.txt: @target %s | %.1f | <why it cannot be faster>\n", $2, $1, limit, $2, $1
+      } else if ($3 > limit) {
+        printf "%s took %.1f s of test time in its slower pass alone, over the %s s target budget for both (.config/ci-budgets.txt). Make it faster, or add to .config/slow-tests.txt: @target %s | %.1f | <why it cannot be faster>\n", $2, $3, limit, $2, 2 * $3
       }
     }' "$TMP/targets")
   if [ -n "$out" ]; then
@@ -360,6 +382,22 @@ EOF
   echo "  normalized: the time that is not a target's own, as measured, plus ${tests} s of targets, each divided by its calibration"
   echo "its ten most expensive targets, both passes, in wall time:"
   awk 'NR <= 10 { printf "  %8.1f s  %s\n", $1, $2 }' "$TMP/targets"
+  # The wall ceiling: whatever the runner, the passes must leave the setup
+  # and the unit step their minutes before the job's 30 minute cancel. A
+  # change that slows every test by one factor raises the index with it and
+  # reads as a slow runner above; here it is wall time.
+  local wl
+  wl=$(budget shard_wall)
+  echo "  wall time ${wall} s against the ${wl} s wall ceiling (shard_wall)"
+  if [ "$wall" -gt "${wl%.*}" ]; then
+    local wmsg="this shard's integration passes took ${wall} s of wall time, over the ${wl} s wall ceiling in .config/ci-budgets.txt (\`shard_wall\`), which keeps them inside the Test job's 30 minute cancel on any runner. Make the targets at the top faster"
+    if ! cache_hit "$d"; then
+      echo "::warning::$wmsg. Not failed: this shard restored no exact cache, so its build is not comparable."
+    else
+      echo "::error::$wmsg."
+      exit 1
+    fi
+  fi
   if [ "$total" -le "${limit%.*}" ]; then
     echo "inside the shard budget."
     return
@@ -521,7 +559,7 @@ cmd_fit() {
     }' "$TMP/points" | sort
 }
 
-[ "$#" -ge 1 ] || { sed -n '3,46p' "$0" >&2; exit 2; }
+[ "$#" -ge 1 ] || { sed -n '3,42p' "$0" >&2; exit 2; }
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 FAILED=0

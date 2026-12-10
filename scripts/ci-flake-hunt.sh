@@ -85,13 +85,34 @@ esac
 HUNT_DB="${DB_NAME}_hunt"
 HUNT_URL="$DB_BASE/$HUNT_DB$DB_QUERY"
 # Quiet: `DROP ... IF EXISTS` of a database that is not there is a NOTICE.
-export PGOPTIONS="${PGOPTIONS:-} -c client_min_messages=warning"
+# Only psql's own session; the tests keep the environment they were given.
+pg() { PGOPTIONS="${PGOPTIONS:-} -c client_min_messages=warning" psql "$@"; }
+# flush_redis: FLUSHDB on the database REDIS_URL names, so a run starts with
+# an empty Redis, as a CI job's own service does. Over bash's /dev/tcp, so the
+# hunt needs no redis-cli: `redis://[[user]:password@]host[:port][/db]`.
+flush_redis() {
+  local u=${REDIS_URL#redis://} auth="" hp db=0 host port reply
+  case "$u" in *@*) auth=${u%%@*}; u=${u#*@} ;; esac
+  hp=${u%%/*}
+  case "$u" in */*) db=${u#*/}; db=${db%%\?*}; [ -n "$db" ] || db=0 ;; esac
+  host=${hp%%:*}; port=6379
+  case "$hp" in *:*) port=${hp##*:} ;; esac
+  exec 9<> "/dev/tcp/$host/$port" || return 1
+  if [ -n "$auth" ]; then
+    case "$auth" in :*) printf 'AUTH %s\r\n' "${auth#:}" >&9 ;; *:*) printf 'AUTH %s %s\r\n' "${auth%%:*}" "${auth#*:}" >&9 ;; *) printf 'AUTH %s\r\n' "$auth" >&9 ;; esac
+    read -r reply <&9; case "$reply" in +OK*) ;; *) exec 9<&-; return 1 ;; esac
+  fi
+  printf 'SELECT %s\r\nFLUSHDB\r\n' "$db" >&9
+  read -r reply <&9; case "$reply" in +OK*) ;; *) exec 9<&-; return 1 ;; esac
+  read -r reply <&9; exec 9<&-
+  case "$reply" in +OK*) return 0 ;; *) return 1 ;; esac
+}
 fresh_db() {
-  psql "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 \
+  pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 \
     -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" \
     -c "CREATE DATABASE \"$HUNT_DB\"" > /dev/null
 }
-drop_db() { psql "$DATABASE_URL" -qX -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" > /dev/null 2>&1 || true; }
+drop_db() { pg "$DATABASE_URL" -qX -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" > /dev/null 2>&1 || true; }
 
 # Which shards to run: with --filter, those that hold one of the targets,
 # asked of the partition itself (PLAN_FILE), not a copy of it.
@@ -126,6 +147,10 @@ while [ "$i" -le "$RUNS" ]; do
       echo "::error::could not create the hunt database $HUNT_DB" >&2
       exit 1
     fi
+    if ! flush_redis; then
+      echo "::error::could not empty the Redis database REDIS_URL names" >&2
+      exit 1
+    fi
     for p in 1 2; do
       log="$WORK/run$i-shard$k-pass$p.log"
       t0=$(date +%s)
@@ -152,12 +177,13 @@ for f in "$WORK"/run*-shard*-pass*.log; do
   b=$(basename "$f" .log)
   run=${b#run}; run=${run%%-*}
   pass=${b##*pass}
-  awk -v run="$run" -v pass="$pass" '
+  shard=${b#*-shard}; shard=${shard%%-*}
+  awk -v run="$run" -v pass="$pass" -v OFS="\t" -v shard="$shard" '
     function flush_target() {
       if (cur != "" && !done) {
         key = cur " (process)"
         msg[key] = (last != "" ? last : "the process ended without a test result")
-        printf "%s\t%s\t%s\t%s\n", key, run, pass, msg[key]
+        printf "%s\t%s\t%s\t%s\t%s\n", key, run, pass, msg[key], shard
       }
     }
     { gsub(/\033\[[0-9;]*m/, "") }
@@ -167,6 +193,8 @@ for f in "$WORK"/run*-shard*-pass*.log; do
       done = 0; last = ""; next
     }
     /^test result:/ { done = 1 }
+    # After the run group (df, the script errors) the output is no target.
+    /^::endgroup::/ { flush_target(); cur = ""; next }
     /^test .* \.\.\. FAILED/ {
       t = $0; sub(/^test /, "", t); sub(/ \.\.\. FAILED.*$/, "", t)
       order[++nf] = cur " " t
@@ -184,14 +212,14 @@ for f in "$WORK"/run*-shard*-pass*.log; do
     }
     /^failures:$/ { inblk = "" }
     /^error: (could not compile|test failed)/ && cur == "" {
-      printf "%s\t%s\t%s\t%s\n", "(build)", run, pass, $0
+      printf "%s\t%s\t%s\t%s\t%s\n", "(build)", run, pass, $0, shard
     }
     /[^ \t]/ && !/^test / && !/^ *Running / { last = $0 }
     END {
       flush_target()
       for (i = 1; i <= nf; i++) {
         k = order[i]
-        printf "%s\t%s\t%s\t%s\n", k, run, pass, ((k in m) ? m[k] : "(no message printed)")
+        printf "%s\t%s\t%s\t%s\t%s\n", k, run, pass, ((k in m) ? m[k] : "(no message printed)"), shard
       }
     }' "$f"
 done > "$WORK/failures.tsv"
@@ -200,9 +228,9 @@ done > "$WORK/failures.tsv"
 # parser refusing the output, a build error) is a row too, so a failure is
 # never silent.
 awk '$4 != 0 { print $1, $2, $3 }' "$WORK/passes" | while read -r i k p; do
-  if ! awk -F '\t' -v r="$i" -v p="$p" '$2 == r && $3 == p { f = 1 } END { exit !f }' "$WORK/failures.tsv"; then
+  if ! awk -F '\t' -v r="$i" -v p="$p" -v k="$k" '$2 == r && $3 == p && $5 == k { f = 1 } END { exit !f }' "$WORK/failures.tsv"; then
     line=$(grep -E '::error::|^error' "$WORK/run$i-shard$k-pass$p.log" | head -1)
-    printf '%s\t%s\t%s\t%s\n' "(shard $k pass)" "$i" "$p" "${line:-exit code non-zero, no failing test named}" >> "$WORK/failures.tsv"
+    printf '%s\t%s\t%s\t%s\t%s\n' "(shard $k pass)" "$i" "$p" "${line:-exit code non-zero, no failing test named}" "$k" >> "$WORK/failures.tsv"
   fi
 done
 

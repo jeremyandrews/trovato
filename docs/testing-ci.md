@@ -220,7 +220,7 @@ in [the test pyramid](testing-pyramid.md).
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
 | One target's test time, twice its faster pass, calibrated | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
-| A shard's integration passes, its targets calibrated | 1200 s; shard 4, which builds the kernel library in its first pass, 1300 s | the same |
+| A shard's integration passes, its targets calibrated | 1200 s; shard 4, which builds the kernel library in its first pass, 1300 s; and 1500 s of wall time, as measured (`shard_wall`) | the same |
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-01, below) | `timeout-minutes` on the Test job |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
@@ -336,8 +336,8 @@ measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 
 | Gate | Where it runs | Budget | Fails when |
 | --- | --- | --- | --- |
-| Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times in its faster pass, doubled and divided by its calibration, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt` |
-| Shard | each Test shard, step *Shard time budget* | `shard 1200`, `shard4 1300` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget; it prints the shard's ten most expensive targets |
+| Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times in its faster pass, doubled and divided by its calibration, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt`; or its slower pass alone does |
+| Shard | each Test shard, step *Shard time budget* | `shard 1200`, `shard4 1300` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget, or more than `shard_wall` seconds of wall time; it prints the shard's ten most expensive targets |
 | Weights drift | *Test time budgets* job, after the four shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
 | Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | the four shards' targets, both passes, each divided by its calibration, add up to more than 5% over the baseline |
 
@@ -457,10 +457,23 @@ six minutes of new tests in one shard, and a test grown past 30 s in both
 passes all still fail. It runs in the Test job's first shard and in
 `scripts/pre-commit-check.sh`, in under ten seconds.
 
-What is left: a slowdown of every test by one factor still reads as a slow
-runner (above); a test slow only in the second pass is no longer seen by the
-per test and per target gates, though the suite and shard gates count both
-passes; and targets whose time is their own timers (`redis_stuck_test`,
+The faster pass and the calibration each hide something, so each has a
+backstop that reads the raw seconds:
+
+- a test whose slower pass alone takes more than three times its budget
+  (90 s, or three times its allowlist line) fails the slow test gate, so a
+  test that is slow only on a used database is still caught;
+- a target whose slower pass alone is over its limit fails the target gate;
+- a shard whose two passes take more than `shard_wall` (1500 s) of wall time
+  fails the shard gate, whatever the runner index says, so a slowdown of
+  every test by one factor, which the index reads as a slow runner, still
+  fails once it costs a quarter more than a shard's budget; no shard
+  with an exact cache took more than 1445 s in the 372 attempts measured;
+- a scale must be under 0.8 (the fit writes none higher), so a weights line
+  cannot take a target out of the index by claiming it moves with the runner.
+
+What is left: a uniform slowdown under that wall ceiling still reads as a
+slow runner; and targets whose time is their own timers (`redis_stuck_test`,
 whose two passes come to 120, 130, 150 or 180 s) or that stall
 (`zz_operator_cli_test`) are fixed in the tests themselves (B575b), since
 the harness cannot time a test's own sleeps.

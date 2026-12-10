@@ -42,6 +42,18 @@ shard 1200
 # 27 minutes both times.
 shard4 1300
 
+# Since B575a the shard budgets above compare normalized seconds: each
+# target's time divided by its calibration (index_min below), building and
+# setup as measured, so a shard reads the same on either kind of runner (on
+# a runner of index 1, which is the slower kind, it is the wall time, so the
+# budgets keep their numbers). This is the wall time they no longer limit:
+# both passes, on any runner, building included. 1500 s and five minutes of
+# setup and unit step (above) are 30 minutes, the Test job's cancel. Since
+# B488 (2026-12-08 to 10) shards took at most 1165 s of wall time (shard 4).
+# Like the budgets, a shard that restored no exact cache is reported here,
+# not failed.
+shard_wall 1500
+
 # How far the suite's normalized test time (below) may rise over the
 # baseline before a pull request fails, in percent.
 suite_tolerance 5

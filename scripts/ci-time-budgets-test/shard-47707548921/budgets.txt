@@ -65,3 +65,4 @@ drift 2
 suite 3700 | 2026-12-02, runs above: the slowest warm total, 3679 s (46884146442), rounded up
 suite 4170 | 2026-12-04, 47393319841 (4169, 4150 and 3943 s over three attempts): main itself measures 4063 and 4080 s since B298c and B444 (47371698468, 47389026601); the category term gather tests add about 5 s
 index_min 5
+shard_wall 1500

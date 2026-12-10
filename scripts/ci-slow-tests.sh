@@ -44,7 +44,8 @@ fi
 ENTRIES=$(mktemp)
 PASSES=$(mktemp)
 CALIB=$(mktemp)
-trap 'rm -f "$ENTRIES" "$PASSES" "$CALIB"' EXIT
+WORK_HI=$(mktemp)
+trap 'rm -f "$ENTRIES" "$PASSES" "$CALIB" "$WORK_HI"' EXIT
 TESTS_REPORTS=""
 
 for report in "$@"; do
@@ -96,14 +97,15 @@ if [ -n "$TESTS_REPORTS" ]; then
   else
     echo "integration tests: the faster pass (no calibration: the reports are not one shard's timings)"
   fi
-  awk -F '\t' -v cf="$CALIB" '
+  awk -F '\t' -v cf="$CALIB" -v hi="$WORK_HI" '
     BEGIN { while ((getline line < cf) > 0) { split(line, c, " "); cal[c[1]] = c[2] + 0 } }
-    { if (!($1 in lo) || $2 < lo[$1]) lo[$1] = $2 }
+    { if (!($1 in lo) || $2 < lo[$1]) lo[$1] = $2; if (!($1 in up) || $2 > up[$1]) up[$1] = $2 }
     END {
       for (k in lo) {
         t = k; sub(/ .*$/, "", t)
-        v = lo[k]; if ((t in cal) && cal[t] > 0) v = v / cal[t]
-        printf "%s\t%.3f\n", k, v
+        cf1 = ((t in cal) && cal[t] > 0) ? cal[t] : 1
+        printf "%s\t%.3f\n", k, lo[k] / cf1
+        printf "%s\t%.3f\n", k, up[k] / cf1 > hi
       }
     }' "$PASSES" >> "$ENTRIES"
 fi
@@ -137,6 +139,25 @@ FAILED=$(awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
       printf "%s took %.1f s, over the %d s budget, and is not in .config/slow-tests.txt\n", $1, $2, limit
     }
   }' "$ENTRIES")
+
+# The backstop for the slower pass: a test that is fast in one pass and over
+# three times the budget in the other (a test that slows on a database used
+# once, say) still fails. One off stalls seen in CI (zz_operator_cli_test,
+# 61 to 75 s in one pass) stay under it. Allowlisted tests have their own
+# line, twice their recorded time, on the faster pass.
+SLOWER=$(awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
+  BEGIN {
+    while ((getline line < allow) > 0) {
+      if (line ~ /^[ \t]*(#|$)/ || line ~ /^[ \t]*@target[ \t]/) continue
+      split(line, f, "|"); name = f[1]; gsub(/^[ \t]+|[ \t]+$/, "", name); rec[name] = 1
+    }
+  }
+  {
+    key = $1; sp = index(key, " ")
+    if ((key in rec) || (sp > 0 && (substr(key, 1, sp - 1) in rec))) next
+    if ($2 > 3 * limit) printf "%s took %.1f s in its slower pass, over three times the %d s budget, and is not in .config/slow-tests.txt\n", $1, $2, limit
+  }' "$WORK_HI")
+if [ -n "$SLOWER" ]; then FAILED=$(printf '%s\n%s' "$FAILED" "$SLOWER" | sed '/^$/d'); fi
 
 if [ -n "$FAILED" ]; then
   printf '%s\n' "$FAILED" | sed 's/^/::error::/'
