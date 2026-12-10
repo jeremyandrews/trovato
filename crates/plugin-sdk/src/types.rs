@@ -4401,10 +4401,9 @@ mod tests {
             json.contains(r#""tools":["widgets_read","widgets_set_color"]"#),
             "{json}"
         );
-
+        let back: AssistantScope = serde_json::from_str(&json).unwrap();
         assert_eq!(back.name, "test_widget");
         assert_eq!(back.tools, ["widgets_read", "widgets_set_color"]);
-        assert_eq!(back.name, "test_widget");
     }
 
     #[test]

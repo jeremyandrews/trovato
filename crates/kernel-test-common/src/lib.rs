@@ -1573,3 +1573,85 @@ pub fn sitemap_chunk_paths(index: &str) -> Vec<String> {
         .filter_map(|loc| loc.find("/sitemap-items-").map(|at| loc[at..].to_string()))
         .collect()
 }
+
+/// A full-scope API token for `user` that may apply its own writes (`apply`),
+/// removed again when the test ends with the user's tool audit rows, proposals
+/// and the token. For a test that calls a tool as a person would, over the JSON
+/// API.
+pub async fn tool_token(app: &TestApp, user: Uuid) -> String {
+    use trovato_kernel::auth_scope::TokenGrant;
+    use trovato_kernel::models::api_token::ApiToken;
+    let (row, raw) = ApiToken::create(&app.db, user, "tool test", &TokenGrant::full().apply(true))
+        .await
+        .expect("mint a tool token");
+    let pool = app.db.clone();
+    let id = row.id;
+    defer_cleanup(move || async move {
+        let _ = ApiToken::delete(&pool, id, user).await;
+        let _ = sqlx::query("DELETE FROM tool_invocation WHERE user_id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM tool_proposal WHERE user_id = $1 OR decided_by = $1")
+            .bind(user)
+            .execute(&pool)
+            .await;
+    });
+    raw
+}
+
+/// Call tool `name` with `input` on the JSON API as the holder of `raw` (see
+/// [`tool_token`]): the status and the JSON body.
+pub async fn call_tool(
+    app: &TestApp,
+    raw: &str,
+    name: &str,
+    input: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/tools/{name}"))
+        .header(header::AUTHORIZATION, format!("Bearer {raw}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            "x-forwarded-for",
+            format!("10.80.{}.{}", Uuid::new_v4().as_u128() % 250, Uuid::new_v4().as_u128() % 250),
+        )
+        .body(Body::from(input.to_string()))
+        .expect("a tool request");
+    let response = app.request(request).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 8_000_000)
+        .await
+        .expect("a tool response body");
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// Call tool `name` as a new member holding only `access content`, with the
+/// input given as a query string (`a=1&b=two`, a value that parses as a
+/// non-negative integer is a number): for the fixtures whose tools are the
+/// host call probes a request used to reach through a URL.
+pub async fn call_tool_as_member(
+    app: &TestApp,
+    name: &str,
+    query: &str,
+) -> (StatusCode, serde_json::Value) {
+    let mut input = serde_json::Map::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let decode = |s: &str| {
+            urlencoding::decode(&s.replace('+', " "))
+                .map(|d| d.into_owned())
+                .unwrap_or_default()
+        };
+        let (key, value) = (decode(key), decode(value));
+        let value = match value.parse::<u64>() {
+            Ok(n) if key == "body_len" => serde_json::json!(n),
+            _ => serde_json::json!(value),
+        };
+        input.insert(key, value);
+    }
+    let (user, _) = user_holding(app, "tool_member", &["access content"]).await;
+    let raw = tool_token(app, user).await;
+    call_tool(app, &raw, name, serde_json::Value::Object(input)).await
+}

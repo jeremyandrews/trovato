@@ -1060,6 +1060,7 @@ pub fn risk_name(effect: crate::tools::Effect) -> &'static str {
 mod tests {
     use super::*;
     use trovato_sdk::types::{AssistantIdKind, AssistantScope};
+    use uuid::Uuid;
 
     fn conversation(snapshot: &str, scope_id: Option<&str>) -> Conversation {
         Conversation {

@@ -23,8 +23,8 @@
 
 mod common;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+
+use axum::http::StatusCode;
 use common::TestApp;
 use common::smtp_sink::{Envelope, SmtpSink};
 use trovato_kernel::models::SiteConfig;
@@ -38,9 +38,6 @@ const SITE_CONTACT: &str = "owner@example.test";
 /// contact address — asserted distinct so a bug that confuses the two shows up.
 const SITE_FROM: &str = "no-reply@example.test";
 
-/// The rate-limit bucket this file's requests land in, so they do not consume the
-/// shared `127.0.0.1` one the whole suite competes for.
-const BUCKET: &str = "plugin_mail_test";
 
 /// Serializes the tests that write the site-wide `site_mail` key, the way
 /// `update_banner_test.rs` serializes the ones that write `update_status`. One
@@ -138,60 +135,24 @@ async fn disable_plugin(app: &TestApp) {
         .ok();
 }
 
-async fn text_body(response: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 2_000_000)
-        .await
-        .unwrap();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
 
-/// A session and a CSRF token from the plugin's own form, the way a visitor gets
-/// one.
-async fn session_and_token(app: &TestApp) -> (String, String) {
-    let response = app
-        .request(
-            Request::get("/tpa/form")
-                .header("x-forwarded-for", common::test_ip_for(BUCKET))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let cookies = common::extract_cookies(&response);
-    let html = text_body(response).await;
-    let needle = r#"name="_token" value=""#;
-    let start = html.find(needle).expect("token input") + needle.len();
-    let end = start + html[start..].find('"').expect("token end");
-    (cookies, html[start..end].to_string())
-}
-
-/// POST the plugin's mail form.
+/// Call the plugin's mail tool as a signed in member (a tool needs a caller, so
+/// the visitor of the old public route is now a member holding only
+/// `access content`).
 async fn post_mail(
     app: &TestApp,
     subject: &str,
     body: &str,
     attach: bool,
 ) -> (StatusCode, serde_json::Value) {
-    let (cookies, token) = session_and_token(app).await;
+    let (user, _) = common::user_holding(app, "mail_member", &["access content"]).await;
+    let raw = common::tool_token(app, user).await;
     let fields = serde_json::json!({"subject": subject, "body": body, "attach": attach});
-    let response = app
-        .request_with_cookies(
-            Request::post("/tpa/mail")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-csrf-token", token)
-                .header("x-forwarded-for", common::test_ip_for(BUCKET))
-                .body(Body::from(fields.to_string()))
-                .unwrap(),
-            &cookies,
-        )
-        .await;
-    let status = response.status();
-    let text = text_body(response).await;
+    let (status, json) = common::call_tool(app, &raw, "test_plugin_api_send_mail", fields).await;
     // The plugin's call queues the message (BG18); send it, as a worker would.
     if app.state.email().is_some() {
         app.deliver_mail_to(&[SITE_CONTACT]).await;
     }
-    let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     (status, json)
 }
 

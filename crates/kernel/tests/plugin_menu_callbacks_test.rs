@@ -2,7 +2,7 @@
 //! No in-tree plugin declares a menu callback the kernel will never dispatch.
 //!
 //! The kernel dispatches a menu entry's `callback` only when its `handler_type`
-//! is `"api"` (`routes::plugin_api::unreachable_callbacks`), and at startup it
+//! is `"route"` (`routes::plugin_api::unreachable_callbacks`), and at startup it
 //! logs a warning for every entry that names a callback without it. Sixteen
 //! in-tree plugins did exactly that, 22 entries in all, so a default install
 //! opened its log with a wall of warnings about the project's own code, which
@@ -22,7 +22,7 @@
 //!   `"page"`. Any callback on one is unreachable, and `.callback(` is the only
 //!   SDK builder of that name.
 //! - `MenuRoute` is routed only as `MenuRoute::route(...)` or a literal carrying
-//!   `handler_type: "api"`. A literal with a callback and any other handler type
+//!   `handler_type: "route"`. A literal with a callback and any other handler type
 //!   is unreachable.
 //!
 //! Needs no database.
@@ -82,7 +82,7 @@ fn unreachable_callback_lines(source: &str) -> Vec<usize> {
                 !rest.trim_start().starts_with("String::new()")
                     && !rest.trim_start().starts_with("\"\"")
             });
-            let is_api = body.contains("handler_type: \"api\"");
+            let is_api = body.contains("handler_type: \"route\"");
             if names_callback && !is_api {
                 lines.push(line_of(at));
             }
@@ -124,14 +124,14 @@ fn no_in_tree_plugin_declares_a_callback_the_kernel_never_dispatches() {
     );
     assert!(
         api_routes >= 10,
-        "found only {api_routes} MenuRoute::api routes, so the scan is not seeing plugin source"
+        "found only {api_routes} MenuRoute::route routes, so the scan is not seeing plugin source"
     );
 
     assert!(
         offenders.is_empty(),
-        "{} menu entr{} name a callback without handler_type \"api\"; the kernel logs a \
+        "{} menu entr{} name a callback without handler_type \"route\"; the kernel logs a \
          warning for each at startup and never dispatches them. Remove the callback, or \
-         declare the route with MenuRoute::api:\n{}",
+         declare the route with MenuRoute::route:\n{}",
         offenders.len(),
         if offenders.len() == 1 { "y" } else { "ies" },
         offenders.join("\n")
@@ -150,7 +150,7 @@ fn the_source_rule_matches_the_kernel_rule() {
     let reachable = r#"
         MenuDefinition::new("/a", "A").permission("x"),
         MenuRoute::route("POST", "/b", "b"),
-        MenuRoute { path: "/c".into(), callback: "c".into(), handler_type: "api".into() }
+        MenuRoute { path: "/c".into(), callback: "c".into(), handler_type: "route".into() }
     "#;
     assert_eq!(
         unreachable_callback_lines(reachable),

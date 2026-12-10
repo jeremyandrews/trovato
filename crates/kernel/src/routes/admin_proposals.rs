@@ -82,13 +82,14 @@ async fn list_proposals(
             .find(|a| **a == wanted)
             .map(|a| (*a).to_string())
     };
-    // The registry's tools, and the Assistant plugin tools the viewer's
-    // proposals name, which the registry does not hold.
+    // The registry's tools, the plugins' tools, and any tool the viewer's
+    // proposals name that is no longer registered.
     let mut tool_names: Vec<String> = crate::tools::registry()
         .names()
         .into_iter()
         .map(str::to_string)
         .collect();
+    tool_names.extend(state.plugin_tools().declared_names());
     match proposals::tool_names(state.db(), &viewer).await {
         Ok(named) => tool_names.extend(named),
         Err(e) => tracing::warn!(error = %e, "failed to list the proposals' tools"),

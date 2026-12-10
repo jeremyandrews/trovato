@@ -47,6 +47,16 @@ struct PluginRow {
     pending_restart: bool,
     /// The plugin's state, as every listing shows one (`ListState`).
     state: super::admin_list::StateView,
+    /// The names of the tools the plugin has registered, live now.
+    tools: Vec<String>,
+}
+
+/// A declaration the kernel dropped at startup, and why.
+#[derive(Debug, Serialize)]
+struct DroppedDeclaration {
+    plugin: String,
+    declaration: String,
+    reason: String,
 }
 
 /// What a toggle submission asks: the plugin and `enable` or `disable`.
@@ -71,6 +81,46 @@ fn toggle_request(posted: &PostedForm) -> (String, String) {
 // =============================================================================
 // Handlers
 // =============================================================================
+
+/// The tools `plugin` has registered and that are live now.
+fn live_tool_names(state: &AppState, plugin: &str) -> Vec<String> {
+    if !state.plugin_tools().is_plugin_live(plugin) {
+        return Vec::new();
+    }
+    state
+        .plugin_tools()
+        .declared_by(plugin)
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect()
+}
+
+/// Every tool declaration, Assistant scope and route a plugin declared that the
+/// kernel dropped at startup, with the reason: a bad declaration is loud here
+/// without failing the boot.
+fn dropped_declarations(state: &AppState) -> Vec<DroppedDeclaration> {
+    let mut dropped: Vec<DroppedDeclaration> = state
+        .plugin_tools()
+        .rejections()
+        .into_iter()
+        .map(|r| DroppedDeclaration {
+            plugin: r.plugin,
+            declaration: format!("tool {}", r.tool),
+            reason: r.reason,
+        })
+        .collect();
+    dropped.extend(state.assistant_scopes().rejections().iter().map(|r| DroppedDeclaration {
+        plugin: r.plugin.clone(),
+        declaration: format!("assistant scope {}", r.scope),
+        reason: r.reason.clone(),
+    }));
+    dropped.extend(state.menu_registry().rejections().iter().map(|r| DroppedDeclaration {
+        plugin: r.plugin.clone(),
+        declaration: format!("route {}", r.path),
+        reason: r.reason.clone(),
+    }));
+    dropped
+}
 
 /// List all plugins.
 ///
@@ -123,6 +173,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             pending_restart: status_map
                 .get(name)
                 .is_some_and(|s| (s.status == STATUS_ENABLED) != state.is_plugin_enabled(name)),
+            tools: live_tool_names(&state, name),
         });
     }
 
@@ -146,6 +197,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
                 default_enabled: true,
                 raw_sql: false,
                 pending_restart: (ps.status == STATUS_ENABLED) != state.is_plugin_enabled(&ps.name),
+                tools: Vec::new(),
             });
         }
     }
@@ -163,7 +215,9 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
         String::new()
     };
 
+    let dropped = dropped_declarations(&state);
     let mut context = tera::Context::new();
+    context.insert("dropped", &dropped);
     let raw_sql_count = rows.iter().filter(|row| row.raw_sql).count();
     context.insert("plugins", &rows);
     context.insert("raw_sql_count", &raw_sql_count);
@@ -282,6 +336,11 @@ async fn toggle_plugin(
     // change made here takes effect on each server when it restarts.
     match status::set_status(state.db(), &plugin_name, new_status).await {
         Ok(true) => {
+            // A plugin loaded at boot gains or loses its tools at once; a
+            // plugin that was not loaded needs the restart the notice names.
+            state
+                .plugin_tools()
+                .set_plugin_live(&plugin_name, new_status == STATUS_ENABLED);
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(
                 log_type = "plugin",

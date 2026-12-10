@@ -147,6 +147,12 @@ impl PluginTools {
             .collect()
     }
 
+    /// Every registered tool's name, live or not, sorted: a disabled plugin's
+    /// tools still have audit rows to filter by.
+    pub fn declared_names(&self) -> Vec<String> {
+        self.inner.read().tools.keys().cloned().collect()
+    }
+
     /// Every dropped declaration, with its reason.
     pub fn rejections(&self) -> Vec<ToolRejection> {
         self.inner.read().rejections.clone()
