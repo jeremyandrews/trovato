@@ -477,17 +477,11 @@ ORDER BY "cnt"."n" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 The count query is `SELECT COUNT(*) FROM "item" INNER JOIN ...` with the same
 join, which is one row per item because `test_count` is unique on `item_id`.
 
-<<<<<<< HEAD
 *In the builder.* Add a relationship, leave its kind on "Join", pick the count
 table and fill the fields. On the sort row, set "Table" to `cnt`. The select
 offers the base table and the joins, never an "Only when a matching row exists"
 relationship; the sort then saves with `table_alias`.
 
-**Page two and the count** of the follow feed use the same predicate. Page two
-(`LIMIT 20 OFFSET 20`) ends `... AND "f"."follower_id" = '<viewer uuid>')
-ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 20 OFFSET 20`, and the
-count is:
-=======
 **A page of the follow feed is read through its keys.** With `EXISTS` and
 `ORDER BY created DESC LIMIT 20`, PostgreSQL walks the created index backwards
 testing each row: fast when the followed authors post often, a scan of most of
@@ -524,7 +518,6 @@ and filters on `item.author_id` is served by the migration's
 
 **Page two and the count** of the follow feed: page two is the same keyed page
 (`LIMIT 40` per key, `LIMIT 20 OFFSET 20`), and the count is:
->>>>>>> origin/main
 
 ```sql
 SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1'
