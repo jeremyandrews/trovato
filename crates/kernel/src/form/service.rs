@@ -142,7 +142,12 @@ impl FormService {
             form.associated_inputs.clone(),
         );
 
-        for handler in self.dispatcher.registry().get_handlers("tap_form_alter").iter() {
+        for handler in self
+            .dispatcher
+            .registry()
+            .get_handlers("tap_form_alter")
+            .iter()
+        {
             let plugin = handler.plugin.info.name.clone();
             let input = serde_json::to_string(&form)?;
             let Some(result) = self

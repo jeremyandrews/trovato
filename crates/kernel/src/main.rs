@@ -2372,7 +2372,8 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 } => (machine_name, plugin, false),
             };
             let changed =
-                plugin::blog_plugins::set_for_blog(&pool, &machine_name, &plugin_name, enable).await?;
+                plugin::blog_plugins::set_for_blog(&pool, &machine_name, &plugin_name, enable)
+                    .await?;
             println!(
                 "{plugin_name} is {} on {machine_name}{}.",
                 if enable { "enabled" } else { "disabled" },

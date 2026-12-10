@@ -408,10 +408,18 @@ mod tests {
                 ("network", BlogPolicy::NetworkOnly),
                 ("assigned", BlogPolicy::OperatorAssigned),
             ],
-            &[(a, "choice"), (a, "assigned"), (a, "network"), (a, "required")],
+            &[
+                (a, "choice"),
+                (a, "assigned"),
+                (a, "network"),
+                (a, "required"),
+            ],
         );
         assert!(snapshot.active_on(a, "choice"));
-        assert!(!snapshot.active_on(b, "choice"), "off until the blog enables it");
+        assert!(
+            !snapshot.active_on(b, "choice"),
+            "off until the blog enables it"
+        );
         assert!(snapshot.active_on(a, "required") && snapshot.active_on(b, "required"));
         assert!(!snapshot.active_on(a, "network"), "a row never runs it");
         assert!(snapshot.active_on(a, "assigned"));
@@ -434,8 +442,6 @@ mod tests {
             assert!(migration.contains(&format!("'{policy}'")), "{policy}");
         }
         assert!(migration.contains(&format!("'{ADMINISTER_BLOG_PLUGINS}'")));
-        assert!(
-            crate::services::blog_roles::OWNER_PERMISSIONS.contains(&ADMINISTER_BLOG_PLUGINS)
-        );
+        assert!(crate::services::blog_roles::OWNER_PERMISSIONS.contains(&ADMINISTER_BLOG_PLUGINS));
     }
 }
