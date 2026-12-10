@@ -155,27 +155,56 @@ rows. No request counts more than `max_scan` candidates, and none reads
 more than `max_scan` whole rows.
 
 Placing page N needs the count of visible rows before it, which one request
-can only take over its first `max_scan` candidates. So every pager link past
-page 1 carries a `page_at` anchor: a fact the page that drew the link learned,
-"this many visible rows lie before candidate position P". The next request
-checks that the candidate just before P is still the one it was, and counts
-on from P, so a reader who follows Next or Previous goes on past the first
-`max_scan` candidates, and through the whole listing, a bounded scan at a
-time. The anchor is bound to the query and the viewer by a digest; any other
-anchor, or one whose candidate has moved, is ignored and the page is counted
-from the first candidate. An anchor never changes what `check_access`
-answers; it only chooses where counting starts.
+can only take over its first `max_scan` candidates. A page whose start lies
+within that is linked by number alone (`?page=N`). Past it, the pager link
+carries a `page_at` anchor, a fact the page that drew the link learned: "the
+viewer sees V rows up to and including row G, and the next K candidates are
+hidden", where G is a row the viewer can see and K is a whole number of
+scans. The next request looks up where G now stands among the candidates
+(the position is never taken from the link), asks `check_access` about G
+again, and counts on from there, so a reader who follows Next or Previous
+goes past the first `max_scan` candidates and through the whole listing, a
+bounded scan at a time. The anchor is bound to the query and the viewer by a
+digest. One made for another query or viewer, or whose row G is gone or
+hidden, is ignored and the page is counted from the first candidate. An
+anchor never changes what `check_access` answers; it only chooses where
+counting starts, and it tells the viewer nothing a capped page would not.
+The digest is not a signature: a viewer who edits the count in their own
+link can misplace only their own page.
+
+Each request decides at most `max_scan` candidates: the windows that read
+the page's whole rows never reach past the candidates its counting scan
+covered. The scan and the windows read one snapshot (the transaction is
+`REPEATABLE READ`), so a row committed while a page is being read cannot
+shift the positions the windows read from those the scan counted.
 
 What a viewer sees at the bounds:
 
 - `total_is_lower_bound`: the count stopped at the scan cap before the
-  candidates ran out. The pager offers the next page and says "at least".
+  candidates ran out. The pager offers the next page, lists no page it has
+  not counted, and says "at least", as does the wrapper's summary line.
 - `access_capped`: the page is short because a bound stopped the read, not
-  because the rows ran out. Its rows are still the first rows of the right
-  page, in order, never rows of another page. A page asked for by number
-  alone, far past the cap, comes back empty and capped rather than guessed;
-  when the scan ran out before the page's first row, its Next link counts on
-  from where the scan stopped.
+  because the rows ran out. Its rows are still rows of the right page, in
+  order, never rows of another page. Its Next link asks for the same page
+  again, counted on from where the scan stopped, so the rest of the page
+  follows. A page asked for by number alone, far past the cap, comes back
+  empty and capped rather than guessed, with the same link.
+
+The JSON API's page carries the same facts beside `data` and `total`:
+`total_is_lower_bound`, `access_capped`, and `next` (`page`, and the
+`page_at` to send with it) whenever `page + 1` alone is not the way on.
+
+What the guarantee does not cover:
+
+- It holds for a listing that does not change while it is read. An item
+  added, removed, re-sorted or made visible or hidden between two requests
+  shifts later pages, as it does for any page numbered listing; an anchor
+  whose row G moved is still honoured from G's new place.
+- The tie on the item id makes the order total for an item gather that
+  yields one row per item. A gather whose relationship joins yield several
+  rows for one item still orders those rows only as the database chooses.
+- A grouped (aggregated) gather gets no tie breaker: its rows are groups,
+  not items, and ordering them by an item id is not defined.
 
 The model is `crates/kernel/src/gather/paging.rs`: `PagePlanner` makes every
 paging decision and `GatherService::fetch_access_filtered` only runs the SQL

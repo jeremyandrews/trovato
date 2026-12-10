@@ -1711,33 +1711,23 @@ impl GatherResult {
     }
 
     /// Set what the access pass learned about paging (B399): whether the
-    /// total is a lower bound, the page a "next" link asks for with its
-    /// `page_at`, and the `page_at` of the pages around this one.
+    /// total is a lower bound, the page a "next" link asks for (this page
+    /// again when it continues it, with `retry_at`), and the `page_at` of
+    /// the pages around this one, the next included. `total_pages` stays
+    /// the pages the total fills: with a lower bound it is only what is
+    /// known, and `has_next` says whether to offer more.
     #[must_use]
     pub fn with_access_paging(
         mut self,
         total_is_lower_bound: bool,
-        next: Option<(u32, Option<String>)>,
+        next: Option<u32>,
+        retry_at: Option<String>,
         page_at: std::collections::BTreeMap<u32, String>,
     ) -> Self {
         self.total_is_lower_bound = total_is_lower_bound;
         self.page_at = page_at;
-        match next {
-            Some((next_page, token)) if next_page == self.page => {
-                self.has_next = true;
-                self.retry_at = token;
-            }
-            Some((next_page, token)) => {
-                self.has_next = true;
-                if let Some(token) = token {
-                    self.page_at.insert(next_page, token);
-                }
-            }
-            None => self.has_next = false,
-        }
-        if self.has_next && self.total_pages <= self.page {
-            self.total_pages = self.page.saturating_add(1);
-        }
+        self.has_next = next.is_some();
+        self.retry_at = retry_at.filter(|_| next == Some(self.page));
         self
     }
 

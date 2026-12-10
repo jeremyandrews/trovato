@@ -31,7 +31,12 @@
 
     {% if display.summary %}
     {# The data attributes let the load_more behaviour recount the rows shown after it appends a page. #}
+    {# A total that is a lower bound (an access checked gather's scan stopped at its cap) says so. #}
+    {% if display.summary.total_is_lower_bound %}
+    <p class="gather-query__summary" aria-live="polite" data-from="{{ display.summary.from }}" data-to="{{ display.summary.to }}" data-total="{{ display.summary.total }}" data-template="{{ t(s="Showing {from} to {to} of at least {total}", from="{from}", to="{to}", total="{total}") }}">{{ t(s="Showing {from} to {to} of at least {total}", from=display.summary.from, to=display.summary.to, total=display.summary.total) }}</p>
+    {% else %}
     <p class="gather-query__summary" aria-live="polite" data-from="{{ display.summary.from }}" data-to="{{ display.summary.to }}" data-total="{{ display.summary.total }}" data-template="{{ t(s="Showing {from} to {to} of {total}", from="{from}", to="{to}", total="{total}") }}">{{ t(s="Showing {from} to {to} of {total}", from=display.summary.from, to=display.summary.to, total=display.summary.total) }}</p>
+    {% endif %}
     {% endif %}
 
     {% if display.empty %}

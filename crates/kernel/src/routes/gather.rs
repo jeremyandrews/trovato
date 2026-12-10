@@ -112,13 +112,63 @@ struct QueryResponse {
     changed: i64,
 }
 
-/// A gather's page of results in the API's one list shape.
-fn result_page(result: crate::gather::types::GatherResult) -> Page<serde_json::Value> {
-    Page {
-        data: result.items,
-        total: result.total,
-        page: i64::from(result.page),
-        per_page: i64::from(result.per_page),
+/// A gather's page of results: the API's one list shape, and, for an access
+/// checked gather, what its scan learned about paging (B399). The extra
+/// fields are left out when they say nothing new, so a plain gather answers
+/// in the bare [`Page`] shape.
+#[derive(Debug, Serialize)]
+struct GatherPage {
+    #[serde(flatten)]
+    page: Page<serde_json::Value>,
+    /// `total` is only what the access scan counted before its cap: the
+    /// list may hold more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    total_is_lower_bound: bool,
+    /// The access scan reached its cap before it filled this page.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    access_capped: bool,
+    /// The page to ask for next, when `page + 1` with no more is not it: a
+    /// total that is a lower bound cannot say whether there is one, and a
+    /// page past the scan cap is reached through its `page_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<NextPage>,
+}
+
+/// Where a client reads on from (B399): `?page=` and, when set, `?page_at=`.
+#[derive(Debug, Serialize, PartialEq)]
+struct NextPage {
+    page: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_at: Option<String>,
+}
+
+fn result_page(result: crate::gather::types::GatherResult) -> GatherPage {
+    let next = if result.has_next {
+        match &result.retry_at {
+            Some(token) => Some(NextPage {
+                page: result.page,
+                page_at: Some(token.clone()),
+            }),
+            None => {
+                let page = result.page.saturating_add(1);
+                let page_at = result.page_at.get(&page).cloned();
+                (result.total_is_lower_bound || page_at.is_some())
+                    .then_some(NextPage { page, page_at })
+            }
+        }
+    } else {
+        None
+    };
+    GatherPage {
+        total_is_lower_bound: result.total_is_lower_bound,
+        access_capped: result.access_capped,
+        next,
+        page: Page {
+            data: result.items,
+            total: result.total,
+            page: i64::from(result.page),
+            per_page: i64::from(result.per_page),
+        },
     }
 }
 
@@ -271,9 +321,16 @@ fn result_page_href(
 ) -> String {
     let href = page_href(prefix, page, zero_based);
     match result.page_at.get(&page) {
-        Some(token) if page > 1 => format!("{href}&page_at={}", urlencoding::encode(token)),
+        Some(token) if page > 1 => with_page_at(&href, token),
         _ => href,
     }
+}
+
+/// `href` with `page_at=token` added to its query string, whether or not it
+/// has one yet (a zero-based first page carries none).
+fn with_page_at(href: &str, token: &str) -> String {
+    let joiner = if href.contains('?') { '&' } else { '?' };
+    format!("{href}{joiner}page_at={}", urlencoding::encode(token))
 }
 
 /// The address of `result`'s "next" link, when it has one: the next page,
@@ -288,11 +345,7 @@ fn next_page_href(
         return None;
     }
     Some(match &result.retry_at {
-        Some(token) => format!(
-            "{}&page_at={}",
-            page_href(prefix, result.page, zero_based),
-            urlencoding::encode(token)
-        ),
+        Some(token) => with_page_at(&page_href(prefix, result.page, zero_based), token),
         None => result_page_href(prefix, result, result.page.saturating_add(1), zero_based),
     })
 }
@@ -378,6 +431,9 @@ struct AdhocQueryRequest {
     display: QueryDisplay,
     #[serde(default = "default_page")]
     page: u32,
+    /// The `page_at` of the `next` a previous response gave (B399).
+    #[serde(default)]
+    page_at: Option<String>,
     #[serde(default = "default_stage")]
     stage: String,
     #[serde(default)]
@@ -537,6 +593,7 @@ async fn execute_adhoc_query(
         viewer: Some(viewer),
         url_args: HashMap::new(),
         language,
+        page_at: request.page_at.clone(),
         ..Default::default()
     };
 
@@ -1099,10 +1156,16 @@ pub async fn run_gather(
     let mut paged =
         crate::gather::GatherResult::new(items, total, page, size).with_access_capped(capped);
     if lower_bound {
-        // The window's page anchors are for its own page size, not this one's.
+        // The window's count stopped at the scan cap, so rows past it may
+        // exist, but an offset gather never pages past the engine's largest
+        // window (`offset_total`): offer the next page only inside it. The
+        // window's page anchors are for its own page size, not this one's.
+        let window_end = u64::from(start.saturating_add(size));
+        let more = window_end < u64::from(crate::gather::MAX_ITEMS_PER_PAGE);
         paged = paged.with_access_paging(
             true,
-            Some((page.saturating_add(1), None)),
+            more.then(|| page.saturating_add(1)),
+            None,
             Default::default(),
         );
     }
@@ -1969,7 +2032,7 @@ fn compute_page_list(current: u32, total: u32) -> Vec<serde_json::Value> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod pager_tests {
-    use super::{compute_page_list, pager_context};
+    use super::{compute_page_list, pager_context, result_page};
 
     /// Past the access scan cap (B399) the pager links pages by their
     /// `page_at`, lists no further than it can reach, and ends open.
@@ -1978,8 +2041,14 @@ mod pager_tests {
         let mut result = crate::gather::GatherResult::new(Vec::new(), 2000, 101, 10);
         result = result.with_access_paging(
             true,
-            Some((102, Some("1010.1010.ab.cd".to_string()))),
-            [(103, "1020.1020.ef.cd".to_string())].into_iter().collect(),
+            Some(102),
+            None,
+            [
+                (102, "1010.1010.ab.cd".to_string()),
+                (103, "1020.1020.ef.cd".to_string()),
+            ]
+            .into_iter()
+            .collect(),
         );
         let pager = pager_context("/blog?", &result, false);
         assert_eq!(
@@ -2007,7 +2076,8 @@ mod pager_tests {
         let result = crate::gather::GatherResult::new(Vec::new(), 1000, 150, 10)
             .with_access_paging(
                 true,
-                Some((150, Some("1000.2000.ab.cd".to_string()))),
+                Some(150),
+                Some("1000.2000.ab.cd".to_string()),
                 Default::default(),
             );
         let pager = pager_context("/blog?", &result, false);
@@ -2015,6 +2085,103 @@ mod pager_tests {
             pager["next_url"], "/blog?page=150&page_at=1000.2000.ab.cd",
             "{pager}"
         );
+    }
+
+    /// A zero-based first page has no query string of its own; its
+    /// continuation link still carries `page_at` in one.
+    #[test]
+    fn a_zero_based_first_page_continues_with_a_query_string() {
+        let result = crate::gather::GatherResult::new(Vec::new(), 0, 1, 10).with_access_paging(
+            true,
+            Some(1),
+            Some("0.-.1000.cd".to_string()),
+            Default::default(),
+        );
+        let pager = pager_context("/blog?", &result, true);
+        assert_eq!(pager["next_url"], "/blog?page_at=0.-.1000.cd", "{pager}");
+    }
+
+    /// Exactly a scan's worth of rows: the count cannot know it is complete,
+    /// so Next is offered, but the pager claims no page it has not counted.
+    #[test]
+    fn a_lower_bound_claims_no_uncounted_page() {
+        let result = crate::gather::GatherResult::new(Vec::new(), 1000, 100, 10)
+            .with_access_paging(true, Some(101), None, Default::default());
+        assert_eq!(result.total_pages, 100);
+        let pager = pager_context("/blog?", &result, false);
+        assert_eq!(pager["total_pages"], 100, "{pager}");
+        assert_eq!(pager["next_url"], "/blog?page=101", "{pager}");
+        let last = pager["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .nth(1)
+            .cloned();
+        assert_eq!(last, Some(serde_json::json!(100)), "{pager}");
+    }
+
+    /// The API's page says what the pager says: a total that is a lower
+    /// bound, and where to read on from, `page_at` included. A plain page
+    /// keeps the bare list shape.
+    #[test]
+    fn the_api_page_says_where_to_read_on_from() {
+        let plain = serde_json::to_value(result_page(crate::gather::GatherResult::new(
+            Vec::new(),
+            25,
+            1,
+            10,
+        )))
+        .unwrap();
+        assert_eq!(
+            plain,
+            serde_json::json!({"data": [], "total": 25, "page": 1, "per_page": 10})
+        );
+
+        let anchored = crate::gather::GatherResult::new(Vec::new(), 1010, 101, 10)
+            .with_access_paging(
+                true,
+                Some(102),
+                None,
+                [(102, "1010.ab.0.cd".to_string())].into_iter().collect(),
+            );
+        let body = serde_json::to_value(result_page(anchored)).unwrap();
+        assert_eq!(body["total_is_lower_bound"], true, "{body}");
+        assert_eq!(
+            body["next"],
+            serde_json::json!({"page": 102, "page_at": "1010.ab.0.cd"}),
+            "{body}"
+        );
+
+        let counted_on = crate::gather::GatherResult::new(Vec::new(), 1000, 100, 10)
+            .with_access_paging(true, Some(101), None, Default::default());
+        let body = serde_json::to_value(result_page(counted_on)).unwrap();
+        assert_eq!(body["next"], serde_json::json!({"page": 101}), "{body}");
+
+        let retry = crate::gather::GatherResult::new(Vec::new(), 1000, 150, 10)
+            .with_access_capped(true)
+            .with_access_paging(
+                true,
+                Some(150),
+                Some("0.-.2000.cd".to_string()),
+                Default::default(),
+            );
+        let body = serde_json::to_value(result_page(retry)).unwrap();
+        assert_eq!(body["access_capped"], true, "{body}");
+        assert_eq!(
+            body["next"],
+            serde_json::json!({"page": 150, "page_at": "0.-.2000.cd"}),
+            "{body}"
+        );
+
+        let last = crate::gather::GatherResult::new(Vec::new(), 1000, 100, 10).with_access_paging(
+            true,
+            None,
+            None,
+            Default::default(),
+        );
+        let body = serde_json::to_value(result_page(last)).unwrap();
+        assert!(body.get("next").is_none(), "{body}");
     }
 
     fn nums(list: &[serde_json::Value]) -> Vec<String> {

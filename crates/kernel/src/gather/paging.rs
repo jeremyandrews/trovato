@@ -10,13 +10,13 @@
 //! candidate list, which is what the property tests below exercise against
 //! [`filter_then_paginate`], the definition of a correct page.
 //!
-//! Without help, page N can only be placed by counting the visible rows
-//! before it, and one request counts at most `max_scan` candidates. A page
-//! whose start lies beyond that is reached through a [`PageAnchor`]: a fact
-//! a previous page learned ("this many visible rows lie before this
-//! position"), carried in its pager links, from which the next request scans
-//! on. A page asked for by number alone, past the scan, is capped rather
-//! than guessed.
+//! One request decides at most `max_scan` candidates: those its counting
+//! scan reads. Page N can only be placed by counting the visible rows before
+//! it, so a page whose rows lie beyond one scan is reached through a
+//! [`PageAnchor`], a fact an earlier page learned and handed to its pager
+//! links. A page asked for by number alone, past the scan, is capped rather
+//! than guessed, and a page whose rows run past its scan is shown in part
+//! with a link that continues it.
 //!
 //! The guarantee is in `docs/design/Design-Query-Engine.md`, "Paging
 //! guarantee".
@@ -50,51 +50,62 @@ pub(crate) struct Window {
     pub limit: u64,
 }
 
-/// A fact a previous request learned about the candidates: exactly
-/// `visible_before` visible rows lie before position `offset`, and the
-/// candidate at `offset - 1` is `guard`.
+/// A fact an earlier request learned about the candidates, from which a page
+/// is counted: `guard` is the `visible_before`-th row the viewer can see (none
+/// when `visible_before` is zero), and the `skip` candidates after it (or
+/// after the start, with no guard) are rows the viewer cannot see.
 ///
-/// The guard is checked before the anchor is used: if that candidate is no
-/// longer where it was (rows were added, removed or reordered since), the
-/// anchor is dropped and the page is planned from the first candidate.
+/// It names nothing the viewer could not already read: its guard is a row
+/// the viewer sees (checked again when it is used), its count is of such
+/// rows, and `skip` is always a whole number of scans, so it says no more
+/// than a capped page does. Where the guard now stands is looked up, never
+/// taken from the request; a guard no longer among the candidates, or no
+/// longer visible, drops the anchor and the page is counted from the start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PageAnchor {
-    /// Visible rows before `offset`.
+    /// Visible rows up to and including the guard.
     pub visible_before: u64,
-    /// A candidate position, greater than zero.
-    pub offset: u64,
-    /// The id of the candidate at `offset - 1`.
-    pub guard: Uuid,
+    /// The last of those rows; `None` exactly when `visible_before` is zero.
+    pub guard: Option<Uuid>,
+    /// Candidates after the guard already known to be hidden.
+    pub skip: u64,
 }
 
 impl PageAnchor {
     /// The anchor as a `page_at` link parameter, bound to `fingerprint`
     /// (see [`query_fingerprint`]).
     pub(crate) fn to_token(self, fingerprint: &str) -> String {
+        let guard = self
+            .guard
+            .map_or_else(|| "-".to_string(), |g| g.simple().to_string());
         format!(
             "{}.{}.{}.{}",
-            self.visible_before,
-            self.offset,
-            self.guard.simple(),
-            fingerprint
+            self.visible_before, guard, self.skip, fingerprint
         )
     }
 
-    /// The anchor a `page_at` parameter names, if it parses and was made
-    /// for the query with `fingerprint`. Anything else is no anchor.
+    /// The anchor a `page_at` parameter names, if it parses, is consistent
+    /// and was made for the query with `fingerprint`. Anything else is no
+    /// anchor.
     pub(crate) fn from_token(token: &str, fingerprint: &str) -> Option<Self> {
         let mut parts = token.split('.');
-        let visible_before = parts.next()?.parse().ok()?;
-        let offset = parts.next()?.parse().ok()?;
-        let guard = Uuid::parse_str(parts.next()?).ok()?;
+        let visible_before: u64 = parts.next()?.parse().ok()?;
+        let guard = match parts.next()? {
+            "-" => None,
+            g => Some(Uuid::parse_str(g).ok()?),
+        };
+        let skip: u64 = parts.next()?.parse().ok()?;
         let made_for = parts.next()?;
-        if parts.next().is_some() || made_for != fingerprint || offset == 0 {
+        if parts.next().is_some()
+            || made_for != fingerprint
+            || (visible_before == 0) != guard.is_none()
+        {
             return None;
         }
         Some(Self {
             visible_before,
-            offset,
             guard,
+            skip,
         })
     }
 }
@@ -140,25 +151,25 @@ pub(crate) struct PageOutcome {
     /// Whether `total` is only a lower bound: the scan stopped at its cap
     /// before the candidates ran out.
     pub total_is_lower_bound: bool,
-    /// Whether the page is short of its size because a bound stopped the
-    /// read, not because the candidates ran out.
+    /// Whether the page is short of its rows because the scan's bound
+    /// stopped the read, not because the candidates ran out.
     pub capped: bool,
-    /// The request a "next" link makes, if the pager offers one. Its page is
-    /// this page's successor, or this page again when the scan ran out of
-    /// budget before reaching this page's first row (the link then counts on
-    /// from where the scan stopped).
+    /// The request a "next" link makes, if the pager offers one: the next
+    /// page, or this page again when it is capped (counting on from where
+    /// this request stopped, so the rest of the page follows).
     pub next: Option<PageRequest>,
     /// Anchors for the pages around this one that this request learned, for
-    /// the pager's other links. Page 1 never needs one.
+    /// the pager's other links, the next page's included. A page a bare
+    /// `?page=` link reaches gets none.
     pub anchors: BTreeMap<u32, PageAnchor>,
 }
 
 /// The paging decisions for one request, fed step by step.
 ///
-/// The caller asks [`Self::guard_check`] for the one candidate whose id
-/// confirms the request's anchor and reports it with
-/// [`Self::confirm_guard`]; runs [`Self::count_scan`] and reports each
-/// scanned candidate with [`Self::record_count_scan`]; then loops: while
+/// The caller asks [`Self::guard_lookup`] for the guard whose position and
+/// visibility confirm the request's anchor and reports them with
+/// [`Self::confirm_guard`]; runs [`Self::count_scan`] and hands each scanned
+/// candidate to [`Self::record_count_scan`]; then loops: while
 /// [`Self::next_window`] names a window, fetch it, and for each row in order
 /// stop when [`Self::page_full`], else decide it and [`Self::offer`] the
 /// answer, keeping the row when the offer is taken; then
@@ -166,17 +177,21 @@ pub(crate) struct PageOutcome {
 #[derive(Debug, Clone)]
 pub(crate) struct PagePlanner {
     page: u32,
-    per_page: u32,
     page_size: u64,
     cfg: GatherAccessConfig,
     anchor: Option<PageAnchor>,
+    /// Where the anchor's counting starts: just after its guard and skip.
+    anchor_offset: u64,
     // The counting scan.
     scan: Window,
     backward: bool,
-    scan_ids: Vec<Uuid>,
+    scanned_rows: Vec<Candidate>,
     visible_positions: Vec<u64>,
     base: u64,
     scan_exhausted: bool,
+    /// The first visible row this request shows: the page's first, or for a
+    /// page continued from an anchor inside it, the first not yet shown.
+    want_from: u64,
     start: Option<u64>,
     // The windows.
     kept: u64,
@@ -191,21 +206,26 @@ pub(crate) struct PagePlanner {
 impl PagePlanner {
     /// Plan `request` with `per_page` rows a page under `cfg`'s bounds.
     pub(crate) fn new(request: &PageRequest, per_page: u32, cfg: GatherAccessConfig) -> Self {
+        // An anchor at the very start says nothing.
+        let anchor = request
+            .anchor
+            .filter(|a| a.visible_before > 0 || a.skip > 0);
         Self {
             page: request.page.max(1),
-            per_page,
             page_size: u64::from(per_page.max(1)),
             cfg,
-            anchor: request.anchor.filter(|a| a.offset > 0),
+            anchor,
+            anchor_offset: anchor.filter(|a| a.guard.is_none()).map_or(0, |a| a.skip),
             scan: Window {
                 offset: 0,
                 limit: 0,
             },
             backward: false,
-            scan_ids: Vec::new(),
+            scanned_rows: Vec::new(),
             visible_positions: Vec::new(),
             base: 0,
             scan_exhausted: false,
+            want_from: 0,
             start: None,
             kept: 0,
             scanned: 0,
@@ -222,42 +242,49 @@ impl PagePlanner {
         u64::from(self.page - 1) * self.page_size
     }
 
-    /// The position of the candidate whose id confirms the anchor, if the
-    /// request carries one.
-    pub(crate) fn guard_check(&self) -> Option<u64> {
-        self.anchor.map(|a| a.offset - 1)
+    /// The visible rows up to and including this page's last.
+    fn end_visible(&self) -> u64 {
+        u64::from(self.page) * self.page_size
     }
 
-    /// The id found at [`Self::guard_check`]'s position, `None` when there
-    /// is no candidate there. Anything but the anchor's guard drops it.
-    pub(crate) fn confirm_guard(&mut self, found: Option<Uuid>) {
-        if self.anchor.map(|a| a.guard) != found {
-            self.anchor = None;
+    /// The guard whose position and visibility must be looked up before the
+    /// anchor is used, if the request's anchor has one.
+    pub(crate) fn guard_lookup(&self) -> Option<Uuid> {
+        self.anchor.and_then(|a| a.guard)
+    }
+
+    /// Where [`Self::guard_lookup`]'s row stands among the candidates and
+    /// whether the viewer may see it, `None` when it is not among them. Only
+    /// a visible guard keeps the anchor.
+    pub(crate) fn confirm_guard(&mut self, found: Option<(u64, bool)>) {
+        match (self.anchor, found) {
+            (Some(a), Some((position, true))) => self.anchor_offset = position + 1 + a.skip,
+            _ => self.anchor = None,
         }
     }
 
     /// The counting scan: the candidates whose access columns are read and
     /// decided. From the first candidate without an anchor; from the anchor
-    /// when the page lies after it; up to the anchor when the page lies
-    /// before it. Never more than `max_scan` candidates.
+    /// when this page's rows lie after its guard; up to the anchor when they
+    /// lie before it. Never more than `max_scan` candidates.
     pub(crate) fn count_scan(&mut self) -> Window {
         let max_scan = u64::from(self.cfg.max_scan);
-        let first = self.first_visible();
+        let end = self.end_visible();
         self.scan = match self.anchor {
             None => Window {
                 offset: 0,
                 limit: max_scan,
             },
-            Some(a) if first >= a.visible_before => Window {
-                offset: a.offset,
+            Some(a) if a.visible_before < end => Window {
+                offset: self.anchor_offset,
                 limit: max_scan,
             },
-            Some(a) => {
+            Some(_) => {
                 self.backward = true;
-                let offset = a.offset.saturating_sub(max_scan);
+                let offset = self.anchor_offset.saturating_sub(max_scan);
                 Window {
                     offset,
-                    limit: a.offset - offset,
+                    limit: self.anchor_offset - offset,
                 }
             }
         };
@@ -265,9 +292,8 @@ impl PagePlanner {
     }
 
     /// Take the counting scan's answers, in the order it returned them.
-    pub(crate) fn record_count_scan(&mut self, scanned: &[Candidate]) {
+    pub(crate) fn record_count_scan(&mut self, scanned: Vec<Candidate>) {
         let offset = self.scan.offset;
-        self.scan_ids = scanned.iter().map(|c| c.id).collect();
         self.visible_positions = scanned
             .iter()
             .enumerate()
@@ -276,69 +302,80 @@ impl PagePlanner {
             .collect();
         let count = self.visible_positions.len() as u64;
         let got = scanned.len() as u64;
-        match self.anchor {
-            None => self.base = 0,
-            Some(a) if !self.backward => self.base = a.visible_before,
+        self.scanned_rows = scanned;
+        self.base = match self.anchor {
+            None => 0,
+            Some(a) if !self.backward => a.visible_before,
             // A scan that reached the first candidate counts from zero
             // whatever the anchor said.
-            Some(_) if offset == 0 => self.base = 0,
-            Some(a) => self.base = a.visible_before.saturating_sub(count),
-        }
+            Some(_) if offset == 0 => 0,
+            Some(a) => a.visible_before.saturating_sub(count),
+        };
         // Only a forward scan that came back short has seen the last
         // candidate.
         self.scan_exhausted = !self.backward && got < self.scan.limit;
-        let first = self.first_visible();
-        self.start = first
+        self.want_from = self.first_visible().max(self.base);
+        self.start = if self.want_from < self.end_visible() {
+            self.visible_at(self.want_from)
+        } else {
+            None
+        };
+    }
+
+    /// The position of the visible row with `index` visible rows before it,
+    /// when the scan saw it.
+    fn visible_at(&self, index: u64) -> Option<u64> {
+        index
             .checked_sub(self.base)
             .and_then(|i| usize::try_from(i).ok())
-            .and_then(|i| self.visible_positions.get(i).copied());
+            .and_then(|i| self.visible_positions.get(i).copied())
+    }
+
+    /// One past the last candidate the counting scan read.
+    fn scan_end(&self) -> u64 {
+        self.scan.offset + self.scanned_rows.len() as u64
+    }
+
+    /// How many visible rows this request still owes the page.
+    fn need(&self) -> u64 {
+        self.end_visible().saturating_sub(self.want_from)
     }
 
     /// The next window of whole rows to fetch, or `None` when the page is
-    /// read.
+    /// read. Windows stay inside the counting scan: no request decides a
+    /// candidate the scan did not read.
     pub(crate) fn next_window(&mut self) -> Option<Window> {
-        let max_scan = u64::from(self.cfg.max_scan);
         let start = self.start?;
-        if self.kept >= self.page_size
-            || self.scanned >= max_scan
+        let cursor = start + self.scanned;
+        let scan_end = self.scan_end();
+        if self.page_full()
+            || cursor >= scan_end
             || self.round >= self.cfg.max_backfill_rounds
             || self.exhausted
         {
             return None;
         }
         self.round += 1;
-        self.cursor = start + self.scanned;
+        self.cursor = cursor;
         // The first window reads as far as the scan already knows the page
-        // runs: to its last row when the scan saw it, else to the end of
-        // the scan. Later windows grow geometrically past that.
+        // runs: to its last row when the scan saw it, else to the scan's
+        // end. Later windows grow geometrically.
         let mut limit = self.window;
         if self.round == 1 {
-            limit = limit.max(self.known_span(start));
+            let last = self
+                .visible_at(self.end_visible() - 1)
+                .map_or(scan_end, |p| p + 1);
+            limit = limit.max(last.saturating_sub(cursor));
         }
         Some(Window {
-            offset: self.cursor,
-            limit: limit.min(max_scan - self.scanned),
+            offset: cursor,
+            limit: limit.min(scan_end - cursor),
         })
-    }
-
-    /// How many candidates from `start` the counting scan already accounts
-    /// for on this page's behalf: up to and including the page's last row
-    /// when the scan saw it, else up to the scan's end.
-    fn known_span(&self, start: u64) -> u64 {
-        let last = (self.first_visible() + self.page_size - 1)
-            .checked_sub(self.base)
-            .and_then(|i| usize::try_from(i).ok())
-            .and_then(|i| self.visible_positions.get(i).copied());
-        let end = match last {
-            Some(position) => position + 1,
-            None => self.scan.offset + self.scan_ids.len() as u64,
-        };
-        end.saturating_sub(start)
     }
 
     /// Whether the page has all its rows: stop deciding the window's rows.
     pub(crate) fn page_full(&self) -> bool {
-        self.kept >= self.page_size
+        self.kept >= self.need()
     }
 
     /// Offer the window's next row, `id`, decided; `true` keeps it.
@@ -363,28 +400,25 @@ impl PagePlanner {
         self.window = self.window.saturating_mul(2);
     }
 
-    /// The id of the candidate at `position`, when this request knows it.
-    fn id_at(&self, position: u64) -> Option<Uuid> {
-        if let Some(i) = position.checked_sub(self.scan.offset)
-            && let Some(id) = usize::try_from(i).ok().and_then(|i| self.scan_ids.get(i))
-        {
-            return Some(*id);
+    /// The anchor whose guard is the `visible_before`-th visible row, when
+    /// this request knows that row.
+    fn anchor_for(&self, visible_before: u64) -> Option<PageAnchor> {
+        if visible_before == 0 {
+            return None;
         }
+        if let Some(position) = self.visible_at(visible_before - 1) {
+            let i = usize::try_from(position - self.scan.offset).ok()?;
+            return Some(PageAnchor {
+                visible_before,
+                guard: Some(self.scanned_rows.get(i)?.id),
+                skip: 0,
+            });
+        }
+        // The rows the scan began after: the request's own anchor.
         match self.anchor {
-            Some(a) if a.offset - 1 == position => Some(a.guard),
+            Some(a) if !self.backward && visible_before == self.base => Some(a),
             _ => None,
         }
-    }
-
-    /// The anchor at a visible row the scan saw: the rows before it are
-    /// `visible_before`, and it sits at `position`.
-    fn anchor_at(&self, visible_before: u64, position: u64) -> Option<PageAnchor> {
-        let guard = self.id_at(position.checked_sub(1)?)?;
-        Some(PageAnchor {
-            visible_before,
-            offset: position,
-            guard,
-        })
     }
 
     /// Whether a bare `?page=q` link would find page `q`'s first row: this
@@ -392,12 +426,10 @@ impl PagePlanner {
     /// from the first candidate reaches. Such a link needs no anchor, so a
     /// listing within the scan keeps the addresses it always had.
     fn plain_link_reaches(&self, q: u32) -> bool {
-        let first = u64::from(q.max(1) - 1) * self.page_size;
-        first
-            .checked_sub(self.base)
-            .and_then(|i| usize::try_from(i).ok())
-            .and_then(|i| self.visible_positions.get(i).copied())
-            .is_some_and(|position| position < u64::from(self.cfg.max_scan))
+        q <= 1
+            || self
+                .visible_at(u64::from(q - 1) * self.page_size)
+                .is_some_and(|position| position < u64::from(self.cfg.max_scan))
     }
 
     /// The pager's numbers for this request.
@@ -405,34 +437,67 @@ impl PagePlanner {
         let count = self.visible_positions.len() as u64;
         let total = self.base + count;
         let total_is_lower_bound = !self.scan_exhausted;
+        let reached_end = self
+            .start
+            .is_some_and(|start| start + self.scanned >= self.scan_end());
         let capped = match self.start {
-            Some(_) => self.kept < self.page_size && !self.exhausted,
-            None => !self.scan_exhausted,
+            Some(_) => {
+                !self.page_full() && !self.exhausted && !(self.scan_exhausted && reached_end)
+            }
+            None => !self.scan_exhausted && self.need() > 0,
         };
 
-        let next = if let (true, Some((position, id))) = (self.page_full(), self.last_kept) {
-            let more = total_is_lower_bound || self.visible_positions.iter().any(|p| *p > position);
-            let following = self.page.saturating_add(1);
-            more.then(|| {
-                if self.plain_link_reaches(following) {
-                    PageRequest::page(following)
-                } else {
-                    PageRequest::anchored(
-                        following,
-                        PageAnchor {
-                            visible_before: u64::from(self.page) * self.page_size,
-                            offset: position + 1,
-                            guard: id,
-                        },
-                    )
+        let next = if self.start.is_some() && self.page_full() {
+            match self.last_kept {
+                Some((position, id)) => {
+                    let more = total_is_lower_bound
+                        || self.visible_positions.iter().any(|p| *p > position);
+                    let following = self.page.saturating_add(1);
+                    more.then(|| {
+                        if self.plain_link_reaches(following) {
+                            PageRequest::page(following)
+                        } else {
+                            PageRequest::anchored(
+                                following,
+                                PageAnchor {
+                                    visible_before: self.end_visible(),
+                                    guard: Some(id),
+                                    skip: 0,
+                                },
+                            )
+                        }
+                    })
                 }
-            })
-        } else if self.start.is_none() && capped && !self.backward && !self.scan_ids.is_empty() {
-            // The budget ran out before this page's first row: count on from
-            // where the scan stopped.
-            let reached = self.scan.offset + self.scan_ids.len() as u64;
-            self.anchor_at(total, reached)
-                .map(|a| PageRequest::anchored(self.page, a))
+                None => None,
+            }
+        } else if capped && !self.backward {
+            // The rest of this page, counted on from where this request
+            // stopped: after its last row shown, after the last visible row
+            // the scan saw, or, when the scan saw none, past the whole scan.
+            let shown = self.want_from + self.kept;
+            let anchor = match (self.last_kept, self.start, self.visible_positions.last()) {
+                (Some((_, id)), _, _) => Some(PageAnchor {
+                    visible_before: shown,
+                    guard: Some(id),
+                    skip: 0,
+                }),
+                // Found its first row but kept none: nothing to count on from.
+                (None, Some(_), _) => None,
+                (None, None, Some(_)) => self.anchor_for(total),
+                (None, None, None) if !self.scanned_rows.is_empty() => {
+                    let (guard, skip) = match self.anchor {
+                        Some(a) => (a.guard, a.skip),
+                        None => (None, 0),
+                    };
+                    Some(PageAnchor {
+                        visible_before: self.base,
+                        guard,
+                        skip: skip + self.scanned_rows.len() as u64,
+                    })
+                }
+                (None, None, None) => None,
+            };
+            anchor.map(|a| PageRequest::anchored(self.page, a))
         } else {
             None
         };
@@ -443,20 +508,16 @@ impl PagePlanner {
         let low = self.page.saturating_sub(ANCHOR_SPAN).max(2);
         let high = self.page.saturating_add(ANCHOR_SPAN);
         for q in low..=high {
-            let first = u64::from(q - 1) * self.page_size;
-            let seen = first
-                .checked_sub(self.base)
-                .and_then(|i| usize::try_from(i).ok())
-                .and_then(|i| self.visible_positions.get(i).copied());
-            if self.plain_link_reaches(q) {
+            if q == self.page || self.plain_link_reaches(q) {
                 continue;
             }
-            let anchor = match seen {
-                Some(position) => self.anchor_at(first, position),
+            let first = u64::from(q - 1) * self.page_size;
+            let anchor = match self.anchor_for(first) {
+                Some(anchor) => Some(anchor),
                 None if q < self.page => self
                     .start
                     .filter(|start| *start > u64::from(self.cfg.max_scan))
-                    .and_then(|start| self.anchor_at(self.first_visible(), start)),
+                    .and_then(|_| self.anchor_for(self.first_visible())),
                 None => None,
             };
             if let Some(anchor) = anchor {
@@ -467,8 +528,9 @@ impl PagePlanner {
             page,
             anchor: Some(anchor),
         }) = &next
+            && *page != self.page
         {
-            anchors.entry(*page).or_insert(*anchor);
+            anchors.insert(*page, *anchor);
         }
 
         PageOutcome {
@@ -511,20 +573,15 @@ pub(crate) fn plan_page(
     cfg: GatherAccessConfig,
 ) -> PlannedPage {
     let mut planner = PagePlanner::new(request, per_page, cfg);
-    if let Some(position) = planner.guard_check() {
-        let found = fetch(
-            candidates,
-            Window {
-                offset: position,
-                limit: 1,
-            },
-        )
-        .first()
-        .map(|c| c.id);
+    if let Some(guard) = planner.guard_lookup() {
+        let found = candidates
+            .iter()
+            .position(|c| c.id == guard)
+            .map(|p| (p as u64, candidates[p].visible));
         planner.confirm_guard(found);
     }
     let scan = planner.count_scan();
-    planner.record_count_scan(fetch(candidates, scan));
+    planner.record_count_scan(fetch(candidates, scan).to_vec());
     let mut ids = Vec::new();
     while let Some(window) = planner.next_window() {
         let batch = fetch(candidates, window);
@@ -556,10 +613,14 @@ pub(crate) fn filter_then_paginate(
         .filter(|c| c.visible)
         .map(|c| c.id)
         .collect();
+    (page_of(&visible, page, per_page), visible.len() as u64)
+}
+
+/// Page `page` of rows already filtered.
+fn page_of(visible: &[Uuid], page: u32, per_page: u32) -> Vec<Uuid> {
     let size = per_page.max(1) as usize;
     let start = (page.saturating_sub(1) as usize).saturating_mul(size);
-    let ids = visible.iter().skip(start).take(size).copied().collect();
-    (ids, visible.len() as u64)
+    visible.iter().skip(start).take(size).copied().collect()
 }
 
 #[cfg(test)]
@@ -615,17 +676,20 @@ mod tests {
     }
 
     /// The page `request` plans is the reference's page (or, capped, a part
-    /// of it in order), and its total is the reference's (or, labelled a
-    /// lower bound, at most that).
+    /// of it in order), its total is the reference's (or, labelled a lower
+    /// bound, at most that), and every anchor it hands out names only what
+    /// the viewer may see. `visible` is the candidates the viewer sees, in
+    /// order: [`filter_then_paginate`]'s filter, done once.
     fn assert_page(
         cands: &[Candidate],
+        visible: &[Uuid],
         request: &PageRequest,
         per_page: u32,
         cfg: GatherAccessConfig,
     ) -> PlannedPage {
         let page = request.page;
         let got = plan_page(cands, request, per_page, cfg);
-        let (want, want_total) = filter_then_paginate(cands, page, per_page);
+        let want = page_of(visible, page, per_page);
         if got.outcome.capped {
             assert!(
                 is_subsequence(&got.ids, &want),
@@ -634,9 +698,21 @@ mod tests {
                 got.ids,
                 want
             );
+        } else if request
+            .anchor
+            .is_some_and(|a| a.visible_before > (u64::from(page) - 1) * u64::from(per_page.max(1)))
+        {
+            // The rest of a page continued from inside it.
+            assert!(
+                want.ends_with(&got.ids),
+                "page {page} continued: got {:?}, want {:?}",
+                got.ids,
+                want
+            );
         } else {
             assert_eq!(got.ids, want, "page {page} ({:?})", request.anchor);
         }
+        let want_total = visible.len() as u64;
         if got.outcome.total_is_lower_bound {
             assert!(got.outcome.total <= want_total, "page {page} total");
         } else {
@@ -647,6 +723,28 @@ mod tests {
         if cands.len() < cfg.max_scan as usize && request.anchor.is_none() {
             assert!(!got.outcome.total_is_lower_bound, "page {page}");
             assert!(!got.outcome.capped, "page {page}");
+        }
+        let handed_out = got
+            .outcome
+            .anchors
+            .values()
+            .chain(got.outcome.next.iter().filter_map(|n| n.anchor.as_ref()));
+        for anchor in handed_out {
+            if let Some(guard) = anchor.guard {
+                let i = visible.iter().position(|v| *v == guard);
+                assert_eq!(
+                    i.map(|i| i as u64 + 1),
+                    Some(anchor.visible_before),
+                    "an anchor's guard is the visible row it counts to: {anchor:?}"
+                );
+            } else {
+                assert_eq!(anchor.visible_before, 0, "{anchor:?}");
+            }
+            assert_eq!(
+                anchor.skip % u64::from(cfg.max_scan),
+                0,
+                "an anchor skips whole scans only: {anchor:?}"
+            );
         }
         got
     }
@@ -659,40 +757,37 @@ mod tests {
 
         // Each page, asked for by number, from 1 to past the last.
         for page in 1..=last + 2 {
-            assert_page(cands, &PageRequest::page(page), per_page, cfg);
+            assert_page(cands, &visible, &PageRequest::page(page), per_page, cfg);
         }
 
         // A reader who starts at page 1 and follows "next" sees every visible
-        // row exactly once, in order, unless a page on the way was capped
-        // short (rather than sent on to look further for its first row).
-        // Every other link a page offers holds as well.
+        // row exactly once, in order, and the walk ends. Every other link
+        // each page offers holds as well.
         let mut seen: Vec<Uuid> = Vec::new();
         let mut request = PageRequest::page(1);
-        let mut lost = false;
-        for step in 0..=cands.len() + 2 {
-            let got = assert_page(cands, &request, per_page, cfg);
+        let mut ended = false;
+        for _ in 0..=2 * (cands.len() + 2) {
+            let got = assert_page(cands, &visible, &request, per_page, cfg);
             seen.extend(&got.ids);
-            if step < 5 || step % 50 == 0 {
-                for (q, anchor) in &got.outcome.anchors {
-                    assert_page(cands, &PageRequest::anchored(*q, *anchor), per_page, cfg);
-                }
+            for (q, anchor) in &got.outcome.anchors {
+                assert_page(
+                    cands,
+                    &visible,
+                    &PageRequest::anchored(*q, *anchor),
+                    per_page,
+                    cfg,
+                );
             }
-            let retry = got
-                .outcome
-                .next
-                .as_ref()
-                .is_some_and(|next| next.page == request.page);
-            lost |= got.outcome.capped && !retry;
             match got.outcome.next {
                 Some(next) => request = next,
-                None => break,
+                None => {
+                    ended = true;
+                    break;
+                }
             }
         }
-        if lost {
-            assert!(is_subsequence(&seen, &visible), "walk repeats a row");
-        } else {
-            assert_eq!(seen, visible, "walk");
-        }
+        assert!(ended, "the walk ends");
+        assert_eq!(seen, visible, "walk");
     }
 
     fn cases() -> u32 {
@@ -722,8 +817,8 @@ mod tests {
         }
     }
 
-    /// The prompt's example: 10 a page, every other row visible, 2,000 rows.
-    /// Page 51 must hold visible rows 500 to 509, not rows already shown.
+    /// 10 a page, every other row visible, 2,000 rows. Page 51 must hold
+    /// visible rows 500 to 509, not rows already shown.
     #[test]
     fn page_past_the_scan_cap_does_not_repeat_an_earlier_page() {
         let cands: Vec<Candidate> = (0..2000u128)
@@ -735,6 +830,28 @@ mod tests {
         check(&cands, 10, GatherAccessConfig::default());
     }
 
+    /// Two visible rows a whole scan apart, two a page: the first page shows
+    /// the first and is capped, and its link carries the reader on to the
+    /// second.
+    #[test]
+    fn a_page_cut_short_by_the_scan_continues() {
+        let cands: Vec<Candidate> = (0..1500u128)
+            .map(|i| Candidate {
+                id: Uuid::from_u128(i + 1),
+                visible: i == 0 || i == 1000,
+            })
+            .collect();
+        let cfg = GatherAccessConfig::default();
+        let first = plan_page(&cands, &PageRequest::page(1), 2, cfg);
+        assert_eq!(first.ids, vec![Uuid::from_u128(1)]);
+        assert!(first.outcome.capped);
+        let next = first.outcome.next.expect("a capped page links on");
+        assert_eq!(next.page, 1, "the rest of page 1");
+        let rest = plan_page(&cands, &next, 2, cfg);
+        assert_eq!(rest.ids, vec![Uuid::from_u128(1001)]);
+        check(&cands, 2, cfg);
+    }
+
     #[test]
     fn everything_fits_in_one_scan() {
         let cands = candidates(500, 40, true, 7);
@@ -743,13 +860,14 @@ mod tests {
         }
     }
 
-    /// A token names its anchor only for the query it was made for.
+    /// A token names its anchor only for the query it was made for, and
+    /// only when it is consistent.
     #[test]
     fn a_token_round_trips_for_its_own_query_only() {
         let anchor = PageAnchor {
             visible_before: 500,
-            offset: 1001,
-            guard: Uuid::from_u128(77),
+            guard: Some(Uuid::from_u128(77)),
+            skip: 0,
         };
         let mine = query_fingerprint("SELECT 1", Uuid::nil());
         let theirs = query_fingerprint("SELECT 1", Uuid::from_u128(1));
@@ -757,51 +875,59 @@ mod tests {
         let token = anchor.to_token(&mine);
         assert_eq!(PageAnchor::from_token(&token, &mine), Some(anchor));
         assert_eq!(PageAnchor::from_token(&token, &theirs), None);
-        assert_eq!(PageAnchor::from_token("1.0.x.y", &mine), None);
+        let skipping = PageAnchor {
+            visible_before: 0,
+            guard: None,
+            skip: 1000,
+        };
+        assert_eq!(
+            PageAnchor::from_token(&skipping.to_token(&mine), &mine),
+            Some(skipping)
+        );
+        assert_eq!(
+            PageAnchor::from_token(&format!("3.-.0.{mine}"), &mine),
+            None
+        );
         assert_eq!(PageAnchor::from_token("garbage", &mine), None);
         assert_eq!(PageAnchor::from_token(&format!("{token}.1"), &mine), None);
     }
 
-    /// An anchor whose guard row moved is not used: the page is planned
-    /// from the first candidate, and is still right.
+    /// An anchor whose guard the viewer cannot see, or which is no longer a
+    /// candidate, is not used: the page is planned from the first candidate,
+    /// and is still right.
     #[test]
-    fn a_stale_anchor_is_ignored() {
+    fn an_anchor_with_a_bad_guard_is_ignored() {
         let cands = candidates(3000, 50, false, 11);
-        // Page 3 starts at the 21st visible row; anchor it there, then move
-        // the guard as an edit would.
-        let position = cands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.visible)
-            .nth(20)
-            .map(|(i, _)| i as u64)
-            .unwrap();
-        let anchor = PageAnchor {
+        let visible: Vec<Uuid> = cands.iter().filter(|c| c.visible).map(|c| c.id).collect();
+        let want = page_of(&visible, 3, 10);
+        let good = PageAnchor {
             visible_before: 20,
-            offset: position,
-            guard: cands[position as usize - 1].id,
-        };
-        let good = plan_page(
-            &cands,
-            &PageRequest::anchored(3, anchor),
-            10,
-            GatherAccessConfig::default(),
-        );
-        assert_eq!(good.ids, filter_then_paginate(&cands, 3, 10).0);
-        // A stale anchor that lies about the count would misplace the page
-        // if it were believed.
-        let stale = PageAnchor {
-            visible_before: 0,
-            guard: Uuid::from_u128(999_999),
-            ..anchor
+            guard: Some(visible[19]),
+            skip: 0,
         };
         let got = plan_page(
             &cands,
-            &PageRequest::anchored(3, stale),
+            &PageRequest::anchored(3, good),
             10,
             GatherAccessConfig::default(),
         );
-        assert_eq!(got.ids, filter_then_paginate(&cands, 3, 10).0);
+        assert_eq!(got.ids, want);
+        let hidden = cands.iter().find(|c| !c.visible).unwrap().id;
+        for guard in [hidden, Uuid::from_u128(999_999)] {
+            // A count that would misplace the page if it were believed.
+            let bad = PageAnchor {
+                visible_before: 7,
+                guard: Some(guard),
+                skip: 0,
+            };
+            let got = plan_page(
+                &cands,
+                &PageRequest::anchored(3, bad),
+                10,
+                GatherAccessConfig::default(),
+            );
+            assert_eq!(got.ids, want, "{guard}");
+        }
     }
 
     #[test]

@@ -192,3 +192,130 @@ fn tied_rows_appear_on_exactly_one_page() {
         }
     });
 }
+
+/// A page placed by the counting scan and read by its windows sees one list,
+/// even while other rows commit between those statements: drafts
+/// the viewer cannot see keep landing ahead of the visible rows, and every page read
+/// meanwhile still holds every visible row.
+#[test]
+fn a_page_read_while_rows_commit_keeps_its_rows() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_conference_type().await;
+
+        let marker = format!("PAGESNAP-{}", Uuid::now_v7().simple());
+        {
+            let pool = app.db.clone();
+            let marker = marker.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE title LIKE $1 || '%'")
+                    .bind(&marker)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        // Six visible rows, many drafts between them (so the access pass
+        // between the scan and the windows takes a while), oldest last.
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, stage_id, fields) \
+             SELECT gen_random_uuid(), 'conference', $1 || ' ' || gs::text, \
+                    '00000000-0000-0000-0000-000000000000', \
+                    CASE WHEN gs % 100 = 1 THEN 1 ELSE 0 END, 1000 + gs, 1000 + gs, $2, \
+                    '{\"field_city\": {\"value\": \"Barga\"}}'::jsonb \
+             FROM generate_series(1, 600) AS gs",
+        )
+        .bind(&marker)
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .expect("insert conferences");
+        let published: Vec<String> = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM item WHERE title LIKE $1 || '%' AND status = 1 ORDER BY created DESC",
+        )
+        .bind(&marker)
+        .fetch_all(&app.db)
+        .await
+        .expect("published ids")
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
+        assert_eq!(published.len(), 6);
+
+        // Newer drafts, committed one at a time while the pages are read.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let pool = app.db.clone();
+            let marker = marker.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let mut n = 0i64;
+                // At most 200, a few milliseconds apart: the list stays
+                // inside one scan, so no page is capped.
+                while n < 200 && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    sqlx::query(
+                        "INSERT INTO item (id, type, title, author_id, status, created, changed, stage_id, fields) \
+                         VALUES (gen_random_uuid(), 'conference', $1 || ' new ' || $2::text, \
+                                 '00000000-0000-0000-0000-000000000000', 0, 5000 + $2, 5000 + $2, $3, '{}'::jsonb)",
+                    )
+                    .bind(&marker)
+                    .bind(n)
+                    .bind(LIVE_STAGE_ID)
+                    .execute(&pool)
+                    .await
+                    .expect("insert a newer draft");
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                }
+                n
+            })
+        };
+
+        // Signed in without the right to others' drafts: the drafts are
+        // candidates the access pass denies, not rows SQL leaves out.
+        let member = UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
+        let ctx = QueryContext {
+            current_user_id: Some(member.id),
+            viewer: Some(member),
+            ..Default::default()
+        };
+        let mut definition = definition(&marker);
+        definition.sorts = vec![QuerySort {
+            table_alias: None,
+            field: "created".to_string(),
+            direction: SortDirection::Desc,
+            nulls: None,
+        }];
+        let mut short = Vec::new();
+        for read in 0..100 {
+            let result = app
+                .state
+                .gather()
+                .execute_definition(
+                    &definition,
+                    &display(20),
+                    1,
+                    HashMap::new(),
+                    LIVE_STAGE_ID,
+                    &ctx,
+                )
+                .await
+                .expect("gather executes");
+            assert!(!result.access_capped, "read {read} capped");
+            let ids: Vec<String> = result
+                .items
+                .iter()
+                .filter_map(|v| v.get("id").and_then(|i| i.as_str()).map(String::from))
+                .collect();
+            if ids != published {
+                short.push((read, ids.len(), result.total));
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let inserted = writer.await.expect("writer");
+        assert!(inserted > 0, "the writer ran");
+        assert!(
+            short.is_empty(),
+            "pages missed visible rows (read, rows, total), {inserted} drafts committed meanwhile: {short:?}"
+        );
+    });
+}

@@ -85,8 +85,10 @@ const OUTBOUND_ALIAS_CAPACITY: u64 = 500;
 struct AccessPaging {
     /// Whether the total is only a lower bound.
     total_is_lower_bound: bool,
-    /// The page a "next" link asks for, and its `page_at` token.
-    next: Option<(u32, Option<String>)>,
+    /// The page a "next" link asks for, if any.
+    next: Option<u32>,
+    /// The `page_at` of a "next" link that asks for this page again.
+    retry_at: Option<String>,
     /// `page_at` tokens for the pages around this one.
     page_at: std::collections::BTreeMap<u32, String>,
 }
@@ -1863,11 +1865,21 @@ impl GatherService {
 
         // Execute count and main queries with a statement timeout for safety.
         // Use a transaction so SET LOCAL applies correctly and resets on commit/rollback.
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("failed to begin transaction")?;
+        //
+        // An access checked page is placed by a counting scan and then read by
+        // windows over the same candidate positions (B399), so both read one
+        // snapshot: under READ COMMITTED a row committed between them shifts
+        // every later position, and a window would miss the page's last rows.
+        let access_checked =
+            record_ctx.is_none() && self.item_access.get().is_some() && !plain_rows;
+        let mut tx = if access_checked {
+            self.pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .await
+        } else {
+            self.pool.begin().await
+        }
+        .context("failed to begin transaction")?;
 
         // Set the statement timeout within this transaction: 10 seconds for a
         // site's gather, the raw path's 5 for a plugin's.
@@ -1884,7 +1896,7 @@ impl GatherService {
         // an exact SQL predicate, so its SQL count is already that; so is an
         // unwired harness's, which enforces nothing, and so is a plugin's own
         // table's, which has no viewer semantics.
-        let sql_total = if record_ctx.is_some() || self.item_access.get().is_none() || plain_rows {
+        let sql_total = if !access_checked {
             let count_sql = builder.build_count();
             let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
                 .fetch_one(&mut *tx)
@@ -1966,8 +1978,12 @@ impl GatherService {
         let mut result =
             GatherResult::new(rows, total, page, per_page).with_access_capped(access_capped);
         if let Some(paging) = access_paging {
-            result =
-                result.with_access_paging(paging.total_is_lower_bound, paging.next, paging.page_at);
+            result = result.with_access_paging(
+                paging.total_is_lower_bound,
+                paging.next,
+                paging.retry_at,
+                paging.page_at,
+            );
         }
         Ok(result)
     }
@@ -2402,13 +2418,17 @@ impl GatherService {
         // planner's (`gather/paging.rs`); SQL only fetches what it names.
         //
         // A pager link past page 1 carries an anchor (`page_at`): how many
-        // visible rows lie before a candidate position, bound to this query
-        // and viewer by a fingerprint and to the candidate before it by its
-        // id, which is read back first. A page counts on from there, so a
-        // reader reaches pages past the first `max_scan` candidates while no
-        // request reads more than `max_scan` of them.
-        let fingerprint = paging::query_fingerprint(&builder.build_window(0, 1), viewer.id);
-        let anchor = page_at.and_then(|t| paging::PageAnchor::from_token(t, &fingerprint));
+        // visible rows lie up to a guard row the viewer sees, bound to this
+        // query and viewer by a fingerprint. Where the guard now stands is
+        // looked up here, and the viewer must still see it; a page counts on
+        // from there, so a reader reaches pages past the first `max_scan`
+        // candidates while no request decides more than `max_scan` of them.
+        // Hashed only for a request that reads or writes a token.
+        let make_fingerprint = || paging::query_fingerprint(&builder.build_window(0, 1), viewer.id);
+        let incoming_fingerprint = page_at.map(|_| make_fingerprint());
+        let anchor = page_at
+            .zip(incoming_fingerprint.as_deref())
+            .and_then(|(t, fp)| paging::PageAnchor::from_token(t, fp));
         let request = match anchor {
             Some(anchor) => paging::PageRequest::anchored(page, anchor),
             None => paging::PageRequest::page(page),
@@ -2416,20 +2436,6 @@ impl GatherService {
         let mut planner = paging::PagePlanner::new(&request, per_page, self.access);
         let page_size = per_page.max(1) as usize;
 
-        if let Some(position) = planner.guard_check() {
-            let guard_sql = builder.build_window(position, 1);
-            let found: Option<Uuid> =
-                sqlx::query_scalar(AssertSqlSafe(format!("SELECT t.id FROM ({guard_sql}) t")))
-                    .fetch_optional(&mut **tx)
-                    .await
-                    .context("failed to execute page anchor check")?;
-            planner.confirm_guard(found);
-        }
-
-        // What the viewer can see, counted: the candidates' access columns in
-        // rank order, one query up to the scan cap, each decided by the same
-        // `check_access` the page uses.
-        //
         // The scan names the five columns it reads rather than turning each
         // whole row into JSON: `to_jsonb` of the row would decompress every
         // candidate's field document, up to `max_scan` of them a request.
@@ -2437,17 +2443,53 @@ impl GatherService {
         // When a plugin declared item fields it decides access from (B411),
         // the scan also reads those keys, and only for the declared types,
         // from the column the builder projects them in.
-        let scan = planner.count_scan();
-        let scan_sql = builder.build_window(scan.offset, scan.limit);
         let access_fields = if builder.projects_access_fields() {
             format!(", '{c}', to_jsonb(t.{c})", c = access::ACCESS_FIELDS_COLUMN)
         } else {
             String::new()
         };
-        let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
+        let access_object = format!(
+            "jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
              'author_id', to_jsonb(t.author_id), 'stage_id', to_jsonb(t.stage_id), \
-             'status', to_jsonb(t.status){access_fields}) FROM ({scan_sql}) t"
+             'status', to_jsonb(t.status){access_fields})"
+        );
+
+        if let Some(guard) = planner.guard_lookup() {
+            // Its position among all the candidates, in rank order, and its
+            // access columns, so the viewer's sight of it is checked again.
+            let all_sql = builder.build_window(0, i64::MAX as u64);
+            let row: Option<(i64, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT t._page_position, {access_object} FROM \
+                 (SELECT s.*, row_number() OVER () - 1 AS _page_position FROM ({all_sql}) s) t \
+                 WHERE t.id = $1 LIMIT 1"
+            )))
+            .bind(guard)
+            .fetch_optional(&mut **tx)
+            .await
+            .context("failed to execute page anchor lookup")?;
+            let found = match row {
+                Some((position, columns)) => {
+                    let visible = match access::access_item_from_row(&columns) {
+                        Some(item) => items
+                            .check_access(&item, "view", viewer)
+                            .await
+                            .unwrap_or(false),
+                        None => false,
+                    };
+                    u64::try_from(position).ok().map(|p| (p, visible))
+                }
+                None => None,
+            };
+            planner.confirm_guard(found);
+        }
+
+        // What the viewer can see, counted: the candidates' access columns in
+        // rank order, one query up to the scan cap, each decided by the same
+        // `check_access` the page uses.
+        let scan = planner.count_scan();
+        let scan_sql = builder.build_window(scan.offset, scan.limit);
+        let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT {access_object} FROM ({scan_sql}) t"
         )))
         .fetch_all(&mut **tx)
         .await
@@ -2495,7 +2537,7 @@ impl GatherService {
                 });
             }
         }
-        planner.record_count_scan(&scanned_candidates);
+        planner.record_count_scan(scanned_candidates);
 
         let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
         // The item id of each visible row, whether or not the projection keeps
@@ -2553,17 +2595,27 @@ impl GatherService {
         let outcome = planner.outcome();
         let access_capped = outcome.capped;
         let visible_total = outcome.total;
+        let retry = outcome
+            .next
+            .as_ref()
+            .filter(|next| next.page == page)
+            .and_then(|next| next.anchor);
+        let fingerprint = if retry.is_some() || !outcome.anchors.is_empty() {
+            incoming_fingerprint.unwrap_or_else(make_fingerprint)
+        } else {
+            String::new()
+        };
+        let retry_at = retry.map(|a| a.to_token(&fingerprint));
+        let page_at_tokens: std::collections::BTreeMap<u32, String> = outcome
+            .anchors
+            .iter()
+            .map(|(page, anchor)| (*page, anchor.to_token(&fingerprint)))
+            .collect();
         let access_paging = AccessPaging {
             total_is_lower_bound: outcome.total_is_lower_bound,
-            next: outcome
-                .next
-                .as_ref()
-                .map(|next| (next.page, next.anchor.map(|a| a.to_token(&fingerprint)))),
-            page_at: outcome
-                .anchors
-                .iter()
-                .map(|(page, anchor)| (*page, anchor.to_token(&fingerprint)))
-                .collect(),
+            next: outcome.next.as_ref().map(|next| next.page),
+            retry_at,
+            page_at: page_at_tokens,
         };
 
         self.apply_field_filtering(
