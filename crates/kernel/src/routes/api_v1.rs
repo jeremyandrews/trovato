@@ -110,6 +110,7 @@ pub fn kernel_api_for(upload_body_limit: usize) -> ApiRoutes {
         .merge(super::assistant::api())
         .merge(super::category::api())
         .merge(super::comment::api())
+        .merge(super::votes::api())
         .merge(super::lock::api())
         .merge(super::admin_redirect::api())
         .merge(super::file::block_editor_api(upload_body_limit))

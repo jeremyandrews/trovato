@@ -64,6 +64,7 @@ pub mod theme;
 pub mod timer;
 pub mod tools;
 pub mod update_status;
+pub mod votes;
 
 #[cfg(test)]
 mod style_src_guard_tests;

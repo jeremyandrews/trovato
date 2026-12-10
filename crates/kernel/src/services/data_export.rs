@@ -76,6 +76,14 @@ pub(crate) async fn write_document(
             "comments",
             "SELECT to_jsonb(entry) FROM (SELECT id,item_id,parent_id,subject,body,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM comment WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
         ),
+        (
+            "votes",
+            // The user's own votes only. A vote carries no blog column, so a blog scoped
+            // export keeps the votes on targets of that blog.
+            "SELECT to_jsonb(entry) FROM (SELECT kind,target_type,target_id,value,reaction,created,changed FROM vote WHERE user_id=$1 AND ($2::uuid IS NULL \
+             OR EXISTS (SELECT 1 FROM item i WHERE vote.target_type='item' AND i.id=vote.target_id AND i.tenant_id=$2) \
+             OR EXISTS (SELECT 1 FROM comment c WHERE vote.target_type='comment' AND c.id=vote.target_id AND c.tenant_id=$2)) ORDER BY created DESC,id) entry",
+        ),
     ] {
         write!(out, ",\"{field}\":[")?;
         let mut rows = sqlx::query_scalar::<_, Value>(query)
