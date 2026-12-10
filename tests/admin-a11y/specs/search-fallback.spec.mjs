@@ -23,7 +23,7 @@ test('with no search index the server results are visible and link by alias', as
     // Either the server rendered its own results straight away (no index
     // bundle), or Scolta failed to load the index and the page moved to the
     // server engine. Both end on the same visible results.
-    const link = visitor.locator('#search-fallback .search-result h2 a', { hasText: title });
+    const link = visitor.locator('#search-fallback .search-results .lens--search_result a', { hasText: title });
     await expect(link.first()).toBeVisible({ timeout: 30000 });
     await expect(link.first()).toHaveAttribute('href', alias);
     await expect(visitor.locator('#scolta-search')).toHaveCount(0);
