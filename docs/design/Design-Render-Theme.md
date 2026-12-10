@@ -362,9 +362,11 @@ comment through `comment_for_page`. Each comment in `comments` (and the single
 | `comment.subject` | The comment's optional plain text subject, or absent when it has none. It is user input and is never passed through a text format, so it is printed with autoescape on (`{{ comment.subject }}`), never `| safe`. It is the one field here that is printed escaped, where `body_html` is printed with `| safe` for the opposite reason. |
 | `comment.body_html` | The body, already rendered and sanitized by its text format. Printed with `| safe`. |
 | `comment.can_edit` / `comment.can_delete` | Whether an Edit/Delete link should be shown; absent on the single-comment pages. |
+| `comment.in_reply_to` | From depth 4, the name of the author of the comment it answers; absent on the single-comment pages. |
+| `comment.replies_follow` / `comment.lists_closed` | Where the comment sits in nested lists: whether its replies follow (its `<li>` stays open around their `<ol>`), and how many reply lists close after it; absent on the single-comment pages. |
 
 ```jinja
-{% if comment.subject %}<h3 class="comment__subject">{{ comment.subject }}</h3>{% endif %}
+{% if comment.subject %}<span class="comment__subject">{{ comment.subject }}</span>{% endif %}
 ```
 
 ### Menus in the Render Context

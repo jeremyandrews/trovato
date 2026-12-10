@@ -3851,7 +3851,7 @@ mod tests {
                 .collect();
             match name.as_str() {
                 "ol" => stack.push(Open::List),
-                "li" if html[..at].rfind("<ol").is_some() => stack.push(Open::Item(None)),
+                "li" => stack.push(Open::Item(None)),
                 "/ol" | "/li" => {
                     stack.pop().expect("a closing tag that matches");
                 }
@@ -3967,7 +3967,8 @@ mod tests {
     #[test]
     fn the_single_comment_heading_holds_author_time_and_subject() {
         let engine = ThemeEngine::new(&[stock_templates()], None, Default::default()).unwrap();
-        for (level, expected) in [(2, "h2"), (3, "h3")] {
+        // A site's own comment-page.html sets no level: 2.
+        for (level, expected) in [(Some(2), "h2"), (Some(3), "h3"), (None, "h2")] {
             let mut ctx = tera::Context::new();
             ctx.insert(
                 "shown",
@@ -3977,7 +3978,9 @@ mod tests {
                 }),
             );
             ctx.insert("shown_class", "");
-            ctx.insert("shown_heading", &level);
+            if let Some(level) = level {
+                ctx.insert("shown_heading", &level);
+            }
             let html = engine
                 .tera()
                 .render("elements/comment-single.html", &ctx)

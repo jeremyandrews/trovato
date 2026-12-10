@@ -2,14 +2,16 @@
    `created`, `subject` and `body_html`. Included by comment-page.html for the
    comment a page is about and for a preview, so both read alike. `shown_class`
    adds a class (comment--preview); `shown.id` is absent on a preview.
-   `shown_heading` is the level of its one heading, which holds the author,
-   the time and the subject, as each comment of a thread does. #}
+   `shown_heading` is the level of its one heading (2 when a site's own
+   comment-page.html sets none), which holds the author, the time and the
+   subject, as each comment of a thread does. #}
+{% set level = shown_heading | default(value=2) %}
 <article class="comment{% if shown_class %} {{ shown_class }}{% endif %}"{% if shown.id %} id="comment-{{ shown.id }}"{% endif %}>
-    <h{{ shown_heading }} class="comment__heading">
+    <h{{ level }} class="comment__heading">
         <span class="comment__author">{% if shown.author_name %}{{ shown.author_name }}{% else %}{{ t(s="Anonymous") }}{% endif %}</span>
         <time class="comment__date" datetime="{{ shown.created }}">{{ shown.created | format_date(time=true) }}</time>
         {% if shown.subject %}<span class="comment__subject">{{ shown.subject }}</span>{% endif %}
-    </h{{ shown_heading }}>
+    </h{{ level }}>
     {% if shown.body_html %}
     <div class="comment__body">
         {{ shown.body_html | safe }} {# SAFE: FilterPipeline output — sanitized by the comment's text format (routes::comment) #}

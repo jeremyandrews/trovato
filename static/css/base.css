@@ -799,6 +799,14 @@ a {
     border-inline-start-color: var(--primary);
 }
 
+/* A site's own comments.html from before the nested thread. */
+.comment__header {
+    display: flex;
+    gap: 1rem;
+    align-items: baseline;
+    margin-bottom: 0.75rem;
+}
+
 .comment__heading {
     display: flex;
     flex-wrap: wrap;

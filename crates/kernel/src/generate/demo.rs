@@ -212,16 +212,18 @@ pub async fn seed(
         .with_context(|| format!("writing the account {name}"))?;
     }
     let created = crate::services::user::account_created_event(Uuid::nil(), None, "generate", true);
-    let admin = id("user:demo_admin");
-    let members = format!(
-        "SELECT id FROM users WHERE id NOT IN ('00000000-0000-0000-0000-000000000000', '{admin}') \
-         ORDER BY 1"
-    );
-    crate::audit::record_for_each_account(&mut tx, &created, &members).await?;
+    // The database was empty, so these are exactly the accounts written above.
+    crate::audit::record_for_each_account(
+        &mut tx,
+        &created,
+        "SELECT id FROM users WHERE NOT is_admin \
+         AND id <> '00000000-0000-0000-0000-000000000000' ORDER BY 1",
+    )
+    .await?;
     crate::audit::record_for_each_account(
         &mut tx,
         &created.detail("admin", true),
-        &format!("SELECT '{admin}'::uuid"),
+        "SELECT id FROM users WHERE is_admin",
     )
     .await?;
     for (code, label) in [("it", "Italiano"), ("el", "Ελληνικά")] {
@@ -253,7 +255,11 @@ pub async fn seed(
 
     let mut posts = 0u64;
     for blog in &content.blog {
-        let owner = id(&format!("user:{}", blog.authors[0]));
+        let owner = blog
+            .authors
+            .first()
+            .with_context(|| format!("{} names no author", blog.machine_name))?;
+        let owner = id(&format!("user:{owner}"));
         let tenant = crate::services::tenant_service::create_blog(
             pool,
             &blog.name,
@@ -267,7 +273,7 @@ pub async fn seed(
         .with_context(|| format!("creating the blog {}", blog.machine_name))?
         .tenant
         .id;
-        for author in &blog.authors[1..] {
+        for author in blog.authors.iter().skip(1) {
             crate::services::blog_roles::add_member(pool, &blog.machine_name, author, &["author"])
                 .await?;
         }

@@ -2358,6 +2358,24 @@ pub fn api() -> super::api::ApiRoutes {
 mod tests {
     use super::*;
 
+    /// BG27fa: where each comment of a page sits in the nested lists, for a
+    /// page starting at the top, one starting inside a thread, and a jump past
+    /// the depth cap.
+    #[test]
+    fn thread_places_open_and_close_the_reply_lists() {
+        for (depths, places) in [
+            (
+                &[0, 1, 2, 1, 0][..],
+                &[(true, 0), (true, 0), (false, 1), (false, 1), (false, 0)][..],
+            ),
+            (&[2, 3, 0], &[(true, 0), (false, 1), (false, 0)]),
+            (&[3, 2, 3], &[(false, 0), (true, 0), (false, 1)]),
+            (&[6, 7, 9], &[(true, 0), (true, 0), (false, 2)]),
+        ] {
+            assert_eq!(thread_places(depths), places, "{depths:?}");
+        }
+    }
+
     const UNPUBLISHED: i16 = 0;
     const PUBLISHED: i16 = 1;
     const PENDING: i16 = 2;

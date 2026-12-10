@@ -11,7 +11,8 @@ is named "Reply to <author>". From depth 4 a comment carries "In reply to
 depth 3, and from depth 7 on wider screens. The thread context gains
 `in_reply_to`, `replies_follow` and `lists_closed` on each comment; a site's
 own `elements/comments.html` keeps working unchanged. The comment pages'
-`elements/comment-single.html` takes the heading level as `shown_heading`.
+`elements/comment-single.html` takes the heading level as `shown_heading`
+(2 when a site's own `comment-page.html` sets none).
 
 `trovato generate --demo themes` writes five demo blogs at `<name>.demo.test`
 (a sailing log, a family journal, kernel news, photography and a magazine)
