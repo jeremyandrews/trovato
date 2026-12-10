@@ -354,7 +354,7 @@ async fn conference_by_real_author(app: &TestApp, marker: &str) -> (Uuid, String
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: None,
+                fields: Some(common::with_conference_dates(serde_json::json!({}))),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("gather ad hoc lockdown test".to_string()),
