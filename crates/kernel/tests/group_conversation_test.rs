@@ -127,13 +127,19 @@ impl Fixture {
             .id
     }
 
+    /// The search word of message `n`, unique to this fixture so tests running
+    /// side by side never find each other's messages.
+    fn word(&self, n: usize) -> String {
+        format!("zq{n}{}", self.marker.to_lowercase())
+    }
+
     /// `poster` writes message number `n` in `group`.
     async fn post(&self, group: Uuid, poster: &Person, n: usize) -> Uuid {
         self.groups
             .create_content_as(
                 group,
                 &self.message,
-                &format!("{} msg {n} zq{n}", self.marker),
+                &format!("{} msg {n} {}", self.marker, self.word(n)),
                 serde_json::json!({"body": {"value": format!("hello {n}"), "format": "plain_text"}}),
                 1,
                 &poster.ctx,
@@ -364,7 +370,7 @@ async fn sees_nothing(
     }
     // Every message carries its own search word, zq1 onward.
     for n in 1..=messages.len() {
-        let found = search_ids(app, ctx, cookies, &format!("zq{n}")).await;
+        let found = search_ids(app, ctx, cookies, &fx.word(n)).await;
         assert!(
             found
                 .iter()
@@ -451,7 +457,7 @@ async fn exercise(app: &'static common::TestApp, tag: &str, members: usize, mess
             );
         }
     }
-    let found = search_ids(app, &creator.ctx, &creator.cookies, "zq1").await;
+    let found = search_ids(app, &creator.ctx, &creator.cookies, &fx.word(1)).await;
     assert!(
         found.contains(&posted[0]),
         "a member finds a message by search"
