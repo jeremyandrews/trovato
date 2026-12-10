@@ -212,7 +212,7 @@ async fn make_conference(app: &'static TestApp) -> Uuid {
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(json!({ "field_body": { "value": "A published body." } })),
+                fields: Some(json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02", "field_body": { "value": "A published body." } })),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("B375 answer test".to_string()),

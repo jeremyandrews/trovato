@@ -86,7 +86,7 @@ async fn ensure_queries(app: &TestApp, declared_id: &str, star_id: &str) -> Stri
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({ "field_city": { "value": CITY } })),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02", "field_city": { "value": CITY } })),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("gather table format test".to_string()),
