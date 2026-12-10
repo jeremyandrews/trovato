@@ -149,49 +149,144 @@ gate_fail() { # gate_fail <message>: an error, or with REPORT_ONLY a warning
   if [ -n "$REPORT_ONLY" ]; then echo "::warning::$*"; else echo "::error::$*"; FAILED=1; fi
 }
 
-# runner <dir>: `<test seconds> <index> <normalized seconds> <targets indexed>`
-# for one shard. Its test time is every target's time over both passes. Its
-# runner index is how fast this runner ran the targets it shares with
-# .config/ci-test-weights.txt: the median, over the shard's targets weighted
-# there at `index_min` seconds or more, of measured time over weight. On a
-# runner a tenth slower every one of those targets takes about a tenth
-# longer and the index is about 1.1; a pull request that slows one target,
-# or adds one, moves the median of about forty by nothing. The normalized
-# seconds are the test time divided by the index: what the shard's tests
-# would have taken on the runner the weights were measured on. With fewer
+# measure <dir>: what the gates read of one shard, written to $TMP/measure,
+# one `<target> <both passes> <twice the faster pass> <calibration>` line a
+# target, and to stdout `<index> <targets indexed>`.
+#
+# THE CALIBRATION. A target's measured seconds divided by its calibration
+# are what it would take on the runner the weights were measured on (index
+# 1). GitHub's runners come in two kinds about 30% apart, and a runner's
+# neighbours slow it further, so wall seconds compared with a fixed number
+# judge the runner; divided, they judge the code.
+#
+# The runner index is how fast this runner ran its targets: the median, over
+# the shard's targets weighted at `index_min` seconds or more and with no
+# scale in .config/ci-test-weights.txt, of measured time (both passes) over
+# weight. On a runner a tenth slower each of those targets takes about a
+# tenth longer and the index is about 1.1; a pull request that slows one
+# target, or adds one, moves the median of some forty by nothing. With fewer
 # than five such targets the index is 1, unmeasured.
-runner() {
+#
+# A target's calibration is `1 - scale + scale * index`. Its scale, the
+# third column of its line in the weights file (1 when there is none), is the
+# part of its time that moves with the runner: a target that mostly waits on
+# its own sleeps and timeouts (redis_stuck_test's, performance_test's) takes
+# as long on a fast runner as on a slow one, and divided by the whole index
+# it read up to half again too high on the fast kind; that was most of the
+# noise left in the suite gate after B488 (B575a,
+# docs/design/ci-flakes-2026-12/gate-inputs.md). `fit` below measures the
+# scales; only targets under 0.8 carry one, and they are left out of the
+# index, which is then measured on targets that move with the runner.
+#
+# Twice the faster pass: the two passes run the same targets on the same
+# runner minutes apart, so a pass that a neighbour, a lock wait or a one off
+# timeout slowed is the slower of the two; the faster one is what the code
+# costs. A target slower on every pass is slower in this too. A target that
+# only one report holds counts that pass twice.
+measure() {
   local d=$1 min
   min=$(budget index_min) || exit 1
   [ -r "$WEIGHTS" ] || die "cannot read the target weights file $WEIGHTS"
-  per_target "$d/pass-1.txt" "$d/pass-2.txt" > "$TMP/runner"
-  awk -v wf="$WEIGHTS" -v min="$min" '
+  need "$d/pass-1.txt" "$d/pass-2.txt"
+  per_target "$d/pass-1.txt" > /dev/null || exit 1
+  per_target "$d/pass-2.txt" > /dev/null || exit 1
+  awk -v wf="$WEIGHTS" -v min="$min" -v out="$TMP/measure" '
     BEGIN {
       while ((getline line < wf) > 0) {
         sub(/#.*/, "", line)
         if (line !~ /[^ \t]/) continue
-        split(line, c, " ")
-        if (c[1] !~ /^@/) w[c[1]] = c[2] + 0
+        n = split(line, c, " ")
+        if (c[1] ~ /^@/) continue
+        w[c[1]] = c[2] + 0
+        if (n >= 3) {
+          if (c[3] !~ /^[0-9]+(\.[0-9]+)?$/ || c[3] + 0 > 1) { printf "::error::the scale of %s in the weights file is not a number from 0 to 1: %s\n", c[1], c[3] > "/dev/stderr"; bad = 1; exit 1 }
+          sc[c[1]] = c[3] + 0
+        }
       }
     }
-    { total += $1; if (($2 in w) && w[$2] >= min) printf "%.6f\n", $1 / w[$2] > "/dev/stderr" }
-    END { printf "%.3f\n", total }' "$TMP/runner" 2> "$TMP/ratios" > "$TMP/total"
-  sort -n "$TMP/ratios" | awk -v t="$(cat "$TMP/total")" '
-    { r[NR] = $1 }
+    NF >= 2 { t[$1] += $NF; if (FILENAME ~ /pass-1\.txt$/) a[$1] += $NF; else b[$1] += $NF }
     END {
-      if (NR < 5) idx = 1
-      else if (NR % 2) idx = r[(NR + 1) / 2]
-      else idx = (r[NR / 2] + r[NR / 2 + 1]) / 2
-      printf "%.1f %.3f %.1f %d\n", t, idx, t / idx, NR
-    }'
+      if (bad) exit 1
+      for (k in t) {
+        if ((k in a) && (k in b)) f2 = 2 * (a[k] < b[k] ? a[k] : b[k]); else f2 = 2 * t[k]
+        all[k] = t[k]; fast[k] = f2
+        if ((k in w) && w[k] >= min && !(k in sc)) r[++nr] = t[k] / w[k]
+      }
+      # an insertion sort: few dozen values, and BSD awk has no asort
+      for (i = 2; i <= nr; i++) { v = r[i]; for (j = i - 1; j >= 1 && r[j] > v; j--) r[j + 1] = r[j]; r[j + 1] = v }
+      if (nr < 5) idx = 1
+      else if (nr % 2) idx = r[(nr + 1) / 2]
+      else idx = (r[nr / 2] + r[nr / 2 + 1]) / 2
+      for (k in t) {
+        s = (k in sc) ? sc[k] : 1
+        printf "%s %.3f %.3f %.6f\n", k, all[k], fast[k], 1 - s + s * idx > out
+      }
+      printf "%.3f %d\n", idx, nr
+    }' "$d/pass-1.txt" "$d/pass-2.txt"
+}
+
+# runner <dir>: `<test seconds> <index> <normalized seconds> <targets indexed>`
+# for one shard. Its test time is every target's time over both passes; the
+# normalized seconds are each target's divided by its calibration (measure,
+# above): what the shard's tests would have taken on the weights' runner.
+runner() {
+  local d=$1 m
+  m=$(measure "$d") || exit 1
+  awk -v m="$m" '{ total += $2; norm += $2 / $4 } END { split(m, f, " "); printf "%.1f %.3f %.1f %d\n", total, f[1], norm, f[2] }' "$TMP/measure"
+}
+
+# calibration <dir>: `<target> <calibration>` for each target the shard ran,
+# for scripts/ci-slow-tests.sh, which divides a test's time by its target's.
+cmd_calibration() {
+  [ "$#" -eq 1 ] || die "usage: $0 calibration <dir>"
+  measure "$(dir "$1")" > /dev/null || exit 1
+  awk '{ print $1, $4 }' "$TMP/measure"
+}
+
+# calib_for <report>...: the calibration of each target (measure, above) to
+# $TMP/calib when every report is a `pass-N.tests` beside the shard's
+# `pass-1.txt` and `pass-2.txt`, as in CI; otherwise an empty file, and every
+# target's calibration is 1.
+calib_for() {
+  local d="" f
+  : > "$TMP/calib"
+  for f in "$@"; do
+    case "$f" in */pass-[0-9]*.tests) ;; *) return 0 ;; esac
+    if [ -z "$d" ]; then d=$(dirname "$f"); elif [ "$d" != "$(dirname "$f")" ]; then return 0; fi
+  done
+  [ -n "$d" ] && [ -s "$d/pass-1.txt" ] && [ -s "$d/pass-2.txt" ] || return 0
+  measure "$d" > "$TMP/calib.index" || exit 1
+  awk '{ print $1, $4 }' "$TMP/measure" > "$TMP/calib"
 }
 
 cmd_target() {
   [ "$#" -gt 0 ] || die "usage: $0 target <pass-N.tests>..."
-  local limit out
+  local limit out f n=0
   limit=$(budget target)
-  per_target "$@" > "$TMP/targets"
-  echo "targets with the most test time, both passes:"
+  # Each report's own sum per target: `<report number> <seconds> <target>`.
+  : > "$TMP/each"
+  for f in "$@"; do
+    n=$((n + 1))
+    per_target "$f" > "$TMP/one" || exit 1
+    awk -v n="$n" '{ print n, $1, $2 }' "$TMP/one" >> "$TMP/each"
+  done
+  calib_for "$@"
+  if [ -s "$TMP/calib" ]; then
+    echo "runner index $(awk '{ print $1 }' "$TMP/calib.index"); each target's test time is divided by its calibration (docs/testing-ci.md)"
+  fi
+  # A target's test time is its faster report's, times the number of reports
+  # (twice the faster pass: see measure), divided by its calibration.
+  awk -v n="$n" -v cf="$TMP/calib" '
+    BEGIN { while ((getline line < cf) > 0) { split(line, c, " "); cal[c[1]] = c[2] + 0 } }
+    { if (!($3 in lo) || $2 < lo[$3]) lo[$3] = $2; sum[$3] += $2; cnt[$3]++ }
+    END {
+      for (k in lo) {
+        v = (cnt[k] == n) ? n * lo[k] : sum[k] * n / cnt[k]
+        if ((k in cal) && cal[k] > 0) v = v / cal[k]
+        printf "%.3f %s\n", v, k
+      }
+    }' "$TMP/each" | sort -k1,1 -rn -k2,2 > "$TMP/targets"
+  echo "targets with the most test time, $n times the faster report:"
   awk 'NR <= 10 { printf "  %8.1f s  %s\n", $1, $2 }' "$TMP/targets"
   # Allowlist lines for a target: `@target <package>::<target> | <seconds> | <reason>`.
   out=$(awk -v limit="$limit" -v allow="$ALLOW" '
@@ -220,28 +315,53 @@ cmd_target() {
   echo "every target is inside the ${limit} s target budget or its @target line."
 }
 
+# shard_work <dir>: `<wall seconds> <normalized seconds> <building seconds>
+# <index> <targets' normalized seconds>` of one shard's two integration
+# passes. The wall seconds are pass-1.time and pass-2.time. The normalized
+# seconds are what they would have been on the weights' runner: the time
+# that is not a target's own (building and linking in the first pass, the
+# script's setup in both) divided by the runner index, and each target's
+# time over both passes divided by its calibration (measure).
+shard_work() {
+  local d=$1 p1 p2 m
+  p1=$(seconds "$d/pass-1.time") || exit 1
+  p2=$(seconds "$d/pass-2.time") || exit 1
+  m=$(measure "$d") || exit 1
+  awk -v p1="$p1" -v p2="$p2" -v m="$m" -v f1="$d/pass-1.txt" '
+    BEGIN { while ((getline line < f1) > 0) { n = split(line, c, " "); if (n >= 2) t1 += c[n] } }
+    { tests += $2 / $4; wall += $2 }
+    END {
+      split(m, f, " "); idx = f[1]
+      build = p1 - t1; if (build < 0) build = 0
+      other = p1 + p2 - wall; if (other < 0) other = 0
+      printf "%d %d %d %.3f %d\n", p1 + p2 + 0.5, other / idx + tests + 0.5, build + 0.5, idx, tests + 0.5
+    }' "$TMP/measure"
+}
+
 cmd_shard() {
   [ "$#" -eq 2 ] || die "usage: $0 shard <dir> <shard number>"
-  local d limit p1 p2 total tests1 build
+  local d limit p1 p2 sw wall total build idx tests
   d=$(dir "$1")
   limit=$(shard_budget "$2")
   p1=$(seconds "$d/pass-1.time"); p2=$(seconds "$d/pass-2.time")
-  total=$(awk -v a="$p1" -v b="$p2" 'BEGIN { printf "%d\n", a + b + 0.5 }')
+  sw=$(shard_work "$d") || exit 1
+  read -r wall total build idx tests <<EOF
+$sw
+EOF
   per_target "$d/pass-1.txt" "$d/pass-2.txt" > "$TMP/targets"
-  tests1=$(awk '{ s += $NF } END { printf "%.0f", s }' "$d/pass-1.txt")
-  build=$(awk -v a="$p1" -v b="$tests1" 'BEGIN { printf "%.0f", a - b }')
-  echo "this shard's own work: ${total} s against shard $2's ${limit} s budget (.config/ci-budgets.txt)"
+  echo "this shard's own work: ${total} s normalized against shard $2's ${limit} s budget (.config/ci-budgets.txt); ${wall} s of wall time on a runner of index ${idx}"
   # The rest of the pass is mostly building and linking, plus the script's
   # few seconds of `cargo metadata` and partitioning.
-  echo "  pass 1: ${p1} s, of which ${tests1} s running targets and ${build} s building, linking and setting up"
+  echo "  pass 1: ${p1} s, of which ${build} s building, linking and setting up"
   echo "  pass 2: ${p2} s"
-  echo "its ten most expensive targets, both passes:"
+  echo "  normalized: the time that is not a target's own divided by the runner index, plus ${tests} s of targets, each divided by its calibration"
+  echo "its ten most expensive targets, both passes, in wall time:"
   awk 'NR <= 10 { printf "  %8.1f s  %s\n", $1, $2 }' "$TMP/targets"
   if [ "$total" -le "${limit%.*}" ]; then
     echo "inside the shard budget."
     return
   fi
-  local msg="this shard spent ${total} s in its integration passes, over shard $2's ${limit} s budget in .config/ci-budgets.txt (the table above says where). Make the targets at the top faster; or, if the other shards have room, refresh their weights in .config/ci-test-weights.txt (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one; or raise the budget with a reason by writing \`shard$2 <seconds>\` in .config/ci-budgets.txt, with the job's timeout-minutes"
+  local msg="this shard spent ${total} s normalized in its integration passes, over shard $2's ${limit} s budget in .config/ci-budgets.txt (the table above says where). Make the targets at the top faster; or, if the other shards have room, refresh their weights in .config/ci-test-weights.txt (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one; or raise the budget with a reason by writing \`shard$2 <seconds>\` in .config/ci-budgets.txt, with the job's timeout-minutes"
   if ! cache_hit "$d"; then
     echo "::warning::$msg. Not failed: this shard restored no exact cache, so its build is not comparable."
     return
@@ -252,17 +372,17 @@ cmd_shard() {
 
 cmd_drift() {
   [ "$#" -gt 0 ] || die "usage: $0 drift <dir>..."
-  local factor d out idx
+  local factor d out
   factor=$(budget drift)
   [ -r "$WEIGHTS" ] || die "cannot read the target weights file $WEIGHTS"
-  # Each shard's targets divided by its runner index (see runner), so a
-  # target is compared with its weight on the weights' own scale, not
-  # stretched by the runner it drew.
+  # Each target, twice its faster pass, divided by its calibration (see
+  # measure), so it is compared with its weight on the weights' own scale,
+  # not stretched by the runner it drew or by one slow pass.
   : > "$TMP/drift"
   for d in "$@"; do
     d=$(dir "$d")
-    idx=$(runner "$d" | awk '{ print $2 }') || exit 1
-    per_target "$d/pass-1.txt" "$d/pass-2.txt" | awk -v i="$idx" '{ printf "%.3f %s\n", $1 / i, $2 }' >> "$TMP/drift"
+    measure "$d" > /dev/null || exit 1
+    awk '{ printf "%.3f %s\n", $3 / $4, $1 }' "$TMP/measure" >> "$TMP/drift"
   done
   awk '{ s[$2] += $1 } END { for (k in s) printf "%.3f %s\n", s[k], k }' "$TMP/drift" | sort -k1,1 -rn -k2,2 > "$TMP/targets"
   out=$(awk -v f="$factor" -v wf="$WEIGHTS" '
@@ -271,16 +391,16 @@ cmd_drift() {
       while ((getline line < wf) > 0) {
         sub(/#.*/, "", line)
         if (line !~ /[^ \t]/) continue
-        split(line, c, " ")
+        n = split(line, c, " ")
         if (c[1] == "@default") dflt = c[2] + 0
-        else if (c[1] !~ /^@/) w[c[1]] = c[2] + 0
+        else if (c[1] !~ /^@/) { w[c[1]] = c[2] + 0; if (n >= 3) sc[c[1]] = " " c[3] }
       }
     }
     {
       m = $1; k = $2
       if (!(k in w)) {
         if (m > 2 * dflt)
-          printf "%s measured %.1f s over both passes at its runner index and is not in .config/ci-test-weights.txt, so it is scheduled at @default (%s), over twice that. Add the line: %s %.1f\n", k, m, dflt, k, m
+          printf "%s measured %.1f s (twice its faster pass, calibrated) and is not in .config/ci-test-weights.txt, so it is scheduled at @default (%s), over twice that. Add the line: %s %.1f\n", k, m, dflt, k, m
         next
       }
       x = w[k]
@@ -288,7 +408,7 @@ cmd_drift() {
       # partition cannot place a few seconds better.
       if (m - x <= dflt && x - m <= dflt) next
       if (m > f * x || x > f * m)
-        printf "%s measured %.1f s over both passes at its runner index, against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Change its line to: %s %.1f\n", k, m, x, f, k, m
+        printf "%s measured %.1f s (twice its faster pass, calibrated), against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Change its line to: %s %.1f%s\n", k, m, x, f, k, m, sc[k]
     }' "$TMP/targets")
   if [ -n "$out" ]; then
     FAILED=0
@@ -332,30 +452,73 @@ cmd_suite() {
 
 cmd_summary() {
   [ "$#" -gt 0 ] || die "usage: $0 summary <dir>... (shard 1 first)"
-  local limit base tol wall=0 norm=0 d w n=0 hit r
+  local limit base tol wall=0 norm=0 d n=0 hit r sw
   base=$(baseline); tol=$(budget suite_tolerance)
   echo "### Test shard time budgets"
   echo
-  echo "Each shard's two integration passes (building, linking and running its targets) against its budget, and its tests' time divided by its runner index (\`.config/ci-budgets.txt\`, docs/testing-ci.md)."
+  echo "Each shard's two integration passes (building, linking and running its targets), normalized to the weights' runner, against its budget, and its tests' time divided by each target's calibration (\`.config/ci-budgets.txt\`, docs/testing-ci.md)."
   echo
-  echo "| Shard | Own work | Budget | Used | Exact cache | Test time | Runner index | Normalized |"
-  echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
+  echo "| Shard | Own work, normalized | Wall | Budget | Used | Exact cache | Test time | Runner index | Normalized |"
+  echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
   for d in "$@"; do
     n=$((n + 1))
     limit=$(shard_budget "$n")
     d=$(dir "$d")
-    w=$(work "$d")
+    sw=$(shard_work "$d") || exit 1
     r=$(runner "$d") || exit 1
-    wall=$((wall + w))
+    wall=$((wall + $(echo "$sw" | awk '{ print $1 }')))
     norm=$(awk -v a="$norm" -v b="$(echo "$r" | awk '{ print $3 }')" 'BEGIN { printf "%.1f", a + b }')
     if cache_hit "$d"; then hit=yes; else hit=no; fi
-    echo "$r" | awk -v n="$n" -v w="$w" -v l="$limit" -v h="$hit" '{ printf "| %d | %d s | %d s | %.0f%% | %s | %.0f s | %.3f | %.0f s |\n", n, w, l, w * 100 / l, h, $1, $2, $3 }'
+    echo "$r" | awk -v n="$n" -v sw="$sw" -v l="$limit" -v h="$hit" '{ split(sw, s, " "); printf "| %d | %d s | %d s | %d s | %.0f%% | %s | %.0f s | %.3f | %.0f s |\n", n, s[2], s[1], l, s[2] * 100 / l, h, $1, $2, $3 }'
   done
   awk -v t="$wall" -v nm="$norm" -v b="$base" -v tol="$tol" 'BEGIN {
-    printf "| All | %d s | | | | | | %.0f s: %+.1f%% against the %d s baseline, fails over %d s |\n", t, nm, (nm - b) * 100 / b, b, b * (1 + tol / 100) }'
+    printf "| All | | %d s | | | | | | %.0f s: %+.1f%% against the %d s baseline, fails over %d s |\n", t, nm, (nm - b) * 100 / b, b, b * (1 + tol / 100) }'
 }
 
-[ "$#" -ge 1 ] || { sed -n '3,30p' "$0" >&2; exit 2; }
+# fit <dir>...: each target's scale (measure, above), from many shards'
+# timings: for every target in eight or more of them, the straight line
+# through its measured time over weight against its shard's runner index,
+# `a + b * index`, gives the part that moves with the runner, b / (a + b).
+# Prints the weights file's lines for the targets under 0.8, rounded to a
+# tenth, the ones that carry a scale; docs/testing-ci.md (Remeasuring) says
+# when to run it. The index is the one the gates use, so a target already
+# scaled stays out of it.
+cmd_fit() {
+  [ "$#" -gt 0 ] || die "usage: $0 fit <dir>..."
+  local d m
+  : > "$TMP/points"
+  for d in "$@"; do
+    d=$(dir "$d")
+    m=$(measure "$d") || exit 1
+    awk -v i="${m%% *}" '{ print $1, i, $2 }' "$TMP/measure" >> "$TMP/points"
+  done
+  awk -v wf="$WEIGHTS" '
+    BEGIN {
+      while ((getline line < wf) > 0) {
+        sub(/#.*/, "", line)
+        if (line !~ /[^ \t]/) continue
+        split(line, c, " ")
+        if (c[1] !~ /^@/) w[c[1]] = c[2] + 0
+      }
+    }
+    ($1 in w) && w[$1] > 0 { k = $1; x = $2; y = $3 / w[k]; n[k]++; sx[k] += x; sy[k] += y; sxx[k] += x * x; sxy[k] += x * y }
+    END {
+      for (k in n) {
+        if (n[k] < 8) continue
+        vx = sxx[k] - sx[k] * sx[k] / n[k]
+        if (vx <= 0) continue
+        b = (sxy[k] - sx[k] * sy[k] / n[k]) / vx
+        a = (sy[k] - b * sx[k]) / n[k]
+        f = (a + b > 0) ? b / (a + b) : 1
+        if (f < 0) f = 0
+        if (f > 1) f = 1
+        f = int(f * 10 + 0.5) / 10
+        if (f < 0.8) printf "%s %s %.1f\n", k, w[k], f
+      }
+    }' "$TMP/points" | sort
+}
+
+[ "$#" -ge 1 ] || { sed -n '3,46p' "$0" >&2; exit 2; }
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 FAILED=0
@@ -366,5 +529,7 @@ case "$sub" in
   drift) cmd_drift "$@" ;;
   suite) cmd_suite "$@" ;;
   summary) cmd_summary "$@" ;;
-  *) echo "unknown gate: $sub (target, shard, drift, suite or summary)" >&2; exit 2 ;;
+  calibration) cmd_calibration "$@" ;;
+  fit) cmd_fit "$@" ;;
+  *) echo "unknown gate: $sub (target, shard, drift, suite, summary, calibration or fit)" >&2; exit 2 ;;
 esac

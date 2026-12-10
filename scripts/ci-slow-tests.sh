@@ -42,7 +42,10 @@ if [ "$#" -eq 0 ]; then
 fi
 
 ENTRIES=$(mktemp)
-trap 'rm -f "$ENTRIES"' EXIT
+PASSES=$(mktemp)
+CALIB=$(mktemp)
+trap 'rm -f "$ENTRIES" "$PASSES" "$CALIB"' EXIT
+TESTS_REPORTS=""
 
 for report in "$@"; do
   if [ ! -s "$report" ]; then
@@ -62,13 +65,48 @@ for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
 PY
       ;;
     *.tests)
-      awk 'NF >= 3 { t = $2; for (i = 3; i < NF; i++) t = t " " $i; print $1 " " t "\t" $NF }' "$report" >> "$ENTRIES"
+      # Gathered, and read after the loop: a test's two passes are one entry.
+      awk 'NF >= 3 { t = $2; for (i = 3; i < NF; i++) t = t " " $i; print $1 " " t "\t" $NF }' "$report" >> "$PASSES"
+      TESTS_REPORTS="$TESTS_REPORTS $report"
       ;;
     *)
       awk 'NF >= 2 { print $1 "\t" $2 }' "$report" >> "$ENTRIES"
       ;;
   esac
 done
+
+# An integration test runs in both passes of a shard, on one runner minutes
+# apart. Its entry is the faster of the two: a pass that a neighbour, a lock
+# wait or a one off timeout slowed is the slower one, and a test slow in
+# every pass is slow in this too. It is divided by its target's calibration
+# (scripts/ci-time-budgets.sh, `measure`): the seconds it would have taken
+# on the runner the weights were measured on, so a test near the line is
+# judged the same on either kind of GitHub runner. The calibration needs the
+# shard's `pass-1.txt` and `pass-2.txt` beside the reports, as CI has them;
+# without them it is 1. Unit and doc tests are timed once, as they were.
+if [ -n "$TESTS_REPORTS" ]; then
+  dir1=""
+  for r in $TESTS_REPORTS; do
+    case "$r" in */pass-[0-9]*.tests) ;; *) dir1="-"; break ;; esac
+    if [ -z "$dir1" ]; then dir1=$(dirname "$r"); elif [ "$dir1" != "$(dirname "$r")" ]; then dir1="-"; break; fi
+  done
+  if [ "$dir1" != "-" ] && [ -s "$dir1/pass-1.txt" ] && [ -s "$dir1/pass-2.txt" ]; then
+    "$ROOT/scripts/ci-time-budgets.sh" calibration "$dir1" > "$CALIB" || exit 1
+    echo "integration tests: the faster pass, divided by the target's calibration (scripts/ci-time-budgets.sh)"
+  else
+    echo "integration tests: the faster pass (no calibration: the reports are not one shard's timings)"
+  fi
+  awk -F '\t' -v cf="$CALIB" '
+    BEGIN { while ((getline line < cf) > 0) { split(line, c, " "); cal[c[1]] = c[2] + 0 } }
+    { if (!($1 in lo) || $2 < lo[$1]) lo[$1] = $2 }
+    END {
+      for (k in lo) {
+        t = k; sub(/ .*$/, "", t)
+        v = lo[k]; if ((t in cal) && cal[t] > 0) v = v / cal[t]
+        printf "%s\t%.3f\n", k, v
+      }
+    }' "$PASSES" >> "$ENTRIES"
+fi
 
 echo "slowest entries:"
 # awk takes the first ten rather than `head`, which exits early and, under

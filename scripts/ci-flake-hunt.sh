@@ -84,6 +84,8 @@ case "$DB_NAME" in
 esac
 HUNT_DB="${DB_NAME}_hunt"
 HUNT_URL="$DB_BASE/$HUNT_DB$DB_QUERY"
+# Quiet: `DROP ... IF EXISTS` of a database that is not there is a NOTICE.
+export PGOPTIONS="${PGOPTIONS:-} -c client_min_messages=warning"
 fresh_db() {
   psql "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 \
     -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" \
