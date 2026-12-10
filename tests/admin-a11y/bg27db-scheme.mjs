@@ -125,6 +125,9 @@ if (STOCK) {
       }
     }
     const { context, page } = await open('/', { device: 'light' });
+    // Light first: on a blog fixed to dark, Dark is already checked and
+    // checking it again changes nothing.
+    await page.getByRole('radio', { name: 'Light' }).check();
     await page.getByRole('radio', { name: 'Dark' }).check();
     const stored = await page.evaluate(() => localStorage.getItem('trovato-scheme'));
     check(stored === 'dark', `choosing Dark stores ${stored}`);
