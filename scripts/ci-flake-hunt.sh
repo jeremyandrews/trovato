@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+#
+# The flake hunt: run the integration targets N times the way a CI Test shard
+# runs them, never stopping at a failure, and count how often each test
+# failed.
+#
+#   ./scripts/ci-flake-hunt.sh --runs N [--shard K] [--filter <target>]... [--out FILE]
+#
+#   --runs N         how many times (required, 1 or more)
+#   --shard K        only shard K of CI's four (default: every shard, one
+#                    after another)
+#   --filter T       only the integration target T (repeat for more); the
+#                    shards that do not hold it are skipped
+#   --out FILE       also write the table to FILE (Markdown)
+#   --keep DIR       keep each pass's full output under DIR (default: a
+#                    temporary directory, removed at the end)
+#
+# One run of a shard is what CI's Test job does: scripts/ci-test-shard.sh
+# with the same partition, the same bundle and RUST_TEST_THREADS=4, twice
+# against one database, which starts empty. Each run of each shard gets a
+# database of its own, `<name>_hunt` beside the one DATABASE_URL names,
+# dropped and created again, so no run inherits another's rows; it is
+# dropped at the end. Redis is the one REDIS_URL names, as in CI.
+#
+# It prints, and writes to FILE, a table of every test that failed at least
+# once: the runs it failed in out of N, the passes it failed in, and the
+# first line of each distinct failure message. A target whose process died
+# without reporting (a stack overflow, a signal) is a row of its own,
+# `<target> (process)`. The exit code is 1 when any test failed, 0 when none
+# did, 2 on a usage error.
+#
+# Needs: what scripts/ci-test-shard.sh needs (cargo, jq, PostgreSQL and Redis
+# at DATABASE_URL and REDIS_URL, the WASM plugins built once with
+# scripts/ci-build-plugins.sh, MinIO for the S3 tests under CI), and psql.
+# Bash 3.2 safe. docs/testing-ci.md, "The flake hunt", says how to run it
+# locally and in CI.
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+RUNS=""
+SHARDS=""
+FILTER=""
+OUT=""
+KEEP=""
+TOTAL_SHARDS="${TOTAL_SHARDS:-4}"
+usage() { sed -n 2,33p "$0" | sed 's/^# \{0,1\}//'; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --runs) RUNS="${2:-}"; shift 2 || { usage >&2; exit 2; } ;;
+    --shard) SHARDS="${2:-}"; shift 2 || { usage >&2; exit 2; } ;;
+    --filter) FILTER="$FILTER ${2:-}"; shift 2 || { usage >&2; exit 2; } ;;
+    --out) OUT="${2:-}"; shift 2 || { usage >&2; exit 2; } ;;
+    --keep) KEEP="${2:-}"; shift 2 || { usage >&2; exit 2; } ;;
+    -h | --help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+case "$RUNS" in '' | *[!0-9]* | 0) echo "--runs must be a positive number" >&2; exit 2 ;; esac
+if [ -n "$SHARDS" ]; then
+  case "$SHARDS" in *[!0-9]* | 0) echo "--shard must be a number from 1 to $TOTAL_SHARDS" >&2; exit 2 ;; esac
+  [ "$SHARDS" -le "$TOTAL_SHARDS" ] || { echo "--shard must be a number from 1 to $TOTAL_SHARDS" >&2; exit 2; }
+else
+  SHARDS=$(seq 1 "$TOTAL_SHARDS" | tr '\n' ' ')
+fi
+FILTER="${FILTER# }"
+: "${DATABASE_URL:?DATABASE_URL must be set}"
+: "${REDIS_URL:?REDIS_URL must be set}"
+command -v psql > /dev/null || { echo "psql is needed to give each run a fresh database" >&2; exit 2; }
+
+if [ -n "$KEEP" ]; then
+  WORK="$KEEP"; mkdir -p "$WORK"
+else
+  WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
+fi
+
+# The hunt's database, beside the caller's, so the caller's is left alone.
+DB_QUERY=""
+case "$DATABASE_URL" in *\?*) DB_QUERY="?${DATABASE_URL#*\?}" ;; esac
+DB_NOQ="${DATABASE_URL%%\?*}"
+DB_BASE="${DB_NOQ%/*}"
+DB_NAME="${DB_NOQ##*/}"
+case "$DB_NAME" in
+  '' | *[!A-Za-z0-9_]*) echo "database name '$DB_NAME' in DATABASE_URL must be letters, digits and underscores" >&2; exit 2 ;;
+esac
+HUNT_DB="${DB_NAME}_hunt"
+HUNT_URL="$DB_BASE/$HUNT_DB$DB_QUERY"
+fresh_db() {
+  psql "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 \
+    -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" \
+    -c "CREATE DATABASE \"$HUNT_DB\"" > /dev/null
+}
+drop_db() { psql "$DATABASE_URL" -qX -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" > /dev/null 2>&1 || true; }
+
+# Which shards to run: with --filter, those that hold one of the targets,
+# asked of the partition itself (PLAN_FILE), not a copy of it.
+PLAN_SHARDS=""
+for k in $SHARDS; do
+  if [ -n "$FILTER" ]; then
+    PLAN_FILE="$WORK/plan$k" SHARD=$k TOTAL_SHARDS=$TOTAL_SHARDS "$ROOT/scripts/ci-test-shard.sh" > "$WORK/plan$k.log" 2>&1 \
+      || { cat "$WORK/plan$k.log" >&2; exit 1; }
+    hit=$(awk -v f=" $FILTER " 'index(f, " " $2 " ")' "$WORK/plan$k")
+    [ -n "$hit" ] || continue
+  fi
+  PLAN_SHARDS="$PLAN_SHARDS $k"
+done
+if [ -z "$PLAN_SHARDS" ]; then
+  echo "no shard of $TOTAL_SHARDS holds a target named in --filter ($FILTER)" >&2
+  exit 2
+fi
+if [ -n "$FILTER" ]; then
+  for t in $FILTER; do
+    grep -q " $t\$" "$WORK"/plan* 2> /dev/null || { echo "--filter $t names no integration target" >&2; exit 2; }
+  done
+fi
+
+echo "flake hunt: $RUNS run(s) of shard(s)$PLAN_SHARDS${FILTER:+, targets $FILTER}, database $HUNT_DB"
+STARTED=$(date +%s)
+# One `<run> <shard> <pass> <exit>` line per pass, for the totals.
+: > "$WORK/passes"
+i=1
+while [ "$i" -le "$RUNS" ]; do
+  for k in $PLAN_SHARDS; do
+    if ! fresh_db; then
+      echo "::error::could not create the hunt database $HUNT_DB" >&2
+      exit 1
+    fi
+    for p in 1 2; do
+      log="$WORK/run$i-shard$k-pass$p.log"
+      t0=$(date +%s)
+      # Each pass as CI runs it; the shard script's own exit says whether a
+      # target failed. Its output is kept whole for the parser below.
+      env DATABASE_URL="$HUNT_URL" SHARD="$k" TOTAL_SHARDS="$TOTAL_SHARDS" ${FILTER:+ONLY="$FILTER"} \
+        RUST_TEST_THREADS=4 "$ROOT/scripts/ci-test-shard.sh" > "$log" 2>&1 < /dev/null
+      rc=$?
+      echo "$i $k $p $rc" >> "$WORK/passes"
+      echo "  run $i/$RUNS, shard $k, pass $p: $([ "$rc" -eq 0 ] && echo ok || echo FAILED) in $(($(date +%s) - t0)) s"
+    done
+  done
+  i=$((i + 1))
+done
+drop_db
+
+# The parser: libtest's output, as relabelled by scripts/ci-test-shard.sh.
+# `<target> <test>` failures from `test <name> ... FAILED` lines, their
+# messages from the `---- <name> stdout ----` blocks (the line after
+# `panicked at`, else the first line of the block), and a target that began
+# (`Running tests/<target>.rs`) but printed no `test result:` as a process
+# failure, with the last line it printed. A compile failure is a row too.
+for f in "$WORK"/run*-shard*-pass*.log; do
+  b=$(basename "$f" .log)
+  run=${b#run}; run=${run%%-*}
+  pass=${b##*pass}
+  awk -v run="$run" -v pass="$pass" '
+    function flush_target() {
+      if (cur != "" && !done) {
+        key = cur " (process)"
+        msg[key] = (last != "" ? last : "the process ended without a test result")
+        printf "%s\t%s\t%s\t%s\n", key, run, pass, msg[key]
+      }
+    }
+    { gsub(/\033\[[0-9;]*m/, "") }
+    /^ *Running / {
+      flush_target()
+      cur = $0; sub(/^ *Running /, "", cur); sub(/ .*$/, "", cur); sub(/^tests\//, "", cur); sub(/\.rs$/, "", cur)
+      done = 0; last = ""; next
+    }
+    /^test result:/ { done = 1 }
+    /^test .* \.\.\. FAILED/ {
+      t = $0; sub(/^test /, "", t); sub(/ \.\.\. FAILED.*$/, "", t)
+      order[++nf] = cur " " t
+    }
+    /^---- .* stdout ----$/ {
+      inblk = $0; sub(/^---- /, "", inblk); sub(/ stdout ----$/, "", inblk)
+      # The bundle relabels `test` lines only; a block keeps the module prefix.
+      if (index(inblk, cur "::") == 1) inblk = substr(inblk, length(cur) + 3)
+      inblk = cur " " inblk; want = 1; first = ""; next
+    }
+    inblk != "" && want {
+      if ($0 ~ /panicked at /) { want = 2; next }
+      if (want == 2 && $0 ~ /[^ \t]/) { m[inblk] = $0; want = 0; next }
+      if (first == "" && $0 ~ /[^ \t]/ && $0 !~ /^(running|test |failures:)/) { first = $0; if (!(inblk in m)) m[inblk] = first }
+    }
+    /^failures:$/ { inblk = "" }
+    /^error: (could not compile|test failed)/ && cur == "" {
+      printf "%s\t%s\t%s\t%s\n", "(build)", run, pass, $0
+    }
+    /[^ \t]/ && !/^test / && !/^ *Running / { last = $0 }
+    END {
+      flush_target()
+      for (i = 1; i <= nf; i++) {
+        k = order[i]
+        printf "%s\t%s\t%s\t%s\n", k, run, pass, ((k in m) ? m[k] : "(no message printed)")
+      }
+    }' "$f"
+done > "$WORK/failures.tsv"
+
+# A pass that failed with no test or target to show for it (the timings
+# parser refusing the output, a build error) is a row too, so a failure is
+# never silent.
+awk '$4 != 0 { print $1, $2, $3 }' "$WORK/passes" | while read -r i k p; do
+  if ! awk -F '\t' -v r="$i" -v p="$p" '$2 == r && $3 == p { f = 1 } END { exit !f }' "$WORK/failures.tsv"; then
+    line=$(grep -E '::error::|^error' "$WORK/run$i-shard$k-pass$p.log" | head -1)
+    printf '%s\t%s\t%s\t%s\n' "(shard $k pass)" "$i" "$p" "${line:-exit code non-zero, no failing test named}" >> "$WORK/failures.tsv"
+  fi
+done
+
+TABLE="$WORK/table.md"
+{
+  echo "### Flake hunt"
+  echo
+  echo "$RUNS run(s) of shard(s)$PLAN_SHARDS${FILTER:+, targets $FILTER}, two passes each on one database, as CI runs them; $(( ($(date +%s) - STARTED) / 60 )) minutes, $(git -C "$ROOT" rev-parse --short HEAD 2> /dev/null || echo unknown)."
+  echo
+  if [ ! -s "$WORK/failures.tsv" ]; then
+    echo "No test failed."
+  else
+    echo "| Test | Failed runs | Pass 1 | Pass 2 | First line of each distinct failure |"
+    echo "| --- | --- | --- | --- | --- |"
+    sort -t "$(printf '\t')" -k1,1 -k2,2n "$WORK/failures.tsv" | awk -F '\t' -v n="$RUNS" '
+      function esc(s) { gsub(/\|/, "\\|", s); if (length(s) > 200) s = substr(s, 1, 200) "..."; return s }
+      {
+        k = $1
+        if (!(k in seen)) { seen[k] = 1; keys[++nk] = k }
+        if (!((k SUBSEP $2) in runs)) { runs[k SUBSEP $2] = 1; nr[k]++ }
+        np[k SUBSEP $3]++
+        if (!((k SUBSEP $4) in msgs)) { msgs[k SUBSEP $4] = 1; ml[k] = ml[k] (ml[k] == "" ? "" : "<br>") esc($4) }
+      }
+      END {
+        for (i = 1; i <= nk; i++) { k = keys[i]; printf "%d\t| %s | %d of %d | %d | %d | %s |\n", nr[k], esc(k), nr[k], n, np[k SUBSEP 1], np[k SUBSEP 2], ml[k] }
+      }' | sort -t "$(printf '\t')" -k1,1rn -k2,2 | cut -f 2-
+  fi
+} > "$TABLE"
+echo
+cat "$TABLE"
+if [ -n "$OUT" ]; then
+  mkdir -p "$(dirname "$OUT")"
+  cp "$TABLE" "$OUT"
+  echo
+  echo "written to $OUT"
+fi
+[ -s "$WORK/failures.tsv" ] && exit 1
+exit 0
