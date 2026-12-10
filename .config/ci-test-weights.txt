@@ -1,11 +1,52 @@
 # Measured cost of each integration test target, for the shard partition in
+# scripts/ci-test-shard.sh: `<package>::<target> <seconds>`, the sum of the
+# target's two passes on CI. Only the ratios matter to the partition, which is
+# longest first onto the least loaded shard. docs/testing-ci.md says how to
+# refresh it.
+#
+# The suite time gate (scripts/ci-time-budgets.sh) also reads these weights:
+# a shard's runner index is the median of its targets' measured times over
+# their weights, so the weights are the scale of the `suite` baseline in
+# .config/ci-budgets.txt. A refresh that rescales them adds a `suite` line
+# there with the total the gate printed for it.
+#
+# Source (B488, 2026-12-07): each target's median, over the six `main` runs
+# from B413's merge (47738472784 to 47877529952) and B488's runs 47885550440
+# and 47890022149, of its time divided by its shard's runner index against
+# the weights before this refresh. Dividing by the index puts every run on
+# one runner's scale, so a target is not weighted by which of the two kinds
+# of runner (about 30% apart) it happened to land on; taking the runs since
+# B413 picks up that pull request's nine new zz_operator_cli_test tests
+# (about 90 s to 160 s). Every target in the tree at B488 is listed; a later
+# one runs at @default.
 
+# What a target not listed here is scheduled at.
 @default 10
+
+# What every target costs on top of its run time: building it in the first
+# pass. Since B488 the shard's kernel targets compile into one bundle
+# (scripts/ci-test-shard.sh), so a target is a module of that crate and not
+# a binary of its own: the first passes of 47890022149 spent 48 to 85 s
+# building 89 targets each on shards 1 to 3, against 3.2 s a target before.
 @per_target 0.5
+
+# What each shard does inside its integration passes besides its targets,
+# in the same seconds. The partition balances the passes alone, which is what
+# the shard budgets in .config/ci-budgets.txt count; the unit and doc steps
+# before the passes are not counted here. (Until B488 these lines held those
+# steps, so a shard with a short step got the most pass time, and shard 3,
+# with the doc tests, went over its budget with every test green.) Shard 4
+# has no unit or doc step, so its first pass also builds the kernel library
+# and the test fixture: 205 s of building in 47890022149 against 48 to 85 s
+# on the others.
 @shard1 0
 @shard2 0
+# Shard 3 also runs the doc tests; its passes measured 1202 s against the 1200 s budget
+# in run 47689176235 (B384b) with a planned load equal to the others, so it carries
+# 60 s of fixed cost until the next full remeasure (docs/testing-ci.md, Remeasuring).
 @shard3 60
 @shard4 150
+
 trovato-doc-convert::convert_test 3.5
 trovato-kernel::access_administration_pages_test 4.7
 trovato-kernel::access_agreement_test 36.9
