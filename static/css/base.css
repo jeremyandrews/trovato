@@ -37,6 +37,7 @@
     /* Surfaces and the text on fills. */
     --surface: white;
     --on-primary: white;
+    --on-danger: white;
     --on-hero: white;
     --on-hero-muted: rgba(255, 255, 255, 0.6);
     --gradient-primary: linear-gradient(var(--primary), var(--primary));
@@ -64,6 +65,14 @@
     --message-warn-border: #fde68a;
     --rule: #eee;
     --rule-strong: #ddd;
+
+    /* Controls: input borders, the secondary button fills and the input
+       focus ring, each its own property so a theme's palette can hold them
+       to their contrast (docs/design/themes.md, "Colour and contrast"). */
+    --control-border: #e5e7eb;
+    --button-secondary: #e5e7eb;
+    --button-secondary-hover: #d1d5db;
+    --focus-ring: var(--primary-light);
 
     /* Shape and motion. */
     --layout-gap: 2.5rem;
@@ -183,17 +192,17 @@ a {
 }
 
 .button--secondary {
-    background: var(--gray-200);
+    background: var(--button-secondary);
     color: var(--gray-700);
 }
 
 .button--secondary:hover {
-    background: var(--gray-300);
+    background: var(--button-secondary-hover);
 }
 
 .button--danger {
     background: var(--danger);
-    color: var(--on-primary);
+    color: var(--on-danger);
 }
 
 .button-link {
@@ -328,8 +337,8 @@ a {
     width: auto;
     height: auto;
     padding: 0.75rem 1.5rem;
-    background: var(--gray-900);
-    color: var(--on-primary);
+    background: var(--gradient-hero);
+    color: var(--on-hero);
     font-size: 1rem;
     font-weight: 600;
     text-decoration: none;
@@ -391,7 +400,7 @@ a {
 .gather-exposed-filters .form-text {
     padding: 0.5rem 0.875rem;
     font-size: 0.875rem;
-    border: 1.5px solid var(--gray-200);
+    border: 1.5px solid var(--control-border);
     border-radius: var(--radius);
     transition: all var(--transition-fast);
     background: var(--gray-50);
@@ -403,7 +412,7 @@ a {
 .gather-exposed-filters .form-text:focus {
     outline: 2px solid transparent;
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-light);
+    box-shadow: 0 0 0 3px var(--focus-ring);
     background: var(--surface);
 }
 
@@ -449,7 +458,7 @@ a {
 
 .gather-exposed-filters .btn--secondary:hover,
 .btn--secondary:hover {
-    background: var(--gray-200);
+    background: var(--button-secondary);
     box-shadow: none;
     transform: none;
     opacity: 1;
@@ -651,7 +660,7 @@ a {
 .login-form__input {
     width: 100%;
     padding: 0.75rem 1rem;
-    border: 1.5px solid var(--gray-200);
+    border: 1.5px solid var(--control-border);
     border-radius: var(--radius-lg);
     font-size: 0.9375rem;
     font-family: inherit;
@@ -663,7 +672,7 @@ a {
 .login-form__input:focus {
     outline: 2px solid transparent;
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-light);
+    box-shadow: 0 0 0 3px var(--focus-ring);
     background: var(--surface);
 }
 
@@ -854,7 +863,7 @@ a {
 .comment-form textarea {
     width: 100%;
     padding: 0.75rem 1rem;
-    border: 1.5px solid var(--gray-200);
+    border: 1.5px solid var(--control-border);
     border-radius: var(--radius);
     font-family: inherit;
     font-size: 0.9375rem;
@@ -865,7 +874,7 @@ a {
 .comment-form textarea:focus {
     outline: 2px solid transparent;
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-light);
+    box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .replying-indicator {
@@ -920,7 +929,7 @@ form input[type="email"],
 form input[type="search"],
 form textarea,
 form select {
-    border: 1.5px solid var(--gray-200);
+    border: 1.5px solid var(--control-border);
     border-radius: var(--radius);
     padding: 0.5rem 0.875rem;
     font-size: 0.875rem;
@@ -938,7 +947,7 @@ form textarea:focus,
 form select:focus {
     outline: 2px solid transparent;
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-light);
+    box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -1422,7 +1431,7 @@ form select:focus {
     color: #fff;
     border-radius: 0.5rem;
     overflow: hidden;
-    background: var(--gray-900);
+    background: #111827;
 }
 
 .lens--hero .lens-layout--overlay {

@@ -788,6 +788,9 @@ struct SiteSheets {
     chain: Vec<String>,
     /// The blog's compiled sheet, outside `/admin`.
     blog: Option<String>,
+    /// The owner's scheme, when that sheet has scheme blocks (its theme has
+    /// palettes): the page then carries the reader's colour scheme control.
+    scheme: Option<&'static str>,
 }
 
 impl SiteSheets {
@@ -835,14 +838,22 @@ fn site_stylesheets(
             Vec::new(),
         ),
     };
-    let blog = scope
-        .filter(|scope| !scope.admin)
-        .map(|scope| blog_sheet_url(map, scope.tenant));
+    let blog_scope = scope.filter(|scope| !scope.admin);
+    let blog = blog_scope.map(|scope| blog_sheet_url(map, scope.tenant));
+    let scheme = blog_scope.and_then(|scope| {
+        let map = read_map(map);
+        let entry = map.blog(scope.tenant);
+        entry
+            .palette
+            .as_ref()
+            .map(|_| entry.settings.scheme.as_str())
+    });
     SiteSheets {
         base: format!("/static/css/base.css?v={version}"),
         theme_css,
         chain,
         blog,
+        scheme,
     }
 }
 
@@ -1675,6 +1686,7 @@ impl ThemeEngine {
             tenant,
             &blog.theme,
             &blog.settings,
+            blog.palette.as_deref(),
             &blog.sheet,
             requested,
         );
@@ -1753,7 +1765,17 @@ impl ThemeEngine {
         let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
         let entry = match map.blogs.get(&tenant) {
             Some(entry) if entry.theme == default => entry.clone(),
-            _ => super::choice::BlogTheme::compiled(default.clone(), self.theme_defaults(&default)),
+            _ => {
+                let schema = self
+                    .loaded(&default)
+                    .map(|info| info.schema.clone())
+                    .unwrap_or_default();
+                super::choice::BlogTheme::compiled(
+                    default.clone(),
+                    self.theme_defaults(&default),
+                    &schema,
+                )
+            }
         };
         map.blogs.insert(tenant, entry);
         self.set_map(map);

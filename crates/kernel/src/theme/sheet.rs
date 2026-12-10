@@ -17,6 +17,7 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use super::compile::{compile, sheet_hash};
+use super::palette::Palette;
 use super::settings::ThemeSettings;
 
 /// `Cache-Control` of the current sheet.
@@ -46,11 +47,11 @@ pub struct SheetRef {
 }
 
 impl SheetRef {
-    /// The sheet of `settings` as this binary compiles it, with no stored
-    /// row behind it.
-    pub fn compiled(settings: &ThemeSettings) -> Self {
+    /// The sheet of `settings` and their `palette` as this binary compiles
+    /// it, with no stored row behind it.
+    pub fn compiled(settings: &ThemeSettings, palette: Option<&Palette>) -> Self {
         Self {
-            sha256: sheet_hash(&compile(settings)),
+            sha256: sheet_hash(&compile(settings, palette)),
             settings_rev: 0,
             needs_store: false,
         }
@@ -156,12 +157,13 @@ pub struct Answer {
 }
 
 /// Answer a request for `requested` on `tenant`'s host, whose pages link
-/// `entry`'s sheet of `theme` compiled from `settings`.
+/// `entry`'s sheet of `theme` compiled from `settings` and `palette`.
 pub fn answer(
     cache: &SheetCache,
     tenant: Uuid,
     theme: &str,
     settings: &Arc<ThemeSettings>,
+    palette: Option<&Palette>,
     entry: &SheetRef,
     requested: &str,
 ) -> Answer {
@@ -169,7 +171,7 @@ pub fn answer(
     let body = match cache.get(tenant, &entry.sha256) {
         Some(body) => body,
         None => {
-            let css = compile(settings);
+            let css = compile(settings, palette);
             let matches = sheet_hash(&css) == entry.sha256;
             let body = Bytes::from(css);
             cache.insert(tenant, body.clone());
@@ -216,8 +218,8 @@ mod tests {
         let cache = SheetCache::default();
         let blog = Uuid::now_v7();
         let s = settings(1.1);
-        let entry = SheetRef::compiled(&s);
-        let a = answer(&cache, blog, "stock", &s, &entry, &entry.sha256);
+        let entry = SheetRef::compiled(&s, None);
+        let a = answer(&cache, blog, "stock", &s, None, &entry, &entry.sha256);
         assert_eq!(a.cache_control, IMMUTABLE);
         assert!(a.store.is_none());
         assert_eq!(
@@ -225,12 +227,12 @@ mod tests {
             entry.sha256
         );
         // Cached now: the same answer.
-        let again = answer(&cache, blog, "stock", &s, &entry, &entry.sha256);
+        let again = answer(&cache, blog, "stock", &s, None, &entry, &entry.sha256);
         assert_eq!(again.cache_control, IMMUTABLE);
         assert_eq!(again.body, a.body);
 
-        let other = SheetRef::compiled(&settings(1.25)).sha256;
-        let b = answer(&cache, blog, "stock", &s, &entry, &other);
+        let other = SheetRef::compiled(&settings(1.25), None).sha256;
+        let b = answer(&cache, blog, "stock", &s, None, &entry, &other);
         assert_eq!(b.cache_control, PRIVATE);
         assert_eq!(b.body, a.body, "the blog's own sheet, whatever was asked");
         assert!(
@@ -250,12 +252,12 @@ mod tests {
             needs_store: true,
         };
         for _ in 0..2 {
-            let a = answer(&cache, blog, "harbour", &s, &stale, &stale.sha256);
+            let a = answer(&cache, blog, "harbour", &s, None, &stale, &stale.sha256);
             assert_eq!(a.cache_control, PRIVATE);
             assert!(a.store.is_none(), "never stores a hash it does not serve");
             assert_eq!(
                 sheet_hash(std::str::from_utf8(&a.body).unwrap()),
-                SheetRef::compiled(&s).sha256
+                SheetRef::compiled(&s, None).sha256
             );
             assert!(!cache.contains(blog, &stale.sha256));
         }
@@ -272,7 +274,7 @@ mod tests {
         let entry = SheetRef {
             needs_store: true,
             settings_rev: 3,
-            ..SheetRef::compiled(&s)
+            ..SheetRef::compiled(&s, None)
         };
         let expected = Recompiled {
             tenant: blog,
@@ -280,25 +282,25 @@ mod tests {
             sha256: entry.sha256.clone(),
             settings_rev: 3,
         };
-        let cold = answer(&cache, blog, "stock", &s, &entry, &entry.sha256);
+        let cold = answer(&cache, blog, "stock", &s, None, &entry, &entry.sha256);
         assert_eq!(cold.cache_control, IMMUTABLE);
         assert_eq!(cold.store.as_ref(), Some(&expected));
         assert!(cache.contains(blog, &entry.sha256));
-        let warm = answer(&cache, blog, "stock", &s, &entry, &entry.sha256);
+        let warm = answer(&cache, blog, "stock", &s, None, &entry, &entry.sha256);
         assert_eq!(warm.cache_control, IMMUTABLE);
         assert_eq!(
             warm.store.as_ref(),
             Some(&expected),
             "a cached sheet repairs too"
         );
-        let other = answer(&cache, blog, "stock", &s, &entry, &"a".repeat(64));
+        let other = answer(&cache, blog, "stock", &s, None, &entry, &"a".repeat(64));
         assert!(other.store.is_none());
         let current = SheetRef {
             needs_store: false,
             ..entry.clone()
         };
         assert!(
-            answer(&cache, blog, "stock", &s, &current, &current.sha256)
+            answer(&cache, blog, "stock", &s, None, &current, &current.sha256)
                 .store
                 .is_none()
         );
@@ -335,16 +337,16 @@ mod tests {
         let a = Uuid::now_v7();
         let b = Uuid::now_v7();
         let before = settings(1.0);
-        let b_entry = SheetRef::compiled(&before);
-        answer(&cache, b, "stock", &before, &b_entry, &b_entry.sha256);
-        let a_entry = SheetRef::compiled(&before);
-        answer(&cache, a, "stock", &before, &a_entry, &a_entry.sha256);
+        let b_entry = SheetRef::compiled(&before, None);
+        answer(&cache, b, "stock", &before, None, &b_entry, &b_entry.sha256);
+        let a_entry = SheetRef::compiled(&before, None);
+        answer(&cache, a, "stock", &before, None, &a_entry, &a_entry.sha256);
         let saved = Arc::new(ThemeSettings {
             line_length: LineLength::Wide,
             ..(*before).clone()
         });
-        let a_saved = SheetRef::compiled(&saved);
-        let answered = answer(&cache, a, "stock", &saved, &a_saved, &a_saved.sha256);
+        let a_saved = SheetRef::compiled(&saved, None);
+        let answered = answer(&cache, a, "stock", &saved, None, &a_saved, &a_saved.sha256);
         assert_eq!(answered.cache_control, IMMUTABLE);
         assert!(cache.contains(b, &b_entry.sha256), "B's entry stays");
         assert!(cache.contains(a, &a_saved.sha256));

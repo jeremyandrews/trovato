@@ -36,8 +36,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::compile::{COMPILER, compile, is_sheet_hash, sheet_hash};
+use super::palette::Palette;
 use super::registry::{ADMIN_THEME_KEY, DEFAULT_THEME_KEY, STOCK, ThemeInfo};
-use super::settings::ThemeSettings;
+use super::settings::{ThemeSchema, ThemeSettings};
 use super::sheet::SheetRef;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 
@@ -65,18 +66,23 @@ pub const CSS_PREFIX: &str = "theme_css.";
 pub struct BlogTheme {
     pub theme: String,
     pub settings: Arc<ThemeSettings>,
+    /// The theme's palette the settings chose; `None` for a theme without
+    /// palettes, whose sheet has no colour.
+    pub palette: Option<Arc<Palette>>,
     /// The per blog sheet its pages link (`/_theme/{sha256}.css`).
     pub sheet: SheetRef,
 }
 
 impl BlogTheme {
-    /// `theme` with `settings`, linking the sheet this binary compiles from
-    /// them, with no stored row behind it.
-    pub fn compiled(theme: String, settings: Arc<ThemeSettings>) -> Self {
+    /// `theme` with `settings` and their palette in `schema`, linking the
+    /// sheet this binary compiles from them, with no stored row behind it.
+    pub fn compiled(theme: String, settings: Arc<ThemeSettings>, schema: &ThemeSchema) -> Self {
+        let palette = schema.palette(&settings).cloned().map(Arc::new);
         Self {
-            sheet: SheetRef::compiled(&settings),
+            sheet: SheetRef::compiled(&settings, palette.as_deref()),
             theme,
             settings,
+            palette,
         }
     }
 }
@@ -86,6 +92,7 @@ impl Default for BlogTheme {
         Self::compiled(
             STOCK.to_string(),
             Arc::new(ThemeSettings::kernel_defaults()),
+            &ThemeSchema::default(),
         )
     }
 }
@@ -252,9 +259,11 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
     );
     let stock = ThemeInfo::stock();
     let info = |name: &str| loaded(themes, name).unwrap_or(&stock);
+    let fallback_schema = &info(&fallback_name).schema;
     let fallback = BlogTheme::compiled(
         fallback_name.clone(),
-        Arc::new(info(&fallback_name).schema.defaults.clone()),
+        Arc::new(fallback_schema.defaults.clone()),
+        fallback_schema,
     );
     let admin = network(ADMIN_THEME_KEY)
         .and_then(Value::as_str)
@@ -305,8 +314,14 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
             };
             let saved = own.settings.get(theme.as_str()).copied();
             let settings = read_settings(tenant, info(&theme), saved);
+            let palette = info(&theme)
+                .schema
+                .palette(&settings)
+                .cloned()
+                .map(Arc::new);
             let sheet = blog_sheet(
                 &settings,
+                palette.as_deref(),
                 saved.is_some(),
                 own.css.get(theme.as_str()).copied(),
             );
@@ -315,6 +330,7 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
                 BlogTheme {
                     theme,
                     settings,
+                    palette,
                     sheet,
                 },
             )
@@ -345,8 +361,13 @@ pub fn stored_sheet(value: &Value) -> Option<(String, u64, i64)> {
 /// on first serve when it does not hold this hash from this compiler and the
 /// blog has saved settings. One compile per blog per map rebuild, a few
 /// microseconds each.
-fn blog_sheet(settings: &ThemeSettings, saved: bool, css: Option<&Value>) -> SheetRef {
-    let compiled = SheetRef::compiled(settings);
+fn blog_sheet(
+    settings: &ThemeSettings,
+    palette: Option<&Palette>,
+    saved: bool,
+    css: Option<&Value>,
+) -> SheetRef {
+    let compiled = SheetRef::compiled(settings, palette);
     let stored = css.and_then(stored_sheet);
     let current = stored.as_ref().is_some_and(|(sha256, compiler, _)| {
         *sha256 == compiled.sha256 && *compiler == u64::from(COMPILER)
@@ -608,7 +629,8 @@ pub async fn write(
                 .unwrap_or_else(ThemeInfo::stock);
             let settings = ThemeSettings::validate(&theme.schema, &value)
                 .map_err(|e| WriteError::Refused(e.message))?;
-            sheet = Some((name, sheet_hash(&compile(&settings))));
+            let css = compile(&settings, theme.schema.palette(&settings));
+            sheet = Some((name, sheet_hash(&css)));
             settings.to_stored()
         }
     };
@@ -874,7 +896,7 @@ mod tests {
         let settings = json!({ "v": 1, "values": { "density": "airy" } });
         let compiled = {
             let (s, _) = ThemeSettings::read(&ThemeInfo::stock().schema, &settings);
-            sheet_hash(&compile(&s))
+            sheet_hash(&compile(&s, None))
         };
         let with_css = |css: Value| {
             build_map(
@@ -928,7 +950,7 @@ mod tests {
         assert_eq!(map.blog(a).sheet.sha256, compiled);
         assert!(map.blog(a).sheet.needs_store);
         // Nothing saved: the defaults' sheet, nothing to store.
-        let defaults = sheet_hash(&compile(&ThemeSettings::kernel_defaults()));
+        let defaults = sheet_hash(&compile(&ThemeSettings::kernel_defaults(), None));
         let map = build_map(&themes, &[row(a, DEFAULT_THEME_KEY, json!("stock"))]);
         assert_eq!(map.blog(a).sheet.sha256, defaults);
         assert!(!map.blog(a).sheet.needs_store);

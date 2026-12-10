@@ -315,6 +315,14 @@ pub struct ThemeSchema {
     pub tokens: super::tokens::ThemeTokens,
 }
 
+impl ThemeSchema {
+    /// The palette `settings` chose; `None` for a theme without palettes.
+    pub fn palette(&self, settings: &ThemeSettings) -> Option<&Palette> {
+        let id = settings.palette.as_deref()?;
+        self.palettes.iter().find(|p| p.id == id)
+    }
+}
+
 impl Default for ThemeSchema {
     /// The stock theme's: no structural options, no palettes, the kernel's
     /// defaults.

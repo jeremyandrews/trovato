@@ -85,7 +85,9 @@ impl Tokens {
         ]
     }
 
-    fn named(&self) -> [(&'static str, Oklch); 15] {
+    /// Every token with its name, as the custom property is named without
+    /// the leading `--`.
+    pub fn named(&self) -> [(&'static str, Oklch); 15] {
         let [page, surface, quote, code, header] = SURFACES;
         [
             (page, self.page),
