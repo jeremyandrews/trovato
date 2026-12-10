@@ -89,7 +89,7 @@ async fn run_on(conn: &mut sqlx::PgConnection, label: &str, sql: String) {
 impl Seed {
     /// Create the item types and the group type (through the services), then
     /// write the data and `ANALYZE`.
-    pub async fn write(app: &'static crate::common::TestApp, shape: Shape) -> Self {
+    pub async fn write(app: &'static super::common::TestApp, shape: Shape) -> Self {
         let sfx = Uuid::now_v7().simple().to_string();
         let sfx = &sfx[sfx.len() - 8..];
         let seed = Seed {
@@ -100,7 +100,7 @@ impl Seed {
         };
         {
             let cleanup = seed.clone();
-            crate::common::defer_cleanup(move || async move {
+            super::common::defer_cleanup(move || async move {
                 cleanup.remove(app).await;
                 assert_eq!(cleanup.leftovers(&app.db).await, 0, "the seed is gone");
             });
@@ -291,7 +291,7 @@ impl Seed {
     /// triggers are off for the one transaction that deletes in bulk (they
     /// would queue a search index row per message), so the memberships go
     /// by their group, which the foreign key cascades.
-    pub async fn remove(&self, app: &crate::common::TestApp) {
+    pub async fn remove(&self, app: &super::common::TestApp) {
         let pool = &app.db;
         let _ = sqlx::query("DROP TABLE IF EXISTS b298d_seed_plan")
             .execute(pool)
@@ -368,7 +368,7 @@ impl Seed {
     /// and the group predicate the service adds.
     pub async fn inbox_sql(
         &self,
-        app: &crate::common::TestApp,
+        app: &super::common::TestApp,
         viewer: &UserContext,
         offset: u64,
         limit: u64,
@@ -391,7 +391,7 @@ impl Seed {
     /// The thread SQL for `conversation`, as `viewer`.
     pub async fn thread_sql(
         &self,
-        app: &crate::common::TestApp,
+        app: &super::common::TestApp,
         viewer: &UserContext,
         conversation: Uuid,
         offset: u64,
@@ -410,7 +410,7 @@ impl Seed {
 
     async fn build(
         &self,
-        app: &crate::common::TestApp,
+        app: &super::common::TestApp,
         viewer: &UserContext,
         json: serde_json::Value,
         item_type: &str,
