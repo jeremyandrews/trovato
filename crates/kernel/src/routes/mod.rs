@@ -88,6 +88,9 @@ pub mod route_metadata;
 pub mod search;
 pub mod sessions;
 pub mod sitemap;
+mod sitemap_index;
+mod sitemap_items;
+mod sitemap_pages;
 pub mod static_files;
 #[cfg(test)]
 mod template_script_tests;
