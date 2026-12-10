@@ -34,7 +34,7 @@ const QUEUE: &str = "doc_ingest";
 const PERM_ADMINISTER: &str = "administer doc ingest";
 /// The admin page.
 const BASE: &str = "/admin/config/content/doc-ingest";
-/// The ajax trigger of the "convert again" button, followed by `:item:field`.
+/// The ajax trigger of the "convert again" button, followed by `:field`; the item is the one the form edits.
 const TRIGGER: &str = "doc_ingest_reconvert";
 /// How many items one "convert existing" request queues.
 const BATCH: usize = 100;
@@ -176,6 +176,7 @@ fn enabled_mappings(item_type: &str) -> Vec<Mapping> {
 /// The recorded state of one item's source field.
 struct Status {
     file_id: String,
+    target: String,
     status: String,
     words: Option<i64>,
     warnings: i64,
@@ -184,13 +185,14 @@ struct Status {
 
 fn status_of(item_id: &str, source: &str) -> Option<Status> {
     let found = rows(
-        "SELECT file_id::text AS file_id, status, words, warnings, reason \
+        "SELECT file_id::text AS file_id, COALESCE(target_field, '') AS target_field, status, words, warnings, reason \
          FROM doc_ingest_status WHERE item_id = $1::uuid AND source_field = $2",
         &[json!(item_id), json!(source)],
     );
     let row = found.first()?;
     Some(Status {
         file_id: text(row, "file_id").to_string(),
+        target: text(row, "target_field").to_string(),
         status: text(row, "status").to_string(),
         words: row.get("words").and_then(Value::as_i64),
         warnings: row.get("warnings").and_then(Value::as_i64).unwrap_or(0),
@@ -198,15 +200,24 @@ fn status_of(item_id: &str, source: &str) -> Option<Status> {
     })
 }
 
+/// Drop the `queued` row of this very file, leaving a newer one alone.
+fn forget_queued(item_id: &str, source: &str, file_id: &str) {
+    let _ = host::execute_raw(
+        "DELETE FROM doc_ingest_status WHERE item_id = $1::uuid AND source_field = $2 \
+         AND file_id = $3::uuid AND status = 'queued'",
+        &[json!(item_id), json!(source), json!(file_id)],
+    );
+}
+
 /// Record that `file_id` is waiting to be converted and queue the job. Returns
 /// whether the job was queued; a refused queue leaves no `queued` row behind.
 fn enqueue(item_id: &str, source: &str, target: &str, file_id: &str) -> bool {
     let recorded = host::execute_raw(
-        "INSERT INTO doc_ingest_status (item_id, source_field, file_id, status, words, warnings, reason, changed) \
-         VALUES ($1::uuid, $2, $3::uuid, 'queued', NULL, 0, NULL, EXTRACT(EPOCH FROM NOW())::bigint) \
-         ON CONFLICT (item_id, source_field) DO UPDATE SET file_id = EXCLUDED.file_id, \
+        "INSERT INTO doc_ingest_status (item_id, source_field, file_id, target_field, status, words, warnings, reason, changed) \
+         VALUES ($1::uuid, $2, $3::uuid, $4, 'queued', NULL, 0, NULL, EXTRACT(EPOCH FROM NOW())::bigint) \
+         ON CONFLICT (item_id, source_field) DO UPDATE SET file_id = EXCLUDED.file_id, target_field = EXCLUDED.target_field, \
          status = 'queued', words = NULL, warnings = 0, reason = NULL, changed = EXCLUDED.changed",
-        &[json!(item_id), json!(source), json!(file_id)],
+        &[json!(item_id), json!(source), json!(file_id), json!(target)],
     );
     if let Err(code) = recorded {
         host::log(
@@ -228,7 +239,7 @@ fn enqueue(item_id: &str, source: &str, target: &str, file_id: &str) -> bool {
             PLUGIN_NAME,
             &format!("queue refused the job: {code}"),
         );
-        forget(item_id, source);
+        forget_queued(item_id, source, file_id);
         return false;
     }
     true
@@ -252,7 +263,7 @@ fn on_save(item: &Item) {
                 // The file the status row already names is not a change: the
                 // worker's own write to the target field lands here too.
                 let known = status_of(&item_id, &mapping.source);
-                if known.is_none_or(|s| s.file_id != file_id) {
+                if known.is_none_or(|s| s.file_id != file_id || s.target != mapping.target) {
                     enqueue(&item_id, &mapping.source, &mapping.target, &file_id);
                 }
             }
@@ -305,18 +316,26 @@ fn permanent_reason(code: i32) -> Option<&'static str> {
     }
 }
 
-fn record_failed(item_id: &str, source: &str, file_id: &str, reason: &str) {
-    let _ = host::execute_raw(
+fn record_failed(item_id: &str, source: &str, file_id: &str, reason: &str) -> Result<(), String> {
+    host::execute_raw(
         "UPDATE doc_ingest_status SET status = 'failed', reason = $4, words = NULL, \
          changed = EXTRACT(EPOCH FROM NOW())::bigint \
          WHERE item_id = $1::uuid AND source_field = $2 AND file_id = $3::uuid",
         &[json!(item_id), json!(source), json!(file_id), json!(reason)],
-    );
+    )
+    .map(|_| ())
+    .map_err(|code| format!("recording the failure failed: {code}, will retry"))
 }
 
-fn record_converted(item_id: &str, source: &str, file_id: &str, words: i64, warnings: i64) {
+fn record_converted(
+    item_id: &str,
+    source: &str,
+    file_id: &str,
+    words: i64,
+    warnings: i64,
+) -> Result<(), String> {
     // Only the row of this very file: a newer upload has its own row now.
-    let _ = host::execute_raw(
+    host::execute_raw(
         "UPDATE doc_ingest_status SET status = 'converted', words = $4, warnings = $5, \
          reason = NULL, changed = EXTRACT(EPOCH FROM NOW())::bigint \
          WHERE item_id = $1::uuid AND source_field = $2 AND file_id = $3::uuid",
@@ -327,7 +346,9 @@ fn record_converted(item_id: &str, source: &str, file_id: &str, words: i64, warn
             json!(words),
             json!(warnings),
         ],
-    );
+    )
+    .map(|_| ())
+    .map_err(|code| format!("recording the result failed: {code}, will retry"))
 }
 
 /// Does the item still hold `file_id` in `source`? `Ok(None)` when the item is
@@ -376,13 +397,21 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
         .iter()
         .any(|m| m.source == source && m.target == target);
     if !still_mapped {
-        forget(&item_id, &source);
+        // Another target may have been queued for this source meanwhile; its
+        // status row is not this job's to remove.
+        let remapped = enabled_mappings_checked(&item.item_type)?
+            .iter()
+            .any(|m| m.source == source);
+        if !remapped {
+            forget(&item_id, &source);
+        }
         return skipped("mapping gone");
     }
     // A job delivered twice, or after the work was done: converting again would
     // save the document's images again for the same Markdown. The button and a
     // new upload record `queued` first, so they are never mistaken for this.
-    if status_of(&item_id, &source).is_some_and(|s| s.status == "converted" && s.file_id == file_id)
+    if status_of(&item_id, &source)
+        .is_some_and(|s| s.status == "converted" && s.file_id == file_id && s.target == target)
     {
         return skipped("already converted");
     }
@@ -392,7 +421,7 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
         Err(code) => {
             return match permanent_reason(code) {
                 Some(reason) => {
-                    record_failed(&item_id, &source, &file_id, reason);
+                    record_failed(&item_id, &source, &file_id, reason)?;
                     Ok(json!({ "status": "failed", "reason": reason }))
                 }
                 None => Err(format!(
@@ -437,13 +466,13 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
             Ok(_) => {}
             Err(code) if code == trovato_sdk::host_errors::ERR_ITEM_INVALID_FIELDS => {
                 let reason = "The target field could not take the converted text.";
-                record_failed(&item_id, &source, &file_id, reason);
+                record_failed(&item_id, &source, &file_id, reason)?;
                 return Ok(json!({ "status": "failed", "reason": reason }));
             }
             Err(code) => return Err(format!("writing the item failed: {code}, will retry")),
         }
     }
-    record_converted(&item_id, &source, &file_id, words, warnings);
+    record_converted(&item_id, &source, &file_id, words, warnings)?;
     Ok(json!({ "status": "converted", "words": words }))
 }
 
@@ -559,7 +588,13 @@ pub fn tap_form_ajax(input: Value) -> Value {
     let Some(file_id) = first_file_id(item.fields.get(source)) else {
         return json!({});
     };
-    enqueue(&item_id, source, &mapping.target, &file_id);
+    // A job already waiting for this file is not doubled.
+    let waiting = status_of(&item_id, source).is_some_and(|s| {
+        s.status == "queued" && s.file_id == file_id && s.target == mapping.target
+    });
+    if !waiting {
+        enqueue(&item_id, source, &mapping.target, &file_id);
+    }
     let status = status_of(&item_id, source);
     let block = status_block(source, status.as_ref());
     json!({ "commands": [{
@@ -800,10 +835,14 @@ fn remove_mapping(request: &ApiRequest) -> ApiResponse {
     let Some(id) = parse_id(request) else {
         return ApiResponse::error(404, "no such mapping");
     };
-    let _ = host::execute_raw(
+    match host::execute_raw(
         "DELETE FROM doc_ingest_mapping WHERE id = $1::uuid",
         &[json!(id)],
-    );
+    ) {
+        Ok(0) => return ApiResponse::error(404, "no such mapping"),
+        Ok(_) => {}
+        Err(_) => return ApiResponse::error(500, "could not remove the mapping"),
+    }
     back(StatusMessage::status(
         "The mapping was removed. Converted text stays where it is.",
     ))
@@ -813,17 +852,21 @@ fn toggle_mapping(request: &ApiRequest) -> ApiResponse {
     let Some(id) = parse_id(request) else {
         return ApiResponse::error(404, "no such mapping");
     };
-    let _ = host::execute_raw(
+    match host::execute_raw(
         "UPDATE doc_ingest_mapping SET enabled = NOT enabled WHERE id = $1::uuid",
         &[json!(id)],
-    );
+    ) {
+        Ok(0) => return ApiResponse::error(404, "no such mapping"),
+        Ok(_) => {}
+        Err(_) => return ApiResponse::error(500, "could not update the mapping"),
+    }
     back(StatusMessage::status("The mapping was updated."))
 }
 
 /// The items of a mapping's type that hold a document not yet converted. An
-/// item already queued or failed for the same file is left out, so repeating
-/// the action works through the rest instead of queueing the same ones again;
-/// the item form's own button converts a failed one again.
+/// item already queued, or converted into this target, for the same file is
+/// left out, so repeating the action works through the rest; a failed one is
+/// tried again once whatever made it fail has been put right.
 macro_rules! pending_from {
     () => {
         concat!(
@@ -833,7 +876,7 @@ macro_rules! pending_from {
             "LEFT JOIN doc_ingest_status s ON s.item_id = held.id AND s.source_field = $2 ",
             "WHERE held.file_text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' ",
             "AND (s.item_id IS NULL OR s.file_id::text <> lower(held.file_text) ",
-            "OR s.status NOT IN ('converted', 'queued', 'failed'))"
+            "OR s.target_field IS DISTINCT FROM $3 OR s.status = 'failed')"
         )
     };
 }
@@ -867,9 +910,9 @@ fn convert_existing(request: &ApiRequest) -> ApiResponse {
         concat!(
             "SELECT held.id::text AS id, held.file_text AS file_text ",
             pending_from!(),
-            " ORDER BY held.id LIMIT $3"
+            " ORDER BY held.id LIMIT $4"
         ),
-        &[json!(item_type), json!(source), json!(BATCH)],
+        &[json!(item_type), json!(source), json!(target), json!(BATCH)],
     );
     let mut queued = 0usize;
     let mut skipped = 0usize;
@@ -890,7 +933,7 @@ fn convert_existing(request: &ApiRequest) -> ApiResponse {
     }
     let remaining = rows(
         concat!("SELECT count(*)::bigint AS n ", pending_from!()),
-        &[json!(item_type), json!(source)],
+        &[json!(item_type), json!(source), json!(target)],
     )
     .first()
     .and_then(|row| row.get("n").and_then(Value::as_i64))

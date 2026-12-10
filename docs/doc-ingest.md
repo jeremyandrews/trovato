@@ -64,9 +64,10 @@ anyone who can edit the item.
 **Convert existing** on a mapping queues a job for every item of the type
 whose source field holds a file that is not converted yet, 100 items per
 request. Press it again until it says nothing more is waiting. Items already
-queued, and items whose conversion failed for the same file, are left out so
-that repeating the action works through the rest. Use the item form's button
-to convert a failed one again, once the cause is fixed.
+queued, or already converted into the mapping's current target, are left out so
+that repeating the action works through the rest. A failed one is tried again,
+so run it once the cause is fixed. Pointing a mapping at another field and
+running it converts every file into the new field.
 
 ## Notes for site builders
 

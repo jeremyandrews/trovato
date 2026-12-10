@@ -839,7 +839,7 @@ fn a_pdf_with_no_text_layer_is_recorded_as_failed_and_not_retried() {
 }
 
 #[test]
-fn a_transient_failure_traps_so_the_queue_retries() {
+fn a_host_failure_traps_so_the_queue_retries() {
     run_test(async {
         serial().await;
         let env = Env::new(true).await;
@@ -1120,6 +1120,70 @@ fn convert_existing_queues_a_batch_and_skips_what_is_converted() {
         )
         .await;
         assert!(env.jobs().await.is_empty(), "a converted item was queued");
+
+        env.finish().await;
+    });
+}
+
+#[test]
+fn convert_existing_follows_a_new_target_and_retries_a_failed_file() {
+    run_test(async {
+        serial().await;
+        let env = Env::new(true).await;
+        let app = env.app;
+        let good = env
+            .upload("g.docx", DOCX_MIME, &docx_of(&["retargetword"]))
+            .await;
+        let scan = env
+            .upload("s.pdf", PDF_MIME, &doc_fixtures::pdf_without_text())
+            .await;
+        let item = env.create(1, Some(good)).await;
+        let scanned = env.create(1, Some(scan)).await;
+        env.drain().await;
+        assert_eq!(env.status(item).await.unwrap().1, "converted");
+        assert_eq!(env.status(scanned).await.unwrap().1, "failed");
+
+        // The mapping now feeds another field.
+        sqlx::query(
+            "UPDATE doc_ingest_mapping SET target_field = 'field_note' WHERE item_type = $1",
+        )
+        .bind(&env.item_type)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM doc_ingest_mapping WHERE item_type = $1")
+            .bind(&env.item_type)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let path = format!("{BASE}/{id}/convert");
+        let (_, html) = env.get(BASE).await;
+        let token = token_for(&html, &path);
+        let (status, out) = post_form(
+            app,
+            &env.cookies,
+            &path,
+            format!("_token={}", urlencoding::encode(&token)),
+        )
+        .await;
+        assert!(status.is_redirection(), "{status} {out}");
+        // The converted file goes to the new field, and the failed one is tried again.
+        assert_eq!(env.jobs().await.len(), 2);
+        env.drain().await;
+        let fields: Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(item)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert!(
+            fields["field_note"]["value"]
+                .as_str()
+                .unwrap_or("")
+                .contains("retargetword"),
+            "{fields}"
+        );
+        assert_eq!(env.status(item).await.unwrap().1, "converted");
+        assert_eq!(env.status(scanned).await.unwrap().1, "failed");
 
         env.finish().await;
     });
