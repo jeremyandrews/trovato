@@ -1,3 +1,4 @@
+-- trovato:contract 0.106.0: nothing wrote webhook_delivery before this release, so no earlier code depends on its column types, defaults, foreign key or index
 -- Delivery outcome columns, and a delivery table the plugin can write.
 -- Forward-only migration; no rollback.
 --
