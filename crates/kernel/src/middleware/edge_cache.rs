@@ -180,6 +180,53 @@ pub(crate) struct DecisionInput {
     pub handler_set_cache_control: bool,
 }
 
+impl DecisionInput {
+    /// The part of the shareability rule decidable from the request alone.
+    pub(crate) fn request_part(&self) -> bool {
+        request_may_be_shared(
+            self.method_is_get_or_head,
+            self.has_session_cookie,
+            self.has_authorization,
+        )
+    }
+
+    /// The part decidable from the finished response.
+    pub(crate) fn response_part(&self) -> bool {
+        self.status_is_200 && self.is_html && !self.sets_cookie && self.language_publicly_cacheable
+    }
+
+    /// The one shareability rule: both parts. The edge headers and the page
+    /// cache (`cache::page`) both ask this and nothing else.
+    pub(crate) fn could_be_shared(&self) -> bool {
+        self.request_part() && self.response_part()
+    }
+
+    /// What the page cache may store: shareable, and no handler took the
+    /// caching decision itself.
+    pub(crate) fn page_cacheable(&self) -> bool {
+        self.could_be_shared() && !self.handler_set_cache_control
+    }
+}
+
+/// The request half of the shareability rule: a `GET` or `HEAD` carrying
+/// neither the session cookie nor `Authorization`.
+pub(crate) fn request_may_be_shared(
+    method_is_get_or_head: bool,
+    has_session_cookie: bool,
+    has_authorization: bool,
+) -> bool {
+    method_is_get_or_head && !has_session_cookie && !has_authorization
+}
+
+/// Read the request half of the rule's inputs from a request.
+pub(crate) fn request_facts(request: &Request<Body>) -> (bool, bool, bool) {
+    (
+        matches!(*request.method(), Method::GET | Method::HEAD),
+        request_has_cookie(request.headers(), SESSION_COOKIE_NAME),
+        request.headers().contains_key(header::AUTHORIZATION),
+    )
+}
+
 /// The pure decision core (see module docs): fails closed. Anything not
 /// proven anonymous, cookie-free, `GET`/`HEAD`, 200, HTML and
 /// language-fixed-by-the-URL is never [`Decision::Public`].
@@ -188,15 +235,7 @@ pub(crate) fn decide(input: &DecisionInput) -> Decision {
         return Decision::LeaveAlone;
     }
 
-    let could_be_shared = input.method_is_get_or_head
-        && input.status_is_200
-        && input.is_html
-        && !input.has_session_cookie
-        && !input.has_authorization
-        && !input.sets_cookie
-        && input.language_publicly_cacheable;
-
-    if input.s_maxage > 0 && could_be_shared {
+    if input.s_maxage > 0 && input.could_be_shared() {
         return Decision::Public;
     }
 
@@ -320,9 +359,7 @@ pub async fn set_cache_headers(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let method_is_get_or_head = matches!(*request.method(), Method::GET | Method::HEAD);
-    let has_session_cookie = request_has_cookie(request.headers(), SESSION_COOKIE_NAME);
-    let has_authorization = request.headers().contains_key(header::AUTHORIZATION);
+    let (method_is_get_or_head, has_session_cookie, has_authorization) = request_facts(&request);
 
     let collected: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let mut response = crate::edge_cache::tags::scope(collected.clone(), next.run(request)).await;
@@ -360,10 +397,17 @@ pub async fn set_cache_headers(
         .extensions()
         .get::<ResolvedLanguageSource>()
         .map(|s| s.0);
-    let language_publicly_cacheable = matches!(language_source, Some(LanguageSource::UrlPrefix))
+    // A page cache hit skipped language negotiation, but it was stored only
+    // after passing this same test.
+    let page_cache_hit = response
+        .extensions()
+        .get::<crate::middleware::page_cache::PageCacheHit>()
+        .is_some();
+    let language_publicly_cacheable = page_cache_hit
+        || matches!(language_source, Some(LanguageSource::UrlPrefix))
         || (matches!(language_source, Some(LanguageSource::Default)) && single_language_site);
 
-    let decision = decide(&DecisionInput {
+    let input = DecisionInput {
         s_maxage: settings.s_maxage,
         method_is_get_or_head,
         status_is_200,
@@ -373,7 +417,16 @@ pub async fn set_cache_headers(
         sets_cookie,
         language_publicly_cacheable,
         handler_set_cache_control,
-    });
+    };
+    let decision = decide(&input);
+
+    Box::pin(crate::middleware::page_cache::store_after_render(
+        &state,
+        &mut response,
+        &input,
+        &collected,
+    ))
+    .await;
 
     match decision {
         Decision::LeaveAlone | Decision::Nothing => {}
@@ -440,6 +493,27 @@ mod tests {
         // route's own decision always wins.
         input.has_session_cookie = true;
         assert_eq!(decide(&input), Decision::LeaveAlone);
+    }
+
+    #[test]
+    fn the_page_cache_never_stores_a_response_whose_handler_set_cache_control() {
+        let mut input = base();
+        assert!(input.page_cacheable());
+        input.handler_set_cache_control = true;
+        assert!(input.could_be_shared());
+        assert!(!input.page_cacheable());
+    }
+
+    #[test]
+    fn the_one_rule_is_the_request_half_and_the_response_half() {
+        let mut input = base();
+        input.has_session_cookie = true;
+        assert!(!input.request_part() && input.response_part());
+        assert!(!input.could_be_shared());
+        let mut input = base();
+        input.sets_cookie = true;
+        assert!(input.request_part() && !input.response_part());
+        assert!(!input.could_be_shared());
     }
 
     #[test]
