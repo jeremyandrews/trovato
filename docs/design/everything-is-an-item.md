@@ -1319,6 +1319,18 @@ every kind is an item.
    an update that leaves an invalid legacy value alone saves; a unit test of
    each code's message.
    Depends on: nothing.
+   Shipped in two pull requests. The first (BG11p1, #578) has the
+   constraints, `required` judged on every path, `check_item` with the
+   locked recheck on every update branch (Live, forward draft, stage), and
+   the codes in the form, the JSON API, MCP and plugin `save-item`. Left for
+   the second: the plugin half (the host writing the field error list as JSON
+   into the `save-item` output buffer, SDK `save_item_checked` and
+   `SaveError`, the SDK builder functions such as
+   `FieldDefinition::min_length`, and the test plugin reading the list) and
+   the form half (the submission builder and the JSON shape check stop
+   judging `required`, and the HTML `maxlength`, `min`, `max`, `pattern` and
+   `required` attributes printed from the constraints). MCP stores every
+   write as a proposal, so its refusal reaches the person who applies it.
 
 2. **Rules across fields (BG11c).**
    Scope: `item_type.settings.rules` with `at_least_one`, `compare` and

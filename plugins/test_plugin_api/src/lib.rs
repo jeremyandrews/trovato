@@ -414,7 +414,13 @@ fn upload_attachment(request: &ApiRequest) -> ApiResponse {
     match host::save_item(&serde_json::json!({
         "type": "conference",
         "title": title,
-        "fields": { "field_logo": upload.id },
+        // The conference type marks its dates required, and every write
+        // path judges that.
+        "fields": {
+            "field_logo": upload.id,
+            "field_start_date": "2026-05-01",
+            "field_end_date": "2026-05-02",
+        },
     })) {
         Ok(Some(item)) => ApiResponse::json(&serde_json::json!({
             "item_id": item.id,

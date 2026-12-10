@@ -198,7 +198,7 @@ async fn item_referencing(app: &TestApp, title: &str, status: i16, uri: &str) ->
                 status: Some(status),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({ "field_city": { "value": uri } })),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02", "field_city": { "value": uri } })),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("BG16 S3 serving test".to_string()),

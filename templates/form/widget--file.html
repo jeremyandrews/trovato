@@ -11,11 +11,11 @@
     {% set max_text = element.attributes['data-max-size-text'] | default(value='') %}
     <div class="file-upload-widget" data-field="{{ name }}"{% if max_bytes %} data-max-size="{{ max_bytes }}" data-max-size-by-mime="{{ element.attributes['data-max-size-by-mime'] | default(value='{}') }}"{% endif %}>
         <input type="hidden" id="{{ name }}" name="{{ name }}" value="{{ file_val }}"{% if element.disabled %} disabled{% endif %}>
-        <div class="file-upload-widget__preview"{% if not file_val %} style="display:none"{% endif %}>
+        <div class="file-upload-widget__preview"{% if not file_val %} hidden{% endif %}>
             {% if file_val %}<span class="file-upload-widget__filename">{{ t(s="File attached") }}</span>{% endif %}
             <button type="button" class="button button--small file-upload-widget__remove">{{ t(s="Remove") }}</button>
         </div>
-        <div class="file-upload-widget__input"{% if file_val %} style="display:none"{% endif %}>
+        <div class="file-upload-widget__input"{% if file_val %} hidden{% endif %}>
             <input type="file" {% if in_admin %}id="{{ name }}-file" {% if not element.title %}aria-label="{{ t(s='Choose a file') }}" {% endif %}{% endif %}class="file-upload-widget__file" accept="image/*,application/pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.zip,.gz">
             <button type="button" class="button button--small media-picker-browse" data-target="{{ name }}">{{ t(s="Browse media") }}</button>
             <span class="file-upload-widget__status"></span>

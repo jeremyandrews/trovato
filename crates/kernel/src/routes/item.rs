@@ -316,8 +316,9 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>() {
         return page_builder_invalid(invalid);
     }
-    // A value the field value check refused (cardinality, a tag outside the
-    // field's category) is the client's to fix: 422, naming each one.
+    // A value the one field check refused (a constraint, cardinality, a tag
+    // outside the field's category) is the client's to fix: 422, naming each
+    // one with its own code.
     if let Some(invalid) = e.downcast_ref::<crate::content::InvalidFieldValues>() {
         return AppError::validation(
             invalid
@@ -326,7 +327,7 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
                 .map(|v| {
                     AppError::field_error(
                         v.path.clone().unwrap_or_else(|| v.field.clone()),
-                        "invalid_value",
+                        v.code,
                         v.message.clone(),
                     )
                 })

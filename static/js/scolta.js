@@ -367,9 +367,9 @@
         <span class="scolta-ai-dots"><span>.</span><span>.</span><span>.</span></span>
       </div>
       <div class="scolta-ai-summary-text">
-        <div class="scolta-ai-shimmer" style="width:95%"></div>
-        <div class="scolta-ai-shimmer" style="width:88%"></div>
-        <div class="scolta-ai-shimmer" style="width:72%"></div>
+        <div class="scolta-ai-shimmer"></div>
+        <div class="scolta-ai-shimmer"></div>
+        <div class="scolta-ai-shimmer"></div>
       </div>`;
 
     const topN = results.slice(0, CONFIG.AI_SUMMARY_TOP_N);
@@ -408,7 +408,7 @@
             <span>${escapeHtml(tr('AI Overview'))}</span>
           </div>
           <div class="scolta-ai-summary-text">${formatted}</div>
-          <div id="scolta-followup-thread" class="scolta-ai-followup-thread" style="display:none;"></div>
+          <div id="scolta-followup-thread" class="scolta-ai-followup-thread" hidden></div>
           ${CONFIG.AI_MAX_FOLLOWUPS > 0 ? `<div class="scolta-ai-followup-input" id="scolta-followup-input">
             <input type="text" id="scolta-followup-field" placeholder="${escapeHtml(tr('Ask a follow-up question...'))}"
                    data-scolta-followup-input>
@@ -630,7 +630,7 @@
       followUpCount = CONFIG.AI_MAX_FOLLOWUPS;
       const inputEl = document.getElementById("scolta-followup-input");
       if (inputEl) {
-        inputEl.innerHTML = '<span class="scolta-ai-followup-counter" style="width:100%;text-align:center;">' + escapeHtml(tr('Follow-up limit reached. Start a new search to ask more questions.')) + '</span>';
+        inputEl.innerHTML = '<span class="scolta-ai-followup-counter scolta-ai-followup-counter--full">' + escapeHtml(tr('Follow-up limit reached. Start a new search to ask more questions.')) + '</span>';
       }
     }
   }
@@ -735,7 +735,7 @@
       return;
     }
     container.style.display = "flex";
-    container.innerHTML = '<span style="font-size:0.8rem;color:#666;margin-right:0.2rem;">' + escapeHtml(tr('Also try:')) + '</span>' +
+    container.innerHTML = '<span class="scolta-expanded-terms__label">' + escapeHtml(tr('Also try:')) + '</span>' +
       filtered
         .map(t => `<span class="scolta-expanded-term" data-scolta-search-term="${escapeHtml(t)}">${escapeHtml(t)}</span>`)
         .join("");
@@ -1462,26 +1462,26 @@
           <input type="text" id="scolta-query" placeholder="${escapeHtml(tr('Search...'))}"
                  autofocus autocomplete="off">
           <button class="scolta-search-clear" id="scolta-search-clear"
-                  style="display:none;" aria-label="${escapeHtml(tr('Clear search'))}">&times;</button>
+                  hidden aria-label="${escapeHtml(tr('Clear search'))}">&times;</button>
         </div>
         <button class="scolta-search-btn" id="scolta-search-btn">${escapeHtml(tr('Search'))}</button>
       </div>
 
-      <div id="scolta-expanded-terms" class="scolta-expanded-terms" style="display:none;"></div>
+      <div id="scolta-expanded-terms" class="scolta-expanded-terms" hidden></div>
 
-      <div class="scolta-layout" id="scolta-layout" style="display:none;">
+      <div class="scolta-layout" id="scolta-layout" hidden>
         <aside class="scolta-filters" id="scolta-filters"></aside>
         <div>
-          <div id="scolta-ai-summary" style="display:none;"></div>
+          <div id="scolta-ai-summary" class="scolta-ai-summary" hidden></div>
           <div class="scolta-results-header" id="scolta-results-header"></div>
           <div id="scolta-results"></div>
-          <button class="scolta-load-more" id="scolta-load-more" style="display:none;">${escapeHtml(tr('Show more results'))}</button>
+          <button class="scolta-load-more" id="scolta-load-more" hidden>${escapeHtml(tr('Show more results'))}</button>
         </div>
       </div>
 
-      <div class="scolta-no-results" id="scolta-no-results" style="display:none;">
-        <p style="font-size:1.2rem;">${escapeHtml(tr('No results found.'))}</p>
-        <p style="margin-top:0.5rem;">${escapeHtml(tr('Try different keywords or clear your site filters.'))}</p>
+      <div class="scolta-no-results" id="scolta-no-results" hidden>
+        <p class="scolta-no-results__title">${escapeHtml(tr('No results found.'))}</p>
+        <p class="scolta-no-results__hint">${escapeHtml(tr('Try different keywords or clear your site filters.'))}</p>
       </div>
     `;
 

@@ -52,7 +52,7 @@ async fn publish_fields(title: &str, fields: serde_json::Value) {
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(fields),
+                fields: Some(common::with_conference_dates(fields)),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("b123 snippet test".to_string()),
