@@ -3896,7 +3896,18 @@ mod tests {
             "{html}"
         );
         let tree = thread_tree(&html);
-        let parents = [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(0), None];
+        let parents = [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(0),
+            None,
+        ];
         assert_eq!(tree.len(), depths.len(), "{html}");
         for (n, (id, parent, lists, article)) in tree.iter().enumerate() {
             let depth = depths[n];
@@ -3906,7 +3917,11 @@ mod tests {
                 parents[n].map(|p| format!("c{p}")).as_deref(),
                 "the parent of c{n}"
             );
-            assert_eq!(*lists, usize::try_from(depth).unwrap() + 1, "c{n}'s list level");
+            assert_eq!(
+                *lists,
+                usize::try_from(depth).unwrap() + 1,
+                "c{n}'s list level"
+            );
             assert!(
                 article.contains(&format!("comment--depth-{depth}")),
                 "c{n} keeps its depth class: {article}"
@@ -3915,7 +3930,9 @@ mod tests {
             let level = (3 + depth).min(6);
             assert_eq!(article.matches("<h").count(), 1, "one heading: {article}");
             let open = format!("<h{level} class=\"comment__heading\">");
-            let start = article.find(&open).unwrap_or_else(|| panic!("{open} in {article}"));
+            let start = article
+                .find(&open)
+                .unwrap_or_else(|| panic!("{open} in {article}"));
             let heading = &article[start..article.find(&format!("</h{level}>")).unwrap()];
             assert!(heading.contains(AUTHORS[n]), "the author: {heading}");
             assert!(heading.contains("<time"), "the time: {heading}");
@@ -3934,7 +3951,9 @@ mod tests {
             let answers = parents[n].map(|p| format!("In reply to {}", AUTHORS[p]));
             match answers {
                 Some(text) if depth >= 4 => {
-                    let said = article.find(&text).unwrap_or_else(|| panic!("{text}: {article}"));
+                    let said = article
+                        .find(&text)
+                        .unwrap_or_else(|| panic!("{text}: {article}"));
                     let body = article.find("comment__body").unwrap();
                     assert!(said < body, "above the body: {article}");
                 }
@@ -3964,7 +3983,9 @@ mod tests {
                 .render("elements/comment-single.html", &ctx)
                 .expect("one comment renders");
             let open = format!("<{expected} class=\"comment__heading\">");
-            let start = html.find(&open).unwrap_or_else(|| panic!("{open} in {html}"));
+            let start = html
+                .find(&open)
+                .unwrap_or_else(|| panic!("{open} in {html}"));
             let heading = &html[start..html.find(&format!("</{expected}>")).unwrap()];
             for part in ["Ada", "<time", "The roof is on"] {
                 assert!(heading.contains(part), "{part} in {heading}");

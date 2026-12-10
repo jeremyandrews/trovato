@@ -143,8 +143,14 @@ fn the_demo_writes_five_blogs_once() {
             .await
             .unwrap()
         };
-        assert!(bodies(r#"<code class="language-diff">"#).await > 0, "a diff");
-        assert!(bodies("(?s)<blockquote>.*<blockquote>.*<blockquote>").await > 0, "mail three deep");
+        assert!(
+            bodies(r#"<code class="language-diff">"#).await > 0,
+            "a diff"
+        );
+        assert!(
+            bodies("(?s)<blockquote>.*<blockquote>.*<blockquote>").await > 0,
+            "mail three deep"
+        );
 
         let photos = blog(pool, "photos.demo.test").await;
         assert_eq!((photos.posts, photos.with_image), (24, 24), "{photos:?}");

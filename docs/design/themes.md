@@ -1927,3 +1927,65 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
 - **Not built here:** images marked as diagrams in dark mode (a block
   editor class and its light backing), a follow up; web fonts (part (e));
   the `Theme accessibility` job (part (f)).
+
+## Part (f), first third: what this run built
+
+**Facts rechecked on `origin/main` at `38fd364c` (2026-12-10).** Two differ
+from the task statement. `comment-reply.js` does not insert the reply form
+under a comment: it points the page's one form at the comment (`parent_id`)
+and focuses its body. `comment-post.js` does not insert a posted comment: it
+goes to `/comment/{id}?comment=posted`, which redirects to the comment on its
+page of the thread. Both find their markup by class (`.comment__reply-link`,
+`data-parent-id`), which the nested thread keeps, so neither changed; a new
+`static/js/test/comment-reply.test.js` pins what the reply links do. The
+kernel stores no image width or height for a file, and no user avatar.
+
+- **Nested threads.** `elements/comments.html` renders `<ol
+  class="comments__list" role="list">`, each comment in an `<li
+  class="comments__item">` and each reply in an `<ol class="comments__replies"
+  role="list">` inside its parent's `<li>` (`role="list"` because Safari drops
+  list semantics under `list-style: none`). The thread stays a flat list in
+  thread order in the context, as a site's own `comments.html` reads it;
+  `routes::comment::thread_places` gives each comment `replies_follow` (its
+  `<li>` stays open around its replies) and `lists_closed` (how many reply
+  lists end after it), working from a stack of open depths, so a page of a
+  paged thread that starts inside a thread opens its list there.
+- **One heading per comment,** `h(3 + depth)` capped at `h6`, holding the
+  author, the time and the subject (a `span.comment__subject`, no longer an
+  `h3`). The Reply link is named "Reply to <name>" (`aria-label`, through
+  `t()`). A comment with no link for the viewer has no empty link list.
+  `elements/comment-single.html` (the comment pages) has the same heading at
+  `shown_heading`: 2 for the comment a page is about, 3 for a preview.
+- **"In reply to <name>"** is in the markup from depth 4 (`in_reply_to`, the
+  parent's author, looked up through the same cached user lookup as the
+  authors and only for those comments), above the body, hidden by `base.css`
+  except below 30rem, where the indent now stops at depth 3 (6rem), and on
+  `comment--deep` (depth 7 on). Wide screens indent as part (a) drew them.
+- **`base.css`** also gained `pre { max-width: 100%; overflow-x: auto; }`:
+  stock had no rule for code blocks, so the kernel news post scrolled the page
+  sideways at 320 pixels.
+- **The demo seed,** `trovato generate --demo themes`
+  (`crates/kernel/src/generate/demo.rs`), reads `assets/demo/themes.toml` and
+  the 40 CC0 photos beside it (`assets/demo/SOURCES.md`). It shares
+  `generate`'s rule (`already_generated`): the same marker in `site_config`
+  makes a second run a no op, and any other non empty database is refused.
+  Accounts, files, posts and comments take ids from their names in the file
+  (SHA-256), dates are written there; the five blogs are made by
+  `create_blog` with `demo.test` as the base domain, so their tenant ids are
+  random. Posts are `demo_post`, a network type only the seed creates, with
+  `field_body`, `field_image`, `field_place`, `field_conditions` (60
+  characters), `field_position` (`latitude, longitude`, checked by a
+  `pattern` constraint, which the seed runs on every post) and `field_tags`.
+  Its `full` and `summary` lenses draw `field_image` with the `image` look,
+  since the generated ones draw a File field as a link. Avatars are files
+  named in `users.data.avatar` for the themes to read; nothing renders them
+  yet. The Italian and Greek posts add the `it` and `el` languages.
+- **Tests:** the thread structure, heading, Reply name and "In reply to" unit
+  test and the phone cap in the depth class test (`theme/engine.rs`); the
+  single comment heading; the seed (`generate_demo_test.rs`: the five blogs
+  and what each holds, a second run writing nothing, another database
+  refused). `tests/admin-a11y/bg27fa/` (run by hand against a seeded server)
+  matches the six deep thread's accessibility tree, runs axe (colour left to
+  part (d): stock's comment date and link colours fail 4.5:1, as on `main`)
+  on it and the 40 comment thread, checks reflow at 320 by 256, and the phone
+  cap and "In reply to" by width.

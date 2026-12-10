@@ -42,7 +42,8 @@ pub const ITEM_TYPE: &str = "demo_post";
 pub const BASE_DOMAIN: &str = "demo.test";
 
 /// A position: decimal latitude, a comma, decimal longitude, each in range.
-const POSITION_PATTERN: &str = r"-?(90(\.0+)?|[1-8]?[0-9](\.[0-9]+)?), ?-?(180(\.0+)?|(1[0-7][0-9]|[1-9]?[0-9])(\.[0-9]+)?)";
+const POSITION_PATTERN: &str =
+    r"-?(90(\.0+)?|[1-8]?[0-9](\.[0-9]+)?), ?-?(180(\.0+)?|(1[0-7][0-9]|[1-9]?[0-9])(\.[0-9]+)?)";
 
 /// The demo's people, blogs and posts, as `themes.toml` writes them.
 #[derive(Debug, Deserialize)]
@@ -120,17 +121,24 @@ fn id(key: &str) -> Uuid {
 }
 
 fn timestamp(date: &str) -> Result<i64> {
-    Ok(chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M")
-        .with_context(|| format!("{date:?} is not YYYY-MM-DD HH:MM"))?
-        .and_utc()
-        .timestamp())
+    Ok(
+        chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M")
+            .with_context(|| format!("{date:?} is not YYYY-MM-DD HH:MM"))?
+            .and_utc()
+            .timestamp(),
+    )
 }
 
 /// The fields of `demo_post`.
 pub fn fields() -> Vec<FieldDefinition> {
     let text = |name: &str, label: &str, max: usize, constraints: serde_json::Value| {
-        let mut field =
-            FieldDefinition::new(name, FieldType::Text { max_length: Some(max) }).label(label);
+        let mut field = FieldDefinition::new(
+            name,
+            FieldType::Text {
+                max_length: Some(max),
+            },
+        )
+        .label(label);
         field.settings = serde_json::json!({ "constraints": constraints });
         field
     };
@@ -295,7 +303,11 @@ pub async fn seed(
             .bind(tag)
             .bind(label)
             .bind(i32::try_from(n)?)
-            .bind(format!("{}-{}", blog.machine_name, label.to_lowercase().replace(' ', "-")))
+            .bind(format!(
+                "{}-{}",
+                blog.machine_name,
+                label.to_lowercase().replace(' ', "-")
+            ))
             .bind(tenant)
             .execute(pool)
             .await?;
@@ -413,7 +425,10 @@ pub async fn seed(
             posts += 1;
         }
     }
-    for (key, value) in [("installed", serde_json::json!(true)), (super::MARKER, wanted)] {
+    for (key, value) in [
+        ("installed", serde_json::json!(true)),
+        (super::MARKER, wanted),
+    ] {
         crate::models::SiteConfig::set(pool, key, value).await?;
     }
     report.phases.push(super::PhaseReport {
