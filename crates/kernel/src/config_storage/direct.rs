@@ -194,6 +194,15 @@ impl DirectConfigStorage {
         }
     }
 
+    /// Save a vote kind: normalized (defaults filled in) and checked first,
+    /// every problem named.
+    async fn save_vote_kind(&self, kind: &crate::votes::VoteKind) -> Result<()> {
+        let kind = kind.clone().normalized().map_err(|errors| {
+            anyhow::anyhow!("invalid vote_kind.{}: {}", kind.name, errors.join("; "))
+        })?;
+        crate::votes::kinds::save(&self.pool, &kind).await
+    }
+
     async fn delete_file(&self, id: &str) -> Result<bool> {
         let id = id.parse::<Uuid>().context("invalid file UUID")?;
         self.files()?.delete(id).await
@@ -1681,6 +1690,9 @@ impl ConfigStorage for DirectConfigStorage {
                     .await?
                     .map(|l| ConfigEntity::Lens(super::ConfigLens::from_stored(l))))
             }
+            entity_types::VOTE_KIND => Ok(crate::votes::kinds::find(&self.pool, id)
+                .await?
+                .map(ConfigEntity::VoteKind)),
             entity_types::PLUGIN_STATUS => Ok(plugin_config::load_status(&self.pool, id)
                 .await?
                 .map(ConfigEntity::PluginStatus)),
@@ -1727,6 +1739,7 @@ impl ConfigStorage for DirectConfigStorage {
             }
             ConfigEntity::File(f) => self.save_file(f).await,
             ConfigEntity::Lens(l) => self.save_lens(l).await,
+            ConfigEntity::VoteKind(k) => self.save_vote_kind(k).await,
             ConfigEntity::PluginStatus(p) => self.save_plugin_status(p).await,
             ConfigEntity::PluginRow(r) => plugin_config::save_row(&self.pool, r).await,
         };
@@ -1773,6 +1786,7 @@ impl ConfigStorage for DirectConfigStorage {
                 }
                 None => Ok(false),
             },
+            entity_types::VOTE_KIND => crate::votes::kinds::delete(&self.pool, id).await,
             entity_types::PLUGIN_STATUS => plugin_config::delete_status(&self.pool, id).await,
             _ => Err(anyhow::anyhow!("unknown entity type: {entity_type}")),
         };
@@ -1812,6 +1826,11 @@ impl ConfigStorage for DirectConfigStorage {
                 .await?
                 .into_iter()
                 .map(|l| ConfigEntity::Lens(super::ConfigLens::from_stored(l)))
+                .collect()),
+            entity_types::VOTE_KIND => Ok(crate::votes::kinds::list(&self.pool)
+                .await?
+                .into_iter()
+                .map(ConfigEntity::VoteKind)
                 .collect()),
             entity_types::PLUGIN_STATUS => Ok(plugin_config::list_statuses(&self.pool)
                 .await?

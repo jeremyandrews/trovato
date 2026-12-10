@@ -83,6 +83,7 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     // After ITEM_TYPE: a lens configuration is checked against its type's
     // fields when it is saved.
     entity_types::LENS,
+    entity_types::VOTE_KIND,
     entity_types::CATEGORY,
     entity_types::TAG,
     entity_types::SEARCH_FIELD_CONFIG,
@@ -361,6 +362,7 @@ fn serialize_entity(entity: &ConfigEntity, warnings: &mut Vec<String>) -> Option
         ConfigEntity::MenuLink(m) => serde_yml::to_string(m),
         ConfigEntity::TextFormat(f) => serde_yml::to_string(f),
         ConfigEntity::Lens(l) => serde_yml::to_string(l),
+        ConfigEntity::VoteKind(k) => serde_yml::to_string(k),
         // The bytes are written beside it by `export_config`; `data` is never
         // serialized.
         ConfigEntity::File(f) => serde_yml::to_string(f),
@@ -1822,6 +1824,15 @@ async fn known_permissions(pool: &PgPool) -> std::result::Result<HashSet<String>
         .await
         .map_err(|e| format!("failed to read the text formats: {e:#}"))?;
     known.extend(formats.iter().filter_map(|f| f.permission()));
+    // `vote <kind>` and `view <kind> results` for every stored vote kind.
+    let kinds = crate::votes::kinds::list(pool)
+        .await
+        .map_err(|e| format!("failed to read the vote kinds: {e:#}"))?;
+    known.extend(
+        kinds
+            .iter()
+            .flat_map(|k| [k.vote_permission(), k.results_permission()]),
+    );
     Ok(known)
 }
 
@@ -1935,6 +1946,16 @@ async fn validate_role_permissions(
             return;
         }
     };
+
+    // And for every vote kind.
+    if let Some(kinds) = parsed.get(entity_types::VOTE_KIND) {
+        for pe in kinds {
+            if let ConfigEntity::VoteKind(kind) = &pe.entity {
+                known.insert(kind.vote_permission());
+                known.insert(kind.results_permission());
+            }
+        }
+    }
 
     // And for every text format the same set creates.
     if let Some(formats) = parsed.get(entity_types::TEXT_FORMAT) {
@@ -2543,6 +2564,11 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             }
             Ok(ParsedFile::plain(ConfigEntity::Lens(lens)))
         }
+        entity_types::VOTE_KIND => {
+            let kind: crate::votes::VoteKind =
+                serde_yml::from_str(content).context("invalid vote_kind YAML")?;
+            Ok(ParsedFile::plain(ConfigEntity::VoteKind(kind)))
+        }
         entity_types::MENU_LINK => {
             let link: MenuLink = serde_yml::from_str(content).context("invalid menu_link YAML")?;
             Ok(ParsedFile::plain(ConfigEntity::MenuLink(link)))
@@ -3035,6 +3061,7 @@ mod tests {
             entity_types::MENU_LINK,
             entity_types::TEXT_FORMAT,
             entity_types::LENS,
+            entity_types::VOTE_KIND,
         ]
         .into_iter()
         .collect();

@@ -1864,6 +1864,12 @@ impl AppState {
             warn!(error = %e, "failed to load text formats; using the built-in definitions");
         }
 
+        // The vote kinds (`votes::kinds`), which the vote routes and the gather
+        // registry read synchronously.
+        if let Err(e) = crate::votes::kinds::reload(state.db()).await {
+            warn!(error = %e, "failed to load vote kinds; no kind accepts votes");
+        }
+
         // The stored lens configurations (`display::store`), which every item
         // page reads synchronously. A failure leaves every type on its
         // generated default.
@@ -1972,6 +1978,12 @@ impl AppState {
             CacheKind::Lenses => {
                 if let Err(e) = crate::display::store::reload(self.db()).await {
                     warn!(error = %e, "failed to reload lens configurations after a bump");
+                    return false;
+                }
+            }
+            CacheKind::VoteKinds => {
+                if let Err(e) = crate::votes::kinds::reload(self.db()).await {
+                    warn!(error = %e, "failed to reload vote kinds after a bump");
                     return false;
                 }
             }

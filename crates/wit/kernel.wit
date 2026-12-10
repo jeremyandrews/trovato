@@ -969,6 +969,13 @@ world plugin {
     // insert, update, delete; `kind` member or content. A notification: the answer is not read.
     export tap-group-relationship: func(event-json: string) -> string;
 
+    // A vote was cast, changed or retracted (B294a), after its transaction committed.
+    // Input: {event: cast|change|retract, kind, target_type: item|comment, target_id,
+    // item_id, user_id, value, reaction, previous_value, previous_reaction, aggregate:
+    // {count, sum, average, bayesian} or null, reactions: {key: count}}. A notification:
+    // the answer is not read.
+    export tap-vote: func(event-json: string) -> string;
+
     // AI governance (dispatch pending) — `tap-ai-request` decides allow/modify/
     // deny for an outbound AI request (AiRequestContext in, AiRequestDecision
     // out); `tap-chat-actions` returns the plugin's chat action definitions.

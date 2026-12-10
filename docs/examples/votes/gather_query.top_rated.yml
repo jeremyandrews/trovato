@@ -1,0 +1,40 @@
+query_id: top_rated
+label: Top rated
+description: >-
+  Articles by Bayesian average of the `rating` kind, best first. A minimum
+  vote count keeps one lucky vote off the list. Installed by importing this
+  file; nothing ships it enabled.
+plugin: kernel
+definition:
+  base_table: item
+  item_type: article
+  stage_aware: true
+  access:
+    permission: view rating results
+  filters:
+    - field: status
+      operator: equals
+      value: 1
+    - field: count
+      table_alias: r
+      operator: greater_or_equal
+      value: 3
+  relationships:
+    - name: r
+      target_table: vote_aggregate
+      local_field: id
+      foreign_field: target_id
+      conditions:
+        - field: kind
+          operator: equals
+          value: rating
+        - field: target_type
+          operator: equals
+          value: item
+  sorts:
+    - field: bayesian
+      table_alias: r
+      direction: desc
+display:
+  format: list
+  items_per_page: 10

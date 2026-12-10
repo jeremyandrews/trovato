@@ -1,0 +1,6 @@
+name: rating
+label: Rating
+type: stars
+item_types:
+  - article
+comment_types: []

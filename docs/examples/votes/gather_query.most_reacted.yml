@@ -1,0 +1,37 @@
+query_id: most_reacted
+label: Most reacted
+description: >-
+  Articles by the total of every reaction of the `reactions` kind, most first.
+  Each reaction vote counts one, so the aggregate's `count` is the sum over
+  the kind's reaction set. Installed by importing this file; nothing ships it
+  enabled.
+plugin: kernel
+definition:
+  base_table: item
+  item_type: article
+  stage_aware: true
+  access:
+    permission: view reactions results
+  filters:
+    - field: status
+      operator: equals
+      value: 1
+  relationships:
+    - name: r
+      target_table: vote_aggregate
+      local_field: id
+      foreign_field: target_id
+      conditions:
+        - field: kind
+          operator: equals
+          value: reactions
+        - field: target_type
+          operator: equals
+          value: item
+  sorts:
+    - field: count
+      table_alias: r
+      direction: desc
+display:
+  format: list
+  items_per_page: 10

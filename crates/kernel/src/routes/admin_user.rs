@@ -2361,6 +2361,17 @@ fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
         }
     }
 
+    // `vote <kind>` and `view <kind> results` for each vote kind (B294a).
+    for (name, description) in crate::votes::kinds::permissions() {
+        if !rows.iter().any(|r| r.name == name) {
+            rows.push(GridPermission {
+                name,
+                provider: "Votes".to_string(),
+                description,
+            });
+        }
+    }
+
     for declared in state.plugin_permissions().permissions() {
         rows.push(GridPermission {
             name: declared.name.clone(),

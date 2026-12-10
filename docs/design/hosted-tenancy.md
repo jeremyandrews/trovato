@@ -1478,7 +1478,7 @@ code was followed:
 - `plugin/db_policy.rs` is unchanged but for `plugin_blog_policy` and
   `plugin_tenant` joining the protected tables.
 
-**What changed.** Migration `20261231001200` (expand only) creates
+**What changed.** Migration `20261231001300` (expand only) creates
 `plugin_blog_policy` and `plugin_tenant` and gives every existing blog's
 owner role `administer blog plugins`. `plugin::blog_plugins` holds the
 snapshot, `active_here`, and the services: `set_policy` (`trovato plugin

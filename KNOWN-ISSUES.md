@@ -126,11 +126,20 @@ a site sets the fields, groups and layout an item type is shown with, through
 configuration is drawn through its generated default, every field in the type's
 field order, which is what every item page did before lenses, in that order.
 
+### Vote kinds are configuration import only, for now
+
+A vote kind has no admin screen yet: `vote_kind.{name}.yml` is how a site defines
+what users may cast (stars, up or down, or a reaction set), which item and comment
+types accept it and who sees the voters, through `trovato config import`. The
+screen comes with the vote widgets (B294b). The kind's two permissions, `vote {name}`
+and `view {name} results`, are on the permissions grid as soon as it is imported
+([docs/votes.md](docs/votes.md)).
+
 ### What is configuration import only, in full
 
-**Sixteen of the eighteen kernel config entity types have an admin screen** (files have
+**Sixteen of the nineteen kernel config entity types have an admin screen** (files have
 the media screen at `/admin/content/files`, plugin status `/admin/plugins`); `language`
-is import-only by the decision above, and `lens` until its screen exists (below).
+is import-only by the decision above, and `lens` and `vote_kind` until their screens exist (above).
 A plugin's config tables (`[config] tables` in its manifest) are entity types too,
 managed on that plugin's own screens. That leaves the
 `variable` type, which is a key/value store rather than one thing, and so is

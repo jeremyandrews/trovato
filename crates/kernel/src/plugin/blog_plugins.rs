@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn the_migration_admits_every_policy_and_grants_the_owner() {
-        let migration = include_str!("../../migrations/20261231001200_plugin_tenant.sql");
+        let migration = include_str!("../../migrations/20261231001300_plugin_tenant.sql");
         for policy in BlogPolicy::ALL {
             assert!(migration.contains(&format!("'{policy}'")), "{policy}");
         }
