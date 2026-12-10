@@ -486,6 +486,7 @@ enough to write down in full, which is what the paragraph above is.
 | `trovato_scheduled_publishing` | Publish/unpublish content on a schedule |
 | `trovato_content_locking` | Pessimistic content editing locks |
 | `trovato_webhooks` | Outgoing webhook notifications |
+| `trovato_doc_ingest` | Converts uploaded documents into a Markdown field |
 | `trovato_image_styles` | Server-side image derivative generation |
 | `trovato_oauth2` | OAuth2 authorization server (requires `JWT_SECRET`) |
 | `trovato_locale` | Interface translation |
