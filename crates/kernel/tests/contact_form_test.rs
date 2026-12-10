@@ -67,6 +67,11 @@ struct Fixture {
 static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
 static NO_MAIL_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// Held while a fixture app is built, which installs the plugin and then loads it:
+/// the last test, which leaves the plugin disabled, takes it too, so it cannot
+/// disable the plugin between a build's install and its load.
+static BUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// An app with the contact plugin and no mail transport.
 fn no_mail_app() -> &'static TestApp {
     NO_MAIL_APP.get_or_init(|| {
@@ -98,6 +103,7 @@ fn fixture() -> &'static Fixture {
 }
 
 async fn build_app(smtp_port: Option<u16>) -> TestApp {
+    let _building = BUILD_LOCK.lock().await;
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -615,6 +621,7 @@ fn markup_a_visitor_types_comes_back_escaped() {
 fn zz_leaves_the_plugin_disabled() {
     common::run_test(async {
         let fixture = fixture();
+        let _building = BUILD_LOCK.lock().await;
         sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
             .bind(PLUGIN)
             .execute(&fixture.app.db)
