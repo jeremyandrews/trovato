@@ -464,7 +464,11 @@ impl GatherService {
     /// [`served_here`], and a blog's own gather only on that blog (and
     /// outside a `host` scope, where nothing is filtered).
     fn serves(&self, query: &GatherQuery) -> bool {
-        served_here(query) && self.owner_admits(&query.query_id)
+        served_here(query)
+            && self.owner_admits(&query.query_id)
+            // A gather a plugin seeded is absent on a blog that does not run
+            // the plugin (hosted tenancy part 10).
+            && crate::plugin::blog_plugins::active_here(&query.plugin)
     }
 
     /// Whether `query_id` is `blog`'s own gather (not a shared one, not another

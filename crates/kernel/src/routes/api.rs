@@ -348,6 +348,10 @@ async fn plugin_gate(
 ) -> Response {
     if state.is_plugin_enabled(plugin) {
         next.run(req).await
+    } else if state.is_network_enabled(plugin) {
+        // Enabled, but not run by this blog (hosted tenancy part 10): the
+        // answer of a path nothing serves, naming no plugin.
+        crate::routes::helpers::render_not_found()
     } else {
         crate::error::AppError::with_status(
             axum::http::StatusCode::NOT_FOUND,

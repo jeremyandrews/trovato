@@ -25,6 +25,7 @@ weight = 0
 files = [
     "migrations/001_create_doc_ingest.sql",
     "migrations/002_status_target.sql",
+    "migrations/003_tenant_id.sql",
 ]
 
 # `doc-convert` and `item-api` do the work, from the queue as the background

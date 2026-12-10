@@ -272,6 +272,7 @@ impl MenuRegistry {
         let mut menus: Vec<(String, MenuDefinition)> = self
             .root_menus()
             .into_iter()
+            .filter(|m| crate::plugin::blog_plugins::active_here(&m.plugin))
             .filter_map(|m| nav_entry_for(m, viewer).map(|entry| (m.path.clone(), entry)))
             .collect();
         menus.sort_by_key(|(_, m)| m.weight);
@@ -295,6 +296,7 @@ impl MenuRegistry {
             .children_of(parent)
             .into_iter()
             .filter(|m| !m.local_task)
+            .filter(|m| crate::plugin::blog_plugins::active_here(&m.plugin))
             .filter_map(|m| nav_entry_for(m, viewer).map(|entry| (m.path.clone(), entry)))
             .collect();
         menus.sort_by_key(|(_, m)| m.weight);
@@ -320,6 +322,7 @@ impl MenuRegistry {
             .menus
             .values()
             .filter(|m| m.local_task && m.visible && m.parent.as_deref() == Some(parent))
+            .filter(|m| crate::plugin::blog_plugins::active_here(&m.plugin))
             .collect();
         tasks.sort_by_key(|m| m.weight);
         tasks

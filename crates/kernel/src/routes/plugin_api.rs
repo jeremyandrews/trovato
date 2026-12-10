@@ -422,6 +422,12 @@ async fn serve(
     // A disabled plugin serves nothing, the same 404 the gated kernel routes
     // give — a route registered at startup must not outlive its plugin.
     if !state.is_plugin_enabled(&menu.plugin) {
+        // On a blog that does not run it (hosted tenancy part 10), the answer
+        // of a path nothing serves, so the route cannot be told from an
+        // absent one.
+        if state.is_network_enabled(&menu.plugin) {
+            return crate::routes::helpers::render_not_found();
+        }
         return error_response(StatusCode::NOT_FOUND, "Not found");
     }
 

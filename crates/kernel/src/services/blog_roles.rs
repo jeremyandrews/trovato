@@ -75,6 +75,7 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "administer blog item types",
     "administer blog gathers",
     "administer blog text formats",
+    "administer blog plugins",
     "use filtered_html",
     "use page builder",
 ];
@@ -478,6 +479,9 @@ mod tests {
                     // Granted to existing blogs' owners by the part 9
                     // migration, checked below.
                     .filter(|p| !PART_NINE.contains(p))
+                    // Granted to existing blogs' owners by the part 10
+                    // migration, checked in `plugin::blog_plugins`.
+                    .filter(|p| **p != crate::plugin::blog_plugins::ADMINISTER_BLOG_PLUGINS)
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
