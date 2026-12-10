@@ -38,8 +38,23 @@ fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
+/// Tests running now that need the fixture item type; the last to finish removes it.
+static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
+
 async fn ensure_item_type(app: &TestApp) {
     app.ensure_plugin_enabled("trovato_comments").await;
+    *TYPE_USERS.lock().await += 1;
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let mut users = TYPE_USERS.lock().await;
+        *users -= 1;
+        if *users == 0 {
+            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(ITEM_TYPE)
+                .execute(&pool)
+                .await;
+        }
+    });
     let mut tx = app.db.begin().await.expect("begin");
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(TYPE_SEED_LOCK)
@@ -156,6 +171,10 @@ async fn new_item(app: &TestApp, label: &str, author: Uuid, status: i16) -> Uuid
     id
 }
 
+fn as_admin(id: Uuid) -> UserContext {
+    UserContext::administrator(id, vec!["administer site".to_string()])
+}
+
 fn voter(id: Uuid, kind: &VoteKind) -> UserContext {
     UserContext::authenticated(
         id,
@@ -188,20 +207,25 @@ fn fifty_tasks_casting_changing_and_retracting_keep_aggregates_equal_to_a_recoun
     run_test(async {
         let app = shared_app().await;
         let stars = make_kind(app, "vt_conc", json!({"type": "stars"})).await;
+        ensure_item_type(app).await;
         let react = make_kind(app, "vt_concr", json!({"type": "reaction"})).await;
-        let target = Uuid::now_v7();
+        let author = new_user(app, "author").await;
+        let target = new_item(app, "Conc", author, 1).await;
 
         // 50 users each cast, change, and every third retract; ten more tasks
         // share five users and flip the same vote back and forth.
-        let shared: Vec<Uuid> = (0..5).map(|_| Uuid::now_v7()).collect();
+        let mut shared = Vec::new();
+        for _ in 0..5 {
+            shared.push(new_user(app, "shared").await);
+        }
+        let mut fresh = Vec::new();
+        for _ in 0..50 {
+            fresh.push(new_user(app, "fresh").await);
+        }
         let mut tasks = Vec::new();
         for i in 0..60usize {
             let (pool, stars, react) = (app.db.clone(), stars.clone(), react.clone());
-            let user = if i < 50 {
-                Uuid::now_v7()
-            } else {
-                shared[i % 5]
-            };
+            let user = if i < 50 { fresh[i] } else { shared[i % 5] };
             tasks.push(tokio::spawn(async move {
                 let keys = ["like", "love", "laugh", "wow", "sad", "angry"];
                 for round in 0..3usize {
@@ -304,8 +328,10 @@ fn fifty_tasks_casting_changing_and_retracting_keep_aggregates_equal_to_a_recoun
 fn a_changed_vote_moves_between_reactions_and_a_retract_removes_the_row() {
     run_test(async {
         let app = shared_app().await;
+        ensure_item_type(app).await;
         let react = make_kind(app, "vt_move", json!({"type": "reaction"})).await;
-        let (target, user) = (Uuid::now_v7(), Uuid::now_v7());
+        let user = new_user(app, "mover").await;
+        let target = new_item(app, "Move", user, 1).await;
         let ballot = |k: &str| {
             Some(Ballot {
                 value: 1.0,
@@ -423,16 +449,16 @@ fn the_rules_refuse_what_they_should() {
 
         // And the vote that is allowed, changed, then retracted.
         let me = voter(fan, &kind);
-        let o = service::cast(state, &me, &kind.name, "item", item, Some(5.0), None)
+        let (_, o) = service::cast(state, &me, &kind.name, "item", item, Some(5.0), None)
             .await
             .unwrap();
         assert_eq!(o.tally.aggregate.as_ref().unwrap().count, 1);
-        let o = service::cast(state, &me, &kind.name, "item", item, Some(2.0), None)
+        let (_, o) = service::cast(state, &me, &kind.name, "item", item, Some(2.0), None)
             .await
             .unwrap();
         assert_eq!(o.tally.aggregate.as_ref().unwrap().sum, 2.0);
         assert_eq!(o.previous.unwrap().value, 5.0);
-        let o = service::retract(state, &me, &kind.name, "item", item)
+        let (_, o) = service::retract(state, &me, &kind.name, "item", item)
             .await
             .unwrap();
         assert!(o.tally.aggregate.is_none());
@@ -534,7 +560,7 @@ fn comments_take_votes_only_as_their_item_may_be_viewed() {
             None,
         )
         .await;
-        assert_eq!(o.unwrap().tally.aggregate.unwrap().sum, -1.0);
+        assert_eq!(o.unwrap().1.tally.aggregate.unwrap().sum, -1.0);
         // A viewer who cannot see the item cannot reach its comments' votes.
         let blind = UserContext::authenticated(fan, vec![kind.results_permission()]);
         let r = service::read(state, &blind, &kind.name, "comment", comment).await;
@@ -816,7 +842,7 @@ fn with_kind(mut definition: Value, kind: &str) -> Value {
 
 #[test]
 fn the_example_gathers_compile_to_one_join_per_target() {
-    kinds::register_gather_tables(vec!["public_kind".into()]);
+    kinds::register_gather_tables();
     let top = GatherQueryBuilder::new(
         def(with_kind(example("gather_query.top_rated.yml"), "rating")),
         LIVE_STAGE_ID,
@@ -870,7 +896,7 @@ fn rated_by_json(kind: &str, who: Uuid) -> Value {
 
 #[test]
 fn items_i_rated_five_is_one_scoped_exists() {
-    kinds::register_gather_tables(vec!["public_kind".into()]);
+    kinds::register_gather_tables();
     let me = Uuid::parse_str("0193a5a0-0000-7000-8000-0000000000aa").unwrap();
     let sql = GatherQueryBuilder::new(def(rated_by_json("rating", me)), LIVE_STAGE_ID)
         .with_viewer(Some(UserContext::authenticated(me, vec![])))
@@ -878,7 +904,7 @@ fn items_i_rated_five_is_one_scoped_exists() {
     println!("rated five:\n{sql}\n");
     assert!(sql.contains("FROM \"vote\" AS \"mine\""), "{sql}");
     assert!(
-        sql.contains("\"mine\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa' OR \"mine\".\"kind\" IN ('public_kind')"),
+        sql.contains("\"mine\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa' OR \"mine\".\"kind\" IN (SELECT \"name\" FROM \"vote_kind\" WHERE config->>'list_visibility' = 'public')"),
         "{sql}"
     );
 }
@@ -940,8 +966,9 @@ fn the_example_gathers_return_the_right_rows() {
             let pool = app.db.clone();
             let reaction = reaction.map(str::to_string);
             async move {
+                let user = new_user(app, "voter").await;
                 let b = Ballot { value, reaction };
-                store::apply(&pool, &kind, "item", item, Uuid::now_v7(), Some(b))
+                store::apply(&pool, &kind, "item", item, user, Some(b))
                     .await
                     .unwrap();
             }
@@ -998,7 +1025,7 @@ fn a_gather_never_reads_another_user_s_vote_on_a_self_kind_and_does_on_a_public_
         )
         .await;
         let author = new_user(app, "author").await;
-        let (alice, bob) = (Uuid::now_v7(), Uuid::now_v7());
+        let (alice, bob) = (new_user(app, "alice").await, new_user(app, "bob").await);
         let item = new_item(app, "Scoped", author, 1).await;
         for kind in [&private, &public] {
             let b = Ballot {
@@ -1009,19 +1036,22 @@ fn a_gather_never_reads_another_user_s_vote_on_a_self_kind_and_does_on_a_public_
                 .await
                 .unwrap();
         }
-        let rows = |kind: &VoteKind, viewer: Uuid| {
+        let rows = |kind: &VoteKind, viewer: UserContext| {
             let definition = rated_by_json(&kind.name, alice);
-            let viewer = UserContext::administrator(viewer, vec!["administer site".into()]);
             async move { run_gather(app, definition, viewer, None).await }
         };
         // Alice finds her own five on both kinds.
-        assert!(rows(&private, alice).await.contains(&item));
-        assert!(rows(&public, alice).await.contains(&item));
+        assert!(rows(&private, as_admin(alice)).await.contains(&item));
+        assert!(rows(&public, as_admin(alice)).await.contains(&item));
         // Bob, naming Alice's id in the definition, finds hers only where public.
-        assert!(!rows(&private, bob).await.contains(&item));
-        assert!(rows(&public, bob).await.contains(&item));
+        assert!(!rows(&private, as_admin(bob)).await.contains(&item));
+        assert!(rows(&public, as_admin(bob)).await.contains(&item));
         // The anonymous viewer finds nothing on the self kind.
-        assert!(!rows(&private, Uuid::nil()).await.contains(&item));
+        assert!(
+            !rows(&private, UserContext::anonymous())
+                .await
+                .contains(&item)
+        );
         assert_no_leftovers(app, &[&private.name, &public.name]).await;
     });
 }
@@ -1144,13 +1174,15 @@ fn a_kind_travels_through_config_storage_with_its_defaults_and_permissions() {
         );
 
         // A kind with votes keeps its type.
-        let target = Uuid::now_v7();
+        ensure_item_type(app).await;
+        let user = new_user(app, "cfg").await;
+        let target = new_item(app, "Cfg", user, 1).await;
         let ballot = Some(Ballot {
             value: 1.0,
             reaction: Some("like".into()),
         });
         let live = kinds::get(&name).unwrap();
-        store::apply(&app.db, &live, "item", target, Uuid::now_v7(), ballot)
+        store::apply(&app.db, &live, "item", target, user, ballot)
             .await
             .unwrap();
         let mut changed = (*live).clone();
@@ -1177,13 +1209,15 @@ fn a_kind_travels_through_config_storage_with_its_defaults_and_permissions() {
 fn changing_the_prior_moves_every_stored_bayesian_average() {
     run_test(async {
         let app = shared_app().await;
+        ensure_item_type(app).await;
         let kind = make_kind(app, "vt_prior", json!({"type": "stars"})).await;
-        let target = Uuid::now_v7();
+        let user = new_user(app, "prior").await;
+        let target = new_item(app, "Prior", user, 1).await;
         let b = Ballot {
             value: 5.0,
             reaction: None,
         };
-        store::apply(&app.db, &kind, "item", target, Uuid::now_v7(), Some(b))
+        store::apply(&app.db, &kind, "item", target, user, Some(b))
             .await
             .unwrap();
         let mut heavier = (*kind).clone();
@@ -1201,6 +1235,281 @@ fn changing_the_prior_moves_every_stored_bayesian_average() {
             "{}",
             agg.bayesian
         );
+        assert_no_leftovers(app, &[&kind.name]).await;
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Regressions: what a write discloses, parents that go, saves, retries
+// -----------------------------------------------------------------------------
+
+#[test]
+fn a_write_shows_the_totals_only_to_a_caller_who_may_read_the_results() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let stars = make_kind(app, "vt_disc", json!({"type": "stars"})).await;
+        let author = new_user(app, "author").await;
+        let item = new_item(app, "Disclosure", author, 1).await;
+        let path = format!("/api/v1/votes/{}/item/{item}", stars.name);
+        // Someone else's vote makes a tally to protect.
+        let other = new_user(app, "other").await;
+        store::apply(
+            &app.db,
+            &stars,
+            "item",
+            item,
+            other,
+            Some(Ballot {
+                value: 4.0,
+                reaction: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let vote_only = ["access content", stars.vote_permission().leak() as &str];
+        let (caster, cookies) = common::user_holding(app, "vt-voter", &vote_only).await;
+        let viewer_only = ["access content"];
+        let (watcher, watcher_cookies) = common::user_holding(app, "vt-watch", &viewer_only).await;
+        for id in [caster, watcher] {
+            let pool = app.db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        // PUT by a caller without `view <kind> results`: their ballot, no tally.
+        let (cookies, mut token) = csrf(app, &cookies).await;
+        let (s, body) = call(
+            app,
+            "PUT",
+            &path,
+            &cookies,
+            Some(&mut token),
+            Some(json!({"value": 5})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(body["mine"]["value"], 5.0, "{body}");
+        assert!(body["aggregate"].is_null(), "{body}");
+        // DELETE by a viewer who never voted: no tally either.
+        let (watcher_cookies, mut watcher_token) = csrf(app, &watcher_cookies).await;
+        let (s, body) = call(
+            app,
+            "DELETE",
+            &path,
+            &watcher_cookies,
+            Some(&mut watcher_token),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(
+            body["aggregate"].is_null() && body["mine"].is_null(),
+            "{body}"
+        );
+        assert_no_leftovers(app, &[&stars.name]).await;
+    });
+}
+
+#[test]
+fn a_vote_for_a_deleted_target_user_or_kind_is_refused_and_leaves_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let kind = make_kind(app, "vt_orphan", json!({"type": "stars"})).await;
+        let author = new_user(app, "author").await;
+        let user = new_user(app, "orphan").await;
+        let item = new_item(app, "Orphan", author, 1).await;
+        let b = || {
+            Some(Ballot {
+                value: 3.0,
+                reaction: None,
+            })
+        };
+        // A target that does not exist, and a user that does not.
+        let r = store::apply(&app.db, &kind, "item", Uuid::now_v7(), user, b()).await;
+        assert!(r.is_err());
+        let r = store::apply(&app.db, &kind, "item", item, Uuid::now_v7(), b()).await;
+        assert!(r.is_err());
+        // A kind deleted after the caller loaded it.
+        let stale = (*kind).clone();
+        kinds::delete(&app.db, &kind.name).await.unwrap();
+        let r = store::apply(&app.db, &stale, "item", item, user, b()).await;
+        assert!(r.is_err());
+        assert_no_leftovers(app, &[&kind.name]).await;
+    });
+}
+
+#[test]
+fn a_stale_kind_snapshot_still_scores_with_the_stored_prior() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let kind = make_kind(app, "vt_stale", json!({"type": "stars"})).await;
+        let author = new_user(app, "author").await;
+        let user = new_user(app, "voter").await;
+        let item = new_item(app, "Stale", author, 1).await;
+        let mut heavier = (*kind).clone();
+        heavier.prior_weight = Some(10.0);
+        heavier.prior_mean = Some(2.0);
+        kinds::save(&app.db, &heavier).await.unwrap();
+        // `kind` is the snapshot from before the save.
+        let b = Ballot {
+            value: 5.0,
+            reaction: None,
+        };
+        let o = store::apply(&app.db, &kind, "item", item, user, Some(b))
+            .await
+            .unwrap();
+        let agg = o.tally.aggregate.unwrap();
+        assert!(
+            (agg.bayesian - 25.0 / 11.0).abs() < 1e-9,
+            "{}",
+            agg.bayesian
+        );
+        assert_no_leftovers(app, &[&kind.name]).await;
+    });
+}
+
+#[test]
+fn a_reaction_in_use_cannot_be_dropped_and_a_label_edit_rewrites_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let kind = make_kind(app, "vt_keys", json!({"type": "reaction"})).await;
+        let author = new_user(app, "author").await;
+        let user = new_user(app, "voter").await;
+        let item = new_item(app, "Keys", author, 1).await;
+        let b = Ballot {
+            value: 1.0,
+            reaction: Some("sad".into()),
+        };
+        store::apply(&app.db, &kind, "item", item, user, Some(b))
+            .await
+            .unwrap();
+        let mut fewer = (*kind).clone();
+        fewer.reactions.retain(|r| r.key != "sad");
+        let err = kinds::save(&app.db, &fewer).await.unwrap_err();
+        assert!(format!("{err:#}").contains("reaction 'sad'"), "{err:#}");
+        // A key nobody used can go; a label edit touches no aggregate row.
+        let mut relabelled = (*kind).clone();
+        relabelled.reactions.retain(|r| r.key != "angry");
+        relabelled.label = "Renamed".into();
+        let xmin = |app: &TestApp| {
+            let pool = app.db.clone();
+            let name = kind.name.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT xmin::text FROM vote_aggregate WHERE kind = $1",
+                )
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let before = xmin(app).await;
+        kinds::save(&app.db, &relabelled).await.unwrap();
+        assert_eq!(before, xmin(app).await, "the aggregate row was rewritten");
+        assert_no_leftovers(app, &[&kind.name]).await;
+    });
+}
+
+#[test]
+fn casting_what_was_already_cast_changes_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let kind = make_kind(app, "vt_same", json!({"type": "stars"})).await;
+        let author = new_user(app, "author").await;
+        let fan = new_user(app, "fan").await;
+        let item = new_item(app, "Same", author, 1).await;
+        let me = voter(fan, &kind);
+        let (_, first) = service::cast(&app.state, &me, &kind.name, "item", item, Some(4.0), None)
+            .await
+            .unwrap();
+        let (_, again) = service::cast(&app.state, &me, &kind.name, "item", item, Some(4.0), None)
+            .await
+            .unwrap();
+        // The retry reports the vote it found, so no change is announced.
+        assert_eq!(again.previous, again.current);
+        assert!(first.previous.is_none());
+        assert_eq!(again.tally.aggregate.unwrap().count, 1);
+        assert_no_leftovers(app, &[&kind.name]).await;
+    });
+}
+
+#[test]
+fn a_user_who_leaves_after_voting_on_shared_targets_does_not_deadlock_with_voters() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let kind = make_kind(app, "vt_lock", json!({"type": "stars"})).await;
+        let author = new_user(app, "author").await;
+        let items = [
+            new_item(app, "Lock A", author, 1).await,
+            new_item(app, "Lock B", author, 1).await,
+            new_item(app, "Lock C", author, 1).await,
+        ];
+        let leavers = [new_user(app, "leaver").await, new_user(app, "leaver").await];
+        let stayer = new_user(app, "stayer").await;
+        for user in leavers.iter().chain([&stayer]) {
+            for item in items {
+                let b = Ballot {
+                    value: 2.0,
+                    reaction: None,
+                };
+                store::apply(&app.db, &kind, "item", item, *user, Some(b))
+                    .await
+                    .unwrap();
+            }
+        }
+        // Both accounts go at once while the stayer keeps changing a vote.
+        let mut tasks = Vec::new();
+        for user in leavers {
+            let pool = app.db.clone();
+            tasks.push(tokio::spawn(async move {
+                sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(user)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }));
+        }
+        let (pool, kind2) = (app.db.clone(), kind.clone());
+        tasks.push(tokio::spawn(async move {
+            for round in 0..10 {
+                for item in items {
+                    let b = Ballot {
+                        value: f64::from(round % 5 + 1),
+                        reaction: None,
+                    };
+                    store::apply(&pool, &kind2, "item", item, stayer, Some(b))
+                        .await
+                        .unwrap();
+                }
+            }
+        }));
+        for t in tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(60), t)
+                .await
+                .expect("no deadlock")
+                .unwrap();
+        }
+        for item in items {
+            let (count, sum) = recount(app, &kind.name, item).await;
+            let agg = store::tally(&app.db, &kind.name, "item", item)
+                .await
+                .unwrap()
+                .aggregate
+                .unwrap();
+            assert_eq!((agg.count, agg.sum), (count, sum));
+            assert_eq!(count, 1);
+        }
         assert_no_leftovers(app, &[&kind.name]).await;
     });
 }

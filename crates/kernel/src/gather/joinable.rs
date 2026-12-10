@@ -10,13 +10,13 @@
 //! and a registered one that is denied is never found.
 
 use super::gather_service::is_denied_gather_table;
-use sea_query::{Alias, Cond, Expr, SimpleExpr};
+use sea_query::{Alias, Cond, Expr, SelectStatement, SimpleExpr};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 use uuid::Uuid;
 
 /// Which rows of a table a gather may read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum RowScope {
     /// Only rows whose `column` is the viewer's id. An anonymous viewer is the
     /// nil id, which matches nothing.
@@ -36,6 +36,15 @@ pub enum RowScope {
         column: String,
         /// The values it may hold.
         values: Vec<String>,
+    },
+    /// Only rows whose `column` is a value `query` selects, read when the
+    /// gather runs, so a change to the table it reads applies at once and the
+    /// scope never holds a copy of its values.
+    ColumnInSubquery {
+        /// The column.
+        column: String,
+        /// A query selecting one column; it takes nothing from the viewer.
+        query: fn() -> SelectStatement,
     },
     /// Rows any member scope allows.
     Any(Vec<RowScope>),
@@ -57,6 +66,9 @@ impl RowScope {
                 }
                 Expr::col((Alias::new(alias), Alias::new(column))).is_in(values.clone())
             }
+            RowScope::ColumnInSubquery { column, query } => {
+                Expr::col((Alias::new(alias), Alias::new(column))).in_subquery(query())
+            }
             RowScope::Any(scopes) => {
                 // An empty `Any` allows nothing.
                 if scopes.is_empty() {
@@ -76,7 +88,8 @@ impl RowScope {
         match self {
             RowScope::OwnerIsViewer { column }
             | RowScope::ColumnIsTrue { column }
-            | RowScope::ColumnIn { column, .. } => {
+            | RowScope::ColumnIn { column, .. }
+            | RowScope::ColumnInSubquery { column, .. } => {
                 out.push(column.clone());
             }
             RowScope::Any(scopes) => scopes.iter().for_each(|s| s.columns(out)),

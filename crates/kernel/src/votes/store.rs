@@ -74,6 +74,42 @@ pub async fn apply(
     ballot: Option<Ballot>,
 ) -> Result<Outcome> {
     let mut tx = pool.begin().await?;
+    // Lock the parents first, in one order everywhere (kind, target, user, then
+    // the target's votes), so a delete of any of them either waits for this
+    // vote and then removes it, or finishes first and this vote is refused. The
+    // kind is read from its row, not from the caller's copy, so the prior is
+    // the one a concurrent save left.
+    let stored: Option<(serde_json::Value,)> =
+        sqlx::query_as("SELECT config FROM vote_kind WHERE name = $1 FOR SHARE")
+            .bind(&kind.name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let prior = stored
+        .and_then(|(c,)| serde_json::from_value::<VoteKind>(c).ok())
+        .ok_or(Gone("Vote kind not found"))?
+        .prior();
+    let parent = match target_type {
+        "item" => "SELECT 1 FROM item WHERE id = $1 FOR KEY SHARE",
+        "comment" => "SELECT 1 FROM comment WHERE id = $1 FOR KEY SHARE",
+        _ => return Err(Gone("Target not found").into()),
+    };
+    if sqlx::query(parent)
+        .bind(target_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_none()
+    {
+        return Err(Gone("Target not found").into());
+    }
+    if ballot.is_some()
+        && sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_none()
+    {
+        return Err(Gone("User not found").into());
+    }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(lock_key(&kind.name, target_type, target_id))
         .execute(&mut *tx)
@@ -132,6 +168,7 @@ pub async fn apply(
     if delta_count != 0 || delta_sum != 0.0 {
         adjust_aggregate(
             &mut tx,
+            prior,
             kind,
             target_type,
             target_id,
@@ -162,13 +199,14 @@ pub async fn apply(
 
 async fn adjust_aggregate(
     tx: &mut Transaction<'_, Postgres>,
+    prior: (f64, f64),
     kind: &VoteKind,
     target_type: &str,
     target_id: Uuid,
     delta_count: i64,
     delta_sum: f64,
 ) -> Result<()> {
-    let (weight, mean) = kind.prior();
+    let (weight, mean) = prior;
     sqlx::query(
         "INSERT INTO vote_aggregate (kind, target_type, target_id, count, sum, average, bayesian) \
          VALUES ($1, $2, $3, $4, $5, 0, 0) \
@@ -298,3 +336,47 @@ pub async fn user_vote(
     .fetch_optional(pool)
     .await?)
 }
+
+/// A target's tally and the viewer's own vote, from one snapshot.
+pub async fn read(
+    pool: &PgPool,
+    kind: &str,
+    target_type: &str,
+    target_id: Uuid,
+    viewer: Option<Uuid>,
+) -> Result<(Tally, Option<Ballot>)> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+    let tally = tally_in(&mut tx, kind, target_type, target_id).await?;
+    let mine = match viewer {
+        Some(user) => {
+            sqlx::query_as(
+                "SELECT value, reaction FROM vote \
+                 WHERE kind = $1 AND target_type = $2 AND target_id = $3 AND user_id = $4",
+            )
+            .bind(kind)
+            .bind(target_type)
+            .bind(target_id)
+            .bind(user)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        None => None,
+    };
+    tx.commit().await?;
+    Ok((tally, mine))
+}
+
+/// A parent of a vote (the kind, the target or the voter) no longer exists.
+#[derive(Debug)]
+pub struct Gone(pub &'static str);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Gone {}

@@ -91,9 +91,13 @@ bayesian = (C * m + sum) / (C + count)
 ```
 
 `C` is `prior_weight` (default 5 votes) and `m` is `prior_mean` (default the
-midpoint of the scale, `(1 + max) / 2`, so 3 for five stars). With no votes the
+midpoint of the scale, `(1 + max) / 2`, so 3 for five stars; with `half_stars` the scale starts at 0.5, so 2.75 for five stars). With no votes the
 result is `m`; with many votes it approaches the plain average. For `updown` and
 `reaction` kinds `C` is 0, so `bayesian` equals `average`.
+
+A reaction kind has at most 24 reactions. A reaction that has votes cannot be
+removed from the set; saving such a kind is refused. Saving a kind whose prior
+is unchanged rewrites no aggregate.
 
 When a target or a user is deleted, by any code path, a database trigger removes
 the votes and recounts every target the user voted on. The cache tags of the
@@ -109,6 +113,8 @@ All three use `/api/v1/votes/{kind}/{target_type}/{target_id}`, where
   up or down, `{"reaction": "love"}` for a reaction. Needs a CSRF token header
   and `vote <kind>`.
 * `DELETE` retracts the caller's vote. Needs a CSRF token header.
+  A `PUT` or `DELETE` answers with the caller's own vote, and with the
+  aggregate and reaction counts only when the caller holds `view <kind> results`.
 * `GET` answers `{kind, target_type, target_id, aggregate, reactions, mine}`:
   the aggregate (`count`, `sum`, `average`, `bayesian`, or `null`), the count of
   every reaction of the kind, and the caller's own vote. Needs
@@ -132,7 +138,11 @@ retract, with this JSON (a notification; the answer is not read):
 ```
 
 `event` is `cast`, `change` or `retract`. After the last retract `aggregate` is
-`null`.
+`null`. Casting the vote a user already has changes nothing and sends nothing.
+For a kind whose `list_visibility` is `self` the payload carries the event, the
+target, the aggregate and the reaction counts but not `user_id`, `value`,
+`reaction`, `previous_value` or `previous_reaction`: a subscriber learns the new
+totals, never who voted what.
 
 ## Gather
 
@@ -185,6 +195,35 @@ ORDER BY "r"."count" DESC, "item"."id" DESC LIMIT 11 OFFSET 0
 To rank by one reaction instead, join `vote_reaction_count` with a condition on
 `reaction` and sort by its `count`; the index
 `vote_reaction_count (kind, target_type, reaction, count DESC)` serves it.
+
+The same two gathers as JSON definitions (the YAML files hold them with their
+labels and display):
+
+```json
+{"base_table": "item", "item_type": "article", "stage_aware": true,
+ "access": {"permission": "view rating results"},
+ "filters": [
+   {"field": "status", "operator": "equals", "value": 1},
+   {"field": "count", "table_alias": "r", "operator": "greater_or_equal", "value": 3}],
+ "relationships": [{"name": "r", "target_table": "vote_aggregate",
+   "local_field": "id", "foreign_field": "target_id",
+   "conditions": [
+     {"field": "kind", "operator": "equals", "value": "rating"},
+     {"field": "target_type", "operator": "equals", "value": "item"}]}],
+ "sorts": [{"field": "bayesian", "table_alias": "r", "direction": "desc"}]}
+```
+
+```json
+{"base_table": "item", "item_type": "article", "stage_aware": true,
+ "access": {"permission": "view reactions results"},
+ "filters": [{"field": "status", "operator": "equals", "value": 1}],
+ "relationships": [{"name": "r", "target_table": "vote_aggregate",
+   "local_field": "id", "foreign_field": "target_id",
+   "conditions": [
+     {"field": "kind", "operator": "equals", "value": "reactions"},
+     {"field": "target_type", "operator": "equals", "value": "item"}]}],
+ "sorts": [{"field": "count", "table_alias": "r", "direction": "desc"}]}
+```
 
 ## Your data
 

@@ -4,12 +4,13 @@
 //! The registry is loaded at startup and reloaded on every server when a kind
 //! changes, through the `VoteKinds` cache generation. Loading it also
 //! registers `vote`, `vote_aggregate` and `vote_reaction_count` as tables a
-//! gather may join, the `vote` scope following the kinds that are public.
+//! gather may join, the `vote` scope reading which kinds are public from `vote_kind`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use anyhow::{Context as _, Result};
+use sea_query::{Alias, Expr, Query};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -19,8 +20,12 @@ use crate::gather::{JoinableTable, RowScope, register_joinable_table};
 pub const DEFAULT_STARS_MAX: u32 = 5;
 /// The default prior weight `C`, in votes.
 pub const DEFAULT_PRIOR_WEIGHT: f64 = 5.0;
-/// The lowest star value: a scale runs from 1 (0.5 with half stars) to `max`.
+/// The lowest whole star value.
 pub const STARS_MIN: f64 = 1.0;
+/// The lowest half star value.
+pub const HALF_STARS_MIN: f64 = 0.5;
+/// The most reactions one reaction kind may have.
+pub const MAX_REACTIONS: usize = 24;
 
 /// What a kind's value means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +45,7 @@ pub enum KindType {
 pub enum ListVisibility {
     /// A user sees only their own votes.
     #[default]
+    #[serde(rename = "self")]
     SelfOnly,
     /// Anyone who may view the target sees every vote.
     Public,
@@ -169,11 +175,10 @@ impl VoteKind {
                 if !weight.is_finite() || weight < 0.0 {
                     errors.push("prior_weight must be zero or more".to_string());
                 }
-                let mean = *self
-                    .prior_mean
-                    .get_or_insert((STARS_MIN + f64::from(max)) / 2.0);
-                if !mean.is_finite() || mean < STARS_MIN || mean > f64::from(max) {
-                    errors.push(format!("prior_mean {mean} is outside 1 to {max}"));
+                let low = self.lowest();
+                let mean = *self.prior_mean.get_or_insert((low + f64::from(max)) / 2.0);
+                if !mean.is_finite() || mean < low || mean > f64::from(max) {
+                    errors.push(format!("prior_mean {mean} is outside {low} to {max}"));
                 }
                 if !self.reactions.is_empty() {
                     errors.push("reactions belong to a reaction kind".to_string());
@@ -193,6 +198,9 @@ impl VoteKind {
         if self.kind_type == KindType::Reaction {
             if self.reactions.is_empty() {
                 self.reactions = default_reactions();
+            }
+            if self.reactions.len() > MAX_REACTIONS {
+                errors.push(format!("a kind has at most {MAX_REACTIONS} reactions"));
             }
             let mut seen = std::collections::HashSet::new();
             for r in &self.reactions {
@@ -214,6 +222,15 @@ impl VoteKind {
             Ok(self)
         } else {
             Err(errors)
+        }
+    }
+
+    /// The lowest value a `stars` ballot may take.
+    pub fn lowest(&self) -> f64 {
+        if self.half_stars {
+            HALF_STARS_MIN
+        } else {
+            STARS_MIN
         }
     }
 
@@ -245,7 +262,7 @@ impl VoteKind {
             KindType::Stars => (
                 self.prior_weight.unwrap_or(DEFAULT_PRIOR_WEIGHT),
                 self.prior_mean.unwrap_or(
-                    (STARS_MIN + f64::from(self.max.unwrap_or(DEFAULT_STARS_MAX))) / 2.0,
+                    (self.lowest() + f64::from(self.max.unwrap_or(DEFAULT_STARS_MAX))) / 2.0,
                 ),
             ),
             _ => (0.0, 0.0),
@@ -267,7 +284,7 @@ impl VoteKind {
                 let v = value.ok_or("value is required")?;
                 let max = f64::from(self.max.unwrap_or(DEFAULT_STARS_MAX));
                 let step = if self.half_stars { 0.5 } else { 1.0 };
-                let low = if self.half_stars { 0.5 } else { STARS_MIN };
+                let low = self.lowest();
                 if !v.is_finite() || v < low || v > max || (v / step).fract() != 0.0 {
                     return Err(format!("value must be {low} to {max} in steps of {step}"));
                 }
@@ -376,19 +393,25 @@ pub async fn reload(pool: &PgPool) -> Result<()> {
         .into_iter()
         .map(|k| (k.name.clone(), Arc::new(k)))
         .collect();
-    let public: Vec<String> = map
-        .values()
-        .filter(|k| k.list_visibility == ListVisibility::Public)
-        .map(|k| k.name.clone())
-        .collect();
     *REGISTRY.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
-    register_gather_tables(public);
+    register_gather_tables();
     Ok(())
 }
 
+/// The names of the kinds whose votes anyone may read.
+fn public_kind_names() -> sea_query::SelectStatement {
+    Query::select()
+        .column(Alias::new("name"))
+        .from(Alias::new("vote_kind"))
+        .and_where(Expr::cust("config->>'list_visibility' = 'public'"))
+        .to_owned()
+}
+
 /// Register the vote tables as joinable. `vote` is scoped to the viewer's own
-/// rows plus those of the kinds that are public.
-pub fn register_gather_tables(public_kinds: Vec<String>) {
+/// rows plus those of the kinds that are public, read from `vote_kind` each
+/// time a gather runs, so a kind made private stops being readable at once on
+/// every server.
+pub fn register_gather_tables() {
     let tables = [
         JoinableTable {
             table: "vote_aggregate".into(),
@@ -421,9 +444,9 @@ pub fn register_gather_tables(public_kinds: Vec<String>) {
                 RowScope::OwnerIsViewer {
                     column: "user_id".into(),
                 },
-                RowScope::ColumnIn {
+                RowScope::ColumnInSubquery {
                     column: "kind".into(),
-                    values: public_kinds,
+                    query: public_kind_names,
                 },
             ])),
             ..Default::default()
@@ -439,21 +462,52 @@ pub fn register_gather_tables(public_kinds: Vec<String>) {
 
 /// Save a kind (already [normalized](VoteKind::normalized)) and make every
 /// server read it.
+///
+/// The stored row is locked while it is checked and written, so a vote cast
+/// meanwhile (which holds the row shared) either commits first and is covered
+/// by the check and the rewrite, or waits and reads the new configuration.
 pub async fn save(pool: &PgPool, kind: &VoteKind) -> Result<()> {
-    // Votes cast under one type mean nothing under another.
-    if let Some(existing) = find(pool, &kind.name).await?
-        && existing.kind_type != kind.kind_type
-    {
-        let has_votes: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM vote WHERE kind = $1)")
-                .bind(&kind.name)
-                .fetch_one(pool)
-                .await?;
-        if has_votes {
-            anyhow::bail!(
-                "vote_kind.{} has votes, so its type cannot change; delete the kind first",
-                kind.name
-            );
+    let mut tx = pool.begin().await?;
+    let stored: Option<(serde_json::Value,)> =
+        sqlx::query_as("SELECT config FROM vote_kind WHERE name = $1 FOR UPDATE")
+            .bind(&kind.name)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("failed to read the vote kind")?;
+    let existing = stored.and_then(|(c,)| parse(kind.name.clone(), c));
+    if let Some(existing) = &existing {
+        // Votes cast under one type mean nothing under another.
+        if existing.kind_type != kind.kind_type {
+            let has_votes: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM vote WHERE kind = $1)")
+                    .bind(&kind.name)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if has_votes {
+                anyhow::bail!(
+                    "vote_kind.{} has votes, so its type cannot change; delete the kind first",
+                    kind.name
+                );
+            }
+        }
+        // A reaction in use cannot be dropped: its votes would still count in
+        // the totals but show under no reaction.
+        if kind.kind_type == KindType::Reaction {
+            let keys: Vec<String> = kind.reactions.iter().map(|r| r.key.clone()).collect();
+            let in_use: Option<String> = sqlx::query_scalar(
+                "SELECT reaction FROM vote_reaction_count \
+                 WHERE kind = $1 AND reaction <> ALL($2) LIMIT 1",
+            )
+            .bind(&kind.name)
+            .bind(&keys)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(key) = in_use {
+                anyhow::bail!(
+                    "vote_kind.{} has votes for reaction '{key}', so it cannot be removed",
+                    kind.name
+                );
+            }
         }
     }
     let now = chrono::Utc::now().timestamp();
@@ -465,20 +519,25 @@ pub async fn save(pool: &PgPool, kind: &VoteKind) -> Result<()> {
     .bind(&kind.name)
     .bind(serde_json::to_value(kind).context("failed to serialise the vote kind")?)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("failed to save the vote kind")?;
-    // A changed prior moves every stored Bayesian average.
+    // A changed prior moves every stored Bayesian average; an edit that leaves
+    // it alone touches no aggregate.
     let (weight, mean) = kind.prior();
-    sqlx::query(
-        "UPDATE vote_aggregate SET bayesian = ($2 * $3 + sum) / ($2 + count) WHERE kind = $1",
-    )
-    .bind(&kind.name)
-    .bind(weight)
-    .bind(mean)
-    .execute(pool)
-    .await
-    .context("failed to recompute the Bayesian averages")?;
+    if existing.is_some_and(|e| e.prior() != (weight, mean)) {
+        sqlx::query(
+            "UPDATE vote_aggregate SET bayesian = ($2 * $3 + sum) / ($2 + count) \
+             WHERE kind = $1",
+        )
+        .bind(&kind.name)
+        .bind(weight)
+        .bind(mean)
+        .execute(&mut *tx)
+        .await
+        .context("failed to recompute the Bayesian averages")?;
+    }
+    tx.commit().await?;
     changed(pool).await;
     Ok(())
 }
@@ -618,5 +677,60 @@ mod tests {
         let k = stars();
         assert_eq!(k.vote_permission(), "vote rating");
         assert_eq!(k.results_permission(), "view rating results");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod visibility_and_scale_tests {
+    use super::*;
+
+    #[test]
+    fn list_visibility_reads_the_documented_spelling() {
+        for (text, want) in [
+            ("self", ListVisibility::SelfOnly),
+            ("public", ListVisibility::Public),
+        ] {
+            let kind: VoteKind = serde_json::from_value(serde_json::json!({
+                "name": "k", "label": "K", "type": "updown", "item_types": ["page"],
+                "list_visibility": text
+            }))
+            .unwrap();
+            assert_eq!(kind.list_visibility, want);
+        }
+        let kind: VoteKind = serde_json::from_value(serde_json::json!({
+            "name": "k", "label": "K", "type": "updown", "item_types": ["page"],
+            "list_visibility": "public"
+        }))
+        .unwrap();
+        let again: VoteKind = serde_json::from_value(serde_json::to_value(&kind).unwrap()).unwrap();
+        assert_eq!(again.list_visibility, ListVisibility::Public);
+    }
+
+    #[test]
+    fn a_half_star_scale_has_its_own_midpoint_and_accepts_half_a_star_as_a_prior() {
+        let mut k: VoteKind = serde_json::from_value(serde_json::json!({
+            "name": "k", "label": "K", "type": "stars", "item_types": ["page"],
+            "half_stars": true
+        }))
+        .unwrap();
+        assert_eq!(k.clone().normalized().unwrap().prior_mean, Some(2.75));
+        k.prior_mean = Some(0.5);
+        assert!(k.normalized().is_ok());
+    }
+
+    #[test]
+    fn a_reaction_set_has_a_bound() {
+        let mut k: VoteKind = serde_json::from_value(serde_json::json!({
+            "name": "k", "label": "K", "type": "reaction", "item_types": ["page"]
+        }))
+        .unwrap();
+        k.reactions = (0..=MAX_REACTIONS)
+            .map(|i| Reaction {
+                key: format!("r{i}"),
+                label: "R".into(),
+            })
+            .collect();
+        assert!(k.normalized().is_err());
     }
 }

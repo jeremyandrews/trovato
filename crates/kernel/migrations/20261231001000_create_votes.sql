@@ -45,6 +45,8 @@ CREATE INDEX IF NOT EXISTS idx_vote_aggregate_bayesian
     ON vote_aggregate (kind, target_type, bayesian DESC);
 CREATE INDEX IF NOT EXISTS idx_vote_aggregate_count
     ON vote_aggregate (kind, target_type, count DESC);
+-- A deleted target is found without naming a kind.
+CREATE INDEX IF NOT EXISTS idx_vote_aggregate_target ON vote_aggregate (target_type, target_id);
 
 CREATE TABLE IF NOT EXISTS vote_reaction_count (
     kind VARCHAR(64) NOT NULL,
@@ -56,6 +58,8 @@ CREATE TABLE IF NOT EXISTS vote_reaction_count (
 );
 CREATE INDEX IF NOT EXISTS idx_vote_reaction_count_rank
     ON vote_reaction_count (kind, target_type, reaction, count DESC);
+CREATE INDEX IF NOT EXISTS idx_vote_reaction_count_target
+    ON vote_reaction_count (target_type, target_id);
 
 -- Rebuild the aggregates of one target and kind from `vote`. The prior is read
 -- from the kind's stored configuration: `bayesian = (C * m + sum) / (C + count)`.
@@ -105,19 +109,34 @@ CREATE OR REPLACE TRIGGER vote_purge_comment AFTER DELETE ON comment
     FOR EACH ROW EXECUTE FUNCTION vote_purge_target('comment');
 
 -- A deleted user takes their votes, and every target they voted on is recounted.
+-- The targets are locked first, in one order, before any vote goes: two accounts
+-- deleted at once with targets in common take the locks in the same order, and a
+-- vote being cast (which takes the one lock it needs, then writes) never waits
+-- on a lock this holds while this waits on it.
 CREATE OR REPLACE FUNCTION vote_purge_user_votes(p_user UUID) RETURNS VOID AS $$
 DECLARE
-    t RECORD;
+    ks TEXT[];
+    ts TEXT[];
+    ids UUID[];
+    i INT;
 BEGIN
-    FOR t IN SELECT DISTINCT kind, target_type, target_id FROM vote WHERE user_id = p_user LOOP
-        DELETE FROM vote
-         WHERE user_id = p_user AND kind = t.kind
-           AND target_type = t.target_type AND target_id = t.target_id;
-        PERFORM vote_recompute(t.kind, t.target_type, t.target_id);
+    SELECT COALESCE(array_agg(kind), '{}'), COALESCE(array_agg(target_type), '{}'),
+           COALESCE(array_agg(target_id), '{}')
+      INTO ks, ts, ids
+      FROM (SELECT DISTINCT kind, target_type, target_id FROM vote
+             WHERE user_id = p_user ORDER BY kind, target_type, target_id) d;
+    FOR i IN 1 .. COALESCE(array_length(ks, 1), 0) LOOP
+        PERFORM pg_advisory_xact_lock(hashtextextended(ks[i] || ':' || ts[i] || ':' || ids[i]::text, 0));
+    END LOOP;
+    DELETE FROM vote WHERE user_id = p_user;
+    FOR i IN 1 .. COALESCE(array_length(ks, 1), 0) LOOP
+        PERFORM vote_recompute(ks[i], ts[i], ids[i]);
     END LOOP;
 END;
 $$ LANGUAGE plpgsql;
 
+-- AFTER the delete, so a vote cast for this user meanwhile (which holds the
+-- user row shared) either finishes first and is purged here, or finds no user.
 CREATE OR REPLACE FUNCTION vote_purge_user() RETURNS TRIGGER AS $$
 BEGIN
     PERFORM vote_purge_user_votes(OLD.id);
@@ -125,5 +144,5 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE OR REPLACE TRIGGER vote_purge_user BEFORE DELETE ON users
+CREATE OR REPLACE TRIGGER vote_purge_user AFTER DELETE ON users
     FOR EACH ROW EXECUTE FUNCTION vote_purge_user();

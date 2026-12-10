@@ -15,9 +15,10 @@ use uuid::Uuid;
 use super::helpers::{get_user_context, require_csrf_header, user_context_for};
 use crate::error::AppError;
 use crate::state::AppState;
+use crate::tap::UserContext;
 use crate::votes::VoteKind;
 use crate::votes::service::{self, VoteError};
-use crate::votes::store::{Ballot, Tally};
+use crate::votes::store::{Ballot, Outcome, Tally};
 
 /// The routes.
 pub fn api() -> super::api::ApiRoutes {
@@ -94,6 +95,24 @@ fn body(
     })
 }
 
+/// The answer to a write: the caller's own ballot always, the totals only to
+/// a caller who may read this kind's results.
+fn write_body(
+    ctx: &UserContext,
+    kind: &VoteKind,
+    target_type: &str,
+    target_id: Uuid,
+    outcome: &Outcome,
+    mine: Option<&Ballot>,
+) -> Value {
+    let tally = if ctx.can(&kind.results_permission()) {
+        outcome.tally.clone()
+    } else {
+        Tally::default()
+    };
+    body(kind, target_type, target_id, &tally, mine)
+}
+
 async fn read_votes(
     State(state): State<AppState>,
     session: Session,
@@ -122,7 +141,7 @@ async fn cast_vote(
     let user = super::helpers::require_login_json(&state, &session).await?;
     require_csrf_header(&session, &headers).await?;
     let ctx = user_context_for(&state, &user).await;
-    let outcome = service::cast(
+    let (kind, outcome) = service::cast(
         &state,
         &ctx,
         &kind_name,
@@ -133,13 +152,12 @@ async fn cast_vote(
     )
     .await
     .map_err(map)?;
-    let kind = crate::votes::kinds::get(&kind_name)
-        .ok_or_else(|| AppError::with_status(StatusCode::NOT_FOUND, "Vote kind not found"))?;
-    Ok(Json(body(
+    Ok(Json(write_body(
+        &ctx,
         &kind,
         &target_type,
         target_id,
-        &outcome.tally,
+        &outcome,
         outcome.current.as_ref(),
     )))
 }
@@ -153,16 +171,15 @@ async fn retract_vote(
     let user = super::helpers::require_login_json(&state, &session).await?;
     require_csrf_header(&session, &headers).await?;
     let ctx = user_context_for(&state, &user).await;
-    let outcome = service::retract(&state, &ctx, &kind_name, &target_type, target_id)
+    let (kind, outcome) = service::retract(&state, &ctx, &kind_name, &target_type, target_id)
         .await
         .map_err(map)?;
-    let kind = crate::votes::kinds::get(&kind_name)
-        .ok_or_else(|| AppError::with_status(StatusCode::NOT_FOUND, "Vote kind not found"))?;
-    Ok(Json(body(
+    Ok(Json(write_body(
+        &ctx,
         &kind,
         &target_type,
         target_id,
-        &outcome.tally,
+        &outcome,
         None,
     )))
 }

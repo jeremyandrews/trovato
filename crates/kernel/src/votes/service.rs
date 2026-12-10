@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::kinds::{self, VoteKind};
+use super::kinds::{self, ListVisibility, VoteKind};
 use super::store::{self, Ballot, Outcome, Tally};
 use crate::models::comment::CommentStatus;
 use crate::state::AppState;
@@ -136,7 +136,7 @@ pub async fn cast(
     target_id: Uuid,
     value: Option<f64>,
     reaction: Option<&str>,
-) -> Result<Outcome, VoteError> {
+) -> Result<(Arc<VoteKind>, Outcome), VoteError> {
     let kind = kind_for(kind_name)?;
     if !voter.authenticated {
         return Err(VoteError::Anonymous);
@@ -171,9 +171,13 @@ pub async fn cast(
         voter.id,
         Some(Ballot { value, reaction }),
     )
-    .await?;
-    after_commit(state, &kind, &target, voter.id, &outcome).await;
-    Ok(outcome)
+    .await
+    .map_err(applied)?;
+    // Casting what the voter already cast changes nothing: no purge, no tap.
+    if outcome.previous != outcome.current {
+        after_commit(state, &kind, &target, voter.id, &outcome).await;
+    }
+    Ok((kind, outcome))
 }
 
 /// Retract `voter`'s vote on a target. Needs only that the voter may view it.
@@ -183,7 +187,7 @@ pub async fn retract(
     kind_name: &str,
     target_type: &str,
     target_id: Uuid,
-) -> Result<Outcome, VoteError> {
+) -> Result<(Arc<VoteKind>, Outcome), VoteError> {
     let kind = kind_for(kind_name)?;
     if !voter.authenticated {
         return Err(VoteError::Anonymous);
@@ -204,11 +208,12 @@ pub async fn retract(
         voter.id,
         None,
     )
-    .await?;
+    .await
+    .map_err(applied)?;
     if outcome.previous.is_some() {
         after_commit(state, &kind, &target, voter.id, &outcome).await;
     }
-    Ok(outcome)
+    Ok((kind, outcome))
 }
 
 /// What a viewer sees of a target's votes: the tally (with `view <kind>
@@ -234,20 +239,24 @@ pub async fn read(
             kind.name, target.target_type
         )));
     }
-    let tally = store::tally(state.db(), &kind.name, target.target_type, target.id).await?;
-    let mine = if viewer.authenticated {
-        store::user_vote(
-            state.db(),
-            &kind.name,
-            target.target_type,
-            target.id,
-            viewer.id,
-        )
-        .await?
-    } else {
-        None
-    };
+    let (tally, mine) = store::read(
+        state.db(),
+        &kind.name,
+        target.target_type,
+        target.id,
+        viewer.authenticated.then_some(viewer.id),
+    )
+    .await?;
     Ok((kind, tally, mine))
+}
+
+/// A vote whose kind, target or voter was deleted meanwhile is refused as not
+/// found.
+fn applied(e: anyhow::Error) -> VoteError {
+    match e.downcast_ref::<store::Gone>() {
+        Some(store::Gone(what)) => VoteError::NotFound(what),
+        None => VoteError::Internal(e),
+    }
 }
 
 async fn limit(state: &AppState, user: Uuid) -> Result<(), VoteError> {
@@ -296,20 +305,26 @@ pub fn event_payload(
         (Some(_), Some(_)) => "change",
         _ => "retract",
     };
-    json!({
+    let mut payload = json!({
         "event": event,
         "kind": kind.name,
         "target_type": target.target_type,
         "target_id": target.id,
         "item_id": target.item_id,
-        "user_id": user_id,
-        "value": outcome.current.as_ref().map(|b| b.value),
-        "reaction": outcome.current.as_ref().and_then(|b| b.reaction.clone()),
-        "previous_value": outcome.previous.as_ref().map(|b| b.value),
-        "previous_reaction": outcome.previous.as_ref().and_then(|b| b.reaction.clone()),
         "aggregate": outcome.tally.aggregate,
         "reactions": outcome.tally.reactions,
-    })
+    });
+    // Who voted what is only for a kind whose votes are public; a subscriber
+    // to a private kind learns the new totals, not the voter or the ballot.
+    if kind.list_visibility == ListVisibility::Public {
+        payload["user_id"] = json!(user_id);
+        payload["value"] = json!(outcome.current.as_ref().map(|b| b.value));
+        payload["reaction"] = json!(outcome.current.as_ref().and_then(|b| b.reaction.clone()));
+        payload["previous_value"] = json!(outcome.previous.as_ref().map(|b| b.value));
+        payload["previous_reaction"] =
+            json!(outcome.previous.as_ref().and_then(|b| b.reaction.clone()));
+    }
+    payload
 }
 
 #[cfg(test)]
@@ -349,6 +364,10 @@ mod tests {
         };
         let p = event_payload(&kind, &target, Uuid::nil(), &outcome);
         assert_eq!(p["event"], "cast");
+        assert!(p.get("value").is_none() && p.get("user_id").is_none());
+        let mut public = kind.clone();
+        public.list_visibility = ListVisibility::Public;
+        let p = event_payload(&public, &target, Uuid::nil(), &outcome);
         assert_eq!(p["value"], 4.0);
         assert_eq!(p["aggregate"]["count"], 1);
         outcome.previous = outcome.current.clone();
@@ -358,7 +377,7 @@ mod tests {
         );
         outcome.current = None;
         outcome.tally.aggregate = None;
-        let p = event_payload(&kind, &target, Uuid::nil(), &outcome);
+        let p = event_payload(&public, &target, Uuid::nil(), &outcome);
         assert_eq!(p["event"], "retract");
         assert_eq!(p["previous_value"], 4.0);
         assert!(p["aggregate"].is_null());

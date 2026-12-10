@@ -350,7 +350,8 @@ How to find out: nothing to check first. Rolling back to the previous release le
 ### Votes: new tables, nothing to do
 
 Votes add four tables (`vote_kind`, `vote`, `vote_aggregate`,
-`vote_reaction_count`), three functions and three delete triggers (on `item`,
+`vote_reaction_count`), four functions (`vote_recompute`, `vote_purge_target`,
+`vote_purge_user_votes`, `vote_purge_user`) and three delete triggers (on `item`,
 `comment` and `users`) that remove a deleted target's or user's votes. The
 migration only adds; the previous release ignores all of it, so a rollback needs
 nothing. No site has a vote kind until one is imported, so nothing changes for
