@@ -308,10 +308,44 @@ fn an_expired_token_fails_on_the_next_call() {
     });
 }
 
+/// A server of this file's own whose cache watcher does not poll while its
+/// tests run: what a server that has not yet heard of another's change is.
+///
+/// The shared app's watcher clears its whole permission cache on every
+/// permissions bump in the process, and the other tests here bump one every
+/// time they make a user or a role, so a stale entry set up on it lasted only
+/// until the next poll (B575b). Built after the shared app, so the shared
+/// app's own watcher keeps its usual interval.
+fn quiet_server() -> &'static TestApp {
+    static QUIET: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+    QUIET.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let _ = shared_app().await;
+                trovato_kernel::cache::generation::set_poll_interval_for_tests(
+                    std::time::Duration::from_secs(3600),
+                );
+                let app = TestApp::with_config(|_| {}).await;
+                trovato_kernel::cache::generation::set_poll_interval_for_tests(
+                    std::time::Duration::ZERO,
+                );
+                // A watcher's first poll runs at once and may clear what
+                // changed since its baseline; let it finish before a test
+                // warms the cache, so no later poll can clear it.
+                tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+                app
+            })
+        })
+        .join()
+        .expect("quiet server init thread panicked")
+    })
+}
+
 #[test]
 fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
     run_test(async {
-        let app = shared_app().await;
+        let app = quiet_server();
         let name = common::username("scope_role");
         app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
             .await;

@@ -688,16 +688,10 @@ fn deleting_the_user_deletes_their_rows() {
 }
 
 /// Leave the fixture plugin disabled so it does not load in other binaries.
-///
-/// Tests in this file run in parallel, so this one is not last: it first
-/// makes sure both apps are built (each `OnceLock` waits for a build already
-/// under way), because an app that read `plugin_status` after the update
-/// would start without the plugin and answer its routes with 404.
 #[test]
 fn zz_leaves_the_fixture_plugin_disabled() {
     common::run_test(async {
         let app = &capable().app;
-        let _ = without_capability();
         sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
             .bind(PLUGIN)
             .execute(&app.db)

@@ -924,13 +924,16 @@ impl FileStorage for LocalFileStorage {
     async fn delete(&self, uri: &str) -> Result<()> {
         let path = self.parse_uri(uri)?;
 
-        if path.exists() {
-            fs::remove_file(&path)
-                .await
-                .context("failed to delete file")?;
-            debug!(uri = %uri, "file deleted");
-        } else {
-            warn!(uri = %uri, "file not found for deletion");
+        // One step, not a check and then a removal: another remover (a second
+        // server's sweep, the command that handed an import over) can take
+        // the file between the two, and a file already gone is what a delete
+        // asks for.
+        match fs::remove_file(&path).await {
+            Ok(()) => debug!(uri = %uri, "file deleted"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warn!(uri = %uri, "file not found for deletion");
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("failed to delete file")),
         }
 
         Ok(())
