@@ -331,3 +331,66 @@ content as before; a member whose account is blocked is refused like
 anyone else. Its feeds, sitemap, search and API answer `503` too. The
 change reaches every server within a poll, with no restart. Enabling the
 blog restores everything.
+
+## The network's own front page
+
+A network has two names a visitor may type: `NETWORK_HOST` (for example
+`trovato.site`), where network administration stays, and the bare
+`BASE_DOMAIN` (`trovato.blog`), under which every blog lives. Both can serve
+the same front page, saying what the network is and which sites it hosts.
+The kernel names neither host; the settings do.
+
+DNS: point both `trovato.site` and `trovato.blog` (and `*.trovato.blog`) at
+the proxy. Certificates: the wildcard `*.trovato.blog` does not cover
+`trovato.blog` itself, so request one DNS-01 certificate naming both
+`trovato.blog` and `*.trovato.blog`; `trovato.site` has its own.
+`/_tenant/domain-allowed` answers `404` for the apex, as for any name under
+`BASE_DOMAIN`, so on-demand issuance never covers it.
+
+Then, in this order:
+
+```sh
+trovato config import deploy/network-site/config
+trovato blog domain add default trovato.blog
+```
+
+The first loads a starting page from the repository: one Basic Page item,
+its alias `/hosting`, and `site_front_page` set to that alias, so `/` on the
+network serves it. Before importing, check the contact address in
+`deploy/network-site/config/item.0193a5a0-0b44-7000-8000-000000000001.yml`
+(`hosting@trovato.site`, in the "Request an invite" link and the last line):
+it is the one value meant to be changed. Running
+the import again writes the same rows, so it changes nothing; it also puts
+back any edit made since in the item editor, so after the first import edit
+the page there, not the file.
+
+The second routes `trovato.blog` to the default blog, the network itself,
+with no restart: running servers pick it up within a poll (250&nbsp;ms). Only the default blog may take the `BASE_DOMAIN`
+apex; `NETWORK_HOST` is refused for every blog, and a name another blog
+already holds is refused naming that blog. The network's links and canonical
+addresses stay on `SITE_URL` on both names, and signing in on `trovato.blog`
+is a separate session from `trovato.site`. `trovato.blog` is not the network
+host: network administration, the audit log and network wide gathers answer
+on `trovato.site` only, so keep the front page an ordinary item, as shipped.
+
+`site_front_page` is the network's setting, and every blog's `/` tries it
+first. The alias `/hosting` belongs to the network, so on a blog it misses
+and `/` answers the blog's own listing, after one lookup and a `404` render
+(logged once as "front page answered 404"). A blog that gives one of its own
+items the alias `/hosting` would show that item at its `/`.
+
+To feature a hosted site, once its owner has opted in, edit the page
+(Content, then "Sites built with Trovato") and replace the line "None yet:
+the first sites are moving in now." in the `featured-sites` list with one
+line per site, each in the same markup: its name linked to its full address
+and one line saying what it is:
+
+```html
+<li><a href="https://jibnotes.trovato.blog">Jib notes</a>: notes on sailing small boats.</li>
+```
+
+The "Want a site here?" section (`id="get-a-site"`) has one link, "Request
+an invite", mailing `hosting@trovato.site`. It is the single place a later
+invite request form at `/invite`, and after 1.0 signup, takes over: change
+that link and nothing else. The body is Full HTML, because Filtered HTML
+removes the ids the list and that section carry.

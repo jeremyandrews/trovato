@@ -1011,7 +1011,9 @@ pub async fn check_rate_limit(
 
     match checked {
         Ok(()) => next.run(request).await,
-        Err(retry_after) => rate_limit_response(retry_after),
+        Err(retry_after) => {
+            crate::routes::api_search::rate_limited_response(request, retry_after).await
+        }
     }
 }
 
@@ -1076,7 +1078,7 @@ pub async fn check_authenticated_rate_limit(
             .check_as(category, &user_key, RateLimitCaller::User(&roles))
             .await
         {
-            return rate_limit_response(retry_after);
+            return crate::routes::api_search::rate_limited_response(request, retry_after).await;
         }
     }
 

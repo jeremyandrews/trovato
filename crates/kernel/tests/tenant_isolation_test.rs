@@ -7612,3 +7612,149 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
+
+/// `/` on `host`, anonymously: its status and page.
+async fn front_page_on(app: &TestApp, host: &str) -> (StatusCode, String) {
+    send(app, host, "", Method::GET, "/", None).await
+}
+
+#[test]
+fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_blog() {
+    use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+    use trovato_kernel::services::tenant_service::add_domain;
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg44-a", admin).await;
+        let machine_a = machine_name_of(app, tenant_a).await;
+        let title_a = format!("bg44 promoted on A {}", short_suffix());
+        let item_a = item_on(app, tenant_a, &title_a, admin, json!({}))
+            .await
+            .expect("an item on A");
+        sqlx::query("UPDATE item SET promote = 1 WHERE id = $1")
+            .bind(item_a)
+            .execute(&app.db)
+            .await
+            .expect("promote A's item");
+
+        // The apex must be free, so the cleanup below removes only the row
+        // this test adds.
+        let (status, _) = front_page_on(app, BASE_DOMAIN).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the apex before it is added");
+        let taken: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tenant_domain WHERE hostname = $1)")
+                .bind(BASE_DOMAIN)
+                .fetch_one(&app.db)
+                .await
+                .expect("look for the apex");
+        assert!(!taken, "the apex is already registered");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tenant_domain WHERE hostname = $1")
+                .bind(BASE_DOMAIN)
+                .execute(&db)
+                .await;
+            trovato_kernel::cache::generation::bump(
+                trovato_kernel::cache::generation::CacheKind::TenantDomains,
+            );
+        });
+        add_domain(
+            &app.db,
+            "default",
+            BASE_DOMAIN,
+            Some(BASE_DOMAIN),
+            Some(NETWORK_HOST),
+        )
+        .await
+        .expect("the default blog takes the apex");
+        wait_for_route(app, BASE_DOMAIN, DEFAULT_TENANT_ID).await;
+
+        let mut failures = Vec::new();
+        // Another test may promote an item between the two reads, so the
+        // pair is read again until it agrees or the tries run out.
+        let mut pages = Vec::new();
+        for _ in 0..5 {
+            let network = front_page_on(app, NETWORK_HOST).await;
+            let apex = front_page_on(app, BASE_DOMAIN).await;
+            let agree = network == apex;
+            pages = vec![network, apex];
+            if agree {
+                break;
+            }
+        }
+        if pages[0].0 != StatusCode::OK || pages[0] != pages[1] {
+            failures.push(format!(
+                "the network host answered {} and the apex {}, with different pages: {}",
+                pages[0].0,
+                pages[1].0,
+                pages[0].1 != pages[1].1
+            ));
+        }
+        if pages[1].1.contains(&title_a) {
+            failures.push("the apex listed blog A's item".into());
+        }
+        let (status, body) = front_page_on(app, &host_a).await;
+        if status != StatusCode::OK || !body.contains(&title_a) {
+            failures.push(format!("A's own front page answered {status}"));
+        }
+        if let Some(address) = app.state.tenant_domains().address_of(DEFAULT_TENANT_ID) {
+            failures.push(format!("the network's address became {address}"));
+        }
+        let (status, _) = front_page_on(app, &format!("bg44-nobody.{BASE_DOMAIN}")).await;
+        if status != StatusCode::NOT_FOUND {
+            failures.push(format!("an unknown host answered {status}"));
+        }
+
+        let custom = format!("bg44-{}.example", short_suffix());
+        add_domain(
+            &app.db,
+            &machine_a,
+            &custom,
+            Some(BASE_DOMAIN),
+            Some(NETWORK_HOST),
+        )
+        .await
+        .expect("A takes a custom domain");
+
+        // Each refused with nothing written; the error names the blog that
+        // holds a name already taken.
+        for (blog, hostname, says) in [
+            (machine_a.as_str(), BASE_DOMAIN, "cannot be"),
+            ("default", NETWORK_HOST, "cannot be"),
+            (machine_a.as_str(), NETWORK_HOST, "cannot be"),
+            ("default", custom.as_str(), machine_a.as_str()),
+            ("default", BASE_DOMAIN, "default"),
+        ] {
+            match add_domain(
+                &app.db,
+                blog,
+                hostname,
+                Some(BASE_DOMAIN),
+                Some(NETWORK_HOST),
+            )
+            .await
+            {
+                Ok(_) => failures.push(format!("{blog} took {hostname}")),
+                Err(e) if !format!("{e:#}").contains(says) => {
+                    failures.push(format!("{blog} taking {hostname} was refused with: {e:#}"));
+                }
+                Err(_) => {}
+            }
+        }
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tenant_domain WHERE hostname IN ($1, $2) OR tenant_id = $3",
+        )
+        .bind(BASE_DOMAIN)
+        .bind(NETWORK_HOST)
+        .bind(tenant_a)
+        .fetch_one(&app.db)
+        .await
+        .expect("count the rows");
+        if rows != 3 {
+            failures.push(format!("a refusal wrote a row: {rows} rows, not 3"));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}

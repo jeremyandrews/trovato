@@ -1,0 +1,4 @@
+# The `datetime` look (docs/design/display.md, section 2): a date and time in
+# the field's own zone, with the zone's abbreviation.
+label = "Date and time"
+accepts = ["datetime"]

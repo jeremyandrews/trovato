@@ -51,6 +51,8 @@ async fn build_app() -> TestApp {
     pool.close().await;
 
     TestApp::with_config(|config| {
+        config.site_url = "http://localhost:3000".to_string();
+        config.smtp_host = None;
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
         }
@@ -153,6 +155,41 @@ fn a_plugin_admin_page_renders_the_kernel_sidebar_with_the_plugins_own_link() {
 
 /// A viewer without the plugin link's permission does not see it — on the
 /// plugin's own admin page, and on a kernel one.
+/// A plugin's admin page, reached at a public address, carries the site
+/// problems banner for a holder of `administer site`, as a kernel admin page
+/// does (B497).
+#[test]
+fn a_plugin_admin_page_carries_the_site_problems_banner_for_an_administrator() {
+    common::run_test(async {
+        let app = app();
+        let (_id, cookies) = common::user_holding(
+            app,
+            "b497plugin",
+            &["access administration pages", PERM_WRITE, "administer site"],
+        )
+        .await;
+        let response = app
+            .request_with_cookies(
+                Request::get(DASHBOARD_PATH)
+                    .header(axum::http::header::HOST, "example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&bytes);
+        assert!(
+            html.contains("This site&#x27;s address is not set"),
+            "{html}"
+        );
+        assert!(html.contains("This site cannot send email: no mail transport"));
+    });
+}
+
 #[test]
 fn a_viewer_without_the_permission_does_not_see_the_plugin_link() {
     common::run_test(async {

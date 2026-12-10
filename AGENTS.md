@@ -39,6 +39,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --all --lib                        # unit tests, no database or Redis
 ```
 
+Testing, in two commands ([CONTRIBUTING.md](CONTRIBUTING.md#how-to-test-fast)).
+Run `./scripts/ci-build-plugins.sh` once per checkout first:
+
+```sh
+./scripts/test-changed.sh                     # the inner loop: only what your change touches
+./scripts/test-all.sh                         # the last step: every test, in parallel lanes
+```
+
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
 `createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.
 The database need not be fresh or migrated ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
@@ -101,11 +109,12 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 - Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: `(0, 107)`, declared in a manifest as `api_version = "0.107"`
 - CLI subcommands, from `crates/kernel/src/main.rs`:
   - `trovato ai`: `off`, `on`, `status`
-  - `trovato blog`: `create`, `disable`, `enable`, `member`, `role`
+  - `trovato blog`: `create`, `disable`, `domain`, `enable`, `member`, `role`
   - `trovato cache`: `clear`
   - `trovato config`: `export`, `import`
   - `trovato doc`: `convert`
   - `trovato drupal`: `extract`
+  - `trovato export`: `groups`
   - `trovato files`: `migrate-to-s3`
   - `trovato generate`
   - `trovato import`

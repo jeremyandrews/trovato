@@ -290,6 +290,12 @@ pub struct FormElement {
     /// templates translate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub data_options: bool,
+
+    /// A select's options in labelled groups (`<optgroup>`), shown after
+    /// `options`: `(group label, [(value, label)])`. Group labels are site
+    /// data, shown as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_groups: Vec<(String, Vec<(String, String)>)>,
 }
 
 impl FormElement {
@@ -434,7 +440,14 @@ impl FormElement {
             unit: None,
             ajax: None,
             data_options: false,
+            option_groups: Vec::new(),
         }
+    }
+
+    /// Offer a select's options in labelled groups.
+    pub fn option_groups(mut self, groups: Vec<(String, Vec<(String, String)>)>) -> Self {
+        self.option_groups = groups;
+        self
     }
 
     /// Show the option labels as they are: they are site data, not English

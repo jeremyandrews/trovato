@@ -288,6 +288,18 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         .execute(&mut *run.tx)
         .await
         .context("failed to insert the item")?;
+        // A group starts with counts of its own, as `GroupService` gives it.
+        sqlx::query(
+            "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
+             SELECT $1, 0, 0, $2 WHERE EXISTS (SELECT 1 FROM group_type WHERE machine_name = $3) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(r.id)
+        .bind(r.created)
+        .bind(&r.item_type)
+        .execute(&mut *run.tx)
+        .await
+        .context("failed to start the group's counts")?;
     }
 
     let log_default;

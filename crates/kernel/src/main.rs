@@ -211,6 +211,11 @@ enum Commands {
         #[arg(long)]
         skip_upload_limits: bool,
     },
+    /// Write part of the site as import records, for `trovato import`.
+    Export {
+        #[command(subcommand)]
+        action: ExportAction,
+    },
     /// Apply pending kernel and plugin migrations, under one lock.
     ///
     /// Safe to run from several places at once: a second run waits for the
@@ -320,6 +325,11 @@ enum BlogAction {
         #[command(subcommand)]
         action: BlogRoleAction,
     },
+    /// A blog's domains.
+    Domain {
+        #[command(subcommand)]
+        action: BlogDomainAction,
+    },
     /// Disable a blog: it answers 503 "not available" to everyone but its
     /// own members, live without a restart.
     Disable {
@@ -330,6 +340,18 @@ enum BlogAction {
     Enable {
         /// The blog's machine name.
         machine_name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogDomainAction {
+    /// Add a further domain to a blog, live without a restart. The
+    /// `BASE_DOMAIN` apex is taken only by `default`, the network itself.
+    Add {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The host name to route to the blog.
+        hostname: String,
     },
 }
 
@@ -536,6 +558,21 @@ enum LocaleAction {
         language: String,
         /// The `.po` file.
         file: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExportAction {
+    /// Write the site's groups as import records: group types, the groups,
+    /// memberships with their roles, open invitations and content
+    /// relationships (`docs/design/import.md`, "Groups").
+    ///
+    /// The file imports into a site that has the same users, content types
+    /// and content, and importing it again changes nothing.
+    Groups {
+        /// Write the records here instead of standard output.
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
     },
 }
 
@@ -781,7 +818,7 @@ async fn main() -> Result<()> {
     // other command logs where it always has.
     let log_to_stderr = matches!(
         cli.command,
-        Some(Commands::Stage { .. } | Commands::Ai { .. })
+        Some(Commands::Stage { .. } | Commands::Export { .. } | Commands::Ai { .. })
     );
     let log_receiver = init_tracing(log_to_stderr)?;
 
@@ -831,6 +868,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Some(Commands::Export { action }) => run_export_command(action).await,
         Some(Commands::Migrate {
             status,
             dry_run,
@@ -1250,10 +1288,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // with axum's message instead of an explanation of what to do about it.
     routes::sitemap::ensure_reserved_paths_unclaimed(&plugin_menus)?;
 
-    // Every absolute URL a feed or the sitemap emits is built from SITE_URL,
-    // never from the request's Host header; say so once when it cannot be a
-    // public address.
-    routes::feed::warn_if_site_url_unusable(&state.runtime().site_url);
+    state.site_problems().log();
     warn_missing_field_indexes(&state).await;
     state.reconcile_field_indexes();
 
@@ -2237,6 +2272,27 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
+            );
+        }
+        BlogAction::Domain {
+            action:
+                BlogDomainAction::Add {
+                    machine_name,
+                    hostname,
+                },
+        } => {
+            let hostname = services::tenant_service::add_domain(
+                &pool,
+                &machine_name,
+                &hostname,
+                config.runtime.base_domain.as_deref(),
+                config.runtime.network_host.as_deref(),
+            )
+            .await?;
+            println!("{hostname} now serves {machine_name}.");
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
             );
         }
         BlogAction::Disable { machine_name } => {
@@ -3455,6 +3511,34 @@ fn write_images(
             .map_err(|e| format!("{}: {e}", path.display()))?;
         f.write_all(&img.bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+/// `trovato export`: write records in the import format.
+async fn run_export_command(action: ExportAction) -> Result<()> {
+    use std::io::Write;
+    let config = Config::from_env().context("failed to load configuration")?;
+    match action {
+        ExportAction::Groups { output } => {
+            let pool = db::create_pool(&config).await?;
+            let records = import::export_groups(&pool).await?;
+            let mut text = String::new();
+            for record in &records {
+                text.push_str(&record.to_string());
+                text.push('\n');
+            }
+            match output {
+                Some(path) => {
+                    std::fs::write(&path, text)
+                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    eprintln!("Wrote {} records to {}.", records.len(), path.display());
+                }
+                None => std::io::stdout()
+                    .lock()
+                    .write_all(text.as_bytes())
+                    .context("cannot write to standard output")?,
+            }
+        }
     }
     Ok(())
 }

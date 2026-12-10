@@ -954,6 +954,7 @@ async fn render_register_form(
             Err(refusal) => return refusal,
         }
     }
+    super::helpers::add_site_mail_notice(state, &mut context);
     super::helpers::inject_site_context_for(
         state,
         session,
@@ -1241,7 +1242,7 @@ async fn do_register(
     // Registration is an anonymous action — no authenticated user context.
     let user_ctx = crate::tap::UserContext::anonymous();
 
-    let email = state.email();
+    let email = state.account_mail();
     let mail_settings = if let Some(email_service) = email {
         let site_name = SiteConfig::site_name(state.db()).await.unwrap_or_default();
         let notify_admin = SiteConfig::get(state.db(), "notify_admin_on_register")
@@ -1353,7 +1354,7 @@ async fn do_register(
     tx.commit().await?;
     if let Some(email_service) = email {
         email_service.wake();
-    } else {
+    } else if state.email().is_none() {
         tracing::warn!(user_id=%user.id,"SMTP not configured; verification email not sent");
     }
     let committed_user = approval.as_ref().map_or(&user, |update| &update.user);
@@ -2185,7 +2186,7 @@ async fn profile_update(
 
                 // Queue the confirmation; the worker mints the token when it
                 // sends, so it is never stored in the clear (BG18).
-                if let Some(email_service) = state.email() {
+                if let Some(email_service) = state.account_mail() {
                     let site_name = SiteConfig::site_name(state.db()).await.unwrap_or_default();
                     let verify_url = format!(
                         "{}/user/verify-email/{}",
@@ -2217,7 +2218,10 @@ async fn profile_update(
                 }
             }
 
-            let success_msg = if email_changing {
+            let success_msg = if email_changing && state.visible_site_problems().is_some() {
+                "Profile updated, but the verification email could not be sent, so your email address is unchanged. \
+                 Please let the site's owner know."
+            } else if email_changing {
                 "Profile updated. A verification email has been sent to your new address. \
                  Your email will be updated after you confirm the change."
             } else {
