@@ -87,7 +87,7 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
 
 /// Register the admin screens.
 ///
-/// `MenuRoute::api` rather than `MenuDefinition`, because a `MenuDefinition` leaves
+/// `MenuRoute::route` rather than `MenuDefinition`, because a `MenuDefinition` leaves
 /// `handler_type` at `"page"` and the kernel routes to `tap_page` only for a `"route"`
 /// entry — declaring a callback on a page entry produces a path that is registered,
 /// gated, listed and 404.

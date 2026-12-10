@@ -82,19 +82,6 @@ fn toggle_request(posted: &PostedForm) -> (String, String) {
 // Handlers
 // =============================================================================
 
-/// The tools `plugin` has registered and that are live now.
-fn live_tool_names(state: &AppState, plugin: &str) -> Vec<String> {
-    if !state.plugin_tools().is_plugin_live(plugin) {
-        return Vec::new();
-    }
-    state
-        .plugin_tools()
-        .declared_by(plugin)
-        .iter()
-        .map(|tool| tool.name().to_string())
-        .collect()
-}
-
 /// Every tool declaration, Assistant scope and route a plugin declared that the
 /// kernel dropped at startup, with the reason: a bad declaration is loud here
 /// without failing the boot.
@@ -154,6 +141,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     let status_map: std::collections::HashMap<String, &status::PluginStatus> =
         statuses.iter().map(|s| (s.name.clone(), s)).collect();
 
+    let live_tools = state.plugin_tools().live_names_by_plugin();
     let mut rows: Vec<PluginRow> = Vec::new();
 
     // All discovered plugins
@@ -185,7 +173,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             pending_restart: status_map
                 .get(name)
                 .is_some_and(|s| (s.status == STATUS_ENABLED) != state.is_plugin_enabled(name)),
-            tools: live_tool_names(&state, name),
+            tools: live_tools.get(name).cloned().unwrap_or_default(),
         });
     }
 

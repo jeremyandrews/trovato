@@ -365,71 +365,6 @@ pub fn truncate_tool_result(content: &str, max_bytes: usize) -> String {
 }
 
 // =============================================================================
-// Argument checking
-// =============================================================================
-
-/// Check a model's arguments against a tool's schema, shallowly.
-///
-/// Required keys present, and declared property types matching for the scalar
-/// types; nothing deeper. This is not validation on the plugin's behalf — the
-/// plugin still checks what it was sent — it is the cheapest thing that turns
-/// the model's most common mistakes into a message it can act on rather than a
-/// confusing failure inside somebody's tool.
-pub fn check_arguments(schema: &Value, arguments: &Value) -> Result<(), String> {
-    let Some(object) = arguments.as_object() else {
-        return Err("arguments must be a JSON object".to_string());
-    };
-
-    if let Some(required) = schema.get("required").and_then(Value::as_array) {
-        for key in required.iter().filter_map(Value::as_str) {
-            if !object.contains_key(key) || object[key].is_null() {
-                return Err(format!("missing required argument '{key}'"));
-            }
-        }
-    }
-
-    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-        for (key, declared) in properties {
-            let Some(value) = object.get(key) else {
-                continue;
-            };
-            let Some(expected) = declared.get("type").and_then(Value::as_str) else {
-                continue;
-            };
-            let matches = match expected {
-                "string" => value.is_string(),
-                "number" => value.is_number(),
-                "integer" => value.is_i64() || value.is_u64(),
-                "boolean" => value.is_boolean(),
-                "null" => value.is_null(),
-                // Anything else (object, array, a union, no type at all) is the
-                // plugin's business, not ours.
-                _ => true,
-            };
-            if !matches {
-                return Err(format!(
-                    "argument '{key}' must be a {expected}, got {}",
-                    json_type_name(value)
-                ));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn json_type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-// =============================================================================
 // Message building
 // =============================================================================
 
@@ -1031,7 +966,13 @@ fn compact(value: &Value) -> String {
 /// in must still exist and still be one they may open, wherever they press
 /// Apply. The write itself runs through the invoker, as `user`, so the tool's
 /// permission and the service's object level checks run now.
-pub fn may_apply(state: &AppState, user: &UserContext, scope: Option<&str>) -> Result<(), String> {
+pub fn may_apply(
+    state: &AppState,
+    user: &UserContext,
+    scope: Option<&str>,
+    tool: &str,
+    approved_effect: &str,
+) -> Result<(), String> {
     let gone = || "This tool is no longer available.".to_string();
     let scope = state
         .assistant_scopes()
@@ -1040,6 +981,15 @@ pub fn may_apply(state: &AppState, user: &UserContext, scope: Option<&str>) -> R
         .ok_or_else(gone)?;
     if !crate::routes::assistant::may_open(user, &scope) {
         return Err("You may no longer use this assistant.".to_string());
+    }
+    // The scope must still offer the tool, and the tool must still do what the
+    // reviewer was shown: a write redeclared as destructive needs a new review.
+    if !scope.scope.tools.iter().any(|t| t == tool) {
+        return Err(gone());
+    }
+    match crate::tools::descriptor_of(state, tool) {
+        Some(d) if d.effect.as_str() == approved_effect => {}
+        _ => return Err(gone()),
     }
     Ok(())
 }
@@ -1227,46 +1177,6 @@ mod tests {
             let cut = truncate_snapshot(snapshot, max);
             assert!(cut.is_char_boundary(cut.len()));
         }
-    }
-
-    // -------------------------------------------------------------------------
-    // Argument checking
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn arguments_are_checked_for_required_keys_and_declared_types() {
-        let schema = json!({
-            "type": "object",
-            "required": ["color"],
-            "properties": {
-                "color": {"type": "string"},
-                "shade": {"type": "integer"},
-                "extra": {"type": "object"}
-            }
-        });
-
-        assert!(check_arguments(&schema, &json!({"color": "teal"})).is_ok());
-        assert!(check_arguments(&schema, &json!({"color": "teal", "shade": 3})).is_ok());
-        // An undeclared key is the plugin's business, not ours.
-        assert!(check_arguments(&schema, &json!({"color": "teal", "who": 1})).is_ok());
-
-        let missing = check_arguments(&schema, &json!({})).unwrap_err();
-        assert!(missing.contains("color"), "{missing}");
-
-        let wrong = check_arguments(&schema, &json!({"color": 7})).unwrap_err();
-        assert!(wrong.contains("string"), "{wrong}");
-
-        let float = check_arguments(&schema, &json!({"color": "t", "shade": 1.5})).unwrap_err();
-        assert!(float.contains("integer"), "{float}");
-
-        // The `_unparsed` shape a malformed OpenAI arguments string becomes.
-        let unparsed = check_arguments(&schema, &json!({"_unparsed": "{not json"})).unwrap_err();
-        assert!(unparsed.contains("color"), "{unparsed}");
-
-        // Not an object at all.
-        assert!(check_arguments(&schema, &json!("teal")).is_err());
-        // An explicit null does not satisfy a required key.
-        assert!(check_arguments(&schema, &json!({"color": null})).is_err());
     }
 
     // -------------------------------------------------------------------------

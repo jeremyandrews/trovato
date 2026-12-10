@@ -1029,19 +1029,19 @@ impl AppState {
             let results = tap_dispatcher
                 .dispatch("tap_tools", "{}", tools_state)
                 .await;
-            let declared: std::collections::HashSet<String> = plugin_permissions
+            let declared: std::collections::HashSet<(String, String)> = plugin_permissions
                 .permissions()
                 .iter()
-                .map(|p| p.name.clone())
+                .map(|p| (p.plugin.clone(), p.name.clone()))
                 .collect();
             let tools = crate::tools::PluginTools::from_tap_results_checked(
                 results
                     .into_iter()
                     .map(|r| (r.plugin_name, r.output))
                     .collect(),
-                &|permission| {
+                &|plugin, permission| {
                     crate::models::role::KERNEL_PERMISSIONS.contains(&permission)
-                        || declared.contains(permission)
+                        || declared.contains(&(plugin.to_string(), permission.to_string()))
                 },
             );
             // Only the enabled plugins are loaded, so every one that answered is

@@ -51,17 +51,14 @@ pub fn router() -> Router<AppState> {
 }
 
 /// The risk a person is told: a destructive proposal is high, anything else
-/// that writes is normal. An Assistant proposal carries the plugin's own word.
-fn risk_of(proposal: &Proposal) -> &str {
-    proposal
-        .details
-        .get("risk")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(if proposal.is_destructive() {
-            "high"
-        } else {
-            "normal"
-        })
+/// that writes is normal. It comes from the recorded effect alone; a plugin's
+/// own words never set it.
+fn risk_of(proposal: &Proposal) -> &'static str {
+    if proposal.is_destructive() {
+        "high"
+    } else {
+        "normal"
+    }
 }
 
 async fn list_proposals(

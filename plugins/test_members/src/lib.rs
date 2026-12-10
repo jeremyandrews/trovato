@@ -63,7 +63,7 @@ pub fn tap_tools() -> Vec<ToolDeclaration> {
             "user_id": {"type": "string"},
             "subject": {"type": "string"},
             "body": {"type": "string"},
-            "body_len": {"type": "integer", "minimum": 0}
+            "body_len": {"type": "integer", "minimum": 0, "maximum": 1048576}
         })))
         .output_schema(object(
             serde_json::json!({"sent": {"type": "boolean"}, "code": any}),
@@ -117,7 +117,8 @@ pub fn tap_tool(request: ToolRequest) -> ToolResponse {
                 ));
             }
             let body = match request.input["body_len"].as_u64() {
-                Some(len) => "b".repeat(usize::try_from(len).unwrap_or(0)),
+                Some(len) if len <= 1_048_576 => "b".repeat(len as usize),
+                Some(_) => return ToolResponse::invalid("body_len is at most 1048576"),
                 None => field("body"),
             };
             ToolResponse::output(

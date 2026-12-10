@@ -153,12 +153,15 @@ fn create_club(request: &ToolRequest) -> ToolResponse {
         ));
     }
 
-    if let Err(code) = host::execute_raw(
+    let inserted = match host::execute_raw(
         "INSERT INTO tov_club (slug, id, name) VALUES ($1, $2, $1) ON CONFLICT (slug) DO NOTHING",
         &[serde_json::json!(slug), serde_json::json!(club_id)],
     ) {
-        return ToolResponse::failed("internal", format!("club write failed with code {code}"));
-    }
+        Ok(rows) => rows,
+        Err(code) => {
+            return ToolResponse::failed("internal", format!("club write failed with code {code}"));
+        }
+    };
 
     let vocabulary_request = OwnedVocabularyRequest::new(owner_type, club_id, vocabulary, label)
         .description("Created by the test fixture")
@@ -168,8 +171,22 @@ fn create_club(request: &ToolRequest) -> ToolResponse {
             Ok(value) => ToolResponse::output(value),
             Err(_) => ToolResponse::failed("internal", "serialize failed"),
         },
-        // The host's refusal code, as the answer: the caller reads it.
-        Err(code) => ToolResponse::output(serde_json::json!({ "error_code": code })),
+        // A refusal is a failed call, not an answer: take back the club this
+        // call made, and say the host's code.
+        Err(code) => {
+            if inserted > 0 {
+                let _ = host::execute_raw(
+                    "DELETE FROM tov_club WHERE slug = $1 AND id = $2",
+                    &[serde_json::json!(slug), serde_json::json!(club_id)],
+                );
+            }
+            let kind = if code == trovato_sdk::host_errors::ERR_VOCABULARY_EXISTS {
+                "conflict"
+            } else {
+                "invalid_input"
+            };
+            ToolResponse::failed(kind, format!("vocabulary refused, code {code}"))
+        }
     }
 }
 

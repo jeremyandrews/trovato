@@ -527,7 +527,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_menu",
     // Serves one HTTP request for a `handler_type = "route"` menu entry: a page
     // for a browser (G-NO-PLUGIN-HTTP; added in KERNEL_API_VERSION (0,99) as
-    // `tap_page`, renamed `tap_page` and limited to pages by B419e).
+    // `tap_page`; B419e removed its JSON twin: a JSON operation is a tool).
     "tap_page",
     "tap_perm",
     // Admin sidebar links and dashboard cards (BL-162).

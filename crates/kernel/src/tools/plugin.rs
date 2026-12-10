@@ -75,15 +75,16 @@ impl PluginTools {
     /// Build the set from `tap_tools` output: `(plugin, json)` pairs in
     /// dispatch order. Every plugin that answered is live.
     pub fn from_tap_results(results: Vec<(String, String)>) -> Self {
-        Self::from_tap_results_checked(results, &|_| true)
+        Self::from_tap_results_checked(results, &|_, _| true)
     }
 
     /// As [`Self::from_tap_results`], also dropping a tool whose permission is
-    /// not one `known_permission` says exists (a kernel permission or one the
-    /// plugin declares in `tap_perm`).
+    /// not one `known_permission(plugin, permission)` says exists (a kernel
+    /// permission or one that same plugin
+    /// declares in `tap_perm`).
     pub fn from_tap_results_checked(
         results: Vec<(String, String)>,
-        known_permission: &dyn Fn(&str) -> bool,
+        known_permission: &dyn Fn(&str, &str) -> bool,
     ) -> Self {
         let set = Self::new();
         {
@@ -115,6 +116,16 @@ impl PluginTools {
         set
     }
 
+    /// The tool called `name` whether or not its plugin is live: for redacting
+    /// what a disabled plugin's stored proposals and audit rows hold.
+    pub fn get_declared(&self, name: &str) -> Option<Arc<Tool>> {
+        self.inner
+            .read()
+            .tools
+            .get(name)
+            .map(|(_, tool)| Arc::clone(tool))
+    }
+
     /// The live tool called `name`.
     pub fn get(&self, name: &str) -> Option<Arc<Tool>> {
         let inner = self.inner.read();
@@ -136,6 +147,23 @@ impl PluginTools {
     /// Every live tool's name, sorted.
     pub fn names(&self) -> Vec<String> {
         self.tools().iter().map(|t| t.name().to_string()).collect()
+    }
+
+    /// Every live tool's name, grouped by the plugin that declared it, in one
+    /// pass under one read lock.
+    pub fn live_names_by_plugin(&self) -> std::collections::HashMap<String, Vec<String>> {
+        let inner = self.inner.read();
+        let mut grouped: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (name, (plugin, _)) in &inner.tools {
+            if inner.live.contains(plugin) {
+                grouped
+                    .entry(plugin.clone())
+                    .or_default()
+                    .push(name.clone());
+            }
+        }
+        grouped
     }
 
     /// The registered tools of `plugin` (live or not), sorted by name.
@@ -203,7 +231,12 @@ fn parse(json: &str) -> Result<Vec<Value>, String> {
     }
 }
 
-fn register(inner: &mut Inner, plugin: &str, raw: Value, known_permission: &dyn Fn(&str) -> bool) {
+fn register(
+    inner: &mut Inner,
+    plugin: &str,
+    raw: Value,
+    known_permission: &dyn Fn(&str, &str) -> bool,
+) {
     let shown = raw
         .get("name")
         .and_then(Value::as_str)
@@ -270,7 +303,7 @@ fn register(inner: &mut Inner, plugin: &str, raw: Value, known_permission: &dyn 
             "a tool must name the permission it needs".to_string(),
         );
     }
-    if !known_permission(&declaration.permission) {
+    if !known_permission(plugin, &declaration.permission) {
         return reject(
             inner,
             format!(
@@ -389,5 +422,57 @@ fn failure(error: Option<ToolFailure>) -> ToolError {
         "forbidden" => ToolError::forbidden(error.message),
         "conflict" => ToolError::conflict(error.message, None),
         _ => ToolError::internal(error.message),
+    }
+}
+
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn declaration(name: &str, permission: &str) -> Value {
+        serde_json::json!({
+            "name": name,
+            "title": "T",
+            "description": "D",
+            "input_schema": {"type": "object", "properties": {}},
+            "output_schema": {"type": "object", "properties": {}},
+            "effect": "read",
+            "permission": permission,
+        })
+    }
+
+    #[test]
+    fn a_plugin_may_not_use_a_permission_another_plugin_declared() {
+        let results = vec![
+            (
+                "alpha".to_string(),
+                serde_json::json!([declaration("alpha_a", "alpha use")]).to_string(),
+            ),
+            (
+                "beta".to_string(),
+                serde_json::json!([declaration("beta_b", "alpha use")]).to_string(),
+            ),
+        ];
+        let tools = PluginTools::from_tap_results_checked(results, &|plugin, permission| {
+            permission == "alpha use" && plugin == "alpha"
+        });
+        assert_eq!(tools.names(), vec!["alpha_a".to_string()]);
+        assert_eq!(tools.rejections().len(), 1);
+        assert_eq!(tools.rejections()[0].plugin, "beta");
+    }
+
+    #[test]
+    fn a_disabled_plugins_tool_is_still_found_as_declared() {
+        let results = vec![(
+            "alpha".to_string(),
+            serde_json::json!([declaration("alpha_a", "access content")]).to_string(),
+        )];
+        let tools = PluginTools::from_tap_results(results);
+        tools.set_plugin_live("alpha", false);
+        assert!(tools.get("alpha_a").is_none());
+        assert!(tools.get_declared("alpha_a").is_some());
+        assert!(tools.live_names_by_plugin().is_empty());
     }
 }

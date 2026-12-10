@@ -169,6 +169,17 @@ pub fn descriptor_of(state: &AppState, name: &str) -> Option<ToolDescriptor> {
     find(registry(), state, name).map(|tool| tool.descriptor())
 }
 
+/// The descriptor of the tool called `name`, also when it is a plugin's that is
+/// now disabled. For redaction of stored input only: never for a call.
+pub fn declared_descriptor_of(state: &AppState, name: &str) -> Option<ToolDescriptor> {
+    descriptor_of(state, name).or_else(|| {
+        state
+            .plugin_tools()
+            .get_declared(name)
+            .map(|tool| tool.descriptor())
+    })
+}
+
 /// [`invoke`] for the proposals module.
 pub(super) async fn invoke_origin(
     state: &AppState,
@@ -347,8 +358,7 @@ async fn run<'r>(
         channel,
         proposal_id: match origin {
             Origin::Apply(id) => Some(*id),
-            Origin::Conversation(..) => Some(uuid::Uuid::now_v7()),
-            Origin::Call => proposes.then(uuid::Uuid::now_v7),
+            Origin::Conversation(..) | Origin::Call => proposes.then(uuid::Uuid::now_v7),
         },
     };
 

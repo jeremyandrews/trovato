@@ -314,10 +314,13 @@ fn a_plugin_creates_and_lists_owned_vocabularies() {
             serde_json::json!({"id": club_id, "vocabulary": vocabulary, "label": "Again"}),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{refused}");
-        assert_eq!(
-            refused["error_code"],
-            trovato_sdk::host_errors::ERR_VOCABULARY_EXISTS
+        assert_ne!(status, StatusCode::OK, "{refused}");
+        assert!(
+            refused.to_string().contains(&format!(
+                "code {}",
+                trovato_sdk::host_errors::ERR_VOCABULARY_EXISTS
+            )),
+            "{refused}"
         );
 
         // An owner type the plugin did not declare.
@@ -330,23 +333,30 @@ fn a_plugin_creates_and_lists_owned_vocabularies() {
             }),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{refused}");
-        assert_eq!(
-            refused["error_code"],
-            trovato_sdk::host_errors::ERR_VOCABULARY_OWNER_UNDECLARED
+        assert_ne!(status, StatusCode::OK, "{refused}");
+        assert!(
+            refused.to_string().contains(&format!(
+                "code {}",
+                trovato_sdk::host_errors::ERR_VOCABULARY_OWNER_UNDECLARED
+            )),
+            "{refused}"
         );
 
         // A bad id.
-        let (_, refused) = create_club(
+        let (status, refused) = create_club(
             app,
             &creator,
             &slug,
             serde_json::json!({"id": club_id, "vocabulary": "Not A Name", "label": "X"}),
         )
         .await;
-        assert_eq!(
-            refused["error_code"],
-            trovato_sdk::host_errors::ERR_VOCABULARY_INVALID
+        assert_ne!(status, StatusCode::OK, "{refused}");
+        assert!(
+            refused.to_string().contains(&format!(
+                "code {}",
+                trovato_sdk::host_errors::ERR_VOCABULARY_INVALID
+            )),
+            "{refused}"
         );
 
         let (status, listed) = common::call_tool(

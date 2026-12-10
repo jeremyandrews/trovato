@@ -22,7 +22,7 @@ use uuid::Uuid;
 use super::audit;
 use super::definition::Effect;
 use super::error::ToolError;
-use super::invoke::{Origin, descriptor_of, invoke_origin, resolve_user};
+use super::invoke::{Origin, declared_descriptor_of, invoke_origin, resolve_user};
 use super::principal::{Channel, Credential, Mode, Principal};
 use crate::models::SiteConfig;
 use crate::state::AppState;
@@ -154,7 +154,7 @@ impl Proposal {
     /// tool's schema marks `x-sensitive` are replaced. A registry tool's schema
     /// is its input schema, kernel tool or plugin tool alike.
     pub fn display_input(&self, state: &AppState) -> Value {
-        match descriptor_of(state, &self.tool) {
+        match declared_descriptor_of(state, &self.tool) {
             Some(tool) => audit::redact(&tool.input_schema, &self.input),
             None => self.input.clone(),
         }
@@ -585,7 +585,13 @@ pub async fn apply(
     // has lost the right to use that Assistant may not apply it, wherever they
     // press Apply.
     let gate = if proposal.conversation_id.is_some() {
-        crate::services::ai_assistant::may_apply(state, &user, proposal.scope.as_deref())
+        crate::services::ai_assistant::may_apply(
+            state,
+            &user,
+            proposal.scope.as_deref(),
+            &proposal.tool,
+            &proposal.effect,
+        )
     } else {
         Ok(())
     };
