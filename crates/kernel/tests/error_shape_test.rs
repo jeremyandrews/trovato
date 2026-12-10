@@ -119,7 +119,7 @@ const ROWS: &[Row] = &[
     json(
         "lock",
         "POST",
-        "/api/lock/heartbeat",
+        "/api/v1/lock/heartbeat",
         r#"{"entity_type":"nonsense","entity_id":"x"}"#,
         StatusCode::BAD_REQUEST,
     ),

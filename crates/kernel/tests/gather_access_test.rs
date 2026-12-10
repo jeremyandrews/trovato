@@ -406,7 +406,7 @@ async fn post_adhoc(
     });
     let response = app
         .request_with_cookies(
-            Request::post("/api/gather/query")
+            Request::post("/api/v1/gather/query")
                 .header("content-type", "application/json")
                 .header("x-forwarded-for", test_ip_for(bucket))
                 .body(Body::from(body.to_string()))

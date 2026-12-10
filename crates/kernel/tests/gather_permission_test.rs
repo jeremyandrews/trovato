@@ -348,12 +348,12 @@ fn query_listing_omits_a_gather_the_viewer_may_not_run() {
         let fx = protected_gather(app, "listing").await;
         let id = format!("\"{}\"", fx.query.query_id);
 
-        let (status, _, body) = get(app, "/api/queries", "").await;
+        let (status, _, body) = get(app, "/api/v1/queries", "").await;
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains(&id), "anonymous listing names it: {body}");
 
         let (_, cookies) = user_holding(app, "gperm-list", &[PERMISSION]).await;
-        let (status, _, body) = get(app, "/api/queries", &cookies).await;
+        let (status, _, body) = get(app, "/api/v1/queries", &cookies).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(&id), "the holder's listing names it");
     });

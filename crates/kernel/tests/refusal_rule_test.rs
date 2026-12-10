@@ -79,8 +79,8 @@ const ROUTES: &[Row] = &[
         Kind::Json,
     ),
     // Formerly hand-rolled session reads.
-    json("POST", "/api/lock/break", LOCK, Kind::Json),
-    json("POST", "/api/lock/heartbeat", LOCK, Kind::JsonLoginOnly),
+    json("POST", "/api/v1/lock/break", LOCK, Kind::Json),
+    json("POST", "/api/v1/lock/heartbeat", LOCK, Kind::JsonLoginOnly),
     row("GET", "/api/v1/tokens", Kind::JsonLoginOnly),
     row("GET", "/api/v1/media/browse", Kind::JsonLoginOnly),
     json(
