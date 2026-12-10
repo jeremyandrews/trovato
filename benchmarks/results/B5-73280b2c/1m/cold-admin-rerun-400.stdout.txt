@@ -1,0 +1,6 @@
+--cold: concurrency forced to 1, no warmup, 400 requests per page per run
+(--concurrency 8 ignored: a cold request is never raced by another)
+admin run 1: median 177.29 ms, p99 908.28 ms, 0 errors
+| page | median ms | p99 ms | runs (median / p99) | errors |
+|---|---|---|---|---|
+| admin | 177.29 | 908.28 | 177.29 / 908.28 | 0 |

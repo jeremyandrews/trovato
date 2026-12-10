@@ -1,0 +1,31 @@
+{
+  "label": "1m",
+  "requests": 50,
+  "concurrency": 8,
+  "cold": false,
+  "signed_in": false,
+  "pages": {
+    "search": {
+      "path": "/search?q=river",
+      "median_ms": 5157.9662339999995,
+      "p99_ms": 7535.995861,
+      "runs": [
+        {
+          "median_ms": 5157.9662339999995,
+          "p99_ms": 7535.995861,
+          "errors": 0
+        },
+        {
+          "median_ms": 5134.369666,
+          "p99_ms": 6507.467751,
+          "errors": 0
+        },
+        {
+          "median_ms": 5416.690593,
+          "p99_ms": 8628.245806,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

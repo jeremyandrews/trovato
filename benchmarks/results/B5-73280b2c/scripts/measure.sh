@@ -48,12 +48,26 @@ stop_server() {
   log "server stopped"
 }
 
+# Busy CPUs over the last <seconds> on the EPYC hypervisor and on kw1, from
+# the cluster's Prometheus (read only); neighbor load is the difference.
+neighbor() { # neighbor <seconds>
+  local w=$1 h k
+  pq() { curl -s -g http://10.43.163.8:9090/api/v1/query --data-urlencode "query=$1" |
+    python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; print("%.1f" % float(r[0]["value"][1]) if r else "nan")'; }
+  h=$(pq "sum(rate(node_cpu_seconds_total{mode!=\"idle\",mode!=\"steal\",instance=\"10.20.100.3:9100\"}[${w}s]))")
+  k=$(pq "sum(rate(node_cpu_seconds_total{mode!=\"idle\",mode!=\"steal\",instance=\"kw1.pozza\"}[${w}s]))")
+  echo "host_busy=$h kw1_busy=$k neighbor_load=$(python3 -c "print('%.1f' % ($h - $k))" 2>/dev/null)"
+}
+
 part() { # part <name> <command...>
   local name=$1; shift
   sleep 20
   log "BEGIN $name: $*"
+  local t0; t0=$(date +%s)
   "$@" > "$out/$name.stdout.txt" 2>&1; local rc=$?
-  log "END $name rc=$rc"
+  sleep 15  # let Prometheus scrape the end of the part
+  local w=$(( $(date +%s) - t0 )); [ "$w" -lt 60 ] && w=60
+  log "END $name rc=$rc; over the part: $(neighbor "$w")"
 }
 
 goose() { # goose <scenario> <users> <run>

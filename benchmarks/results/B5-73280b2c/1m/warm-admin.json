@@ -1,0 +1,31 @@
+{
+  "label": "1m",
+  "requests": 2000,
+  "concurrency": 8,
+  "cold": false,
+  "signed_in": true,
+  "pages": {
+    "admin": {
+      "path": "/admin/content",
+      "median_ms": 297.230076,
+      "p99_ms": 1730.422058,
+      "runs": [
+        {
+          "median_ms": 306.428022,
+          "p99_ms": 1982.6929710000002,
+          "errors": 0
+        },
+        {
+          "median_ms": 297.230076,
+          "p99_ms": 1730.422058,
+          "errors": 0
+        },
+        {
+          "median_ms": 286.78704100000004,
+          "p99_ms": 1678.574863,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}
