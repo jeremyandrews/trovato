@@ -354,7 +354,7 @@ fn an_item_can_reference_an_imported_file() {
                     status: Some(1),
                     promote: Some(0),
                     sticky: Some(0),
-                    fields: Some(json!({ "field_logo": file_id.to_string() })),
+                    fields: Some(json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02", "field_logo": file_id.to_string() })),
                     stage_id: Some(LIVE_STAGE_ID),
                     language: Some("en".to_string()),
                     log: Some("B184 test".to_string()),

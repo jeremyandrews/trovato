@@ -537,12 +537,36 @@ impl Item {
         author_id: Uuid,
         input: UpdateItem,
     ) -> Result<Option<Self>> {
-        Self::update_with_file_refs(pool, id, author_id, input, None, None).await
+        Self::update_with_file_refs(pool, id, author_id, input, None, None, None).await
+    }
+
+    /// The item row `id`, locked `FOR UPDATE` in the caller's transaction:
+    /// every write of the item that builds on what is stored reads it here
+    /// first, so two writes of one item are serialized and the second builds
+    /// on what the first wrote. `None` when the request's blog has no such
+    /// item.
+    async fn lock_row(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Self>> {
+        sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
+             comment_mode FROM item WHERE id = $1{} FOR UPDATE",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .context("failed to lock the item row")
     }
 
     /// [`Self::update`], also rewriting the item's file references (and
     /// promoting the files they name) in the same transaction when `refs` is
     /// given. See [`crate::content::file_refs`].
+    ///
+    /// The item row is locked as the transaction's first statement and the
+    /// update is built over it, not over a copy read earlier. With `check`,
+    /// a write that replaces `fields` is judged again against the locked
+    /// row's fields ([`crate::content::item_checks::LockedCheck::run`]) and
+    /// rolled back on a refusal.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
         id: Uuid,
@@ -550,14 +574,18 @@ impl Item {
         input: UpdateItem,
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
+        check: Option<&crate::content::item_checks::LockedCheck>,
     ) -> Result<Option<Self>> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
 
-        // Fetch current item
-        let Some(current) = Self::find_by_id(pool, id).await? else {
+        let mut tx = pool.begin().await.context("failed to start transaction")?;
+        let Some(current) = Self::lock_row(&mut tx, id).await? else {
             return Ok(None);
         };
+        if let (Some(check), Some(fields)) = (check, input.fields.as_ref()) {
+            check.run(&mut tx, fields, &current.fields).await?;
+        }
 
         // Each top level value the input leaves `None` keeps the stored one.
         // `fields` is replaced whole when given: the caller has already built
@@ -572,9 +600,6 @@ impl Item {
         let stage_id = input.stage_id.unwrap_or(current.stage_id);
         let item_author = input.author_id.unwrap_or(current.author_id);
         let created = input.created.unwrap_or(current.created);
-
-        // Start transaction
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
 
         // Create new revision FIRST (before updating item to point to it)
         sqlx::query(
@@ -823,9 +848,95 @@ impl Item {
         log: Option<&str>,
         moderation_state: &str,
     ) -> Result<Uuid> {
+        Self::insert_forward_revision_checked(
+            pool,
+            id,
+            author_id,
+            Some(title),
+            Some(fields.clone()),
+            log,
+            moderation_state,
+            None,
+        )
+        .await
+    }
+
+    /// Lock the item row `id` (`FOR UPDATE`) in the caller's transaction, as
+    /// its own statement: `false` when the request's blog has no such item.
+    ///
+    /// A revision or stage pointer the save builds on is read by the next
+    /// statement, which at `READ COMMITTED` takes its snapshot once the lock
+    /// is granted, so it sees whatever the writer that held the lock committed.
+    /// Read in the locking statement itself, it would come from the snapshot
+    /// taken before the wait: a revision writer does not change the item row,
+    /// so nothing would make PostgreSQL read it again.
+    async fn lock_item_row(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool> {
+        let locked: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT 1 FROM item WHERE id = $1{} FOR UPDATE",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .context("failed to lock the item row")?;
+        Ok(locked.is_some())
+    }
+
+    /// [`Self::insert_forward_revision`] built over the revision it continues
+    /// as read under the item's row lock: the latest revision of its Live
+    /// history (the item row when it has none). `title` and `fields` the write
+    /// leaves `None` are that revision's; with `check`, given `fields` are
+    /// judged again against its fields, and nothing is written on a refusal.
+    /// Returns the revision's id.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn insert_forward_revision_checked(
+        pool: &PgPool,
+        id: Uuid,
+        author_id: Uuid,
+        title: Option<&str>,
+        fields: Option<serde_json::Value>,
+        log: Option<&str>,
+        moderation_state: &str,
+        check: Option<&crate::content::item_checks::LockedCheck>,
+    ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
-        // The revision takes its item's blog, and only an item the request's
-        // blog can see takes one: on another blog's item nothing is written.
+        let mut tx = pool
+            .begin()
+            .await
+            .context("failed to start a forward revision")?;
+        // Only an item the request's blog can see takes a revision.
+        if !Self::lock_item_row(&mut tx, id).await? {
+            anyhow::bail!("item not found: {id}");
+        }
+        let continued = if check.is_some() || title.is_none() || fields.is_none() {
+            let row: (String, serde_json::Value) = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) FROM item i \
+                 LEFT JOIN LATERAL (SELECT ir.title, ir.fields FROM ({newest}) w \
+                 JOIN item_revision ir ON ir.id = w.rid ORDER BY w.at DESC, w.ord DESC LIMIT 1) r \
+                 ON true WHERE i.id = $1",
+                newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
+            )))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .context("failed to read the revision a forward revision continues")?;
+            Some(row)
+        } else {
+            None
+        };
+        if let (Some(check), Some(fields), Some((_, previous))) = (check, &fields, &continued) {
+            check.run(&mut tx, fields, previous).await?;
+        }
+        let (title, fields) = match continued {
+            Some((latest_title, latest_fields)) => (
+                title.map_or(latest_title, str::to_string),
+                fields.unwrap_or(latest_fields),
+            ),
+            None => (
+                title.unwrap_or_default().to_string(),
+                fields.unwrap_or_default(),
+            ),
+        };
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id) \
              SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id FROM item WHERE id = $2{}",
@@ -834,17 +945,20 @@ impl Item {
         .bind(revision_id)
         .bind(id)
         .bind(author_id)
-        .bind(title)
-        .bind(fields)
+        .bind(&title)
+        .bind(&fields)
         .bind(chrono::Utc::now().timestamp())
         .bind(log)
         .bind(moderation_state)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .context("failed to insert a forward revision")?;
         if inserted.rows_affected() == 0 {
             anyhow::bail!("item not found: {id}");
         }
+        tx.commit()
+            .await
+            .context("failed to commit a forward revision")?;
         Ok(revision_id)
     }
 
@@ -866,10 +980,79 @@ impl Item {
         moderation_state: Option<&str>,
         base: Option<Uuid>,
     ) -> Result<Uuid> {
+        Self::insert_stage_revision_checked(
+            pool,
+            id,
+            stage,
+            author_id,
+            Some(title),
+            status,
+            Some(fields.clone()),
+            log,
+            moderation_state,
+            base,
+            None,
+        )
+        .await
+        .map(|(revision_id, _, _)| revision_id)
+    }
+
+    /// [`Self::insert_stage_revision`] built over the version it continues as
+    /// read under the item's row lock: the stage's pending revision, or the
+    /// item as it is when the stage has none. `title` and `fields` the write
+    /// leaves `None` are that version's; with `check`, given `fields` are
+    /// judged again against its fields, and nothing is written on a refusal.
+    /// Returns the revision's id, title and fields.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn insert_stage_revision_checked(
+        pool: &PgPool,
+        id: Uuid,
+        stage: Uuid,
+        author_id: Uuid,
+        title: Option<&str>,
+        status: i16,
+        fields: Option<serde_json::Value>,
+        log: Option<&str>,
+        moderation_state: Option<&str>,
+        base: Option<Uuid>,
+        check: Option<&crate::content::item_checks::LockedCheck>,
+    ) -> Result<(Uuid, String, serde_json::Value)> {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let mut tx = pool.begin().await.context("failed to start a stage save")?;
         // The revision takes its item's blog; another blog's item takes none.
+        if !Self::lock_item_row(&mut tx, id).await? {
+            anyhow::bail!("item not found: {id}");
+        }
+        let continued = if check.is_some() || title.is_none() || fields.is_none() {
+            let row: (String, serde_json::Value) = sqlx::query_as(
+                "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) FROM item i \
+                 LEFT JOIN stage_item_revision p ON p.item_id = i.id AND p.stage_id = $2 \
+                 LEFT JOIN item_revision r ON r.id = p.revision_id \
+                 WHERE i.id = $1",
+            )
+            .bind(id)
+            .bind(stage)
+            .fetch_one(&mut *tx)
+            .await
+            .context("failed to read the version a stage save continues")?;
+            Some(row)
+        } else {
+            None
+        };
+        if let (Some(check), Some(fields), Some((_, previous))) = (check, &fields, &continued) {
+            check.run(&mut tx, fields, previous).await?;
+        }
+        let (title, fields) = match continued {
+            Some((pending_title, pending_fields)) => (
+                title.map_or(pending_title, str::to_string),
+                fields.unwrap_or(pending_fields),
+            ),
+            None => (
+                title.unwrap_or_default().to_string(),
+                fields.unwrap_or_default(),
+            ),
+        };
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
              log, moderation_state, tenant_id, stage_id) \
@@ -879,9 +1062,9 @@ impl Item {
         .bind(revision_id)
         .bind(id)
         .bind(author_id)
-        .bind(title)
+        .bind(&title)
         .bind(status)
-        .bind(fields)
+        .bind(&fields)
         .bind(now)
         .bind(log)
         .bind(moderation_state)
@@ -894,7 +1077,7 @@ impl Item {
         }
         Self::point_stage_at(&mut tx, stage, id, revision_id, base, author_id, now).await?;
         tx.commit().await.context("failed to commit a stage save")?;
-        Ok(revision_id)
+        Ok((revision_id, title, fields))
     }
 
     /// Point `stage` at `revision` of item `id`. The stage's first edit of the

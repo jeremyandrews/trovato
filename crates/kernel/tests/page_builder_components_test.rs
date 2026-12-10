@@ -1430,7 +1430,7 @@ fn a_batch_gives_each_gather_reference_its_own_row_limit() {
                         status: Some(1),
                         promote: Some(0),
                         sticky: Some(0),
-                        fields: Some(json!({})),
+                        fields: Some(json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
                         stage_id: Some(LIVE_STAGE_ID),
                         language: Some("en".to_string()),
                         log: None,

@@ -341,6 +341,8 @@ async fn make_context_item(app: &'static TestApp, title: &str) -> String {
                 promote: Some(0),
                 sticky: Some(0),
                 fields: Some(serde_json::json!({
+                    "field_start_date": "2026-05-01",
+                    "field_end_date": "2026-05-02",
                     "field_body": { "value": format!("{title} is a usage-budget test item.") }
                 })),
                 stage_id: Some(LIVE_STAGE_ID),

@@ -107,7 +107,7 @@ fn the_admin_form_sets_a_feeds_items_and_full_text_and_keeps_the_rest() {
                         status: Some(1),
                         promote: Some(0),
                         sticky: Some(0),
-                        fields: Some(json!({})),
+                        fields: Some(json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
                         stage_id: Some(LIVE_STAGE_ID),
                         language: Some("en".to_string()),
                         log: Some("b160 feed settings".to_string()),

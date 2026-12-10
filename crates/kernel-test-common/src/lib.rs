@@ -1204,6 +1204,20 @@ pub fn ensure_plugin_tables(app: &TestApp, plugin: &'static str) {
 // becoming a fourth and third copy.
 // =============================================================================
 
+/// `fields` with the conference type's required dates added when it lacks
+/// them: the type marks `field_start_date` and `field_end_date` required, and
+/// every write judges that. For a test that writes conferences and is not
+/// about required fields.
+pub fn with_conference_dates(mut fields: serde_json::Value) -> serde_json::Value {
+    if let Some(map) = fields.as_object_mut() {
+        map.entry("field_start_date")
+            .or_insert_with(|| serde_json::json!("2026-05-01"));
+        map.entry("field_end_date")
+            .or_insert_with(|| serde_json::json!("2026-05-02"));
+    }
+    fields
+}
+
 /// A unique username, so parallel test binaries never share a user, a
 /// rate-limit bucket, or a password.
 pub fn username(prefix: &str) -> String {

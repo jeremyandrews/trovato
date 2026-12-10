@@ -136,6 +136,8 @@ async fn trips(app: &TestApp) -> Trips {
                     promote: Some(0),
                     sticky: Some(0),
                     fields: Some(serde_json::json!({
+                        "field_start_date": "2026-05-01",
+                        "field_end_date": "2026-05-02",
                         "field_city": year,
                         "field_country": month,
                     })),
