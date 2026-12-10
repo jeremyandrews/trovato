@@ -281,7 +281,7 @@ mod tests {
             .map(str::trim)
             .find(|d| d.starts_with("style-src"))
             .unwrap();
-        assert_eq!(style_src, "style-src 'self' https://fonts.googleapis.com");
+        assert_eq!(style_src, "style-src 'self'");
         assert!(!csp.contains("unsafe-hashes"));
     }
 
