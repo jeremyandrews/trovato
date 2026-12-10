@@ -818,8 +818,7 @@ async fn main() -> Result<()> {
     // other command logs where it always has.
     let log_to_stderr = matches!(
         cli.command,
-        Some(Commands::Stage { .. } | Commands::Ai { .. })
-        Some(Commands::Stage { .. } | Commands::Export { .. })
+        Some(Commands::Stage { .. } | Commands::Export { .. } | Commands::Ai { .. })
     );
     let log_receiver = init_tracing(log_to_stderr)?;
 
