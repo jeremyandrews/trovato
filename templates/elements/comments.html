@@ -51,6 +51,7 @@
                 {{ comment.body_html | safe }} {# SAFE: FilterPipeline::for_format_safe output — render_comment_body sanitizes by the comment's text format before it reaches here #}
             </div>
             {% endif %}
+            {% if can_reply or comment.can_edit or comment.can_delete %}
             <footer class="comment__footer">
                 {# Each link is a page of its own, so it works without JavaScript;
                    comment-reply.js turns Reply into the form below instead. #}
@@ -66,6 +67,7 @@
                 {% endif %}
                 </ul>
             </footer>
+            {% endif %}
         </article>
         {% if comment.replies_follow %}<ol class="comments__replies" role="list">{% else %}</li>{% for _ in range(end=comment.lists_closed) %}</ol></li>{% endfor %}{% endif %}
         {% endfor %}

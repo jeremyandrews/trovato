@@ -989,6 +989,12 @@ form select:focus {
     box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
+/* A long code line scrolls inside its block, not the page (WCAG 1.4.10). */
+pre {
+    max-width: 100%;
+    overflow-x: auto;
+}
+
 /* ═══════════════════════════════════════════════════════════════
    COMMENT DEPTH
    A reply indents 2rem per level from the start edge (the right, in a

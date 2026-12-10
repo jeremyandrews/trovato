@@ -413,7 +413,9 @@ pub async fn seed(
             posts += 1;
         }
     }
-    crate::models::SiteConfig::set(pool, super::MARKER, wanted).await?;
+    for (key, value) in [("installed", serde_json::json!(true)), (super::MARKER, wanted)] {
+        crate::models::SiteConfig::set(pool, key, value).await?;
+    }
     report.phases.push(super::PhaseReport {
         name: "demo blogs",
         rows: posts,
