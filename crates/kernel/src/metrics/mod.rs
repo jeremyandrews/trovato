@@ -73,13 +73,15 @@ pub enum CacheName {
     /// `CacheLayer`, in Redis. The label keeps its `layer_l2` name from when
     /// the layer also had an in-process tier, so existing dashboards still read.
     LayerL2,
+    /// The shared page cache (B313): anonymous HTML pages in Redis.
+    Page,
 }
 
 impl CacheName {
     /// Every cache name, in label order.
     ///
     /// In declaration order: a name's discriminant is its index here.
-    pub const ALL: [CacheName; 13] = [
+    pub const ALL: [CacheName; 14] = [
         CacheName::Item,
         CacheName::FieldAccess,
         CacheName::User,
@@ -93,6 +95,7 @@ impl CacheName {
         CacheName::Locale,
         CacheName::TemplateSuggestion,
         CacheName::LayerL2,
+        CacheName::Page,
     ];
 
     /// The `cache` label value.
@@ -111,6 +114,7 @@ impl CacheName {
             CacheName::Locale => "locale",
             CacheName::TemplateSuggestion => "template_suggestion",
             CacheName::LayerL2 => "layer_l2",
+            CacheName::Page => "page",
         }
     }
 }
