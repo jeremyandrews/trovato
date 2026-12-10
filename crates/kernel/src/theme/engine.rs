@@ -1765,14 +1765,12 @@ impl ThemeEngine {
         let entry = match map.blogs.get(&tenant) {
             Some(entry) if entry.theme == default => entry.clone(),
             _ => {
-                let schema = self
-                    .loaded(&default)
-                    .map(|info| info.schema.clone())
-                    .unwrap_or_default();
+                let stock = super::settings::ThemeSchema::default();
+                let schema = self.loaded(&default).map_or(&stock, |info| &info.schema);
                 super::choice::BlogTheme::compiled(
                     default.clone(),
                     self.theme_defaults(&default),
-                    &schema,
+                    schema,
                 )
             }
         };

@@ -7,10 +7,10 @@
 //! `/_theme/{sha256}.css`. Every value in it goes through a typed function
 //! of this module, built from an enum or a number: [`TextSize::css`],
 //! [`Measure::css`], [`Density::spacing`] with [`Spacing`]'s two numbers,
-//! [`FontId::stack`] and [`Oklch::css`]. `format!` is used on numeric types
-//! only, and the only strings that reach the sheet are the kernel's own
-//! `&'static str`. No stored string is ever concatenated into the CSS: the
-//! output is a function of the typed values alone, which the injection
+//! [`FontId::stack`] and [`Oklch::css`]. `format!` writes numbers and the
+//! kernel's own token names only, and the only strings that reach the sheet
+//! are the kernel's own `&'static str`. No stored string is ever
+//! concatenated into the CSS: the output is a function of the typed values alone, which the injection
 //! property test below proves against arbitrary JSON.
 //!
 //! A theme with palettes also gets its colours: the chosen palette's tokens
