@@ -44,6 +44,14 @@ pub struct RouteMetadata {
     /// The registered tool this route is an adapter of, if it is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+
+    /// Input fields an adapter fills from the path, so a body does not send them.
+    #[serde(skip)]
+    pub path_fields: Vec<String>,
+
+    /// The body field an adapter reads to describe instead of execute.
+    #[serde(skip)]
+    pub preview: Option<String>,
 }
 
 /// Metadata about a route parameter.
@@ -90,6 +98,8 @@ impl RouteRegistry {
             deprecated: false,
             description: None,
             tool: None,
+            path_fields: vec![],
+            preview: None,
         });
     }
 
@@ -124,6 +134,8 @@ impl RouteRegistry {
                 description: (!permission.is_empty())
                     .then(|| format!("Requires the `{permission}` permission.")),
                 tool: None,
+                path_fields: vec![],
+                preview: None,
             });
         }
     }
@@ -144,6 +156,7 @@ impl RouteRegistry {
     /// Generate an OpenAPI 3.0 spec from registered routes.
     pub fn to_openapi_json(&self) -> serde_json::Value {
         let mut paths = serde_json::Map::new();
+        let mut components = serde_json::Map::new();
 
         for route in &self.routes {
             let method = route.method.to_lowercase();
@@ -192,10 +205,36 @@ impl RouteRegistry {
                 operation["x-tool"] = serde_json::Value::String(tool.name().to_string());
                 operation["x-effect"] = serde_json::json!(tool.effect().as_str());
                 operation["responses"]["200"]["content"][response_type]["schema"] =
-                    tool.output_schema();
+                    localize_schema(tool.output_schema(), &mut components);
                 if route.method != "GET" {
+                    let mut input = tool.input_schema();
+                    // What the body does not send: fields the path supplies,
+                    // and the preview switch the adapter reads itself.
+                    if let Some(properties) =
+                        input.get_mut("properties").and_then(|p| p.as_object_mut())
+                    {
+                        for field in &route.path_fields {
+                            properties.remove(field);
+                        }
+                        if let Some(preview) = &route.preview {
+                            properties.insert(
+                                preview.clone(),
+                                serde_json::json!({
+                                    "type": "boolean",
+                                    "description": "true to describe the change instead of making it"
+                                }),
+                            );
+                        }
+                    }
+                    if let Some(required) = input.get_mut("required").and_then(|r| r.as_array_mut())
+                    {
+                        required.retain(|r| {
+                            !r.as_str()
+                                .is_some_and(|r| route.path_fields.iter().any(|f| f == r))
+                        });
+                    }
                     operation["requestBody"] = serde_json::json!({
-                        "content": {"application/json": {"schema": tool.input_schema()}}
+                        "content": {"application/json": {"schema": localize_schema(input, &mut components)}}
                     });
                 }
                 if tool.effect() != crate::tools::Effect::Read {
@@ -237,7 +276,80 @@ impl RouteRegistry {
                     "description": "Current server"
                 }
             ],
-            "paths": paths
+            "paths": paths,
+            "components": { "schemas": components }
         })
+    }
+}
+
+/// A tool's standalone JSON Schema made to resolve from the OpenAPI document
+/// root: its `$defs` move to `components.schemas` and the references follow.
+fn localize_schema(
+    mut schema: serde_json::Value,
+    components: &mut serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    fn rewrite(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("$schema");
+                if let Some(serde_json::Value::String(r)) = map.get_mut("$ref")
+                    && let Some(name) = r.strip_prefix("#/$defs/")
+                {
+                    *r = format!("#/components/schemas/{name}");
+                }
+                map.values_mut().for_each(rewrite);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(rewrite),
+            _ => {}
+        }
+    }
+    let defs = schema.as_object_mut().and_then(|m| m.remove("$defs"));
+    rewrite(&mut schema);
+    if let Some(serde_json::Value::Object(defs)) = defs {
+        for (name, mut def) in defs {
+            rewrite(&mut def);
+            components.insert(name, def);
+        }
+    }
+    schema
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // tests assert by panicking
+mod adapter_schema_tests {
+    use super::*;
+
+    /// Every `$ref` in `value` resolves from the root of `doc`.
+    fn refs_resolve(doc: &serde_json::Value, value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(r)) = map.get("$ref") {
+                    let pointer = r.strip_prefix('#').expect("a local reference");
+                    assert!(doc.pointer(pointer).is_some(), "{r} does not resolve");
+                }
+                map.values().for_each(|v| refs_resolve(doc, v));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| refs_resolve(doc, v)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn adapter_schemas_resolve_and_describe_the_body_the_adapter_reads() {
+        let doc = RouteRegistry::openapi_document(&[]);
+        let list = &doc["paths"]["/api/v1/stages"]["get"]["responses"]["200"];
+        refs_resolve(&doc, list);
+        assert!(doc.pointer("/components/schemas/StageSummary").is_some());
+
+        let body = &doc["paths"]["/api/v1/stages/{id}/discard"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"];
+        assert!(body["properties"].get("stage").is_none(), "{body}");
+        assert!(body["properties"].get("entity").is_some(), "{body}");
+        assert_eq!(body["properties"]["preview"]["type"], "boolean");
+        let required = body["required"].as_array().cloned().unwrap_or_default();
+        assert!(!required.iter().any(|r| r == "stage"), "{body}");
+        let publish = &doc["paths"]["/api/v1/stages/{id}/publish"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"];
+        assert!(publish["properties"].get("stage").is_none(), "{publish}");
     }
 }

@@ -2582,6 +2582,8 @@ the stage routes under `/api/v1/stages`.
     review}`);
   - a refused request (a bad entity key) is `422` with the field error shape
     (it was `400`);
+  - `preview` in a discard body must be `true` or `false`; any other value is
+    `400` and nothing is discarded;
   - `discard` with `preview: true` answers the tool's description
     (`{summary, details}`), not the bare preview;
   - a publish or discard by an API token that does not hold the `apply` grant

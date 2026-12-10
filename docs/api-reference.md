@@ -6,11 +6,9 @@ accept and return `application/json` unless otherwise noted.
 ## Conventions
 
 - **One prefix.** Every kernel JSON endpoint is under `/api/v1` and answers
-  with the `x-api-version: 1` header. The paths served before 1.x without the
-  version (`/api/items`, `/api/search`, `/api/tokens`, ...) still answer, as
-  deprecated aliases of the same handlers: each carries a `Deprecation: true`
-  header, is marked `deprecated` in the OpenAPI document, and is removed at
-  2.0. Plugin routes keep the paths their plugins declare.
+  with the `x-api-version: 1` header. The unversioned paths served before
+  (`/api/items`, `/api/search`, `/api/tokens`, ...) are gone; see
+  `UPGRADING.md`. Plugin routes keep the paths their plugins declare.
 - **One list shape.** Every list is a page:
 
   ```json
@@ -327,7 +325,7 @@ GET /api/v1/search?q=hello&page=1&per_page=10
 | `page`      |       1 |   1+  | Page number        |
 | `per_page`  |      10 | 1–50  | Results per page (`limit` is an alias) |
 
-The one JSON search: `/api/search` is its deprecated alias. An empty `q`
+The one JSON search. An empty `q`
 answers an empty page.
 
 Needs `search content` and `access content`; what it returns and counts is in
@@ -619,7 +617,7 @@ rolled back; `error_message` names the phase, and the cause is in the server
 log.
 
 **Response (409):** the stage or Live changed since the review; nothing was
-written. `{"error": "stale_review", "message", "review": <StageReview>}`, the
+written. `{"error": "conflict", "message", "detail": <StageReview>}`, the
 review holding the fingerprint to publish it as it is now.
 
 ### Discard from a Stage

@@ -215,17 +215,34 @@ impl ApiRoutes {
 
     /// A route that is an adapter over the tool `binding` names: the only
     /// kind of kernel JSON route besides the allowlisted surfaces.
+    ///
+    /// # Panics
+    ///
+    /// At startup, when `method` is one Axum cannot route, or when the
+    /// binding and the documentation name different query parameters.
+    #[allow(clippy::expect_used)] // a startup declaration, documented under Panics
     pub fn tool(self, method: Method, path: &str, binding: ToolBinding, doc: Doc) -> Self {
         let tool = binding.tool;
+        // The two declarations of a query parameter (the binding and the
+        // documentation) must name the same parameters.
+        let bound: Vec<&str> = binding.query.iter().map(|(p, _, _)| *p).collect();
+        let documented: Vec<&str> = doc.query.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            bound, documented,
+            "the query parameters of `{tool}` are bound and documented differently"
+        );
+        let path_fields: Vec<String> = binding.path.iter().map(|(_, f)| (*f).to_string()).collect();
+        let preview = binding.preview.map(str::to_string);
 
-        let route = match method {
-            Method::GET => super::api_tools::adapter(MethodFilter::GET, binding),
-            Method::POST => super::api_tools::adapter(MethodFilter::POST, binding),
-            Method::PUT => super::api_tools::adapter(MethodFilter::PUT, binding),
-            Method::DELETE => super::api_tools::adapter(MethodFilter::DELETE, binding),
-            ref other => panic!("an adapter answers GET, POST, PUT or DELETE, not {other}"),
-        };
-        self.declare(method, path, route, doc, Some(tool))
+        let filter = MethodFilter::try_from(method.clone())
+            .expect("an adapter answers a method Axum can route");
+        let route = super::api_tools::adapter(filter, binding);
+        let mut this = self.declare(method, path, route, doc, Some(tool));
+        if let Some(last) = this.docs.last_mut() {
+            last.path_fields = path_fields;
+            last.preview = preview;
+        }
+        this
     }
 
     fn declare(
@@ -258,6 +275,8 @@ impl ApiRoutes {
             deprecated: false,
             description: doc.description,
             tool: tool.map(str::to_string),
+            path_fields: vec![],
+            preview: None,
         });
         self
     }

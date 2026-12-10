@@ -100,24 +100,14 @@ async fn call_tool(
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, AppError> {
+    let principal = authorize(&state, &session, token, &headers, true).await?;
     let input = body_object(&body)?;
     let mode = match query.get("describe").map(String::as_str) {
         Some("1" | "true") => Mode::Describe,
         _ => Mode::Execute,
     };
-    respond(
-        &state,
-        &session,
-        token,
-        &headers,
-        &name,
-        Value::Object(input),
-        mode,
-        true,
-    )
-    .await
+    respond(&state, &principal, &name, Value::Object(input), mode).await
 }
-
 /// The request body as a JSON object (an empty body is `{}`).
 fn body_object(body: &Bytes) -> Result<serde_json::Map<String, Value>, AppError> {
     if body.iter().all(u8::is_ascii_whitespace) {
@@ -130,24 +120,34 @@ fn body_object(body: &Bytes) -> Result<serde_json::Map<String, Value>, AppError>
     }
 }
 
+/// Who is calling, and (for a write) whether the CSRF token matches. Runs
+/// before a request body is read, so an anonymous caller is turned away
+/// without its bytes being parsed.
+async fn authorize(
+    state: &AppState,
+    session: &Session,
+    token: Option<Extension<ApiTokenAuth>>,
+    headers: &HeaderMap,
+    csrf: bool,
+) -> Result<Principal, AppError> {
+    let principal = principal(state, session, token).await?;
+    if csrf {
+        require_csrf_header(session, headers).await?;
+    }
+    Ok(principal)
+}
+
 /// Call `tool` through the invoker and map the result onto a response: the
 /// output, a proposal (202) or the typed error. The one place a route turns a
 /// tool's answer into HTTP.
 async fn respond(
     state: &AppState,
-    session: &Session,
-    token: Option<Extension<ApiTokenAuth>>,
-    headers: &HeaderMap,
+    principal: &Principal,
     tool: &str,
     input: Value,
     mode: Mode,
-    csrf: bool,
 ) -> Result<Response, AppError> {
-    let principal = principal(state, session, token).await?;
-    if csrf {
-        require_csrf_header(session, headers).await?;
-    }
-    match crate::tools::invoke(state, &principal, Channel::Api, tool, input, mode).await {
+    match crate::tools::invoke(state, principal, Channel::Api, tool, input, mode).await {
         // A write this caller may not run itself: stored, to be applied by a
         // person at the receipt's `review_url`.
         Ok(invoked @ crate::tools::Invoked::Proposal(_)) => {
@@ -188,14 +188,24 @@ pub(super) fn adapter(
               params: RawPathParams,
               RawQuery(query): RawQuery,
               body: Bytes| async move {
+            let principal = authorize(
+                &state,
+                &session,
+                token,
+                &headers,
+                filter != axum::routing::MethodFilter::GET,
+            )
+            .await?;
             let mut input = body_object(&body)?;
             for (name, value) in &params {
                 if let Some((_, field)) = binding.path.iter().find(|(p, _)| *p == name) {
                     input.insert((*field).to_string(), Value::String(value.to_string()));
                 }
             }
+            // Decoded only when a binding reads the query.
             let pairs: Vec<(String, String)> = query
                 .as_deref()
+                .filter(|_| !binding.query.is_empty())
                 .map(|q| {
                     url::form_urlencoded::parse(q.as_bytes())
                         .into_owned()
@@ -206,7 +216,15 @@ pub(super) fn adapter(
                 let mut values = pairs.iter().filter(|(k, _)| k == param).map(|(_, v)| v);
                 let value = match kind {
                     QueryKind::Text => values.next().map(|v| Value::String(v.clone())),
-                    QueryKind::Flag => values.next().map(|v| Value::Bool(v == "true" || v == "1")),
+                    // Any occurrence that is on turns the flag on.
+                    QueryKind::Flag => {
+                        let (mut seen, mut on) = (false, false);
+                        for v in values {
+                            seen = true;
+                            on |= v == "true" || v == "1";
+                        }
+                        seen.then_some(Value::Bool(on))
+                    }
                     QueryKind::List => {
                         let all: Vec<Value> = values.map(|v| Value::String(v.clone())).collect();
                         (!all.is_empty()).then_some(Value::Array(all))
@@ -216,21 +234,12 @@ pub(super) fn adapter(
                     input.entry((*field).to_string()).or_insert(value);
                 }
             }
-            let mode = match binding.preview {
-                Some(field) if input.remove(field) == Some(Value::Bool(true)) => Mode::Describe,
-                _ => Mode::Execute,
+            let mode = match binding.preview.and_then(|field| input.remove(field)) {
+                None | Some(Value::Bool(false)) => Mode::Execute,
+                Some(Value::Bool(true)) => Mode::Describe,
+                Some(_) => return Err(AppError::bad_request("`preview` must be true or false")),
             };
-            respond(
-                &state,
-                &session,
-                token,
-                &headers,
-                binding.tool,
-                Value::Object(input),
-                mode,
-                filter != axum::routing::MethodFilter::GET,
-            )
-            .await
+            respond(&state, &principal, binding.tool, Value::Object(input), mode).await
         },
     )
 }
