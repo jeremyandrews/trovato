@@ -46,6 +46,7 @@ pub mod role;
 pub mod session_registry;
 pub mod tenant_service;
 pub mod tile;
+pub mod totp;
 pub mod url_alias;
 pub mod user;
 pub mod user_erasure;
