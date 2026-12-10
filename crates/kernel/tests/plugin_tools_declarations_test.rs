@@ -122,9 +122,9 @@ fn disabling_a_plugin_removes_its_tools_and_counts_the_change() {
 #[test]
 fn an_assistant_scope_naming_an_unknown_tool_is_dropped_with_a_reason() {
     let scopes = json!([
-        {"name": "good", "label": "Good", "permission": "administer site",
+        {"name": "good", "label": "Good", "description": "d", "permission": "administer site",
          "id_kind": "none", "prompt": "p", "tools": ["widgets_list", "item_list"]},
-        {"name": "bad", "label": "Bad", "permission": "administer site",
+        {"name": "bad", "label": "Bad", "description": "d", "permission": "administer site",
          "id_kind": "none", "prompt": "p", "tools": ["widgets_list", "no_such_tool"]},
     ]);
     let registry = AssistantRegistry::from_tap_results(
