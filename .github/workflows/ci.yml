@@ -34,8 +34,18 @@ on:
       - 'AGENTS.md'
       - '.agents/skills/contributing-to-the-kernel/SKILL.md'
       - '.agents/skills/writing-trovato-plugins/SKILL.md'
-  # Runs the whole workflow by hand, on any branch.
+  # Runs the whole workflow by hand, on any branch, and with it the flake hunt
+  # (the `flake-hunt` job below), `runs` times; 0 runs no hunt.
   workflow_dispatch:
+    inputs:
+      runs:
+        description: Flake hunt runs per shard (0 for none)
+        default: "5"
+        required: false
+  # Nightly, the flake hunt on `main`, and nothing else: every other job
+  # skips a scheduled run.
+  schedule:
+    - cron: "17 3 * * *"
 
 env:
   CARGO_TERM_COLOR: always
@@ -52,6 +62,7 @@ env:
 
 jobs:
   fmt:
+    if: github.event_name != 'schedule'
     name: Format
     runs-on: ubuntu-latest
     steps:
@@ -64,6 +75,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   tla:
+    if: github.event_name != 'schedule'
     name: TLA+ model check
     runs-on: ubuntu-latest
     # The specs under verification/tla/ (B405): cache generations across Redis
@@ -89,10 +101,12 @@ jobs:
   # "Lean / Lean proofs and differential test": this job's name, then the name
   # of the job inside lean.yml.
   lean:
+    if: github.event_name != 'schedule'
     name: Lean
     uses: ./.github/workflows/lean.yml
 
   clippy:
+    if: github.event_name != 'schedule'
     name: Clippy
     runs-on: ubuntu-latest
     steps:
@@ -179,6 +193,7 @@ jobs:
   # job's slowest shard is usually it. docs/testing-ci.md has the budget, where
   # each shard's minutes go, and how to remeasure them.
   test:
+    if: github.event_name != 'schedule'
     name: Test (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
@@ -241,7 +256,10 @@ jobs:
       # would otherwise pass every test it no longer saw.
       - name: Test the timing scripts
         if: matrix.shard == 1
-        run: ./scripts/ci-scripts-test.sh
+        run: |
+          ./scripts/ci-scripts-test.sh
+          ./scripts/ci-time-budgets-test.sh
+          ./scripts/ci-flake-hunt-test.sh
 
       # Reclaim the ~25-30 GB of preinstalled toolchains we never use.
       #
@@ -620,8 +638,11 @@ jobs:
       # The per-test budget: no test over 30 s unless .config/slow-tests.txt
       # says why. Unit tests are timed one by one by nextest's JUnit report,
       # integration tests one by one by libtest (see scripts/ci-test-shard.sh),
-      # doc tests one crate at a time. Both integration passes count, so a test
-      # that is only slow on a database that has been used once is caught too.
+      # doc tests one crate at a time. An integration test is held to the
+      # budget by its faster pass, divided by its target's calibration, so one
+      # slow pass on a busy runner does not fail it; and its slower pass alone
+      # fails at three times the budget, so a test that is only slow on a
+      # database that has been used once is caught too.
       #
       # Every report a shard should have is passed whether or not it exists,
       # and the script fails on a missing or empty one: a report that went
@@ -639,7 +660,8 @@ jobs:
           ./scripts/ci-slow-tests.sh $reports
 
       # The per target budget: each integration target's tests, their own
-      # times over both passes added together, against `target` in
+      # times in the faster pass doubled and divided by the target's
+      # calibration (the slower pass alone fails over the limit), against `target` in
       # .config/ci-budgets.txt or its `@target` line in
       # .config/slow-tests.txt. A target can stay under 30 s a test and still
       # grow by a minute a run from many tests (field_index_test reached 146
@@ -689,7 +711,7 @@ jobs:
     # Not only after green shards: a shard that failed its own budget has
     # uploaded complete timings, and the summary is most worth reading then.
     # The gates below need every shard's timings, so they wait for green.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -697,7 +719,7 @@ jobs:
         # pipefail, so the summary step fails when the script does.
         shell: bash
     env:
-      REPORT_ONLY: ${{ github.event_name == 'push' && '1' || '' }}
+      REPORT_ONLY: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && '1' || '' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -717,6 +739,108 @@ jobs:
         if: ${{ !cancelled() && needs.test.result == 'success' }}
         run: ./scripts/ci-time-budgets.sh suite timings/test-timings-shard-{1,2,3,4}
 
+  # THE FLAKE HUNT (B575a): the integration targets run `runs` times as a Test
+  # shard runs them (scripts/ci-flake-hunt.sh: the same partition, bundle and
+  # four test threads, both passes on one fresh database each run), never
+  # stopping at a failure, and a table of every test that failed at least
+  # once, how often, and the first line of each distinct message. On a
+  # dispatch (input `runs`, default 5) and nightly on `main`; never on a pull
+  # request, and never a gate: the job may go red, the workflow does not
+  # (`continue-on-error`). The table is the job summary and the
+  # `flake-hunt-shard-N` artifact. docs/testing-ci.md, "The flake hunt".
+  flake-hunt:
+    name: Flake hunt (shard ${{ matrix.shard }}/4)
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.runs || '5') != '0') }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # A hang, not a slow run: a run of a shard is about 15 minutes of passes,
+    # so 20 runs fit; 360 is the most a hosted job may take.
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: trovato
+          POSTGRES_PASSWORD: trovato
+          POSTGRES_DB: trovato_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
+      REDIS_URL: redis://127.0.0.1:6379
+      RUST_LOG: warn
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUNS: ${{ inputs.runs || '5' }}
+    steps:
+      - uses: actions/checkout@v5
+      # As in the Test job, for the same 50-odd linked binaries.
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /usr/local/share/powershell || true
+          sudo docker image prune --all --force || true
+          df -h /
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-wasip1
+      - name: Key the cache on the dev profile
+        id: profile
+        run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      # No cache key of its own and saves nothing: a scheduled or dispatched
+      # run usually starts cold, which only costs build minutes.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          key: profile-${{ steps.profile.outputs.hash }}
+      - name: Build WASM plugins
+        run: ./scripts/ci-build-plugins.sh
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install the pinned Pagefind CLI for the index gates
+        run: |
+          curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP" pagefind
+          echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
+          echo "TROVATO_REQUIRE_PAGEFIND_CLI=1" >> "$GITHUB_ENV"
+      - name: Start MinIO for the S3 storage tests
+        run: ./scripts/ci-start-minio.sh
+      - name: Hunt
+        run: |
+          command -v psql >/dev/null 2>&1 || sudo apt-get install -y -qq postgresql-client
+          ./scripts/ci-flake-hunt.sh --runs "$RUNS" --shard ${{ matrix.shard }} \
+            --out target/flake-hunt/flake-hunt-shard-${{ matrix.shard }}.md --keep target/flake-hunt/logs
+      - name: Job summary
+        if: always()
+        run: cat target/flake-hunt/flake-hunt-shard-${{ matrix.shard }}.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Keep the table
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-hunt-shard-${{ matrix.shard }}
+          path: target/flake-hunt/
+          if-no-files-found: ignore
+          retention-days: 30
+
   # On every pull request, like every other job here (B371). The report is
   # not a gate, but the job is: it builds and runs every test under
   # instrumentation, and it turned main red where no pull request could see
@@ -731,6 +855,7 @@ jobs:
   # Codecov merges the four uploads for the commit. One job, it took 42 to 48
   # minutes and would have set every pull request's wall clock.
   coverage:
+    if: github.event_name != 'schedule'
     name: Coverage (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang. Expected 26 minutes
@@ -849,6 +974,7 @@ jobs:
           fail_ci_if_error: false
 
   audit:
+    if: github.event_name != 'schedule'
     name: Security Audit
     runs-on: ubuntu-latest
     # PINNED, deliberately. `cargo audit` fetches the advisory database before it
@@ -891,6 +1017,7 @@ jobs:
         run: ./scripts/security-audit.sh
 
   semver:
+    if: github.event_name != 'schedule'
     name: SDK Semver Gate
     runs-on: ubuntu-latest
     # PF-5 / NFR-2 — the frozen-contract breakage guard. The enforceable plugin
@@ -954,6 +1081,7 @@ jobs:
         run: ./scripts/semver-check.sh "${{ github.event.pull_request.base.sha || github.event.before }}"
 
   sql-guard:
+    if: github.event_name != 'schedule'
     name: SQL Custom-Expr Guard
     runs-on: ubuntu-latest
     # PF-5 durable convention (the SQLI-1 class). The gather pipeline renders via
@@ -983,6 +1111,7 @@ jobs:
           fi
 
   plugin-build-parity:
+    if: github.event_name != 'schedule'
     name: Plugin Build Parity Guard
     runs-on: ubuntu-latest
     # Coverage runs only on pushes to main, so a pull request never shows it.
@@ -999,6 +1128,7 @@ jobs:
         run: ./scripts/ci-check-plugin-build-parity.sh
 
   build:
+    if: github.event_name != 'schedule'
     name: Build
     runs-on: ubuntu-latest
     steps:
@@ -1019,6 +1149,7 @@ jobs:
         run: ./scripts/ci-build-plugins.sh
 
   doc:
+    if: github.event_name != 'schedule'
     name: Doc Check
     runs-on: ubuntu-latest
     steps:
@@ -1044,6 +1175,7 @@ jobs:
   # files vendored in crates/search-index/assets move together; see
   # docs/design/incremental-search-index.md.
   pagefind-harness:
+    if: github.event_name != 'schedule'
     name: Pagefind Harness
     runs-on: ubuntu-latest
     env:
@@ -1084,6 +1216,7 @@ jobs:
   # bundle is what its source builds (the kernel serves the bundle from
   # static/, so a source change without a rebuild would never reach a site).
   editor:
+    if: github.event_name != 'schedule'
     name: Page builder editor
     runs-on: ubuntu-latest
     defaults:
@@ -1111,6 +1244,7 @@ jobs:
   # The kernel's own browser scripts under static/js: their tests run on
   # Node's built-in runner, with no packages to install.
   static-js:
+    if: github.event_name != 'schedule'
     name: Static JavaScript
     runs-on: ubuntu-latest
     steps:
@@ -1219,6 +1353,7 @@ jobs:
           retention-days: 7
 
   terminology:
+    if: github.event_name != 'schedule'
     name: Terminology Check
     runs-on: ubuntu-latest
     steps:
@@ -1273,6 +1408,7 @@ jobs:
   # dependencies are a cached layer of their own (see "Build the dependency
   # layer"), and the test binary builds while the image does.
   cluster:
+    if: github.event_name != 'schedule'
     name: Cluster (two nodes)
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
@@ -1389,6 +1525,7 @@ jobs:
   # first parent of the commit under test: the base branch tip for a pull
   # request's merge commit, the previous commit on a push to main.
   rollback:
+    if: github.event_name != 'schedule'
     name: Rollback (previous binary on this schema)
     runs-on: ubuntu-latest
     services:
@@ -1482,6 +1619,7 @@ jobs:
   # The example manifests under deploy/kubernetes/ against the Kubernetes API
   # schemas. kubeconform is one static binary.
   kubernetes-manifests:
+    if: github.event_name != 'schedule'
     name: Kubernetes manifests
     runs-on: ubuntu-latest
     steps:
@@ -1500,6 +1638,7 @@ jobs:
   # static AWS key in a workflow, pinned base images. Nothing is planned or
   # applied, and the job has no AWS credentials at all.
   infrastructure:
+    if: github.event_name != 'schedule'
     name: Infrastructure
     runs-on: ubuntu-latest
     permissions:

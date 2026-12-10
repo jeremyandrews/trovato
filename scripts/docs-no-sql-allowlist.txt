@@ -21,6 +21,7 @@ docs/cli-reference.md | that a `CREATE INDEX CONCURRENTLY` | Says why a command 
 docs/deployment/upgrades.md | until you run `DROP INDEX CONCURRENTLY <name>;` | Same failed index build recovery as UPGRADING.md (audit G6)
 docs/alignment/intentional-divergences.md | add fields without ALTER TABLE | Prose about the storage design; names SQL to say Trovato avoids it
 docs/docker-development.md | psql $DATABASE_URL | A contributor's local development shell, not a site builder or operator task
+docs/performance/test-suite.md | psql "$DATABASE_URL" -tAc 'SHOW max_connections' | Reads the server's connection limit to record the machine a measurement ran on; writes nothing
 docs/plugin-development.md | INSERT INTO gather_query (query_id, label | A plugin author's install migration (plugin.toml [migrations]), run by the migration runner, not by hand
 docs/plugin-development.md | UPDATE gather_query | Same plugin migration example, its follow up change
 docs/plugin-development.md | "UPDATE my_table SET counter = counter + 1 | host::execute_raw in compiled plugin code (Raw SQL section), the plugin API, not a hand edit
@@ -28,5 +29,6 @@ docs/plugin-development.md | "UPDATE item SET fields = jsonb_set | Same host::ex
 docs/plugin-development.md | host::execute_raw("UPDATE my_plugin_field_embargo | Same host::execute_raw plugin API example
 docs/security/REVIEW-BRIEF.md | executes as `DROP TABLE t` in | Security review describing an attack on the SQL guard
 docs/testing-ci.md | `CREATE TABLE IF NOT EXISTS` is not safe | Contributor note on the test harness's own schema setup
+docs/testing-ci.md | needs (Postgres, Redis, the WASM plugins) and `psql`; a run of shard 1 took | Names psql as a tool the flake hunt needs; asks no one to run SQL
 docs/tutorial/OUTLINE.md | Every `psql` command named a database | The tutorial's internal plan, read by its maintainers, describing the tutorial's past
 docs/tutorial/part-08-production-ready.md | `psql` bumps no counter | Warns against hand SQL; does not instruct it
