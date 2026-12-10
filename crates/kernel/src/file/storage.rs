@@ -930,7 +930,14 @@ impl FileStorage for LocalFileStorage {
         // asks for.
         match fs::remove_file(&path).await {
             Ok(()) => debug!(uri = %uri, "file deleted"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A path under a regular file cannot exist either, as the check
+            // this replaced found.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
                 warn!(uri = %uri, "file not found for deletion");
             }
             Err(e) => return Err(anyhow::Error::new(e).context("failed to delete file")),

@@ -1,0 +1,54 @@
+# B575b: before the fixes
+
+How each run was made. `scripts/ci-flake-hunt.sh` is not on `origin/main`, so
+CI's run was reproduced by hand on the Mac Studio: each target's test binary
+(a target runs in a process of its own in CI's shard bundle too, so its
+process holds exactly what it holds there), `RUST_TEST_THREADS=4`, and a run
+is two passes against one database, as the "Run integration tests" and
+"Re-run integration tests on the same database" steps do. Every run starts
+from a new, empty database (`postgres:16`) and an empty `redis:7`, as each CI
+job does. Up to four targets ran at once, each with its own database and
+Redis. A run counts as failed if either pass failed.
+
+The first attempt ran six targets at once and 40 passes on one database; it
+exhausted the Studio's ephemeral ports (`os error 49`) and its mail buckets
+(`-55`), failures CI cannot have, and was thrown away.
+
+`zz_operator_cli_test` ran its 13 installer tests only (`install` filter),
+because the whole target takes 160 s a pass. The machine was shared with
+other runs throughout.
+
+| Target | Runs with a failure (of 20) | Failing tests |
+| --- | --- | --- |
+| contact_form_test | 0 of 20 | none |
+| field_index_test | 0 of 20 | none |
+| import_job_test | 0 of 20 | none |
+| import_test | 0 of 20 | none |
+| mail_queue_test | 0 of 20 | none |
+| mail_slot_test | 0 of 20 | none |
+| performance_test | 0 of 12 | none |
+| plugin_mail_test | 0 of 20 | none |
+| plugin_mail_to_user_test | 0 of 20 | none |
+| tenant_isolation_test | 0 of 20 | none |
+| token_scopes_test | 0 of 20 | none |
+| user_directory_test | 0 of 20 | none |
+| zero_downtime_test | 0 of 20 | none |
+| zz_operator_cli_test | 0 of 20 | none |
+
+## Evidence from CI
+
+The 40 failed CI runs from 2026-12-09 16:00 to 2026-12-10 20:00 (UTC) and four
+earlier ones were read (`gh run view --log-failed`), leaving out runs where a
+broken build failed every test. Failures of listed tests:
+
+| Test | Failed CI runs |
+| --- | --- |
+| `import_job_test::the_command_removes_its_upload_only_once_the_job_is_over` (line 679) | 48509108103, 48514900735, 48579431949 |
+| `tenant_isolation_test::a_blog_assigns_only_its_own_roles_and_keeps_the_networks` (line 7220) | 48287661989, 48559417081, 48564666002 |
+| `token_scopes_test::a_role_removed_mid_session_takes_effect_on_the_next_mcp_call` (line 345, before the retry loop was added) | 48240138196, 48287661989 |
+
+No other listed test failed in those runs. The Studio reproduced none of the
+flakes in 20 runs: it is several times faster than a four core runner, and
+each of the three fixed failures needs two things to land within a few
+milliseconds of each other. Each fixed cause is therefore proved by a forcing
+test instead ([b575b-red.md](b575b-red.md), [b575b-causes.md](b575b-causes.md)).
