@@ -372,6 +372,12 @@ SELECT "item".* FROM "item" WHERE "item"."status" = '1'
 ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
 
+*In the builder.* Add a relationship, name it `f`, choose "Only when a matching
+row exists", pick the follow table from the table select and fill the two
+fields. Under the row, "Add condition" with the field `follower_id`, "Equals" and
+the value source "Current user". Add a sort on `created`, descending, with
+"Table" left on the base table. No filter names `f`, so it applies on its own.
+
 **Followed author or bookmarked item, excluding one author.** Three `exists`
 relationships (`f` follows, `bm` bookmarks, `nb` matches the author to
 exclude), an OR group for the first two and a `not_exists` for the third:
@@ -413,6 +419,13 @@ WHERE (NOT EXISTS(SELECT 1 FROM "test_follow" AS "nb"
 ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
 
+
+*In the builder.* The relationships, their conditions and the `not_exists`
+filter on `nb` can all be built: with an `exists` relationship present, a
+filter's operator menu gains a "Related rows" group, and choosing one turns the
+field into a select of those relationships. The OR group is a filter group,
+which the builder cannot show, so this gather is built in its config file.
+
 **Items in a group the current user belongs to**, chained with `local_table`:
 
 ```json
@@ -439,6 +452,12 @@ SELECT "item".* FROM "item" WHERE EXISTS(SELECT 1 FROM "test_group_content" AS "
 ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
 
+
+*In the builder.* Add `gc`, then `gm`; on `gm` set "Joins from" to `gc`, which
+the select offers because `gc` is an "Only when a matching row exists"
+relationship that does not nest too deep. Then add the `user_id` condition under
+`gm`.
+
 **Sort by a related count**, through a `join` and `table_alias`:
 
 ```json
@@ -457,6 +476,11 @@ ORDER BY "cnt"."n" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 
 The count query is `SELECT COUNT(*) FROM "item" INNER JOIN ...` with the same
 join, which is one row per item because `test_count` is unique on `item_id`.
+
+*In the builder.* Add a relationship, leave its kind on "Join", pick the count
+table and fill the fields. On the sort row, set "Table" to `cnt`. The select
+offers the base table and the joins, never an "Only when a matching row exists"
+relationship; the sort then saves with `table_alias`.
 
 **A page of the follow feed is read through its keys.** With `EXISTS` and
 `ORDER BY created DESC LIMIT 20`, PostgreSQL walks the created index backwards
