@@ -196,7 +196,8 @@ impl Env {
     }
 
     async fn create(&self, status: i16, file: Option<Uuid>) -> Uuid {
-        let mut fields = json!({ "field_note": { "value": "typed by hand", "format": "plain_text" } });
+        let mut fields =
+            json!({ "field_note": { "value": "typed by hand", "format": "plain_text" } });
         if let Some(file) = file {
             fields["field_doc"] = json!(file.to_string());
         }
@@ -412,12 +413,7 @@ async fn get_as(app: &TestApp, cookies: &str, path: &str) -> (StatusCode, String
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-async fn post_form(
-    app: &TestApp,
-    cookies: &str,
-    path: &str,
-    body: String,
-) -> (StatusCode, String) {
+async fn post_form(app: &TestApp, cookies: &str, path: &str, body: String) -> (StatusCode, String) {
     let response = app
         .request_with_cookies(
             Request::post(path)
@@ -520,7 +516,10 @@ fn the_admin_page_is_gated_and_lists_add_and_removes_mappings() {
             env.item_type
         );
         let (status, out) = post_form(app, &holder, BASE, body).await;
-        assert!(status.is_redirection() || status.is_success(), "{status} {out}");
+        assert!(
+            status.is_redirection() || status.is_success(),
+            "{status} {out}"
+        );
         let enabled: bool = sqlx::query_scalar(
             "SELECT enabled FROM doc_ingest_mapping WHERE item_type = $1 AND source_field = 'field_doc'",
         )
@@ -538,13 +537,12 @@ fn the_admin_page_is_gated_and_lists_add_and_removes_mappings() {
             env.item_type
         );
         let _ = post_form(app, &holder, BASE, body).await;
-        let target: String = sqlx::query_scalar(
-            "SELECT target_field FROM doc_ingest_mapping WHERE item_type = $1",
-        )
-        .bind(&env.item_type)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+        let target: String =
+            sqlx::query_scalar("SELECT target_field FROM doc_ingest_mapping WHERE item_type = $1")
+                .bind(&env.item_type)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert_eq!(target, "field_md");
 
         // It lists, and a plain user cannot remove it.
@@ -671,7 +669,10 @@ fn replacing_the_file_queues_again_and_the_old_job_is_skipped() {
         let (text, format) = env.target(item).await.expect("the target was written");
         assert_eq!(format, "markdown");
         assert!(text.contains("secondversionword"), "{text}");
-        assert!(!text.contains("firstversionword"), "the old job wrote: {text}");
+        assert!(
+            !text.contains("firstversionword"),
+            "the old job wrote: {text}"
+        );
         let (file, status, words, _) = env.status(item).await.unwrap();
         assert_eq!((file, status.as_str()), (second, "converted"));
         assert_eq!(words, Some(1));
@@ -717,7 +718,6 @@ fn a_docx_converts_into_the_target_field_as_markdown_and_the_write_queues_nothin
         // The original file is as it was.
         let stored = env.app.state.files().get(file).await.unwrap().unwrap();
         assert_eq!(stored.filemime, DOCX_MIME);
-
 
         env.finish().await;
     });
@@ -814,19 +814,25 @@ fn the_item_form_shows_the_status_and_the_button_queues_again() {
 
         env.drain().await;
         let (_, html) = env.get(&path).await;
-        assert!(html.contains("Markdown conversion: converted, 1 words"), "{html}");
+        assert!(
+            html.contains("Markdown conversion: converted, 1 words"),
+            "{html}"
+        );
         assert!(html.contains("Convert to Markdown again"));
         assert!(env.jobs().await.is_empty());
 
         // The button is the page's own ajax trigger.
-        let form = common::form_in(&html, &format!("item_edit_{}", env.item_type))
-            .expect("the item form");
+        let form =
+            common::form_in(&html, &format!("item_edit_{}", env.item_type)).expect("the item form");
         let build_id = common::input_value_in(form, "_form_build_id").unwrap();
         let token = common::input_value_in(form, "_ajax_token")
             .or_else(|| common::input_value_in(form, "_token"))
             .unwrap();
         let trigger = format!("doc_ingest_reconvert:{item}:field_doc");
-        assert!(html.contains(&format!("data-ajax-trigger=\"{trigger}\"")), "{html}");
+        assert!(
+            html.contains(&format!("data-ajax-trigger=\"{trigger}\"")),
+            "{html}"
+        );
         let response = env
             .app
             .request_with_cookies(
@@ -876,7 +882,10 @@ fn the_item_form_shows_the_status_and_the_button_queues_again() {
             )
             .await;
         let _ = response.status();
-        assert!(other.jobs().await.is_empty(), "a forged trigger queued a job");
+        assert!(
+            other.jobs().await.is_empty(),
+            "a forged trigger queued a job"
+        );
         other.finish().await;
 
         env.finish().await;
@@ -995,7 +1004,10 @@ fn a_word_only_in_the_document_is_found_by_search_for_who_may_view_the_item() {
         env.drain().await;
 
         let found = search(reader.clone()).await;
-        assert!(found.contains(&published), "the document's word is searchable");
+        assert!(
+            found.contains(&published),
+            "the document's word is searchable"
+        );
         assert!(
             !found.contains(&draft),
             "a user who cannot view the item must not find it"
@@ -1033,8 +1045,10 @@ fn a_repeated_job_writes_nothing() {
              VALUES ($1, 'doc_ingest', $2, $3)",
         )
         .bind(PLUGIN)
-        .bind(json!({"item_id": item.to_string(), "source_field": "field_doc",
-                     "target_field": "field_md", "file_id": file.to_string()}))
+        .bind(
+            json!({"item_id": item.to_string(), "source_field": "field_doc",
+                     "target_field": "field_md", "file_id": file.to_string()}),
+        )
         .bind(chrono::Utc::now().timestamp())
         .execute(&env.app.db)
         .await

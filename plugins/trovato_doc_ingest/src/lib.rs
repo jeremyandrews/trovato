@@ -197,7 +197,11 @@ fn enqueue(item_id: &str, source: &str, target: &str, file_id: &str) -> bool {
         &[json!(item_id), json!(source), json!(file_id)],
     );
     if let Err(code) = recorded {
-        host::log("error", PLUGIN_NAME, &format!("recording status failed: {code}"));
+        host::log(
+            "error",
+            PLUGIN_NAME,
+            &format!("recording status failed: {code}"),
+        );
         return false;
     }
     let payload = json!({
@@ -207,7 +211,11 @@ fn enqueue(item_id: &str, source: &str, target: &str, file_id: &str) -> bool {
         "file_id": file_id,
     });
     if let Err(code) = host::queue_enqueue(QUEUE, &payload, &QueueOptions::default()) {
-        host::log("error", PLUGIN_NAME, &format!("queue refused the job: {code}"));
+        host::log(
+            "error",
+            PLUGIN_NAME,
+            &format!("queue refused the job: {code}"),
+        );
         forget(item_id, source);
         return false;
     }
@@ -328,7 +336,12 @@ fn current_file(item_id: &str, source: &str) -> Result<Option<(Item, Option<Stri
 /// consumes the job, whatever became of it.
 #[plugin_tap_result]
 pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
-    let field = |key: &str| job.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let field = |key: &str| {
+        job.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
     let (item_id, source, target, file_id) = (
         field("item_id"),
         field("source_field"),
@@ -656,15 +669,12 @@ fn admin_page(request: &ApiRequest, error: Option<&str>) -> ApiResponse {
         .query
         .get("type")
         .and_then(|t| types.iter().find(|candidate| &candidate.machine == t));
-    let options: Vec<Value> = types
-        .iter()
-        .map(|t| json!([t.machine, t.label]))
-        .collect();
+    let options: Vec<Value> = types.iter().map(|t| json!([t.machine, t.label])).collect();
     let mut response = ApiResponse::themed("Document ingest", String::new());
     match chosen {
-        None if types.is_empty() => body.push_str(
-            "<p>No content type has both a File field and a long text field.</p>",
-        ),
+        None if types.is_empty() => {
+            body.push_str("<p>No content type has both a File field and a long text field.</p>")
+        }
         None => {
             body.push_str(&format!(
                 "<form method=\"get\" action=\"{BASE}\" class=\"inline-form\">\
@@ -678,7 +688,9 @@ fn admin_page(request: &ApiRequest, error: Option<&str>) -> ApiResponse {
                     escape_html(option[1].as_str().unwrap_or("")),
                 ));
             }
-            body.push_str("</select> <button type=\"submit\" class=\"button\">Choose</button></form>");
+            body.push_str(
+                "</select> <button type=\"submit\" class=\"button\">Choose</button></form>",
+            );
         }
         Some(found) => {
             let pick = |fields: &[(String, String)]| -> Vec<Value> {
@@ -731,11 +743,17 @@ fn add_mapping(request: &ApiRequest) -> ApiResponse {
         value("target_field"),
     );
     let types = content_types();
-    let valid = types.iter().find(|t| t.machine == item_type).is_some_and(|t| {
-        t.files.iter().any(|(n, _)| *n == source) && t.longs.iter().any(|(n, _)| *n == target)
-    });
+    let valid = types
+        .iter()
+        .find(|t| t.machine == item_type)
+        .is_some_and(|t| {
+            t.files.iter().any(|(n, _)| *n == source) && t.longs.iter().any(|(n, _)| *n == target)
+        });
     if !valid {
-        let mut page = admin_page(request, Some("Choose a File field and a long text field of one content type."));
+        let mut page = admin_page(
+            request,
+            Some("Choose a File field and a long text field of one content type."),
+        );
         page.status = 422;
         return page;
     }
@@ -747,7 +765,11 @@ fn add_mapping(request: &ApiRequest) -> ApiResponse {
     ) {
         Ok(_) => back(StatusMessage::status("The mapping was saved.")),
         Err(code) => {
-            host::log("error", PLUGIN_NAME, &format!("saving a mapping failed: {code}"));
+            host::log(
+                "error",
+                PLUGIN_NAME,
+                &format!("saving a mapping failed: {code}"),
+            );
             ApiResponse::error(500, "could not save the mapping")
         }
     }
@@ -761,7 +783,9 @@ fn remove_mapping(request: &ApiRequest) -> ApiResponse {
         "DELETE FROM doc_ingest_mapping WHERE id = $1::uuid",
         &[json!(id)],
     );
-    back(StatusMessage::status("The mapping was removed. Converted text stays where it is."))
+    back(StatusMessage::status(
+        "The mapping was removed. Converted text stays where it is.",
+    ))
 }
 
 fn toggle_mapping(request: &ApiRequest) -> ApiResponse {
@@ -804,8 +828,14 @@ fn convert_existing(request: &ApiRequest) -> ApiResponse {
     let Some(mapping) = found.first() else {
         return ApiResponse::error(404, "no such mapping");
     };
-    if !mapping.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
-        return back(StatusMessage::warning("Enable the mapping before converting."));
+    if !mapping
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return back(StatusMessage::warning(
+            "Enable the mapping before converting.",
+        ));
     }
     let (item_type, source, target) = (
         text(mapping, "item_type"),
