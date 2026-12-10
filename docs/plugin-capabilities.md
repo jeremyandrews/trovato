@@ -54,7 +54,7 @@ Two of them are how a plugin does ordinary website work without `raw_sql`:
   `{markdown, images, report}`, saving the document's images as permanent files
   of the source file's owner. In a request the acting user must be able to view
   the file. From cron or the queue worker the plugin must also declare
-  `item_background`, else the call is `denied`. A PDF with no text layer is
+  `item_background`, else the call is `denied`. The `trovato_doc_ingest` plugin ([guide](doc-ingest.md)) uses it. A PDF with no text layer is
   `needs-ocr`, its own answer. Errors are `-120` to `-126`
   ([plugin-error-codes.md](plugin-error-codes.md)). The service and its
   limits are in [document-conversion.md](design/document-conversion.md).
