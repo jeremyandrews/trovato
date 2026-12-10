@@ -420,8 +420,13 @@ pub async fn set_cache_headers(
     };
     let decision = decide(&input);
 
-    crate::middleware::page_cache::store_after_render(&state, &mut response, &input, &collected)
-        .await;
+    Box::pin(crate::middleware::page_cache::store_after_render(
+        &state,
+        &mut response,
+        &input,
+        &collected,
+    ))
+    .await;
 
     match decision {
         Decision::LeaveAlone | Decision::Nothing => {}

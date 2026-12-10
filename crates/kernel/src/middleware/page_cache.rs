@@ -90,6 +90,12 @@ pub async fn page_cache_lookup(
     if ttl == 0 {
         return next.run(request).await;
     }
+    // Boxed so the many locals of the enabled path do not enlarge the future
+    // of every request, which the nested front page probe stacks twice.
+    Box::pin(lookup_enabled(state, request, next, ttl)).await
+}
+
+async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl: u64) -> Response {
     let (get_or_head, session_cookie, authorization) = request_facts(&request);
     if !request_may_be_shared(get_or_head, session_cookie, authorization) {
         return next.run(request).await;
