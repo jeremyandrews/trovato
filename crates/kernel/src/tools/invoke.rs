@@ -634,7 +634,7 @@ pub async fn catalog_in(
         .iter()
         .chain(plugin_tools.iter().map(|tool| tool.as_ref()))
         .filter(|tool| user.can(tool.permission()))
-        .filter(|tool| credential_grant(&tool, grant.as_ref()).is_ok())
+        .filter(|tool| credential_grant(tool, grant.as_ref()).is_ok())
         .map(Tool::descriptor)
         .collect();
     listed.sort_by(|a, b| a.name.cmp(&b.name));
