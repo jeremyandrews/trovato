@@ -163,13 +163,18 @@ pub(crate) async fn load_field_definitions(
     conn: &mut PgConnection,
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
-    let raw: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT settings -> 'fields' FROM item_type WHERE type = $1")
-            .bind(item_type)
-            .fetch_optional(&mut *conn)
-            .await
-            .context("failed to read the item type's fields")?
-            .flatten();
+    let raw: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT settings -> 'fields' FROM (\
+                SELECT type, settings, 0 AS rank FROM blog_item_type WHERE tenant_id = $2 \
+                UNION ALL SELECT type, settings, 1 FROM item_type) t \
+             WHERE type = $1 ORDER BY rank LIMIT 1",
+    )
+    .bind(item_type)
+    .bind(crate::tenant_scope::blog_host_tenant())
+    .fetch_optional(&mut *conn)
+    .await
+    .context("failed to read the item type's fields")?
+    .flatten();
     Ok(match raw {
         Some(serde_json::Value::Array(defs)) => defs
             .into_iter()

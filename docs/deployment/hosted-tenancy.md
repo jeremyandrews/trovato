@@ -303,9 +303,8 @@ trovato blog member list jibnotes
 
 A role held on one blog grants nothing on another, and a blog's own role is
 invisible to every other blog. No blog role ever holds a network only
-permission: the network's item types (and group types, whose saving
-creates an item type, until item types are per blog), gathers and text
-formats, plugins,
+permission: the network's item types, gathers and text formats (a blog
+owner administers the blog's own, below), plugins,
 access rules, stages, themes and templates, the network's account list, or
 an unfiltered text format. Such a permission is refused when given to a blog
 role and ignored if a row grants it anyway. The network's administrators
@@ -315,6 +314,36 @@ role-add`) keep everything on every blog.
 `member add` answers the same whether or not an account of that name or
 address exists, and a blog's member list shows its own members only. Group
 types inside a blog map to its roles by name ([groups](../groups.md)).
+
+## A blog's own item types and text formats
+
+Every blog inherits the network's item types and text formats. A blog may
+also own types and formats of its own, which only that blog sees and uses:
+
+- The `owner` role holds `administer blog item types`, `administer blog
+  gathers` and `administer blog text formats`. With them the owner uses
+  `/admin/structure/types`, `/admin/gather` and `/admin/config/formats` on
+  the blog's host to add and edit the blog's own definitions. A network
+  type, gather or format shows as not found there and is never edited from a
+  blog: it is changed on the network host with `administer site` (formats:
+  `administer text formats`).
+- Two blogs may each own a type of one machine name with different fields.
+  A blog's type never takes a name the network already uses, and the network
+  cannot later create one a blog already owns (the install refuses it with a
+  name clash; rename the blog's type first).
+- A blog's text format can filter to the tags it lists or escape all HTML,
+  never leave HTML unfiltered; that kind (`full_html`) is the network's. A
+  blog role may hold `use <format>` for the blog's own format, which the
+  network operator grants with `trovato blog role add <blog> <role>
+  --permission "use <format>"`.
+- Deleting a blog deletes its own types, formats and gathers with it. A type
+  with items cannot be deleted while they exist, on a blog as on a single site.
+- Existing blogs' owners get the three permissions when the release migrates.
+  A single site install is unchanged.
+
+Not yet per blog: two blogs owning a gather with one machine name, the display
+lens settings of a type, the static search index job (it reads the network's
+types), and an import record for types.
 
 ## Disabling a blog
 
