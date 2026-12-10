@@ -1843,8 +1843,6 @@ font_case "the good fixture passes" ":" ""
 font_case "a missing licence fails" "rm demo/OFL.txt" "demo: no licence file (OFL.txt or LICENSE)"
 font_case "an edited licence fails" "sed 's/worldwide/nationwide/' demo/OFL.txt > x && mv x demo/OFL.txt" \
   "demo: OFL.txt is not one of the allowed licences (OFL-1.1, Apache-2.0, MIT, CC0-1.0)"
-font_case "an unknown licence fails" "rm demo/OFL.txt && echo 'All rights reserved.' > demo/LICENSE" \
-  "demo: LICENSE is not one of the allowed licences (OFL-1.1, Apache-2.0, MIT, CC0-1.0)"
 font_case "a condition above the licence terms fails" \
   "{ echo 'Not for commercial use.'; cat demo/OFL.txt; } > x && mv x demo/OFL.txt" \
   "demo: OFL.txt is not one of the allowed licences (OFL-1.1, Apache-2.0, MIT, CC0-1.0)"
@@ -1854,9 +1852,13 @@ font_case "a family missing from LICENCES.md fails" "grep -v demo LICENCES.md > 
   "demo: no row in LICENCES.md"
 font_case "a file its SOURCE.md checksum does not match fails" "echo changed >> demo/roman.woff2" \
   "demo: roman.woff2 does not match its SHA-256 in SOURCE.md"
-font_case "a linked SOURCE.md fails" "mv demo/SOURCE.md s.md && ln -s ../s.md demo/SOURCE.md" "demo: SOURCE.md is a symbolic link"
+font_case "a linked SOURCE.md fails" "mv demo/SOURCE.md ../s.md && ln -s ../../s.md demo/SOURCE.md" "demo: SOURCE.md is a symbolic link"
 font_case "a linked family fails" "ln -s demo linked" "linked: is a symbolic link"
 font_case "a file that is not a font fails" "touch demo/font.js" "demo: font.js is not a font, a licence or SOURCE.md"
+font_case "a hidden file fails" "touch demo/.htaccess" "demo: .htaccess is not a font, a licence or SOURCE.md"
+font_case "a file beside the families fails" "touch stray.woff2" "stray.woff2: is not a font family, LICENCES.md or metrics.toml"
+font_case "a second licence that is not allowed fails" "echo 'All rights reserved.' > demo/LICENSE" \
+  "demo: LICENSE is not one of the allowed licences (OFL-1.1, Apache-2.0, MIT, CC0-1.0)"
 
 echo
 if [ "$FAILS" -ne 0 ]; then

@@ -9,9 +9,10 @@ naming the upstream file and SHA-256 of each font, and a row in
 subsets now have the same record. `scripts/check-font-licences.sh` runs in
 the local gate and in CI. It fails a family whose licence is not OFL 1.1,
 Apache 2.0, MIT or CC0 by a fingerprint of the licence terms, or that has
-text above the terms other than copyright notices. It also fails a font
-whose checksum differs from its `SOURCE.md`, a listed font that is missing,
-a symbolic link, and a family missing from the table.
+text above the terms other than copyright lines and the licence's own
+pointers. It also fails a font whose checksum differs from its `SOURCE.md`,
+a listed font that is missing, any other file (hidden ones included), a
+symbolic link, and a family missing from the table.
 
 The kernel's font table now charges the measured sizes instead of
 estimates, so the theme font budget refuses and accepts by what a page

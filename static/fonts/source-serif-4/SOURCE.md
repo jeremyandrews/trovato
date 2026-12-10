@@ -2,7 +2,7 @@
 
 Upstream: https://github.com/adobe-fonts/source-serif
 
-Version: release 4.005R (`source-serif-4.005_WOFF2.zip`). Static, Regular and Italic of the Text optical size (the variable files are 429 KB and 347 KB).
+Version: release 4.005R (`source-serif-4.005_WOFF2.zip`). Static, Regular and Italic of the Text optical size (the variable files are 430 KB and 347 KB).
 
 Licence: `OFL.txt` is the repository's `LICENSE.md` at tag 4.005R (the WOFF2 archive carries none). Reserved Font Name: Source.
 

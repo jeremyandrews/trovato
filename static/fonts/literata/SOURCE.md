@@ -2,7 +2,7 @@
 
 Upstream: https://github.com/googlefonts/literata
 
-Version: release 3.103 (`3.103.zip`). Static, Regular and Italic (the variable files are 396 KB each).
+Version: release 3.103 (`3.103.zip`). Static, Regular and Italic (the variable files are 397 KB each).
 
 Licence: `OFL.txt`, from the release archive.
 

@@ -1958,7 +1958,7 @@ and no stylesheet or template changed.
   |---|---|---|---|
   | Atkinson Hyperlegible Next | 49 (38) | 53 (40) | variable `wght`, 101 KB for both |
   | Literata 3.103 | 98 (98) | 99 (104) | static: the variable files are 397 KB each |
-  | Source Serif 4 4.005R | 77 (72) | 60 (64) | static, Text optical size: variable 429 and 347 KB |
+  | Source Serif 4 4.005R | 77 (72) | 60 (64) | static, Text optical size: variable 430 and 347 KB |
   | Fraunces 1.000 | 29 (84) | 36 (92) | static: variable 196 and 236 KB |
   | Newsreader | 53 (88) | 56 (90) | static: variable 215 and 240 KB |
   | Public Sans v2.001 | 34 (46) | 36 (48) | static: no upstream variable WOFF2 |
@@ -2011,14 +2011,17 @@ and no stylesheet or template changed.
 - `scripts/check-font-licences.sh` (bash 3.2 and later, no Python) walks
   `static/fonts/*/`. It requires `OFL.txt` or `LICENSE` whose terms hash
   (from the licence's first line of terms to the end, whitespace collapsed)
-  to OFL 1.1, Apache 2.0, MIT or CC0, with nothing above the terms but
-  copyright notices, the licence's own pointer lines and rules. It requires
+  to OFL 1.1, Apache 2.0, MIT or CC0 (each licence file there is, if more
+  than one), with nothing above the terms but lines starting "Copyright", the
+  licence's own pointer lines and rules; a copyright line's wording is left
+  to people, as it names the holders. It requires
   a `SOURCE.md` holding a matching `sha256sum` line for every `.woff2` and
   naming no missing file, and a `LICENCES.md` row. It refuses any other
-  file and any symbolic link, never reading a linked `SOURCE.md` or
-  `LICENCES.md`. It runs in `scripts/pre-commit-check.sh` and in the Test
+  file, hidden ones included, anything beside the families but
+  `LICENCES.md` and `metrics.toml`, and any symbolic link, never reading a
+  linked `SOURCE.md` or `LICENCES.md`. It runs in `scripts/pre-commit-check.sh` and in the Test
   job (shard 1). `scripts/ci-scripts-test.sh` runs it on a good fixture
-  (`scripts/fixtures/fonts/good`) and on eleven broken copies of it.
+  (`scripts/fixtures/fonts/good`) and on thirteen broken copies of it.
 - **Tests** (`crates/kernel/src/theme/fonts_tests.rs`, unit tests, no
   database): the face table against the sizes on disk (an italic on disk
   with no size in the table fails), the recorded Latin Extended A gaps,
@@ -2028,4 +2031,6 @@ and no stylesheet or template changed.
 - **Left for BG27eb:** the `@font-face` rules (`font-display: optional`),
   the metric matched fallback faces from `metrics.toml`, the preload of the
   blog's body roman, `--font-code` for a theme's web code face, and
-  `FontId::stack()` naming the web family first.
+  `FontId::stack()` naming the web family first. The overrides measure the
+  regular fallback, so a bold heading face (Fraunces SemiBold, Newsreader
+  Bold) falling back to Georgia Bold is matched less closely.

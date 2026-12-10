@@ -2,7 +2,7 @@
 
 Upstream: https://github.com/undercasetype/Fraunces
 
-Version: release 1.000 (`UnderCaseType_Fraunces_1.000.zip`). Static, SemiBold and SemiBold Italic of the 9pt Soft cut, the heading face Pietra names (the variable files are 195 KB and 236 KB).
+Version: release 1.000 (`UnderCaseType_Fraunces_1.000.zip`). Static, SemiBold and SemiBold Italic of the 9pt Soft cut, the heading face Pietra names (the variable files are 196 KB and 236 KB).
 
 Licence: `OFL.txt`, the repository's `OFL.txt` at tag 1.000 (the release archive carries none).
 

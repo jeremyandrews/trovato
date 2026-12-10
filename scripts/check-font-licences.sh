@@ -7,6 +7,8 @@
 #
 #   ./scripts/check-font-licences.sh [root]    # root defaults to static/fonts
 set -euo pipefail
+# Hidden files are served like any other, so every glob sees them.
+shopt -s dotglob nullglob
 
 ROOT=${1:-$(cd "$(dirname "$0")/.." && pwd)/static/fonts}
 
@@ -21,10 +23,10 @@ LICENCES=(
 )
 ALLOWED="OFL-1.1, Apache-2.0, MIT, CC0-1.0"
 
-# Above the terms a licence file may hold only copyright notices (each names
-# its holders, so they differ per family), the licence's own pointer lines,
-# rules and blank lines; anything else could add a condition the hash never
-# sees.
+# Above the terms a licence file may hold only lines starting "Copyright"
+# (or ©), the licence's own pointer lines, rules and blank lines; anything
+# else could add a condition the hash never sees. A copyright line names its
+# holders and differs per family, so its wording is left to people.
 PREAMBLE='^(Copyright|©|MIT License$|This Font Software is licensed under the SIL Open Font License, Version 1\.1\.$|This license is copied below, and is also available with a FAQ at:( https?://[^ ]+)?$|https?://[^ ]+$|-+$)'
 
 if command -v sha256sum > /dev/null; then
@@ -54,13 +56,13 @@ FAILED=0
 problem() { echo "$1: $2"; FAILED=1; }
 
 check_family() { # check_family <directory> <name>
-  local dir=$1 family=$2 path file licence="" source=""
+  local dir=$1 family=$2 path file licences="" source=""
   for path in "$dir"/*; do
     file=${path##*/}
     if [ -L "$path" ]; then
       problem "$family" "$file is a symbolic link"
     elif [ "$file" = OFL.txt ] || [ "$file" = LICENSE ]; then
-      licence=$file
+      licences="$licences $file"
     elif [ "$file" = SOURCE.md ]; then
       source=$path
     elif [ -f "$path" ] && [[ $file == *.woff2 ]]; then
@@ -69,17 +71,16 @@ check_family() { # check_family <directory> <name>
       problem "$family" "$file is not a font, a licence or SOURCE.md"
     fi
   done
-  if [ -z "$licence" ]; then
-    problem "$family" "no licence file (OFL.txt or LICENSE)"
-  elif ! allowed "$dir/$licence"; then
-    problem "$family" "$licence is not one of the allowed licences ($ALLOWED)"
-  fi
+  [ -n "$licences" ] || problem "$family" "no licence file (OFL.txt or LICENSE)"
+  for file in $licences; do
+    allowed "$dir/$file" || problem "$family" "$file is not one of the allowed licences ($ALLOWED)"
+  done
   if [ -z "$source" ]; then
     problem "$family" "no SOURCE.md"
   else
     for path in "$dir"/*.woff2; do
       file=${path##*/}
-      [ -f "$path" ] && [ ! -L "$path" ] || continue
+      [ -L "$path" ] && continue
       grep -qxF "$(cd "$dir" && sha256 "$file")" "$source" ||
         problem "$family" "$file does not match its SHA-256 in SOURCE.md"
     done
@@ -102,6 +103,8 @@ for path in "$ROOT"/*; do
   elif [ -d "$path" ]; then
     check_family "$path" "$name"
     families=$((families + 1))
+  elif [ "$name" != LICENCES.md ] && [ "$name" != metrics.toml ]; then
+    problem "$name" "is not a font family, LICENCES.md or metrics.toml"
   fi
 done
 [ "$families" -gt 0 ] || problem "$ROOT" "no font families"
