@@ -63,7 +63,7 @@ proved by a forcing test instead ([b575b-red.md](b575b-red.md),
 They ran each target in a process of its own, as CI's bundle does, but on a
 database of its own: they leave out the rows the targets before it in its
 shard leave behind. Twenty complete runs of a shard (every target, in the
-runner's order, twice) take about seven hours a shard here. The full shard
+runner's order, twice) take about four and a half hours a shard here, at 14 minutes a run. The full shard
 check that was run is below: two runs of each shard holding a fixed test,
 with `scripts/ci-flake-hunt.sh` once it was on `main`, plus every CI run of
 this branch, each of which is one such run of all four shards.
@@ -92,13 +92,25 @@ The listed targets named without a test (`plugin_mail_test`,
 
 Shard 1, `scripts/ci-flake-hunt.sh --runs 2 --shard 1` (fixed code):
 
-(not finished)
+### Flake hunt
+
+2 run(s) of shard(s) 1, two passes each on one database, as CI runs them; 27 minutes, e4320493.
+
+No test failed.
 
 Shard 2, `scripts/ci-flake-hunt.sh --runs 2 --shard 2` (fixed code):
 
-(not finished)
+### Flake hunt
+
+2 run(s) of shard(s) 2, two passes each on one database, as CI runs them; 31 minutes, e4320493.
+
+No test failed.
 
 Shard 3, `scripts/ci-flake-hunt.sh --runs 2 --shard 3` (fixed code):
 
-(not finished)
+### Flake hunt
+
+2 run(s) of shard(s) 3, two passes each on one database, as CI runs them; 28 minutes, e4320493.
+
+No test failed.
 
