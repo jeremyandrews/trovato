@@ -75,6 +75,9 @@ run_check "Migration compatibility rule" cargo test --all --lib migration_rule
 run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
 run_check "CI time budget gates on recorded timings" ./scripts/ci-time-budgets-test.sh
 run_check "Flake hunt script" ./scripts/ci-flake-hunt-test.sh
+# Every bundled font carries an allowed licence, its checksums and a row in
+# static/fonts/LICENCES.md (mirrors CI: the Test job's font licence step).
+run_check "Font licences" ./scripts/check-font-licences.sh
 # No SQL that writes, and no psql, in user facing Markdown (B341): every
 # setting the docs ask for has an admin page, a trovato command or a config
 # YAML file. The lines that stay are in scripts/docs-no-sql-allowlist.txt.

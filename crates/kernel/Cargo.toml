@@ -127,6 +127,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # tests/access_properties_test.rs) and over the stage publish plan (B400e,
 # src/stage/plan_tests.rs).
 proptest = { version = "1", default-features = false, features = ["std"] }
+# Read the bundled WOFF2 fonts in the font tests (part (e), src/theme/fonts_tests.rs):
+# `wuff` unpacks a WOFF2 into the OpenType font `ttf-parser` reads.
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 
 # Turns terminal echo off while the command line reads a password
 # (`trovato user create`, `user reset-password`), and (`fs`) opens each

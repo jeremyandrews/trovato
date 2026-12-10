@@ -261,6 +261,12 @@ jobs:
           ./scripts/ci-time-budgets-test.sh
           ./scripts/ci-flake-hunt-test.sh
 
+      # Every bundled font carries an allowed licence, its checksums and a row
+      # in static/fonts/LICENCES.md (docs/design/themes.md, part (e)).
+      - name: Check the font licences
+        if: matrix.shard == 1
+        run: ./scripts/check-font-licences.sh
+
       # Reclaim the ~25-30 GB of preinstalled toolchains we never use.
       #
       # This step alone used to be the whole fix for the intermittent

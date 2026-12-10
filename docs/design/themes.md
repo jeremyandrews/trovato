@@ -810,7 +810,9 @@ scheduled theme changes, settings import and export (BL candidates later).
   variable files do not (part (e) measures each and records it), no
   local subsetting (no font tooling in the repository). Files must cover at
   least Latin Extended A (Italian, Polish); other scripts fall back to the
-  system stack.
+  system stack. No upstream face covers the whole block: each face's gaps
+  are recorded and tested, and the languages they touch are listed in
+  "Part (e), first half".
 - Licences allowed: SIL OFL 1.1, Apache 2.0, MIT, CC0. Each licence's full
   text ships beside the files; Reserved Font Names are recorded in
   `static/fonts/LICENCES.md` (for example "Source" for Source Serif 4).
@@ -1927,3 +1929,108 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
 - **Not built here:** images marked as diagrams in dark mode (a block
   editor class and its light backing), a follow up; web fonts (part (e));
   the `Theme accessibility` job (part (f)).
+
+## Part (e), first half: what this run built
+
+The font files, their licences and their measurements. No page loads them
+yet: `FontId::stack()` still compiles every web face to its system stack,
+and no stylesheet or template changed.
+
+- `static/fonts/<id>/` for each web `FontId`: `roman.woff2`, `italic.woff2`
+  (none for JetBrains Mono, the code face, which loads no italic), the
+  upstream `OFL.txt` and a `SOURCE.md` naming the upstream URL, version, the
+  upstream path of each file (renamed, bytes unchanged) and its SHA-256.
+  All seven families are SIL OFL 1.1; Source Serif 4 alone reserves a font
+  name ("Source"). `static/fonts/LICENCES.md` has one row per family. The
+  stock theme's Inter and JetBrains Mono subsets, already in `static/fonts/`,
+  got a `SOURCE.md` and a row too, so the check covers every font the site
+  serves.
+- Sizes in KB of 1000 bytes, rounded up, against part (b)'s estimates, and
+  why each family is variable or static. The variable files are preferred;
+  a family is static when its variable files do not fit the most a theme
+  may declare (250 KB) for a body face's roman and italic. A static family
+  ships one file per face, because the budget counts one roman and one
+  italic. The two families the six themes use only for headings ship the cut
+  their theme names: Fraunces 9pt Soft SemiBold (Pietra) and Newsreader
+  72pt Bold (Rivista). The body families ship Regular and Italic.
+
+  | Family | Roman KB (estimate) | Italic KB (estimate) | Files and why |
+  |---|---|---|---|
+  | Atkinson Hyperlegible Next | 49 (38) | 53 (40) | variable `wght`, 101 KB for both |
+  | Literata 3.103 | 98 (98) | 99 (104) | static: the variable files are 397 KB each |
+  | Source Serif 4 4.005R | 77 (72) | 60 (64) | static, Text optical size: variable 430 and 347 KB |
+  | Fraunces 1.000 | 29 (84) | 36 (92) | static: variable 196 and 236 KB |
+  | Newsreader | 53 (88) | 56 (90) | static: variable 215 and 240 KB |
+  | Public Sans v2.001 | 34 (46) | 36 (48) | static: no upstream variable WOFF2 |
+  | JetBrains Mono v2.304 | 93 (54) | none | static: no variable WOFF2 in the release |
+
+  What each theme's defaults load: Bolina 246 KB (Atkinson roman, Literata
+  roman and italic), Pietra 166, Cronaca 163 (with JetBrains Mono), Rivista
+  123, Pellicola 70, Foglio nothing. The first four declare a
+  `font_budget_kb` when their parts build them.
+- **Language coverage.** No upstream face maps all of Latin Extended A
+  (U+0100 to U+017F). A test holds each face to its recorded gaps, so it
+  fails when a face loses a letter or a file changes. Every face covers
+  Polish, Czech, Slovak, Croatian, Slovenian, Hungarian, Romanian, Turkish,
+  Maltese, Lithuanian, Latvian, Estonian, Welsh and every Western European
+  language, with the exceptions below. Of the gaps, ŉ is deprecated by
+  Unicode, ſ and ĸ are archaic, and Ĳ ĳ are normally typed as I plus J, so
+  none of these four affects a current orthography. Languages a family does
+  not fully support:
+
+  | Family | Lacks | Languages not fully supported |
+  |---|---|---|
+  | Atkinson Hyperlegible Next | Ĉĉ Ĝĝ Ĥĥ Ĵĵ Ŝŝ Ŭŭ, Ōō, Ŋŋ Ŧŧ, Ĩĩ Ũũ, Ŗŗ, Ŀŀ, Ĕĕ Ĭĭ Ŏŏ, ĸ ŉ ſ | Esperanto; Māori, Hawaiian, Samoan, Tongan, Tuvaluan and Hepburn romanised Japanese (ō); Northern Sami (ŋ ŧ); Greenlandic's old orthography (ĩ ũ ĸ); Kikuyu and Guarani (ĩ ũ); Latgalian and Livonian (ō ŗ, and Latvian's pre-1946 spelling); Catalan only where l·l is typed as the compatibility letter ŀ rather than l, U+00B7, l; breve vowels of Latin prosody and McCune-Reischauer Korean (ĕ ĭ ŏ) |
+  | Source Serif 4 | Ĭĭ, Ĳĳ, Ŧŧ | Northern Sami (ŧ); McCune-Reischauer and Latin prosody (ĭ) |
+  | Fraunces | ŉ ſ; italic also đ | in italic, Croatian, Bosnian, Serbian Latin, Northern Sami and Vietnamese (đ) |
+  | Newsreader, Public Sans | Ĳĳ ŉ ſ | none |
+  | JetBrains Mono | Ĳĳ | none |
+  | Literata | ſ | none |
+
+  These statements cover Latin Extended A only: Romanian's ș and ț (Latin
+  Extended B) and Vietnamese (Latin Extended Additional) need letters no test
+  checks.
+- `static/fonts/metrics.toml`: each face's fallback (Arial for the sans
+  faces, Georgia for the serif ones, Courier New for JetBrains Mono, the one
+  monospace face Windows and macOS both ship) and its `size_adjust`,
+  `ascent_override`, `descent_override` and `line_gap_override` as ratios to
+  four decimals. `size_adjust` is the face's average Latin advance over the
+  fallback's. Both use `xAvgCharWidth` as OS/2 version 1 defined it (the
+  lowercase letters and the space weighted by English frequency), which is
+  the value Arial and Georgia publish. The face's own later
+  `xAvgCharWidth` is skipped because it averages every glyph and so
+  measures coverage. The other three are the face's ascender, descender and
+  line gap (`ttf-parser`'s, which honours `USE_TYPO_METRICS`) over the
+  adjusted em. Only the fallbacks' `unitsPerEm` and average advance enter
+  the formula; they are constants with their source in
+  `crates/kernel/src/theme/fonts_tests.rs`, and the overrides hold only for
+  the face they were computed against, so BG27eb's fallback face names
+  `local("Courier New")` for the code face.
+- `crates/kernel/src/theme/settings.rs`: the face table charges the
+  measured sizes; the budget test's Literata pair is 197 KB.
+- `scripts/check-font-licences.sh` (bash 3.2 and later, no Python) walks
+  `static/fonts/*/`. It requires `OFL.txt` or `LICENSE` whose terms hash
+  (from the licence's first line of terms to the end, whitespace collapsed)
+  to OFL 1.1, Apache 2.0, MIT or CC0 (each licence file there is, if more
+  than one), with nothing above the terms but lines starting "Copyright", the
+  licence's own pointer lines and rules; a copyright line's wording is left
+  to people, as it names the holders. It requires
+  a `SOURCE.md` holding a matching `sha256sum` line for every `.woff2` and
+  naming no missing file, and a `LICENCES.md` row. It refuses any other
+  file, hidden ones included, anything beside the families but
+  `LICENCES.md` and `metrics.toml`, and any symbolic link, never reading a
+  linked `SOURCE.md` or `LICENCES.md`. It runs in `scripts/pre-commit-check.sh` and in the Test
+  job (shard 1). `scripts/ci-scripts-test.sh` runs it on a good fixture
+  (`scripts/fixtures/fonts/good`) and on thirteen broken copies of it.
+- **Tests** (`crates/kernel/src/theme/fonts_tests.rs`, unit tests, no
+  database): the face table against the sizes on disk (an italic on disk
+  with no size in the table fails), the recorded Latin Extended A gaps,
+  and `metrics.toml` against the files; `UPDATE_FONT_METRICS=1` rewrites
+  it. `ttf-parser` and `wuff` (which unpacks WOFF2) are dev dependencies
+  only.
+- **Left for BG27eb:** the `@font-face` rules (`font-display: optional`),
+  the metric matched fallback faces from `metrics.toml`, the preload of the
+  blog's body roman, `--font-code` for a theme's web code face, and
+  `FontId::stack()` naming the web family first. The overrides measure the
+  regular fallback, so a bold heading face (Fraunces SemiBold, Newsreader
+  Bold) falling back to Georgia Bold is matched less closely.
