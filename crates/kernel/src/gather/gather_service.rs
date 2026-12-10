@@ -14,6 +14,7 @@ use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
 use super::paging;
 use super::query_builder::GatherQueryBuilder;
+use super::ranked;
 use super::types::{
     AggregateFunction, ContextualValue, FilterOperator, FilterValue, GatherQuery, GatherResult,
     MAX_GROUP_DEPTH, QueryContext, QueryDefinition, QueryDisplay, QueryFilter,
@@ -27,7 +28,7 @@ use crate::metrics::{CacheName, Metrics};
 use crate::models::UrlAlias;
 use crate::services::ai_provider::AiProviderService;
 use crate::services::user::UserService;
-use crate::services::vector_store::{PgVectorStore, VectorStore};
+use crate::services::vector_store::PgVectorStore;
 use crate::tap::UserContext;
 use anyhow::{Context, Result};
 use moka::sync::Cache;
@@ -141,18 +142,8 @@ pub struct GatherService {
     /// of process-wide `LazyLock` statics reading the environment on first use;
     /// now an input, so two services in one process can differ.
     access: GatherAccessConfig,
-    /// Optional embedding provider used to resolve `SemanticSimilarity`
-    /// filters. `None` in builds without an AI provider wired (e.g. tests).
-    ai_providers: Option<Arc<AiProviderService>>,
-    /// Optional pgvector store backing semantic search.
-    ///
-    /// Typed as the concrete `PgVectorStore` rather than `Arc<dyn VectorStore>`
-    /// because the [`VectorStore`] trait uses `async fn` in trait and is **not**
-    /// object-safe (see its `async_fn_in_trait` allow). The trait is still the
-    /// swap seam — only its methods are called here — and the D-OPEN
-    /// `tap_vector_store` backend-registration path will pick a dyn-compatible
-    /// shape when it lands.
-    vector_store: Option<Arc<PgVectorStore>>,
+    /// The ranked candidate providers a filter may name (`gather/ranked.rs`).
+    ranked_providers: ranked::RankedProviders,
     /// The shared item-access seam (Story 3.4), late-bound because `ItemService`
     /// is constructed after `GatherService` in `AppState`. Set once via
     /// [`Self::set_item_service`]. When unset (a narrow test harness that wires
@@ -411,8 +402,11 @@ impl GatherService {
             max_page_size: config.max_page_size,
             reload_interval: config.ttl,
             access: config.access,
-            ai_providers,
-            vector_store,
+            ranked_providers: ranked::RankedProviders::kernel(
+                ai_providers,
+                vector_store,
+                config.access.semantic_search_max,
+            ),
             item_access: OnceLock::new(),
             writes: tokio::sync::Mutex::new(()),
             site_page_size: parking_lot::RwLock::new(None),
@@ -1764,7 +1758,9 @@ impl GatherService {
         // pgvector search, and rewrite to an `id IN (...)` candidate set. Runs
         // last so the rewritten predicate composes with every other resolved
         // filter, sort, and the pager.
-        let final_definition = self.resolve_semantic_filters(final_definition).await?;
+        let final_definition = self
+            .resolve_ranked_filters(final_definition, &viewer)
+            .await?;
 
         // Split includes from definition to avoid cloning the full tree
         // just for the query builder (which only uses filters/sorts/fields).
@@ -3294,75 +3290,62 @@ impl GatherService {
         Ok(definition)
     }
 
-    /// Resolve `SemanticSimilarity` filters into a concrete `id IN (...)`
+    /// Resolve ranked candidate filters into a concrete `id IN (...)`
     /// predicate the query builder can express.
     ///
-    /// For each semantic filter: embed its text value via the configured
-    /// embedding provider, run a pgvector `similarity_search`, and rewrite the
-    /// filter to `id In [matched item ids]` (the ranked candidate set). The
-    /// rest of the gather definition then composes over those candidates.
+    /// Each ranked filter (`semantic_similarity`, or `ranked` naming a
+    /// provider) goes to its provider, which returns item ids best first; the
+    /// filter becomes `id In [ids]` and the rest of the gather composes over
+    /// those candidates. Item access applies to the rows afterwards, as for any
+    /// gather, so a provider can narrow a result and never widen it.
     ///
-    /// The ranked id order is also recorded on `QueryDefinition.relevance_order`
-    /// so the query builder can return results most-similar-first when the
-    /// gather defines no explicit `sorts`. An explicit gather sort overrides it
-    /// (see [`QueryDefinition::relevance_order`] and `add_sorts`).
+    /// The first ranked filter that produces ids sets
+    /// `QueryDefinition.relevance_order`, so an unsorted gather returns rows
+    /// best first. An explicit gather sort overrides it (see
+    /// [`QueryDefinition::relevance_order`] and `add_sorts`).
     ///
-    /// Degradation — any of: no AI/vector wiring, pgvector unavailable, no
-    /// embedding provider configured, empty query text, an embedding failure,
-    /// or zero matches — leaves the `SemanticSimilarity` filter *in place*. The
-    /// query builder's `SemanticSimilarity` arm then yields `FALSE` (no-match),
-    /// its documented safety-net role. This path never errors the surrounding
-    /// gather.
-    async fn resolve_semantic_filters(
+    /// A provider that finds nothing, or cannot run, leaves the filter in
+    /// place, which the query builder turns into no match. An empty `In` list
+    /// would instead drop the filter and widen the result.
+    ///
+    /// A filter naming a provider that is not registered fails the gather for
+    /// an administrator, with a message naming the plugin to enable, and lists
+    /// no rows for anyone else. Neither sees an unfiltered list.
+    async fn resolve_ranked_filters(
         &self,
         mut definition: QueryDefinition,
+        viewer: &UserContext,
     ) -> Result<QueryDefinition> {
-        // Fast path: nothing to embed if no semantic filters are present.
+        // Fast path: nothing to resolve if no ranked filters are present.
         if !definition
             .filters
             .iter()
-            .any(|f| f.operator == FilterOperator::SemanticSimilarity)
+            .any(|f| ranked::provider_name(f).is_some())
         {
             return Ok(definition);
         }
 
         let mut resolved_filters = Vec::with_capacity(definition.filters.len());
-        // The ranked candidate order from the first semantic filter that
-        // produces matches becomes the gather's relevance order. With a single
-        // semantic filter (the common case) this is unambiguous; if a gather
-        // ever combines two, the first one's ranking wins rather than an
-        // arbitrary interleave. Carried to the query builder so unsorted
-        // semantic gathers return most-similar-first.
         let mut relevance_order: Option<Vec<Uuid>> = None;
         let definition_network_wide = definition.network_wide;
         for filter in definition.filters {
-            if filter.operator != FilterOperator::SemanticSimilarity {
+            let Some(name) = ranked::provider_name(&filter).map(str::to_owned) else {
                 resolved_filters.push(filter);
                 continue;
-            }
-
-            if let Some(ai) = &self.ai_providers
-                && ai
-                    .ai_allowed(crate::services::ai_switch::AiFeature::Search)
-                    .await
-                    .is_err()
-            {
-                let mut keyword = filter;
-                if keyword
-                    .value
-                    .as_string()
-                    .is_some_and(|text| text.chars().any(char::is_alphanumeric))
-                {
-                    keyword.operator = FilterOperator::FullTextSearch;
+            };
+            let Some(provider) = self.ranked_providers.get(&name) else {
+                if viewer.is_admin() || viewer.has_permission("administer site") {
+                    anyhow::bail!("{}", ranked::unregistered_message(&filter.field, &name));
                 }
-                resolved_filters.push(keyword);
+                tracing::error!(provider = %name, "gather names an unregistered ranked provider");
+                resolved_filters.push(filter);
                 continue;
-            }
-            match self
-                .semantic_candidate_ids(&filter, definition_network_wide)
+            };
+            match provider
+                .candidates(&filter, definition_network_wide)
                 .await
             {
-                Some(ids) if !ids.is_empty() => {
+                ranked::Candidates::Ranked(ids) if !ids.is_empty() => {
                     if relevance_order.is_none() {
                         relevance_order = Some(ids.clone());
                     }
@@ -3376,10 +3359,9 @@ impl GatherService {
                         widget: Default::default(),
                     });
                 }
-                // No candidates (degradation or zero matches): keep the
-                // semantic filter so the builder produces FALSE (no-match).
-                // An empty `In` list would instead *drop* the filter and widen
-                // the result set — exactly the wrong outcome.
+                ranked::Candidates::Replace(replacement) => resolved_filters.push(*replacement),
+                // No candidates: keep the ranked filter so the builder
+                // produces FALSE (no match).
                 _ => resolved_filters.push(filter),
             }
         }
@@ -3389,76 +3371,13 @@ impl GatherService {
         Ok(definition)
     }
 
-    /// What the usage log records a semantic filter's query embedding as.
-    const SEMANTIC_SEARCH_USAGE_SOURCE: &'static str =
-        crate::services::ai_provider::KernelAiSource::SemanticFilter
-            .entry()
-            .0;
-
-    /// Embed a semantic filter's query text and return the ranked candidate
-    /// item ids from pgvector, or `None` on any degradation path.
-    ///
-    /// `Some(vec)` (possibly empty) means the search ran; `None` means the
-    /// search could not run (no wiring, unavailable, no provider, empty text,
-    /// or an error) and the caller must fall back to no-match.
-    ///
-    /// The candidates are the request's blog's items in a `host` scope, and
-    /// every blog's for a `network_wide` gather on the network host (hosted
-    /// tenancy part 6), the rows the gather itself may show.
-    async fn semantic_candidate_ids(
-        &self,
-        filter: &QueryFilter,
-        network_wide: bool,
-    ) -> Option<Vec<Uuid>> {
-        let (Some(ai), Some(store)) = (&self.ai_providers, &self.vector_store) else {
-            return None;
-        };
-
-        // pgvector unavailable → graceful no-match (preserves prior behavior).
-        if !store.is_available().await {
-            return None;
-        }
-
-        let query_text = filter.value.as_string()?;
-        let query_text = query_text.trim();
-        if query_text.is_empty() {
-            return None;
-        }
-
-        let caller = crate::services::ai_provider::AiCaller::kernel(
-            Self::SEMANTIC_SEARCH_USAGE_SOURCE,
-            false,
-        );
-        let embedding = match ai.embed(query_text, &caller).await {
-            Ok(Some(result)) => result,
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::warn!(error = %e, "semantic filter embedding failed; returning no-match");
-                return None;
-            }
-        };
-
-        // Over-fetch the candidate pool (Story 3.4 / D-26): access filtering runs
-        // after this cap, so a restricted viewer needs a deeper pool than the
-        // historical top-100 to avoid starvation. Bounded by `semantic_search_max`.
-        let tenant = crate::tenant_scope::current()
-            .filter(|scope| !(network_wide && scope.network_host))
-            .map(|scope| scope.tenant);
-        match store
-            .similarity_search_for(
-                &embedding.vector,
-                &embedding.model,
-                self.access.semantic_search_max,
-                tenant,
-            )
-            .await
-        {
-            Ok(results) => Some(results.into_iter().map(|r| r.item_id).collect()),
-            Err(e) => {
-                tracing::warn!(error = %e, "semantic similarity_search failed; returning no-match");
-                None
-            }
-        }
+    /// The messages for every filter of `definition` that names a ranked
+    /// candidate provider the kernel does not register, each naming the plugin
+    /// to enable. The save paths (the admin editor, a config import) refuse a
+    /// definition with any; a run answers it through
+    /// [`Self::resolve_ranked_filters`].
+    pub fn ranked_provider_errors(definition: &QueryDefinition) -> Vec<String> {
+        ranked::unregistered_provider_errors(definition)
     }
 
     /// Resolve custom filter extensions by calling each handler's resolve phase.
@@ -4220,6 +4139,11 @@ impl GatherService {
             if filter.operator == FilterOperator::SemanticSimilarity {
                 errors.push(format!(
                     "Filter '{}' in a filter group cannot be semantic_similarity",
+                    filter.field
+                ));
+            } else if ranked::provider_name(filter).is_some() {
+                errors.push(format!(
+                    "Filter '{}' in a filter group cannot be a ranked candidate filter",
                     filter.field
                 ));
             }

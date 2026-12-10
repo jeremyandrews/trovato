@@ -561,6 +561,12 @@ pub enum FilterOperator {
     /// cosine distance. Requires pgvector extension.
     #[serde(rename = "semantic_similarity")]
     SemanticSimilarity,
+    /// A filter whose ranked candidate list comes from the named provider (a
+    /// plugin, or the kernel's `trovato_semantic`). The filter value is the
+    /// provider's input. A provider that is not registered fails the gather
+    /// rather than listing unfiltered rows.
+    #[serde(rename = "ranked")]
+    Ranked(String),
     /// A relationship in `exists` mode has a matching row. The filter's
     /// `field` names the relationship; it needs no value.
     Exists,

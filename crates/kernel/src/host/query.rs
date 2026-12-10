@@ -152,9 +152,16 @@ pub fn plan(
     if definition
         .all_filters()
         .iter()
-        .any(|f| f.operator == FilterOperator::SemanticSimilarity)
+        .any(|f| {
+            matches!(
+                f.operator,
+                FilterOperator::SemanticSimilarity | FilterOperator::Ranked(_)
+            )
+        })
     {
-        return Err(invalid("semantic_similarity is not accepted from a plugin"));
+        return Err(invalid(
+            "semantic_similarity and ranked filters are not accepted from a plugin",
+        ));
     }
 
     let content = is_content_base(definition);
