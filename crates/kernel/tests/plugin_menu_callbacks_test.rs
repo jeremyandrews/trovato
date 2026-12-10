@@ -21,7 +21,7 @@
 //! - `MenuDefinition` has no `handler_type`; the kernel deserializes it as
 //!   `"page"`. Any callback on one is unreachable, and `.callback(` is the only
 //!   SDK builder of that name.
-//! - `MenuRoute` is routed only as `MenuRoute::api(...)` or a literal carrying
+//! - `MenuRoute` is routed only as `MenuRoute::route(...)` or a literal carrying
 //!   `handler_type: "api"`. A literal with a callback and any other handler type
 //!   is unreachable.
 //!
@@ -109,7 +109,7 @@ fn no_in_tree_plugin_declares_a_callback_the_kernel_never_dispatches() {
             if source.contains("fn tap_menu") {
                 scanned_menus += 1;
             }
-            api_routes += source.matches("MenuRoute::api(").count();
+            api_routes += source.matches("MenuRoute::route(").count();
             for line in unreachable_callback_lines(&source) {
                 let relative = file.strip_prefix(project_root()).unwrap_or(&file);
                 offenders.push(format!("{}:{line}", relative.display()));
@@ -149,7 +149,7 @@ fn the_source_rule_matches_the_kernel_rule() {
 
     let reachable = r#"
         MenuDefinition::new("/a", "A").permission("x"),
-        MenuRoute::api("POST", "/b", "b"),
+        MenuRoute::route("POST", "/b", "b"),
         MenuRoute { path: "/c".into(), callback: "c".into(), handler_type: "api".into() }
     "#;
     assert_eq!(

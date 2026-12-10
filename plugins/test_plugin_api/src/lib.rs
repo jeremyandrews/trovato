@@ -57,96 +57,96 @@ pub fn tap_admin_nav() -> Vec<AdminNavDefinition> {
 
 /// Register the plugin-served routes.
 ///
-/// `handler_type = "api"` plus a `callback` is what makes the kernel route a
+/// `handler_type = "route"` plus a `callback` is what makes the kernel route a
 /// request here. The `permission` field is the gate; an entry with an empty
 /// permission is public, which the read route uses on purpose so the test can
 /// prove the two cases differ.
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("POST", "/tpa/note/:slug", "write_note")
+        MenuRoute::route("POST", "/tpa/note/:slug", "write_note")
             .title("Write a note")
             .permission(PERM_WRITE),
         // Public on purpose: the kernel must gate on what the entry says, not
         // on whether an entry exists.
-        MenuRoute::api("GET", "/tpa/notes", "list_notes").title("List notes"),
+        MenuRoute::route("GET", "/tpa/notes", "list_notes").title("List notes"),
         // A form that works with JavaScript switched off, which needs both
         // halves of the 0.101 surface: a token the plugin can render, and a
         // `_token` field the kernel will accept in place of a header. Public
         // and anonymous on purpose — that is the case a contact form is.
-        MenuRoute::api("GET", "/tpa/form", "show_form").title("A form"),
-        MenuRoute::api("POST", "/tpa/form", "submit_form").title("Submit the form"),
+        MenuRoute::route("GET", "/tpa/form", "show_form").title("A form"),
+        MenuRoute::route("POST", "/tpa/form", "submit_form").title("Submit the form"),
         // Sends to the site's contact address through the `mail` host interface.
         // Public, because the shape being exercised is a contact form: a visitor
         // with no account reaching the site owner.
-        MenuRoute::api("POST", "/tpa/mail", "send_mail").title("Send mail"),
+        MenuRoute::route("POST", "/tpa/mail", "send_mail").title("Send mail"),
         // A form the kernel builds, renders and checks (`ApiResponse::form`,
         // B83b). The POST callback hears only of a submission that passed.
-        MenuRoute::api("GET", "/tpa/pipeline", "show_pipeline_form")
+        MenuRoute::route("GET", "/tpa/pipeline", "show_pipeline_form")
             .title("A pipeline form")
             .request_headers(["Accept-Language"]),
-        MenuRoute::api("POST", "/tpa/pipeline", "submit_pipeline_form")
+        MenuRoute::route("POST", "/tpa/pipeline", "submit_pipeline_form")
             .title("Submit the pipeline form"),
         // A render tree as a themed page's body, drawn by the theme (B83b).
-        MenuRoute::api("GET", "/tpa/tree", "show_tree").title("A render tree"),
+        MenuRoute::route("GET", "/tpa/tree", "show_tree").title("A render tree"),
         // Asks to be rendered into the site's page template (0.101). Paired with
         // `/tpa/form`, which does not ask: the two together are what proves
         // theming is opt-in rather than the new default.
-        MenuRoute::api("GET", "/tpa/themed", "show_themed").title("A themed page"),
+        MenuRoute::route("GET", "/tpa/themed", "show_themed").title("A themed page"),
         // Status messages for the visitor (`ApiResponse::messages`, B85b):
         // a JSON answer whose messages show on the next page, and a themed
         // page that shows its own at once. Public, like the forms above.
-        MenuRoute::api("POST", "/tpa/message", "send_message").title("Send a message"),
-        MenuRoute::api("GET", "/tpa/themed-message", "show_themed_message")
+        MenuRoute::route("POST", "/tpa/message", "send_message").title("Send a message"),
+        MenuRoute::route("GET", "/tpa/themed-message", "show_themed_message")
             .title("A themed page with a message"),
         // Filters posted text through a text format with the `text-format`
         // host call (B71), as the caller. Public: the kernel decides which
         // formats the caller may use, and an anonymous caller gets plain text.
-        MenuRoute::api("POST", "/tpa/filter", "filter_text").title("Filter text"),
+        MenuRoute::route("POST", "/tpa/filter", "filter_text").title("Filter text"),
         // Signs a JWT with the `crypto-api` host call (B273). Public: the key
         // mapping, not a permission, is what gates this.
-        MenuRoute::api("POST", "/tpa/sign-jwt", "sign_jwt").title("Sign a JWT"),
+        MenuRoute::route("POST", "/tpa/sign-jwt", "sign_jwt").title("Sign a JWT"),
         // B182: a multipart form carrying a file. The kernel stores it through
         // `FileService` before dispatch and hands this route `ApiRequest::files`;
         // the plugin attaches the id to a `conference` item's `field_logo`
         // through `host::save_item`, which is what promotes it out of
         // `Temporary` — the plugin never touches file storage itself.
-        MenuRoute::api("POST", "/tpa/upload", "upload_attachment")
+        MenuRoute::route("POST", "/tpa/upload", "upload_attachment")
             .title("Upload an attachment")
             .permission(PERM_UPLOAD),
         // The receive half on its own, with no `save-item` call: proves a file
         // the kernel stored ahead of dispatch is `Temporary` until something
         // references it, not promoted just for having been uploaded.
-        MenuRoute::api("POST", "/tpa/upload/echo", "echo_upload")
+        MenuRoute::route("POST", "/tpa/upload/echo", "echo_upload")
             .title("Upload and echo, no save")
             .permission(PERM_UPLOAD),
         // Request headers, response headers and redirects (B489). The
         // credentials route declares what the kernel must refuse, beside one
         // name it keeps, so the test can tell "refused" from "not routed".
-        MenuRoute::api("GET", "/tpa/headers", "echo_headers").request_headers([
+        MenuRoute::route("GET", "/tpa/headers", "echo_headers").request_headers([
             "Accept-Language",
             "Stripe-Signature",
             "X-Repeat",
         ]),
-        MenuRoute::api("GET", "/tpa/headers/none", "echo_headers"),
-        MenuRoute::api("GET", "/tpa/headers/credentials", "echo_headers").request_headers([
+        MenuRoute::route("GET", "/tpa/headers/none", "echo_headers"),
+        MenuRoute::route("GET", "/tpa/headers/credentials", "echo_headers").request_headers([
             "Cookie",
             "Authorization",
             "proxy-authorization",
             "bad name",
             "X-Kept",
         ]),
-        MenuRoute::api("GET", "/tpa/download", "download"),
+        MenuRoute::route("GET", "/tpa/download", "download"),
         // Lazy CSRF tokens (B549): a page that writes the token twice and
         // also leaks it into a header.
-        MenuRoute::api("GET", "/tpa/stand-in", "stand_in"),
-        MenuRoute::api("GET", "/tpa/redirect", "redirect"),
-        MenuRoute::api("POST", "/tpa/checkout", "checkout"),
+        MenuRoute::route("GET", "/tpa/stand-in", "stand_in"),
+        MenuRoute::route("GET", "/tpa/redirect", "redirect"),
+        MenuRoute::route("POST", "/tpa/checkout", "checkout"),
         // A page entry, to prove the kernel routes only `api` entries here.
         MenuRoute::page("/tpa/page", "Not an API"),
         // This plugin's one admin screen (BL-162): themed, under `/admin`, and
         // gated on the same permission `tap_admin_nav` declares the link with.
-        MenuRoute::api("GET", ADMIN_DASHBOARD_PATH, "show_admin_dashboard")
+        MenuRoute::route("GET", ADMIN_DASHBOARD_PATH, "show_admin_dashboard")
             .title("TPA Dashboard")
             .permission(PERM_WRITE),
     ]
@@ -154,7 +154,7 @@ pub fn tap_menu() -> Vec<MenuRoute> {
 
 /// Serve one request.
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "write_note" => write_note(&request),
         "list_notes" => list_notes(&request),
@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn the_menu_declares_twenty_three_api_routes_with_callbacks() {
         let menus = __inner_tap_menu();
-        let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "api").collect();
+        let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "route").collect();
         assert_eq!(api.len(), 23);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
         assert_eq!(
@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn the_admin_dashboard_is_themed_and_needs_its_permission() {
-        let response = __inner_tap_api(ApiRequest::new(
+        let response = __inner_tap_page(ApiRequest::new(
             "show_admin_dashboard",
             "GET",
             ADMIN_DASHBOARD_PATH,
@@ -622,13 +622,13 @@ mod tests {
     #[test]
     fn an_unknown_callback_is_a_404_not_a_trap() {
         let request = ApiRequest::new("nope", "GET", "/tpa/x", "", false);
-        assert_eq!(__inner_tap_api(request).status, 404);
+        assert_eq!(__inner_tap_page(request).status, 404);
     }
 
     #[test]
     fn an_anonymous_write_is_refused_by_the_plugin_too() {
         let request = ApiRequest::new("write_note", "POST", "/tpa/note/x", "", false);
-        assert_eq!(__inner_tap_api(request).status, 401);
+        assert_eq!(__inner_tap_page(request).status, 401);
     }
 
     #[test]
@@ -640,7 +640,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000001",
             true,
         );
-        assert_eq!(__inner_tap_api(request).status, 400);
+        assert_eq!(__inner_tap_page(request).status, 400);
     }
 
     #[test]
@@ -648,7 +648,7 @@ mod tests {
         let mut request = ApiRequest::new("show_form", "GET", "/tpa/form", "", false);
         request.csrf_token = "deadbeef".to_string();
 
-        let response = __inner_tap_api(request);
+        let response = __inner_tap_page(request);
 
         assert_eq!(response.status, 200);
         assert!(response.content_type.starts_with("text/html"));
@@ -666,7 +666,7 @@ mod tests {
         let mut request = ApiRequest::new("show_form", "GET", "/tpa/form", "", false);
         request.csrf_token = r#"a"><script>"#.to_string();
 
-        let body = __inner_tap_api(request).body;
+        let body = __inner_tap_page(request).body;
 
         assert!(!body.contains("<script>"), "unescaped markup: {body}");
         assert!(body.contains("&quot;&gt;&lt;script&gt;"), "{body}");
@@ -677,7 +677,7 @@ mod tests {
         let mut request = ApiRequest::new("submit_form", "POST", "/tpa/form", "", false);
         request.body = "_token=abc&message=hello+there%21".to_string();
 
-        let response = __inner_tap_api(request);
+        let response = __inner_tap_page(request);
 
         assert_eq!(response.status, 200);
         assert!(
@@ -694,7 +694,7 @@ mod tests {
         let mut request = ApiRequest::new("submit_form", "POST", "/tpa/form", "", false);
         request.body = "<img onerror=x>".to_string();
 
-        let body = __inner_tap_api(request).body;
+        let body = __inner_tap_page(request).body;
 
         assert!(!body.contains("<img"), "unescaped markup: {body}");
         assert!(body.contains("&lt;img onerror=x&gt;"), "{body}");
@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn the_pipeline_form_is_handed_to_the_kernel() {
-        let response = __inner_tap_api(ApiRequest::new(
+        let response = __inner_tap_page(ApiRequest::new(
             "show_pipeline_form",
             "GET",
             "/tpa/pipeline",
@@ -723,7 +723,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let response = __inner_tap_api(request);
+        let response = __inner_tap_page(request);
         assert_eq!(response.status, 200);
         assert!(
             response.body.contains("&quot;message&quot;:&quot;hi&quot;"),
@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn the_themed_page_asks_for_the_theme_and_names_itself() {
-        let response = __inner_tap_api(ApiRequest::new(
+        let response = __inner_tap_page(ApiRequest::new(
             "show_themed",
             "GET",
             "/tpa/themed",
@@ -753,7 +753,7 @@ mod tests {
     #[test]
     fn an_unauthenticated_upload_is_refused_before_any_file_is_looked_at() {
         let request = ApiRequest::new("upload_attachment", "POST", "/tpa/upload", "", false);
-        assert_eq!(__inner_tap_api(request).status, 401);
+        assert_eq!(__inner_tap_page(request).status, 401);
     }
 
     #[test]
@@ -766,6 +766,6 @@ mod tests {
             true,
         );
         assert_eq!(request.files, Vec::new(), "test setup: no files attached");
-        assert_eq!(__inner_tap_api(request).status, 400);
+        assert_eq!(__inner_tap_page(request).status, 400);
     }
 }

@@ -15,12 +15,12 @@ use trovato_sdk::types::{ApiRequest, ApiResponse, MenuRoute};
 pub fn tap_menu() -> Vec<MenuRoute> {
     vec![
         // Public facts about users by id: `?ids=a,b,c`.
-        MenuRoute::api("GET", "/test-members/users", "load_users").title("Load users"),
+        MenuRoute::route("GET", "/test-members/users", "load_users").title("Load users"),
         // The one account named `?name=`, or null.
-        MenuRoute::api("GET", "/test-members/find-by-name", "find_by_name")
+        MenuRoute::route("GET", "/test-members/find-by-name", "find_by_name")
             .title("Find a user by name"),
         // Up to 10 accounts whose name starts with `?prefix=`.
-        MenuRoute::api(
+        MenuRoute::route(
             "GET",
             "/test-members/find-by-name-prefix",
             "find_by_name_prefix",
@@ -30,17 +30,17 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         // body of N bytes too long to put in a URL. A GET with a side effect,
         // which only a test fixture may have: it keeps the test free of a
         // session and a form token, neither of which is under test.
-        MenuRoute::api("GET", "/test-members/mail-user", "mail_user").title("Mail a member"),
+        MenuRoute::route("GET", "/test-members/mail-user", "mail_user").title("Mail a member"),
         // Mail one address: `?address=&subject=&body=`. Same shape and same
         // reason for being a GET as the route above (B483).
-        MenuRoute::api("GET", "/test-members/mail-address", "mail_address")
+        MenuRoute::route("GET", "/test-members/mail-address", "mail_address")
             .title("Mail an address"),
     ]
 }
 
 /// Dispatch a request to its callback.
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "load_users" => load_users(&request),
         "find_by_name" => find_by_name(&request),
@@ -124,13 +124,13 @@ mod tests {
     fn every_api_route_has_a_callback_the_dispatcher_knows() {
         for route in __inner_tap_menu() {
             let request = ApiRequest::new(&route.callback, "GET", &route.path, "", false);
-            assert_ne!(__inner_tap_api(request).status, 404, "{}", route.callback);
+            assert_ne!(__inner_tap_page(request).status, 404, "{}", route.callback);
         }
     }
 
     #[test]
     fn an_unknown_callback_is_a_404_not_a_trap() {
         let request = ApiRequest::new("nope", "GET", "/test-members/x", "", false);
-        assert_eq!(__inner_tap_api(request).status, 404);
+        assert_eq!(__inner_tap_page(request).status, 404);
     }
 }

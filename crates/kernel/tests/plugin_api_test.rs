@@ -482,7 +482,7 @@ fn a_page_menu_entry_is_not_served_as_an_api() {
         assert_ne!(
             response.status(),
             StatusCode::OK,
-            "a page entry must not be dispatched to tap_api"
+            "a page entry must not be dispatched to tap_page"
         );
         disable_plugin(app).await;
     });
@@ -903,7 +903,7 @@ const THEME_CHROME: [&str; 3] = [
     r#"class="site-branding__name""#,
 ];
 
-/// **A plugin page renders into the site theme.** `tap_api` output is served
+/// **A plugin page renders into the site theme.** `tap_page` output is served
 /// verbatim by default, so a public plugin page arrived unstyled and with no
 /// navigation, and a plugin could not reproduce either — `page.html` is the
 /// theme's, and a site may override it.

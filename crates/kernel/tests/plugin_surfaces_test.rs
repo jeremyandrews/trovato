@@ -122,7 +122,7 @@ fn a_plugin_served_post_accepts_a_csrf_token_from_a_form_field() {
 ///
 /// Accepting the field is useless on its own — this is the half the original
 /// write-up missed. A plugin serving a GET form has no other way to obtain a
-/// valid token, because `tap_api` is one call with no callback into the kernel.
+/// valid token, because `tap_page` is one call with no callback into the kernel.
 #[test]
 fn a_plugin_receives_a_csrf_token_to_render() {
     let types = read("crates/plugin-sdk/src/types.rs");

@@ -525,9 +525,10 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_form_ajax",
     // Routing & permissions
     "tap_menu",
-    // Serves one HTTP request for a `handler_type = "api"` menu entry
-    // (G-NO-PLUGIN-HTTP; added in KERNEL_API_VERSION (0,99)).
-    "tap_api",
+    // Serves one HTTP request for a `handler_type = "route"` menu entry: a page
+    // for a browser (G-NO-PLUGIN-HTTP; added in KERNEL_API_VERSION (0,99) as
+    // `tap_page`, renamed `tap_page` and limited to pages by B419e).
+    "tap_page",
     "tap_perm",
     // Admin sidebar links and dashboard cards (BL-162).
     "tap_admin_nav",
@@ -575,7 +576,11 @@ pub const KNOWN_TAPS: &[&str] = &[
     // and answers the model's tool calls.
     "tap_assistant_scopes",
     "tap_assistant_context",
-    "tap_assistant_tool",
+    // Tools (B419e): a plugin declares the operations it exposes to machines
+    // from `tap_tools` and answers them in `tap_tool`, called only by the
+    // kernel's invoker.
+    "tap_tools",
+    "tap_tool",
     // NOTE: tap_csp_alter removed pre-1.0 (PF-4.1) — zero dispatch + an
     // inferred signature; re-add post-1.0 from a real CSP call site.
     // Comments

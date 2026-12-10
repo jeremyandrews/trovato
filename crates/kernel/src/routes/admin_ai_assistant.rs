@@ -129,6 +129,17 @@ fn scopes_html(state: &AppState, text: &AdminText, config: &AssistantConfig) -> 
         .scopes()
         .map(|registered| {
             let name = registered.scope.name.clone();
+            let effects: Vec<crate::tools::Effect> = registered
+                .scope
+                .tools
+                .iter()
+                .filter_map(|tool| crate::tools::descriptor_of(state, tool))
+                .map(|d| d.effect)
+                .collect();
+            let write_count = effects
+                .iter()
+                .filter(|e| **e != crate::tools::Effect::Read)
+                .count();
             let override_prompt = config
                 .scopes
                 .get(&name)
@@ -141,7 +152,7 @@ fn scopes_html(state: &AppState, text: &AdminText, config: &AssistantConfig) -> 
                 "description": registered.scope.description,
                 "permission": registered.scope.permission,
                 "tool_count": registered.scope.tools.len(),
-                "write_tool_count": registered.write_tool_count(),
+                "write_tool_count": write_count,
                 "stock_prompt": registered.scope.prompt,
                 "enabled": config.scope_enabled(&registered.scope.name),
                 "prompt_override": override_prompt,
@@ -149,15 +160,18 @@ fn scopes_html(state: &AppState, text: &AdminText, config: &AssistantConfig) -> 
                     .scope
                     .tools
                     .iter()
-                    .map(|tool| serde_json::json!({
-                        "name": tool.name,
-                        "kind": if tool.kind == trovato_sdk::types::AssistantToolKind::Write {
-                            "write"
-                        } else {
-                            "read"
-                        },
-                        "risk": risk_name(tool.risk),
-                    }))
+                    .map(|tool| {
+                        let effect = crate::tools::descriptor_of(state, tool).map(|d| d.effect);
+                        serde_json::json!({
+                            "name": tool,
+                            "kind": if effect.is_some_and(|e| e != crate::tools::Effect::Read) {
+                                "write"
+                            } else {
+                                "read"
+                            },
+                            "risk": effect.map_or("normal", risk_name),
+                        })
+                    })
                     .collect::<Vec<_>>(),
             })
         })

@@ -56,6 +56,8 @@ pub struct ToolContext {
     pub principal: Principal,
     /// The surface the call came by.
     pub channel: Channel,
+    /// The proposal this call is for or applies, when it is one.
+    pub proposal_id: Option<uuid::Uuid>,
 }
 
 type BoxFut<T> = Pin<Box<dyn Future<Output = Result<T, ToolError>> + Send>>;
@@ -288,4 +290,60 @@ pub struct ToolDescriptor {
     pub permission: String,
     pub input_schema: Value,
     pub output_schema: Value,
+}
+
+/// What a tool declared as plain data (a plugin's `tap_tools` entry) needs to
+/// become a [`Tool`].
+pub(super) struct Declared {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub effect: Effect,
+    pub idempotent: bool,
+    pub permission: String,
+    pub input_schema: Value,
+    pub output_schema: Value,
+}
+
+/// A handler over raw JSON, for a tool whose types the kernel does not hold.
+pub(super) type RawExecute = ExecuteFn;
+/// A `describe` over raw JSON.
+pub(super) type RawDescribe = DescribeFn;
+
+impl Tool {
+    /// A tool built from schemas given as JSON, with handlers over raw JSON.
+    /// `Err` names the schema that does not compile.
+    pub(super) fn from_declared(
+        declared: Declared,
+        execute: RawExecute,
+        describe: Option<RawDescribe>,
+    ) -> Result<Self, String> {
+        let mut input_schema = declared.input_schema;
+        if !input_schema.is_object() || input_schema.get("type").and_then(Value::as_str) != Some("object")
+        {
+            return Err("input_schema must be a JSON Schema object with \"type\": \"object\"".into());
+        }
+        if !declared.output_schema.is_object() {
+            return Err("output_schema must be a JSON Schema object".into());
+        }
+        deny_additional_properties(&mut input_schema);
+        let input_validator = compile(&input_schema)
+            .ok_or_else(|| "input_schema is not a valid JSON Schema".to_string())?;
+        let output_validator = compile(&declared.output_schema)
+            .ok_or_else(|| "output_schema is not a valid JSON Schema".to_string())?;
+        Ok(Self {
+            name: declared.name,
+            title: declared.title,
+            description: declared.description,
+            effect: declared.effect,
+            idempotent: declared.idempotent,
+            permission: declared.permission,
+            input_validator: Some(input_validator),
+            output_validator: Some(output_validator),
+            input_schema,
+            output_schema: declared.output_schema,
+            execute,
+            describe,
+        })
+    }
 }

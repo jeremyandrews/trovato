@@ -91,18 +91,18 @@ pub fn tap_admin_nav() -> Vec<AdminNavDefinition> {
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     let admin = |m: &str, p: &str, cb: &str, title: &str| {
-        MenuRoute::api(m, p, cb).title(title).permission(PERM_TYPES)
+        MenuRoute::route(m, p, cb).title(title).permission(PERM_TYPES)
     };
     vec![
-        MenuRoute::api("GET", "/groups", "directory").title(s::DIRECTORY),
-        MenuRoute::api("GET", "/my-groups", "my_groups").title(s::MY_GROUPS),
-        MenuRoute::api("GET", "/group/:id", "overview").title(s::OVERVIEW),
-        MenuRoute::api("GET", "/group/:id/content", "content").title(s::CONTENT),
-        MenuRoute::api("GET", "/group/:id/members", "members").title(s::MEMBERS),
-        MenuRoute::api("POST", "/group/:id/action", "action").title("Group action"),
-        MenuRoute::api("POST", "/group/:id/invite", "invite").title("Invite"),
-        MenuRoute::api("POST", "/group/:id/add-member", "add_member").title("Add a member"),
-        MenuRoute::api("POST", "/group/:id/create", "create_content").title("Create content"),
+        MenuRoute::route("GET", "/groups", "directory").title(s::DIRECTORY),
+        MenuRoute::route("GET", "/my-groups", "my_groups").title(s::MY_GROUPS),
+        MenuRoute::route("GET", "/group/:id", "overview").title(s::OVERVIEW),
+        MenuRoute::route("GET", "/group/:id/content", "content").title(s::CONTENT),
+        MenuRoute::route("GET", "/group/:id/members", "members").title(s::MEMBERS),
+        MenuRoute::route("POST", "/group/:id/action", "action").title("Group action"),
+        MenuRoute::route("POST", "/group/:id/invite", "invite").title("Invite"),
+        MenuRoute::route("POST", "/group/:id/add-member", "add_member").title("Add a member"),
+        MenuRoute::route("POST", "/group/:id/create", "create_content").title("Create content"),
         admin(
             "GET",
             "/admin/structure/group-types",
@@ -146,7 +146,7 @@ pub fn tap_menu() -> Vec<MenuRoute> {
 
 /// Serve one request.
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "directory" => directory(&request),
         "my_groups" => my_groups(&request),

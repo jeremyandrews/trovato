@@ -49,7 +49,7 @@
 //! # What it does do
 //!
 //! `tap_item_view` decorates a page with its breadcrumb trail, its up link and its
-//! previous/next links, and with the book's tree. `tap_menu` plus `tap_api` serve the
+//! previous/next links, and with the book's tree. `tap_menu` plus `tap_page` serve the
 //! admin screens. Placement, reparenting, reordering and removal happen there, with
 //! cycle rejection on save.
 
@@ -88,34 +88,34 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
 /// Register the admin screens.
 ///
 /// `MenuRoute::api` rather than `MenuDefinition`, because a `MenuDefinition` leaves
-/// `handler_type` at `"page"` and the kernel routes to `tap_api` only for an `"api"`
+/// `handler_type` at `"page"` and the kernel routes to `tap_page` only for a `"route"`
 /// entry — declaring a callback on a page entry produces a path that is registered,
 /// gated, listed and 404.
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("GET", "/admin/structure/books", "book_list")
+        MenuRoute::route("GET", "/admin/structure/books", "book_list")
             .title("Books")
             .permission(PERM_ADMINISTER)
             .parent("/admin/structure")
             .visible(),
-        MenuRoute::api("GET", "/admin/structure/books/:book", "book_tree")
+        MenuRoute::route("GET", "/admin/structure/books/:book", "book_tree")
             .title("Book")
             .permission(PERM_ADMINISTER),
-        MenuRoute::api("POST", "/admin/structure/books/create", "book_create")
+        MenuRoute::route("POST", "/admin/structure/books/create", "book_create")
             .title("Create a book")
             .permission(PERM_ADMINISTER),
-        MenuRoute::api("POST", "/admin/structure/books/:book/place", "book_place")
+        MenuRoute::route("POST", "/admin/structure/books/:book/place", "book_place")
             .title("Place a page")
             .permission(PERM_ADMINISTER),
-        MenuRoute::api(
+        MenuRoute::route(
             "GET",
             "/admin/structure/books/:book/remove",
             "book_remove_confirm",
         )
         .title("Remove a page")
         .permission(PERM_ADMINISTER),
-        MenuRoute::api("POST", "/admin/structure/books/:book/remove", "book_remove")
+        MenuRoute::route("POST", "/admin/structure/books/:book/remove", "book_remove")
             .title("Remove a page")
             .permission(PERM_ADMINISTER),
     ]
@@ -123,7 +123,7 @@ pub fn tap_menu() -> Vec<MenuRoute> {
 
 /// Serve one admin request.
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "book_list" => book_list(&request),
         "book_tree" => book_tree(&request),
@@ -1073,7 +1073,7 @@ mod tests {
             true,
         );
         request.body = "item_id=abc".to_string();
-        let response = __inner_tap_api(request);
+        let response = __inner_tap_page(request);
         assert_eq!(response.title, "Books", "the list page, not a write");
         assert!(response.form.is_some());
     }
@@ -1088,7 +1088,7 @@ mod tests {
     #[test]
     fn every_registered_route_is_an_api_route_with_a_callback() {
         for entry in __inner_tap_menu() {
-            assert_eq!(entry.handler_type, "api", "{} must be routable", entry.path);
+            assert_eq!(entry.handler_type, "route", "{} must be routable", entry.path);
             assert!(
                 !entry.callback.is_empty(),
                 "{} needs a callback",
@@ -1111,7 +1111,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000000",
             true,
         );
-        assert_eq!(__inner_tap_api(request).status, 404);
+        assert_eq!(__inner_tap_page(request).status, 404);
     }
 
     /// An item that is not in a book gets no decoration, which is most items.

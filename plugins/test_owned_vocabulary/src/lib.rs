@@ -33,17 +33,17 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("POST", "/tov/clubs/:slug", "create_club")
+        MenuRoute::route("POST", "/tov/clubs/:slug", "create_club")
             .title("Create a club")
             .permission(PERM_CREATE),
-        MenuRoute::api("GET", "/tov/clubs/:slug/vocabularies", "list_vocabularies")
+        MenuRoute::route("GET", "/tov/clubs/:slug/vocabularies", "list_vocabularies")
             .title("A club's vocabularies")
             .permission(PERM_CREATE),
     ]
 }
 
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "create_club" => create_club(&request),
         "list_vocabularies" => list_vocabularies(&request),

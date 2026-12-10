@@ -2,7 +2,7 @@
 //! The AI search endpoints the search page actually calls.
 //!
 //! `trovato_scolta` declared `/api/scolta/v1/*` with page-style routes and no
-//! `tap_api`, so none of them registered: the paths 404ed and its three worker
+//! `tap_page`, so none of them registered: the paths 404ed and its three worker
 //! functions were dead code. The kernel serves the real endpoints at
 //! `/api/v1/search/*`, and `static/js/scolta.js` defaulted to the plugin's dead
 //! namespace — working only because `templates/search.html` overrode all three.

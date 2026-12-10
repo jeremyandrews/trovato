@@ -24,7 +24,7 @@
 //! At startup [`build_plugin_api_router`] walks the menu registry and registers
 //! an axum route for every entry with `handler_type = "api"` and a non-empty
 //! `callback`. A matching request is authorized against the entry's
-//! `permission`, then dispatched to the **owning plugin's** `tap_api` with a
+//! `permission`, then dispatched to the **owning plugin's** `tap_page` with a
 //! live services handle and the authenticated user, so the tap can write.
 //!
 //! # Security posture
@@ -124,13 +124,13 @@ use trovato_sdk::types::{ApiRequest, ApiResponse, UploadedFile};
 /// The body crosses the WASM boundary through the tap I/O buffer, so an
 /// unbounded body is a self-inflicted truncation bug. Equal to
 /// [`trovato_sdk::abi::PLUGIN_IO_MAX_BYTES`] (B181) rather than an
-/// independent number: it is the same channel `tap_api`'s request and
+/// independent number: it is the same channel `tap_page`'s request and
 /// response travel over, and a plugin author should not have to remember a
 /// different ceiling for each end of one call.
 pub const MAX_REQUEST_BODY: usize = trovato_sdk::abi::PLUGIN_IO_MAX_BYTES;
 
 /// The `handler_type` value that marks a menu entry as plugin-served.
-const API_HANDLER_TYPE: &str = "api";
+const API_HANDLER_TYPE: &str = "route";
 
 /// Request headers never handed to a plugin, whatever its route declares:
 /// the visitor's session and credentials.
@@ -183,7 +183,7 @@ pub fn warn_unreachable_callbacks(menus: &[MenuDefinition]) {
         tracing::warn!(
             plugin = %plugin,
             path = %path,
-            "menu entry declares a callback but handler_type is not \"api\"; \
+            "menu entry declares a callback but handler_type is not \"route\"; \
              the kernel will never dispatch it and this path will 404"
         );
     }
@@ -531,7 +531,7 @@ async fn serve(
         (body, Vec::new(), form_post)
     };
 
-    // A stand in for the token the plugin embeds in a form it serves. `tap_api`
+    // A stand in for the token the plugin embeds in a form it serves. `tap_page`
     // is a one shot call with no way to ask for a token, and minting writes the
     // session, which a page with no form must not do (it would never be cached
     // publicly). `finish` swaps the stand in for a real token only when the
@@ -638,7 +638,7 @@ async fn serve(
     .await
 }
 
-/// Call the plugin's `tap_api` with `request` and decode its answer.
+/// Call the plugin's `tap_page` with `request` and decode its answer.
 async fn dispatch_api(
     state: &AppState,
     plugin: &str,
@@ -653,7 +653,7 @@ async fn dispatch_api(
     };
     let result = state
         .tap_dispatcher()
-        .dispatch_to_plugin("tap_api", &payload, plugin, tap_state.clone())
+        .dispatch_to_plugin("tap_page", &payload, plugin, tap_state.clone())
         .await;
 
     match result {
@@ -663,7 +663,7 @@ async fn dispatch_api(
                 tracing::warn!(
                     plugin = %plugin,
                     callback = %request.callback,
-                    "tap_api returned an unparseable response"
+                    "tap_page returned an unparseable response"
                 );
                 Err(error_response(
                     StatusCode::BAD_GATEWAY,
@@ -675,7 +675,7 @@ async fn dispatch_api(
             tracing::warn!(
                 plugin = %plugin,
                 callback = %request.callback,
-                "tap_api dispatch failed"
+                "tap_page dispatch failed"
             );
             Err(error_response(
                 StatusCode::BAD_GATEWAY,
@@ -1413,7 +1413,7 @@ async fn read_multipart_fields(
     Ok((body, files))
 }
 
-/// Decode a plugin's `tap_api` output.
+/// Decode a plugin's `tap_page` output.
 ///
 /// `#[plugin_tap]` serializes a tap's return with `serde_json::to_string`, so an
 /// `ApiResponse` arrives as a JSON object — but a `String`-returning tap would
@@ -1455,7 +1455,7 @@ fn raw_response(plugin: &str, parsed: ApiResponse) -> Response {
 
 /// Serve a plugin's body as page content inside the site's page template.
 ///
-/// This is the seam a public-facing plugin page needs. `tap_api` output is served
+/// This is the seam a public-facing plugin page needs. `tap_page` output is served
 /// as-is by default, which is right for an admin screen and wrong for a page a
 /// visitor reaches: it arrives with no navigation, no header and no styling, and a
 /// plugin has no way to reproduce those (`page.html` is the theme's, and the

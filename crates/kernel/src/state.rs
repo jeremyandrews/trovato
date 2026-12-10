@@ -125,6 +125,10 @@ struct AppStateInner {
 
     /// Assistant scope registry, built once at boot from `tap_assistant_scopes`.
     assistant_scopes: Arc<AssistantRegistry>,
+
+    /// The tools plugins declared from `tap_tools`, live while their plugin is
+    /// enabled (B419e).
+    plugin_tools: Arc<crate::tools::PluginTools>,
     /// Permissions plugins declared through `tap_perm`, collected once at boot.
     plugin_permissions: Arc<crate::plugin::permission_registry::PluginPermissionRegistry>,
 
@@ -1015,6 +1019,37 @@ impl AppState {
             Arc::new(registry)
         };
 
+        // Tools plugins declare (B419e), collected the same way: a declaration
+        // is a constant, so it is gathered once here and checked against the
+        // kernel's tools and the permissions that exist. Dispatched without
+        // services. A bad declaration is dropped with a reason, never a failed
+        // boot.
+        let plugin_tools = {
+            let tools_state = RequestState::without_services(UserContext::anonymous());
+            let results = tap_dispatcher.dispatch("tap_tools", "{}", tools_state).await;
+            let declared: std::collections::HashSet<String> = plugin_permissions
+                .permissions()
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            let tools = crate::tools::PluginTools::from_tap_results_checked(
+                results
+                    .into_iter()
+                    .map(|r| (r.plugin_name, r.output))
+                    .collect(),
+                &|permission| {
+                    crate::models::role::KERNEL_PERMISSIONS.contains(&permission)
+                        || declared.contains(permission)
+                },
+            );
+            // Only the enabled plugins are loaded, so every one that answered is
+            // enabled; keep the live set equal to the enabled set from here on.
+            if !tools.names().is_empty() {
+                info!(count = tools.names().len(), "registered plugin tools");
+            }
+            Arc::new(tools)
+        };
+
         // Assistant scopes, collected the same way and for the same reason: a
         // scope names a route the kernel has to serve and a permission it has to
         // check, so it must be known before the first request. Dispatched
@@ -1030,6 +1065,10 @@ impl AppState {
                     .into_iter()
                     .map(|r| (r.plugin_name, r.output))
                     .collect(),
+                &|name| {
+                    crate::tools::registry().get(name).is_some()
+                        || plugin_tools.get(name).is_some()
+                },
             );
             if !registry.is_empty() {
                 info!(count = registry.len(), "registered assistant scopes");
@@ -1741,6 +1780,7 @@ impl AppState {
                 plugin_permissions,
                 plugin_admin_nav,
                 assistant_scopes,
+                plugin_tools,
                 content_types,
                 field_kinds,
                 record_types,
@@ -2126,6 +2166,7 @@ impl AppState {
     /// When enabling `"comments"`, this also late-initializes the
     /// `CommentService` if it wasn't created at startup.
     pub fn set_plugin_enabled(&self, plugin: &str, enabled: bool) {
+        self.inner.plugin_tools.set_plugin_live(plugin, enabled);
         let mut set = self.inner.enabled_plugins.write();
         if enabled {
             set.insert(plugin.to_string());
@@ -2181,6 +2222,11 @@ impl AppState {
     /// The serialized `/api/openapi.json` document.
     pub fn openapi(&self) -> &Arc<str> {
         &self.inner.openapi
+    }
+
+    /// The tools plugins declared, live while their plugin is enabled.
+    pub fn plugin_tools(&self) -> &Arc<crate::tools::PluginTools> {
+        &self.inner.plugin_tools
     }
 
     /// Get the assistant scope registry.

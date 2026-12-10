@@ -48,11 +48,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tracing::warn;
-use trovato_sdk::types::{
-    AssistantContext, AssistantContextRequest, AssistantToolCall, AssistantToolKind,
-    AssistantToolMode, AssistantToolResult,
-};
-use uuid::Uuid;
+use trovato_sdk::types::{AssistantContext, AssistantContextRequest};
+
 
 use crate::assistant::RegisteredScope;
 use crate::models::SiteConfig;
@@ -61,7 +58,7 @@ use crate::services::ai_provider::{AiCaller, ChatRequest, ResolvedProvider};
 use crate::services::ai_tools::{ChatCompletion, ChatMessage, ToolCall, ToolSpec};
 use crate::state::AppState;
 use crate::tap::{RequestState, UserContext};
-use crate::tools::proposals::{self, PROPOSED as PROPOSAL_PROPOSED};
+use crate::tools::proposals::{PROPOSED as PROPOSAL_PROPOSED, refusal_words};
 
 // =============================================================================
 // Configuration
@@ -636,17 +633,23 @@ pub fn build_messages(
     messages
 }
 
-/// The tools a scope offers the model. Reads and writes both: the model is
-/// meant to ask for a write, it just cannot perform one.
-pub fn tool_specs(scope: &RegisteredScope) -> Vec<ToolSpec> {
+/// The tools a scope offers the model, from the registry: each is the tool's
+/// own description and input schema. Reads and writes both: the model is meant
+/// to ask for a write, it just cannot perform one. A tool that is no longer
+/// registered (its plugin was disabled) is not offered.
+pub fn tool_specs(
+    scope: &RegisteredScope,
+    lookup: &dyn Fn(&str) -> Option<crate::tools::ToolDescriptor>,
+) -> Vec<ToolSpec> {
     scope
         .scope
         .tools
         .iter()
+        .filter_map(|name| lookup(name))
         .map(|tool| ToolSpec {
-            name: tool.name.clone(),
-            description: tool.description.clone(),
-            parameters: tool.parameters.clone(),
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.input_schema,
         })
         .collect()
 }
@@ -697,46 +700,6 @@ pub async fn dispatch_context(
     context
 }
 
-/// Dispatch one tool call to the plugin that owns the scope.
-///
-/// A trap, a timeout or an unparseable answer all become a failed result with a
-/// generic message for the model; the detail goes to the log. The turn survives
-/// either way, which is the point: one broken tool must not end a conversation.
-pub async fn dispatch_tool(
-    state: &AppState,
-    user: &UserContext,
-    plugin: &str,
-    call: &AssistantToolCall,
-) -> AssistantToolResult {
-    let Ok(payload) = serde_json::to_string(call) else {
-        return AssistantToolResult::failed("the tool call could not be encoded");
-    };
-    let tap_state = RequestState::new(user.clone(), state.tap_services().clone());
-    let result = state
-        .tap_dispatcher()
-        .dispatch_to_plugin("tap_assistant_tool", &payload, plugin, tap_state)
-        .await;
-
-    match result {
-        Some(result) => match decode_tap_output::<AssistantToolResult>(&result.output) {
-            Some(parsed) => parsed,
-            None => {
-                warn!(
-                    plugin = %plugin,
-                    tool = %call.tool,
-                    output = %crate::services::ai_tools::truncate_on_char_boundary(&result.output, 200),
-                    "tap_assistant_tool returned something that is not an AssistantToolResult"
-                );
-                AssistantToolResult::failed("the tool returned an unreadable result")
-            }
-        },
-        None => {
-            warn!(plugin = %plugin, tool = %call.tool, "tap_assistant_tool dispatch failed");
-            AssistantToolResult::failed("the tool did not run")
-        }
-    }
-}
-
 // =============================================================================
 // The turn
 // =============================================================================
@@ -778,7 +741,6 @@ pub fn run_turn(
     async_stream::stream! {
         let TurnRequest { conversation, scope, config, resolved, user, guidance } = request;
         let db = state.db().clone();
-        let plugin = scope.plugin.clone();
         let conversation_id = conversation.id;
         let started = Instant::now();
         let deadline = config.turn_deadline();
@@ -793,10 +755,6 @@ pub fn run_turn(
         let mut turn_total_tokens: u64 = 0;
         let message_count = conversation.message_count;
         let mut tool_calls_made: u32 = 0;
-        // The model that answered, which is what a proposal records. Starts as
-        // the one asked for and becomes the one the provider says it used.
-        let mut model_used = resolved.model.clone();
-        let _ = &model_used;
 
         yield event("turn_start", json!({}));
 
@@ -815,7 +773,7 @@ pub fn run_turn(
                 &conversation,
                 &entries,
             );
-            let specs = tool_specs(&scope);
+            let specs = tool_specs(&scope, &|name| crate::tools::descriptor_of(&state, name));
 
             let request = ChatRequest {
                 messages,
@@ -850,7 +808,6 @@ pub fn run_turn(
                 }
             };
 
-            model_used = completion.model.clone();
             tokens_used = tokens_used.saturating_add(i64::from(completion.usage.2));
             turn_prompt_tokens = turn_prompt_tokens.saturating_add(u64::from(completion.usage.0));
             turn_completion_tokens =
@@ -882,9 +839,9 @@ pub fn run_turn(
                 }
                 tool_calls_made += 1;
 
-                // A tool the scope did not declare is never dispatched: the
-                // model is told so and the loop carries on.
-                let Some(declared) = scope.tool(&call.name).cloned() else {
+                // A tool the scope did not name is never invoked: the model is
+                // told so and the loop carries on.
+                if !scope.offers(&call.name) {
                     for value in refuse_call(
                         &mut entries,
                         call,
@@ -893,43 +850,55 @@ pub fn run_turn(
                         yield value;
                     }
                     continue;
-                };
-
-                if let Err(reason) = check_arguments(&declared.parameters, &call.arguments) {
-                    for value in refuse_call(&mut entries, call, reason) {
-                        yield value;
-                    }
-                    continue;
                 }
 
-                match declared.kind {
-                    AssistantToolKind::Read => {
-                        let tool_call = AssistantToolCall::new(
-                            conversation.scope.clone(),
-                            conversation.scope_id.clone(),
-                            call.name.clone(),
-                            call.arguments.clone(),
-                            AssistantToolMode::Execute,
-                            user.id.to_string(),
-                        );
-                        let result = dispatch_tool(&state, &user, &plugin, &tool_call).await;
-                        let content =
-                            truncate_tool_result(&result.content, config.tool_result_max_bytes);
-                        let ts = epoch_now();
-                        entries.push(TranscriptEntry::ToolCall {
+                // One invoker for every tool: it validates the input, checks
+                // the caller's permission, applies the write policy (a write
+                // becomes a proposal that belongs to this conversation) and
+                // audits the call.
+                let principal = crate::tools::Principal::session(user.id);
+                let answer = crate::tools::invoke_for_conversation(
+                    &state,
+                    &principal,
+                    (
+                        conversation_id,
+                        conversation.scope.clone(),
+                        conversation.scope_id.clone(),
+                    ),
+                    &call.name,
+                    call.arguments.clone(),
+                )
+                .await;
+
+                match answer {
+                    Ok(crate::tools::Invoked::Proposal(receipt)) => {
+                        let risk = risk_name(if receipt.effect == "destructive" {
+                            crate::tools::Effect::Destructive
+                        } else {
+                            crate::tools::Effect::Write
+                        });
+                        entries.push(TranscriptEntry::Proposal {
+                            proposal_id: receipt.proposal_id.to_string(),
                             call_id: call.id.clone(),
                             tool: call.name.clone(),
                             arguments: call.arguments.clone(),
-                            ts,
+                            description: receipt.summary.clone(),
+                            risk: risk.to_string(),
+                            ts: epoch_now(),
                         });
-                        entries.push(TranscriptEntry::ToolResult {
-                            call_id: call.id.clone(),
-                            tool: call.name.clone(),
-                            ok: result.ok,
-                            summary: result.summary.clone(),
-                            content: content.clone(),
-                            ts,
-                        });
+                        yield event("proposal", json!({
+                            "proposal_id": receipt.proposal_id.to_string(),
+                            "tool": call.name,
+                            "description": receipt.summary,
+                            "risk": risk,
+                            "status": PROPOSAL_PROPOSED,
+                        }));
+                    }
+                    Ok(done) => {
+                        let value = done.into_value();
+                        let text = serde_json::to_string(&value).unwrap_or_default();
+                        let content = truncate_tool_result(&text, config.tool_result_max_bytes);
+                        record_result(&mut entries, call, true, None, &content);
                         yield event("tool_call", json!({
                             "call_id": call.id,
                             "tool": call.name,
@@ -938,100 +907,20 @@ pub fn run_turn(
                         yield event("tool_result", json!({
                             "call_id": call.id,
                             "tool": call.name,
-                            "ok": result.ok,
-                            "summary": result.summary.clone()
-                                .unwrap_or_else(|| summarize(&content)),
+                            "ok": true,
+                            "summary": summarize(&content),
                         }));
                     }
-                    AssistantToolKind::Write => {
-                        let proposal_id = Uuid::now_v7();
-                        let tool_call = AssistantToolCall::new(
-                            conversation.scope.clone(),
-                            conversation.scope_id.clone(),
-                            call.name.clone(),
-                            call.arguments.clone(),
-                            AssistantToolMode::Describe,
-                            user.id.to_string(),
-                        )
-                        .proposal(proposal_id.to_string());
-                        let described = dispatch_tool(&state, &user, &plugin, &tool_call).await;
-
-                        // A Describe that failed or said nothing still yields a
-                        // proposal, described from the call itself: the person
-                        // must be able to see and refuse what was asked for even
-                        // when the plugin was unhelpful about naming it.
-                        let description = described
-                            .summary
-                            .clone()
-                            .filter(|s| described.ok && !s.trim().is_empty())
-                            .unwrap_or_else(|| {
-                                format!("{} with {}", call.name, compact(&call.arguments))
-                            });
-                        let risk = risk_name(declared.risk);
-
-                        let effect = if risk == "high" {
-                            crate::tools::Effect::Destructive
-                        } else {
-                            crate::tools::Effect::Write
-                        };
-                        let principal = crate::tools::Principal::session(user.id);
-                        let stored = proposals::create(
-                            &db,
-                            proposals::NewProposal {
-                                id: proposal_id,
-                                tool: &call.name,
-                                input: &call.arguments,
-                                audit_input: crate::tools::audit::redact(
-                                    &declared.parameters,
-                                    &call.arguments,
-                                ),
-                                principal: &principal,
-                                channel: crate::tools::Channel::Assistant,
-                                summary: &description,
-                                details: json!({
-                                    "model": model_used,
-                                    "risk": risk,
-                                    "scope": conversation.scope,
-                                    "scope_id": conversation.scope_id,
-                                }),
-                                effect,
-                                conversation: Some((
-                                    conversation_id,
-                                    conversation.scope.clone(),
-                                    conversation.scope_id.clone(),
-                                )),
-                            },
-                        ).await;
-                        if let Err(e) = stored {
-                            warn!(error = %e, "failed to record a proposal");
-                            for value in refuse_call(
-                                &mut entries,
-                                call,
-                                "the proposal could not be recorded".to_string(),
-                            ) {
-                                yield value;
-                            }
-                            continue;
+                    Err(error) => {
+                        // A refusal reaches the model as a result, in words;
+                        // the turn carries on.
+                        let words = refusal_words(&error);
+                        for value in refuse_call(&mut entries, call, words) {
+                            yield value;
                         }
-
-                        entries.push(TranscriptEntry::Proposal {
-                            proposal_id: proposal_id.to_string(),
-                            call_id: call.id.clone(),
-                            tool: call.name.clone(),
-                            arguments: call.arguments.clone(),
-                            description: description.clone(),
-                            risk: risk.to_string(),
-                            ts: epoch_now(),
-                        });
-                        yield event("proposal", json!({
-                            "proposal_id": proposal_id.to_string(),
-                            "tool": call.name,
-                            "description": description,
-                            "risk": risk,
-                            "status": PROPOSAL_PROPOSED,
-                        }));
                     }
                 }
+
 
                 // After every tool, so a crash costs one model call at most.
                 if let Err(e) = Conversation::save_transcript(
@@ -1074,6 +963,31 @@ pub fn run_turn(
     }
 }
 
+/// Append a call and its result to the transcript.
+fn record_result(
+    entries: &mut Vec<TranscriptEntry>,
+    call: &ToolCall,
+    ok: bool,
+    summary: Option<String>,
+    content: &str,
+) {
+    let ts = epoch_now();
+    entries.push(TranscriptEntry::ToolCall {
+        call_id: call.id.clone(),
+        tool: call.name.clone(),
+        arguments: call.arguments.clone(),
+        ts,
+    });
+    entries.push(TranscriptEntry::ToolResult {
+        call_id: call.id.clone(),
+        tool: call.name.clone(),
+        ok,
+        summary,
+        content: content.to_string(),
+        ts,
+    });
+}
+
 /// Append a call and a refusal, and return the two events for them.
 fn refuse_call(entries: &mut Vec<TranscriptEntry>, call: &ToolCall, reason: String) -> Vec<Value> {
     let ts = epoch_now();
@@ -1114,56 +1028,29 @@ fn compact(value: &Value) -> String {
     crate::services::ai_tools::truncate_on_char_boundary(&value.to_string(), 200)
 }
 
-/// Carry out an Assistant proposal's plugin tool as `user`, the person
-/// applying it. `Ok` is what happened, `Err` why it did not.
-///
-/// The tool must still exist and still be a write: a plugin that dropped or
-/// repurposed a tool since the proposal was made must not have an old proposal
-/// executed against the new meaning.
-pub async fn execute_plugin_proposal(
-    state: &AppState,
-    user: &UserContext,
-    proposal: &crate::tools::proposals::Proposal,
-) -> Result<String, String> {
+/// Whether `user` may still apply an Assistant proposal: the scope it was made
+/// in must still exist and still be one they may open, wherever they press
+/// Apply. The write itself runs through the invoker, as `user`, so the tool's
+/// permission and the service's object level checks run now.
+pub fn may_apply(state: &AppState, user: &UserContext, scope: Option<&str>) -> Result<(), String> {
     let gone = || "This tool is no longer available.".to_string();
-    let scope_name = proposal.scope.clone().ok_or_else(gone)?;
     let scope = state
         .assistant_scopes()
-        .get(&scope_name)
+        .get(scope.ok_or_else(gone)?)
         .cloned()
         .ok_or_else(gone)?;
-    // The scope's own gate, as opening the conversation checks it: a person
-    // who has lost the right to use this Assistant scope since the proposal
-    // was made may not apply it, wherever they press Apply.
     if !crate::routes::assistant::may_open(user, &scope) {
         return Err("You may no longer use this assistant.".to_string());
     }
-    scope
-        .tool(&proposal.tool)
-        .filter(|tool| tool.kind == AssistantToolKind::Write)
-        .ok_or_else(gone)?;
-    let call = AssistantToolCall::new(
-        scope_name,
-        proposal.scope_id.clone(),
-        proposal.tool.clone(),
-        proposal.input.clone(),
-        AssistantToolMode::Execute,
-        user.id.to_string(),
-    )
-    .proposal(proposal.id.to_string());
-    let result = dispatch_tool(state, user, &scope.plugin, &call).await;
-    let text = result.summary.clone().unwrap_or_else(|| {
-        crate::services::ai_tools::truncate_on_char_boundary(&result.content, 500)
-    });
-    if result.ok { Ok(text) } else { Err(text) }
+    Ok(())
 }
 
-/// The wire name of a risk level, matching the SDK's serde representation.
-pub fn risk_name(risk: trovato_sdk::types::AssistantRisk) -> &'static str {
-    match risk {
-        trovato_sdk::types::AssistantRisk::Low => "low",
-        trovato_sdk::types::AssistantRisk::Normal => "normal",
-        trovato_sdk::types::AssistantRisk::High => "high",
+/// The risk on a proposal card, from the tool's effect: a destructive tool is
+/// high risk, any other write is normal.
+pub fn risk_name(effect: crate::tools::Effect) -> &'static str {
+    match effect {
+        crate::tools::Effect::Destructive => "high",
+        _ => "normal",
     }
 }
 
@@ -1172,7 +1059,7 @@ pub fn risk_name(risk: trovato_sdk::types::AssistantRisk) -> &'static str {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use trovato_sdk::types::{AssistantIdKind, AssistantRisk, AssistantScope, AssistantTool};
+    use trovato_sdk::types::{AssistantIdKind, AssistantScope};
 
     fn conversation(snapshot: &str, scope_id: Option<&str>) -> Conversation {
         Conversation {
@@ -1198,15 +1085,8 @@ mod tests {
             plugin: "widgets".into(),
             scope: AssistantScope::new("test_widget", "Widget", "p", AssistantIdKind::String)
                 .prompt("You configure a test widget.")
-                .tool(AssistantTool::read("read_widget", "Read it"))
-                .tool(
-                    AssistantTool::write("set_widget_color", "Set it", AssistantRisk::Normal)
-                        .parameters(json!({
-                            "type": "object",
-                            "required": ["color"],
-                            "properties": {"color": {"type": "string"}, "shade": {"type": "integer"}}
-                        })),
-                ),
+                .tool("widgets_read_widget")
+                .tool("widgets_set_widget_color"),
         }
     }
 
@@ -1677,22 +1557,31 @@ mod tests {
     }
 
     #[test]
-    fn tool_specs_offer_reads_and_writes_alike() {
+    fn tool_specs_offer_the_scopes_registered_tools_and_skip_the_gone() {
         // The model is meant to *ask* for a write. It just cannot perform one.
-        let specs = tool_specs(&registered());
+        let lookup = |name: &str| -> Option<crate::tools::ToolDescriptor> {
+            (name != "widgets_gone").then(|| crate::tools::ToolDescriptor {
+                name: name.to_string(),
+                title: "t".into(),
+                description: format!("does {name}"),
+                effect: crate::tools::Effect::Read,
+                idempotent: true,
+                permission: "p".into(),
+                input_schema: json!({"type": "object"}),
+                output_schema: json!({"type": "object"}),
+            })
+        };
+        let mut scope = registered();
+        scope.scope.tools.push("widgets_gone".to_string());
+        let specs = tool_specs(&scope, &lookup);
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["read_widget", "set_widget_color"]);
+        assert_eq!(names, ["widgets_read_widget", "widgets_set_widget_color"]);
+        assert_eq!(specs[0].description, "does widgets_read_widget");
     }
 
     #[test]
-    fn risk_names_match_the_sdk_wire_form() {
-        for (risk, name) in [
-            (AssistantRisk::Low, "low"),
-            (AssistantRisk::Normal, "normal"),
-            (AssistantRisk::High, "high"),
-        ] {
-            assert_eq!(risk_name(risk), name);
-            assert_eq!(serde_json::to_value(risk).unwrap(), json!(name));
-        }
+    fn risk_comes_from_the_tools_effect() {
+        assert_eq!(risk_name(crate::tools::Effect::Write), "normal");
+        assert_eq!(risk_name(crate::tools::Effect::Destructive), "high");
     }
 }
