@@ -163,6 +163,22 @@ if [ "$COUNT" -eq 0 ]; then
   exit 1
 fi
 
+# ONLY, when set, is a space separated list of target names: the shard runs
+# those of its targets and no others, with the partition unchanged, so each
+# still shares its database with what came before it in its own shard only
+# as far as the list allows. scripts/ci-flake-hunt.sh sets it for --filter;
+# CI never does. A list that names none of this shard's targets fails.
+if [ -n "${ONLY:-}" ]; then
+  MINE=$(printf '%s\n' "$MINE" | ONLY="$ONLY" awk '
+    BEGIN { n = split(ENVIRON["ONLY"], o, " "); for (i = 1; i <= n; i++) want[o[i]] = 1 }
+    $2 in want')
+  COUNT=$(printf '%s\n' "$MINE" | grep -c . || true)
+  if [ "$COUNT" -eq 0 ]; then
+    echo "::error::shard $SHARD has none of the targets named in ONLY ($ONLY)"
+    exit 1
+  fi
+fi
+
 # PLAN_FILE, when set, gets this shard's `<package> <target>` lines and the
 # script stops there: scripts/test-all.sh runs every shard of the partition at
 # once on one machine, and asks this script which targets are whose so it does

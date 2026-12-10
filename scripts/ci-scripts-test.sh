@@ -297,6 +297,7 @@ suite_tolerance 5
 drift 2
 index_min 5
 shard4 1400
+shard_wall 2000
 suite 5000 | an older baseline
 suite 4000 | the baseline: the last line wins
 EOF
@@ -317,7 +318,7 @@ tb_has() { # tb_has <name> <text>: the last run's output contains the text
   if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
 }
 
-# Per target: its tests' own times, both passes added together.
+# Per target: its tests' own times, twice those of its faster pass.
 printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::big_test one 90.0\n' > "$WORK/p1.tests"
 cp "$WORK/p1.tests" "$WORK/p2.tests"
 expect "target: 50 s of tests over both passes, and an allowlisted 180 s, pass" 0 tb target "$WORK/p1.tests" "$WORK/p2.tests"
@@ -326,19 +327,23 @@ expect "target: 31 s in one pass, 56 s with the other, passes" 0 tb target "$WOR
 # Three tests, none slow, that each run beside the others: the gate counts
 # all three, not the wall time they share.
 printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::a_test new_1 4.0\ntrovato-kernel::a_test new_2 4.0\ntrovato-kernel::a_test new_3 3.0\n' > "$WORK/p1-over.tests"
-expect "target: 36 and 25 s, 61 s of tests over both passes, fails" 1 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
-tb_has "target: the failure names the target and the line to add" "@target trovato-kernel::a_test | 61.0 | <why it cannot be faster>"
+expect "target: 36 s in each pass, 72 s of tests, fails" 1 tb target "$WORK/p1-over.tests" "$WORK/p1-over.tests"
+tb_has "target: the failure names the target and the line to add" "@target trovato-kernel::a_test | 72.0 | <why it cannot be faster>"
 tb_has "target: the failure names the file" ".config/slow-tests.txt"
 printf 'trovato-kernel::big_test one 120.0\n' > "$WORK/p1-big.tests"
-expect "target: an allowlisted target fails at twice its time" 1 tb target "$WORK/p1-big.tests" "$WORK/p2.tests"
-tb_has "target: and says what to write" "@target trovato-kernel::big_test | 210.0 | <reason>"
+expect "target: an allowlisted target fails at twice its time" 1 tb target "$WORK/p1-big.tests" "$WORK/p1-big.tests"
+tb_has "target: and says what to write" "@target trovato-kernel::big_test | 240.0 | <reason>"
+# One slow pass is the runner's or a neighbour's, not the code's: the
+# faster pass is what the target costs (B575a). 36 s and 25 s is 50 s.
+expect "target: one pass of 36 s and one of 25 s passes, twice the faster" 0 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
+expect "target: an allowlisted target slow in one pass only passes" 0 tb target "$WORK/p1-big.tests" "$WORK/p2.tests"
 printf 'trovato-kernel::slow_test one_slow_test 70.0\n' > "$WORK/p1-test.tests"
 expect "target: a test's allowlist entry does not cover its target" 1 tb target "$WORK/p1-test.tests" "$WORK/p2.tests"
 printf 'trovato-kernel::a_test with spaces in its name 70.0\n' > "$WORK/p1-spaces.tests"
-expect "target: a test name with spaces is read by its last field" 1 tb target "$WORK/p1-spaces.tests" "$WORK/p2.tests"
-tb_has "target: and counted whole" "@target trovato-kernel::a_test | 95.0 |"
-printf 'trovato-kernel::a_test one 30.02\n' > "$WORK/p1-edge.tests"
-printf 'trovato-kernel::a_test one 30.00\n' > "$WORK/p2-edge.tests"
+expect "target: a test name with spaces is read by its last field" 1 tb target "$WORK/p1-spaces.tests" "$WORK/p1-spaces.tests"
+tb_has "target: and counted whole" "@target trovato-kernel::a_test | 140.0 |"
+printf 'trovato-kernel::a_test one 30.01\n' > "$WORK/p1-edge.tests"
+printf 'trovato-kernel::a_test one 30.01\n' > "$WORK/p2-edge.tests"
 expect "target: 60.02 s against 60 fails, though it prints as 60.0" 1 tb target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
 printf '\n\n' > "$WORK/blank.tests"
 expect "target: reports of blank lines fail" 1 tb target "$WORK/blank.tests" "$WORK/blank.tests"
@@ -364,7 +369,7 @@ mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test
 mkshard "$WORK/s/under" 700 300 true 20 10 1
 expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under" 1
 tb_has "shard: it lists the shard's targets" "40.0 s  trovato-kernel::a_test"
-tb_has "shard: and the building" "of which 31 s running targets and 669 s building, linking and setting up"
+tb_has "shard: and the building" "pass 1: 700 s, of which 669 s building, linking and setting up"
 mkshard "$WORK/s/over" 900 400 true 20 10 1
 expect "shard: 1300 s fails" 1 tb shard "$WORK/s/over" 1
 tb_has "shard: the failure names the file and the line" "writing \`shard1 <seconds>\` in .config/ci-budgets.txt"
@@ -442,6 +447,7 @@ cat > "$WORK/sbudgets.txt" <<'EOF'
 target 60
 shard 1200
 shard4 1400
+shard_wall 2000
 drift 2
 suite_tolerance 5
 index_min 5
@@ -505,10 +511,10 @@ expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROO
 
 mkshard "$WORK/u/7" 910 300 false 20 10 1
 expect "summary: a table of the shards and the suite" 0 sb summary "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/1 "$WORK"/u/7
-tb_has "summary: a shard's row" "| 3 | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
-tb_has "summary: a slow runner's row" "| 2 | 900 s | 1200 s | 75% | yes | 78 s | 1.300 | 60 s |"
-tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
-tb_has "summary: the suite's row" "| All | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
+tb_has "summary: a shard's row" "| 3 | 900 s | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
+tb_has "summary: a slow runner's row" "| 2 | 882 s | 900 s | 1200 s | 74% | yes | 78 s | 1.300 | 60 s |"
+tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
+tb_has "summary: the suite's row" "| All | | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
 expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
 
 # The repository's budgets file: every gate reads its own number from it.
