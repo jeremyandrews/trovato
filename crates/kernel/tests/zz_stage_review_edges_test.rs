@@ -838,7 +838,11 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_of(response).await;
-        assert_eq!(body["details"]["revisions"][0], seed.live.to_string(), "{body}");
+        assert_eq!(
+            body["details"]["revisions"][0],
+            seed.live.to_string(),
+            "{body}"
+        );
 
         let response = app
             .request(post(

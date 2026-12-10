@@ -113,6 +113,7 @@ async fn call_tool(
         &name,
         Value::Object(input),
         mode,
+        true,
     )
     .await
 }
@@ -140,9 +141,12 @@ async fn respond(
     tool: &str,
     input: Value,
     mode: Mode,
+    csrf: bool,
 ) -> Result<Response, AppError> {
     let principal = principal(state, session, token).await?;
-    require_csrf_header(session, headers).await?;
+    if csrf {
+        require_csrf_header(session, headers).await?;
+    }
     match crate::tools::invoke(state, &principal, Channel::Api, tool, input, mode).await {
         // A write this caller may not run itself: stored, to be applied by a
         // person at the receipt's `review_url`.
@@ -224,6 +228,7 @@ pub(super) fn adapter(
                 binding.tool,
                 Value::Object(input),
                 mode,
+                filter != axum::routing::MethodFilter::GET,
             )
             .await
         },
