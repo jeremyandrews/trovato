@@ -940,9 +940,6 @@ fn read_routes(vocabulary: &str, term: Uuid) -> Vec<String> {
         format!("/api/v1/tag/{term}/ancestors"),
         format!("/api/v1/tag/{term}/descendants"),
         format!("/api/v1/tag/{term}/breadcrumb"),
-        // The unversioned alias serves the same handlers.
-        format!("/api/category/{vocabulary}/tags"),
-        format!("/api/tag/{term}"),
     ]
 }
 

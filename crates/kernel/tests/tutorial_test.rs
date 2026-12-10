@@ -190,7 +190,7 @@ fn test_part01_step01_health_check() {
 // Validates: docs/tutorial/part-01-hello-trovato.md — Step 2
 //
 // The tutorial claims:
-// - "conference" type exists and is visible via /api/content-types
+// - "conference" type exists and is visible via /api/v1/content-types
 // - 14 fields with specific names, types, and required status
 // - title_label is "Conference Name"
 // =============================================================================
@@ -218,7 +218,7 @@ fn test_part01_step02_conference_type_in_api() {
 
         assert!(
             types.contains(&"conference".to_string()),
-            "conference type must appear in /api/content-types; found: {types:?}"
+            "conference type must appear in /api/v1/content-types; found: {types:?}"
         );
     });
 }
@@ -380,7 +380,7 @@ fn test_part01_step02_title_label() {
 // The tutorial guides users to create 3 conferences by hand.
 // Tests seed the same data programmatically, then verify:
 // - 3 conferences exist (RustConf, EuroRust, WasmCon Online)
-// - Items viewable at /item/{uuid} (HTML) and /api/item/{uuid} (JSON)
+// - Items viewable at /item/{uuid} (HTML) and /api/v1/item/{uuid} (JSON)
 // - Items have UUIDv7 IDs, Unix timestamps, and live stage_id
 // =============================================================================
 
@@ -467,8 +467,8 @@ fn test_part01_step03_item_json_api() {
         .await
         .unwrap();
 
-        // Tutorial: "There is also a JSON API at /api/item/{id}"
-        let path = format!("/api/item/{}", row.0);
+        // Tutorial: "There is also a JSON API at /api/v1/item/{id}"
+        let path = format!("/api/v1/item/{}", row.0);
         let response = app
             .request(Request::get(&path).body(Body::empty()).unwrap())
             .await;
@@ -595,7 +595,7 @@ fn test_part01_step04_gather_query_exists() {
         // Tutorial: Gather query_id "upcoming_conferences"
         let response = app
             .request(
-                Request::get("/api/query/upcoming_conferences")
+                Request::get("/api/v1/query/upcoming_conferences")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -604,7 +604,7 @@ fn test_part01_step04_gather_query_exists() {
         assert_eq!(
             response.status(),
             StatusCode::OK,
-            "/api/query/upcoming_conferences should exist"
+            "/api/v1/query/upcoming_conferences should exist"
         );
 
         let body = response_json(response).await;
@@ -621,7 +621,7 @@ fn test_part01_step04_gather_returns_conferences() {
 
         let response = app
             .request(
-                Request::get("/api/query/upcoming_conferences/execute")
+                Request::get("/api/v1/query/upcoming_conferences/execute")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -725,7 +725,7 @@ fn test_part01_step04_sorted_by_start_date() {
 
         let response = app
             .request(
-                Request::get("/api/query/upcoming_conferences/execute")
+                Request::get("/api/v1/query/upcoming_conferences/execute")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -759,7 +759,7 @@ fn test_part01_step04_pagination_config() {
 
         let response = app
             .request(
-                Request::get("/api/query/upcoming_conferences")
+                Request::get("/api/v1/query/upcoming_conferences")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -789,7 +789,7 @@ fn test_part01_step04_empty_text_configured() {
 
         let response = app
             .request(
-                Request::get("/api/query/upcoming_conferences")
+                Request::get("/api/v1/query/upcoming_conferences")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -813,7 +813,7 @@ fn test_part01_step04_gather_status_filter() {
 
         let response = app
             .request(
-                Request::get("/api/query/upcoming_conferences")
+                Request::get("/api/v1/query/upcoming_conferences")
                     .body(Body::empty())
                     .unwrap(),
             )

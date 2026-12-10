@@ -550,17 +550,17 @@ pub fn api() -> super::api::ApiRoutes {
         .post(
             "/tokens",
             create_token,
-            doc("Create an API token for the caller (`X-CSRF-Token`)").alias(),
+            doc("Create an API token for the caller (`X-CSRF-Token`)"),
         )
         .get(
             "/tokens",
             list_tokens,
-            doc("List the caller's API tokens").paged(100, 100).alias(),
+            doc("List the caller's API tokens").paged(100, 100),
         )
         .delete(
             "/tokens/{id}",
             delete_token,
-            doc("Revoke one of the caller's API tokens (`X-CSRF-Token`)").alias(),
+            doc("Revoke one of the caller's API tokens (`X-CSRF-Token`)"),
         )
 }
 

@@ -2293,25 +2293,16 @@ pub fn api() -> super::api::ApiRoutes {
             list_item_comments,
             doc("List an item's comments in thread order")
                 .query("include", "`author` to embed each comment's author")
-                .paged(50, 100)
-                .alias(),
+                .paged(50, 100),
         )
         .post(
             "/item/{id}/comments",
             create_comment,
-            doc("Post a comment on an item (JSON or form body; CSRF token)").alias(),
+            doc("Post a comment on an item (JSON or form body; CSRF token)"),
         )
-        .get("/comment/{id}", get_comment, doc("Get a comment").alias())
-        .put(
-            "/comment/{id}",
-            update_comment,
-            doc("Edit a comment").alias(),
-        )
-        .delete(
-            "/comment/{id}",
-            delete_comment,
-            doc("Delete a comment").alias(),
-        )
+        .get("/comment/{id}", get_comment, doc("Get a comment"))
+        .put("/comment/{id}", update_comment, doc("Edit a comment"))
+        .delete("/comment/{id}", delete_comment, doc("Delete a comment"))
         .plugin("trovato_comments")
 }
 

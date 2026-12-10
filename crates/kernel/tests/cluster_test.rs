@@ -630,7 +630,7 @@ async fn create_item(c: &Cluster, on: On, title: &str) -> String {
 }
 
 async fn item_title(c: &Cluster, on: On, id: &str) -> String {
-    let item = c.admin.get(on, &format!("/api/item/{id}")).await;
+    let item = c.admin.get(on, &format!("/api/v1/item/{id}")).await;
     item.json()["title"]
         .as_str()
         .unwrap_or_default()
@@ -917,7 +917,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
         .send_json(
             On::A,
             Method::POST,
-            "/api/category",
+            "/api/v1/category",
             &json!({"id": "cluster", "label": "Cluster"}),
             &csrf,
         )
@@ -928,7 +928,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
         .send_json(
             On::A,
             Method::POST,
-            "/api/tag",
+            "/api/v1/tag",
             &json!({"category_id": "cluster", "label": format!("Old {tag}")}),
             &csrf,
         )
@@ -940,7 +940,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
         term.body
     );
     let term_id = term.json()["id"].as_str().unwrap().to_string();
-    let _ = c.admin.get(On::B, &format!("/api/tag/{term_id}")).await;
+    let _ = c.admin.get(On::B, &format!("/api/v1/tag/{term_id}")).await;
     let renamed = format!("New {tag}");
     let csrf = c.admin.csrf(On::A).await;
     let put = c
@@ -948,14 +948,14 @@ async fn s04_content_writes_on_a_are_current_on_b() {
         .send_json(
             On::A,
             Method::PUT,
-            &format!("/api/tag/{term_id}"),
+            &format!("/api/v1/tag/{term_id}"),
             &json!({"label": renamed}),
             &csrf,
         )
         .await;
     assert_eq!(put.status, StatusCode::OK, "rename term: {}", put.body);
     let current = eventually(CURRENT_WITHIN, || async {
-        let t = c.admin.get(On::B, &format!("/api/tag/{term_id}")).await;
+        let t = c.admin.get(On::B, &format!("/api/v1/tag/{term_id}")).await;
         t.status == StatusCode::OK && t.json()["label"] == json!(renamed)
     })
     .await;
@@ -995,7 +995,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
     // the edit is what is measured.
     let present = eventually(Duration::from_secs(90), || async {
         c.admin
-            .get(On::B, &format!("/api/query/{query}"))
+            .get(On::B, &format!("/api/v1/query/{query}"))
             .await
             .status
             == StatusCode::OK
@@ -1021,7 +1021,7 @@ async fn s04_content_writes_on_a_are_current_on_b() {
     assert!(saved.status.is_redirection(), "save gather: {}", saved.body);
     let current = eventually(CURRENT_WITHIN, || async {
         c.admin
-            .get(On::B, &format!("/api/query/{query}"))
+            .get(On::B, &format!("/api/v1/query/{query}"))
             .await
             .json()["label"]
             == json!(new_label)
@@ -1556,7 +1556,7 @@ async fn s13_plugin_disable_waits_for_restart() {
     let _serial = SERIAL.lock().await;
     let Some(c) = cluster().await else { return };
     ensure_enabled(&c, "trovato_categories").await;
-    let probe = "/api/categories";
+    let probe = "/api/v1/categories";
     for on in [On::A, On::B] {
         assert_eq!(c.admin.get(on, probe).await.status, StatusCode::OK);
     }

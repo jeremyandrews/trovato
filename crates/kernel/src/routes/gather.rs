@@ -63,14 +63,12 @@ pub fn api() -> super::api::ApiRoutes {
         .get(
             "/queries",
             list_queries,
-            doc("List the gathers the caller may run")
-                .paged(100, 500)
-                .alias(),
+            doc("List the gathers the caller may run").paged(100, 500),
         )
         .get(
             "/query/{query_id}",
             get_query,
-            doc("Get a gather's definition").alias(),
+            doc("Get a gather's definition"),
         )
         .get(
             "/query/{query_id}/execute",
@@ -78,13 +76,12 @@ pub fn api() -> super::api::ApiRoutes {
             doc("Run a gather")
                 .query("page", "Page number, from 1; the gather sets the page size")
                 .query("stage", "Stage UUID, for a holder of `use stages`")
-                .describe("Other query parameters are the gather's exposed filters.")
-                .alias(),
+                .describe("Other query parameters are the gather's exposed filters."),
         )
         .post(
             "/gather/query",
             execute_adhoc_query,
-            doc("Run an unsaved gather definition (`administer site`)").alias(),
+            doc("Run an unsaved gather definition (`administer site`)"),
         )
 }
 

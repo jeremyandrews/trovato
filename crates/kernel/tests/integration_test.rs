@@ -756,7 +756,7 @@ fn e2e_search_returns_results() {
         // Search for the item via API
         let response = app
             .request(
-                Request::get(format!("/api/search?q={search_term}"))
+                Request::get(format!("/api/v1/search?q={search_term}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -823,7 +823,11 @@ fn e2e_search_empty_query_returns_no_results() {
         let app = shared_app().await;
 
         let response = app
-            .request(Request::get("/api/search?q=").body(Body::empty()).unwrap())
+            .request(
+                Request::get("/api/v1/search?q=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await;
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -3608,7 +3612,7 @@ async fn create_batch_authed(
     let (cookies, csrf) = fetch_csrf_token(app, cookies, "/").await;
     let response = app
         .request_with_cookies(
-            Request::post("/api/batch")
+            Request::post("/api/v1/batch")
                 .header("content-type", "application/json")
                 .header("X-CSRF-Token", &csrf)
                 .body(Body::from(
@@ -3639,7 +3643,7 @@ fn e2e_batch_create_operation() {
         let (cookies, csrf) = fetch_csrf_token(app, &cookies, "/").await;
         let response = app
             .request_with_cookies(
-                Request::post("/api/batch")
+                Request::post("/api/v1/batch")
                     .header("content-type", "application/json")
                     .header("X-CSRF-Token", &csrf)
                     .body(Body::from(
@@ -3681,7 +3685,7 @@ fn e2e_batch_create_anonymous_rejected() {
 
         let response = app
             .request(
-                Request::post("/api/batch")
+                Request::post("/api/v1/batch")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({ "operation_type": "anon_attempt", "params": {} }).to_string(),
@@ -3710,7 +3714,7 @@ fn e2e_batch_create_missing_csrf_rejected() {
 
         let response = app
             .request_with_cookies(
-                Request::post("/api/batch")
+                Request::post("/api/v1/batch")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({ "operation_type": "nocsrf", "params": {} }).to_string(),
@@ -3741,7 +3745,7 @@ fn e2e_batch_get_operation() {
         // Get the operation status (owner read).
         let response = app
             .request_with_cookies(
-                Request::get(format!("/api/batch/{batch_id}"))
+                Request::get(format!("/api/v1/batch/{batch_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &cookies,
@@ -3781,7 +3785,7 @@ fn e2e_batch_ownership_isolation() {
         // The other user cannot read the owner's batch.
         let response = app
             .request_with_cookies(
-                Request::get(format!("/api/batch/{batch_id}"))
+                Request::get(format!("/api/v1/batch/{batch_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &other_cookies,
@@ -3796,7 +3800,7 @@ fn e2e_batch_ownership_isolation() {
         // The owner still can.
         let response = app
             .request_with_cookies(
-                Request::get(format!("/api/batch/{batch_id}"))
+                Request::get(format!("/api/v1/batch/{batch_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &owner_cookies,
@@ -3821,7 +3825,7 @@ fn e2e_batch_get_nonexistent_returns_404() {
         let fake_id = uuid::Uuid::now_v7();
         let response = app
             .request_with_cookies(
-                Request::get(format!("/api/batch/{fake_id}"))
+                Request::get(format!("/api/v1/batch/{fake_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &cookies,
@@ -3846,7 +3850,7 @@ fn e2e_batch_cancel_operation() {
         let (cookies, csrf) = fetch_csrf_token(app, &cookies, "/").await;
         let response = app
             .request_with_cookies(
-                Request::post(format!("/api/batch/{batch_id}/cancel"))
+                Request::post(format!("/api/v1/batch/{batch_id}/cancel"))
                     .header("X-CSRF-Token", &csrf)
                     .body(Body::empty())
                     .unwrap(),
@@ -3877,7 +3881,7 @@ fn e2e_batch_delete_operation() {
             .request_with_cookies(
                 Request::builder()
                     .method("DELETE")
-                    .uri(format!("/api/batch/{batch_id}"))
+                    .uri(format!("/api/v1/batch/{batch_id}"))
                     .header("X-CSRF-Token", &csrf)
                     .body(Body::empty())
                     .unwrap(),
@@ -3890,7 +3894,7 @@ fn e2e_batch_delete_operation() {
         // Verify it's gone.
         let get_response = app
             .request_with_cookies(
-                Request::get(format!("/api/batch/{batch_id}"))
+                Request::get(format!("/api/v1/batch/{batch_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &cookies,
@@ -3915,7 +3919,7 @@ fn e2e_batch_delete_nonexistent_returns_404() {
             .request_with_cookies(
                 Request::builder()
                     .method("DELETE")
-                    .uri(format!("/api/batch/{fake_id}"))
+                    .uri(format!("/api/v1/batch/{fake_id}"))
                     .header("X-CSRF-Token", &csrf)
                     .body(Body::empty())
                     .unwrap(),
@@ -3930,7 +3934,7 @@ fn e2e_batch_delete_nonexistent_returns_404() {
 // =============================================================================
 // Category / Tag REST mutation API auth (AC-W1 / CSRF-1, FR-6 audit, Critical)
 //
-// The `/api/category` and `/api/tag` write handlers (create/update/delete/
+// The `/api/v1/category` and `/api/v1/tag` write handlers (create/update/delete/
 // set-parents) shipped fully unauthenticated with no CSRF — anonymous taxonomy
 // destruction. They now require `administer categories` + a valid
 // `X-CSRF-Token`. These are the AC-W1 regressions: the anonymous/no-CSRF paths
@@ -3948,7 +3952,7 @@ fn e2e_api_category_create_anonymous_rejected() {
 
         let response = app
             .request(
-                Request::post("/api/category")
+                Request::post("/api/v1/category")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({ "id": "anon_cat", "label": "Anon", "hierarchy": 0 }).to_string(),
@@ -3988,7 +3992,7 @@ fn e2e_api_category_create_missing_csrf_rejected() {
 
         let response = app
             .request_with_cookies(
-                Request::post("/api/category")
+                Request::post("/api/v1/category")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({ "id": "nocsrf_cat", "label": "NoCsrf", "hierarchy": 0 })
@@ -4028,7 +4032,7 @@ fn e2e_api_category_create_and_delete_authorized() {
         let (cookies, csrf) = fetch_csrf_token(app, &cookies, "/").await;
         let response = app
             .request_with_cookies(
-                Request::post("/api/category")
+                Request::post("/api/v1/category")
                     .header("content-type", "application/json")
                     .header("X-CSRF-Token", &csrf)
                     .body(Body::from(
@@ -4059,7 +4063,7 @@ fn e2e_api_category_create_and_delete_authorized() {
             .request_with_cookies(
                 Request::builder()
                     .method("DELETE")
-                    .uri(format!("/api/category/{cat_id}"))
+                    .uri(format!("/api/v1/category/{cat_id}"))
                     .header("X-CSRF-Token", &csrf)
                     .body(Body::empty())
                     .unwrap(),
@@ -4204,7 +4208,7 @@ fn e2e_api_list_items_returns_paginated() {
 
         let response = app
             .request(
-                Request::get("/api/items?per_page=10")
+                Request::get("/api/v1/items?per_page=10")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4227,7 +4231,7 @@ fn e2e_api_list_items_filters_by_type() {
 
         let response = app
             .request(
-                Request::get("/api/items?type=article")
+                Request::get("/api/v1/items?type=article")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4251,7 +4255,7 @@ fn e2e_api_list_items_filters_by_status() {
 
         let response = app
             .request(
-                Request::get("/api/items?status=1")
+                Request::get("/api/v1/items?status=1")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4276,7 +4280,7 @@ fn e2e_api_get_item_not_found() {
         let fake_id = uuid::Uuid::now_v7();
         let response = app
             .request(
-                Request::get(format!("/api/item/{fake_id}"))
+                Request::get(format!("/api/v1/item/{fake_id}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4298,7 +4302,7 @@ fn e2e_api_list_comments_for_nonexistent_item() {
         let fake_id = uuid::Uuid::now_v7();
         let response = app
             .request(
-                Request::get(format!("/api/item/{fake_id}/comments"))
+                Request::get(format!("/api/v1/item/{fake_id}/comments"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4317,7 +4321,7 @@ fn e2e_api_create_comment_requires_auth() {
         let fake_id = uuid::Uuid::now_v7();
         let response = app
             .request(
-                Request::post(format!("/api/item/{fake_id}/comments"))
+                Request::post(format!("/api/v1/item/{fake_id}/comments"))
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_string(&json!({
@@ -4422,7 +4426,7 @@ fn e2e_api_comment_crud() {
         // Test 1: List comments (should be empty)
         let list_response = app
             .request(
-                Request::get(format!("/api/item/{item_id}/comments"))
+                Request::get(format!("/api/v1/item/{item_id}/comments"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4438,7 +4442,7 @@ fn e2e_api_comment_crud() {
         // Test 2: Create a comment
         let create_response = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/json")
                     .header("X-CSRF-Token", &csrf_token)
                     .body(Body::from(
@@ -4461,7 +4465,7 @@ fn e2e_api_comment_crud() {
         // Test 3: List comments (should have one)
         let list_response = app
             .request(
-                Request::get(format!("/api/item/{item_id}/comments"))
+                Request::get(format!("/api/v1/item/{item_id}/comments"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4473,7 +4477,7 @@ fn e2e_api_comment_crud() {
         // Test 4: Get single comment
         let get_response = app
             .request(
-                Request::get(format!("/api/comment/{comment_id}?include=author"))
+                Request::get(format!("/api/v1/comment/{comment_id}?include=author"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4489,7 +4493,7 @@ fn e2e_api_comment_crud() {
         // Test 5: Update comment
         let update_response = app
             .request_with_cookies(
-                Request::put(format!("/api/comment/{comment_id}"))
+                Request::put(format!("/api/v1/comment/{comment_id}"))
                     .header("content-type", "application/json")
                     .header("X-CSRF-Token", &csrf_token)
                     .body(Body::from(
@@ -4512,7 +4516,7 @@ fn e2e_api_comment_crud() {
         // Test 6: Create a reply
         let reply_response = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/json")
                     .header("X-CSRF-Token", &csrf_token)
                     .body(Body::from(
@@ -4537,7 +4541,7 @@ fn e2e_api_comment_crud() {
         // Test 7: Delete comment
         let delete_response = app
             .request_with_cookies(
-                Request::delete(format!("/api/comment/{reply_id}"))
+                Request::delete(format!("/api/v1/comment/{reply_id}"))
                     .header("X-CSRF-Token", &csrf_token)
                     .body(Body::empty())
                     .unwrap(),
@@ -4654,7 +4658,7 @@ fn e2e_api_comment_validation() {
         // Test: Empty body should fail
         let empty_response = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/json")
                     .header("X-CSRF-Token", &csrf_token)
                     .body(Body::from(
@@ -4774,7 +4778,7 @@ fn e2e_admin_comment_moderation() {
         // Create a comment via API
         let create_response = app
             .request_with_cookies(
-                Request::post(format!("/api/item/{item_id}/comments"))
+                Request::post(format!("/api/v1/item/{item_id}/comments"))
                     .header("content-type", "application/json")
                     .header("X-CSRF-Token", &csrf_token)
                     .body(Body::from(
@@ -5274,7 +5278,11 @@ fn e2e_toggle_gated_plugin_waits_for_restart() {
         // This server keeps running the plugin until it restarts.
         assert!(app.state.is_plugin_enabled("trovato_categories"));
         let response = app
-            .request(Request::get("/api/categories").body(Body::empty()).unwrap())
+            .request(
+                Request::get("/api/v1/categories")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await;
         assert_ne!(
             response.status(),
@@ -5317,7 +5325,11 @@ fn e2e_runtime_plugin_gate_returns_404_when_disabled() {
 
         // With the plugin enabled, the gated API route should NOT be 404.
         let response = app
-            .request(Request::get("/api/categories").body(Body::empty()).unwrap())
+            .request(
+                Request::get("/api/v1/categories")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await;
         assert_ne!(
             response.status(),
@@ -5330,7 +5342,11 @@ fn e2e_runtime_plugin_gate_returns_404_when_disabled() {
 
         // The same route should now return 404 from the gate middleware.
         let response = app
-            .request(Request::get("/api/categories").body(Body::empty()).unwrap())
+            .request(
+                Request::get("/api/v1/categories")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await;
         assert_eq!(
             response.status(),
@@ -5342,7 +5358,11 @@ fn e2e_runtime_plugin_gate_returns_404_when_disabled() {
         app.state.set_plugin_enabled("trovato_categories", true);
 
         let response = app
-            .request(Request::get("/api/categories").body(Body::empty()).unwrap())
+            .request(
+                Request::get("/api/v1/categories")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await;
         assert_ne!(
             response.status(),
@@ -7552,7 +7572,7 @@ fn e2e_search_filters_by_stage_live() {
         // Anonymous search — should only find the live item
         let response = app
             .request(
-                Request::get(format!("/api/search?q={search_term}"))
+                Request::get(format!("/api/v1/search?q={search_term}"))
                     .body(Body::empty())
                     .unwrap(),
             )
