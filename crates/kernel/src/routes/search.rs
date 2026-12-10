@@ -377,11 +377,25 @@ fn same_as_anonymous(
 }
 
 /// HTML search page.
+///
+/// The page's work runs boxed: its future is large, and a front page set to
+/// `/search` runs it from inside another handler's poll, on a test thread's
+/// small stack.
 async fn search_html(
     State(state): State<AppState>,
     session: Session,
     Query(params): Query<SearchQuery>,
     RawQuery(raw): RawQuery,
+) -> Response {
+    Box::pin(search_page(state, session, params, raw)).await
+}
+
+/// The body of [`search_html`].
+async fn search_page(
+    state: AppState,
+    session: Session,
+    params: SearchQuery,
+    raw: Option<String>,
 ) -> Response {
     let filter_params = FilterParams::parse(raw.as_deref());
     let query = params.q.clone().unwrap_or_default();
