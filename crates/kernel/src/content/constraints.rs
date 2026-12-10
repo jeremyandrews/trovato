@@ -258,7 +258,7 @@ fn read(field: &FieldDefinition) -> (Constraints, Vec<String>) {
         max_length: Some(max),
     } = &field.field_type
     {
-        constraints.max_length = usize::try_from(*max).ok();
+        constraints.max_length = Some(*max);
     }
     let Some(declared) = field.settings.get("constraints") else {
         return (constraints, problems);
