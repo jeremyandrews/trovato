@@ -8799,7 +8799,7 @@ fn contributions_here(app: &TestApp) -> (bool, bool, bool) {
 fn a_plugin_runs_only_on_the_blogs_that_enable_it() {
     run_test(async {
         let app = plugins_app();
-        let _turn = PLUGIN_TURN.lock().await;
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         let owner = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-a", owner.id).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4m-b", owner.id).await;
@@ -8953,7 +8953,7 @@ fn a_plugin_runs_only_on_the_blogs_that_enable_it() {
 fn a_required_plugin_cannot_be_disabled_by_a_blog() {
     run_test(async {
         let app = plugins_app();
-        let _turn = PLUGIN_TURN.lock().await;
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         let owner = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-ra", owner.id).await;
         let machine_a = machine_of(app, tenant_a).await;
@@ -9004,7 +9004,7 @@ fn a_required_plugin_cannot_be_disabled_by_a_blog() {
 fn a_network_only_plugin_is_never_offered_to_or_enabled_by_a_blog() {
     run_test(async {
         let app = plugins_app();
-        let _turn = PLUGIN_TURN.lock().await;
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         let owner = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-na", owner.id).await;
         let machine_a = machine_of(app, tenant_a).await;
@@ -9051,7 +9051,7 @@ fn a_network_only_plugin_is_never_offered_to_or_enabled_by_a_blog() {
 fn an_operator_assigned_plugin_runs_only_where_the_operator_put_it() {
     run_test(async {
         let app = plugins_app();
-        let _turn = PLUGIN_TURN.lock().await;
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         let owner = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-oa", owner.id).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4m-ob", owner.id).await;
@@ -9131,7 +9131,7 @@ async fn user_with_password(app: &TestApp) -> trovato_kernel::models::User {
 fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
     run_test(async {
         let app = plugins_app();
-        let _turn = PLUGIN_TURN.lock().await;
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         let owner = user_with_password(app).await;
         let author = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-ca", owner.id).await;
@@ -9207,9 +9207,10 @@ fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
             StatusCode::FORBIDDEN,
             "a blog owner listed the catalogue"
         );
-        assert!(
-            toggled == StatusCode::FORBIDDEN || toggled == StatusCode::BAD_REQUEST,
-            "a blog owner's network plugin switch was answered {toggled}"
+        assert_eq!(
+            toggled,
+            StatusCode::FORBIDDEN,
+            "a blog owner's network plugin switch"
         );
         assert_eq!(before, after, "a blog owner changed the catalogue");
     });
@@ -9222,7 +9223,7 @@ fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
 fn plugins_off_a_blog_host_behave_as_before() {
     run_test(async {
         let app = plugins_app();
-        let _turn = PLUGIN_TURN.lock().await;
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         let network = Scope {
             tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
             network_host: true,

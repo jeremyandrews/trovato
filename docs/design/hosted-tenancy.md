@@ -1482,4 +1482,15 @@ SQL on a blog host again. `doc_ingest_mapping` per blog item type and
 `tap_cron` still runs once, unscoped; a plugin that should do per blog cron
 work enqueues per blog jobs. The config export and import carry no policy or
 per blog row. Dependencies between catalogue plugins are not checked per
-blog: enabling a plugin on a blog does not enable what it depends on.
+blog: enabling a plugin on a blog does not enable what it depends on. Found by
+the review and left as follow ups: a job queued on a blog before the blog
+disabled its plugin fails as one for an absent plugin and is dead lettered
+rather than kept; a change does not purge the blog's edge cache; a plugin
+chosen for a slot can be given a policy other than `required`; plugin timers
+carry no blog; the registries built at startup (assistant scopes, page
+builder components, gather extensions, declared permissions, plugin template
+directories) are not filtered per blog, though every tap behind them is; the
+`editing_lock` trigger compares `item.id` as text, which cannot use its index;
+two reloads of the snapshot can land out of order until the next reload; and
+a blog created by the previous release during the rollout has an owner role
+without `administer blog plugins`.

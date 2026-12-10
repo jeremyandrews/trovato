@@ -228,7 +228,7 @@ impl AuditTrail {
         details: serde_json::Value,
     ) {
         let Some(inner) = &self.inner else { return };
-        if !inner.enabled_plugins.read().contains(AUDIT_LOG_PLUGIN) {
+        if !self.content_enabled() {
             return;
         }
         let request = AuditActor::current();

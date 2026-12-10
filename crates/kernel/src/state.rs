@@ -2514,18 +2514,33 @@ impl AppState {
     }
 
     /// Get the image style service (if image_styles plugin is enabled).
+    ///
+    /// `None` on a blog that does not run `trovato_image_styles` (hosted
+    /// tenancy part 10).
     pub fn image_styles(&self) -> Option<&Arc<services::image_style::ImageStyleService>> {
-        self.inner.image_styles.as_ref()
+        self.inner
+            .image_styles
+            .as_ref()
+            .filter(|_| crate::plugin::blog_plugins::active_here("trovato_image_styles"))
     }
 
-    /// Get the OAuth2 service (if oauth2 plugin is enabled).
+    /// Get the OAuth2 service (if oauth2 plugin is enabled). `None` on a blog
+    /// that does not run `trovato_oauth2` (hosted tenancy part 10), so a token
+    /// it issued elsewhere authenticates nothing there.
     pub fn oauth(&self) -> Option<&Arc<services::oauth::OAuthService>> {
-        self.inner.oauth.as_ref()
+        self.inner
+            .oauth
+            .as_ref()
+            .filter(|_| crate::plugin::blog_plugins::active_here("trovato_oauth2"))
     }
 
-    /// Get the locale service (if locale plugin is enabled).
+    /// Get the locale service (if locale plugin is enabled). `None` on a blog
+    /// that does not run `trovato_locale` (hosted tenancy part 10).
     pub fn locale(&self) -> Option<&Arc<services::locale::LocaleService>> {
-        self.inner.locale.as_ref()
+        self.inner
+            .locale
+            .as_ref()
+            .filter(|_| crate::plugin::blog_plugins::active_here("trovato_locale"))
     }
 
     /// The redirect cache, while the redirects plugin is enabled.

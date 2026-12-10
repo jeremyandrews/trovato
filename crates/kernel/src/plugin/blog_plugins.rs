@@ -152,6 +152,25 @@ pub async fn reload(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Replace the snapshot with `policies` and `enabled` (blog, plugin) rows, as
+/// a reload from those stored rows would. For unit tests of the readers.
+#[cfg(test)]
+pub(crate) fn set_for_tests(policies: &[(&str, BlogPolicy)], enabled: &[(Uuid, &str)]) {
+    let mut next = Snapshot::default();
+    for (plugin, policy) in policies {
+        next.policies.insert((*plugin).to_string(), *policy);
+    }
+    for (blog, plugin) in enabled {
+        next.enabled
+            .entry(*blog)
+            .or_default()
+            .insert((*plugin).to_string());
+    }
+    *SNAPSHOT
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(next));
+}
+
 /// Whether `plugin` runs on `blog` (its network wide status aside).
 pub fn active_on(blog: Uuid, plugin: &str) -> bool {
     snapshot().active_on(blog, plugin)
