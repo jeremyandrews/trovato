@@ -9070,11 +9070,7 @@ fn an_operator_assigned_plugin_runs_only_where_the_operator_put_it() {
         };
 
         assert_eq!(member(tenant_a, true).await, Err(MemberRefusal::NotOffered));
-        assert_eq!(
-            plugins_on(app, &host_a).await.0,
-            false,
-            "a blog role assigned it"
-        );
+        assert!(!plugins_on(app, &host_a).await.0, "a blog role assigned it");
 
         for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
             blog_plugins::set_for_blog(&app.db, &machine_a, plugin, true)
@@ -9173,17 +9169,9 @@ fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
         );
         // The owner may: the switch is the blog's.
         assert_eq!(switch(owner.clone(), true).await, Ok(true));
-        assert_eq!(
-            plugins_on(app, &host_a).await.0,
-            true,
-            "the owner enabled it"
-        );
+        assert!(plugins_on(app, &host_a).await.0, "the owner enabled it");
         assert_eq!(switch(owner.clone(), false).await, Ok(true));
-        assert_eq!(
-            plugins_on(app, &host_a).await.0,
-            false,
-            "the owner disabled it"
-        );
+        assert!(!plugins_on(app, &host_a).await.0, "the owner disabled it");
 
         // The plugin code is the operator's.
         let cookies = login_as(app, &host_a, &owner.name).await;

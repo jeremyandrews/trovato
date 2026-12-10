@@ -1988,6 +1988,9 @@ impl AppState {
                 }
             }
             CacheKind::BlogPlugins => {
+                // The cached `tap_field_access` answers came from the plugins
+                // a blog ran then; a blog that switched one answers afresh.
+                self.items().flush_field_access_cache();
                 // As at startup: only a blog's own host reads it, which only
                 // host resolution has.
                 if matches!(

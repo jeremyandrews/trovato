@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::cache::generation::{CacheKind, bump};
+use crate::cache::generation::{CacheKind, clear_then_bump};
 
 /// The permission a blog role holds to enable and disable, on its own blog,
 /// the catalogue plugins offered to blogs ([`BlogPolicy::BlogChoice`]).
@@ -213,12 +213,14 @@ pub fn offered_to(blog: Uuid, installed: &HashSet<String>) -> Vec<Offered> {
 }
 
 /// Apply a change on this server at once and tell the others: reload the
-/// snapshot here, then bump [`CacheKind::BlogPlugins`].
+/// snapshot here, clear what this server holds of the kind (the cached
+/// answers of plugins a blog ran before), then bump
+/// [`CacheKind::BlogPlugins`].
 async fn reload_then_bump(pool: &PgPool) {
     if let Err(e) = reload(pool).await {
         tracing::warn!(error = %e, "failed to reload per blog plugin enabling after a change");
     }
-    bump(CacheKind::BlogPlugins);
+    clear_then_bump(&[CacheKind::BlogPlugins]).await;
 }
 
 /// Refuse a plugin the catalogue does not hold (no `plugin_status` row).
