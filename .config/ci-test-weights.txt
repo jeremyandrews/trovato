@@ -51,7 +51,7 @@ trovato-doc-convert::convert_test 3.5
 trovato-kernel::access_administration_pages_test 4.7
 trovato-kernel::access_agreement_test 36.9
 trovato-kernel::access_decide_test 0.0
-trovato-kernel::access_denied_page_test 5.3
+trovato-kernel::access_denied_page_test 4.7
 trovato-kernel::access_lean_differential_test 0.0
 trovato-kernel::access_properties_test 0.3
 trovato-kernel::access_rules_test 4.6

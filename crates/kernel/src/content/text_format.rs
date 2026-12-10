@@ -16,12 +16,13 @@
 //! Who may use a format is the permission `use <format>`, as it always was;
 //! `plain_text` is open to everyone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
+use uuid::Uuid;
 
 use super::filter::{
     AttributeDecl, ConfiguredHtmlFilter, FilterPipeline, FilteredHtmlFilter, HtmlEscapeFilter,
@@ -203,43 +204,111 @@ pub fn built_in() -> Vec<TextFormat> {
 // The registry
 // =============================================================================
 
-static REGISTRY: LazyLock<RwLock<Arc<Vec<TextFormat>>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(sorted(built_in()))));
+/// What the process holds: the network's formats, and for each blog that owns
+/// any, the set it sees (the network's and its own, sorted), built once when
+/// the formats load so a render does no work to resolve them.
+struct Registry {
+    network: Arc<Vec<TextFormat>>,
+    own: HashMap<Uuid, Vec<TextFormat>>,
+    by_blog: HashMap<Uuid, Arc<Vec<TextFormat>>>,
+}
+
+impl Registry {
+    fn rebuild(&mut self) {
+        self.by_blog = self
+            .own
+            .iter()
+            .map(|(blog, own)| {
+                let mut all: Vec<TextFormat> = self.network.iter().cloned().collect();
+                all.extend(own.iter().cloned());
+                (*blog, Arc::new(sorted(all)))
+            })
+            .collect();
+    }
+}
+
+static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(|| {
+    RwLock::new(Registry {
+        network: Arc::new(sorted(built_in())),
+        own: HashMap::new(),
+        by_blog: HashMap::new(),
+    })
+});
 
 fn sorted(mut formats: Vec<TextFormat>) -> Vec<TextFormat> {
     formats.sort_by(|a, b| a.weight.cmp(&b.weight).then_with(|| a.name.cmp(&b.name)));
     formats
 }
 
-/// Every format, lightest first.
+/// Every format the request sees, lightest first: the network's, and on a
+/// blog's own host the blog's own with them. From memory, never a query.
 pub fn all() -> Arc<Vec<TextFormat>> {
-    match REGISTRY.read() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
+    let guard = match REGISTRY.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    crate::tenant_scope::blog_host_tenant()
+        .and_then(|blog| guard.by_blog.get(&blog).cloned())
+        .unwrap_or_else(|| guard.network.clone())
 }
 
-/// One format by machine name.
+/// One format by machine name, among those the request sees.
 pub fn get(format: &str) -> Option<TextFormat> {
     all().iter().find(|f| f.format == format).cloned()
 }
 
-/// Replace what the registry holds.
-pub fn replace(formats: Vec<TextFormat>) {
-    let formats = Arc::new(sorted(formats));
-    match REGISTRY.write() {
-        Ok(mut guard) => *guard = formats,
-        Err(poisoned) => *poisoned.into_inner() = formats,
-    }
+/// Whether `format` is a format of the network, whatever the request's blog.
+pub fn is_network_format(format: &str) -> bool {
+    let guard = match REGISTRY.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.network.iter().any(|f| f.format == format)
 }
 
-/// Load the stored formats into the registry. An empty table (a database the
-/// migration has not reached) leaves the built-in definitions in place.
+/// Whether `blog` owns a format named `format` (a `use <format>` permission on
+/// that blog's roles is then one a blog role may hold).
+pub fn blog_owns(blog: Uuid, format: &str) -> bool {
+    let guard = match REGISTRY.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .own
+        .get(&blog)
+        .is_some_and(|own| own.iter().any(|f| f.format == format))
+}
+
+/// Replace the network's formats the registry holds.
+pub fn replace(formats: Vec<TextFormat>) {
+    let formats = Arc::new(sorted(formats));
+    let mut guard = match REGISTRY.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.network = formats;
+    guard.rebuild();
+}
+
+/// Replace every blog's own formats the registry holds.
+pub fn replace_blog_owned(own: HashMap<Uuid, Vec<TextFormat>>) {
+    let mut guard = match REGISTRY.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.own = own;
+    guard.rebuild();
+}
+
+/// Load the stored formats into the registry: the network's, and every
+/// blog's own. An empty network table (a database the migration has not
+/// reached) leaves the built-in definitions in place.
 pub async fn reload(pool: &PgPool) -> Result<()> {
-    let formats = list(pool).await?;
+    let formats = list_network(pool).await?;
     if !formats.is_empty() {
         replace(formats);
     }
+    replace_blog_owned(list_blog_owned(pool).await?);
     Ok(())
 }
 
@@ -274,24 +343,95 @@ impl Row {
     }
 }
 
-/// Every stored format, lightest first.
+const NETWORK_COLS: &str = "format, name, weight, filter, allowed_tags, allowed_attributes, \
+     convert_newlines, convert_urls";
+
+/// Every stored format the request sees, lightest first: the network's, and
+/// on a blog's own host the blog's own too.
 pub async fn list(pool: &PgPool) -> Result<Vec<TextFormat>> {
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT format, name, weight, filter, allowed_tags, allowed_attributes, \
-         convert_newlines, convert_urls FROM text_format ORDER BY weight, name",
-    )
+    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        return list_network(pool).await;
+    };
+    let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {NETWORK_COLS} FROM text_format \
+         UNION ALL SELECT {NETWORK_COLS} FROM blog_text_format WHERE tenant_id = $1 \
+         ORDER BY weight, name"
+    )))
+    .bind(blog)
     .fetch_all(pool)
     .await
     .context("failed to list text formats")?;
     Ok(rows.into_iter().filter_map(Row::into_format).collect())
 }
 
-/// One stored format.
-pub async fn find(pool: &PgPool, format: &str) -> Result<Option<TextFormat>> {
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT format, name, weight, filter, allowed_tags, allowed_attributes, \
-         convert_newlines, convert_urls FROM text_format WHERE format = $1",
+/// The network's stored formats alone, lightest first.
+pub async fn list_network(pool: &PgPool) -> Result<Vec<TextFormat>> {
+    let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {NETWORK_COLS} FROM text_format ORDER BY weight, name"
+    )))
+    .fetch_all(pool)
+    .await
+    .context("failed to list text formats")?;
+    Ok(rows.into_iter().filter_map(Row::into_format).collect())
+}
+
+/// Every blog's own stored formats, by blog.
+pub async fn list_blog_owned(pool: &PgPool) -> Result<HashMap<Uuid, Vec<TextFormat>>> {
+    let rows: Vec<(
+        Uuid,
+        String,
+        String,
+        i32,
+        String,
+        serde_json::Value,
+        serde_json::Value,
+        bool,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT tenant_id, format, name, weight, filter, allowed_tags, allowed_attributes, \
+             convert_newlines, convert_urls FROM blog_text_format ORDER BY weight, name",
     )
+    .fetch_all(pool)
+    .await
+    .context("failed to list blog text formats")?;
+    let mut own: HashMap<Uuid, Vec<TextFormat>> = HashMap::new();
+    for (blog, format, name, weight, filter, allowed_tags, allowed_attributes, nl, urls) in rows {
+        if let Some(format) = (Row {
+            format,
+            name,
+            weight,
+            filter,
+            allowed_tags,
+            allowed_attributes,
+            convert_newlines: nl,
+            convert_urls: urls,
+        })
+        .into_format()
+        {
+            own.entry(blog).or_default().push(format);
+        }
+    }
+    Ok(own)
+}
+
+/// One stored format: the request's blog's own, else the network's.
+pub async fn find(pool: &PgPool, format: &str) -> Result<Option<TextFormat>> {
+    if let Some(blog) = crate::tenant_scope::blog_host_tenant() {
+        let row: Option<Row> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {NETWORK_COLS} FROM blog_text_format WHERE tenant_id = $1 AND format = $2"
+        )))
+        .bind(blog)
+        .bind(format)
+        .fetch_optional(pool)
+        .await
+        .context("failed to load blog text format")?;
+        if let Some(own) = row.and_then(Row::into_format) {
+            return Ok(Some(own));
+        }
+    }
+    let row: Option<Row> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {NETWORK_COLS} FROM text_format WHERE format = $1"
+    )))
     .bind(format)
     .fetch_optional(pool)
     .await
@@ -300,51 +440,101 @@ pub async fn find(pool: &PgPool, format: &str) -> Result<Option<TextFormat>> {
 }
 
 /// Insert or update `format`. The caller has validated it ([`validate`]).
+///
+/// On a blog's own host it is the blog's own format that is written, and a
+/// name the network holds, or a filter that leaves HTML unfiltered, is an
+/// error here as the database refuses them whatever writes the row.
 pub async fn save(pool: &PgPool, format: &TextFormat) -> Result<()> {
     let now = chrono::Utc::now().timestamp();
-    sqlx::query(
-        "INSERT INTO text_format (format, name, weight, filter, allowed_tags, \
-         allowed_attributes, convert_newlines, convert_urls, created, changed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) \
-         ON CONFLICT (format) DO UPDATE SET name = EXCLUDED.name, weight = EXCLUDED.weight, \
-         filter = EXCLUDED.filter, allowed_tags = EXCLUDED.allowed_tags, \
-         allowed_attributes = EXCLUDED.allowed_attributes, \
-         convert_newlines = EXCLUDED.convert_newlines, convert_urls = EXCLUDED.convert_urls, \
-         changed = EXCLUDED.changed",
-    )
-    .bind(&format.format)
-    .bind(&format.name)
-    .bind(format.weight)
-    .bind(format.filter.as_str())
-    .bind(serde_json::to_value(&format.allowed_tags)?)
-    .bind(serde_json::to_value(&format.allowed_attributes)?)
-    .bind(format.convert_newlines)
-    .bind(format.convert_urls)
-    .bind(now)
-    .execute(pool)
-    .await
-    .context("failed to save text format")?;
+    let blog = crate::tenant_scope::blog_host_tenant();
+    let sql = match blog {
+        Some(_) => {
+            "INSERT INTO blog_text_format (format, name, weight, filter, allowed_tags, \
+             allowed_attributes, convert_newlines, convert_urls, created, changed, tenant_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10) \
+             ON CONFLICT (tenant_id, format) DO UPDATE SET name = EXCLUDED.name, \
+             weight = EXCLUDED.weight, filter = EXCLUDED.filter, \
+             allowed_tags = EXCLUDED.allowed_tags, \
+             allowed_attributes = EXCLUDED.allowed_attributes, \
+             convert_newlines = EXCLUDED.convert_newlines, convert_urls = EXCLUDED.convert_urls, \
+             changed = EXCLUDED.changed"
+        }
+        None => {
+            "INSERT INTO text_format (format, name, weight, filter, allowed_tags, \
+             allowed_attributes, convert_newlines, convert_urls, created, changed) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) \
+             ON CONFLICT (format) DO UPDATE SET name = EXCLUDED.name, weight = EXCLUDED.weight, \
+             filter = EXCLUDED.filter, allowed_tags = EXCLUDED.allowed_tags, \
+             allowed_attributes = EXCLUDED.allowed_attributes, \
+             convert_newlines = EXCLUDED.convert_newlines, convert_urls = EXCLUDED.convert_urls, \
+             changed = EXCLUDED.changed"
+        }
+    };
+    let mut query = sqlx::query(sql)
+        .bind(&format.format)
+        .bind(&format.name)
+        .bind(format.weight)
+        .bind(format.filter.as_str())
+        .bind(serde_json::to_value(&format.allowed_tags)?)
+        .bind(serde_json::to_value(&format.allowed_attributes)?)
+        .bind(format.convert_newlines)
+        .bind(format.convert_urls)
+        .bind(now);
+    if let Some(blog) = blog {
+        query = query.bind(blog);
+    }
+    query
+        .execute(pool)
+        .await
+        .context("failed to save text format")?;
     Ok(())
 }
 
 /// Delete a format that is not built in; `false` when there was none to
-/// delete. Its `use <format>` grants go with it.
+/// delete. Its `use <format>` grants go with it. On a blog's own host only the
+/// blog's own format is deleted, and only that blog's roles lose the grant.
 pub async fn delete(pool: &PgPool, format: &str) -> Result<bool> {
     if BUILT_IN.contains(&format) {
         anyhow::bail!("the {format} text format is built in and cannot be deleted");
     }
+    let blog = crate::tenant_scope::blog_host_tenant();
     let mut tx = pool.begin().await?;
-    let done = sqlx::query("DELETE FROM text_format WHERE format = $1")
-        .bind(format)
-        .execute(&mut *tx)
-        .await
-        .context("failed to delete text format")?;
+    let done = match blog {
+        Some(blog) => {
+            sqlx::query("DELETE FROM blog_text_format WHERE tenant_id = $1 AND format = $2")
+                .bind(blog)
+                .bind(format)
+                .execute(&mut *tx)
+                .await
+        }
+        None => {
+            sqlx::query("DELETE FROM text_format WHERE format = $1")
+                .bind(format)
+                .execute(&mut *tx)
+                .await
+        }
+    }
+    .context("failed to delete text format")?;
     if let Some(permission) = permission_for(format) {
-        sqlx::query("DELETE FROM role_permissions WHERE permission = $1")
-            .bind(permission)
-            .execute(&mut *tx)
-            .await
-            .context("failed to revoke the deleted format's permission")?;
+        match blog {
+            Some(blog) => {
+                sqlx::query(
+                    "DELETE FROM role_permissions WHERE permission = $1 \
+                     AND role_id IN (SELECT id FROM roles WHERE tenant_id = $2)",
+                )
+                .bind(permission)
+                .bind(blog)
+                .execute(&mut *tx)
+                .await
+            }
+            None => {
+                sqlx::query("DELETE FROM role_permissions WHERE permission = $1")
+                    .bind(permission)
+                    .execute(&mut *tx)
+                    .await
+            }
+        }
+        .context("failed to revoke the deleted format's permission")?;
     }
     tx.commit().await?;
     Ok(done.rows_affected() > 0)
@@ -385,6 +575,29 @@ pub fn validate(format: &TextFormat, existing: Option<&TextFormat>) -> Vec<(&'st
     }
     if format.name.trim().is_empty() {
         problems.push(("name", "Name is required.".to_string()));
+    }
+    // On a blog's own host: never the unfiltered kind, and never a name the
+    // network holds (the database refuses both whatever writes the row).
+    if crate::tenant_scope::blog_host_tenant().is_some() {
+        if format.filter == FilterKind::None {
+            problems.push((
+                "filter",
+                "A blog's format cannot leave HTML unfiltered; that is the network's alone."
+                    .to_string(),
+            ));
+        }
+        if existing.is_none()
+            && (is_network_format(&format.format)
+                || permission_for(&format.format).is_some_and(|permission| {
+                    crate::models::role::NETWORK_ONLY_PERMISSIONS.contains(&permission.as_str())
+                        || crate::models::role::KERNEL_PERMISSIONS.contains(&permission.as_str())
+                }))
+        {
+            problems.push((
+                "format",
+                "A network format already has this machine name.".to_string(),
+            ));
+        }
     }
     if let Some(existing) = existing
         && existing.is_built_in()

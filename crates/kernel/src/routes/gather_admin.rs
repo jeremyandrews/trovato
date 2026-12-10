@@ -24,6 +24,27 @@ use super::helpers::{
     render_admin_template, render_not_found, render_server_error, require_permission,
 };
 
+/// Require `administer site` on the network host and a single site, and on a
+/// blog's own host `administer blog gathers`, which opens the blog's own
+/// gathers alone: a gather named in the path that is not the blog's own (a
+/// shared one, or another blog's) answers as a missing one.
+async fn require_gather_admin(
+    state: &AppState,
+    session: &Session,
+    query_id: Option<&str>,
+) -> Result<crate::models::User, axum::response::Response> {
+    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        return require_permission(state, session, "administer site").await;
+    };
+    let user = require_permission(state, session, "administer blog gathers").await?;
+    if let Some(id) = query_id
+        && !state.gather().owned_by(id, blog)
+    {
+        return Err(render_not_found());
+    }
+    Ok(user)
+}
+
 /// The listing, and where every form here returns.
 const BASE: &str = "/admin/gather";
 
@@ -774,7 +795,7 @@ async fn list_queries(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -853,7 +874,7 @@ async fn list_queries(
 ///
 /// GET /admin/gather/create
 async fn create_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -885,7 +906,7 @@ async fn create_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -981,7 +1002,7 @@ async fn edit_form(
     session: Session,
     Path(id): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1025,7 +1046,7 @@ async fn save_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1159,7 +1180,7 @@ async fn clone_query(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1218,7 +1239,7 @@ async fn delete_form(
     session: Session,
     Path(id): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1248,7 +1269,7 @@ async fn delete_query(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };

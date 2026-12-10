@@ -108,6 +108,13 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // tenancy part 8, `services::blog_roles`): what a blog's owner role
     // holds. Granted by no migration.
     "administer blog members",
+    // A blog's own item types, gathers and text formats (hosted tenancy part 9):
+    // what a blog's owner role holds to define and edit the blog's own, never
+    // a network definition, which stays `administer site`. Granted by no
+    // migration but the blog owner seeding.
+    "administer blog item types",
+    "administer blog gathers",
+    "administer blog text formats",
     // Content moderation (B158, `content::moderation`): one permission per
     // transition of the Editorial workflow, named as Drupal names them, and
     // the latest (draft) revision of an item ahead of its published one, with
@@ -271,6 +278,18 @@ pub fn is_network_only(permission: &str) -> bool {
         || (permission.starts_with("use ")
             && !permission.starts_with("use editorial transition ")
             && !BLOG_USABLE_FORMAT_PERMISSIONS.contains(&permission))
+}
+
+/// Whether `permission` is `use <format>` for a text format `blog` owns, the
+/// one `use ...` permission outside the network's list a blog role may hold.
+pub fn is_blog_format_permission(blog: Uuid, permission: &str) -> bool {
+    // A format named like a network permission (`ai`, `stages`) never makes
+    // that permission the blog's to hold.
+    !NETWORK_ONLY_PERMISSIONS.contains(&permission)
+        && !KERNEL_PERMISSIONS.contains(&permission)
+        && permission
+            .strip_prefix("use ")
+            .is_some_and(|format| crate::content::text_format::blog_owns(blog, format))
 }
 
 /// A user's assignments on one blog: the names of the roles assigned there
@@ -691,7 +710,7 @@ impl Role {
         for (role, permission) in rows {
             roles.insert(role);
             if let Some(permission) = permission
-                && !is_network_only(&permission)
+                && (!is_network_only(&permission) || is_blog_format_permission(tenant, &permission))
             {
                 permissions.insert(permission);
             }

@@ -1068,15 +1068,19 @@ impl SearchService {
     }
 
     /// Reindex all items of a specific type, as [`Self::reindex_item`] does one.
+    /// On a blog host only that blog's items: another blog may own a type of
+    /// the same name.
     pub async fn reindex_bundle(&self, bundle: &str) -> Result<u64> {
         let result = sqlx::query(
             r#"
             UPDATE item
             SET search_vector = item_search_vector(id, type, title, fields)
             WHERE type = $1
+              AND ($2::uuid IS NULL OR tenant_id = $2)
             "#,
         )
         .bind(bundle)
+        .bind(crate::tenant_scope::blog_host_tenant())
         .execute(&self.pool)
         .await
         .context("failed to reindex bundle")?;
