@@ -175,11 +175,28 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "blog_text_format",
 ];
 
+/// Plugin owned tables that hold one blog's content and name it in
+/// `tenant_id` (hosted tenancy part 10): each row is about an item and takes
+/// the item's blog, stored by a trigger whatever writes it. The kernel reads
+/// them by item, which is already the blog's; a plugin's own SQL names no
+/// blog, so on a blog host it is refused, as over [`PER_BLOG_TABLES`], until
+/// the host scopes plugin storage itself. (`redirect`, the other plugin table
+/// that holds blog content, is in [`PER_BLOG_TABLES`] since part 3.)
+pub const PLUGIN_BLOG_TABLES: &[&str] = &[
+    "book_page",
+    "item_translation",
+    "editing_lock",
+    "doc_ingest_status",
+];
+
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a
-/// per blog table ([`PER_BLOG_TABLES`]) or one whose rows name their blog
-/// ([`BLOG_TAGGED_TABLES`]).
+/// per blog table ([`PER_BLOG_TABLES`]), one whose rows name their blog
+/// ([`BLOG_TAGGED_TABLES`]) or a plugin's blog content table
+/// ([`PLUGIN_BLOG_TABLES`]).
 pub fn is_refused_on_blog_host(table: &str) -> bool {
-    is_per_blog_table(table) || BLOG_TAGGED_TABLES.contains(&table)
+    is_per_blog_table(table)
+        || BLOG_TAGGED_TABLES.contains(&table)
+        || PLUGIN_BLOG_TABLES.contains(&table)
 }
 
 /// Network tables that record every blog's activity but carry no

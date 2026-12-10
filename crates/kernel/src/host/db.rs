@@ -1962,6 +1962,28 @@ mod tests {
         }
     }
 
+    /// A plugin's blog content table (hosted tenancy part 10) names its blog
+    /// in `tenant_id`, which plugin SQL never filters on: refused on a blog
+    /// host like the kernel's per blog tables, and unchanged elsewhere.
+    #[tokio::test]
+    async fn a_plugin_blog_content_table_is_refused_on_a_blog_host() {
+        for table in crate::tenant_scope::PLUGIN_BLOG_TABLES {
+            let policy = DbPolicy::from_parts("probe", [(*table).to_string()], true);
+            let q = format!(r#"{{"table":"{table}","columns":["tenant_id"]}}"#);
+            let sql = format!("SELECT * FROM {table} WHERE tenant_id IS NOT NULL");
+            let (structured, raw) = crate::tenant_scope::scope(on_blog(), async {
+                (
+                    do_select(&policy, &lazy_pool(), &q).await.unwrap_err(),
+                    refuse_raw_per_blog_on_blog_host(&sql),
+                )
+            })
+            .await;
+            assert_eq!(structured, host_errors::ERR_TABLE_NOT_DECLARED, "{table}");
+            assert_eq!(raw, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
+            assert_eq!(refuse_raw_per_blog_on_blog_host(&sql), Ok(()), "{table}");
+        }
+    }
+
     #[tokio::test]
     async fn plugin_sql_is_unchanged_off_a_blog_host() {
         // No scope (default mode, cron, CLI) and the network host pass.

@@ -8743,6 +8743,20 @@ async fn get_on(app: &TestApp, host: &str, path: &str) -> (StatusCode, String) {
     (status, text_of(response).await)
 }
 
+/// A response body without its `request_id`, which every response has its
+/// own of.
+fn without_request_id(body: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("request_id");
+            }
+            value.to_string()
+        }
+        Err(_) => body.to_string(),
+    }
+}
+
 /// What a blog serves of the two fixture plugins: whether the plugin's route
 /// answers, and whether its form alteration shows on the sign in form. On a
 /// blog that does not run them the route must answer exactly what a path
@@ -8754,8 +8768,8 @@ async fn plugins_on(app: &TestApp, host: &str) -> (bool, bool) {
     } else {
         let absent = get_on(app, host, "/tpa/bg4m-never-routed").await;
         assert_eq!(
-            (status, body),
-            absent,
+            (status, without_request_id(&body)),
+            (absent.0, without_request_id(&absent.1)),
             "a plugin the blog does not run answered other than an absent route on {host}"
         );
         false
@@ -9241,5 +9255,54 @@ fn plugins_off_a_blog_host_behave_as_before() {
         }
         let (status, _) = get_on(app, NETWORK_HOST, PLUGIN_ROUTE).await;
         assert_eq!(status, StatusCode::OK, "the network host serves the route");
+    });
+}
+
+/// A plugin's blog content row is stored on its item's blog, whatever writes
+/// it and without naming a blog: a translation written by plain SQL for B's
+/// item is B's, and one for A's item is A's.
+#[test]
+fn a_plugin_blog_content_row_is_stored_on_its_items_blog() {
+    run_test(async {
+        let app = host_app();
+        ensure_item_type(app).await;
+        common::ensure_plugin_tables(app, "trovato_content_translation");
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4m-ta", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4m-tb", admin).await;
+        let item_a = item_on(app, tenant_a, "bg4m translated a", admin, json!({}))
+            .await
+            .expect("A's item");
+        let item_b = item_on(app, tenant_b, "bg4m translated b", admin, json!({}))
+            .await
+            .expect("B's item");
+        {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = ANY($1)")
+                    .bind([item_a, item_b])
+                    .execute(&db)
+                    .await;
+            });
+        }
+        for item in [item_a, item_b] {
+            sqlx::query(
+                "INSERT INTO item_translation (item_id, language, title) VALUES ($1, 'it', 'Tradotto')",
+            )
+            .bind(item)
+            .execute(&app.db)
+            .await
+            .expect("store a translation");
+        }
+        let stored = |item: Uuid| async move {
+            stored_tenant(
+                app,
+                "SELECT tenant_id FROM item_translation WHERE item_id = $1",
+                item,
+            )
+            .await
+        };
+        assert_eq!(stored(item_a).await, Some(tenant_a), "A's translation");
+        assert_eq!(stored(item_b).await, Some(tenant_b), "B's translation");
     });
 }
