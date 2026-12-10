@@ -386,20 +386,21 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
         .map_or(0, |w| w.len() as i64);
 
     // A newer upload may have landed while the conversion ran.
-    match current_file(&item_id, &source)? {
-        Some((_, Some(held))) if held == file_id => {}
+    // Read again, so the write carries what the item holds now.
+    let item = match current_file(&item_id, &source)? {
+        Some((item, Some(held))) if held == file_id => item,
         _ => return skipped("superseded"),
-    }
+    };
 
     let already = item.get_text_value(&target);
     let same = already
         .as_ref()
         .is_some_and(|t| t.value == markdown && t.format == "markdown");
     if !same {
-        let saved = host::save_item(&json!({
-            "id": item_id,
-            "fields": { target.as_str(): { "value": markdown, "format": "markdown" } },
-        }));
+        // `save-item` replaces the field map, so send every field the item has.
+        let mut fields = serde_json::to_value(&item.fields).unwrap_or_else(|_| json!({}));
+        fields[target.as_str()] = json!({ "value": markdown, "format": "markdown" });
+        let saved = host::save_item(&json!({ "id": item_id, "fields": fields }));
         match saved {
             Ok(_) => {}
             Err(code) if code == trovato_sdk::host_errors::ERR_ITEM_INVALID_FIELDS => {
@@ -419,7 +420,7 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
 /// The item id a form's action names (`/admin/content/<uuid>/edit`).
 fn item_id_in(action: &str) -> Option<String> {
     action
-        .split(|c: char| c == '/' || c == '?' || c == '#')
+        .split(['/', '?', '#'])
         .find_map(|part| Uuid::parse_str(part).ok())
         .map(|id| id.to_string())
 }
