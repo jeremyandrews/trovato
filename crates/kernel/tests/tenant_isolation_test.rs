@@ -8444,7 +8444,6 @@ fn a_reindex_of_a_blog_type_leaves_another_blogs_same_name_items_alone() {
     });
 }
 
-
 /// `/` on `host`, anonymously: its status and page.
 async fn front_page_on(app: &TestApp, host: &str) -> (StatusCode, String) {
     send(app, host, "", Method::GET, "/", None).await
