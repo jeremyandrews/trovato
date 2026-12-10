@@ -24,6 +24,47 @@ use super::helpers::{
     render_not_found, render_server_error, require_permission,
 };
 
+/// Require `administer site`, and refuse every blog's host as a missing page:
+/// what is keyed by a type's machine name alone (the search field
+/// configuration and the reindex of a type's items) is the network's, and a
+/// blog's own type of the same name would share it.
+async fn require_network_type_admin(
+    state: &AppState,
+    session: &Session,
+) -> Result<crate::models::User, axum::response::Response> {
+    if crate::tenant_scope::blog_host_tenant().is_some() {
+        return Err(render_not_found());
+    }
+    require_permission(state, session, "administer site").await
+}
+
+/// Require the permission that administers item types here: `administer site`
+/// on the network host and a single site, and on a blog's own host
+/// `administer blog item types`, which opens that blog's own types only. A
+/// type named in the path that is not the blog's own (a network type, or
+/// another blog's) answers as a missing one.
+async fn require_type_admin(
+    state: &AppState,
+    session: &Session,
+    type_name: Option<&str>,
+) -> Result<crate::models::User, axum::response::Response> {
+    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        return require_permission(state, session, "administer site").await;
+    };
+    let user = require_permission(state, session, "administer blog item types").await?;
+    if let Some(name) = type_name {
+        let own = crate::models::ItemType::find_own(state.db(), blog, name)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !own {
+            return Err(render_not_found());
+        }
+    }
+    Ok(user)
+}
+
 // =============================================================================
 // Form data
 // =============================================================================
@@ -476,7 +517,7 @@ fn content_type_form(
 ///
 /// GET /admin/structure/types
 async fn list_content_types(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
+    if let Err(redirect) = require_type_admin(&state, &session, None).await {
         return redirect;
     }
 
@@ -536,7 +577,7 @@ async fn render_content_type_form(
 ///
 /// GET /admin/structure/types/add
 async fn add_content_type_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -552,7 +593,7 @@ async fn add_content_type_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -655,7 +696,7 @@ async fn edit_content_type_form(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -717,7 +758,7 @@ async fn edit_content_type_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -953,7 +994,7 @@ async fn manage_fields(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1000,7 +1041,7 @@ async fn add_field(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1537,7 +1578,7 @@ async fn edit_field_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1554,7 +1595,7 @@ async fn edit_field_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1763,7 +1804,7 @@ async fn delete_field_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1809,7 +1850,7 @@ async fn delete_field_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2036,7 +2077,7 @@ async fn manage_search_config(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2168,7 +2209,7 @@ async fn save_search_switches(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -2250,7 +2291,7 @@ async fn add_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2325,7 +2366,7 @@ async fn remove_search_config_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2371,7 +2412,7 @@ async fn remove_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2426,7 +2467,7 @@ async fn reindex_content_type(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };

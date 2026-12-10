@@ -171,6 +171,8 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "group_relationship",
     "group_stats",
     "group_membership_role",
+    "blog_item_type",
+    "blog_text_format",
 ];
 
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a

@@ -624,7 +624,7 @@ See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
 | `tap_form_alter` | the form as JSON | the form as JSON | Change a form before it is rendered |
 | `tap_form_validate` | `{form_id, values}` | `{}` or `{"errors": [...]}` | Refuse a submission, on a field or the whole form |
 | `tap_form_submit` | `{form_id, values, item_id}` | ignored | Notification after a successful save, once |
-| `tap_form_ajax` | `{trigger, form_id, values}` | `{"commands": [...]}` or `{}` | Answer an AJAX trigger the kernel does not handle itself |
+| `tap_form_ajax` | `{trigger, form_id, item_id, values}` (`item_id` is the item an item form edits, which the user may edit, else `null`) | `{"commands": [...]}` or `{}` | Answer an AJAX trigger the kernel does not handle itself |
 
 Every content and profile form goes through these taps: `item_add_{type}` and
 `item_edit_{type}` (both on `/item/...` and on `/admin/content/...`), and
@@ -1287,6 +1287,14 @@ host::delete_item(&id)?;
 
 // Load what the user may view, in full, on the request's stage.
 let pages = host::query_items(&json!({ "type": "page", "limit": 20 }))?;
+
+// Search the site as the acting user, with the access rules of `/search`.
+// `item_ids` restricts to your own grouping (at most 10,000, else
+// ERR_ITEM_SEARCH_IDS_TOO_MANY); `limit` is at most 50; `excerpt` is HTML.
+let hits = host::search_items(&json!({
+    "query": "memcache", "types": ["blog"], "item_ids": group_item_ids,
+    "sort": "newest", "offset": 0, "limit": 10
+}))?;                                                            // hits.items, hits.total
 
 // Translations: read many items' at once, write one language at a time.
 let translations = host::list_translations(&[&id_a, &id_b])?;   // ≤ 100 ids

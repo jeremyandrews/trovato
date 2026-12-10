@@ -158,7 +158,9 @@ pub async fn group_type_items<'e, E: PgExecutor<'e>>(
 /// Queue every item of `item_type` that the index holds or may hold: those
 /// published on the live stage, and those with a page in the ledger. For a
 /// change to the type's search switches or field weights, which can change
-/// every one of its pages, or take them all out. One statement.
+/// every one of its pages, or take them all out. On a blog host only that
+/// blog's items are queued: another blog may own a type of the same name.
+/// One statement.
 pub async fn enqueue_type<'e, E: PgExecutor<'e>>(
     executor: E,
     item_type: &str,
@@ -168,6 +170,7 @@ pub async fn enqueue_type<'e, E: PgExecutor<'e>>(
         "INSERT INTO search_index_queue (item_id, language, op, reason) \
          SELECT i.id, i.language, 1, $3 FROM item i \
          WHERE i.type = $1 \
+           AND ($4::uuid IS NULL OR i.tenant_id = $4) \
            AND ((i.status = 1 AND i.stage_id = $2) \
                 OR EXISTS (SELECT 1 FROM search_page p WHERE p.item_id = i.id)) \
          ON CONFLICT (item_id) DO UPDATE SET \
@@ -177,6 +180,7 @@ pub async fn enqueue_type<'e, E: PgExecutor<'e>>(
     .bind(item_type)
     .bind(LIVE_STAGE_ID)
     .bind(reason)
+    .bind(crate::tenant_scope::blog_host_tenant())
     .execute(executor)
     .await
     .context("queue a content type for the search index")?;

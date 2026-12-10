@@ -346,6 +346,7 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
         current_item_id: render.current_item.map(|item| item.id),
         current_item_fields: render.current_item.map(|item| item.fields.clone()),
         viewer: Some(viewer),
+        page_at: None,
     };
     if let Err(denied) = crate::gather::authorize_gather(render.viewer, &query) {
         tracing::debug!(tile = %tile.machine_name, query_id, error = %denied, "gather tile not shown to this viewer");
