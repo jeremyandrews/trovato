@@ -492,6 +492,9 @@ pub struct RuntimeConfig {
     /// higher ones. An upload is held in memory, so concurrent uploads times
     /// this must fit in it.
     pub upload_max_file_size: u64,
+    /// The shared page cache (B313): `PAGE_CACHE_TTL`, off at 0. See
+    /// `crate::cache::page`.
+    pub page_cache: crate::cache::page::PageCacheConfig,
 
     /// Process-level overrides of the timer throttles (B278):
     /// `TIMER_MAX_CONCURRENT`, `TIMER_MAX_PER_PLUGIN`, `TIMER_MIN_REPEAT_SECS`
@@ -1215,6 +1218,7 @@ impl Config {
                 .context("CRON_INTERVAL_SECS must be a valid non-negative integer")?,
             edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
             upload_max_file_size: upload_ceiling_from(get)?,
+            page_cache: crate::cache::page::PageCacheConfig::from_lookup(get)?,
             timer_overrides: crate::timer::TimerOverrides::from_lookup(get)?,
             serve_unmanaged_files,
         };

@@ -1418,6 +1418,12 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             state.clone(),
             trovato_kernel::middleware::negotiate_language,
         ))
+        // The shared page cache (B313): directly outside language negotiation,
+        // inside maintenance mode, so a hit has passed every gate above.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trovato_kernel::middleware::page_cache_lookup,
+        ))
         // Maintenance mode: a 503 for everyone but a holder of the bypass
         // permission. After the installation check, inside the session layer.
         .layer(axum::middleware::from_fn_with_state(

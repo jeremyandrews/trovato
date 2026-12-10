@@ -181,8 +181,15 @@ impl FrontPageConfig {
                 [127, 0, 0, 1],
                 0,
             ))));
-        let response = app.as_ref().clone().oneshot(request).await;
-        Some(response.unwrap_or_else(|err| match err {}).status())
+        // On a task of its own, so the nested application runs on a fresh stack
+        // rather than on top of the admin request that asked.
+        let router = app.as_ref().clone();
+        tokio::spawn(async move {
+            let response = router.oneshot(request).await;
+            response.unwrap_or_else(|err| match err {}).status()
+        })
+        .await
+        .ok()
     }
 }
 

@@ -526,6 +526,11 @@ impl TestApp {
                 state.clone(),
                 trovato_kernel::middleware::negotiate_language,
             ))
+            // The page cache lookup, as in `main.rs`.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                trovato_kernel::middleware::page_cache_lookup,
+            ))
             // Maintenance mode, outside language negotiation as in `main.rs`.
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),

@@ -105,7 +105,7 @@ reason: a page large enough to hit this cap may have already lost its own
 
 | Write | Tags purged |
 |---|---|
-| Item create, update, delete, revision delete, translation write | `item:<uuid>`, `items` |
+| Item create, update, delete, revision delete, translation write | `item:<uuid>`, `items`; an update, a delete and a translation write also `site`, because a menu label mirrors its target's title (so while the page cache is on, such an edit evicts every stored page) |
 | Comment create, update, delete | `item:<the commented item's uuid>`, `items` |
 | Tile create, update, delete | `site` |
 | Menu link write, URL alias write, config import of either | `site` |
@@ -221,10 +221,71 @@ request. A response whose body is not `{"success": true, ...}` (including a
 5. **Enable `trovato_cdn_purge_cloudflare`** and set its `zone_id` and
    `api_token` variables.
 
+## Page cache (B313)
+
+A site with no CDN, or a CDN miss, still renders every anonymous page from
+scratch. The page cache stores the HTML of a page this document already calls
+shareable (see "Which responses are public", above) in the Redis every server
+shares, and serves it to the next anonymous visitor of the same URL without a
+database query, a plugin call or a template render.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `PAGE_CACHE_TTL` | `0` | Seconds a stored page lives; `0` turns the page cache off; at most `86400`. |
+
+A value that does not parse, or is over `86400`, refuses to start, naming the
+variable. The page cache is independent of `EDGE_CACHE_S_MAXAGE`: use either,
+both or neither. A hit carries the same `Cache-Control` and tag header a miss
+carries, and `X-Trovato-Page-Cache: hit` (a page rendered and offered to the cache by this request: `miss`; a store that a concurrent write, a Redis error or the size limits refused still answers `miss`).
+
+**What is cached.** Exactly the responses the CDN rule above marks public: an
+anonymous (no session cookie, no `Authorization`) `GET` or `HEAD` answering
+200 with `text/html`, no `Set-Cookie`, no `Cache-Control` set by the route, in
+a language the URL fixed. That is one rule in one place (`middleware/edge_cache.rs`).
+**What never is:** anything for a signed-in or token-bearing visitor, a form
+page (it sets a cookie), a feed or API response, an error, a page of a
+multilingual site reached without a language prefix, a request with no `Host`
+header, a request whose path is over 2048 bytes or query over 1024 bytes, and
+a response whose size is unknown or over 1 MiB. A request with a session
+cookie is never served the stored copy, whatever is stored for its URL. A hit
+still passes the rate limit, the installation check and maintenance mode.
+
+**The key.** The SHA 256 of the tenant, the scheme (as the trusted proxy gate
+resolves it, so `X-Forwarded-Proto` counts only from `TRUSTED_PROXIES`), the
+lowercased host, the path and the raw query string. Two hosts, `http` and
+`https`, and two query strings are four entries.
+
+**Invalidation.** Not by tag sets: one Redis hash maps each tag to a version,
+and an entry remembers the version of every tag it was built from. A write
+that records tags (the table in "What a write purges") adds one to each; every
+page carrying that tag is a miss at its next request, however many there are.
+`trovato cache clear` and the admin "Clear all caches" add one to `site`,
+which every page carries. A render that began before a write and ended after
+its purge is not stored.
+
+**Staleness bound.** A write's tags are applied by the purge drain, once a
+second on every server that took the write, so a stored page may be served for
+up to about one second after the write that changed it (the drain runs once a second, and a drain still busy with a slow purge plugin or a retry after a Redis error delays the next), and never longer than
+`PAGE_CACHE_TTL` for anything below.
+
+**Not recorded.** A page built from data no write records, for instance a tile
+that shows the time or a plugin that picks at random, stays as it was
+stored until `PAGE_CACHE_TTL` ends. The same goes for the writes this
+document lists as not purging (a user's display name, a plugin variable).
+
+**Redis memory.** Entries are JSON of up to about 1 MiB each, each living
+`PAGE_CACHE_TTL` seconds. Sessions share the same Redis: size `maxmemory` for
+both, and watch eviction before turning this on for a large site. Every distinct
+query string and `Host` an anonymous visitor sends is its own entry until it
+expires, so a hostile client can fill the cache; keep `PAGE_CACHE_TTL` short on
+an exposed site, and run Redis with `maxmemory-policy noeviction` or one that
+spares the `page:v1:tags` and `page:v1:purges` keys. Losing the version hash is safe: it holds an epoch each entry remembers, so every stored page then misses. The version hash holds one field for each distinct item changed since it was created (tens of bytes each) and never shrinks; the purge counter is one number. Neither expires. The hash is only written while `PAGE_CACHE_TTL` is set. This setting changes no
+Redis configuration.
+
 ## Out of scope
 
-No internal page cache (no in-process or Redis-held rendered page), no
-`ETag`/`304` handling, no `stale-while-revalidate`. Purge by path or URL
+No in-process page cache, no
+`ETag`/`304` handling, no `stale-while-revalidate`. The page cache above has no request coalescing, compression or per route time to live. Purge by path or URL
 pattern, and a `trovato cache purge` command, are not provided; the tag
 vocabulary above is the whole purge surface. A multilingual site's
 unprefixed pages stay uncacheable; turning off `Accept-Language`
