@@ -36,6 +36,20 @@ fn app() -> &'static TestApp {
     })
 }
 
+/// A second app, for the one test that disables the plugin: the tests of this
+/// file run in parallel, and flipping the plugin on the shared app would take its
+/// tools away from the others mid call.
+static ISOLATED: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+fn isolated_app() -> &'static TestApp {
+    ISOLATED.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || handle.block_on(build_app()))
+            .join()
+            .expect("isolated plugin tools app init thread panicked")
+    })
+}
+
 async fn build_app() -> TestApp {
     trovato_test_utils::env::load_dotenv();
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -346,7 +360,7 @@ fn a_plugin_tool_obeys_its_permission_and_its_input_schema() {
 #[test]
 fn disabling_a_plugin_removes_its_tools_without_a_restart() {
     common::run_test(async {
-        let app = app();
+        let app = isolated_app();
         let (user, _) = writer(app, "pt_live").await;
         let (_, raw) = token(app, user).await;
         let names = |body: &Value| -> Vec<String> {

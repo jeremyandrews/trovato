@@ -22,7 +22,7 @@
 //! # What this module does
 //!
 //! At startup [`build_plugin_api_router`] walks the menu registry and registers
-//! an axum route for every entry with `handler_type = "api"` and a non-empty
+//! an axum route for every entry with `handler_type = "route"` and a non-empty
 //! `callback`. A matching request is authorized against the entry's
 //! `permission`, then dispatched to the **owning plugin's** `tap_page` with a
 //! live services handle and the authenticated user, so the tap can write.
@@ -155,7 +155,7 @@ const PLUGIN_RESPONSE_HEADERS: [&str; 10] = [
 
 /// Menu entries that name a callback the kernel will never dispatch to.
 ///
-/// A `callback` is only ever called when `handler_type` is `"api"`
+/// A `callback` is only ever called when `handler_type` is `"route"`
 /// ([`build_plugin_api_router`]). A page-style entry with a callback is therefore
 /// a declaration with no consumer: the path 404s, and the plugin's handler
 /// function becomes dead code — usually wearing an `#[allow(dead_code)]` comment
@@ -189,7 +189,7 @@ pub fn warn_unreachable_callbacks(menus: &[MenuDefinition]) {
     }
 }
 
-/// Build a router serving every `handler_type = "api"` menu entry.
+/// Build a router serving every plugin page route (`handler_type = "route"`).
 ///
 /// Called once at startup, after `tap_menu` has populated the registry — the
 /// same shape [`crate::routes::gather_routes::build_gather_route_router`] uses
@@ -1881,13 +1881,13 @@ mod tests {
         // reach axum's route table (it panics on a conflict, and a plugin must
         // not be able to take the process down).
         let menus = vec![
-            menu("/ok", "POST", "handler", "api"),
-            menu("/ok", "POST", "handler", "api"), // duplicate
+            menu("/ok", "POST", "handler", "route"),
+            menu("/ok", "POST", "handler", "route"), // duplicate
             menu("/page", "GET", "handler", "page"), // not an api entry
-            menu("/nocallback", "POST", "", "api"),
-            menu("relative", "POST", "handler", "api"),
-            menu("/patch", "PATCH", "handler", "api"), // unsupported method
-            menu("/ok", "GET", "handler", "api"),      // same path, other method
+            menu("/nocallback", "POST", "", "route"),
+            menu("relative", "POST", "handler", "route"),
+            menu("/patch", "PATCH", "handler", "route"), // unsupported method
+            menu("/ok", "GET", "handler", "route"),      // same path, other method
         ];
         let _router = build_plugin_api_router(&menus, 1024);
     }
@@ -1921,7 +1921,7 @@ mod tests {
                 weight: 0,
                 visible: true,
                 method: "GET".to_string(),
-                handler_type: "api".to_string(),
+                handler_type: "route".to_string(),
                 local_task: false,
                 request_headers: Vec::new(),
             },
