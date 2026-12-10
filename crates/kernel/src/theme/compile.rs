@@ -294,6 +294,9 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
         "color-mix(in oklab, var(--warn) 10%, var(--surface))",
     ),
     ("--message-warn-border", "var(--warn)"),
+    // Not a colour: a hovered primary button would fade over the page,
+    // taking its label under 4.5:1; its lift and glow still mark the hover.
+    ("--button-hover-opacity", "1"),
 ];
 
 /// What a palette sheet is compiled from besides the settings: the palette
@@ -555,8 +558,9 @@ mod tests {
     };
     use super::*;
     use crate::theme::accent::tests::hue_wheel;
-    use crate::theme::colour::Oklab;
+    use crate::theme::colour::{Oklab, linear_from_srgb, srgb_from_linear};
     use crate::theme::palette::tests::{fixtures, repository_palettes};
+    use crate::theme::palette::{BUTTON_SECONDARY, BUTTON_SECONDARY_HOVER, STATE_FILL};
     use proptest::prelude::*;
     use serde_json::{Value, json};
     use std::collections::HashMap;
@@ -760,12 +764,7 @@ mod tests {
                 let (a, b) = mix.split_once(", ").unwrap();
                 let (a, share) = a.rsplit_once(' ').unwrap();
                 let p = share.strip_suffix('%').unwrap().parse::<f64>().unwrap() / 100.0;
-                let (a, b) = (eval(props, a, depth + 1), eval(props, b, depth + 1));
-                return Oklab {
-                    l: a.l * p + b.l * (1.0 - p),
-                    a: a.a * p + b.a * (1.0 - p),
-                    b: a.b * p + b.b * (1.0 - p),
-                };
+                return eval(props, a, depth + 1).mix(eval(props, b, depth + 1), p);
             }
             Oklch::parse(value)
                 .unwrap_or_else(|| panic!("{value} is not a colour"))
@@ -777,11 +776,7 @@ mod tests {
     /// WCAG contrast of two properties as `props` computes them, clipped to
     /// sRGB as a display shows them.
     fn contrast_of(props: &HashMap<String, String>, fg: &str, bg: &str) -> f64 {
-        let rgb = |name: &str| {
-            colour(props, &format!("var({name})"))
-                .to_linear()
-                .map(|c| c.clamp(0.0, 1.0))
-        };
+        let rgb = |name: &str| colour(props, &format!("var({name})")).to_display();
         contrast(rgb(fg), rgb(bg))
     }
 
@@ -850,6 +845,7 @@ mod tests {
                     "--layout-gap",
                     "--sidebar-width",
                     "--space-scale",
+                    "--button-hover-opacity",
                 ]
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
@@ -967,11 +963,11 @@ mod tests {
             );
         }
         let colour = Oklch {
-            l: 0.47312,
+            l: 0.4731,
             c: 0.1,
             h: 235.0,
         };
-        assert_eq!(colour.css(), "oklch(0.47312 0.1 235)");
+        assert_eq!(colour.css(), "oklch(0.4731 0.1 235)");
         assert_eq!(Oklch::parse(&colour.css()), Some(colour));
     }
 
@@ -1000,6 +996,49 @@ mod tests {
                     cases.push((settings, Some(palette)));
                 }
             }
+        }
+        // The longest any palette writes: every token at the places
+        // `Oklch::parse` keeps, and the adjusted accent at full precision.
+        let long = Oklch {
+            l: 0.1234,
+            c: 0.1234,
+            h: 123.1234,
+        };
+        let longest = Tokens {
+            page: long,
+            surface: long,
+            surface_quote: long,
+            surface_code: long,
+            surface_header: long,
+            text: long,
+            text_muted: long,
+            text_faint: long,
+            border: long,
+            accent: long,
+            ok: long,
+            warn: long,
+            error: long,
+            diff_add: long,
+            diff_del: long,
+        };
+        let unrounded = Oklch {
+            l: 1.0 / 7.0,
+            c: 1.0 / 7.0,
+            h: 1000.0 / 7.0,
+        };
+        for scheme in Scheme::ALL {
+            let base = &repository_palettes()[0];
+            let settings = ThemeSettings {
+                scheme: *scheme,
+                palette: Some(base.id.clone()),
+                ..ThemeSettings::kernel_defaults()
+            };
+            let mut palette = sheet_palette(base, &settings);
+            palette.palette.light = longest.clone();
+            palette.palette.dark = longest.clone();
+            palette.accent.light.accent = unrounded;
+            palette.accent.dark.accent = unrounded;
+            cases.push((settings, Some(palette)));
         }
         let mut slowest = std::time::Duration::ZERO;
         let mut largest = 0;
@@ -1200,7 +1239,69 @@ mod tests {
                             mode.as_str()
                         );
                     }
+                    // A hovered primary button, drawn at its opacity over
+                    // the page or a card.
+                    let alpha: f64 = props["--button-hover-opacity"].parse().unwrap();
+                    for backdrop in ["--gray-50", "--surface"] {
+                        let behind = colour(&props, &format!("var({backdrop})")).to_display();
+                        let over = |name: &str| -> [f64; 3] {
+                            let drawn = colour(&props, &format!("var({name})")).to_display();
+                            std::array::from_fn(|i| {
+                                linear_from_srgb(
+                                    alpha * srgb_from_linear(drawn[i])
+                                        + (1.0 - alpha) * srgb_from_linear(behind[i]),
+                                )
+                            })
+                        };
+                        let ratio = contrast(over("--on-primary"), over("--gradient-primary"));
+                        assert!(
+                            ratio >= 4.5,
+                            "--on-primary on a hovered --gradient-primary over {backdrop} is \
+                             {ratio:.2}:1 ({} {} {accent:?})",
+                            palette.id,
+                            mode.as_str()
+                        );
+                    }
                 }
+            }
+        }
+    }
+
+    /// The fills the palette check holds to their contrast
+    /// (`Tokens::check`) are the fills the sheet draws.
+    #[test]
+    fn the_palette_check_mixes_the_fills_the_sheet_draws() {
+        for palette in fixtures() {
+            let css = palette_sheet(&palette, Scheme::Device, None);
+            for mode in Mode::ALL {
+                let props = resolve(&css, Some(mode.as_str()), mode);
+                let t = palette.tokens(mode);
+                let surface = t.surface.to_oklab();
+                let fills = [
+                    ("--message-error-bg", t.error, STATE_FILL),
+                    ("--notice-error-bg", t.error, STATE_FILL),
+                    ("--message-ok-bg", t.ok, STATE_FILL),
+                    ("--notice-ok-bg", t.ok, STATE_FILL),
+                    ("--message-warn-bg", t.warn, STATE_FILL),
+                    ("--notice-warn-bg", t.warn, STATE_FILL),
+                    ("--button-secondary", t.text, BUTTON_SECONDARY),
+                    ("--button-secondary-hover", t.text, BUTTON_SECONDARY_HOVER),
+                ];
+                for (name, ink, share) in fills {
+                    let drawn = colour(&props, &format!("var({name})"));
+                    let checked = ink.to_oklab().mix(surface, share);
+                    assert!(
+                        (drawn.l - checked.l).abs() < 1e-12
+                            && (drawn.a - checked.a).abs() < 1e-12
+                            && (drawn.b - checked.b).abs() < 1e-12,
+                        "{name} in {}",
+                        mode.as_str()
+                    );
+                }
+                assert_eq!(
+                    props["--gradient-hero"],
+                    "linear-gradient(var(--surface-header), var(--surface-header))"
+                );
             }
         }
     }

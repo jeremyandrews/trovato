@@ -19,7 +19,16 @@
 use serde::{Deserialize, Serialize};
 
 use super::accent;
-use super::colour::{Oklch, Vision, apca_lc, contrast, distance, luminance};
+use super::colour::{Oklab, Oklch, Vision, apca_lc, contrast, distance, luminance};
+
+/// The share of a state colour in its message and notice fills, mixed into
+/// the surface.
+pub const STATE_FILL: f64 = 0.10;
+/// The share of body text in a secondary button's fill, mixed into the
+/// surface, at rest and hovered.
+pub const BUTTON_SECONDARY: f64 = 0.08;
+/// See [`BUTTON_SECONDARY`].
+pub const BUTTON_SECONDARY_HOVER: f64 = 0.14;
 
 /// A colour scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +172,7 @@ impl Tokens {
         }
         let body = 7.0;
         let secondary = 4.5;
-        let pairs = [
+        let mut pairs = vec![
             ("text", self.text, "page", self.page, body, "body text"),
             (
                 "text",
@@ -221,16 +230,96 @@ impl Tokens {
                 secondary,
                 "faint text",
             ),
-        ];
+        ]
+        .into_iter()
+        .map(|(fg, f, bg, b, least, role)| (fg, f.to_oklab(), bg, b.to_oklab(), least, role))
+        .collect::<Vec<_>>();
+        // The rest are held for typical vision, as the compiled sheet's pair
+        // test holds them; the simulations above are for body text.
+        let every_vision = pairs.len();
+        // The hero lens: body and muted text on the header surface.
+        for (name, colour) in [("text", self.text), ("text-muted", self.text_muted)] {
+            pairs.push((
+                name,
+                colour.to_oklab(),
+                "surface-header",
+                self.surface_header.to_oklab(),
+                secondary,
+                "the hero's text",
+            ));
+        }
+        // What `base.css` draws in a state colour (compile.rs,
+        // `COMPONENT_ALIASES`): the colour as text on the page and on cards,
+        // and on its message fill, and body text on its notice fill, both
+        // fills the colour mixed into the surface at 10%.
+        let surface = self.surface.to_oklab();
+        for (name, state, fill) in [
+            ("ok", self.ok, "ok fill"),
+            ("warn", self.warn, "warn fill"),
+            ("error", self.error, "error fill"),
+        ] {
+            let state = state.to_oklab();
+            let fill_colour = state.mix(surface, STATE_FILL);
+            pairs.extend([
+                (
+                    name,
+                    state,
+                    "page",
+                    self.page.to_oklab(),
+                    secondary,
+                    "state text",
+                ),
+                (name, state, "surface", surface, secondary, "state text"),
+                (
+                    name,
+                    state,
+                    fill,
+                    fill_colour,
+                    secondary,
+                    "a message's text",
+                ),
+                (
+                    "text",
+                    self.text.to_oklab(),
+                    fill,
+                    fill_colour,
+                    secondary,
+                    "a notice's text",
+                ),
+            ]);
+        }
+        // A secondary button: body text mixed into the surface, 8% at rest
+        // and 14% hovered, under body and muted text.
+        let text = self.text.to_oklab();
+        for (fill, share) in [
+            ("secondary button", BUTTON_SECONDARY),
+            ("secondary button hovered", BUTTON_SECONDARY_HOVER),
+        ] {
+            let fill_colour = text.mix(surface, share);
+            pairs.push(("text", text, fill, fill_colour, secondary, "a button label"));
+        }
+        pairs.push((
+            "text-muted",
+            self.text_muted.to_oklab(),
+            "secondary button",
+            text.mix(surface, BUTTON_SECONDARY),
+            secondary,
+            "a button label",
+        ));
         let apart = [
             ("ok", self.ok, "error", self.error),
             ("diff-add", self.diff_add, "diff-del", self.diff_del),
         ];
         for vision in Vision::ALL {
-            let seen = |colour: Oklch| vision.simulate(colour.to_linear());
-            for (fg, fg_colour, bg, bg_colour, least, role) in pairs {
-                let ratio = contrast(seen(fg_colour), seen(bg_colour));
-                if ratio < least {
+            let seen = |colour: Oklab| vision.simulate(colour.to_display());
+            let checked = if vision == Vision::Typical {
+                pairs.len()
+            } else {
+                every_vision
+            };
+            for (fg, fg_colour, bg, bg_colour, least, role) in &pairs[..checked] {
+                let ratio = contrast(seen(*fg_colour), seen(*bg_colour));
+                if ratio < *least {
                     return Err(format!(
                         "--{fg} on --{bg} is {ratio:.2}:1 under {}; {role} needs {least}:1",
                         vision.as_str()
@@ -238,7 +327,7 @@ impl Tokens {
                 }
             }
             for (a, a_colour, b, b_colour) in apart {
-                let d = distance(seen(a_colour), seen(b_colour));
+                let d = distance(seen(a_colour.to_oklab()), seen(b_colour.to_oklab()));
                 if d < 0.08 {
                     return Err(format!(
                         "--{a} and --{b} are {d:.3} apart in OKLab under {}; they need 0.08",
@@ -246,6 +335,17 @@ impl Tokens {
                     ));
                 }
             }
+        }
+        // The danger button's label: body text or the page, whichever reads
+        // better on `--error` (compile.rs, `ModeColours`).
+        let error = self.error.to_linear();
+        let ratio =
+            contrast(self.text.to_linear(), error).max(contrast(self.page.to_linear(), error));
+        if ratio < secondary {
+            return Err(format!(
+                "neither --text nor --page reaches {secondary}:1 on --error; the best is \
+                 {ratio:.2}:1"
+            ));
         }
         accent::check(self, self.accent).map(drop)
     }
@@ -351,8 +451,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Every palette a theme in the repository declares: the test fixtures'
-    /// and any shipped theme's.
+    /// Every palette a theme in the repository declares: the test fixtures',
+    /// the browser checks' and any shipped theme's.
     pub(crate) fn repository_palettes() -> Vec<Palette> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut roots = vec![root.join("../../themes")];
@@ -360,6 +460,13 @@ pub(crate) mod tests {
             std::fs::read_dir(root.join("tests/fixtures"))
                 .unwrap()
                 .map(|e| e.unwrap().path()),
+        );
+        // The browser checks' fixture themes, `<run>/themes` each.
+        roots.extend(
+            std::fs::read_dir(root.join("../../tests/admin-a11y/fixtures"))
+                .unwrap()
+                .map(|e| e.unwrap().path().join("themes"))
+                .filter(|themes| themes.is_dir()),
         );
         let (themes, refused) = crate::theme::registry::discover_with_refusals(&roots);
         assert!(
@@ -456,13 +563,28 @@ pub(crate) mod tests {
             ),
             (
                 Mode::Light,
-                |t| t.ok = oklch(0.54, 0.17, 27.0),
+                |t| t.ok = oklch(0.51, 0.18, 27.0),
                 "--ok and --error are",
             ),
             (
                 Mode::Dark,
                 |t| t.diff_add = t.diff_del,
                 "--diff-add and --diff-del are",
+            ),
+            (
+                Mode::Light,
+                |t| t.error = oklch(0.6, 0.19, 27.0),
+                "--error on --page is 4.",
+            ),
+            (
+                Mode::Light,
+                |t| t.warn = oklch(0.55, 0.11, 70.0),
+                "state text needs 4.5:1",
+            ),
+            (
+                Mode::Light,
+                |t| t.surface_header = oklch(0.8, 0.03, 230.0),
+                "--text-muted on --surface-header",
             ),
             (
                 Mode::Light,

@@ -80,6 +80,22 @@ impl Oklab {
         let lms = mul(&LMS_FROM_OKLAB, [self.l, self.a, self.b]).map(|c| c * c * c);
         mul(&LINEAR_FROM_LMS, lms)
     }
+
+    /// `share` of this colour and the rest of `other`, as CSS
+    /// `color-mix(in oklab, this <share>, other)` mixes them.
+    pub fn mix(self, other: Self, share: f64) -> Self {
+        let rest = 1.0 - share;
+        Self {
+            l: self.l * share + other.l * rest,
+            a: self.a * share + other.a * rest,
+            b: self.b * share + other.b * rest,
+        }
+    }
+
+    /// Clipped into 0 to 1, as a display shows it.
+    pub fn to_display(self) -> Rgb {
+        self.to_linear().map(|c| c.clamp(0.0, 1.0))
+    }
 }
 
 /// A colour in OKLCH: lightness 0 to 1, chroma, hue in degrees.
@@ -95,8 +111,14 @@ impl Oklch {
     /// the sRGB gamut.
     pub const MAX_CHROMA: f64 = 0.4;
 
+    /// The decimal places [`Self::parse`] keeps.
+    pub const DECIMALS: u32 = 4;
+
     /// `oklch(L C H)` in plain decimals: `L` 0 to 1, `C` 0 to
-    /// [`Self::MAX_CHROMA`], `H` 0 to 360. Anything else is `None`.
+    /// [`Self::MAX_CHROMA`], `H` 0 to 360. Anything else is `None`. Each
+    /// number is kept to [`Self::DECIMALS`] places, so however many digits
+    /// a theme writes, a compiled sheet writes at most that many and every
+    /// check runs on the colour the sheet holds.
     pub fn parse(value: &str) -> Option<Self> {
         let inner = value.trim().strip_prefix("oklch(")?.strip_suffix(')')?;
         let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
@@ -114,6 +136,9 @@ impl Oklch {
         ) else {
             return None;
         };
+        let scale = f64::from(10_u32.pow(Self::DECIMALS));
+        let round = |n: f64| (n * scale).round() / scale;
+        let (l, c, h) = (round(l), round(c), round(h));
         (l <= 1.0 && c <= Self::MAX_CHROMA && h <= 360.0).then_some(Self { l, c, h })
     }
 
@@ -139,7 +164,7 @@ impl Oklch {
 
     /// Clipped into 0 to 1, as a display shows it.
     pub fn to_linear(self) -> Rgb {
-        self.to_oklab().to_linear().map(|c| c.clamp(0.0, 1.0))
+        self.to_oklab().to_display()
     }
 
     /// Whether sRGB can show it.
@@ -535,6 +560,30 @@ mod tests {
         ] {
             assert_eq!(Oklch::parse(bad), None, "{bad}");
         }
+    }
+
+    /// However many digits a token is written with, it keeps four places,
+    /// so a sheet writes each number in a few characters.
+    #[test]
+    fn a_token_keeps_four_decimal_places() {
+        let tiny = format!("oklch(0.98 0.{}1 80.123456789)", "0".repeat(300));
+        let parsed = Oklch::parse(&tiny).unwrap();
+        assert_eq!(
+            parsed,
+            Oklch {
+                l: 0.98,
+                c: 0.0,
+                h: 80.1235
+            }
+        );
+        assert_eq!(
+            Oklch::parse("oklch(0.47312 0.10004 235.00006)"),
+            Some(Oklch {
+                l: 0.4731,
+                c: 0.1,
+                h: 235.0001
+            })
+        );
     }
 
     #[test]

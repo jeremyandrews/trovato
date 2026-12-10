@@ -76,6 +76,10 @@
     --focus-ring: var(--primary-light);
     --skip-link: var(--gray-900);
     --hero-fill: var(--gray-900);
+    /* A hovered primary button fades a little over what is behind it; a
+       palette's sheet sets 1, since the fade would lower its label's
+       contrast, and the lift and glow still mark the hover. */
+    --button-hover-opacity: 0.9;
 
     /* Shape and motion. */
     --layout-gap: 2.5rem;
@@ -447,7 +451,7 @@ a {
 .gather-exposed-filters .form-submit:hover,
 .gather-exposed-filters .btn:hover,
 .btn:hover {
-    opacity: 0.9;
+    opacity: var(--button-hover-opacity);
     box-shadow: var(--shadow-sm), var(--shadow-glow);
     transform: translateY(-1px);
 }
@@ -721,7 +725,7 @@ a {
 }
 
 .login-form__submit:hover {
-    opacity: 0.9;
+    opacity: var(--button-hover-opacity);
     transform: translateY(-1px);
     box-shadow: var(--shadow), var(--shadow-glow);
 }
