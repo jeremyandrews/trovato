@@ -1263,6 +1263,11 @@ allows.
   menu, an image style) stays config. It must not add a kind specific table.
   `menu_link`, `tile` and `url_alias` carry a stage like items do; BG15 should
   keep the stage rows in `category_tag` that this design keeps.
+  Its design, [media-tiles-menus-as-items.md](media-tiles-menus-as-items.md),
+  departs from two suggestions here: a menu link's menu is a column of its
+  own (`item.menu_name`), not `host_id`, because a menu is config; and it
+  extends the rule grammar of part 2 by addition (a `when` list, `status` in
+  a condition).
 - **BG4l (per blog item types)** is needed before a blog administrator can
   create a form, comment type, tag type or profile type of the blog's own.
 - **The upsert host call** builds on `item_unique` with no schema change.

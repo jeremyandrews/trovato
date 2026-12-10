@@ -309,7 +309,8 @@ CREATE INDEX item_reference_published ON item_reference (target_id) WHERE source
   write transaction, from every field that names an item: `Media` fields
   (below), `RecordReference` fields, `Link` fields whose value targets an item
   (`item:{id}`, below), and `File` fields and `/files/` paths embedded in text,
-  mapped to the media item that owns the file (`item.file_id`, below). Every
+  mapped to the media item that owns the file (`file_managed.media_id`,
+  below). Every
   writer of BG11a's list (`ItemService`, `trovato import`, config import, stage
   publish, `trovato generate`) therefore moves it.
 - A stage revision's references carry its `stage_id`, as BG11a's unique claims
@@ -318,6 +319,10 @@ CREATE INDEX item_reference_published ON item_reference (target_id) WHERE source
 - `source_live_published` is updated by the same function when a source's
   status or stage changes; it is the index's own copy for one hot query
   (file serving, below), rebuildable like the rest.
+- No row is written for a reference to an id that is not an item of the
+  source's blog; the write is refused by `check_item` first.
+- The reference index is the only usage mechanism: BG11a's "it must not add a
+  kind specific table" holds, since it serves every kind's references.
 - `trovato references rebuild` walks items by keyset and rewrites each item's
   rows in its own short transaction; it runs online for repair and after a
   migration.
@@ -370,73 +375,111 @@ ordinary fieldable collection), with Wagtail's reference index for usage.
   The `oembed` source in this plan stores and validates the URL only;
   fetching the provider's embed and thumbnail is the later oEmbed part.
 - **The binary stays in `FileStorage`.** A file based media item references
-  its `file_managed` row through its source field and through a new column,
-  `item.file_id UUID REFERENCES file_managed(id)`, NULL for every other item,
-  with `UNIQUE (file_id) WHERE kind = 5`: a file belongs to at most one media
-  item, and the file to media lookup (file serving, File fields, embedded
-  paths) is one index probe. `file_managed` keeps the storage facts and loses
-  `alt_text`, which moves into the image type's `alt` field.
-- **Alt text is required for images** through BG11a's generic validation, not
-  a media specific check: the `image` type carries the rule
-  `{"required_when": {"field": "alt", "when": {"field": "decorative", "equals": false}}}`
-  and `max_length: 1024` on `alt`. A decorative image (WCAG H67) says so with
-  the Boolean instead of an empty string, which keeps today's NULL versus
-  empty distinction as data a form can show. Every write path (forms, the
-  picker's upload, the JSON API, MCP, plugin `save-item`, import) gets the
-  same `required_when` error. An item saved before the rule (a migrated file
-  whose `alt_text` was NULL) stays editable under BG11a's "a field a write
-  leaves as it was is not judged again"; the library filters for it.
+  its `file_managed` row through its source field (a `File` value, the file
+  id), and the file names its owner in a new column,
+  `file_managed.media_id UUID REFERENCES item(id) ON DELETE SET NULL`, with a
+  plain index: a file belongs to at most one media item, and the file to media
+  lookup (file serving, `File` fields, embedded paths) is one index probe.
+  The column is on the file, not the item, because a media item's source field
+  is revisioned: replacing the file in a new revision or a stage revision
+  uploads a new `file_managed` row owned by the same media item, and the
+  earlier file keeps its owner, so an old revision, a stage reader and an old
+  embedded `/files/` path are all judged by the same media item. `file_managed`
+  keeps the storage facts and loses `alt_text`, which moves into the image
+  type's `alt` field. A file whose owner is gone (`media_id` NULL) is an
+  orphan, served by today's orphan rule and swept with the temporary files.
+- **Alt text is required for published images** through BG11a's generic
+  validation, not a media specific check: the `image` type carries the rule
+  `{"required_when": {"field": "alt", "when": [{"field": "decorative", "equals": false}, {"field": "status", "equals": 1}]}}`
+  and `max_length: 1024` on `alt`. Two additions to BG11c's rule grammar make
+  that expressible, both additive and made by BG15c: `when` may be a list whose
+  conditions must all hold, and a condition may name `status` as rules may
+  already name `title`. A decorative image (WCAG H67) says so with the Boolean
+  instead of an empty string, which keeps today's NULL versus empty
+  distinction as data a form can show. Every write path (forms, the picker's
+  upload, the JSON API, MCP, plugin `save-item`, import) gets the same
+  `required_when` error for a published image without alt text. An
+  unpublished image may lack it: that is the state of a migrated file whose
+  `alt_text` was NULL and of an image created from a legacy `File` value
+  (below), and the library's "missing alt text" filter lists them. Publishing
+  one is a write that changes `status`, so the rule judges it then.
 - **Reuse.** A media item is referenced by id from `Media` fields of any
   number of items (below). Its fields (caption, credit) are the defaults a
   formatter shows; a later override per use is not part of this plan.
 - **Usage** is `item_reference` rows whose `target_id` is the media item.
-  "Used in" on the media page lists the sources by keyset; the count shown is
-  the aggregate `media_uses` (BG11a's `item_aggregate`, scope `all`, moved by
-  the same row effects), shown to holders of `access media overview`.
-- **Deletion refused while used.** Deleting a media item is refused while any
-  published Live item references it
-  (`EXISTS` on `item_reference_published`), with the message listing up to
-  ten users and a link to the "used in" list. A holder of `delete any media`
-  and `administer media` may force it; the referencing fields then hold a
+  "Used in" on the media page lists the sources by keyset, each row checked
+  by the item access predicate so a reader never sees the title of an item
+  they may not view (the list says how many it hid only to `administer
+  media`); the count shown is the aggregate `media_uses` (BG11a's
+  `item_aggregate`, scope `all`, moved by the same row effects), shown to
+  holders of `administer media`.
+- **Deletion refused while used.** Deleting a media item is refused while a
+  published Live item or an open stage revision references it (one
+  `EXISTS` on `item_reference_published` and one on the primary key with
+  `stage_id <> Live`), so a publish can never bring back a reference to media
+  that is gone; the message lists up to ten users the actor may view and links
+  the "used in" list. A holder of `administer media` may force it after a
+  confirmation naming every kind of use; the referencing fields then hold a
   dangling id, which formatters skip and the field widget shows as "removed
-  media". References from drafts and stage revisions do not block a delete;
-  the confirmation names them. Deleting the media item deletes its file and
-  derivatives when no other media item holds it (none can, by the unique
-  index).
+  media". References from unpublished Live items do not block a delete; the
+  confirmation names them. Deleting the media item deletes its files and
+  derivatives, and purges their URLs from the edge cache (`tap_cache_purge`),
+  so a CDN stops serving them before their week long `max-age` runs out; the
+  same purge runs when a media item is unpublished or its user is erased.
 - **Image styles and private file access unchanged.** Derivatives stay keyed
   by the file's URI and are served by the same route with the same access
   check (below), so an image style, a derivative URL and a cached derivative
   are untouched by the move.
 - **Uploads.** Every upload that becomes permanent belongs to a media item.
   An upload through the picker creates the media item in the same request; a
-  file attached through a legacy `File` field becomes permanent on that item's
-  save, and the same row effects create its media item of the type whose
-  source accepts its MIME type, if it has none. Temporary uploads (abandoned
-  forms) stay plain `file_managed` rows and are swept as today.
-- `GET /item/{id}` for a media item answers 404 to anyone without
-  `access media overview` and 303 to its edit form for those with it: media
-  have no public page of their own (the default of every surveyed system that
-  has media objects but WordPress, whose attachment pages are a known source of
-  thin duplicate pages).
+  file attached through a `File` value (a plugin's `save-item`, `trovato
+  import`, an API client) becomes permanent on that item's save, and
+  `ItemService` (not the row effects, which create no items) creates its media
+  item in the same transaction, of the type whose source accepts its MIME
+  type, **unpublished**, authored by the file's uploader, so the published
+  image rule does not refuse a write the contract allowed before. Temporary
+  uploads (abandoned forms) stay plain `file_managed` rows and are swept as
+  today.
+- **`File` fields stay, as a view of media.** `FieldType::File` is frozen
+  contract, its stored values are in immutable revisions, and the only in tree
+  plugin declaring one (`trovato_media`) becomes the media source field. So a
+  `File` value keeps meaning a file id, and everything else about it is the
+  media item's: its usage row targets the file's media item, its access is the
+  media view rule, its widget is the picker in file mode. The field UI stops
+  offering `File` for new fields; `File` is marked deprecated in the SDK for
+  removal in 2.0. There is one mechanism (media items and
+  `item_reference`) with two stored value shapes, not two systems.
+- `GET /item/{id}` for a media item answers 404 whatever the viewer's
+  permissions, as BG11a does for a form submission: media have no public page
+  of their own (the default of every surveyed system that has media objects
+  but WordPress, whose attachment pages are a known source of thin duplicate
+  pages). Editors reach a media item at `/admin/content/media/{id}/edit`.
 
 ### Permissions
 
 The six editor permissions of the surveyed media library, in Trovato's
-own/any wording, plus viewing and type administration:
+own/any wording, and two administration permissions:
 
 | Permission | Grants |
 |---|---|
-| `access media overview` | the library at `/admin/content/media` and `/media`, the picker's list, unpublished media of others in the library |
+| `access media overview` | the library at `/admin/content/media` and `/media`, `/api/v1/media/browse` and the picker's list |
 | `create media` | create media of any type (and through the picker's upload) |
 | `edit own media`, `edit any media` | edit media |
 | `delete own media`, `delete any media` | delete media, subject to the usage refusal |
-| `view media` | see a published media item through an item that uses it (the default for every role that has `access content`) |
-| `administer media` | force a delete of used media, see every media item, bulk actions on others' media |
+| `administer media` | see and edit every media item, force a delete of used media, bulk actions on others' media |
 | `administer media types` | add and edit media types and their fields |
 
+The six are the first six rows. No permission is needed to see a media item
+through an item that uses it: that is the item's access, as it is a file's
+today. **The media the viewer may use** (in the picker and the browse API) are
+the published media of the blog, plus the viewer's own unpublished media, plus
+every media item for `administer media`.
+
 They are declared by `trovato_media` (`tap_perm`), replacing its four per
-type permissions (`view media content` and so on); the move maps each old
-grant to the new name in `role_permissions`, so no role loses an ability.
+type permissions; the move maps `create media content` to `create media`,
+`edit media content` to `edit any media`, `delete media content` to `delete
+any media`, and `view media content` (which opened the public `/media` grid,
+removed) to nothing, which loses no ability a page still offers.
 They are decided by the media Kind rule (below), so the role grants that open
 content (`view any content`, `edit any content`) never reach a media item, as
 BG11a's Kind step requires.
@@ -453,11 +496,19 @@ BG11a's Kind step requires.
   `admin_preference`. The grid shows thumbnails (the `thumbnail` image style
   for images, an icon per source otherwise); the table shows name, type,
   author, status, uses, updated.
-- **Filters**: type, status (published, unpublished), author (me, or a user
-  by autocomplete), language, "missing alt text" (images whose `alt` is empty
-  and `decorative` false), and words (full text over name, alt, caption and
-  file name, through the media item's own search vector).
-- **Sort**: newest, oldest, name (A to Z, Z to A), recently changed.
+- **Sort**: newest, oldest, name (A to Z, Z to A), recently changed. Each
+  sort has an index, alone and with one type
+  ([Performance at scale](#performance-at-scale)).
+- **Filters**: type (indexed with every sort), and author "me" (indexed with
+  newest); status, language, author (another user, by autocomplete) and
+  "missing alt text" (images whose `alt` is empty and `decorative` false) are
+  applied to the indexed order with a bound: a page examines at most 5,000
+  rows, and when it finds fewer than a page it shows those with "continue
+  searching", whose cursor is the last row examined. Words: full text over
+  name, alt, caption and file name through kind 5's search vector (BG11a's
+  `item_search_vector` gains a vector for kind 5 in BG15h), matches capped at
+  the 1,000 best ranked (`ts_rank` cutoff) and then sorted, with "refine your
+  search" when the cap is reached.
 - **Pager**: keyset only. The cursor is the sort key and the id;
   "next" and "previous", no total (as BG11a's tag pages: a total over 10,000,000
   rows would need a count the reader's access cannot share). `?page=N` from an
@@ -470,10 +521,12 @@ BG11a's Kind step requires.
   `/admin/content/media/add/{type}`), edit (`/admin/content/media/{id}/edit`)
   and delete use the ordinary item form built by `FormBuilder` from the media
   type, with the file upload as the source field's widget.
-- `/api/v1/media/browse` keeps its path and each entry's keys (`id` stays the
-  file id, an image's `url` stays the file URL) and lists media items; it adds
-  `media_id`, `type`, `alt`, `decorative`, `thumbnail_url` and a `next` cursor,
-  takes `after`, and answers 400 for `page` above 1. It feeds the picker.
+- `/api/v1/media/browse` requires `access media overview` (as it requires a
+  signed in viewer with the file permission today), keeps its path and each
+  entry's keys (`id` stays the file id, an image's `url` stays the file URL)
+  and lists the media the viewer may use; it adds `media_id`, `type`, `alt`,
+  `decorative`, `thumbnail_url` and a `next` cursor, takes `after`, and
+  answers 400 for `page` above 1. It feeds the picker.
 
 ## The Media field and the media picker
 
@@ -509,6 +562,11 @@ Trovato's no JavaScript fallback is better than an id input (below).
   document link with its size; a video or audio element with its transcript
   link; a remote video's link until the oEmbed part), and skips an id that no
   longer resolves or that the viewer may not see.
+- **One read per page.** A page collects the media ids of every `Media` field
+  it renders (an item page's fields; every row of a gather page, as
+  `files_for_rows` batches files today) and loads the media items with their
+  current file URIs in one statement (`item` joined to `file_managed` on
+  `media_id`), cached with the item.
 
 ### The widget: the media picker
 
@@ -525,7 +583,8 @@ Trovato's no JavaScript fallback is better than an id input (below).
   with "remove" and move up and down buttons (no drag needed).
 - **Without JavaScript**: the field renders a `<select>` (multiple when the
   cardinality allows) of the media already chosen plus the 50 newest media of
-  the allowed types the viewer may use, a words input with a "Find media"
+  the allowed types the viewer may use (one indexed read per allowed type,
+  merged in memory), a words input with a "Find media"
   submit button that rebuilds the form with the select filtered (form state
   keeps every other value, as a rebuild does in `FormService`), and a file
   input that creates a media item of the allowed type for its MIME type on
@@ -537,10 +596,10 @@ Trovato's no JavaScript fallback is better than an id input (below).
   media item's file id), so there is one way to choose a file anywhere.
 - Accessibility is tested: the axe sweep of the admin pages covers the field,
   and a Playwright spec drives the dialog with the keyboard only.
-- **The part that delivers it** is BG15i ([Part plan](#part-plan)), on top of
-  the field and its no JavaScript widget in BG15h. Page builder image fields,
-  rich text image insert, image crop centre and oEmbed remote media wait on
-  BG15i.
+- **The part that delivers it** is BG15m ([Part plan](#part-plan)), on top of
+  the field (BG15k) and its no JavaScript widget (BG15l). Page builder image
+  fields, rich text image insert, image crop centre and oEmbed remote media
+  wait on BG15m.
 
 ## Tiles
 
@@ -565,8 +624,8 @@ per region.
   revisions, translation (the tile's title and text per language) and stages
   ([Stages](#stages)); it is listed in the tile library at
   `/admin/content/tiles`, never in content listings or search (its search
-  vector is empty), and has no page (`/item/{id}` answers 404, or 303 to its
-  edit form for `administer tiles`).
+  vector is empty), and has no page (`/item/{id}` answers 404 whatever the
+  viewer's permissions, as for media).
 - A tile type is an item type of kind `tile` whose `settings.tile.renderer`
   names the kernel renderer, and whose fields are what today's `config` JSON
   holds:
@@ -604,7 +663,11 @@ per region.
       UNIQUE (tenant_id, machine_name)
   );
   CREATE INDEX tile_placement_region ON tile_placement (tenant_id, theme, region, weight);
+  CREATE INDEX tile_placement_tile ON tile_placement (tile_id);  -- the cascade on item delete
   ```
+
+  At most 500 placements per blog and theme (a save beyond is refused), which
+  bounds the cold load below.
 
   A tile item may be placed any number of times, in any regions; editing the
   tile changes it everywhere it is placed. Placements are not staged: they are
@@ -649,18 +712,26 @@ per region.
 - The tile cache holds, per blog, theme, stage and language, every enabled
   placement with its compiled region sets and the rendered parts of its tile
   item that do not depend on the viewer (the `text` renderer's filtered body).
-  It is filled by two statements (the placements of the theme, the tile items
-  they name with the stage overlay) and invalidated by a new
-  `CacheKind::Tiles` generation bump on every placement write and every tile
-  item write (and for other servers by the generation watcher, as menus are).
+  It is filled by two statements (the placements of the theme; the tile items
+  they name, with the stage overlay joined in the same statement), plus one
+  for the tile items' translations in a language other than the default, and
+  invalidated by a new `CacheKind::Tiles` generation bump on every placement
+  write and every tile item write (and for other servers by the generation
+  watcher, as menus are).
 - Per request, in memory: judge each region's set against the three paths,
   then the audience, roles, item type and language conditions, then the tile
   item's access for the viewer (the tile Kind rule, below), then render.
-- Statement count: today four tile statements on every page, warm and cold;
-  after the tiles parts, **0 warm and 2 cold**, independent of the number of
-  placements. `performance_test`'s front, item, category, feed and search
-  pages record the change, and a new test places 200 tiles in one region and
-  asserts the same counts as with 2.
+- Statement count: today four tile statements on every page that renders
+  regions, warm and cold (the front, item, category and search pages of
+  `performance_counts.toml`; feeds render none); after BG15r, **0 warm and 2
+  cold** (3 cold in another language), independent of the number of
+  placements. The same pages gain one cache lookup each (`cache_gets` + 1, and
+  `cache_misses` + 1 cold), which the fixture records. Because
+  `performance_test` measures one fixed seed, the claim that the count does
+  not grow with placements is a separate target,
+  `crates/kernel/tests/tile_render_count_test.rs`, with the global statement
+  listener and a blog of its own, which renders a page with 2 and with 200
+  placements in one region and asserts equal statement lists.
 
 ## Menu links
 
@@ -695,11 +766,14 @@ needs it.
   `weight` (Integer), `expanded` (Boolean), `description` (Text, the title
   attribute). Status is "enabled". Links are translatable (the title and
   description per language through item translation) and revisioned.
-- One new column, `item.menu_name VARCHAR(64)`, NULL for every other kind,
-  with a foreign key `(tenant_id, menu_name)` to `menu`: every menu query
-  starts from it. (BG11a's `host_id` is for an item that belongs to another
-  item; a menu is config, so it gets its own column, as a tag gets
-  `category_id`.)
+- One new column, `item.menu_name VARCHAR(64)`, NULL for every other kind:
+  every menu query starts from it. No foreign key, because a foreign key to
+  `menu` needs a plain index on 100,000,000 `item` rows for its checks;
+  instead a menu delete or rename is refused while the menu has links, checked
+  through the partial index `(tenant_id, menu_name, id) WHERE kind = 7`.
+  BG11a's constraints suggested `host_id` for a link's menu; this document
+  overrides that: `host_id` references an item, and a menu is config, so it
+  gets its own column, as a tag gets `category_id`.
 - **Link types** are item types of kind `menu_link`. A later mega menu adds a
   link type with an image `Media` field and a text field; rendering those
   fields is that later part's work, not this plan's.
@@ -727,7 +801,10 @@ needs it.
 - Every write that sets or changes a link's `parent`, creates a link or
   deletes one takes `SELECT ... FROM menu WHERE tenant_id = $1 AND name = $2
   FOR UPDATE` in the item write transaction before it reads the tree, and only
-  then checks: the parent is a link of the same menu; the new parent is not
+  then checks. The lock and the check live in BG11a's `apply_row_effects`,
+  which every writer calls (`ItemService`, `trovato import`, config import,
+  stage publish, `trovato generate`), not in `ItemService` alone, so no writer
+  can skip them. The checks: the parent is a link of the same menu; the new parent is not
   the link itself or one of its descendants (one recursive read of the new
   parent's ancestors, at most `max_depth` rows); the resulting depth is at
   most `max_depth`. A move between two menus locks both rows in name order.
@@ -745,18 +822,28 @@ needs it.
 
 ### Rendering costs no more than today
 
-- `config_menus` keeps its cache and its key (blog, stage, language). A cold
-  load runs one statement for the menu link items of the stage view (with the
-  stage overlay in the same statement, below), one for the aliases of the
-  targets and paths, and, for a non default language, one for the translated
-  titles: **the same 2 statements (3 in another language) as today**. Warm
-  pages run **0** menu statements, as today. Per viewer filtering stays in
-  memory.
-- The count test: `performance_test`'s front and item pages, anonymous and
-  signed in, cold and warm, keep the menu statement counts they have today
-  (their recorded SQL text changes, which the fixture's hash and text record);
-  and a new test builds two menus of 1,000 links each and asserts the page
-  runs exactly the statements of the same page with two menus of 3 links.
+- `config_menus` keeps its cache and its key (blog, stage, language), and
+  loads only the menus the theme renders (and the menu tiles name), never
+  every menu of the blog, so the 10,000 link bound per menu bounds a load. A
+  cold load runs one statement for the link items of those menus in the stage
+  view, with the `menu` rows (their `max_depth` and code link overrides) and
+  the stage overlay joined in the same statement; one for the aliases of the
+  targets and paths, which is skipped when no link has one, as today; and, for
+  a language other than the default, one for the translations, reading the
+  link items' own translations and the targets' translated titles in one
+  statement. **Today**: `performance_counts.toml` records one cold menu
+  statement (`select:menu_link:17337ab4`) because its seed has no links, two
+  with links, three in another language. **After**: the same, one, two and
+  three. Warm pages run **0** menu statements, as today. Per viewer filtering
+  stays in memory.
+- The count test: `performance_test`'s seed gains three menu links (one to an
+  item by alias) and a page visited in a second language, so both the two and
+  three statement cases are recorded before the move (BG15u adds them, on the
+  old code, as its first commit) and must hold after it; the fixture's SQL text
+  changes, its counts do not. The claim that the count does not grow with the
+  links is a separate target, `crates/kernel/tests/menu_render_count_test.rs`,
+  with the global statement listener and a blog of its own: two menus of 1,000
+  links each and two of 3 links give equal statement lists.
 
 ## Aliases and redirects
 
@@ -791,16 +878,21 @@ item.** Judged on the principles:
   data, created by people or by an alias change. Its lookup is the first thing
   every request does. It stays a narrow table.
 
-Per pre-approved decision 3, the alias part comes late in this plan (BG15p,
-after the menu and tile moves) and the redirect storage part is small and
-early (BG15o); pattern redirects, the URL tester and the trailing slash
-setting come after this plan, on the storage BG15o leaves.
+Per pre-approved decision 3, the alias parts come late in this plan (BG15x
+and BG15y, beside or after the menu and tile moves) and the redirect storage
+part is small and can run first (BG15w); pattern redirects, the URL tester and the trailing slash
+setting come after this plan, on the storage BG15w leaves.
 
 ### Aliases
 
 - The item's alias in its default language is a value of its revision: a new
-  column `item_revision.alias VARCHAR(255)`, NULL for an item without one.
-  Pathauto writes it there when it generates one.
+  column `item_revision.alias VARCHAR(255)`. Revisions are immutable (the
+  `item_revision` triggers), so the column is never filled for revisions saved
+  before BG15x: NULL on a revision means "not recorded", and reverting to such
+  a revision keeps the item's current alias; every revision saved after
+  records the alias it had, the empty string for none, so NULL only ever means
+  "not recorded". Pathauto writes it there when it generates
+  one.
 - `url_alias` is the lookup index of the current values, with two new
   columns: `item_id UUID REFERENCES item(id) ON DELETE CASCADE` (NULL for
   aliases of config pages: gather routes, forms, `/contact`) and `revision_id
@@ -828,17 +920,27 @@ setting come after this plan, on the storage BG15o leaves.
   revision holds it) apply unchanged. Config aliases are Live only and
   checked against the claims and the unique index when saved.
 - Translations keep their aliases in `url_alias` rows of their language,
-  written on Live as today; moving those onto the stage overlay is the later
-  "per language aliases on the stage overlay" part, which needs this part.
+  written on Live as today, so until the later "per language aliases on the
+  stage overlay" part (which the brief places after this plan, and which needs
+  BG15x and the stage parts) a translation's alias changed inside a stage still
+  changes Live at once, and `url_alias` is the source of truth for those rows
+  alone. That part moves them into the translation's revision the same way;
+  nothing built here is thrown away by it.
 
 ### Redirects
 
 - The kernel takes ownership of the `redirect` table it already reads: a
-  kernel migration `CREATE TABLE IF NOT EXISTS redirect` in the full shape
-  below, and `ADD COLUMN IF NOT EXISTS` for a table the plugin created.
+  kernel migration creates it in the full shape below when it does not exist,
+  with the unique constraint under the plugin's name
+  (`uq_redirect_tenant_source_language`), and adds the new columns with
+  `ADD COLUMN IF NOT EXISTS` to a table the plugin created.
   `trovato_redirects` keeps its permissions, admin gather and role; its
-  `001_create_redirect.sql` becomes a no-op on a site that has the kernel's
-  table.
+  `001_create_redirect.sql` is already `IF NOT EXISTS`, and BG15w makes the
+  `ADD CONSTRAINT` of `004_tenant_id.sql` conditional on the constraint not
+  existing, so enabling the plugin after the kernel made the table does not
+  fail. (BG15w first checks how the plugin migration runner records applied
+  files; if it checksums them, the guard goes into a new `005` that the kernel
+  marks applied instead.)
 - Shape, so that later parts need no schema change:
 
   | Column | Meaning |
@@ -847,7 +949,7 @@ setting come after this plan, on the storage BG15o leaves.
   | `match_kind SMALLINT NOT NULL DEFAULT 0` | 0 exact (today's), 1 prefix, 2 pattern; 1 and 2 are written by the later pattern part only |
   | `weight INTEGER NOT NULL DEFAULT 0` | order among prefix and pattern redirects |
   | `destination` | a path or URL, as today; empty when `target_item_id` is set |
-  | `target_item_id UUID REFERENCES item(id) ON DELETE CASCADE` | the redirect follows the item's current alias |
+  | `target_item_id UUID REFERENCES item(id) ON DELETE CASCADE`, indexed | the redirect follows the item's current alias; it answers 404 when the visitor may not view the item, so it never reveals an unpublished item's alias |
   | `status_code`, `created` | as today |
   | `origin SMALLINT NOT NULL DEFAULT 0` | 0 made by a person or import, 1 made by an alias change |
 
@@ -861,15 +963,17 @@ setting come after this plan, on the storage BG15o leaves.
   becomes a live alias is deleted in the same transaction, so a redirect never
   shadows a page.
 - **Trailing slash**: redirect sources are stored without a trailing slash
-  (the root aside), so a later site setting (`trailing_slash`: strip, which is
+  (the root aside; BG15w rewrites existing rows, and where two rows collide on
+  the unique key once normalized it keeps the newest and logs the others, as
+  `004_tenant_id.sql` did for duplicates), so a later site setting (`trailing_slash`: strip, which is
   today's hard coded 301; keep; add) read by `path_alias_fallback` needs no
   schema change and no rewrite of stored rows.
 
 ## Stages
 
 BG11a makes non content kinds Live only until its part 20 (BG11u) makes tags,
-comments and profiles stageable through stage revisions. This plan's last part
-(BG15q) does the same for media, tiles and menu links, on BG11u's mechanism:
+comments and profiles stageable through stage revisions. This plan's last
+parts (BG15z, BG15za, BG15zb) do the same for media, tiles and menu links, on BG11u's mechanism:
 
 - A save of a media, tile or menu link item in a stage is a stage revision
   (`stage_item_revision`), and a new one is an item on that stage, as for
@@ -879,17 +983,23 @@ comments and profiles stageable through stage revisions. This plan's last part
   overlaid, loaded by the same cached statement with the overlay join, and
   publish makes them current. A stage save takes the menu lock and checks the
   stage's view for cycles and depth. A Live save to a menu takes the same lock
-  and also checks every open stage's view of that menu (their revisions of
-  that menu's links, read under the lock), so Live plus any stage is acyclic
-  at every commit and a publish can never store a cycle; the publish takes the
-  lock again and refuses, naming the links, if that invariant were ever broken.
+  and also checks every open stage's view of that menu: one statement reads
+  the stage revisions of that menu's links (the menu's link ids from the
+  partial index `(tenant_id, menu_name, id) WHERE kind = 7`, joined to
+  `stage_item_revision` on its `item_id` index), at most 10,000 links times the
+  open stages that revised them, and the check runs in memory per stage. So
+  Live plus any stage is acyclic at every commit and a publish can never store
+  a cycle; the publish takes the lock again and refuses, naming the links, if
+  that invariant were ever broken.
 - Tiles render the stage's view in its preview (fixing the Live only render on
   `main`): the tile cache is keyed by stage, and a tile edited in a stage shows
   its stage revision there.
-- A media item edited in a stage (its alt text, caption) shows its stage
-  revision to stage readers; the stored file is not staged (a new file is a new
-  media item or a new value of the source field in the revision, and the old
-  file stays until no revision references it).
+- A media item edited in a stage (its alt text, caption, or a replaced file)
+  shows its stage revision to stage readers. A file uploaded into a stage
+  revision is a new `file_managed` row owned by the same media item, so it is
+  judged by the same media rule: stage readers who may view an item using the
+  media in the stage see it, and Live readers keep the Live revision's file.
+  A media item's files are deleted only with the media item.
 - Aliases follow [Aliases](#aliases) above.
 
 ## Access on every read path
@@ -899,26 +1009,35 @@ The three rules:
 
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
-| media | `access media overview`; or own media for its signed in author; or `view media` and the media is published and **used by an item the viewer may view** (the any referencing rule of today's files, lifted to media) | `create media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
-| tile | published, `access content`, and the placement's conditions (judged at render); unpublished and stage tiles to `administer tiles` | `administer tiles` | `administer tiles` |
+| media | `administer media`; `access media overview` for the media the viewer may use (published, or own); own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
+| tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): `administer tiles` only, because the role and audience conditions live on the placement, not the item | `administer tiles` | `administer tiles` |
 | menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to `administer menus` | `administer menus` (the item form's menu settings keep their gate) | `administer menus` |
 
 The Lean model (`verification/Trovato/Access.lean`) gains the three rules with
 a theorem that a media item is never visible to a viewer without
-`access media overview` unless an item using it is visible to that viewer or
-the viewer is its author, and the differential test covers them.
+`access media overview` or `administer media` unless an item using it is
+visible to that viewer or the viewer is its author, and a theorem that a tile
+is never visible outside rendering without `administer tiles`; the
+differential test covers them.
 
 Per read path:
 
 - **File and derivative serving** (`/files/{path}`, image style derivatives):
-  the file's media item by `item.file_id`, then the media view rule. The "used
-  by a viewable item" step reads the published fast path first
-  (`item_reference_published`, then BG11a's access predicate on that source),
-  then at most 1,000 further references (drafts the viewer may edit), and
-  answers 404 beyond that bound (fail closed). A file with no media item (a
-  temporary upload) keeps today's rule: its uploader and administrators.
-  Pages that used an image before the move keep showing it to the same
-  viewers, which the move's test asserts.
+  the file's media item by `file_managed.media_id`, then the media view rule.
+  The "used by a viewable item" step is one statement: `EXISTS` over the
+  media's `item_reference_published` rows joined to `item` with BG11a's
+  access predicate inside the scan, examining at most 1,000 published sources
+  (so a first source the viewer may not see, a group private post, does not
+  end the search), then, only if none passed, the same over at most 1,000 of
+  the other references (drafts and stage revisions the viewer may see); beyond
+  those bounds it answers 404 (fail closed). A file with no owner (a temporary
+  upload, an orphan) keeps today's rule: its uploader and administrators.
+  `served_file_cache_control` (`routes/file.rs`) runs the check a second time
+  as anonymous to choose `public` caching, as today; the statement count per
+  file request is today's (two access statements for a signed in viewer, one
+  for anonymous), and BG15g records it in a test. Pages that used an image
+  before the move keep showing it to the same viewers, which the move's test
+  asserts.
 - **Gathers, search, feeds, sitemaps, `/api/v1/items`, MCP**: kinds 5, 6 and 7
   are outside BG11a's listable predicate, so they never appear in a content
   listing. A gather over media needs an explicit `kinds: ["media"]` and checks
@@ -936,45 +1055,62 @@ Per read path:
 ## Performance at scale
 
 Targets: 100,000,000 items, of which 10,000,000 media, 100,000 tiles and
-100,000 menu links. Each part adds its statements to `performance_test` and
-checks the plans below with `EXPLAIN` on a seeded scale fixture
-(`trovato generate` gains `--media N`, `--tiles N`, `--menu-links N`), in a test
-that fails on a sequential scan of `item`, `item_reference`, `url_alias` or
-`redirect`. All item indexes are partial on `kind` and built concurrently in
-`-- no-transaction` migrations.
+100,000 menu links. `trovato generate` gains `--media N`, `--tiles N` and
+`--menu-links N` (BG15c, BG15n and BG15s add one flag each, deterministic as
+the generator's other rows). Every row of the table below names the part whose
+test checks its plan with `EXPLAIN` on a seeded fixture and fails on a
+sequential scan of `item`, `item_reference`, `file_managed`, `url_alias` or
+`redirect`. Seeds stay inside the 30 second test budget
+([ci-time budgets](../../.config/ci-budgets.txt)): 10,000 to 100,000 rows written
+by the generator's set based SQL, with the table's planner statistics set to
+the production scale (`pg_class.reltuples` and `relpages` written by the test
+on its own scratch database after its last `ANALYZE`, with autovacuum off for
+those tables) so the plan the test sees is the plan a 10,000,000 row table
+gets; a part that finds this unstable seeds more rows instead and says so. All item indexes are partial
+on `kind` and built concurrently in `-- no-transaction` migrations.
 
-| Hot query | Index | Plan the part must observe |
-|---|---|---|
-| Media library, newest first, 10,000,000 media | `(tenant_id, created DESC, id) WHERE kind = 5` | Index Scan with keyset `(created, id) < ($c, $i)`, Limit 50 |
-| Library by type | `(tenant_id, type, created DESC, id) WHERE kind = 5` | Index Scan with keyset, Limit 50 |
-| Library by name | `(tenant_id, lower(title), id) WHERE kind = 5` | Index Scan with keyset, Limit 50 |
-| Library by author ("mine") | `(tenant_id, author_id, created DESC, id) WHERE kind = 5` | Index Scan with keyset, Limit 50 |
-| Library missing alt | `(tenant_id, created DESC, id) WHERE kind = 5 AND type = 'image' AND <alt empty and not decorative>` (a partial index on the two field expressions) | Index Scan with keyset, Limit 50 |
-| Library words | GIN `(search_vector) WHERE kind = 5` | Bitmap Index Scan, then the keyset order on the matches; the part records the plan for a word matching 1% of 10,000,000 |
-| File to media | unique `(file_id) WHERE kind = 5` | Index Scan, one row |
-| Serve a file: published user | `item_reference_published` | Index Scan, first row, then the source's access predicate |
-| Media usage ("used in"), keyset | `item_reference` primary key `(target_id, source_id, ...)` | Index Scan with keyset on `source_id`, Limit 50 |
-| Media use count | `item_aggregate` | one row |
-| Delete check: used by a published item | `item_reference_published` | Index Only Scan, Limit 1 |
-| References of one item (on write) | `item_reference_source` | Index Scan, the item's rows |
-| Tiles of a page | none: in memory | 0 warm, 2 cold statements: `tile_placement_region` Index Scan, then item ids by primary key |
-| Tile library, 100,000 tiles | `(tenant_id, type, lower(title), id) WHERE kind = 6` | Index Scan with keyset, Limit 50 |
-| Menu load (cold) | `(tenant_id, menu_name, id) WHERE kind = 7` | Index Scan over the rendered menus' links (at most 10,000 per menu) |
-| Menu admin of one menu | the same | Index Scan |
-| Links to a deleted item | `item_reference` primary key on `target_id` | Index Scan |
-| Parent cycle check | primary key of `item` | Recursive CTE, at most `max_depth` probes |
-| Alias lookup | unique `(tenant_id, alias, language, stage_id)` and `lower(alias)` | as today: Index Scan, cached |
-| Stage shadow of a Live alias | `(item_id, language, stage_id)` on `url_alias` | Index Scan inside the same statement |
-| Redirect lookup | unique `(tenant_id, source, language)` | as today: Index Scan, cached |
+| Hot query | Index | Plan the test must observe | Part |
+|---|---|---|---|
+| Media library, newest or oldest | `(tenant_id, created DESC, id) WHERE kind = 5` | Index Scan with keyset `(created, id) < ($c, $i)`, Limit 50 | BG15h |
+| Library, recently changed | `(tenant_id, changed DESC, id) WHERE kind = 5` | the same | BG15h |
+| Library by name | `(tenant_id, lower(title), id) WHERE kind = 5` | the same | BG15h |
+| Library, each of those sorts with one type | the same three with `type` after `tenant_id` | the same | BG15h |
+| Library "mine", newest | `(tenant_id, author_id, created DESC, id) WHERE kind = 5` | the same | BG15i |
+| Library with status, language, another author or missing alt | the sort's index | Index Scan with the filter, at most 5,000 rows examined per page | BG15i |
+| Library words | GIN `(search_vector) WHERE kind = 5` | Bitmap Index Scan, the 1,000 best ranked, then sorted | BG15i |
+| Picker without JavaScript, 50 newest of the allowed types | the type sort index | one Index Scan, Limit 50, per allowed type, merged | BG15l |
+| File to media | `file_managed (media_id)` and the primary key | Index Scan, one row | BG15g |
+| Serve a file | `item_reference_published`, then the other references by primary key | Index Scan with the access predicate, at most 1,000 rows each | BG15g |
+| Media usage ("used in"), keyset | `item_reference` primary key `(target_id, source_id, ...)` | Index Scan with keyset on `source_id` and the access predicate, Limit 50 | BG15j |
+| Media use count | `item_aggregate` | one row | BG15j |
+| Delete check | `item_reference_published`; primary key with `stage_id` | Index Only Scan, Limit 1, twice | BG15j |
+| References of one item, on write | `item_reference_source` | Index Scan, the item's rows | BG15b |
+| Media of a page's `Media` fields | primary key of `item`, `file_managed (media_id)` | one statement for the page | BG15k |
+| Tiles of a page, cold | `tile_placement_region`, then `item` primary key | two Index Scans; 0 statements warm | BG15r |
+| Tile library, 100,000 tiles | `(tenant_id, type, lower(title), id) WHERE kind = 6` | Index Scan with keyset, Limit 50 | BG15q |
+| Item delete cascades | `tile_placement_tile`, `redirect (target_item_id)`, `item_reference` primary key | Index Scans | BG15o, BG15w, BG15b |
+| Menu load, cold | `(tenant_id, menu_name, id) WHERE kind = 7` | Index Scan over the rendered menus' links, at most 10,000 per menu | BG15u |
+| Menu admin of one menu | the same | Index Scan | BG15v |
+| Links to a deleted item | `item_reference` primary key on `target_id` | Index Scan | BG15v |
+| Parent cycle check | primary key of `item` | Recursive CTE, at most `max_depth` probes | BG15t |
+| Stage cycle check | the menu index, `stage_item_revision (item_id)` | Index Scans bounded by the menu's links | BG15zb |
+| Alias lookup | unique `(tenant_id, alias, language, stage_id)` and `lower(alias)` | as today: Index Scan, cached | BG15x |
+| Stage shadow of a Live alias | `url_alias (item_id, language, stage_id)` | Index Scan inside the same statement | BG15x |
+| Redirect lookup | unique `(tenant_id, source, language)` | as today: Index Scan, cached | BG15w |
 
 No statement uses `OFFSET`. Counts shown to editors come from `item_aggregate`
 or are not shown.
 
 Page statement budgets (from `performance_counts.toml`, recorded by each
-part): tiles 4 to 0 warm and 4 to 2 cold; menus unchanged (2 cold, 3 in another
-language, 0 warm); aliases unchanged; a page showing a `Media` field adds one
-statement for its media items (all of the page's media in one read by id),
-cached with the item.
+part):
+
+| Page part | Today | After | Recorded by |
+|---|---|---|---|
+| Tiles (front, item, category, search) | 4 warm, 4 cold | 0 warm, 2 cold (3 in another language); one more cache lookup | BG15r |
+| Menus (every page with navigation) | 0 warm; 1 cold with no links, 2 with links, 3 in another language | the same | BG15u |
+| Aliases | unchanged | unchanged | BG15x |
+| A page with `Media` fields (new item and gather pages in the fixture) | today's file lookups | one statement per page for all its media | BG15k |
+| A file request | today's count, which BG15g records on the old code first (the access check runs twice for a signed in viewer) | the same | BG15g |
 
 ## Plugin API compatibility
 
@@ -993,6 +1129,8 @@ The contract changes by addition only ([Versioning.md](Versioning.md)).
   `item_tap_kinds` manifest key, and the payload then carries `kind`.
   `trovato_media`'s `tap_item_access` for its old `media` type is removed with
   that type (it is an in tree plugin).
+- `FieldType::File` is marked deprecated in the SDK (its values keep working
+  for all of 1.x; removal only in a 2.0), since new fields use `Media`.
 - Additions: `FieldType::Media`; `MediaSourceDefinition`, `tap_media_source`
   and `tap_media_source_metadata`; the `target_item` key of a `Link` value;
   `item-api.get-item` answering for a media item the caller may view (it
@@ -1017,32 +1155,45 @@ targets and a procedure; a `-- no-transaction` file that `CALL`s it and commits
 every 10,000 rows by keyset; a file that checks the counts and drops the
 source).
 
-- **Files to media (BG15e)**: every `media` content item becomes a media item
-  of type `image` or `document` by its file's MIME type, id kept; every other
-  permanent `file_managed` row gets a new media item (id new, `file_id` set,
-  author the uploader, title the file name, `alt` from `alt_text`,
-  `decorative` true when `alt_text` was the empty string); `item_reference`
-  is filled from `File` fields, embedded `/files/` paths and the old `media`
-  type's references; the `trovato_media` permissions are renamed in
-  `role_permissions`; the `media_browser` gather and its `/media` alias are
-  deleted; `file_reference` and `file_managed.alt_text` are dropped.
-- **Tiles (BG15k)**: every `tile` row becomes a tile item (id kept, type from
+- **Files to media (BG15f, then BG15g)**: revisions are immutable, so no
+  revision is rewritten. The plugin's `media` content type is converted in
+  place into a media type: its `item_type.kind` becomes `media` with source
+  `file` accepting every MIME type, its field names stay (`field_file` is the
+  source field, `field_alt_text` its alt field, beside a new `decorative`
+  field and the published image rule), and its items' `item.kind` becomes 5,
+  ids, type and revisions unchanged. BG11a refuses a kind change on a type
+  with items and a kind 5 type on a kind 0 row; the migration lifts those two
+  checks for its own statements (a session setting the triggers read) and
+  says so in its header, because there is no other way to move rows whose
+  revisions cannot change. Every other permanent `file_managed` row gets a new
+  media item of type `image`, `document`, `video` or `audio` by MIME type
+  (author the uploader, title the file name, `alt` from `alt_text`,
+  `decorative` true when `alt_text` was the empty string, published when it has
+  alt text or is not an image, unpublished otherwise), and every file's
+  `media_id` is set. `item_reference` is filled from `File` fields, embedded
+  `/files/` paths and the old `media` type's references; the `trovato_media`
+  permissions are renamed as listed under [Permissions](#permissions); the
+  `media_browser` gather and its `/media` alias are deleted (BG15f).
+  `file_reference` and `file_managed.alt_text` are dropped when serving
+  switches (BG15g).
+- **Tiles (BG15p)**: every `tile` row becomes a tile item (id kept, type from
   `tile_type`, fields from `config`, one revision) and one placement
   (`machine_name` kept, `region`, `weight`, `status`, conditions from
   `visibility` with each trailing `*` rewritten to `**` so every stored rule
   keeps its meaning); `tile` is dropped. A row whose `visibility` does not
   validate stops the migration naming it.
-- **Menu links (BG15n)**: one `menu` row per distinct `(tenant_id,
+- **Menu links (BG15u)**: one `menu` row per distinct `(tenant_id,
   menu_name)`; every `menu_link` row becomes a link item (id kept, parent kept,
   `path` `/item/{id}` or an alias of one becomes an item target, any other path
   stays a `uri`, `hidden` becomes status 0); `menu_link` is dropped. Existing
   cycles (none should exist, but the schema allowed them) are cut at the link
   with the greatest id, and the migration logs each.
-- **Aliases (BG15p)**: `url_alias.item_id` from `source = '/item/{id}'`;
-  `item_revision.alias` filled for each item's current revision from its
-  default language Live row; claims written; rows of other stages stay as
-  stage rows.
-- **Redirects (BG15o)**: additive columns with defaults; not incompatible.
+- **Aliases (BG15x)**: `url_alias.item_id` from `source = '/item/{id}'`;
+  `item_revision.alias` is added NULL ("not recorded") and no revision is
+  rewritten; claims written from the current `url_alias` rows; rows of other
+  stages stay as stage rows.
+- **Redirects (BG15w)**: additive columns with defaults, sources normalized;
+  not incompatible.
 - URLs that answered keep answering: `/media` (now the library for editors,
   403 for others, where it was a public grid of `media` items: the one URL whose
   answer changes, noted in `UPGRADING.md`), `/admin/media` (301), tile and
@@ -1068,15 +1219,19 @@ source).
 Each part is one pull request of under two hours of agent work, based on
 `main`, with its tests written first and failing on `main` before the code.
 Each part updates the documents its change makes wrong (the content model, the
-admin and plugin guides, `UPGRADING.md` for a migration) and the
-`performance_test` counts and recorded SQL when it changes a page's statements.
-Run ids follow BG15a.
+admin and plugin guides, `UPGRADING.md` for a migration), the
+`performance_test` counts and recorded SQL when it changes a page's
+statements, and the `EXPLAIN` checks of the rows it owns in
+[Performance at scale](#performance-at-scale). Run ids follow BG15a. A part
+that holds a migration and screens is split in two before it starts, not after
+an hour: every part below already has one of the two.
 
 Order: the reference index first (BG15b), because media usage, file serving
 and menu link targets all read it; then three independent chains, media
-(BG15c to BG15i), tiles (BG15j to BG15l) and menu links (BG15m, BG15n); the
-redirect storage (BG15o) at any time; aliases (BG15p) once redirects exist; and
-stages for the three kinds last (BG15q), as BG11a puts its stages last.
+(BG15c to BG15m), tiles (BG15n to BG15r) and menu links (BG15s to BG15v); the
+redirect storage (BG15w) at any time; aliases (BG15x, BG15y) once redirects
+exist; and stages for the three kinds last (BG15z, BG15za, BG15zb), as BG11a
+puts its stages last.
 
 BG11a parts named below by run id: BG11b (field constraints and
 `check_item`), BG11c (rules across fields, including `required_when`), BG11e
@@ -1084,335 +1239,489 @@ BG11a parts named below by run id: BG11b (field constraints and
 the listable predicate), BG11g (the Kind access step), BG11h (the aggregate
 store), BG11u (stages for non content kinds).
 
+### Reference index
+
 1. **The item reference index (BG15b).**
    Scope: `item_reference` as specified, written by `apply_row_effects` from
-   `RecordReference` fields and from `Link` values with `target_item` (the
-   `Media` and `File` mappings join in BG15c and BG15e); `source_live_published`
+   `RecordReference` fields and `Link` values with `target_item` (the `File`
+   and `Media` mappings join in BG15c and BG15k); `source_live_published`
    kept on status and stage changes; stage revisions' rows with their stage;
    `trovato references rebuild`; a backfill of existing `RecordReference`
-   values in the migration.
-   Migration: additive (one table, its indexes in a `-- no-transaction` file);
-   not `_incompatible_`.
+   values.
+   Migration: additive (the table; its indexes in a `-- no-transaction` file).
    Tests first: `crates/kernel/tests/item_reference_test.rs`: an item with two
    references written through `ItemService`, `trovato import`, config import
    and plugin `save-item` gets two rows each; an update dropping one drops its
    row; deleting either side deletes the rows; a stage revision's reference
    survives a Live edit and moves to Live at publish; unpublishing the source
-   clears `source_live_published`; the rebuild yields the same rows as the
-   incremental writes. Fails on `main`: no table.
-   Waits on: BG11e. Unblocks: BG15c, BG15e, BG15m.
+   clears `source_live_published`; the rebuild yields the incremental rows;
+   `EXPLAIN` of the per item read. Fails on `main`: no table.
+   Waits on: BG11e. Unblocks: BG15c, BG15s.
 
-2. **Media kind, sources and types (BG15c).**
-   Scope: kind 5 (`item_type.kind = 'media'`); `item.file_id` and its unique
-   partial index; `settings.media` with the source and source field; the
-   source registry with the five kernel sources, metadata written on create and
-   on a source field change; `MediaSourceDefinition`, `tap_media_source` and
-   `tap_media_source_metadata` (WIT and SDK additions, KNOWN_TAPS); the five
-   default types shipped as `trovato_media` config with the `alt`
-   `required_when` rule; `Media` and `File` field values mapped into
-   `item_reference`; media items Live only until BG15q.
-   Migration: additive; not `_incompatible_`.
-   Tests first: `crates/kernel/tests/media_items_test.rs`: creating an image
-   media item from an upload fills `width`, `height`, `mime`, `filesize`; an
-   image without `alt` and not decorative is refused with the
-   `required_when` code through the form, the JSON API, MCP and plugin
-   `save-item`; a decorative image without `alt` saves; a second media item on
-   the same file is refused; a test plugin's source is offered and its metadata
-   arrives from the queue; media items are absent from every listing of BG11f's
-   listing test. Fails on `main`: no kind 5.
-   Waits on: BG15b, BG11c, BG11f. Unblocks: BG15d, the image crop centre (with
-   BG15g).
+### Media
 
-3. **Media access and permissions (BG15d).**
-   Scope: the media Kind rule (view through use, own, library; create, edit,
-   delete); the seven `trovato_media` permissions replacing its four; the Lean
-   model rule and theorem; the differential test cases.
-   Migration: none (the permission rename is in BG15e's move).
+2. **Media kind, types and the published image rule (BG15c).**
+   Scope: kind 5 (`item_type.kind = 'media'`); `file_managed.media_id` and its
+   index; `settings.media` naming a source and its source field, with the
+   kernel's five sources as plain definitions (metadata extraction for
+   `image`'s width and height and every file's MIME and size); the two
+   additions to BG11c's rule grammar (`when` lists, `status` in a condition);
+   the five default types shipped as `trovato_media` config with the image
+   rule; `File` values mapped into `item_reference` through `media_id`;
+   `ItemService` creating the unpublished media item of a `File` value;
+   media Live only until BG15z; `trovato generate --media N`.
+   Migration: additive.
+   Tests first: `crates/kernel/tests/media_items_test.rs`: an image media item
+   from an upload gets `width`, `height`, `mime`, `filesize`; a published
+   image without `alt` and not decorative is refused with the `required_when`
+   code through the form, the JSON API, MCP and plugin `save-item`; the same
+   unpublished saves, and publishing it is refused; a decorative image saves;
+   a plugin `save-item` with a new image in a `File` field saves and creates
+   one unpublished media item owning the file; media items are absent from
+   every listing of BG11f's listing test. Fails on `main`: no kind 5.
+   Waits on: BG15b, BG11c, BG11f. Unblocks: BG15d, BG15e.
+
+3. **Media sources for plugins (BG15d).**
+   Scope: the source registry; `MediaSourceDefinition`, `tap_media_source`
+   and `tap_media_source_metadata` (WIT and SDK additions, `KNOWN_TAPS`); a
+   plugin source's metadata through the queue after the save; a test plugin
+   declaring one source.
+   Migration: none.
+   Tests first: `crates/kernel/tests/media_source_tap_test.rs`: the test
+   plugin's source is offered when adding a media type; a media item of it
+   saves, and its metadata fields arrive after the queue runs; a source naming
+   a MIME type the kernel refuses to store is refused at boot with the plugin
+   named. Fails on `main`: no tap.
+   Waits on: BG15c. Unblocks: plugin sources (oEmbed providers, document
+   previews).
+
+4. **Media access and permissions (BG15e).**
+   Scope: the media Kind rule; the six editor and two administration
+   permissions declared by `trovato_media`; "the media the viewer may use";
+   the Lean model rule and theorem; the differential cases.
+   Migration: none (the old permissions are renamed by BG15f).
    Tests first: cases in `crates/kernel/tests/fixtures/access_cases.json`: a
    published media item used only by a draft is not visible to an anonymous
-   viewer and is to the draft's author; a holder of `view any content` without
-   `view media` sees no media; `edit own media` edits own and not others'.
-   Fails on `main`: no kind 5.
-   Waits on: BG15c, BG11g. Unblocks: BG15e.
+   viewer and is to the draft's author; an unpublished media item used by a
+   published post is visible to its readers; a holder of `view any content`
+   sees no unused media; `edit own media` edits own and not others'. Fails on
+   `main`: no kind 5.
+   Waits on: BG15c, BG11g. Unblocks: BG15f.
 
-4. **Files move into media (BG15e).**
-   Scope: the `_incompatible_` batched move of [Upgrades](#upgrades); file and
-   derivative serving through `item.file_id`, the media view rule and
-   `item_reference` (published fast path, bounded scan); `MediaViewer` and
-   `MediaScope` rewritten on media items; `FileService::set_alt_text` and the
-   file alt form removed (the media edit form replaces them); a legacy `File`
-   field save creates the file's media item; `trovato_media` rewritten (no
-   content type, the new permissions, menu entries fixed); `/admin/media` 301.
+5. **Files move into media: the migration (BG15f).**
+   Scope: the `_incompatible_` batched move of [Upgrades](#upgrades) up to,
+   not including, the serving switch: the `media` type converted in place,
+   new media items for every other permanent file, `media_id` set, references
+   filled, permissions renamed, the `media_browser` gather and `/media` alias
+   deleted; `UPGRADING.md`.
    Migration: `_incompatible_`, three files.
    Tests first: `crates/kernel/tests/media_move_test.rs` on a fresh database:
-   seed files (an image with alt text, one decorative, one NULL, a document),
-   a `media` content item, items referencing files by `File` field and by an
-   embedded `/files/` path; after the move every permanent file has exactly one
-   media item, ids of `media` items are kept, `alt` and `decorative` match,
-   references exist; every seeded file is served to exactly the viewers it was
-   served to before (asserted against a table of expected answers recorded
-   from `main` in the test); 100,000 draft references and one published
-   reference serve an anonymous request with one index probe of the
-   published index; the permission rename gives every role holding an old
-   media permission its new one. Fails on `main`: no media kind.
-   Waits on: BG15d. Split if the first hour shows it will run over: the
-   migration and its test first, the serving switch and the plugin second, in
-   one pull request each, both `_incompatible_` (the second drops
-   `file_reference`).
-   Unblocks: BG15f, BG15h.
+   seeded files (an image with alt text, one decorative, one NULL, a document,
+   a video), a `media` content item with two revisions, items referencing
+   files by `File` field and by an embedded `/files/` path; after the move
+   every permanent file has exactly one owner, the `media` item keeps its id,
+   type and both revisions with kind 5, `alt`, `decorative` and status match
+   the rules above, references exist, every role holding an old media
+   permission holds its new one. Fails on `main`: no media kind.
+   Waits on: BG15e. Unblocks: BG15g.
 
-5. **The media library list (BG15f).**
-   Scope: `GET /admin/content/media` and `GET /media`; grid and table;
-   filters (type, status, author, language, missing alt, words); sorts;
-   keyset pager; the indexes of [Performance at scale](#performance-at-scale);
-   `/api/v1/media/browse` on media items with `after` and the added keys;
-   BL-115's `/media` row closed.
-   Migration: indexes only, `-- no-transaction`; not `_incompatible_`.
+6. **Files move into media: serving (BG15g).**
+   Scope: file and derivative serving through `media_id`, the media view rule
+   and `item_reference` (the bounded published scan, then the bounded other
+   references); `MediaViewer` and `MediaScope` on media items; the edge cache
+   purge of file URLs; the file alt form and `FileService::set_alt_text`
+   removed; `trovato_media` rewritten (no content type, its new menu
+   entries); `/admin/media` 301; `file_reference` and `file_managed.alt_text`
+   dropped.
+   Migration: `_incompatible_` (drops `file_reference`).
+   Tests first: `crates/kernel/tests/media_serving_test.rs`: a table of files
+   and viewers (anonymous, author, editor, a group member) whose expected
+   answers are recorded by the test's first commit against the old code, and
+   the same answers after; a file of a media item's earlier revision is served
+   by the same rule; a media item used by a group private post first and a
+   public post second is served to anonymous; 10,000 draft references and one
+   published one, with production statistics, use the published index (an
+   `EXPLAIN` assertion, not a timing); the statement count of a file request
+   is unchanged. Fails on `main` for the revision case.
+   Waits on: BG15f. Unblocks: BG15h, BG15k.
+
+7. **The media library list (BG15h).**
+   Scope: `GET /admin/content/media` and `GET /media`; grid and table; the
+   four sorts alone and with one type; keyset pager; kind 5's search vector in
+   `item_search_vector` and its GIN index; the indexes of its rows in
+   [Performance at scale](#performance-at-scale); BL-115's `/media` closed.
+   Migration: indexes, `-- no-transaction`.
    Tests first: `crates/kernel/tests/media_library_test.rs`: 120 media items
-   of three types page by cursor with no row twice or missed, under each sort;
-   each filter narrows; an anonymous request to `/media` answers 403 and an
-   editor's 200; `?page=3` answers 301 to the first page; `EXPLAIN` of each
-   listing statement on 10,000 seeded media uses its index with no sequential
-   scan of `item`; the admin a11y sweep includes the page. Fails on `main`
-   (`/admin/content/media` is 404).
-   Waits on: BG15e. Unblocks: BG15g, BG15i.
+   of three types page by cursor with no row twice or missed, under each sort
+   and each sort with a type; anonymous `/media` answers 403 and an editor's
+   200; `?page=3` answers 301 to the first page; `EXPLAIN` of each listing
+   statement at production statistics uses its index; the admin a11y sweep
+   includes the page. Fails on `main` (`/admin/content/media` is 404).
+   Waits on: BG15g. Unblocks: BG15i, BG15j, BG15l.
 
-6. **Media add, edit, delete and bulk delete (BG15g).**
+8. **Library filters and the browse API (BG15i).**
+   Scope: the filters (status, language, author, "mine", missing alt, words)
+   with the 5,000 row bound and "continue searching"; the word search cap;
+   `/api/v1/media/browse` on media items (permission, "may use", `after`, the
+   added keys).
+   Migration: one index (`author_id`), `-- no-transaction`.
+   Tests first: `crates/kernel/tests/media_library_filters_test.rs`: each
+   filter narrows; a filter matching one row in 6,000 stops at 5,000 examined
+   and continues from the cursor; a word matching more than 1,000 says "refine
+   your search"; the browse API keeps today's keys, refuses `page=2`, lists
+   another user's unpublished media only to `administer media`. Fails on
+   `main`.
+   Waits on: BG15h. Unblocks: BG15m.
+
+9. **Media add, edit, delete and bulk delete (BG15j).**
    Scope: the add type chooser and forms, edit, delete with the usage refusal
-   and the forced delete, the "used in" list by keyset, bulk delete with its
-   confirmation, `media_uses` in `item_aggregate`; edge cache purge of users on
-   a media edit.
+   and the forced delete, the "used in" list by keyset with the access check,
+   bulk delete with its confirmation, `media_uses` in `item_aggregate`; edge
+   cache purge of users on a media edit.
    Migration: none.
    Tests first: `crates/kernel/tests/media_admin_test.rs`: deleting a media
-   item used by a published item is refused and names it; the same with
-   `administer media` and the force box deletes and the using item renders
-   without it; a media item used only by a draft deletes after the
-   confirmation names the draft; bulk delete of five, two of them used,
-   deletes three; "used in" pages by cursor; the use count follows adds and
-   removals. Fails on `main`.
-   Waits on: BG15f, BG11h. Unblocks: image crop centre (a focal point field and
-   its editor on the media form).
+   item used by a published item, or by an open stage revision, is refused and
+   names it; `administer media` with the force box deletes and the using item
+   renders without it; a media item used only by an unpublished item deletes
+   after the confirmation names it; bulk delete of five, two used, deletes
+   three; "used in" pages by cursor and hides a draft the reader may not view;
+   the use count follows adds and removals. Fails on `main`.
+   Waits on: BG15h, BG11h. Unblocks: image crop centre (with BG15m).
 
-7. **The Media field, its formatter and the no JavaScript picker (BG15h).**
-   Scope: `FieldType::Media` (SDK addition), its settings and the field UI
-   offering it (and no longer offering `File` for new fields); `check_item`
-   judging allowed types, blog and viewability; the formatter; the widget's no
-   JavaScript markup (select of chosen and newest, "Find media" rebuild,
-   upload input with alt) and its server side handling.
-   Migration: none.
-   Tests first: `crates/kernel/tests/media_field_test.rs`: a type with a
-   `Media` field allowing images only refuses a document id through the form,
-   JSON API and plugin `save-item`; cardinality 2 refuses three; a form post
-   with the upload input and alt text creates the media item and references it;
-   "Find media" re-renders the form keeping the other values; the formatter
-   prints `alt` and nothing for a decorative image, and skips a deleted
-   media id; `item_reference` holds the uses. Fails on `main`: no `Media` type.
-   Waits on: BG15e. Unblocks: BG15i.
+10. **The Media field and its formatter (BG15k).**
+    Scope: `FieldType::Media` (SDK addition) and `File` marked deprecated;
+    its settings and the field UI offering it (and no longer offering `File`
+    for new fields); `check_item` judging allowed types, blog and
+    viewability; `Media` values into `item_reference`; the formatter with one
+    read per page; `performance_test` gains an item page and a gather page
+    with `Media` fields.
+    Migration: none.
+    Tests first: `crates/kernel/tests/media_field_test.rs`: a field allowing
+    images only refuses a document id through the form, JSON API and plugin
+    `save-item`; cardinality 2 refuses three; another blog's media is refused;
+    the formatter prints `alt`, an empty `alt` for a decorative image, and
+    skips a deleted media id; `item_reference` holds the uses; a gather page of
+    20 rows with media runs one media statement. Fails on `main`: no `Media`
+    type.
+    Waits on: BG15g. Unblocks: BG15l.
 
-8. **The media picker dialog (BG15i).** The part later work waits on.
-   Scope: one picker script replacing `media-picker.js` and
-   `admin-media-picker.js`, enhancing BG15h's markup: the dialog, allowed type
-   filter, words search, keyset "more", selection up to the remaining
-   cardinality, live region, upload tab with the type's required fields,
-   reorder and remove without drag; the `File` widget in file mode on the same
-   picker; translated strings through `trovatoText`.
-   Migration: none.
-   Tests first: a Playwright spec (`tests/e2e/media-picker.spec.ts`) that, with
-   the keyboard only, opens the picker on a cardinality 2 field, filters,
-   selects two, cannot select a third, uploads an image whose missing alt text
-   is reported in the dialog, inserts, reorders and saves; an axe check of the
-   open dialog; the same field submitted with JavaScript disabled. Fails on
-   `main`: no `Media` field.
-   Waits on: BG15f, BG15h. Unblocks: page builder image fields, rich text image
-   insert, oEmbed remote media, image crop centre's picker step.
+11. **The picker without JavaScript (BG15l).**
+    Scope: the widget's markup: the select of the chosen and the newest of
+    each allowed type, the "Find media" rebuild keeping form state, the upload
+    input with alt text creating the media item on submit; its server side
+    handling for every cardinality.
+    Migration: none.
+    Tests first: `crates/kernel/tests/media_widget_test.rs`: a form post with
+    the upload input and alt text creates the media item and references it; a
+    published image upload without alt text redisplays the form with the
+    `required_when` error next to the input; "Find media" re-renders the form
+    with the other values kept and the select filtered; the select lists the
+    newest of two allowed types merged. Fails on `main`.
+    Waits on: BG15h, BG15k. Unblocks: BG15m.
 
-9. **Tile kind, tile types and placement (BG15j).**
-   Scope: kind 6; the seven tile types with their renderers and fields;
-   `tile_placement` and `TileConditions` validated on save; `ItemService` for
-   kind 6; the tile Kind rule; render from placements and tile items as new
-   functions beside today's. Nothing migrated yet.
-   Migration: additive; not `_incompatible_`.
-   Tests first: `crates/kernel/tests/tile_items_test.rs`: one `basic` tile
-   placed in two regions renders in both and an edit shows in both; a
-   placement naming an unknown role, type, language or an invalid glob is
-   refused with the condition named; `paths` with `paths_exclude` both judged
-   (on `main` the exclusion is ignored); tile items are absent from BG11f's
-   listings. Fails on `main`: no kind 6.
-   Waits on: BG11b, BG11f, BG11g. Unblocks: BG15k.
+12. **The media picker dialog (BG15m).** The part later work waits on.
+    Scope: one picker script replacing `media-picker.js` and
+    `admin-media-picker.js`, enhancing BG15l's markup: the dialog, the allowed
+    type filter, words search, keyset "more", selection up to the remaining
+    cardinality, the live region, the upload tab with the type's required
+    fields, reorder and remove without drag; the `File` widget in file mode
+    on the same picker; strings through `trovatoText`.
+    Migration: none.
+    Tests first: a Playwright spec (`tests/e2e/media-picker.spec.ts`) that,
+    with the keyboard only, opens the picker on a cardinality 2 field,
+    filters, selects two, cannot select a third, uploads an image whose
+    missing alt text is reported in the dialog, inserts, reorders and saves;
+    an axe check of the open dialog; a `File` field chooses a file through the
+    same dialog. Fails on `main`: no `Media` field.
+    Waits on: BG15i, BG15l. Unblocks: page builder image fields, rich text
+    image insert, oEmbed remote media, image crop centre.
 
-10. **Tiles move (BG15k).**
+### Tiles
+
+13. **Tile kind and tile types (BG15n).**
+    Scope: kind 6; the seven tile types with their fields and renderers;
+    `ItemService` for kind 6; the tile Kind rule (rendering and elsewhere);
+    rendering a tile item as a new function beside today's;
+    `trovato generate --tiles N`.
+    Migration: additive.
+    Tests first: `crates/kernel/tests/tile_items_test.rs`: one tile item of
+    each type renders the HTML today's tile of the same config renders; a tile
+    item is refused through the JSON API, MCP and `item-api.get-item` to a
+    holder of `access content` and returned to `administer tiles`; tile items
+    are absent from BG11f's listings. Fails on `main`: no kind 6.
+    Waits on: BG11b, BG11f, BG11g. Unblocks: BG15o.
+
+14. **Placement and typed conditions (BG15o).**
+    Scope: `tile_placement` with its indexes and the 500 bound;
+    `TileConditions` deserialized and validated on save; `paths` and
+    `paths_exclude` judged together; the `languages` condition; rendering
+    regions from placements as new functions.
+    Migration: additive.
+    Tests first: `crates/kernel/tests/tile_placement_test.rs`: one tile placed
+    in two regions renders in both and an edit shows in both; a placement
+    naming an unknown role, type, language or an invalid glob is refused with
+    the condition named; `paths` with `paths_exclude` both judged (on `main`
+    the exclusion is ignored); a language condition; deleting the tile item
+    deletes its placements (`EXPLAIN` of the cascade uses the index). Fails on
+    `main`: no table.
+    Waits on: BG15n. Unblocks: BG15p.
+
+15. **Tiles move (BG15p).**
     Scope: the `_incompatible_` move of [Upgrades](#upgrades); pages render
-    from placements; the tile admin becomes the tile library
-    (`/admin/content/tiles`) and the placement screen
-    (`/admin/structure/tiles`, region by region); config export of
-    `tile_placement.*.yml` and tile items; config import of old `tile.*.yml`
-    files; `tile` dropped.
+    from placements and tile items; `tile` dropped; the old tile admin routes
+    answer 301 to the new ones (built in BG15q); `UPGRADING.md`.
     Migration: `_incompatible_`, three files.
     Tests first: `crates/kernel/tests/tile_move_test.rs` on a fresh database:
-    every seeded tile (one of each type, with each visibility shape including
-    `/dashboard*`) renders on exactly the pages it rendered on before; an old
-    `tile.*.yml` imports as an item and a placement; a `visibility` that does
-    not validate stops the migration naming it.
-    Waits on: BG15j. Unblocks: BG15l.
+    every seeded tile (one of each type, each visibility shape including
+    `/dashboard*`) renders on exactly the pages it rendered on before; a
+    `visibility` that does not validate stops the migration naming it.
+    Waits on: BG15o. Unblocks: BG15q, BG15r, BG15za.
 
-11. **Path conditions on three paths, compiled globs, the tile cache (BG15l).**
-    Scope: pages pass the alias, system path and unprefixed path; full glob
-    grammar; one `RegexSet` per region; the tile cache with
-    `CacheKind::Tiles`; `performance_counts.toml` updated (tiles 4 to 0 warm,
-    4 to 2 cold).
+16. **The tile library, the placement screen and tile config (BG15q).**
+    Scope: `/admin/content/tiles` (keyset, by type and name) and
+    `/admin/structure/tiles` (placements region by region, with the
+    conditions form); config export of `tile_placement.*.yml` and tile items;
+    config import of old `tile.*.yml` files as an item and a placement.
+    Migration: one index, `-- no-transaction`.
+    Tests first: `crates/kernel/tests/tile_admin_test.rs`: create a tile,
+    place it twice, export, import into a clean blog, compare; an old
+    `tile.*.yml` imports; the library pages by cursor; the a11y sweep includes
+    both screens. Fails on `main`.
+    Waits on: BG15p. Unblocks: nothing in this plan.
+
+17. **Three paths, compiled globs and the tile cache (BG15r).**
+    Scope: pages pass the alias, system path and unprefixed path; the full
+    glob grammar; one `RegexSet` per region; the tile cache with
+    `CacheKind::Tiles`; `performance_counts.toml` updated (statements and
+    cache counters); `tile_render_count_test.rs`.
     Migration: none.
     Tests first: `crates/kernel/tests/tile_conditions_test.rs`: a rule
     `/about` matches the item served at `/about` (fails on `main`, which passes
     `/item/{id}`), `/item/{id}` and `/it/about`; `/blog/*` matches `/blog/x`
     and not `/blog/x/y`, `/blog/**` both, `{news,blog}/**`, `[0-9]` classes; a
-    language condition; a placement write is seen at the next render on another
-    server after the generation poll; `performance_test` counts; 200
-    placements in one region cost the statements of 2.
-    Waits on: BG15k. Unblocks: nothing in this plan.
+    placement write is seen at the next render on another server after the
+    generation poll; `tile_render_count_test.rs` (2 and 200 placements give
+    equal statement lists).
+    Waits on: BG15p. Unblocks: nothing in this plan.
 
-12. **Menus as config and the menu link kind (BG15m).**
-    Scope: the `menu` table and `menu.*.yml`; kind 7, `item.menu_name`, the
-    default link type; `Link` values with `target_item`; `ItemService` for
-    kind 7 with the menu row lock, cycle and depth checks and the 10,000 bound;
-    the menu link Kind rule; navigation reading link items as new functions.
-    Nothing migrated yet.
-    Migration: additive; not `_incompatible_`.
-    Tests first: `crates/kernel/tests/menu_link_items_test.rs`: two concurrent
-    parent changes, A under B and B under A, held by a test barrier after
-    their first reads, leave exactly one applied and one refused, every time;
-    with the lock disabled the same test stores a cycle (proving the test
-    bites); depth beyond `max_depth` refused; a link to an item renders the
-    item's alias and the new alias after it changes; links are absent from
-    BG11f's listings. Fails on `main`: no kind 7.
-    Waits on: BG15b, BG11b, BG11f, BG11g. Unblocks: BG15n.
+### Menu links
 
-13. **Menu links move (BG15n).**
-    Scope: the `_incompatible_` move of [Upgrades](#upgrades); navigation,
-    the menu admin and the item form's menu settings on link items (menus
-    offered from the type's `settings.menus`); deleting an item deletes the
-    links that target it with children promoted; config import of old
-    `menu_link.*.yml`; `menu_link` dropped; `performance_counts.toml` SQL text
-    updated with unchanged counts.
+18. **Menus as config and the menu link kind (BG15s).**
+    Scope: the `menu` table and `menu.*.yml`; kind 7, `item.menu_name` and
+    its partial index; the default link type; `Link` values with
+    `target_item`; `ItemService` for kind 7 without the parent checks (BG15t);
+    the menu link Kind rule; navigation reading link items as new functions;
+    `trovato generate --menu-links N`.
+    Migration: additive.
+    Tests first: `crates/kernel/tests/menu_link_items_test.rs`: a link to an
+    item renders the item's alias and the new alias after it changes; a menu
+    delete is refused while it has links; links are absent from BG11f's
+    listings; `EXPLAIN` of the menu load. Fails on `main`: no kind 7.
+    Waits on: BG15b, BG11b, BG11f, BG11g. Unblocks: BG15t.
+
+19. **Serialized parent changes (BG15t).**
+    Scope: the menu row lock, the cycle and depth checks and the 10,000 bound
+    in `apply_row_effects`, for every writer.
+    Migration: none.
+    Tests first: `crates/kernel/tests/menu_parent_lock_test.rs`: two
+    concurrent parent changes, A under B and B under A, held by a test barrier
+    after their first reads, leave exactly one applied and one refused, every
+    time, through `ItemService` and through config import; with the lock
+    disabled the same test stores a cycle (the test bites); depth beyond
+    `max_depth` refused; the 10,001st link refused. Fails on `main`, where the
+    first case stores a cycle.
+    Waits on: BG15s. Unblocks: BG15u.
+
+20. **Menu links move (BG15u).**
+    Scope: its first commit, on the old code: `performance_test`'s seed gains
+    three links and a second language page, and the fixture records today's
+    counts. Then the `_incompatible_` move of [Upgrades](#upgrades);
+    navigation from link items with the same counts;
+    `menu_render_count_test.rs`; `menu_link` dropped; the fixture's SQL text
+    updated with unchanged counts; `UPGRADING.md`.
     Migration: `_incompatible_`, three files.
     Tests first: `crates/kernel/tests/menu_move_test.rs` on a fresh database:
     seeded menus with three levels, a link to an item by path and one by alias,
     an external link and a hidden link render the same trees and hrefs before
-    and after; a seeded cycle is cut and logged; deleting the target item
-    removes its link and lifts the link's children one level; the menu
-    statement counts of every `performance_test` page are unchanged, and two
-    menus of 1,000 links cost what two of 3 cost.
-    Waits on: BG15m. Unblocks: mega menu rendering, BG15q.
+    and after; a seeded cycle is cut and logged; `menu_render_count_test.rs`
+    (two menus of 1,000 links and two of 3 give equal statement lists).
+    Waits on: BG15t. Unblocks: BG15v.
 
-14. **Redirect storage owned by the kernel (BG15o).**
-    Scope: the kernel migration creating or extending `redirect` with
-    `match_kind`, `weight`, `target_item_id` and `origin`; the lookup limited
-    to exact rows with unchanged cost; a redirect to an item answering its
-    current alias; sources stored without a trailing slash; the
-    `trovato_redirects` manifest description corrected.
-    Migration: additive; not `_incompatible_`.
+21. **Menu admin, item form and deletion (BG15v).**
+    Scope: the menu admin and the item form's menu settings on link items
+    (menus offered from the type's `settings.menus`); deleting an item deletes
+    the links that target it, children promoted; config import of old
+    `menu_link.*.yml`; code link overrides in `menu.settings.overrides`.
+    Migration: none.
+    Tests first: `crates/kernel/tests/menu_admin_items_test.rs`: deleting the
+    target item removes its link and lifts the link's children one level; an
+    override of a code link's title shows; an old `menu_link.*.yml` imports;
+    the item form creates, moves and removes a link; the a11y sweep includes
+    the menu screens. Fails on `main`.
+    Waits on: BG15u. Unblocks: mega menu rendering, BG15zb.
+
+### Aliases and redirects
+
+22. **Redirect storage owned by the kernel (BG15w).**
+    Scope: the kernel migration creating or extending `redirect`
+    (`match_kind`, `weight`, `target_item_id` with its index, `origin`); the
+    guard on `trovato_redirects`' constraint; sources normalized without a
+    trailing slash, collisions kept newest and logged; the lookup limited to
+    exact rows with unchanged cost; a redirect to an item answering its
+    current alias, or 404 when the visitor may not view it; the manifest
+    description corrected.
+    Migration: additive.
     Tests first: `crates/kernel/tests/redirect_storage_test.rs`: on a database
     where the plugin never ran, the kernel's table exists and redirects
-    resolve; a redirect to an item follows the item's alias change; a stored
-    row with `match_kind` 2 is never served by the exact lookup; the redirect
-    statement count of a missed and a hit lookup is unchanged.
-    Waits on: nothing. Unblocks: BG15p, pattern redirects and the URL tester,
+    resolve, and enabling the plugin afterwards succeeds; a redirect to an item
+    follows the item's alias change and answers 404 once the item is
+    unpublished; a row with `match_kind` 2 is never served by the exact
+    lookup; two rows differing by a trailing slash normalize to one; the
+    redirect statement count of a missed and a hit lookup is unchanged. Fails
+    on `main`.
+    Waits on: nothing. Unblocks: BG15y, pattern redirects and the URL tester,
     the trailing slash setting.
 
-15. **Aliases owned by item revisions (BG15p).**
+23. **Aliases owned by item revisions (BG15x).**
     Scope: `item_revision.alias`, `url_alias.item_id` and `revision_id`;
     Live and stage saves as specified; the stage shadow in the lookup
     statement; publish and discard of alias rows; alias claims in
-    `item_unique`; automatic redirects on a Live alias change and at publish;
-    pathauto writing the revision.
+    `item_unique`.
     Migration: `_incompatible_` (the previous binary would edit Live rows from
     a stage).
     Tests first: `crates/kernel/tests/stage_alias_test.rs`: an alias changed
     on a Live item inside a stage leaves Live answering at the old alias and
     the stage at the new one (on `main` Live moves at once); the old alias does
-    not answer in the stage; publish makes the new alias current and the old one
-    a 301 to the item; discard leaves Live as it was; a second item cannot take
-    the stage's new alias on Live meanwhile; reverting a revision restores its
-    alias. Fails on `main`.
-    Waits on: BG15o, BG11e. Unblocks: per language aliases on the stage
-    overlay (with BG15q).
+    not answer in the stage; publish makes the new alias current; discard
+    leaves Live as it was; a second item cannot take the stage's new alias on
+    Live meanwhile; reverting to a revision saved after this part restores its
+    alias, and to one saved before keeps the current alias. Fails on `main`.
+    Waits on: BG11e. Unblocks: BG15y, BG15z, per language aliases on the
+    stage overlay.
 
-16. **Stages for media, tiles and menu links (BG15q).**
-    Scope: stage revisions for kinds 5, 6 and 7 on BG11u's mechanism; the
-    stage overlay in the tile cache and in the menu load statement; menu cycle
-    checks across Live and every open stage under the menu lock; publish
-    applying references, claims and alias rows through `apply_row_effects`;
-    the Live only refusal removed for the three kinds.
+24. **Automatic redirects and pathauto on revisions (BG15y).**
+    Scope: a redirect of `origin` 1 when a Live alias changes and at publish;
+    a redirect whose source becomes a live alias deleted; pathauto writing the
+    revision's alias.
     Migration: none.
-    Tests first: `crates/kernel/tests/stage_media_tiles_menus_test.rs`: a menu
-    link renamed and a new one added in a stage are invisible on Live and
-    visible in the stage until publish, then both on Live; a Live move and a
-    stage move that together would make a cycle leave one refused; a tile edited
-    in a stage renders its stage text in the stage's preview only; an image's
-    alt text changed in a stage shows in the stage only. Fails before this part,
-    which refuses the stage saves.
-    Waits on: BG11u, BG15e, BG15k, BG15n, BG15p. Unblocks: per language
-    aliases on the stage overlay.
+    Tests first: `crates/kernel/tests/alias_redirect_test.rs`: a Live alias
+    change leaves the old address a 301 to the item's new one; a publish does
+    the same; a new item taking an old alias removes the redirect; pathauto in
+    a stage writes the stage revision only. Fails on `main` (no automatic
+    redirects).
+    Waits on: BG15w, BG15x. Unblocks: nothing in this plan.
+
+### Stages
+
+25. **Stages for media (BG15z).**
+    Scope: stage revisions for kind 5 on BG11u's mechanism; a replaced file in
+    a stage revision owned by the same media item; references and claims
+    applied at publish; the Live only refusal removed for media.
+    Migration: none.
+    Tests first: `crates/kernel/tests/stage_media_test.rs`: an image's alt text
+    and its file changed in a stage show in the stage only, the new file is
+    served to stage readers and not to Live readers until publish, and the old
+    file keeps being served to Live readers. Fails before this part, which
+    refuses the stage save.
+    Waits on: BG11u, BG15g, BG15x. Unblocks: nothing in this plan.
+
+26. **Stages for tiles (BG15za).**
+    Scope: stage revisions for kind 6; the tile cache keyed by stage with the
+    overlay; the stage preview rendering the stage's tiles (fixing the Live
+    only render on `main`).
+    Migration: none.
+    Tests first: `crates/kernel/tests/stage_tiles_test.rs`: a tile edited in a
+    stage renders its stage text in the stage's preview only; a new tile
+    placed on Live config but created in a stage shows only in that stage until
+    publish. Fails on `main`, which renders Live tiles in every stage.
+    Waits on: BG11u, BG15r. Unblocks: nothing in this plan.
+
+27. **Stages for menu links (BG15zb).**
+    Scope: stage revisions for kind 7; the overlay in the menu load
+    statement; the cycle and depth checks of the stage's view and of every
+    open stage's view on a Live save, under the menu lock; publish's recheck.
+    Migration: none.
+    Tests first: `crates/kernel/tests/stage_menu_links_test.rs`: a link renamed
+    and a new one added in a stage are invisible on Live and visible in the
+    stage until publish, then both on Live; a Live move and a stage move that
+    together would make a cycle leave the second refused; a stage with 1,000
+    revised links checks within the menu index (`EXPLAIN`). Fails on `main`,
+    where a stage's menu edit changes Live rows.
+    Waits on: BG11u, BG15v, BG15x. Unblocks: per language aliases on the stage
+    overlay (with BG15x).
 
 ### Summary table
 
 | Part | Scope | Estimate | Migration | Waits on | Unblocks |
 |---|---|---|---|---|---|
-| 1 BG15b | item reference index | 1.5 h | additive | BG11e | 2, 4, 12 |
-| 2 BG15c | media kind, sources, types | 2 h | additive | 1, BG11c, BG11f | 3, crop centre |
-| 3 BG15d | media access and permissions | 1.5 h | none | 2, BG11g | 4 |
-| 4 BG15e | files move into media | 2 h (split rule) | `_incompatible_` | 3 | 5, 7 |
-| 5 BG15f | media library list | 2 h | indexes | 4 | 6, 8 |
-| 6 BG15g | media add, edit, delete, bulk | 1.75 h | none | 5, BG11h | crop centre |
-| 7 BG15h | Media field, formatter, no JS widget | 2 h | none | 4 | 8 |
-| 8 BG15i | media picker dialog | 2 h | none | 5, 7 | page builder images, rich text images, oEmbed, crop centre |
-| 9 BG15j | tile kind, types, placement | 2 h | additive | BG11b, BG11f, BG11g | 10 |
-| 10 BG15k | tiles move | 2 h | `_incompatible_` | 9 | 11, 16 |
-| 11 BG15l | three paths, globs, tile cache | 1.5 h | none | 10 | none |
-| 12 BG15m | menus as config, link kind | 2 h | additive | 1, BG11b, BG11f, BG11g | 13 |
-| 13 BG15n | menu links move | 2 h | `_incompatible_` | 12 | 16, mega menu |
-| 14 BG15o | redirect storage | 1 h | additive | nothing | 15, pattern redirects, trailing slash |
-| 15 BG15p | aliases owned by revisions | 2 h | `_incompatible_` | 14, BG11e | 16, per language aliases |
-| 16 BG15q | stages for the three kinds | 2 h | none | BG11u, 4, 10, 13, 15 | per language aliases |
+| 1 BG15b | item reference index | 1.5 h | additive | BG11e | 2, 18 |
+| 2 BG15c | media kind, types, published image rule | 2 h | additive | 1, BG11c, BG11f | 3, 4 |
+| 3 BG15d | media sources for plugins | 1.5 h | none | 2 | plugin sources |
+| 4 BG15e | media access and permissions | 1.5 h | none | 2, BG11g | 5 |
+| 5 BG15f | files move: migration | 2 h | `_incompatible_` | 4 | 6 |
+| 6 BG15g | files move: serving | 2 h | `_incompatible_` | 5 | 7, 10, 25 |
+| 7 BG15h | media library list | 2 h | indexes | 6 | 8, 9, 11 |
+| 8 BG15i | library filters, browse API | 1.5 h | one index | 7 | 12 |
+| 9 BG15j | media add, edit, delete, bulk | 2 h | none | 7, BG11h | crop centre |
+| 10 BG15k | Media field and formatter | 1.5 h | none | 6 | 11 |
+| 11 BG15l | picker without JavaScript | 1.5 h | none | 7, 10 | 12 |
+| 12 BG15m | media picker dialog | 2 h | none | 8, 11 | page builder images, rich text images, oEmbed, crop centre |
+| 13 BG15n | tile kind and types | 2 h | additive | BG11b, BG11f, BG11g | 14 |
+| 14 BG15o | placement and typed conditions | 1.5 h | additive | 13 | 15 |
+| 15 BG15p | tiles move | 2 h | `_incompatible_` | 14 | 16, 17 |
+| 16 BG15q | tile library, placement screen, config | 2 h | one index | 15 | none |
+| 17 BG15r | three paths, globs, tile cache | 1.5 h | none | 15 | 26 |
+| 18 BG15s | menus as config, link kind | 1.5 h | additive | 1, BG11b, BG11f, BG11g | 19 |
+| 19 BG15t | serialized parent changes | 1.5 h | none | 18 | 20 |
+| 20 BG15u | menu links move | 2 h | `_incompatible_` | 19 | 21 |
+| 21 BG15v | menu admin, item form, deletion | 2 h | none | 20 | 27, mega menu |
+| 22 BG15w | redirect storage | 1.5 h | additive | nothing | 24, pattern redirects, trailing slash |
+| 23 BG15x | aliases owned by revisions | 2 h | `_incompatible_` | BG11e | 24, 25, 27, per language aliases |
+| 24 BG15y | automatic redirects, pathauto | 1.5 h | none | 22, 23 | none |
+| 25 BG15z | stages for media | 1.5 h | none | BG11u, 6, 23 | none |
+| 26 BG15za | stages for tiles | 1.5 h | none | BG11u, 17 | none |
+| 27 BG15zb | stages for menu links | 2 h | none | BG11u, 21, 23 | per language aliases |
 
-Sixteen parts, about 29 hours of agent work.
+Twenty-seven parts, about 47 hours of agent work.
 
-**Parallel.** Part 14 has no dependency and can start at once. Once BG11e
-lands, part 1 can start; once BG11b, BG11f and BG11g land, part 9 can start.
-After part 1, the media chain (2 to 8), the tile chain (9 to 11) and the menu
-chain (12, 13) run beside each other; within the media chain, 6 and 7 run
-beside each other after their parents. Part 15 can run beside all three chains.
-Part 16 is last.
+**Parallel.** Part 22 has no dependency and can start at once. Once BG11e
+lands, parts 1 and 23 can start; once BG11b, BG11f and BG11g land, part 13
+can start. After part 1, the media chain (2 to 12), the tile chain (13 to 17)
+and the menu chain (18 to 21) run beside each other. Inside the media chain,
+3 runs beside 4 to 12; 8, 9 and 10 run beside each other after 7 (10 needs
+only 6); inside the tile chain, 16 and 17 run beside each other. The three
+stage parts run beside each other once BG11u and their own chain have landed.
 
 ## Later work this plan unblocks
 
 | Later work | Waits on |
 |---|---|
-| Page builder image fields (a `Media` field in page builder components) | BG15i |
-| Rich text image insert (the editor's image button opens the picker and stores a media reference in the text) | BG15i, with the embedded reference written into `item_reference` by the same row effects |
-| Image crop centre on derivatives (a focal point field on the `image` type, used by image styles) | BG15c, BG15g, BG15i |
-| oEmbed remote media (fetching the provider's embed and thumbnail for `remote_video`) | BG15c, BG15i |
-| Per language aliases on the stage overlay | BG15p, BG15q |
-| Pattern redirects and the URL tester | BG15o |
-| The trailing slash setting | BG15o |
-| Mega menu rendering | BG15n |
+| Page builder image fields (a `Media` field in page builder components) | BG15m |
+| Rich text image insert (the editor's image button opens the picker and stores a media reference in the text) | BG15m, with the embedded reference written into `item_reference` by the same row effects |
+| Image crop centre on derivatives (a focal point field on the `image` type, used by image styles) | BG15c, BG15j, BG15m |
+| oEmbed remote media (fetching the provider's embed and thumbnail for `remote_video`) | BG15c, BG15d, BG15m |
+| Per language aliases on the stage overlay | BG15x, BG15zb (and BG15z, BG15za for media and tile translations) |
+| Pattern redirects and the URL tester | BG15w |
+| The trailing slash setting | BG15w |
+| Mega menu rendering | BG15v |
 
 ## Where each requirement is answered
 
 | Requirement | Section |
 |---|---|
-| Media item kind and media types | [Media](#media), parts 2 to 4 |
+| Media item kind and media types | [Media](#media), parts 2, 4 |
 | Binary stays in `FileStorage` | [Shape](#shape) of Media |
 | Alt text required through generic validation | [Shape](#shape) of Media, part 2 |
-| Reuse and usage tracking replacing `file_reference` | [The item reference index](#the-item-reference-index), parts 1, 4 |
-| Deletion refused while used unless forced | [Shape](#shape) of Media, part 6 |
-| Image styles and private file access unchanged | [Access on every read path](#access-on-every-read-path), part 4 |
-| Library at `/admin/content/media` and `/media`, six permissions | [The media library](#the-media-library), [Permissions](#permissions), parts 3, 5, 6 |
-| Plugins register media sources | [Shape](#shape) of Media, part 2 |
-| The Media field and the picker, and the part that delivers it | [The Media field and the media picker](#the-media-field-and-the-media-picker), parts 7, 8 (BG15i) |
-| Tiles as items, placement as config, typed conditions, three paths, compiled globs | [Tiles](#tiles), parts 9 to 11 |
-| Menu config, link items, code links, link types, rendering cost, item targets, deletion, serialized parents | [Menu links](#menu-links), parts 12, 13 |
-| Aliases and redirects, staged aliases, pattern and trailing slash readiness | [Aliases and redirects](#aliases-and-redirects), parts 14, 15 |
-| Staged menu links and aliases | [Stages](#stages), parts 15, 16 |
+| Reuse and usage tracking replacing `file_reference` | [The item reference index](#the-item-reference-index), parts 1, 5, 6 |
+| Deletion refused while used unless forced | [Shape](#shape) of Media, part 9 |
+| Image styles and private file access unchanged | [Access on every read path](#access-on-every-read-path), part 6 |
+| Library at `/admin/content/media` and `/media`, six permissions | [The media library](#the-media-library), [Permissions](#permissions), parts 4, 7, 8, 9 |
+| Plugins register media sources | [Shape](#shape) of Media, part 3 |
+| The Media field and the picker, and the part that delivers it | [The Media field and the media picker](#the-media-field-and-the-media-picker), parts 10, 11, 12 (BG15m) |
+| Tiles as items, placement as config, typed conditions, three paths, compiled globs | [Tiles](#tiles), parts 13 to 17 |
+| Menu config, link items, code links, link types, rendering cost, item targets, deletion, serialized parents | [Menu links](#menu-links), parts 18 to 21 |
+| Aliases and redirects, staged aliases, pattern and trailing slash readiness | [Aliases and redirects](#aliases-and-redirects), parts 22 to 24 |
+| Staged media, tiles, menu links and aliases | [Stages](#stages), parts 23, 25 to 27 |
 | Plugin API additions only | [Plugin API compatibility](#plugin-api-compatibility) |
 | Scale and query budgets | [Performance at scale](#performance-at-scale) |
 | Access on every read path | [Access on every read path](#access-on-every-read-path) |
