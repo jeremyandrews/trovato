@@ -59,4 +59,19 @@ pub const ALLOWED: &[(&str, &str, &str)] = &[
         "/api/v1/tools/{name}",
         "the generic tools endpoint: calls any registered tool through the invoker, the adapter every named route specialises",
     ),
+    (
+        "GET",
+        "/api/v1/votes/{kind}/{target_type}/{target_id}",
+        "the caller's own vote and the public aggregates of one target, answered per vote kind with that kind's own permissions and visibility, not a site operation an assistant plans with",
+    ),
+    (
+        "PUT",
+        "/api/v1/votes/{kind}/{target_type}/{target_id}",
+        "casts or changes the caller's own vote; a personal reaction authorised by the vote kind's permission, rate limited per user, which an assistant must not cast on someone's behalf",
+    ),
+    (
+        "DELETE",
+        "/api/v1/votes/{kind}/{target_type}/{target_id}",
+        "retracts the caller's own vote; a personal reaction, see the PUT entry",
+    ),
 ];
