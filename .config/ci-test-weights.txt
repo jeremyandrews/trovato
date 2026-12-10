@@ -212,6 +212,7 @@ trovato-kernel::i18n_plural_catalogue_test 3.6
 trovato-kernel::image_metadata_test 7.0
 trovato-kernel::import_change_type_test 9.0
 trovato-kernel::import_delete_test 17.4
+trovato-kernel::import_groups_test 30.0
 trovato-kernel::import_job_test 11.0
 trovato-kernel::import_long_run_test 6.3
 trovato-kernel::import_security_events_test 8.3
