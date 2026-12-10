@@ -326,6 +326,14 @@ refused before this release). To use it: enable the provider plugin, set
 `SLOT_GEO_GEOCODE`, restart. A chosen plugin that is missing, disabled or does
 not offer the slot stops the server at startup, naming it.
 
+### A new plugin, `trovato_doc_ingest`, and the `administer doc ingest` permission
+
+What changed: the plugin converts a document attached to an item (DOCX, ODT, PDF with a text layer) into Markdown in a long text field of the same item. It is off by default and its migration adds two tables of its own, `doc_ingest_mapping` and `doc_ingest_status`; no kernel table changes.
+
+Who is affected: only a site that enables it. Enabling it registers the permission `administer doc ingest`, held by no role until you grant it (administrators hold it already). The admin page is at `/admin/config/content/doc-ingest`. See [Document ingest](docs/doc-ingest.md).
+
+How to find out: nothing to check first. Rolling back to the previous release leaves the two tables unused.
+
 
 ## v0.106.0 — 2026-12-06
 
