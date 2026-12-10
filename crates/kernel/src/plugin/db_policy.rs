@@ -210,6 +210,22 @@ const PROTECTED_TABLES: &[&str] = &[
     "webhook",
 ];
 
+/// Protected tables that one named plugin owns and may reach through the
+/// structured `db` calls (never raw SQL): `(plugin, table)`.
+///
+/// The floor keeps every other plugin away from a table that holds secrets.
+/// The webhooks plugin must read its own endpoint rows to sign a delivery, so
+/// it alone is let through to `webhook`.
+const OWNER_EXEMPT: &[(&str, &str)] = &[("trovato_webhooks", "webhook")];
+
+/// Is `table` one that `plugin` owns despite the floor?
+fn owner_exempt(plugin: &str, table: &str) -> bool {
+    let bare = bare_table_name(table);
+    OWNER_EXEMPT
+        .iter()
+        .any(|(p, t)| *p == plugin && bare.eq_ignore_ascii_case(t))
+}
+
 /// Is this table off limits to every plugin?
 ///
 /// Compares the bare table name, case-insensitively, with any quoting and any
@@ -294,7 +310,7 @@ impl DbPolicy {
         // table it owns or testing the fence, and both are worth a line in the
         // log at load time rather than a denial per call.
         tables.retain(|table| {
-            if is_protected_table(table) {
+            if is_protected_table(table) && !owner_exempt(&info.name, table) {
                 warn!(
                     plugin = %info.name,
                     table = %table,
@@ -317,7 +333,7 @@ impl DbPolicy {
         // The floor comes first and does not consult the allowlist: the
         // allowlist is built from what the plugin declared, so asking it about
         // a protected table would be asking the plugin.
-        if is_protected_table(table) {
+        if is_protected_table(table) && !owner_exempt(&self.plugin, table) {
             return Err(format!(
                 "{TABLE_PROTECTED}: {table} (plugin {})",
                 self.plugin
@@ -491,6 +507,16 @@ mod tests {
                 "{table} must be refused even when declared"
             );
         }
+    }
+
+    /// Only the webhooks plugin reaches its own `webhook` table; any other
+    /// plugin is refused it even when it declares it.
+    #[test]
+    fn the_webhooks_plugin_alone_reaches_the_webhook_table() {
+        let owner = DbPolicy::from_parts("trovato_webhooks", ["webhook".to_string()], false);
+        assert!(owner.check_table("webhook").is_ok());
+        let other = DbPolicy::from_parts("greedy", ["webhook".to_string()], false);
+        assert!(other.check_table("webhook").is_err());
     }
 
     /// Quoting, case and a schema qualifier are spellings of one table, so the
