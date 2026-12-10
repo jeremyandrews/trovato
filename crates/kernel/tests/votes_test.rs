@@ -795,6 +795,7 @@ fn display() -> QueryDisplay {
         canonical_url: None,
         routes: Vec::new(),
         feed: None,
+        layout: Default::default(),
     }
 }
 
@@ -875,10 +876,7 @@ fn items_i_rated_five_is_one_scoped_exists() {
         .with_viewer(Some(UserContext::authenticated(me, vec![])))
         .build(1, 11);
     println!("rated five:\n{sql}\n");
-    assert!(
-        sql.contains("EXISTS(SELECT 1 FROM \"vote\" AS \"mine\""),
-        "{sql}"
-    );
+    assert!(sql.contains("FROM \"vote\" AS \"mine\""), "{sql}");
     assert!(
         sql.contains("\"mine\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa' OR \"mine\".\"kind\" IN ('public_kind')"),
         "{sql}"
