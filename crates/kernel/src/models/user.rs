@@ -993,6 +993,8 @@ mod tests {
             consent_version: None,
             data_retention_days: None,
             pass_changed: None,
+            credential_grant: None,
+            underlying_admin: false,
         }
     }
 
