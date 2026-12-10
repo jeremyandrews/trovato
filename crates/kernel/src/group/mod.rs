@@ -13,6 +13,7 @@
 //!
 //! See `docs/groups.md`.
 
+pub mod conversation;
 pub mod flows;
 pub mod rules;
 pub mod service;
