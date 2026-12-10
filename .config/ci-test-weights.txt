@@ -260,6 +260,7 @@ trovato-kernel::nav_landmarks_test 4.7
 trovato-kernel::one_administrator_test 3.9
 trovato-kernel::owned_vocabulary_test 9.6
 trovato-kernel::page_builder_components_test 6.6
+trovato-kernel::page_cache_test 41.0
 trovato-kernel::page_meta_head_test 4.4
 trovato-kernel::pagefind_fragment_test 4.2
 trovato-kernel::password_policy_test 8.8
