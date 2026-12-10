@@ -1,0 +1,39 @@
+name = "trovato_doc_ingest"
+description = "Converts an uploaded document (DOCX, ODT, PDF) into a Markdown long text field of the same item"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = [
+    "tap_perm",
+    "tap_menu",
+    "tap_admin_nav",
+    "tap_api",
+    "tap_item_insert",
+    "tap_item_update",
+    "tap_item_delete",
+    "tap_queue_info",
+    "tap_queue_worker",
+    "tap_form_alter",
+    "tap_form_ajax",
+]
+weight = 0
+
+[migrations]
+files = [
+    "migrations/001_create_doc_ingest.sql",
+    "migrations/002_status_target.sql",
+]
+
+# `doc-convert` and `item-api` do the work, from the queue as the background
+# principal, so `item_background` is declared. `db` with `raw_sql` reads the
+# content types' field lists and the items a "convert existing" run selects,
+# which the structured `db` calls cannot join; every write goes through its
+# own two tables or through `item-api`.
+[capabilities]
+host_interfaces = ["db", "doc-convert", "item-api", "logging", "queue"]
+db_tables = ["item_type", "item"]
+raw_sql = true
+item_background = true

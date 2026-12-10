@@ -140,6 +140,33 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Search takes `type` and `sort`; plugins get `search-items`
+
+`/search` and `GET /api/v1/search` now read `type` (repeat it or give a comma
+list) and `sort` (`relevance`, `newest`, `oldest`, `title`). Existing `q` and
+paging URLs behave as before. Nothing to migrate.
+
+A request that carries `type` or `sort` is answered by the server, never by the
+in browser Pagefind index (which holds neither), so the filter form is on the
+server results page; the pager keeps every parameter.
+
+- **Sites with a custom `search.html`.** The kernel template now renders a
+  filter form after the search box and builds its pager links from
+  `pager_query`. A site template that is not updated keeps working, but shows no
+  controls and its pager links drop `type` and `sort`. To offer them, render the
+  new context values: `type_options` (`name`, `label`, `checked`),
+  `sort_options` (`value`, `label`, `selected`), `filters_active`, `limit_param`
+  (the page size when it is not the default, kept as a hidden field) and
+  `pager_query` (every pair of the request except `page`; print it as
+  `/search?{{ pager_query }}&page={{ next_page }}`). Copy the form from the
+  kernel's `templates/search.html`; it is a GET form with a fieldset and
+  legend, labelled controls and no script.
+- **Plugin authors.** The new `search-items` call (`trovato_sdk::host::search_items`,
+  `item-api` interface) runs the site search as the acting user with the access
+  rules of `/search`, restricted by content type or by a list of item ids (at
+  most 10,000; more is `ERR_ITEM_SEARCH_IDS_TOO_MANY`, -67). It is additive: a
+  plugin that does not use it is unaffected.
+
 ### API tokens carry scopes; existing tokens become read only and expire within a year
 
 What changed: every API token now has a grant, a set of scopes (`content:read`, `content:write`, `full`), an optional tool allowlist, an `apply` bit and an expiry of at most one year. A token reaches only what its user's permissions and its scopes both allow, and a token without `full` is never an administrator and is refused account management (`/api/tokens`, `/user/...`), every `/admin` page and `/oauth/authorize`; an allowlist holds at most 32 exact names or `<owner>_*` patterns. A token that is revoked, expired or whose owner is blocked is refused on its next request, and the MCP server no longer caches permissions for a session.
@@ -298,6 +325,14 @@ declares a host interface named `geo` is not affected either (the name was
 refused before this release). To use it: enable the provider plugin, set
 `SLOT_GEO_GEOCODE`, restart. A chosen plugin that is missing, disabled or does
 not offer the slot stops the server at startup, naming it.
+
+### A new plugin, `trovato_doc_ingest`, and the `administer doc ingest` permission
+
+What changed: the plugin converts a document attached to an item (DOCX, ODT, PDF with a text layer) into Markdown in a long text field of the same item. It is off by default and its migration adds two tables of its own, `doc_ingest_mapping` and `doc_ingest_status`; no kernel table changes.
+
+Who is affected: only a site that enables it. Enabling it registers the permission `administer doc ingest`, held by no role until you grant it (administrators hold it already). The admin page is at `/admin/config/content/doc-ingest`. See [Document ingest](docs/doc-ingest.md).
+
+How to find out: nothing to check first. Rolling back to the previous release leaves the two tables unused.
 
 
 ## v0.106.0 — 2026-12-06

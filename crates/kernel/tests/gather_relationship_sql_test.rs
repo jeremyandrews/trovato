@@ -292,7 +292,7 @@ fn a_private_table_scope_is_in_every_subquery_and_join() {
     println!("private rows, exists:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" WHERE EXISTS(SELECT 1 FROM \"test_bookmark\" AS \"bm\" WHERE \"bm\".\"item_id\" = \"item\".\"id\" AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa' AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000cc') LIMIT 21 OFFSET 0"
+        "SELECT \"item\".* FROM \"item\" WHERE EXISTS(SELECT 1 FROM \"test_bookmark\" AS \"bm\" WHERE \"bm\".\"item_id\" = \"item\".\"id\" AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa' AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000cc') ORDER BY \"item\".\"id\" ASC LIMIT 21 OFFSET 0"
     );
     let json = serde_json::json!({
         "base_table": "item", "stage_aware": false,
@@ -305,7 +305,7 @@ fn a_private_table_scope_is_in_every_subquery_and_join() {
     println!("private rows, join, anonymous:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" LEFT JOIN \"test_bookmark\" AS \"bm\" ON \"item\".\"id\" = \"bm\".\"item_id\" AND \"bm\".\"user_id\" = '00000000-0000-0000-0000-000000000000' LIMIT 21 OFFSET 0"
+        "SELECT \"item\".* FROM \"item\" LEFT JOIN \"test_bookmark\" AS \"bm\" ON \"item\".\"id\" = \"bm\".\"item_id\" AND \"bm\".\"user_id\" = '00000000-0000-0000-0000-000000000000' ORDER BY \"item\".\"id\" ASC LIMIT 21 OFFSET 0"
     );
 }
 

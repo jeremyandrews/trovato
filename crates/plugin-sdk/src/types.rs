@@ -4138,3 +4138,28 @@ mod tests {
         );
     }
 }
+
+/// One result of [`crate::host::search_items`] (B257).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// The item's id.
+    pub id: String,
+    /// The item's content type.
+    #[serde(rename = "type")]
+    pub item_type: String,
+    /// The item's title.
+    pub title: String,
+    /// A highlighted excerpt: **HTML** in which the text is escaped and each
+    /// match is wrapped in `<mark>`. `None` when the user may not see the
+    /// item's body.
+    pub excerpt: Option<String>,
+}
+
+/// A page of [`SearchHit`]s and the total, counted after access filtering.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchHits {
+    /// This page, in the order asked for.
+    pub items: Vec<SearchHit>,
+    /// Every result the user may see, across all pages.
+    pub total: i64,
+}

@@ -106,7 +106,7 @@ refuses the call with a documented error rather than truncating it.
 | **Forms** | `tap_form_alter` | the form as JSON (`form_id`, `elements`, `libraries`) | the form, altered; plugins chain in weight order |
 | **Forms** | `tap_form_validate` | `{form_id, values}` (rendered inputs only, no passwords) | `{}` or `{"errors": ["msg" or {"field", "message"}]}` |
 | **Forms** | `tap_form_submit` | `{form_id, values, item_id}` | ignored; fires once after a successful save |
-| **Forms** | `tap_form_ajax` | `{trigger, form_id, values}` (CSRF, form access checked; full host API) | `{"commands": [...]}` or `{}` |
+| **Forms** | `tap_form_ajax` | `{trigger, form_id, item_id, values}` (CSRF, form access checked; `item_id` is the edited item or `null`; full host API) | `{"commands": [...]}` or `{}` |
 | **System** | `tap_menu` | - | `Vec<MenuDefinition>` |
 | **System** | `tap_perm` | - | `Vec<PermissionDefinition>` |
 | **System** | `tap_admin_nav` | - | `Vec<AdminNavDefinition>` |

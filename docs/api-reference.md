@@ -322,6 +322,8 @@ GET /api/v1/search?q=hello&page=1&per_page=10
 | Query Param | Default | Range | Description        |
 |-------------|--------:|------:|--------------------|
 | `q`         |         |       | Search query       |
+| `type`      | all     |       | Only these content types; repeat it or give a comma list (`type=page,story`). A type the site lacks is ignored |
+| `sort`      | `relevance` |   | `relevance`, `newest`, `oldest` or `title`; anything else is `relevance`. Ties break on the item id |
 | `page`      |       1 |   1+  | Page number        |
 | `per_page`  |      10 | 1–50  | Results per page (`limit` is an alias) |
 
@@ -415,6 +417,30 @@ size; `page` picks the page.
   "per_page": 10
 }
 ```
+
+An Item gather is access checked one bounded scan of candidates at a time
+(`GATHER_ACCESS_MAX_SCAN`). Past that scan the response says so beside the
+four fields above: `total_is_lower_bound: true` when `total` is only what the
+scan counted, `access_capped: true` when the page is short because the scan
+stopped, and `next`, the request to send for the rest, whenever `page + 1`
+alone is not it:
+
+```json
+{
+  "data": [ ... ],
+  "total": 1010,
+  "page": 101,
+  "per_page": 10,
+  "total_is_lower_bound": true,
+  "next": { "page": 102, "page_at": "1010.4f1c...0d2e.0.9a8b7c6d5e4f" }
+}
+```
+
+Send `page_at` back as given, with `page` (a query parameter here, a
+field of the body for the ad hoc query below). The fields are left out when they
+would say nothing, so a gather that fits one scan answers in the four field
+shape. The guarantee is in
+[Design-Query-Engine.md](design/Design-Query-Engine.md#paging-guarantee).
 
 ### Ad-Hoc Query
 

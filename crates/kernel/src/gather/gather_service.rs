@@ -12,6 +12,7 @@ use super::category_service::CategoryService;
 use super::extension::GatherExtensionRegistry;
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
+use super::paging;
 use super::query_builder::GatherQueryBuilder;
 use super::types::{
     AggregateFunction, ContextualValue, FilterOperator, FilterValue, GatherQuery, GatherResult,
@@ -78,6 +79,19 @@ const OUTBOUND_ALIAS_CAPACITY: u64 = 500;
 // candidate set that the gather's own filters/sorts/pagination — and the
 // access pass — compose over. No hard cosine-distance cutoff is applied
 // (thresholds are model-specific and easy to misconfigure, PF-4 sub-decision 2).
+
+/// What an access checked page tells its pager beyond its rows
+/// (`gather/paging.rs`).
+struct AccessPaging {
+    /// Whether the total is only a lower bound.
+    total_is_lower_bound: bool,
+    /// The page a "next" link asks for, if any.
+    next: Option<u32>,
+    /// The `page_at` of a "next" link that asks for this page again.
+    retry_at: Option<String>,
+    /// `page_at` tokens for the pages around this one.
+    page_at: std::collections::BTreeMap<u32, String>,
+}
 
 /// Service for executing Gather queries.
 pub struct GatherService {
@@ -1858,11 +1872,21 @@ impl GatherService {
 
         // Execute count and main queries with a statement timeout for safety.
         // Use a transaction so SET LOCAL applies correctly and resets on commit/rollback.
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("failed to begin transaction")?;
+        //
+        // An access checked page is placed by a counting scan and then read by
+        // windows over the same candidate positions (B399), so both read one
+        // snapshot: under READ COMMITTED a row committed between them shifts
+        // every later position, and a window would miss the page's last rows.
+        let access_checked =
+            record_ctx.is_none() && self.item_access.get().is_some() && !plain_rows;
+        let mut tx = if access_checked {
+            self.pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .await
+        } else {
+            self.pool.begin().await
+        }
+        .context("failed to begin transaction")?;
 
         // Set the statement timeout within this transaction: 10 seconds for a
         // site's gather, the raw path's 5 for a plugin's.
@@ -1879,7 +1903,7 @@ impl GatherService {
         // an exact SQL predicate, so its SQL count is already that; so is an
         // unwired harness's, which enforces nothing, and so is a plugin's own
         // table's, which has no viewer semantics.
-        let sql_total = if record_ctx.is_some() || self.item_access.get().is_none() || plain_rows {
+        let sql_total = if !access_checked {
             let count_sql = builder.build_count();
             let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
                 .fetch_one(&mut *tx)
@@ -1892,12 +1916,13 @@ impl GatherService {
 
         // Item-access + over-fetch/backfill (Story 3.4, §4 / D-26) then
         // field-level filtering across the page.
-        let (mut rows, access_capped, visible_total) = if plain_rows {
+        let (mut rows, access_capped, visible_total, access_paging) = if plain_rows {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
             (
                 Self::fetch_window(&builder, page, per_page, &mut tx).await?,
                 false,
+                None,
                 None,
             )
         } else if let Some(rc) = &record_ctx {
@@ -1908,9 +1933,13 @@ impl GatherService {
             let (rows, capped) = self
                 .fetch_record_page(&builder, &viewer, page, per_page, &mut tx, rc)
                 .await?;
-            (rows, capped, None)
+            (rows, capped, None, None)
         } else {
-            self.fetch_access_filtered(
+            // Boxed: the access pass holds the planner, its windows and the
+            // checks' futures, and inline it pushes a debug build's test
+            // threads, which nest a whole request in one future, past their
+            // stack.
+            Box::pin(self.fetch_access_filtered(
                 &builder,
                 &viewer,
                 page,
@@ -1920,7 +1949,8 @@ impl GatherService {
                 &field_map,
                 &whole_fields_keys,
                 &output_keys,
-            )
+                context.page_at.as_deref(),
+            ))
             .await?
         };
 
@@ -1956,7 +1986,17 @@ impl GatherService {
         }
 
         let total = visible_total.or(sql_total).unwrap_or(0);
-        Ok(GatherResult::new(rows, total, page, per_page).with_access_capped(access_capped))
+        let mut result =
+            GatherResult::new(rows, total, page, per_page).with_access_capped(access_capped);
+        if let Some(paging) = access_paging {
+            result = result.with_access_paging(
+                paging.total_is_lower_bound,
+                paging.next,
+                paging.retry_at,
+                paging.page_at,
+            );
+        }
+        Ok(result)
     }
 
     /// Give each row a `url`: its URL alias when it has one, `/item/{id}`
@@ -2367,27 +2407,46 @@ impl GatherService {
         field_map: &[(String, String)],
         whole_fields_keys: &[String],
         output_keys: &[String],
-    ) -> Result<(Vec<serde_json::Value>, bool, Option<u64>)> {
+        page_at: Option<&str>,
+    ) -> Result<(
+        Vec<serde_json::Value>,
+        bool,
+        Option<u64>,
+        Option<AccessPaging>,
+    )> {
         let Some(items) = self.item_access.get() else {
             // Unwired test harness: no enforcement, single window.
             return Ok((
                 Self::fetch_window(builder, page, per_page, tx).await?,
                 false,
                 None,
+                None,
             ));
         };
 
-        let page_size = per_page.max(1) as usize;
-        let max_scan = u64::from(self.access.max_scan);
-
-        // What the viewer can see, counted: the candidates' access columns in
-        // rank order, one query up to the scan cap, each decided by the same
-        // `check_access` the page uses. `total` and the pager are this count, so
-        // they never include a row the viewer cannot see; past the cap they
-        // count what was scanned. Page N starts at the raw position of the
-        // visible row that opens it, so pages neither overlap nor skip; a page
-        // the count does not reach starts where the raw offset would have.
+        // Every paging decision (where the page starts, each window's size,
+        // which rows it keeps, the total and the capped signal) is the
+        // planner's (`gather/paging.rs`); SQL only fetches what it names.
         //
+        // A pager link past page 1 carries an anchor (`page_at`): how many
+        // visible rows lie up to a guard row the viewer sees, bound to this
+        // query and viewer by a fingerprint. Where the guard now stands is
+        // looked up here, and the viewer must still see it; a page counts on
+        // from there, so a reader reaches pages past the first `max_scan`
+        // candidates while no request decides more than `max_scan` of them.
+        // Hashed only for a request that reads or writes a token.
+        let make_fingerprint = || paging::query_fingerprint(&builder.build_window(0, 1), viewer.id);
+        let incoming_fingerprint = page_at.map(|_| make_fingerprint());
+        let anchor = page_at
+            .zip(incoming_fingerprint.as_deref())
+            .and_then(|(t, fp)| paging::PageAnchor::from_token(t, fp));
+        let request = match anchor {
+            Some(anchor) => paging::PageRequest::anchored(page, anchor),
+            None => paging::PageRequest::page(page),
+        };
+        let mut planner = paging::PagePlanner::new(&request, per_page, self.access);
+        let page_size = per_page.max(1) as usize;
+
         // The scan names the five columns it reads rather than turning each
         // whole row into JSON: `to_jsonb` of the row would decompress every
         // candidate's field document, up to `max_scan` of them a request.
@@ -2395,139 +2454,81 @@ impl GatherService {
         // When a plugin declared item fields it decides access from (B411),
         // the scan also reads those keys, and only for the declared types,
         // from the column the builder projects them in.
-        let scan_sql = builder.build_window(0, max_scan);
         let access_fields = if builder.projects_access_fields() {
             format!(", '{c}', to_jsonb(t.{c})", c = access::ACCESS_FIELDS_COLUMN)
         } else {
             String::new()
         };
-        let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
+        let access_object = format!(
+            "jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
              'author_id', to_jsonb(t.author_id), 'stage_id', to_jsonb(t.stage_id), \
-             'status', to_jsonb(t.status){access_fields}) FROM ({scan_sql}) t"
-        )))
-        .fetch_all(&mut **tx)
-        .await
-        .context("failed to execute access count query")?;
-        // When group rules can apply, one batch check: the group facts for
-        // every candidate come from one query on this transaction (B298a),
-        // not one per row. Otherwise each candidate is checked as it is
-        // read, holding one reconstructed row at a time, as before groups.
-        let group_aware = items.groups_may_apply(viewer).await;
-        let mut visible_positions: Vec<u64> = Vec::new();
-        if group_aware {
-            let candidate_items: Vec<Option<crate::models::Item>> = candidates
-                .iter()
-                .map(access::access_item_from_row)
-                .collect();
-            let groups = items
-                .group_prefetch(tx, &candidate_items, "view", viewer)
-                .await;
-            for (position, item) in candidate_items.iter().enumerate() {
-                if let Some(item) = item
-                    && items
-                        .check_access_prefetched(item, "view", viewer, &groups)
-                        .await
-                        .unwrap_or(false)
-                {
-                    visible_positions.push(position as u64);
-                }
-            }
+             'status', to_jsonb(t.status){access_fields})"
+        );
+
+        if let Some(guard) = planner.guard_lookup() {
+            let found = Box::pin(Self::locate_guard(
+                builder,
+                items,
+                viewer,
+                tx,
+                &access_object,
+                guard,
+            ))
+            .await?;
+            planner.confirm_guard(found);
+        }
+
+        // What the viewer can see, counted: the candidates' access columns in
+        // rank order, one query up to the scan cap, each decided by the same
+        // `check_access` the page uses.
+        let scan = planner.count_scan();
+        let (scanned_candidates, group_aware) = Box::pin(Self::scan_candidates(
+            builder,
+            items,
+            viewer,
+            tx,
+            &access_object,
+            scan,
+        ))
+        .await?;
+        planner.record_count_scan(scanned_candidates);
+
+        let (mut visible, visible_ids) = Box::pin(Self::read_windows(
+            builder,
+            items,
+            viewer,
+            tx,
+            &mut planner,
+            page_size,
+            group_aware,
+        ))
+        .await?;
+
+        let outcome = planner.outcome();
+        let access_capped = outcome.capped;
+        let visible_total = outcome.total;
+        let retry = outcome
+            .next
+            .as_ref()
+            .filter(|next| next.page == page)
+            .and_then(|next| next.anchor);
+        let fingerprint = if retry.is_some() || !outcome.anchors.is_empty() {
+            incoming_fingerprint.unwrap_or_else(make_fingerprint)
         } else {
-            for (position, row) in candidates.iter().enumerate() {
-                if let Some(item) = access::access_item_from_row(row)
-                    && items
-                        .check_access(&item, "view", viewer)
-                        .await
-                        .unwrap_or(false)
-                {
-                    visible_positions.push(position as u64);
-                }
-            }
-        }
-        let visible_total = visible_positions.len() as u64;
-        let first_visible = (page.saturating_sub(1) as usize) * page_size;
-        let base_offset = visible_positions
-            .get(first_visible)
-            .copied()
-            .unwrap_or((page.saturating_sub(1) as u64) * per_page as u64);
-        let max_rounds = self.access.max_backfill_rounds;
-        let mut window = u64::from(per_page.max(1)) * u64::from(self.access.fetch_factor);
-
-        let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
-        // The item id of each visible row, whether or not the projection keeps
-        // an `id` column: the field decisions need the item's group context.
-        let mut visible_ids: Vec<Uuid> = Vec::with_capacity(page_size);
-        let mut scanned: u64 = 0;
-        let mut round: u32 = 0;
-        let mut exhausted = false;
-
-        while visible.len() < page_size && scanned < max_scan && round < max_rounds {
-            round += 1;
-            // Clamp so the cumulative scan never exceeds the hard cap.
-            let this_window = window.min(max_scan - scanned);
-            let main_sql = builder.build_window(base_offset + scanned, this_window);
-            let mut batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT row_to_json(t) FROM ({main_sql}) t"
-            )))
-            .fetch_all(&mut **tx)
-            .await
-            .context("failed to execute main query window")?;
-            // Rebuilt before the internal columns are stripped: the declared
-            // access fields ride in one of them.
-            let batch_items: Vec<Option<crate::models::Item>> =
-                batch.iter().map(access::access_item_from_row).collect();
-            strip_copy_column(&mut batch);
-            let got = batch.len() as u64;
-            scanned += got;
-
-            // A row we cannot reconstruct cannot be access-checked → drop
-            // (deny). The authoritative check_access catches plugin denies,
-            // the authenticated role tier the SQL predicate omits, and group
-            // rules again, as defence in depth.
-            if group_aware {
-                let groups = items.group_prefetch(tx, &batch_items, "view", viewer).await;
-                for (row, item) in batch.into_iter().zip(&batch_items) {
-                    if visible.len() >= page_size {
-                        break;
-                    }
-                    if let Some(item) = item
-                        && items
-                            .check_access_prefetched(item, "view", viewer, &groups)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        visible.push(row);
-                        visible_ids.push(item.id);
-                    }
-                }
-            } else {
-                for (row, item) in batch.into_iter().zip(&batch_items) {
-                    if visible.len() >= page_size {
-                        break;
-                    }
-                    if let Some(item) = item
-                        && items
-                            .check_access(item, "view", viewer)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        visible.push(row);
-                        visible_ids.push(item.id);
-                    }
-                }
-            }
-
-            if got < this_window {
-                exhausted = true;
-                break;
-            }
-            window = window.saturating_mul(2);
-        }
-
-        // Capped iff the page never filled and we stopped on the scan/round cap
-        // rather than exhausting the candidate source.
-        let access_capped = visible.len() < page_size && !exhausted;
+            String::new()
+        };
+        let retry_at = retry.map(|a| a.to_token(&fingerprint));
+        let page_at_tokens: std::collections::BTreeMap<u32, String> = outcome
+            .anchors
+            .iter()
+            .map(|(page, anchor)| (*page, anchor.to_token(&fingerprint)))
+            .collect();
+        let access_paging = AccessPaging {
+            total_is_lower_bound: outcome.total_is_lower_bound,
+            next: outcome.next.as_ref().map(|next| next.page),
+            retry_at,
+            page_at: page_at_tokens,
+        };
 
         self.apply_field_filtering(
             tx,
@@ -2542,7 +2543,181 @@ impl GatherService {
         )
         .await;
 
-        Ok((visible, access_capped, Some(visible_total)))
+        Ok((
+            visible,
+            access_capped,
+            Some(visible_total),
+            Some(access_paging),
+        ))
+    }
+
+    /// Where an anchor's guard row stands among the candidates now, and
+    /// whether `viewer` still sees it (B399); `None` when it is no longer a
+    /// candidate. Its own function so the access pass's poll frame stays
+    /// small: a debug build's test threads nest whole requests in one stack.
+    async fn locate_guard(
+        builder: &GatherQueryBuilder,
+        items: &ItemService,
+        viewer: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        access_object: &str,
+        guard: Uuid,
+    ) -> Result<Option<(u64, bool)>> {
+        // Its position among all the candidates, in rank order, and its
+        // access columns, so the viewer's sight of it is checked again.
+        let all_sql = builder.build_window(0, i64::MAX as u64);
+        let row: Option<(i64, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT t._page_position, {access_object} FROM \
+             (SELECT s.*, row_number() OVER () - 1 AS _page_position FROM ({all_sql}) s) t \
+             WHERE t.id = $1 LIMIT 1"
+        )))
+        .bind(guard)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("failed to execute page anchor lookup")?;
+        Ok(match row {
+            Some((position, columns)) => {
+                let visible = match access::access_item_from_row(&columns) {
+                    Some(item) => items
+                        .check_access(&item, "view", viewer)
+                        .await
+                        .unwrap_or(false),
+                    None => false,
+                };
+                u64::try_from(position).ok().map(|p| (p, visible))
+            }
+            None => None,
+        })
+    }
+
+    /// The counting scan (B399): the access columns of the candidates in
+    /// `scan`, in rank order, each decided by `check_access`; and whether
+    /// group rules can apply to `viewer`, which the windows reuse.
+    async fn scan_candidates(
+        builder: &GatherQueryBuilder,
+        items: &ItemService,
+        viewer: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        access_object: &str,
+        scan: paging::Window,
+    ) -> Result<(Vec<paging::Candidate>, bool)> {
+        let scan_sql = builder.build_window(scan.offset, scan.limit);
+        let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT {access_object} FROM ({scan_sql}) t"
+        )))
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to execute access count query")?;
+        // When group rules can apply, one batch check: the group facts for
+        // every candidate come from one query on this transaction (B298a),
+        // not one per row. Otherwise each candidate is checked as it is
+        // read, holding one reconstructed row at a time, as before groups.
+        let group_aware = items.groups_may_apply(viewer).await;
+        let mut scanned_candidates: Vec<paging::Candidate> = Vec::with_capacity(candidates.len());
+        if group_aware {
+            let candidate_items: Vec<Option<crate::models::Item>> = candidates
+                .iter()
+                .map(access::access_item_from_row)
+                .collect();
+            let groups = items
+                .group_prefetch(tx, &candidate_items, "view", viewer)
+                .await;
+            for item in &candidate_items {
+                let visible = match item {
+                    Some(item) => items
+                        .check_access_prefetched(item, "view", viewer, &groups)
+                        .await
+                        .unwrap_or(false),
+                    None => false,
+                };
+                scanned_candidates.push(paging::Candidate {
+                    id: item.as_ref().map(|i| i.id).unwrap_or_default(),
+                    visible,
+                });
+            }
+        } else {
+            for row in &candidates {
+                let item = access::access_item_from_row(row);
+                let visible = match &item {
+                    Some(item) => items
+                        .check_access(item, "view", viewer)
+                        .await
+                        .unwrap_or(false),
+                    None => false,
+                };
+                scanned_candidates.push(paging::Candidate {
+                    id: item.map(|i| i.id).unwrap_or_default(),
+                    visible,
+                });
+            }
+        }
+        Ok((scanned_candidates, group_aware))
+    }
+
+    /// Read the windows `planner` names and offer it each row (B399),
+    /// returning the rows the page keeps and their item ids.
+    async fn read_windows(
+        builder: &GatherQueryBuilder,
+        items: &ItemService,
+        viewer: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        planner: &mut paging::PagePlanner,
+        page_size: usize,
+        group_aware: bool,
+    ) -> Result<(Vec<serde_json::Value>, Vec<Uuid>)> {
+        let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
+        // The item id of each visible row, whether or not the projection keeps
+        // an `id` column: the field decisions need the item's group context.
+        let mut visible_ids: Vec<Uuid> = Vec::with_capacity(page_size);
+
+        while let Some(window) = planner.next_window() {
+            let main_sql = builder.build_window(window.offset, window.limit);
+            let mut batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT row_to_json(t) FROM ({main_sql}) t"
+            )))
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to execute main query window")?;
+            // Rebuilt before the internal columns are stripped: the declared
+            // access fields ride in one of them.
+            let batch_items: Vec<Option<crate::models::Item>> =
+                batch.iter().map(access::access_item_from_row).collect();
+            strip_copy_column(&mut batch);
+            let got = batch.len() as u64;
+
+            // A row we cannot reconstruct cannot be access-checked → drop
+            // (deny). The authoritative check_access catches plugin denies,
+            // the authenticated role tier the SQL predicate omits, and group
+            // rules again, as defence in depth.
+            let groups = if group_aware {
+                Some(items.group_prefetch(tx, &batch_items, "view", viewer).await)
+            } else {
+                None
+            };
+            for (row, item) in batch.into_iter().zip(&batch_items) {
+                if planner.page_full() {
+                    break;
+                }
+                let allowed = match (item, &groups) {
+                    (Some(item), Some(groups)) => items
+                        .check_access_prefetched(item, "view", viewer, groups)
+                        .await
+                        .unwrap_or(false),
+                    (Some(item), None) => items
+                        .check_access(item, "view", viewer)
+                        .await
+                        .unwrap_or(false),
+                    (None, _) => false,
+                };
+                let kept = planner.offer(item.as_ref().map_or(Uuid::nil(), |i| i.id), allowed);
+                if kept && let Some(item) = item {
+                    visible.push(row);
+                    visible_ids.push(item.id);
+                }
+            }
+            planner.end_window(window.limit, got);
+        }
+        Ok((visible, visible_ids))
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).

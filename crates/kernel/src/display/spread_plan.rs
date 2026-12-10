@@ -101,6 +101,9 @@ pub struct PagerInput {
     pub total_pages: u32,
     /// How many rows there are in all.
     pub total: u64,
+    /// `total` is a lower bound: an access checked gather's scan stopped at
+    /// its cap before it saw every candidate (B399).
+    pub total_is_lower_bound: bool,
     /// Rows a page.
     pub per_page: u32,
     /// The page links (`pages`, `links`, `prev_url`, `next_url`, …), as
@@ -206,6 +209,9 @@ pub struct Summary {
     pub to: u64,
     /// How many rows there are.
     pub total: u64,
+    /// `total` is only what an access checked gather's scan counted before
+    /// its cap (B399): there may be more.
+    pub total_is_lower_bound: bool,
 }
 
 /// The pager as the wrapper draws it.
@@ -681,6 +687,7 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
             from,
             to: from + total_rows as u64 - 1,
             total: input.pager.total.max(from + total_rows as u64 - 1),
+            total_is_lower_bound: input.pager.total_is_lower_bound,
         }
     });
     if let Some(behaviour) = spread_behaviour(spread.name()) {
@@ -912,6 +919,7 @@ mod tests {
                 page: 2,
                 total_pages: 5,
                 total: 42,
+                total_is_lower_bound: false,
                 per_page: 10,
                 links: serde_json::json!({ "next_url": "/x?page=3" }),
                 more_url: Some("/x".into()),
@@ -1269,7 +1277,8 @@ mod tests {
             Some(Summary {
                 from: 11,
                 to: 20,
-                total: 42
+                total: 42,
+                total_is_lower_bound: false,
             })
         );
         assert_eq!(tree.pager.kind, "full");
