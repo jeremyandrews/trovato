@@ -59,7 +59,7 @@ fn an_or_group_is_anded_with_the_rest() {
          OR (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Lucca') \
          AND \"item\".\"status\" = 1 \
          AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
-         LIMIT 10 OFFSET 0"
+         ORDER BY \"item\".\"id\" ASC LIMIT 10 OFFSET 0"
     );
 }
 
@@ -86,7 +86,7 @@ fn groups_nest() {
          AND (COALESCE(item.fields->'lang'->>'value', item.fields->>'lang')) = 'it')) \
          AND \"item\".\"status\" = 1 \
          AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
-         AND \"item\".\"type\" = 'blog' LIMIT 10 OFFSET 0"
+         AND \"item\".\"type\" = 'blog' ORDER BY \"item\".\"id\" ASC LIMIT 10 OFFSET 0"
     );
 }
 
