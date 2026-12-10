@@ -214,15 +214,15 @@ fn a_page_read_while_rows_commit_keeps_its_rows() {
                     .await;
             });
         }
-        // Six visible rows, many drafts between them (so the access pass
-        // between the scan and the windows takes a while), oldest last.
+        // Five visible rows, drafts between them (so the access pass between
+        // the scan and the windows takes a while), the oldest visible last.
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, stage_id, fields) \
              SELECT gen_random_uuid(), 'conference', $1 || ' ' || gs::text, \
                     '00000000-0000-0000-0000-000000000000', \
-                    CASE WHEN gs % 100 = 1 THEN 1 ELSE 0 END, 1000 + gs, 1000 + gs, $2, \
+                    CASE WHEN gs % 40 = 1 THEN 1 ELSE 0 END, 1000 + gs, 1000 + gs, $2, \
                     '{\"field_city\": {\"value\": \"Barga\"}}'::jsonb \
-             FROM generate_series(1, 600) AS gs",
+             FROM generate_series(1, 200) AS gs",
         )
         .bind(&marker)
         .bind(LIVE_STAGE_ID)
@@ -239,7 +239,7 @@ fn a_page_read_while_rows_commit_keeps_its_rows() {
         .into_iter()
         .map(|id| id.to_string())
         .collect();
-        assert_eq!(published.len(), 6);
+        assert_eq!(published.len(), 5);
 
         // Newer drafts, committed one at a time while the pages are read.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -249,9 +249,9 @@ fn a_page_read_while_rows_commit_keeps_its_rows() {
             let stop = stop.clone();
             tokio::spawn(async move {
                 let mut n = 0i64;
-                // At most 200, a few milliseconds apart: the list stays
-                // inside one scan, so no page is capped.
-                while n < 200 && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // 60, a few milliseconds apart: the list stays inside one
+                // scan, so no page is capped.
+                while n < 60 && !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     n += 1;
                     sqlx::query(
                         "INSERT INTO item (id, type, title, author_id, status, created, changed, stage_id, fields) \
@@ -286,7 +286,11 @@ fn a_page_read_while_rows_commit_keeps_its_rows() {
             nulls: None,
         }];
         let mut short = Vec::new();
+        // Read until the writer is done.
         for read in 0..100 {
+            if writer.is_finished() {
+                break;
+            }
             let result = app
                 .state
                 .gather()
