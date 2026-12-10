@@ -988,7 +988,11 @@ pub fn may_apply(
         return Err(gone());
     }
     match crate::tools::descriptor_of(state, tool) {
-        Some(d) if d.effect.as_str() == approved_effect => {}
+        // A tool that has become destructive since the review needs a new one;
+        // one that has become gentler is safe to apply under the old review.
+        Some(d)
+            if d.effect != crate::tools::Effect::Destructive
+                || approved_effect == crate::tools::Effect::Destructive.as_str() => {}
         _ => return Err(gone()),
     }
     Ok(())
