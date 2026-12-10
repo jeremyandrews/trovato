@@ -1,0 +1,15 @@
+name = "test_message_send"
+description = "B318 fixture: queues a text message through the message host interface"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_queue_worker"]
+weight = 0
+
+# `message` is the capability under test; `logging` is referenced by the
+# #[plugin_tap] macro's error paths.
+[capabilities]
+host_interfaces = ["message", "logging"]

@@ -1196,6 +1196,73 @@ pub enum MailTransportResponse {
     },
 }
 
+// ---- Provider slot `message.send` (`tap_slot_message_send`, B318) -------------
+//
+// A plugin the operator chose for the `message.send` slot receives one text
+// message per call and answers with whether the far end took it.
+//
+//   #[plugin_tap]
+//   pub fn tap_slot_message_send(request: MessageSendRequest) -> MessageSendResponse { … }
+//
+// The built in provider refuses every send, so a site with no provider never
+// pretends to deliver.
+
+/// Wire version of the `message.send` request.
+pub const MESSAGE_SEND_REQUEST_VERSION: u32 = 1;
+
+/// The longest body a message may have, in characters (the common concatenated
+/// SMS ceiling). The kernel refuses a longer one before it is queued.
+pub const MESSAGE_BODY_MAX_CHARS: usize = 1600;
+
+/// Input to `tap_slot_message_send`: one fully resolved text message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSendRequest {
+    /// Wire version, `1`.
+    pub v: u32,
+    /// An id for the message, stable across retries: a provider that can
+    /// deduplicate should use it.
+    pub message_id: String,
+    /// The one recipient, in E.164 form (`+` and 7 to 15 digits).
+    pub to: String,
+    /// Plain text, at most [`MESSAGE_BODY_MAX_CHARS`] characters.
+    pub body: String,
+    /// The sender id the operator configured (`MESSAGE_SENDER`), when there is one.
+    #[serde(default)]
+    pub sender: Option<String>,
+}
+
+/// Output of `tap_slot_message_send`, discriminated by `result`.
+///
+/// `temporary` means **the message was not accepted**: the kernel may offer it
+/// to the next provider of a chain and will retry it later. A provider that
+/// cannot be sure whether the far end took the message must not answer
+/// `temporary`; it should fail (trap or return unreadable output), which the
+/// kernel retries without trying another provider, so one attempt never
+/// reaches two providers (delivery is at least once).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum MessageSendResponse {
+    /// The far end accepted the message for delivery.
+    Accepted {
+        /// The provider's own id for the message, kept on the queued row.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<String>,
+        /// An optional note from the provider, ignored by the kernel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Not accepted, and trying again later may work.
+    Temporary {
+        /// What went wrong, kept on the queued row.
+        message: String,
+    },
+    /// Not accepted, and trying again cannot help; the message is dropped.
+    Permanent {
+        /// What went wrong, kept on the queued row.
+        message: String,
+    },
+}
+
 // ---- Provider slot `geo.geocode` (`tap_slot_geo_geocode`, B320) --------------
 //
 // A plugin the operator chose for the `geo.geocode` slot receives one address

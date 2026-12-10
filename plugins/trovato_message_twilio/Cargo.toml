@@ -1,0 +1,19 @@
+[package]
+name = "trovato_message_twilio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Message provider for Twilio's Programmable Messaging API (the message.send slot)"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+url = { workspace = true }
