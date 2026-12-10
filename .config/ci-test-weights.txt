@@ -204,7 +204,7 @@ trovato-kernel::gather_wrapped_field_values_test 4.4
 trovato-kernel::geo_slot_test 20.0 0.6
 trovato-kernel::group_access_agreement_test 8.4
 trovato-kernel::group_anonymous_floor_test 6.2
-trovato-kernel::group_conversation_plan_test 368
+trovato-kernel::group_conversation_plan_test 127.0
 trovato-kernel::group_conversation_test 8
 trovato-kernel::group_flows_test 9.4
 trovato-kernel::group_listing_leak_test 5.3
