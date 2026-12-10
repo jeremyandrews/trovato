@@ -425,7 +425,7 @@ async fn serve(
         // On a blog that does not run it (hosted tenancy part 10), the answer
         // of a path nothing serves, so the route cannot be told from an
         // absent one.
-        if state.network_enabled_plugins().contains(&menu.plugin) {
+        if state.is_network_enabled(&menu.plugin) {
             return crate::routes::helpers::render_not_found();
         }
         return error_response(StatusCode::NOT_FOUND, "Not found");

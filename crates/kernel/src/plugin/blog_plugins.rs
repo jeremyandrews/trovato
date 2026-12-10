@@ -23,13 +23,14 @@
 //! entries on the blog stay where they are, and enabling it again finds them.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::cache::generation::{CacheKind, clear_then_bump};
+use crate::cache::generation::{CacheKind, bump};
 
 /// The permission a blog role holds to enable and disable, on its own blog,
 /// the catalogue plugins offered to blogs ([`BlogPolicy::BlogChoice`]).
@@ -81,13 +82,32 @@ impl std::fmt::Display for BlogPolicy {
     }
 }
 
+/// Who stored a blog's row in `plugin_tenant`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetBy {
+    /// The network operator (`trovato blog plugin enable|disable`).
+    Operator,
+    /// One of the blog's own roles ([`set_by_member`]).
+    Blog,
+}
+
+impl SetBy {
+    fn as_str(self) -> &'static str {
+        match self {
+            SetBy::Operator => "operator",
+            SetBy::Blog => "blog",
+        }
+    }
+}
+
 /// What the stored policies and per blog rows say, held in memory.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Snapshot {
     /// Each plugin's policy; a plugin missing here is [`BlogPolicy::Required`].
     policies: HashMap<String, BlogPolicy>,
-    /// The plugins each blog has enabled (`plugin_tenant.enabled`).
-    enabled: HashMap<Uuid, HashSet<String>>,
+    /// The plugins each blog has enabled (`plugin_tenant.enabled`), each with
+    /// whether the operator enabled it there.
+    enabled: HashMap<Uuid, HashMap<String, bool>>,
 }
 
 impl Snapshot {
@@ -99,21 +119,48 @@ impl Snapshot {
     }
 
     fn active_on(&self, blog: Uuid, plugin: &str) -> bool {
+        let row = || {
+            self.enabled
+                .get(&blog)
+                .and_then(|plugins| plugins.get(plugin))
+                .copied()
+        };
         match self.policy(plugin) {
             BlogPolicy::Required => true,
             BlogPolicy::NetworkOnly => false,
-            BlogPolicy::BlogChoice | BlogPolicy::OperatorAssigned => self
-                .enabled
-                .get(&blog)
-                .is_some_and(|plugins| plugins.contains(plugin)),
+            BlogPolicy::BlogChoice => row().is_some(),
+            // Only the operator's own enabling counts: a blog's role cannot
+            // put an operator assigned plugin on its blog, not even with a
+            // row it stored while the plugin was `blog_choice`.
+            BlogPolicy::OperatorAssigned => row() == Some(true),
         }
+    }
+
+    fn insert(&mut self, blog: Uuid, plugin: String, by_operator: bool) {
+        self.enabled
+            .entry(blog)
+            .or_default()
+            .insert(plugin, by_operator);
     }
 }
 
 /// The snapshot every request reads. Empty until [`reload`] runs, which
 /// makes every plugin [`BlogPolicy::Required`]: only `host` mode loads it,
 /// and only a blog's own host reads it.
+///
+/// One per process: a server has one application state, and every state in
+/// a process (the tests build several) reads the same database.
 static SNAPSHOT: RwLock<Option<Arc<Snapshot>>> = RwLock::new(None);
+
+/// Raised each time [`reload`] publishes a snapshot that differs from the
+/// one before, after publishing it. A decision cached from the plugins a blog
+/// runs (`tap_field_access`) carries the epoch it was made under, read before
+/// the decision, so one made under an older snapshot is never read again.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Held across a whole [`reload`], read and publish, so a slower reload that
+/// read the rows earlier cannot replace what a later one published.
+static RELOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn snapshot() -> Arc<Snapshot> {
     SNAPSHOT
@@ -123,19 +170,43 @@ fn snapshot() -> Arc<Snapshot> {
         .unwrap_or_default()
 }
 
+/// Publish `next`, raising [`EPOCH`] when it differs from what was held.
+/// Returns whether it differed.
+fn publish(next: Snapshot) -> bool {
+    let mut held = SNAPSHOT
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let changed = held.as_deref() != Some(&next);
+    if changed {
+        *held = Some(Arc::new(next));
+        drop(held);
+        EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
+    changed
+}
+
+/// The snapshot's epoch: changes whenever which plugins a blog runs may have.
+pub fn epoch() -> u64 {
+    EPOCH.load(Ordering::SeqCst)
+}
+
 /// Read the stored policies and per blog rows into memory, replacing what
-/// was held. On a failed read the old snapshot stays in use.
-pub async fn reload(pool: &PgPool) -> Result<()> {
+/// was held. On a failed read the old snapshot stays in use. Reloads run one
+/// at a time, so the last to finish holds what was stored last. Returns
+/// whether what is held changed.
+pub async fn reload(pool: &PgPool) -> Result<bool> {
+    let _turn = RELOADING.lock().await;
     let policies: Vec<(String, String)> =
         sqlx::query_as("SELECT plugin, policy FROM plugin_blog_policy")
             .fetch_all(pool)
             .await
             .context("failed to read plugin blog policies")?;
-    let rows: Vec<(String, Uuid)> =
-        sqlx::query_as("SELECT plugin, tenant_id FROM plugin_tenant WHERE enabled")
-            .fetch_all(pool)
-            .await
-            .context("failed to read per blog plugin enabling")?;
+    let rows: Vec<(String, Uuid, bool)> = sqlx::query_as(
+        "SELECT plugin, tenant_id, set_by = 'operator' FROM plugin_tenant WHERE enabled",
+    )
+    .fetch_all(pool)
+    .await
+    .context("failed to read per blog plugin enabling")?;
     let mut next = Snapshot::default();
     for (plugin, policy) in policies {
         // The column's CHECK admits only the four names.
@@ -143,32 +214,38 @@ pub async fn reload(pool: &PgPool) -> Result<()> {
             next.policies.insert(plugin, policy);
         }
     }
-    for (plugin, tenant) in rows {
-        next.enabled.entry(tenant).or_default().insert(plugin);
+    for (plugin, tenant, by_operator) in rows {
+        next.insert(tenant, plugin, by_operator);
     }
-    *SNAPSHOT
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(next));
-    Ok(())
+    Ok(publish(next))
 }
 
-/// Replace the snapshot with `policies` and `enabled` (blog, plugin) rows, as
-/// a reload from those stored rows would. For unit tests of the readers.
+/// Add `policies` and operator `enabled` (blog, plugin) rows to the snapshot,
+/// as a reload would find them. For unit tests of the readers; each test
+/// names plugins of its own, so tests running at once do not disturb each
+/// other.
 #[cfg(test)]
 pub(crate) fn set_for_tests(policies: &[(&str, BlogPolicy)], enabled: &[(Uuid, &str)]) {
-    let mut next = Snapshot::default();
+    // Read and replaced under one write lock, so two tests adding at once
+    // both land.
+    let mut held = SNAPSHOT
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut next = held
+        .as_deref()
+        .map_or_else(Snapshot::default, |held| Snapshot {
+            policies: held.policies.clone(),
+            enabled: held.enabled.clone(),
+        });
     for (plugin, policy) in policies {
         next.policies.insert((*plugin).to_string(), *policy);
     }
     for (blog, plugin) in enabled {
-        next.enabled
-            .entry(*blog)
-            .or_default()
-            .insert((*plugin).to_string());
+        next.insert(*blog, (*plugin).to_string(), true);
     }
-    *SNAPSHOT
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(next));
+    *held = Some(Arc::new(next));
+    drop(held);
+    EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Whether `plugin` runs on `blog` (its network wide status aside).
@@ -185,6 +262,30 @@ pub fn active_here(plugin: &str) -> bool {
         None => true,
         Some(blog) => active_on(blog, plugin),
     }
+}
+
+/// The plugins a blog runs, read once for many questions: what a caller
+/// asking about several plugins in a row (every handler of a tap) holds,
+/// rather than reading the scope and the snapshot for each.
+pub struct Here {
+    blog: Uuid,
+    snapshot: Arc<Snapshot>,
+}
+
+impl Here {
+    /// Whether this blog runs `plugin`, as [`active_on`] says.
+    pub fn runs(&self, plugin: &str) -> bool {
+        self.snapshot.active_on(self.blog, plugin)
+    }
+}
+
+/// The blog of the current scope with its plugins, `None` off a blog's own
+/// host, where every plugin is active.
+pub fn here() -> Option<Here> {
+    crate::tenant_scope::blog_host_tenant().map(|blog| Here {
+        blog,
+        snapshot: snapshot(),
+    })
 }
 
 /// `plugin`'s policy as held in memory.
@@ -231,15 +332,20 @@ pub fn offered_to(blog: Uuid, installed: &HashSet<String>) -> Vec<Offered> {
     offered
 }
 
-/// Apply a change on this server at once and tell the others: reload the
-/// snapshot here, clear what this server holds of the kind (the cached
-/// answers of plugins a blog ran before), then bump
-/// [`CacheKind::BlogPlugins`].
-async fn reload_then_bump(pool: &PgPool) {
+/// Apply a stored change on this server at once and tell the others: reload
+/// the snapshot here, queue a purge of every page the edge cache holds (a
+/// cached page may carry what the plugin rendered, or lack it, and pages
+/// carry no blog tag), then bump [`CacheKind::BlogPlugins`] for every
+/// server. Nothing is done for a change that stored nothing new.
+async fn apply_change(pool: &PgPool, changed: bool) {
+    if !changed {
+        return;
+    }
     if let Err(e) = reload(pool).await {
         tracing::warn!(error = %e, "failed to reload per blog plugin enabling after a change");
     }
-    clear_then_bump(&[CacheKind::BlogPlugins]).await;
+    crate::edge_cache::purge_everything();
+    bump(CacheKind::BlogPlugins);
 }
 
 /// Refuse a plugin the catalogue does not hold (no `plugin_status` row).
@@ -250,11 +356,13 @@ async fn require_installed(pool: &PgPool, plugin: &str) -> Result<()> {
     Ok(())
 }
 
-/// The stored policy of `plugin`, read from the database (not the snapshot),
-/// so a service decides on what is stored now.
-async fn stored_policy(conn: &mut sqlx::PgConnection, plugin: &str) -> Result<BlogPolicy> {
+/// The stored policy of `plugin`, read from the database (not the snapshot)
+/// and held with a share lock until `conn`'s transaction ends: a policy
+/// change waits for a switch decided on the policy it replaces, and a switch
+/// waiting on a policy change decides on the new one.
+async fn locked_policy(conn: &mut sqlx::PgConnection, plugin: &str) -> Result<BlogPolicy> {
     let stored: Option<String> =
-        sqlx::query_scalar("SELECT policy FROM plugin_blog_policy WHERE plugin = $1")
+        sqlx::query_scalar("SELECT policy FROM plugin_blog_policy WHERE plugin = $1 FOR SHARE")
             .bind(plugin)
             .fetch_optional(&mut *conn)
             .await
@@ -269,11 +377,24 @@ async fn stored_policy(conn: &mut sqlx::PgConnection, plugin: &str) -> Result<Bl
 /// (`trovato plugin policy`). An operator action: it changes which blogs run
 /// the plugin at once, on every server, with no restart. Per blog rows are
 /// kept across a change, so a plugin set back to a per blog policy runs
-/// where it ran before. Returns whether the policy changed.
+/// where it ran before; an [`BlogPolicy::OperatorAssigned`] plugin runs only
+/// where the operator's own rows enable it. Returns whether the policy
+/// changed.
 pub async fn set_policy(pool: &PgPool, plugin: &str, policy: BlogPolicy) -> Result<bool> {
     require_installed(pool, plugin).await?;
-    let mut conn = pool.acquire().await?;
-    let before = stored_policy(&mut conn, plugin).await?;
+    let mut tx = pool.begin().await?;
+    // Locked until the commit: a blog's switch decided on the policy this
+    // replaces finishes first, and one that waits decides on this one.
+    let before: Option<String> =
+        sqlx::query_scalar("SELECT policy FROM plugin_blog_policy WHERE plugin = $1 FOR UPDATE")
+            .bind(plugin)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("failed to read the plugin's blog policy")?;
+    let before = before
+        .as_deref()
+        .and_then(BlogPolicy::parse)
+        .unwrap_or(BlogPolicy::Required);
     sqlx::query(
         "INSERT INTO plugin_blog_policy (plugin, policy, updated_at) VALUES ($1, $2, $3) \
          ON CONFLICT (plugin) DO UPDATE SET policy = EXCLUDED.policy, \
@@ -282,35 +403,43 @@ pub async fn set_policy(pool: &PgPool, plugin: &str, policy: BlogPolicy) -> Resu
     .bind(plugin)
     .bind(policy.as_str())
     .bind(chrono::Utc::now().timestamp())
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await
     .context("failed to store the plugin's blog policy")?;
-    drop(conn);
-    reload_then_bump(pool).await;
-    Ok(before != policy)
+    tx.commit()
+        .await
+        .context("failed to store the plugin's blog policy")?;
+    let changed = before != policy;
+    apply_change(pool, changed).await;
+    Ok(changed)
 }
 
-/// Store whether `plugin` runs on `blog`, for a plugin whose policy a blog
-/// row decides.
-async fn store_for_blog(pool: &PgPool, blog: Uuid, plugin: &str, enabled: bool) -> Result<bool> {
-    let changed = sqlx::query(
-        "INSERT INTO plugin_tenant (plugin, tenant_id, enabled, updated_at) \
-         VALUES ($1, $2, $3, $4) \
+/// Store, in `tx`, whether `plugin` runs on `blog` and who said so.
+async fn store_for_blog(
+    tx: &mut sqlx::PgConnection,
+    blog: Uuid,
+    plugin: &str,
+    enabled: bool,
+    by: SetBy,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "INSERT INTO plugin_tenant (plugin, tenant_id, enabled, set_by, updated_at) \
+         VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (plugin, tenant_id) DO UPDATE SET enabled = EXCLUDED.enabled, \
-         updated_at = EXCLUDED.updated_at \
-         WHERE plugin_tenant.enabled <> EXCLUDED.enabled",
+         set_by = EXCLUDED.set_by, updated_at = EXCLUDED.updated_at \
+         WHERE plugin_tenant.enabled <> EXCLUDED.enabled \
+         OR plugin_tenant.set_by <> EXCLUDED.set_by",
     )
     .bind(plugin)
     .bind(blog)
     .bind(enabled)
+    .bind(by.as_str())
     .bind(chrono::Utc::now().timestamp())
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("failed to store the plugin's state on the blog")?
     .rows_affected()
-        > 0;
-    reload_then_bump(pool).await;
-    Ok(changed)
+        > 0)
 }
 
 /// The operator enables or disables the catalogue plugin `plugin` on the blog
@@ -319,7 +448,7 @@ async fn store_for_blog(pool: &PgPool, blog: Uuid, plugin: &str, enabled: bool) 
 /// [`BlogPolicy::Required`] plugin runs on every blog and a
 /// [`BlogPolicy::NetworkOnly`] one on none, so neither is switched here.
 /// Takes effect at once, on every server; the plugin's data on the blog is
-/// kept either way. Returns whether the blog's state changed.
+/// kept either way. Returns whether the blog's stored state changed.
 pub async fn set_for_blog(
     pool: &PgPool,
     machine_name: &str,
@@ -328,10 +457,8 @@ pub async fn set_for_blog(
 ) -> Result<bool> {
     let blog = crate::services::blog_roles::find_blog(pool, machine_name).await?;
     require_installed(pool, plugin).await?;
-    let mut conn = pool.acquire().await?;
-    let policy = stored_policy(&mut conn, plugin).await?;
-    drop(conn);
-    match policy {
+    let mut tx = pool.begin().await?;
+    match locked_policy(&mut tx, plugin).await? {
         BlogPolicy::Required => bail!(
             "{plugin} is required: it runs on every blog (change it with `trovato plugin policy`)"
         ),
@@ -340,7 +467,12 @@ pub async fn set_for_blog(
         }
         BlogPolicy::BlogChoice | BlogPolicy::OperatorAssigned => {}
     }
-    store_for_blog(pool, blog.id, plugin, enabled).await
+    let changed = store_for_blog(&mut tx, blog.id, plugin, enabled, SetBy::Operator).await?;
+    tx.commit()
+        .await
+        .context("failed to store the plugin's state on the blog")?;
+    apply_change(pool, changed).await;
+    Ok(changed)
 }
 
 /// Why a blog's own role could not switch a plugin.
@@ -385,18 +517,25 @@ pub async fn set_by_member(
     if !installed.contains(plugin) {
         return Err(MemberRefusal::NotOffered);
     }
-    let mut conn = pool.acquire().await.map_err(|_| MemberRefusal::Failed)?;
-    let policy = stored_policy(&mut conn, plugin)
+    let mut tx = pool.begin().await.map_err(|_| MemberRefusal::Failed)?;
+    // Decided and stored under the policy's share lock: an operator's policy
+    // change waits for this switch, or this switch for it and then refuses.
+    match locked_policy(&mut tx, plugin)
+        .await
+        .map_err(|_| MemberRefusal::Failed)?
+    {
+        BlogPolicy::BlogChoice => {}
+        BlogPolicy::Required => return Err(MemberRefusal::Required),
+        BlogPolicy::NetworkOnly | BlogPolicy::OperatorAssigned => {
+            return Err(MemberRefusal::NotOffered);
+        }
+    }
+    let changed = store_for_blog(&mut tx, blog, plugin, enabled, SetBy::Blog)
         .await
         .map_err(|_| MemberRefusal::Failed)?;
-    drop(conn);
-    match policy {
-        BlogPolicy::BlogChoice => store_for_blog(pool, blog, plugin, enabled)
-            .await
-            .map_err(|_| MemberRefusal::Failed),
-        BlogPolicy::Required => Err(MemberRefusal::Required),
-        BlogPolicy::NetworkOnly | BlogPolicy::OperatorAssigned => Err(MemberRefusal::NotOffered),
-    }
+    tx.commit().await.map_err(|_| MemberRefusal::Failed)?;
+    apply_change(pool, changed).await;
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -410,11 +549,7 @@ mod tests {
             snapshot.policies.insert((*plugin).to_string(), *policy);
         }
         for (blog, plugin) in enabled {
-            snapshot
-                .enabled
-                .entry(*blog)
-                .or_default()
-                .insert((*plugin).to_string());
+            snapshot.insert(*blog, (*plugin).to_string(), true);
         }
         snapshot
     }
@@ -464,5 +599,71 @@ mod tests {
         }
         assert!(migration.contains(&format!("'{ADMINISTER_BLOG_PLUGINS}'")));
         assert!(crate::services::blog_roles::OWNER_PERMISSIONS.contains(&ADMINISTER_BLOG_PLUGINS));
+    }
+
+    /// A row a blog's own role stored while the plugin was `blog_choice`
+    /// runs it there; once the operator makes the plugin `operator_assigned`
+    /// only the operator's own rows do.
+    #[test]
+    fn only_the_operators_rows_assign_a_plugin() {
+        let (by_blog, by_operator) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut snapshot = Snapshot::default();
+        snapshot.insert(by_blog, "plugin".to_string(), false);
+        snapshot.insert(by_operator, "plugin".to_string(), true);
+        snapshot
+            .policies
+            .insert("plugin".to_string(), BlogPolicy::BlogChoice);
+        assert!(snapshot.active_on(by_blog, "plugin"));
+        assert!(snapshot.active_on(by_operator, "plugin"));
+        snapshot
+            .policies
+            .insert("plugin".to_string(), BlogPolicy::OperatorAssigned);
+        assert!(
+            !snapshot.active_on(by_blog, "plugin"),
+            "a blog's own row assigned it"
+        );
+        assert!(snapshot.active_on(by_operator, "plugin"));
+    }
+
+    /// `active_here` and `here` answer for the blog of the scope, and for
+    /// every plugin off a blog's own host; a published change raises the
+    /// epoch.
+    #[tokio::test]
+    async fn the_scope_decides_and_a_change_raises_the_epoch() {
+        use crate::tenant_scope::{Scope, scope};
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let before = epoch();
+        set_for_tests(
+            &[("bg4m_unit_here", BlogPolicy::BlogChoice)],
+            &[(a, "bg4m_unit_here")],
+        );
+        assert!(epoch() > before, "a change kept the epoch");
+        let on = |blog: Uuid, network_host: bool| {
+            scope(
+                Scope {
+                    tenant: blog,
+                    network_host,
+                },
+                async {
+                    (
+                        active_here("bg4m_unit_here"),
+                        here().map(|here| here.runs("bg4m_unit_here")),
+                    )
+                },
+            )
+        };
+        assert_eq!(
+            on(a, false).await,
+            (true, Some(true)),
+            "the blog that runs it"
+        );
+        assert_eq!(
+            on(b, false).await,
+            (false, Some(false)),
+            "a blog that does not"
+        );
+        assert_eq!(on(b, true).await, (true, None), "the network host");
+        assert!(active_here("bg4m_unit_here"), "outside a scope");
+        assert!(here().is_none());
     }
 }

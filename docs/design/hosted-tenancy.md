@@ -410,7 +410,16 @@ blog's own row in `plugin_tenant`:
 - `network_only`: no blog's own host runs it, and no blog is offered it.
 - `operator_assigned`: only the blogs the operator enabled it for run it
   (`trovato blog plugin enable`), and no blog's own roles list, enable or
-  disable it, even where it runs. For one site's own plugin.
+  disable it, even where it runs. For one site's own plugin. Each per blog
+  row records whether the operator or the blog stored it, and only the
+  operator's rows count here: a row a blog's owner stored while the plugin
+  was `blog_choice` does not keep it running once the operator makes it
+  `operator_assigned`.
+
+A switch is decided and stored under a share lock on the plugin's policy
+row, and a policy change takes that row's update lock, so a blog's switch
+decided on a policy the operator is replacing either finishes before the
+change or waits for it and then decides on the new policy.
 
 Two new tables rather than a wider `plugin_status`: the per blog rows and the
 policy touch none of `plugin_status`'s readers (the plugin admin, the CLI, the
@@ -420,27 +429,41 @@ pinning its columns stay byte identical. Only `host` mode reads them.
 The decision is one in memory function, `plugin::blog_plugins::active_here`,
 answered from a snapshot loaded at startup in `host` mode and rebuilt on a
 `CacheKind::BlogPlugins` bump (and every minute, bounding a missed bump), so
-no request runs a query for it. Off a blog's own host (a single site, the
+no request runs a query for it. Reloads run one at a time, so the last to
+finish holds what was stored last. Off a blog's own host (a single site, the
 network host, the CLI, a network wide job) it answers yes for everything
-enabled network wide, so nothing there changes. On a blog's host, and in a job
-enqueued from it, every place a plugin acts asks it: the tap registry hands
-out no handler of a plugin the blog does not run (taps, form alteration, cron
-and queue work for the blog, field kinds, item access), the plugin gates and
-plugin served routes answer the not found page a path nothing serves answers,
-the menu entries, local tasks and seeded gathers of the plugin are absent, as
-are its static files and its `plugin-api` invocations, and the audit trail
-stores nothing for a blog that does not run the audit log. Item types and
-fields a plugin registered are stored definitions and stay, as they do when a
-plugin is disabled network wide.
+enabled network wide, so nothing there changes. On a blog's host, and in a
+job enqueued from it, these ask it: the tap registry hands out no handler of
+a plugin the blog does not run (taps, form alteration, cron and queue work
+for the blog, field access and item access), the plugin gates and plugin
+served routes answer the not found page a path nothing serves answers, and
+the plugin's menu entries, local tasks, seeded gathers, gather filters,
+relationships and sorts, field kinds, static files, `plugin-api`
+invocations and audit rows are absent, as are the OAuth, image style and
+locale services of those plugins. Cached field access answers carry the
+snapshot's epoch, so none made before a switch is read after it, and a
+change queues a purge of every page the edge cache holds, since a cached
+page may carry what the plugin rendered and pages carry no blog tag.
+
+Not yet asked, and listed under "Left for later" in part 10: plugin timers,
+which are network wide (one per owner and name, with no blog, as part 4
+left them); a plugin's network wide `tap_cron`; and the registries built
+once at startup from the network's plugins (assistant scopes, page builder
+components, declared permissions, plugin template directories), though
+every tap behind them is filtered. Item types and fields a plugin
+registered are stored definitions and stay, as they do when a plugin is
+disabled network wide.
 
 A plugin's migrations run once per install: the code is shared, its data is
 per blog. A disabled plugin's stored data on a blog stays where it is. Plugin
 cache keys, variables and jobs are already per blog (part 4). A plugin owned
 table holding one blog's content names its blog in `tenant_id`, stored by a
 trigger from the item the row is about (`book_page`, `item_translation`,
-`editing_lock`, `doc_ingest_status`; `redirect` since part 3), and plugin SQL
-over it is refused on a blog host (`tenant_scope::PLUGIN_BLOG_TABLES`) until
-the host scopes plugin storage itself.
+`editing_lock`, `doc_ingest_status`; `redirect` since part 3). The owning
+plugin reads and writes those rows by item id, so its SQL over them stays
+open on a blog host (`tenant_scope::PLUGIN_BLOG_TABLES`), and the trigger
+stores each row on its item's blog; filtering that SQL by blog waits for the
+host to scope plugin storage itself.
 
 Blog uploaded plugin code (tier 2) is after 1.0. Catalogue code is vetted by
 the operator, which is why `raw_sql` and the per plugin table allowlist in
@@ -1464,33 +1487,39 @@ operator's, and the only way an `operator_assigned` plugin reaches a blog),
 `set_by_member` (a blog role with `administer blog plugins` on its own blog,
 `blog_choice` only) and `offered_to` (what a blog's roles see:
 `blog_choice` and `required`, never `network_only` or
-`operator_assigned`). `TapRegistry::get_handlers`, `has_tap` and
-`handler_count`, `AppState::is_plugin_enabled` and `enabled_plugins`, the
-menu registry's navigation and local tasks, `GatherService::serves`, plugin
-static files, `plugin-api` `invoke` and `plugin-exists`, and the audit trail
-ask `active_here`. The plugin gates, `/api` plugin routes and plugin served
+`operator_assigned`). `plugin_tenant.set_by` keeps the operator's rows apart
+from a blog's, and only the operator's run an `operator_assigned` plugin.
+`TapRegistry::get_handlers`, `has_tap` and `handler_count` (the last two
+reading the blog's plugins once and copying no handler),
+`AppState::is_plugin_enabled` and `enabled_plugins`, the menu registry's
+navigation and local tasks, `GatherService::serves`, the gather extension
+registry's filters, relationships and sorts, field kinds, plugin static
+files, `plugin-api` `invoke` and `plugin-exists`, and the audit trail ask
+`active_here`. The plugin gates, `/api` plugin routes and plugin served
 routes answer a plugin the blog does not run with the site's not found page,
 so it cannot be told from an absent route. Four plugin migrations add
-`tenant_id` with a trigger taking the item's blog.
+`tenant_id` with a trigger taking the item's blog; the `editing_lock` one
+finds the item by its primary key and skips the lookup when a renewal leaves
+the locked entity alone.
 
 **Left for later.** The blog's plugin screen (with the admin screens,
 BG4j), which calls `offered_to` and `set_by_member`. Scoping plugin storage in
 the host (structured calls filtered and stamped by the blog, unique keys
-widened), after which the plugin blog content tables can be opened to plugin
-SQL on a blog host again. `doc_ingest_mapping` per blog item type and
+widened), after which plugin SQL over the plugin blog content tables can be
+filtered by blog too. `doc_ingest_mapping` per blog item type and
 `config_translation` per blog configuration. A plugin's network wide
 `tap_cron` still runs once, unscoped; a plugin that should do per blog cron
-work enqueues per blog jobs. The config export and import carry no policy or
+work enqueues per blog jobs. Plugin timers stay network wide (one per owner
+and name, with no blog), for the reason part 4 gives. The registries built
+at startup (assistant scopes, page builder components, declared
+permissions, plugin template directories) are not filtered per blog, though
+every tap behind them is. The config export and import carry no policy or
 per blog row. Dependencies between catalogue plugins are not checked per
-blog: enabling a plugin on a blog does not enable what it depends on. Found by
-the review and left as follow ups: a job queued on a blog before the blog
-disabled its plugin fails as one for an absent plugin and is dead lettered
-rather than kept; a change does not purge the blog's edge cache; a plugin
-chosen for a slot can be given a policy other than `required`; plugin timers
-carry no blog; the registries built at startup (assistant scopes, page
-builder components, gather extensions, declared permissions, plugin template
-directories) are not filtered per blog, though every tap behind them is; the
-`editing_lock` trigger compares `item.id` as text, which cannot use its index;
-two reloads of the snapshot can land out of order until the next reload; and
-a blog created by the previous release during the rollout has an owner role
-without `administer blog plugins`.
+blog: enabling a plugin on a blog does not enable what it depends on. A job
+queued on a blog before the blog disabled its plugin fails as one for an
+absent plugin and is dead lettered rather than kept. A plugin chosen for a
+slot can be given a policy other than `required`. A blog created by the
+previous release during the rollout has an owner role without `administer
+blog plugins`. The edge cache purge on a change is network wide, since pages
+carry no blog tag. The snapshot is read again in full every minute on every
+server.

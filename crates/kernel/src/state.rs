@@ -1988,9 +1988,6 @@ impl AppState {
                 }
             }
             CacheKind::BlogPlugins => {
-                // The cached `tap_field_access` answers came from the plugins
-                // a blog ran then; a blog that switched one answers afresh.
-                self.items().flush_field_access_cache();
                 // As at startup: only a blog's own host reads it, which only
                 // host resolution has.
                 if matches!(
@@ -2001,6 +1998,10 @@ impl AppState {
                     warn!(error = %e, "failed to reload per blog plugin enabling after a bump");
                     return false;
                 }
+                // The cached `tap_field_access` answers came from the plugins
+                // a blog ran then. Their keys carry the snapshot's epoch, so
+                // none is read again; this frees them.
+                self.items().flush_field_access_cache();
             }
             CacheKind::GroupTypes => {
                 let rules = self.inner.items.group_rules();
@@ -2081,6 +2082,12 @@ impl AppState {
     /// catalogue a blog is offered from.
     pub fn network_enabled_plugins(&self) -> std::collections::HashSet<String> {
         self.inner.enabled_plugins.read().clone()
+    }
+
+    /// Whether `plugin` is enabled network wide, whatever the current scope:
+    /// [`Self::network_enabled_plugins`] for one name, copying nothing.
+    pub fn is_network_enabled(&self, plugin: &str) -> bool {
+        self.inner.enabled_plugins.read().contains(plugin)
     }
 
     /// Update the in-memory enabled state for a plugin.

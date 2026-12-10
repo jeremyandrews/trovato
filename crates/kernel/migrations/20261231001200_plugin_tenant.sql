@@ -26,11 +26,15 @@ CREATE TABLE plugin_blog_policy (
 -- Whether a plugin runs on one blog, for the `blog_choice` and
 -- `operator_assigned` policies. A disabled row is kept (not deleted) so the
 -- choice is visible; deleting a blog deletes its rows. The plugin's own data
--- on the blog is never touched by a change here.
+-- on the blog is never touched by a change here. `set_by` says whose choice
+-- the row is: an `operator_assigned` plugin runs only where the operator put
+-- it, so a row a blog's own role stored while the plugin was `blog_choice`
+-- does not carry over when the operator changes the policy.
 CREATE TABLE plugin_tenant (
     plugin VARCHAR(64) NOT NULL,
     tenant_id UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
     enabled BOOLEAN NOT NULL,
+    set_by VARCHAR(16) NOT NULL CHECK (set_by IN ('operator', 'blog')),
     updated_at BIGINT NOT NULL,
     PRIMARY KEY (plugin, tenant_id)
 );

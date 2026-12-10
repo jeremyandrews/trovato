@@ -370,7 +370,9 @@ trovato plugin policy trovato_comments required
   never on a blog's own host, and no blog is offered it.
 - `operator_assigned`: runs only on the blogs the operator enables it for,
   for one site's own plugin (a project's website, say). No blog's own roles
-  see it, enable it or disable it, not even on a blog it runs on.
+  see it, enable it or disable it, not even on a blog it runs on. A blog that
+  enabled the plugin itself while it was `blog_choice` loses it when the
+  operator makes it `operator_assigned`, until the operator enables it there.
 
 The operator switches a `blog_choice` or `operator_assigned` plugin on one
 blog with:
@@ -380,7 +382,9 @@ trovato blog plugin enable jibnotes trovato_book
 trovato blog plugin disable jibnotes trovato_book
 ```
 
-A change reaches every server within a poll, with no restart. On a blog that
+A change reaches every server within a poll, with no restart, and queues a
+purge of every page the edge cache holds (pages carry no blog tag). From the
+CLI the purge goes out before the command ends. On a blog that
 does not run a plugin, the plugin is absent: its routes answer the not found
 page, it adds nothing to forms, menus or gathers, none of its taps, cron work
 for the blog or queued jobs from the blog run, and it stores nothing there.
@@ -390,10 +394,10 @@ shared.
 
 A plugin's own table that holds one blog's content (`book_page`,
 `item_translation`, `editing_lock`, `doc_ingest_status`) names its blog in
-`tenant_id`, taken from the item each row is about. Plugin SQL over those
-tables is refused on a blog's own host, as over the kernel's per blog tables,
-until the host scopes plugin storage itself. Plugin cache entries, variables
-and jobs were already per blog.
+`tenant_id`, taken from the item each row is about, whatever writes the row.
+The owning plugin reads and writes those rows by item, so it works on a
+blog's own host as it did before. Plugin cache entries, variables and jobs
+were already per blog. Plugin timers stay network wide.
 
 Plugin code a blog uploads itself is not supported before 1.0.
 

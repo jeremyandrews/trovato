@@ -4,9 +4,9 @@
 -- row of a single site, stays on the default tenant (the network's own), so a
 -- single site install is unchanged. Whatever writes a row (this plugin, or the
 -- kernel for the item it names), the trigger stores the item's blog, so no
--- writer has to know about blogs. On a blog's own host plugin SQL naming this
--- table is refused (`tenant_scope::PLUGIN_BLOG_TABLES`), as for the kernel's
--- per blog tables, until plugin storage is scoped by the host.
+-- writer has to know about blogs, and the plugin's own SQL, which reads and
+-- writes by item, works on a blog's host as before
+-- (`tenant_scope::PLUGIN_BLOG_TABLES`).
 ALTER TABLE doc_ingest_status
     ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL
     DEFAULT '0193a5a0-0001-7000-8000-000000000001';

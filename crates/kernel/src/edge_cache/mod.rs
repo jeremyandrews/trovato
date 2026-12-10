@@ -110,6 +110,13 @@ pub fn purge_everything() {
         .add(Vec::<String>::new(), true);
 }
 
+/// Whether a purge of everything is pending: for a test that must see a
+/// change queue one before any drain sends it.
+#[doc(hidden)]
+pub fn everything_pending() -> bool {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).all
+}
+
 /// Take whatever is pending, leaving the set empty.
 fn take_pending() -> Pending {
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());

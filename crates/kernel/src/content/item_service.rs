@@ -4215,7 +4215,16 @@ impl ItemService {
         }
 
         // Split into cache hits (resolved now) and misses (need a dispatch).
-        let block_digest = Self::block_digest(item);
+        // Read before the dispatch, the epoch of the plugins each blog runs
+        // (`plugin::blog_plugins`, hosted tenancy part 10) leads the block
+        // part of every key: a decision made by the plugins a blog ran before
+        // a switch is never read after it, even one cached while the switch
+        // was being applied.
+        let block_digest = format!(
+            "{}:{}",
+            crate::plugin::blog_plugins::epoch(),
+            Self::block_digest(item)
+        );
         let mut missing: Vec<String> = Vec::new();
         for name in field_names {
             let cache_key =

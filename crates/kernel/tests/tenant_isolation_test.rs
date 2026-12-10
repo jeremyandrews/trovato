@@ -8608,6 +8608,10 @@ const FORM_PROBE: &str = "b83b-probe";
 
 static PLUGINS_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// The same two fixture plugins on a single site (default tenant
+/// resolution), built with [`plugins_app`].
+static SINGLE_SITE_PLUGINS_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
 /// Taken by every test of plugins per blog: they share the two fixture
 /// plugins' catalogue rows, which each test sets and removes.
 static PLUGIN_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -8676,6 +8680,13 @@ fn plugins_app() -> &'static TestApp {
                     config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
                 })
                 .await;
+                let plugins = parent.clone();
+                let single_site = TestApp::with_config(move |config| {
+                    config.plugins_dirs = vec![plugins];
+                    config.database_max_connections = 4;
+                })
+                .await;
+                let _ = SINGLE_SITE_PLUGINS_APP.set(single_site);
                 // The names are this file's alone; each test adds the rows it
                 // needs and removes them.
                 sqlx::query("DELETE FROM plugin_status WHERE name = ANY($1)")
@@ -8691,6 +8702,14 @@ fn plugins_app() -> &'static TestApp {
         .join()
         .expect("plugins test app init thread panicked")
     })
+}
+
+/// [`SINGLE_SITE_PLUGINS_APP`], built with [`plugins_app`].
+fn single_site_plugins_app() -> &'static TestApp {
+    plugins_app();
+    SINGLE_SITE_PLUGINS_APP
+        .get()
+        .expect("built with the plugins app")
 }
 
 /// Put both fixture plugins in the catalogue under `policy` for the length
@@ -9216,9 +9235,9 @@ fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
     });
 }
 
-/// Outside a blog's own host (a single site, the network host, the CLI, a
-/// network wide job) every plugin enabled network wide runs, whatever its
-/// policy and with no per blog row: plugin behaviour there is unchanged.
+/// Outside a blog's own host on a `host` mode install (the network host, the
+/// CLI, a network wide job) every plugin enabled network wide runs, whatever
+/// its policy and with no per blog row: plugin behaviour there is unchanged.
 #[test]
 fn plugins_off_a_blog_host_behave_as_before() {
     run_test(async {
@@ -9293,5 +9312,159 @@ fn a_plugin_blog_content_row_is_stored_on_its_items_blog() {
         };
         assert_eq!(stored(item_a).await, Some(tenant_a), "A's translation");
         assert_eq!(stored(item_b).await, Some(tenant_b), "B's translation");
+    });
+}
+
+/// A single site (default tenant resolution) runs every plugin enabled on it
+/// whatever the stored policies say, with no per blog row: its route
+/// answers and its form alteration shows under every policy, as before.
+#[test]
+fn a_single_site_runs_every_plugin_whatever_its_policy() {
+    run_test(async {
+        let app = plugins_app();
+        let single_site = single_site_plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        for policy in BlogPolicy::ALL {
+            catalogue(app, policy).await;
+            assert_eq!(
+                blog_plugins::policy_of(ROUTES_PLUGIN),
+                policy,
+                "the snapshot holds the policy"
+            );
+            let (status, _) = get_on(single_site, "localhost", PLUGIN_ROUTE).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "the route on a single site, {policy}"
+            );
+            let (status, login) = get_on(single_site, "localhost", "/user/login").await;
+            assert_eq!(status, StatusCode::OK, "the sign in form, {policy}");
+            assert!(
+                login.contains(FORM_PROBE),
+                "the form alteration on a single site, {policy}"
+            );
+        }
+    });
+}
+
+/// A row a blog's owner stored while the plugin was `blog_choice` does not
+/// keep the plugin running on the blog once the operator makes it
+/// `operator_assigned`; the operator's own row then does. A change that
+/// stores something queues a purge of every cached page, and one that
+/// stores nothing new queues none.
+#[test]
+fn a_blogs_own_enabling_does_not_assign_an_operator_assigned_plugin() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let owner = plain_user(app).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4m-sa", owner.id).await;
+        let machine_a = machine_of(app, tenant_a).await;
+        catalogue(app, BlogPolicy::BlogChoice).await;
+        let installed = app.state.network_enabled_plugins();
+        let member = |enabled: bool| {
+            let installed = installed.clone();
+            let owner = owner.clone();
+            tenant_scope::scope(scope_of(tenant_a), async move {
+                let context =
+                    trovato_kernel::routes::helpers::user_context_for(&app.state, &owner).await;
+                blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
+                    .await
+            })
+        };
+        // Nothing else in this file drains: what is pending now is dropped,
+        // and what is pending next is this test's.
+        trovato_kernel::edge_cache::drain_now_with(app.state.tap_dispatcher(), &app.db).await;
+        assert!(!trovato_kernel::edge_cache::everything_pending());
+
+        assert_eq!(member(true).await, Ok(true), "the owner enables it");
+        assert!(
+            trovato_kernel::edge_cache::everything_pending(),
+            "a change queued no edge cache purge"
+        );
+        trovato_kernel::edge_cache::drain_now_with(app.state.tap_dispatcher(), &app.db).await;
+        assert_eq!(member(true).await, Ok(false), "already enabled");
+        assert!(
+            !trovato_kernel::edge_cache::everything_pending(),
+            "a switch that stored nothing queued a purge"
+        );
+        assert!(
+            plugins_on(app, &host_a).await.0,
+            "on A by the owner's choice"
+        );
+
+        blog_plugins::set_policy(&app.db, ROUTES_PLUGIN, BlogPolicy::OperatorAssigned)
+            .await
+            .expect("the operator assigns it from now on");
+        assert!(
+            !plugins_on(app, &host_a).await.0,
+            "the owner's own row assigned an operator assigned plugin"
+        );
+        assert!(
+            blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, true)
+                .await
+                .expect("the operator assigns it to A"),
+            "the operator's row is a change"
+        );
+        assert!(plugins_on(app, &host_a).await.0, "on A by the operator");
+    });
+}
+
+/// A blog's switch decided on a policy the operator is replacing does not
+/// land after the replacement: while the operator's policy change is
+/// uncommitted the owner's switch waits, then decides on the new policy and
+/// stores nothing.
+#[test]
+fn a_blog_switch_waits_for_the_operators_policy_change() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let owner = plain_user(app).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4m-wa", owner.id).await;
+        catalogue(app, BlogPolicy::BlogChoice).await;
+        let installed = app.state.network_enabled_plugins();
+        let context = tenant_scope::scope(
+            scope_of(tenant_a),
+            trovato_kernel::routes::helpers::user_context_for(&app.state, &owner),
+        )
+        .await;
+
+        // The operator's change, held uncommitted.
+        let mut operator = app.db.begin().await.expect("begin the operator's change");
+        sqlx::query("UPDATE plugin_blog_policy SET policy = 'operator_assigned' WHERE plugin = $1")
+            .bind(ROUTES_PLUGIN)
+            .execute(&mut *operator)
+            .await
+            .expect("change the policy");
+        let switch = tokio::spawn({
+            let db = app.db.clone();
+            let installed = installed.clone();
+            let context = context.clone();
+            tenant_scope::scope(scope_of(tenant_a), async move {
+                blog_plugins::set_by_member(&db, &context, &installed, ROUTES_PLUGIN, true).await
+            })
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        operator
+            .commit()
+            .await
+            .expect("commit the operator's change");
+        let decided = switch.await.expect("the switch task");
+        let _ = blog_plugins::reload(&app.db).await;
+
+        assert_eq!(
+            decided,
+            Err(MemberRefusal::NotOffered),
+            "the switch decided on the policy the operator replaced"
+        );
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM plugin_tenant WHERE plugin = $1 AND tenant_id = $2",
+        )
+        .bind(ROUTES_PLUGIN)
+        .bind(tenant_a)
+        .fetch_one(&app.db)
+        .await
+        .expect("count A's rows");
+        assert_eq!(rows, 0, "the stale switch stored a row");
     });
 }

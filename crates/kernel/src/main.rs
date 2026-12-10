@@ -1963,10 +1963,13 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
                 "{name} is {parsed} on blogs{}.",
                 if changed { "" } else { " (it already was)" }
             );
-            println!(
-                "{}",
-                bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
-            );
+            if changed {
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                );
+                purge_edge_from_cli(&config).await?;
+            }
             return Ok(());
         }
     }
@@ -2379,10 +2382,13 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 if enable { "enabled" } else { "disabled" },
                 if changed { "" } else { " (it already was)" }
             );
-            println!(
-                "{}",
-                bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
-            );
+            if changed {
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                );
+                purge_edge_from_cli(&config).await?;
+            }
         }
     }
     Ok(())
@@ -3355,6 +3361,25 @@ async fn clear_caches(config: &Config, kinds: &[CacheKind]) -> Result<()> {
 /// [`clear_caches`] after a command's write, saying what happened in a line
 /// fit for the terminal: the write has happened either way, so a Redis that
 /// cannot be reached is reported rather than turned into a failure.
+/// Send the edge cache purge a change queued in this process now: the
+/// command ends before a server's drain would run, and the queue is this
+/// process's own. A change to which plugins a blog runs queues a purge of
+/// everything, since a cached page may carry what a plugin rendered.
+async fn purge_edge_from_cli(config: &Config) -> Result<()> {
+    let state = AppState::new(config)
+        .await
+        .context("failed to initialize application state")?;
+    if trovato_kernel::edge_cache::drain_now(&state).await
+        == trovato_kernel::edge_cache::DrainOutcome::Failed
+    {
+        eprintln!(
+            "A purge plugin could not take the edge cache purge; a CDN may serve pages \
+             from before the change until they expire."
+        );
+    }
+    Ok(())
+}
+
 async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
     match clear_caches(config, kinds).await {
         Ok(()) => {

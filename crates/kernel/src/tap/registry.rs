@@ -67,25 +67,37 @@ impl TapRegistry {
     ///
     /// Returns an empty slice if no plugins implement the tap.
     pub fn get_handlers(&self, tap_name: &str) -> Cow<'_, [TapHandler]> {
-        let all = self
-            .handlers
-            .get(tap_name)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        if all.is_empty() || crate::tenant_scope::blog_host_tenant().is_none() {
+        let all = self.all_handlers(tap_name);
+        if all.is_empty() {
             return Cow::Borrowed(all);
         }
-        let active = |h: &TapHandler| crate::plugin::blog_plugins::active_here(&h.plugin.info.name);
-        if all.iter().all(active) {
+        let Some(here) = crate::plugin::blog_plugins::here() else {
+            return Cow::Borrowed(all);
+        };
+        let active = |h: &&TapHandler| here.runs(&h.plugin.info.name);
+        if all.iter().all(|h| active(&h)) {
             Cow::Borrowed(all)
         } else {
-            Cow::Owned(all.iter().filter(|h| active(h)).cloned().collect())
+            Cow::Owned(all.iter().filter(active).cloned().collect())
         }
     }
 
+    /// The handlers of `tap_name`, unfiltered.
+    fn all_handlers(&self, tap_name: &str) -> &[TapHandler] {
+        self.handlers
+            .get(tap_name)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
     /// Check if any plugin active in the current scope implements a tap.
+    /// Reads the blog's plugins once and copies no handler.
     pub fn has_tap(&self, tap_name: &str) -> bool {
-        !self.get_handlers(tap_name).is_empty()
+        let all = self.all_handlers(tap_name);
+        match crate::plugin::blog_plugins::here() {
+            None => !all.is_empty(),
+            Some(here) => all.iter().any(|h| here.runs(&h.plugin.info.name)),
+        }
     }
 
     /// Get all registered tap names.
@@ -96,7 +108,14 @@ impl TapRegistry {
     /// Get the count of handlers for a tap, of the plugins active in the
     /// current scope.
     pub fn handler_count(&self, tap_name: &str) -> usize {
-        self.get_handlers(tap_name).len()
+        let all = self.all_handlers(tap_name);
+        match crate::plugin::blog_plugins::here() {
+            None => all.len(),
+            Some(here) => all
+                .iter()
+                .filter(|h| here.runs(&h.plugin.info.name))
+                .count(),
+        }
     }
 
     /// Get total number of registered taps.

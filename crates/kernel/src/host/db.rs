@@ -2008,25 +2008,28 @@ mod tests {
         }
     }
 
-    /// A plugin's blog content table (hosted tenancy part 10) names its blog
-    /// in `tenant_id`, which plugin SQL never filters on: refused on a blog
-    /// host like the kernel's per blog tables, and unchanged elsewhere.
+    /// A plugin's blog content table (hosted tenancy part 10) stays open to
+    /// its plugin on a blog host, read and written by item id: a book's
+    /// outline and a document's status save there, as they did before the
+    /// table named its blog. A statement that also names a per blog table
+    /// is still refused.
     #[tokio::test]
-    async fn a_plugin_blog_content_table_is_refused_on_a_blog_host() {
+    async fn a_plugin_blog_content_table_stays_open_on_a_blog_host() {
         for table in crate::tenant_scope::PLUGIN_BLOG_TABLES {
-            let policy = DbPolicy::from_parts("probe", [(*table).to_string()], true);
-            let q = format!(r#"{{"table":"{table}","columns":["tenant_id"]}}"#);
-            let sql = format!("SELECT * FROM {table} WHERE tenant_id IS NOT NULL");
-            let (structured, raw) = crate::tenant_scope::scope(on_blog(), async {
+            let write = format!("INSERT INTO {table} (item_id) VALUES ($1::uuid)");
+            let read = format!("SELECT * FROM {table} WHERE item_id = $1::uuid");
+            let joined = format!("SELECT t.* FROM {table} t JOIN item i ON i.id = t.item_id");
+            let (write, read, joined) = crate::tenant_scope::scope(on_blog(), async {
                 (
-                    do_select(&policy, &lazy_pool(), &q).await.unwrap_err(),
-                    refuse_raw_per_blog_on_blog_host(&sql),
+                    refuse_raw_per_blog_on_blog_host(&write),
+                    refuse_raw_per_blog_on_blog_host(&read),
+                    refuse_raw_per_blog_on_blog_host(&joined),
                 )
             })
             .await;
-            assert_eq!(structured, host_errors::ERR_TABLE_NOT_DECLARED, "{table}");
-            assert_eq!(raw, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
-            assert_eq!(refuse_raw_per_blog_on_blog_host(&sql), Ok(()), "{table}");
+            assert_eq!(write, Ok(()), "{table}");
+            assert_eq!(read, Ok(()), "{table}");
+            assert_eq!(joined, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
         }
     }
 
