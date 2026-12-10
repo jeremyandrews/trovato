@@ -264,7 +264,7 @@ trovato-kernel::pagefind_fragment_test 4.2
 trovato-kernel::password_policy_test 8.8
 trovato-kernel::password_reset_pages_test 5.7
 trovato-kernel::password_reset_test 4.2
-trovato-kernel::performance_test 108.4
+trovato-kernel::performance_test 224.8
 trovato-kernel::permission_grid_save_test 5.9
 trovato-kernel::plugin_access_input_test 7.5
 trovato-kernel::plugin_admin_nav_test 6.4
@@ -321,6 +321,7 @@ trovato-kernel::search_ai_lockdown_test 5.8
 trovato-kernel::search_analytics_test 3.9
 trovato-kernel::search_coverage_test 4.5
 trovato-kernel::search_endpoints_test 4.1
+trovato-kernel::search_filter_test 5.0
 trovato-kernel::search_expansion_cache_test 3.9
 trovato-kernel::search_index_gates_test 19.5
 trovato-kernel::search_index_writers_test 9.5

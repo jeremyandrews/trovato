@@ -1288,6 +1288,14 @@ host::delete_item(&id)?;
 // Load what the user may view, in full, on the request's stage.
 let pages = host::query_items(&json!({ "type": "page", "limit": 20 }))?;
 
+// Search the site as the acting user, with the access rules of `/search`.
+// `item_ids` restricts to your own grouping (at most 10,000, else
+// ERR_ITEM_SEARCH_IDS_TOO_MANY); `limit` is at most 50; `excerpt` is HTML.
+let hits = host::search_items(&json!({
+    "query": "memcache", "types": ["blog"], "item_ids": group_item_ids,
+    "sort": "newest", "offset": 0, "limit": 10
+}))?;                                                            // hits.items, hits.total
+
 // Translations: read many items' at once, write one language at a time.
 let translations = host::list_translations(&[&id_a, &id_b])?;   // ≤ 100 ids
 let saved = host::save_translation(&json!({
