@@ -15,7 +15,9 @@
 //   (b) with a stored choice, data-scheme is on <html> before the body
 //       exists, so before first paint;
 //   (c) with JavaScript off the control stays hidden, no data-scheme is
-//       set, and the page follows the owner's scheme or the device.
+//       set, and the page follows the owner's scheme or the device;
+//   (d) with JavaScript on the control is shown, and choosing Dark stores
+//       the choice and shows dark.
 //
 // BG27DB_SHOTS=<dir> also writes the screenshots: the front page and the
 // post in light and dark, and the footer control with "Dark" chosen.
@@ -113,6 +115,25 @@ if (STOCK) {
     check(got.background === PAGE[PALETTE][want], `${at}: page ${got.background}, want ${want}`);
     await context.close();
   }
+  // (d) the control: shown with scripts on, and choosing Dark stores the
+  // choice and shows dark.
+  {
+    const { context, page } = await open('/', { device: 'light' });
+    check(await page.locator('.scheme-choice').isVisible(), `owner ${OWNER}: control shown`);
+    // Light first: on a blog fixed to dark, Dark is already checked and
+    // checking it again changes nothing.
+    await page.getByRole('radio', { name: 'Light' }).check();
+    await page.getByRole('radio', { name: 'Dark' }).check();
+    const stored = await page.evaluate(() => localStorage.getItem('trovato-scheme'));
+    check(stored === 'dark', `choosing Dark stores ${stored}`);
+    check((await shown(page)).background === PAGE[PALETTE].dark, 'choosing Dark shows dark');
+    if (SHOTS) {
+      const file = `${SHOTS}/${PALETTE}-control-dark.png`;
+      await page.locator('.scheme-choice').screenshot({ path: file });
+      console.log(`wrote ${file}`);
+    }
+    await context.close();
+  }
   if (SHOTS) {
     for (const [name, path] of [['front', '/'], ['post', POST]]) {
       if (!path) continue;
@@ -124,18 +145,6 @@ if (STOCK) {
         await context.close();
       }
     }
-    const { context, page } = await open('/', { device: 'light' });
-    // Light first: on a blog fixed to dark, Dark is already checked and
-    // checking it again changes nothing.
-    await page.getByRole('radio', { name: 'Light' }).check();
-    await page.getByRole('radio', { name: 'Dark' }).check();
-    const stored = await page.evaluate(() => localStorage.getItem('trovato-scheme'));
-    check(stored === 'dark', `choosing Dark stores ${stored}`);
-    check((await shown(page)).background === PAGE[PALETTE].dark, 'choosing Dark shows dark');
-    const file = `${SHOTS}/${PALETTE}-control-dark.png`;
-    await page.locator('.scheme-choice').screenshot({ path: file });
-    console.log(`wrote ${file}`);
-    await context.close();
   }
 }
 

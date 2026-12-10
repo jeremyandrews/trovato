@@ -1811,10 +1811,16 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   (`accent::adjust`), `None` for a theme without palettes, whose sheet is
   byte for byte the part (c) sheet (one rule, no colour, whatever scheme or
   accent is stored). The adjustment is most of the cost, so the theme map
-  works it out once per blog per rebuild (`BlogTheme::palette`) and a save
-  once; the sheet route reuses the map's. Colours are written by `Oklch::css()`
-  with every number exact (`format!` on `f64`), so an adjusted accent at
-  4.5:1 stays on its side of the threshold.
+  keeps it (`BlogTheme::palette`): a rebuild (`build_map_reusing`, which
+  every save runs while holding `ThemeEngine::lock_applying`) reuses a
+  blog's from the map before when its palette and accent are unchanged, and
+  blogs with the same theme, palette and accent share one; the sheet route
+  reuses the map's. Colours are written by `Oklch::css()` with every number
+  exact (`format!` on `f64`), so an adjusted accent at 4.5:1 stays on its
+  side of the threshold. A token keeps four decimal places when it is read
+  (`Oklch::parse`), however many a theme writes, so every check runs on the
+  colour the sheet holds and the longest palette sheet, every token at four
+  places and the accent at full precision, is 6,136 bytes.
 - **What a palette sheet holds.** `:root`: the part (c) settings, then the
   colours of the mode it shows (its `color-scheme`, the fifteen tokens with
   `--accent` the owner's adjusted accent, `--on-accent` and `--on-danger`,
@@ -1852,11 +1858,15 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   hover), `--focus-ring` (the input focus shadow, `var(--primary-light)`),
   `--on-danger` (`.button--danger` text, `var(--on-primary)`), `--skip-link`
   (`var(--gray-900)`) and `--hero-fill` (the hero lens behind its image,
-  `var(--gray-900)`). A palette sheet sets them to `--text-faint`, the text
+  `var(--gray-900)`), and `--button-hover-opacity` (`.btn:hover` and the
+  login button's hover, `0.9`). A palette sheet sets them to `--text-faint`, the text
   mixed into the surface at 8% and 14%, the accent, `--text` or `--page`,
   the accent again (the skip link's text is `--on-primary`, so the accent
-  fill keeps it at 4.5:1) and a fixed dark `oklch(0.21 0.03 265)`, since the
-  hero's text is always white on a black scrim.
+  fill keeps it at 4.5:1), a fixed dark `oklch(0.21 0.03 265)`, since the
+  hero's text is always white on a black scrim, and `1`: a hovered primary
+  button faded to 0.9 over the page takes an accent that is only just
+  4.5:1 under it (4.44:1 for one of the 24 hue inputs), and its lift and
+  glow still mark the hover.
 - **Changed from the design: the skip link.** The design points it at
   `--gradient-hero` and `--on-hero`, but stock's `--gradient-hero` is an
   indigo gradient while its skip link is solid `--gray-900`, so that would
@@ -1866,8 +1876,16 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   `--ok` is now `oklch(0.31 0.06 165)`, `--warn` `oklch(0.48 0.1 70)` and
   `--error` `oklch(0.52 0.18 27)`, and dark `--error` `oklch(0.71 0.16 25)`
   (0.17 in `burrasca` and `secca`), so `.button--danger` text reaches 4.5:1.
-  The first half's palette rules do not check state colours as text; the
-  pair test below does, over every palette in the repository.
+  The palette rules now refuse such a palette when its theme loads: in
+  typical vision, as the sheet draws them, each state colour at 4.5:1 on
+  `--page`, `--surface` and its own message fill (the colour mixed into the
+  surface at 10%), body text at 4.5:1 on each notice fill, body text on the
+  secondary button's fills (8% and 14%) and muted text on the first, body
+  and muted text on `--surface-header` (the hero), and `--text` or
+  `--page` at 4.5:1 on `--error` (the danger button's label). The mixes
+  are `palette::STATE_FILL`, `BUTTON_SECONDARY` and
+  `BUTTON_SECONDARY_HOVER`, and a compiler test checks they are the fills
+  the sheet draws. Simulated colour vision stays a body text rule.
 - **The page.** `site_stylesheets()` carries `scheme`, the owner's scheme
   when the blog's sheet has scheme blocks, from the theme map (no row, no
   cache lookup). Only then does `base.html` put `data-scheme-default` on
@@ -1881,20 +1899,28 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   stored, the owner's scheme), shows the control and stores a change.
 - **Tests.** Unit tests of `compile.rs`, over every palette in the
   repository: every colour `base.css` reads with `var()` (read from the
-  file, all but `--radius*`, `--shadow*`, `--transition*` and the spacing
-  ones) resolves from the sheet alone in both modes and every scheme, every
+  file, all but `--radius*`, `--shadow*`, `--transition*`, the spacing
+  ones and `--button-hover-opacity`, a number) resolves from the sheet alone in both modes and every scheme, every
   token is concrete per mode, no alias names itself; a table of every pair
   `base.css` draws at 4.5:1 for text and 3:1 for borders and focus, with
-  the palette's accent and the 24 hue inputs; the 3 × 4 × 2 matrix of owner
+  the palette's accent and the 24 hue inputs, and a hovered primary button
+  composited at its opacity over the page and a card; the 3 × 4 × 2 matrix of owner
   scheme, reader choice and device, resolving the compiler's own selectors
   by specificity and order; the adjusted accent and `--on-accent` per mode;
   the injection property test with the scheme, palette and accent among
-  the generated values. In a debug build the slowest compile is 47
-  microseconds and the slowest accent adjustment 3.0 ms (about 0.4 ms in
-  release, BG27da's figure); the largest sheet is 5,615 bytes raw.
-- **A theme that replaces `base.html`** (the `harbour` fixture does) gets
-  its sheet's colours but no reader control unless its template adds the
-  attribute, the script and the fieldset as the kernel's does.
+  the generated values. The palettes are those of every theme under
+  `themes/`, `crates/kernel/tests/fixtures` and
+  `tests/admin-a11y/fixtures/*/themes`. In a debug build the slowest compile
+  is 49 microseconds and the slowest accent adjustment 3.0 ms (about 0.4 ms in
+  release, BG27da's figure); the largest fixture sheet is 5,615 bytes raw.
+- **A theme that replaces `base.html`** gets neither its palette nor the
+  reader control unless its template does what the kernel's does: read
+  `site_stylesheets()`, link `site.blog` after its own sheet, and with
+  `site.scheme` set write `data-scheme-default` on `<html>`, load
+  `scheme.js` in `<head>` and add the hidden fieldset to the footer. The
+  kernel cannot add them to a template it does not render. The `harbour`
+  fixture does all of it, and `theme_choice_test` checks that its pages
+  link the blog's sheet and carry the control.
   `tests/admin-a11y/bg27db-scheme.mjs` checks the same matrix, first paint
   and scripts off in Chromium against a server drawing with the
   `fixtures/bg27db/themes/marina` theme; it is run by hand.
