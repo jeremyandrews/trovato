@@ -7158,7 +7158,7 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
                 .fetch_one(&app.db)
                 .await
                 .expect("A's author role");
-        let author_before = Role::get_permissions(&app.db, author_id)
+        let mut author_before = Role::get_permissions(&app.db, author_id)
             .await
             .expect("A's author grants");
         let mut imported: Role = sqlx::query_as("SELECT * FROM roles WHERE id = $1")
@@ -7176,9 +7176,12 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
         {
             failures.push("a config import saved over A's author role".into());
         }
-        let author_after = Role::get_permissions(&app.db, author_id)
+        let mut author_after = Role::get_permissions(&app.db, author_id)
             .await
             .expect("A's author grants");
+        // The grants table has no order; the check is that the set is unchanged.
+        author_before.sort();
+        author_after.sort();
         if author_after != author_before {
             failures.push(format!(
                 "A's author grants changed: {author_before:?} to {author_after:?}"
