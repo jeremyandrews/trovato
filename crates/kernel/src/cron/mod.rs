@@ -1707,7 +1707,8 @@ impl CronService {
                 "enforce_item_retention",
                 self.task_timeout,
                 &mut tasks_run,
-                items.enforce_retention(chrono::Utc::now().timestamp()),
+                // Boxed: the run future is large and a test thread has a small stack.
+                Box::pin(items.enforce_retention(chrono::Utc::now().timestamp())),
             )
             .await
             {
@@ -1732,7 +1733,7 @@ impl CronService {
             "prune_erasure_ledger",
             self.task_timeout,
             &mut tasks_run,
-            self.tasks.prune_erasure_ledger(),
+            Box::pin(self.tasks.prune_erasure_ledger()),
         )
         .await
         {
