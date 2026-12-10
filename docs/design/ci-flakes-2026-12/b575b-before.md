@@ -26,7 +26,7 @@ other runs throughout.
 | import_test | 0 of 20 | none |
 | mail_queue_test | 0 of 20 | none |
 | mail_slot_test | 0 of 20 | none |
-| performance_test | 0 of 12 | none |
+| performance_test | 0 of 20 | none |
 | plugin_mail_test | 0 of 20 | none |
 | plugin_mail_to_user_test | 0 of 20 | none |
 | tenant_isolation_test | 0 of 20 | none |
