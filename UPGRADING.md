@@ -435,6 +435,14 @@ about such an item (an input over the 8 MiB limit, a trap) counts as its
 that point. After the upgrade, a page that showed a draft through a plugin and
 now answers 404 is one.
 
+### The unused Gather relationship handler is removed (internal)
+
+**Who is affected:** nobody. `RelationshipHandler`, `RelationshipContext`,
+`JoinSpec` and the registry methods that held them were a Rust extension point
+that no kernel code ever called and a WASM plugin cannot implement. A plugin
+manifest that declares a Gather relationship still parses and still gets the
+"unknown handler" warning it always got. Nothing to do.
+
 ### No write grants to a visitor with no session (behavior change)
 
 **Behavior change.** **Who is affected:** a site whose plugin answers
