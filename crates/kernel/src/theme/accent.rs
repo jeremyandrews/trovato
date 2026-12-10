@@ -211,14 +211,14 @@ fn nearest(grounds: &Grounds, wanted: Oklch) -> Option<ModeAccent> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::theme::colour::{Vision, contrast, srgb_from_linear};
     use crate::theme::palette::tests::{fixtures, repository_palettes};
 
     /// The 24 inputs: every 15 degrees of OKLCH hue, as vivid as the gamut
     /// allows at a mid lightness, written as an owner would write them.
-    fn hue_wheel() -> Vec<String> {
+    pub(crate) fn hue_wheel() -> Vec<String> {
         (0..24)
             .map(|i| {
                 let colour = Oklch {

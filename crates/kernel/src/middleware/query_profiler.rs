@@ -1,4 +1,4 @@
-//! Request timing middleware: Gander's outermost layer.
+//! Request timing middleware: the outermost layer of the request profile.
 //!
 //! Applied to the whole router in `main.rs`, on every request. It runs the
 //! request inside a [`RequestProfile`], so every query, cache call, plugin
@@ -225,7 +225,7 @@ pub async fn track_request_timing(
 
     let speed = classify(elapsed_ms, state.runtime().slow_request_threshold_ms);
     if speed != Speed::Normal {
-        // The breakdown the Gander design asked for, and nothing that names
+        // The breakdown the original design asked for, and nothing that names
         // what was asked for: the route template, counts and durations.
         macro_rules! slow {
             ($level:ident, $msg:literal) => {

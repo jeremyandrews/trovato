@@ -17,7 +17,7 @@ Three objectives:
 
 ## Phase 1: Skeleton (4 weeks)
 
-Axum server, Postgres connection, Redis sessions, user login/logout, stage tracking, Gander profiling middleware, Queue API design.
+Axum server, Postgres connection, Redis sessions, user login/logout, stage tracking, profiling middleware, Queue API design.
 
 **Gate:** User can log in and out, session persists across requests.
 

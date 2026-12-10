@@ -1,39 +1,53 @@
-//! The per blog stylesheet compiler (themes part (c), `docs/design/themes.md`,
-//! "Compilation (part (c))").
+//! The per blog stylesheet compiler (themes parts (c) and (d),
+//! `docs/design/themes.md`, "Compilation (part (c))" and "Light and dark
+//! (part (d))").
 //!
-//! A blog's validated [`ThemeSettings`] compile, on save, to a small sheet of
-//! custom properties served at `/_theme/{sha256}.css`. Every value in it goes
-//! through a typed function of this module, built from an enum or a number:
-//! [`TextSize::css`], [`Measure::css`], [`Density::spacing`] with
-//! [`Spacing`]'s two numbers, and [`FontId::stack`]. `format!` is used on
-//! numeric types only, and the only strings that reach the sheet are the
-//! kernel's own `&'static str`. No stored string is ever concatenated into
-//! the CSS: the output is a function of the typed values alone, which the
-//! injection property test below proves against arbitrary JSON.
+//! A blog's validated [`ThemeSettings`] and its theme's resolved [`Palette`]
+//! compile, on save, to a small sheet of custom properties served at
+//! `/_theme/{sha256}.css`. Every value in it goes through a typed function
+//! of this module, built from an enum or a number: [`TextSize::css`],
+//! [`Measure::css`], [`Density::spacing`] with [`Spacing`]'s two numbers,
+//! [`FontId::stack`] and [`Oklch::css`]. `format!` writes numbers and the
+//! kernel's own token names only, and the only strings that reach the sheet
+//! are the kernel's own `&'static str`. No stored string is ever
+//! concatenated into the CSS: the output is a function of the typed values alone, which the injection
+//! property test below proves against arbitrary JSON.
 //!
-//! Part (c) compiles every setting part (b) defines that already has a CSS
-//! meaning: text size, line length, density and the fonts (system stacks
-//! only; part (e) adds the web fonts). Palettes, the accent and the light
-//! and dark blocks are part (d)'s: `scheme_blocks` is where it emits them,
-//! and it returns none here.
+//! A theme with palettes also gets its colours: the chosen palette's tokens
+//! per mode, with the owner's accent adjusted to it, and on `:root` the
+//! component properties `static/css/base.css` reads, as aliases of those
+//! tokens. A theme without palettes compiles no colour at all, so its sheet
+//! is the part (c) sheet.
 
 use std::borrow::Cow;
 
 use sha2::{Digest, Sha256};
 
-use super::settings::{Density, FontId, LineLength, TextSize, ThemeSettings};
+use super::accent::{AdjustedAccent, OnAccent, adjust};
+use super::colour::{Oklch, contrast};
+use super::palette::{Mode, Palette, Tokens};
+use super::settings::{Density, FontId, LineLength, Scheme, TextSize, ThemeSchema, ThemeSettings};
 
 /// The compiler's version, stored beside each hash (`theme_css.<machine
 /// name>` = `{ "sha256", "compiler", "settings_rev" }`). Bump it whenever the
 /// compiled output for the same settings changes, so a recompile may replace
 /// a hash an older compiler stored, and an older binary never replaces a
 /// newer one's (`choice::store_recompiled`).
-pub const COMPILER: u32 = 1;
+pub const COMPILER: u32 = 2;
 
-/// The number of rules a compiled sheet holds: the `:root` block, plus the
-/// scheme blocks part (d) adds. A test asserts it, so part (d) changes it on
-/// purpose.
-pub const RULE_COUNT: usize = 1;
+/// The number of rules a sheet with a palette holds: `:root` and three
+/// scheme blocks, whichever scheme the owner chose. A sheet without one is
+/// the `:root` rule alone.
+pub const RULE_COUNT: usize = 4;
+
+/// The scheme selectors and media queries. The selectors read the reader's
+/// choice, which `static/js/scheme.js` sets as `data-scheme` on `<html>`.
+const NOT_CHOSEN_LIGHT: &str = ":root:not([data-scheme=light])";
+const CHOSEN_LIGHT: &str = ":root[data-scheme=light]";
+const CHOSEN_DARK: &str = ":root[data-scheme=dark]";
+const CHOSEN_DEVICE: &str = ":root[data-scheme=device]";
+const DEVICE_LIGHT: &str = "@media (prefers-color-scheme: light)";
+const DEVICE_DARK: &str = "@media (prefers-color-scheme: dark)";
 
 /// The system sans serif stack, the same as `static/css/base.css`'s `body`.
 pub const SYSTEM_SANS: &str = "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif";
@@ -46,9 +60,20 @@ pub const SYSTEM_SERIF: &str =
 pub const SYSTEM_MONO: &str = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
 
 /// Every string the compiler may put in a sheet that is not made of the
-/// characters `[a-z0-9#%.,()\-:;{}\s]`: the font stacks. The injection test
-/// removes these and then checks every remaining character.
-pub const STATIC_STRINGS: &[&str] = &[SYSTEM_SANS, SYSTEM_SERIF, SYSTEM_MONO];
+/// characters `[a-z0-9#%.,()\-:;{}\s]`: the font stacks and the scheme
+/// selectors and media queries. The injection test removes these and then
+/// checks every remaining character.
+pub const STATIC_STRINGS: &[&str] = &[
+    SYSTEM_SANS,
+    SYSTEM_SERIF,
+    SYSTEM_MONO,
+    NOT_CHOSEN_LIGHT,
+    CHOSEN_LIGHT,
+    CHOSEN_DARK,
+    CHOSEN_DEVICE,
+    DEVICE_LIGHT,
+    DEVICE_DARK,
+];
 
 /// `hundredths / 100` written the shortest exact way: `1`, `1.05`, `1.6`,
 /// `0.75`. Numbers only.
@@ -152,47 +177,354 @@ impl FontId {
     }
 }
 
+impl Oklch {
+    /// `oklch(L C H)`, each number written exactly, so a value at a
+    /// contrast threshold stays on its side of it.
+    pub fn css(self) -> String {
+        format!("oklch({} {} {})", self.l, self.c, self.h)
+    }
+}
+
+impl OnAccent {
+    /// The token drawn on a fill.
+    fn css(self) -> &'static str {
+        match self {
+            OnAccent::Text => "var(--text)",
+            OnAccent::Page => "var(--page)",
+        }
+    }
+}
+
+/// One declaration: a property and its value.
+type Declaration = (Cow<'static, str>, Cow<'static, str>);
+
+fn declaration(name: &'static str, value: impl Into<Cow<'static, str>>) -> Declaration {
+    (name.into(), value.into())
+}
+
+/// The component properties `static/css/base.css` reads, by the role each
+/// plays there, as aliases of the palette tokens (`docs/design/themes.md`,
+/// "Colour and contrast (part (d))"). Declared once on `:root`; the tokens
+/// they read change with the scheme.
+const COMPONENT_ALIASES: &[(&str, &str)] = &[
+    ("--gray-900", "var(--text)"),
+    ("--gray-800", "var(--text)"),
+    ("--gray-700", "var(--text)"),
+    ("--gray-600", "var(--text-muted)"),
+    ("--gray-500", "var(--text-muted)"),
+    ("--text-note", "var(--text-muted)"),
+    ("--gray-400", "var(--text-faint)"),
+    ("--text-fainter", "var(--text-faint)"),
+    ("--danger", "var(--error)"),
+    ("--ink-error", "var(--error)"),
+    ("--success", "var(--ok)"),
+    ("--ink-ok", "var(--ok)"),
+    ("--warning", "var(--warn)"),
+    ("--ink-warn", "var(--warn)"),
+    ("--gray-50", "var(--page)"),
+    ("--gray-100", "var(--surface)"),
+    ("--white", "var(--surface)"),
+    ("--gray-200", "var(--border)"),
+    ("--gray-300", "var(--border)"),
+    ("--rule", "var(--border)"),
+    ("--rule-strong", "var(--border)"),
+    ("--control-border", "var(--text-faint)"),
+    ("--primary", "var(--accent)"),
+    ("--primary-dark", "var(--accent)"),
+    ("--primary-darker", "var(--accent)"),
+    ("--focus-ring", "var(--accent)"),
+    ("--skip-link", "var(--accent)"),
+    // The hero lens draws white text on a black scrim over its image, so
+    // its fill stays dark in both modes.
+    ("--hero-fill", "oklch(0.21 0.03 265)"),
+    // The adjusted accent is only just 4.5:1 on the surfaces, so any of it
+    // mixed into the fill behind accent text would take it under.
+    ("--primary-50", "var(--page)"),
+    // Read only by `base.css`'s default `--focus-ring`, which this sheet sets.
+    (
+        "--primary-light",
+        "color-mix(in oklab, var(--accent) 15%, var(--surface))",
+    ),
+    ("--on-primary", "var(--on-accent)"),
+    (
+        "--gradient-primary",
+        "linear-gradient(var(--primary), var(--primary))",
+    ),
+    (
+        "--gradient-hero",
+        "linear-gradient(var(--surface-header), var(--surface-header))",
+    ),
+    ("--on-hero", "var(--text)"),
+    ("--on-hero-muted", "var(--text-muted)"),
+    (
+        "--button-secondary",
+        "color-mix(in oklab, var(--text) 8%, var(--surface))",
+    ),
+    (
+        "--button-secondary-hover",
+        "color-mix(in oklab, var(--text) 14%, var(--surface))",
+    ),
+    (
+        "--notice-error-bg",
+        "color-mix(in oklab, var(--error) 10%, var(--surface))",
+    ),
+    ("--notice-error-border", "var(--error)"),
+    (
+        "--notice-ok-bg",
+        "color-mix(in oklab, var(--ok) 10%, var(--surface))",
+    ),
+    ("--notice-ok-border", "var(--ok)"),
+    (
+        "--notice-warn-bg",
+        "color-mix(in oklab, var(--warn) 10%, var(--surface))",
+    ),
+    ("--notice-warn-border", "var(--warn)"),
+    (
+        "--message-error-bg",
+        "color-mix(in oklab, var(--error) 10%, var(--surface))",
+    ),
+    ("--message-error-border", "var(--error)"),
+    (
+        "--message-ok-bg",
+        "color-mix(in oklab, var(--ok) 10%, var(--surface))",
+    ),
+    ("--message-ok-border", "var(--ok)"),
+    (
+        "--message-warn-bg",
+        "color-mix(in oklab, var(--warn) 10%, var(--surface))",
+    ),
+    ("--message-warn-border", "var(--warn)"),
+    // Not a colour: a hovered primary button would fade over the page,
+    // taking its label under 4.5:1; its lift and glow still mark the hover.
+    ("--button-hover-opacity", "1"),
+];
+
+/// What a palette sheet is compiled from besides the settings: the palette
+/// the settings chose and the owner's accent adjusted to it in each mode.
+/// The adjustment is most of the cost of a compile, so the theme map works
+/// it out once per blog (`BlogTheme::palette`) and every compile of that
+/// blog's sheet reuses it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetPalette {
+    pub palette: Palette,
+    pub accent: AdjustedAccent,
+}
+
+impl SheetPalette {
+    /// The palette `settings` chose in `schema`, with their accent adjusted
+    /// to it; `None` for a theme without palettes.
+    pub fn new(schema: &ThemeSchema, settings: &ThemeSettings) -> Option<Self> {
+        let palette = schema.palette(settings)?.clone();
+        let accent = adjust(&palette, settings.accent.as_deref());
+        Some(Self { palette, accent })
+    }
+}
+
+/// One mode's colours: the palette's tokens with the adjusted accent, and
+/// what is drawn on the accent and on `--error`.
+struct ModeColours {
+    tokens: Tokens,
+    on_accent: OnAccent,
+    on_danger: OnAccent,
+}
+
+impl ModeColours {
+    fn new(palette: &Palette, adjusted: &AdjustedAccent, mode: Mode) -> Self {
+        let adjusted = adjusted.mode(mode);
+        let tokens = Tokens {
+            accent: adjusted.accent,
+            ..palette.tokens(mode).clone()
+        };
+        let on_error = |c: Oklch| contrast(c.to_linear(), tokens.error.to_linear());
+        let on_danger = if on_error(tokens.text) >= on_error(tokens.page) {
+            OnAccent::Text
+        } else {
+            OnAccent::Page
+        };
+        Self {
+            tokens,
+            on_accent: adjusted.on_accent,
+            on_danger,
+        }
+    }
+
+    /// The tokens and the derived values, each concrete for the mode.
+    fn declarations(&self) -> Vec<Declaration> {
+        let mut out: Vec<Declaration> = self
+            .tokens
+            .named()
+            .into_iter()
+            .map(|(name, colour)| (format!("--{name}").into(), colour.css().into()))
+            .collect();
+        out.push(declaration("--on-accent", self.on_accent.css()));
+        out.push(declaration("--on-danger", self.on_danger.css()));
+        out
+    }
+}
+
+/// The sheet's colours: the owner's scheme and each mode's colours.
+struct Colours {
+    scheme: Scheme,
+    light: ModeColours,
+    dark: ModeColours,
+}
+
+impl Colours {
+    fn new(settings: &ThemeSettings, sheet: &SheetPalette) -> Self {
+        Self {
+            scheme: settings.scheme,
+            light: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Light),
+            dark: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Dark),
+        }
+    }
+
+    fn mode(&self, mode: Mode) -> &ModeColours {
+        match mode {
+            Mode::Light => &self.light,
+            Mode::Dark => &self.dark,
+        }
+    }
+
+    /// The owner's fixed mode, `None` when the blog follows the device.
+    fn fixed(&self) -> Option<Mode> {
+        match self.scheme {
+            Scheme::Device => None,
+            Scheme::Light => Some(Mode::Light),
+            Scheme::Dark => Some(Mode::Dark),
+        }
+    }
+}
+
+/// `color-scheme` set to `mode`, then `mode`'s colours.
+fn scheme_declarations(colours: &Colours, mode: Mode) -> Vec<Declaration> {
+    let mut out = vec![declaration("color-scheme", mode.as_str())];
+    out.extend(colours.mode(mode).declarations());
+    out
+}
+
 /// The `:root` declarations: every compiled setting, each from its typed
-/// function. Part (d) adds the `var()` and `color-mix()` aliases of the
-/// palette tokens here, once, for every component property `static/css/
-/// base.css` reads.
-fn root_declarations(settings: &ThemeSettings) -> Vec<(&'static str, Cow<'static, str>)> {
+/// function, and with a palette the scheme `:root` shows, its colours and
+/// the component aliases.
+fn root_declarations(settings: &ThemeSettings, colours: Option<&Colours>) -> Vec<Declaration> {
     let spacing = settings.density.spacing();
-    vec![
-        ("--text-scale", settings.text_size.css().into()),
-        ("--measure", settings.line_length.measure().css().into()),
-        ("--leading", spacing.leading_css().into()),
-        ("--space-scale", spacing.scale_css().into()),
-        ("--font-heading", settings.font_heading.stack().into()),
-        ("--font-body", settings.font_body.stack().into()),
+    let mut out = vec![
+        declaration("--text-scale", settings.text_size.css()),
+        declaration("--measure", settings.line_length.measure().css()),
+        declaration("--leading", spacing.leading_css()),
+        declaration("--space-scale", spacing.scale_css()),
+        declaration("--font-heading", settings.font_heading.stack()),
+        declaration("--font-body", settings.font_body.stack()),
         // A theme's web code face is part (e)'s; until then every theme's
         // code is the system monospace stack.
-        ("--font-code", SYSTEM_MONO.into()),
-    ]
+        declaration("--font-code", SYSTEM_MONO),
+    ];
+    if let Some(colours) = colours {
+        match colours.fixed() {
+            Some(mode) => out.extend(scheme_declarations(colours, mode)),
+            None => {
+                out.push(declaration("color-scheme", "light dark"));
+                out.extend(colours.light.declarations());
+            }
+        }
+        out.extend(
+            COMPONENT_ALIASES
+                .iter()
+                .map(|(name, value)| declaration(name, *value)),
+        );
+    }
+    out
 }
 
-/// The scheme blocks: the extension point part (d) fills with the palette
-/// tokens and the per mode derived values (`docs/design/themes.md`, "Light
-/// and dark (part (d))"). Part (c) emits no colour, so none.
-fn scheme_blocks(_settings: &ThemeSettings) -> Vec<String> {
-    Vec::new()
+/// A rule after `:root`: its media query, if any, its selector and its
+/// declarations.
+type SchemeBlock = (Option<&'static str>, &'static str, Vec<Declaration>);
+
+/// The scheme blocks (`docs/design/themes.md`, "Light and dark (part
+/// (d))"). Following the device, `:root` holds light, and dark applies under
+/// a dark device unless the reader chose light, or wherever the reader chose
+/// dark. A fixed scheme holds its mode on `:root`, the other only where the
+/// reader chose it, and both again for a reader who chose "Device", so that
+/// choice follows the device whatever the owner fixed.
+fn scheme_blocks(colours: Option<&Colours>) -> Vec<SchemeBlock> {
+    let Some(colours) = colours else {
+        return Vec::new();
+    };
+    match colours.fixed() {
+        None => vec![
+            (
+                Some(DEVICE_DARK),
+                NOT_CHOSEN_LIGHT,
+                scheme_declarations(colours, Mode::Dark),
+            ),
+            (None, CHOSEN_DARK, scheme_declarations(colours, Mode::Dark)),
+            // The light tokens are already on `:root`, whose `light dark`
+            // the device would otherwise resolve for form controls.
+            (
+                None,
+                CHOSEN_LIGHT,
+                vec![declaration("color-scheme", Mode::Light.as_str())],
+            ),
+        ],
+        Some(fixed) => {
+            let (other, chosen_other) = match fixed {
+                Mode::Light => (Mode::Dark, CHOSEN_DARK),
+                Mode::Dark => (Mode::Light, CHOSEN_LIGHT),
+            };
+            vec![
+                (None, chosen_other, scheme_declarations(colours, other)),
+                (
+                    Some(DEVICE_LIGHT),
+                    CHOSEN_DEVICE,
+                    scheme_declarations(colours, Mode::Light),
+                ),
+                (
+                    Some(DEVICE_DARK),
+                    CHOSEN_DEVICE,
+                    scheme_declarations(colours, Mode::Dark),
+                ),
+            ]
+        }
+    }
 }
 
-/// Compile `settings` to the blog's stylesheet. A pure function of the typed
-/// values: the same settings always give the same bytes.
-pub fn compile(settings: &ThemeSettings) -> String {
-    let mut css = String::with_capacity(512);
-    css.push_str(":root {\n");
-    for (name, value) in root_declarations(settings) {
+fn write_rule(css: &mut String, indent: &str, selector: &str, declarations: &[Declaration]) {
+    css.push_str(indent);
+    css.push_str(selector);
+    css.push_str(" {\n");
+    for (name, value) in declarations {
+        css.push_str(indent);
         css.push_str("    ");
         css.push_str(name);
         css.push_str(": ");
-        css.push_str(&value);
+        css.push_str(value);
         css.push_str(";\n");
     }
+    css.push_str(indent);
     css.push_str("}\n");
-    for block in scheme_blocks(settings) {
-        css.push_str(&block);
+}
+
+/// Compile `settings` to the blog's stylesheet, with `palette` their
+/// [`SheetPalette`] (`None` for a theme without palettes). A pure function
+/// of the typed values: the same input always gives the same bytes.
+pub fn compile(settings: &ThemeSettings, palette: Option<&SheetPalette>) -> String {
+    let colours = palette.map(|palette| Colours::new(settings, palette));
+    let mut css = String::with_capacity(if colours.is_some() { 6144 } else { 512 });
+    write_rule(
+        &mut css,
+        "",
+        ":root",
+        &root_declarations(settings, colours.as_ref()),
+    );
+    for (media, selector, declarations) in scheme_blocks(colours.as_ref()) {
+        match media {
+            Some(media) => {
+                css.push_str(media);
+                css.push_str(" {\n");
+                write_rule(&mut css, "    ", selector, &declarations);
+                css.push_str("}\n");
+            }
+            None => write_rule(&mut css, "", selector, &declarations),
+        }
     }
     css
 }
@@ -225,8 +557,13 @@ mod tests {
         Sidebar, ThemeSchema,
     };
     use super::*;
+    use crate::theme::accent::tests::hue_wheel;
+    use crate::theme::colour::{Oklab, linear_from_srgb, srgb_from_linear};
+    use crate::theme::palette::tests::{fixtures, repository_palettes};
+    use crate::theme::palette::{BUTTON_SECONDARY, BUTTON_SECONDARY_HOVER, STATE_FILL};
     use proptest::prelude::*;
     use serde_json::{Value, json};
+    use std::collections::HashMap;
 
     /// A theme offering every option, two palettes and every font, so most
     /// generated settings can validate.
@@ -247,7 +584,7 @@ mod tests {
                 palette: Some("bonaccia".into()),
                 ..Default::default()
             },
-            palettes: crate::theme::palette::tests::fixtures()[..2].to_vec(),
+            palettes: fixtures()[..2].to_vec(),
             font_budget_kb: Some(250),
             font_budget_reason: "a test".into(),
             font_code: None,
@@ -283,7 +620,9 @@ mod tests {
     }
 
     /// The characters a sheet may hold once the kernel's static strings are
-    /// taken out: `[a-z0-9#%.,()\-:;{}\s]`.
+    /// taken out: `[a-z0-9#%.,()\-:;{}\s]`. Part (d) adds none: OKLCH and
+    /// `color-mix()` are written in these, and the scheme selectors and
+    /// media queries, which need `[`, `]`, `=` and `@`, are static strings.
     fn allowed(c: char) -> bool {
         c.is_ascii_lowercase()
             || c.is_ascii_digit()
@@ -291,10 +630,86 @@ mod tests {
             || c.is_whitespace()
     }
 
-    /// The sheet is the expected shape: every rule a selector and a block of
-    /// `--name: value;` declarations, the number of rules [`RULE_COUNT`],
-    /// and nothing outside `allowed` but the kernel's static strings.
-    fn check_sheet(css: &str) {
+    /// One rule of a compiled sheet.
+    struct Rule {
+        /// The device scheme its `@media` asks for, if it has one.
+        media: Option<Mode>,
+        selector: &'static str,
+        declarations: Vec<(String, String)>,
+    }
+
+    /// Every selector the compiler writes, with whether it matches `<html>`
+    /// carrying `data-scheme` `chosen`, and its specificity.
+    fn selector(selector: &str, chosen: Option<&str>) -> Option<(&'static str, bool, u8)> {
+        [
+            (":root", true, 1),
+            (NOT_CHOSEN_LIGHT, chosen != Some("light"), 2),
+            (CHOSEN_LIGHT, chosen == Some("light"), 2),
+            (CHOSEN_DARK, chosen == Some("dark"), 2),
+            (CHOSEN_DEVICE, chosen == Some("device"), 2),
+        ]
+        .into_iter()
+        .find(|(s, _, _)| *s == selector)
+    }
+
+    /// The sheet's rules, refusing anything but the shape the compiler
+    /// writes: rules of known selectors, optionally in a known `@media`,
+    /// holding `name: value;` declarations.
+    fn parse(css: &str) -> Vec<Rule> {
+        let mut rules = Vec::new();
+        let (mut media, mut open) = (None, None::<Rule>);
+        for line in css.lines().map(str::trim) {
+            if line == "}" {
+                match open.take() {
+                    Some(rule) => rules.push(rule),
+                    None => assert!(media.take().is_some(), "unbalanced:\n{css}"),
+                }
+            } else if let Some(head) = line.strip_suffix(" {") {
+                assert!(open.is_none(), "nested rule: {head}");
+                let device = [(DEVICE_LIGHT, Mode::Light), (DEVICE_DARK, Mode::Dark)]
+                    .into_iter()
+                    .find(|(query, _)| *query == head);
+                match device {
+                    Some((_, mode)) => {
+                        assert!(media.is_none(), "nested media: {head}");
+                        media = Some(mode);
+                    }
+                    None => {
+                        let (selector, _, _) = selector(head, None)
+                            .unwrap_or_else(|| panic!("unknown selector {head:?}"));
+                        open = Some(Rule {
+                            media,
+                            selector,
+                            declarations: Vec::new(),
+                        });
+                    }
+                }
+            } else {
+                let (name, value) = line
+                    .strip_suffix(';')
+                    .and_then(|l| l.split_once(": "))
+                    .unwrap_or_else(|| panic!("not a declaration: {line:?}"));
+                assert!(
+                    name == "color-scheme"
+                        || name.strip_prefix("--").is_some_and(|n| n
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
+                    "{name}"
+                );
+                assert!(!value.contains([';', '{', '}']), "{value}");
+                open.as_mut()
+                    .unwrap_or_else(|| panic!("declaration outside a rule: {line}"))
+                    .declarations
+                    .push((name.to_string(), value.to_string()));
+            }
+        }
+        assert!(open.is_none() && media.is_none(), "unclosed:\n{css}");
+        rules
+    }
+
+    /// The sheet is the expected shape ([`parse`]), with `rules` rules and
+    /// nothing outside `allowed` but the kernel's static strings.
+    fn check_sheet(css: &str, rules: usize) {
         let mut rest = css.to_string();
         for s in STATIC_STRINGS {
             rest = rest.replace(s, "");
@@ -302,30 +717,221 @@ mod tests {
         if let Some(bad) = rest.chars().find(|c| !allowed(*c)) {
             panic!("character {bad:?} outside the allowed set in:\n{css}");
         }
-        assert_eq!(css.matches('{').count(), RULE_COUNT, "{css}");
-        assert_eq!(css.matches('}').count(), RULE_COUNT, "{css}");
-        // Parse it: `:root {`, declarations, `}`.
-        let mut lines = css.lines();
-        assert_eq!(lines.next(), Some(":root {"));
-        let mut closed = false;
-        for line in lines {
-            if line == "}" {
-                closed = true;
-                continue;
-            }
-            assert!(!closed, "text after the last rule: {line}");
-            let decl = line
-                .strip_prefix("    --")
-                .and_then(|l| l.strip_suffix(';'))
-                .unwrap_or_else(|| panic!("not a declaration: {line:?}"));
-            let (name, value) = decl.split_once(": ").expect("name: value");
-            assert!(
-                name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
-                "{name}"
-            );
-            assert!(!value.contains([';', '{', '}']), "{value}");
+        assert_eq!(parse(css).len(), rules, "{css}");
+    }
+
+    /// The custom properties `<html>` ends up with under the sheet, with
+    /// the reader's `chosen` scheme and the device's: the rules that apply,
+    /// in order of specificity and then of appearance, the cascade's order
+    /// for these selectors.
+    fn resolve(css: &str, chosen: Option<&str>, device: Mode) -> HashMap<String, String> {
+        let mut applying: Vec<(u8, Rule)> = parse(css)
+            .into_iter()
+            .filter(|rule| rule.media.is_none_or(|m| m == device))
+            .filter_map(|rule| {
+                let (_, matches, specificity) = selector(rule.selector, chosen)?;
+                matches.then_some((specificity, rule))
+            })
+            .collect();
+        applying.sort_by_key(|(specificity, _)| *specificity);
+        applying
+            .into_iter()
+            .flat_map(|(_, rule)| rule.declarations)
+            .collect()
+    }
+
+    /// The colour a value computes to, through `var()`, `color-mix(in
+    /// oklab, …)` and a solid `linear-gradient()`, reading only `props`: a
+    /// property the sheet does not set panics.
+    fn colour(props: &HashMap<String, String>, value: &str) -> Oklab {
+        fn inner<'a>(value: &'a str, function: &str) -> Option<&'a str> {
+            value.strip_prefix(function)?.strip_suffix(')')
         }
-        assert!(closed);
+        fn eval(props: &HashMap<String, String>, value: &str, depth: u8) -> Oklab {
+            assert!(depth < 8, "a cycle through {value}");
+            if let Some(name) = inner(value, "var(") {
+                let value = props
+                    .get(name)
+                    .unwrap_or_else(|| panic!("{name} is not set"));
+                return eval(props, value, depth + 1);
+            }
+            if let Some(stops) = inner(value, "linear-gradient(") {
+                let (a, b) = stops.split_once(", ").unwrap();
+                assert_eq!(a, b, "a solid gradient");
+                return eval(props, a, depth + 1);
+            }
+            if let Some(mix) = inner(value, "color-mix(in oklab, ") {
+                let (a, b) = mix.split_once(", ").unwrap();
+                let (a, share) = a.rsplit_once(' ').unwrap();
+                let p = share.strip_suffix('%').unwrap().parse::<f64>().unwrap() / 100.0;
+                return eval(props, a, depth + 1).mix(eval(props, b, depth + 1), p);
+            }
+            Oklch::parse(value)
+                .unwrap_or_else(|| panic!("{value} is not a colour"))
+                .to_oklab()
+        }
+        eval(props, value, 0)
+    }
+
+    /// WCAG contrast of two properties as `props` computes them, clipped to
+    /// sRGB as a display shows them.
+    fn contrast_of(props: &HashMap<String, String>, fg: &str, bg: &str) -> f64 {
+        let rgb = |name: &str| colour(props, &format!("var({name})")).to_display();
+        contrast(rgb(fg), rgb(bg))
+    }
+
+    /// `palette` with the accent of `settings` adjusted to it.
+    fn sheet_palette(palette: &Palette, settings: &ThemeSettings) -> SheetPalette {
+        SheetPalette {
+            palette: palette.clone(),
+            accent: adjust(palette, settings.accent.as_deref()),
+        }
+    }
+
+    /// The sheet of `palette` with the owner's `scheme` and `accent`.
+    fn palette_sheet(palette: &Palette, scheme: Scheme, accent: Option<&str>) -> String {
+        let settings = ThemeSettings {
+            scheme,
+            palette: Some(palette.id.clone()),
+            accent: accent.map(str::to_string),
+            ..ThemeSettings::kernel_defaults()
+        };
+        compile(&settings, Some(&sheet_palette(palette, &settings)))
+    }
+
+    /// The mode the reader sees: the reader's choice, else the owner's fixed
+    /// scheme, else the device; "Device" is the device whatever the owner
+    /// fixed.
+    fn expected_mode(owner: Scheme, chosen: Option<&str>, device: Mode) -> Mode {
+        match (chosen, owner) {
+            (Some("light"), _) | (None, Scheme::Light) => Mode::Light,
+            (Some("dark"), _) | (None, Scheme::Dark) => Mode::Dark,
+            _ => device,
+        }
+    }
+
+    /// `color-scheme` as the browser uses it: `light dark` is the device's.
+    fn used_scheme(value: &str, device: Mode) -> &str {
+        if value == "light dark" {
+            device.as_str()
+        } else {
+            value
+        }
+    }
+
+    /// Every custom property `static/css/base.css` reads with `var()` that
+    /// is a colour: all but the shape, motion and spacing ones, which keep
+    /// `base.css`'s defaults.
+    fn base_css_colours() -> Vec<String> {
+        let base_css = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/css/base.css"),
+        )
+        .unwrap();
+        let mut names: Vec<String> = base_css
+            .split("var(")
+            .skip(1)
+            .map(|rest| {
+                rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .filter(|name| {
+                ![
+                    "--radius",
+                    "--shadow",
+                    "--transition",
+                    "--gap-",
+                    "--layout-gap",
+                    "--sidebar-width",
+                    "--space-scale",
+                    "--button-hover-opacity",
+                ]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        assert!(names.len() > 40, "{names:?}");
+        names
+    }
+
+    /// Every foreground and background pair `static/css/base.css` draws, by
+    /// the properties it draws them with, and the contrast each needs.
+    fn pairs() -> Vec<(&'static str, &'static str, f64)> {
+        const TEXT: f64 = 4.5;
+        const UI: f64 = 3.0;
+        // Text on the page, and on cards, tables, chips and the lightbox.
+        let text = [
+            "--gray-900",
+            "--gray-800",
+            "--gray-700",
+            "--gray-600",
+            "--gray-500",
+            "--gray-400",
+            "--text-muted",
+            "--text-note",
+            "--text-faint",
+            "--text-fainter",
+            "--primary",
+            "--primary-dark",
+            "--ink-ok",
+            "--ink-error",
+            "--ink-warn",
+        ];
+        let grounds = ["--gray-50", "--surface", "--gray-100", "--white"];
+        let mut out: Vec<_> = text
+            .iter()
+            .flat_map(|fg| grounds.iter().map(move |bg| (*fg, *bg, TEXT)))
+            .collect();
+        // Text on a fill of its own.
+        out.extend(
+            [
+                ("--gray-900", "--notice-error-bg"),
+                ("--gray-900", "--notice-ok-bg"),
+                ("--gray-900", "--notice-warn-bg"),
+                ("--ink-error", "--message-error-bg"),
+                ("--ink-ok", "--message-ok-bg"),
+                ("--warning", "--message-warn-bg"),
+                ("--on-primary", "--primary-dark"),
+                ("--on-primary", "--gradient-primary"),
+                ("--on-primary", "--primary-darker"),
+                ("--on-primary", "--skip-link"),
+                ("--on-danger", "--danger"),
+                ("--gray-700", "--button-secondary"),
+                ("--gray-700", "--button-secondary-hover"),
+                ("--gray-600", "--button-secondary"),
+                ("--primary", "--primary-50"),
+                ("--on-hero", "--gradient-hero"),
+                ("--on-hero-muted", "--gradient-hero"),
+            ]
+            .map(|(fg, bg)| (fg, bg, TEXT)),
+        );
+        // The focus ring, the input focus ring and control borders against
+        // the page, cards and the input fills (the page or a card).
+        for ring in ["--primary", "--focus-ring", "--control-border"] {
+            out.extend(["--gray-50", "--surface"].map(|bg| (ring, bg, UI)));
+        }
+        out.extend(
+            [
+                "--notice-error-border",
+                "--notice-ok-border",
+                "--notice-warn-border",
+                "--message-error-border",
+                "--message-ok-border",
+                "--message-warn-border",
+            ]
+            .map(|border| (border, "--surface", UI)),
+        );
+        out
+    }
+
+    /// The owner's colour as entered, and none: the palette's own.
+    fn accents() -> Vec<Option<String>> {
+        std::iter::once(None)
+            .chain(hue_wheel().into_iter().map(Some))
+            .collect()
     }
 
     #[test]
@@ -356,45 +962,132 @@ mod tests {
                 "{font:?}: no web font until part (e)"
             );
         }
+        let colour = Oklch {
+            l: 0.4731,
+            c: 0.1,
+            h: 235.0,
+        };
+        assert_eq!(colour.css(), "oklch(0.4731 0.1 235)");
+        assert_eq!(Oklch::parse(&colour.css()), Some(colour));
     }
 
     /// Every valid combination compiles to a sheet of the expected shape, in
-    /// under 5 ms and at most 8 KB raw.
+    /// under 5 ms and at most 8 KB raw: without a palette every compiled
+    /// setting, and with one every palette, scheme and accent with the
+    /// longest font stacks.
     #[test]
     fn every_valid_setting_compiles_small_and_fast() {
+        let mut cases: Vec<(ThemeSettings, Option<SheetPalette>)> = every_compiled_combination()
+            .into_iter()
+            .map(|settings| (settings, None))
+            .collect();
+        for palette in repository_palettes() {
+            for scheme in Scheme::ALL {
+                for accent in accents() {
+                    let settings = ThemeSettings {
+                        scheme: *scheme,
+                        palette: Some(palette.id.clone()),
+                        accent,
+                        font_heading: FontId::SystemSans,
+                        font_body: FontId::SystemSans,
+                        ..ThemeSettings::kernel_defaults()
+                    };
+                    let palette = sheet_palette(&palette, &settings);
+                    cases.push((settings, Some(palette)));
+                }
+            }
+        }
+        // The longest any palette writes: every token at the places
+        // `Oklch::parse` keeps, and the adjusted accent at full precision.
+        let long = Oklch {
+            l: 0.1234,
+            c: 0.1234,
+            h: 123.1234,
+        };
+        let longest = Tokens {
+            page: long,
+            surface: long,
+            surface_quote: long,
+            surface_code: long,
+            surface_header: long,
+            text: long,
+            text_muted: long,
+            text_faint: long,
+            border: long,
+            accent: long,
+            ok: long,
+            warn: long,
+            error: long,
+            diff_add: long,
+            diff_del: long,
+        };
+        let unrounded = Oklch {
+            l: 1.0 / 7.0,
+            c: 1.0 / 7.0,
+            h: 1000.0 / 7.0,
+        };
+        for scheme in Scheme::ALL {
+            let base = &repository_palettes()[0];
+            let settings = ThemeSettings {
+                scheme: *scheme,
+                palette: Some(base.id.clone()),
+                ..ThemeSettings::kernel_defaults()
+            };
+            let mut palette = sheet_palette(base, &settings);
+            palette.palette.light = longest.clone();
+            palette.palette.dark = longest.clone();
+            palette.accent.light.accent = unrounded;
+            palette.accent.dark.accent = unrounded;
+            cases.push((settings, Some(palette)));
+        }
         let mut slowest = std::time::Duration::ZERO;
         let mut largest = 0;
-        for settings in every_compiled_combination() {
+        for (settings, palette) in &cases {
             // The fastest of three runs: a compile's own time, not a pause
             // of the test thread that happened to fall inside one run.
             let mut fastest = std::time::Duration::MAX;
             let mut css = String::new();
             for _ in 0..3 {
                 let start = std::time::Instant::now();
-                css = compile(&settings);
+                css = compile(settings, palette.as_ref());
                 fastest = fastest.min(start.elapsed());
             }
             slowest = slowest.max(fastest);
             largest = largest.max(css.len());
-            check_sheet(&css);
+            check_sheet(&css, if palette.is_some() { RULE_COUNT } else { 1 });
         }
         assert!(
             slowest < std::time::Duration::from_millis(5),
             "slowest compile {slowest:?}"
         );
         assert!(largest <= 8 * 1024, "largest sheet {largest} bytes");
-        eprintln!("slowest compile {slowest:?}, largest sheet {largest} bytes");
+        let adjusting = repository_palettes()
+            .iter()
+            .flat_map(|palette| accents().into_iter().map(move |a| (palette.clone(), a)))
+            .map(|(palette, accent)| {
+                let start = std::time::Instant::now();
+                adjust(&palette, accent.as_deref());
+                start.elapsed()
+            })
+            .max()
+            .unwrap();
+        eprintln!(
+            "slowest compile {slowest:?}, largest sheet {largest} bytes, slowest accent \
+             adjustment {adjusting:?}"
+        );
     }
 
     /// The output is a pure function of the typed values: the same settings
-    /// give the same bytes, settings that differ only in what part (c) does
-    /// not compile give the same bytes, and each compiled value changes them.
+    /// give the same bytes; without a palette the scheme, palette and accent
+    /// change nothing and structural options never do; with one, the scheme
+    /// and the accent change the colours; and each compiled value changes
+    /// the bytes.
     #[test]
     fn the_sheet_is_a_function_of_the_typed_values() {
         let base = ThemeSettings::kernel_defaults();
-        assert_eq!(compile(&base), compile(&base.clone()));
+        assert_eq!(compile(&base, None), compile(&base.clone(), None));
         let uncompiled = ThemeSettings {
-            scheme: super::super::settings::Scheme::Dark,
+            scheme: Scheme::Dark,
             palette: Some("burrasca".into()),
             accent: Some("#123456".into()),
             sidebar: Some(Sidebar::Right),
@@ -404,12 +1097,40 @@ mod tests {
             ..base.clone()
         };
         assert_eq!(
-            compile(&base),
-            compile(&uncompiled),
-            "palettes, the accent and the scheme are part (d)'s; structural options are classes"
+            compile(&base, None),
+            compile(&uncompiled, None),
+            "a theme without palettes compiles no colour; structural options are classes"
         );
+        let palette = &fixtures()[0];
+        let structural = ThemeSettings {
+            sidebar: None,
+            header_style: None,
+            post_list: None,
+            featured_images: None,
+            ..uncompiled.clone()
+        };
+        assert_eq!(
+            compile(&uncompiled, Some(&sheet_palette(palette, &uncompiled))),
+            compile(&structural, Some(&sheet_palette(palette, &structural)))
+        );
+        let sheets: std::collections::HashSet<String> = [
+            uncompiled.clone(),
+            ThemeSettings {
+                scheme: Scheme::Device,
+                ..uncompiled.clone()
+            },
+            ThemeSettings {
+                accent: None,
+                ..uncompiled.clone()
+            },
+        ]
+        .iter()
+        .map(|s| compile(s, Some(&sheet_palette(palette, s))))
+        .collect();
+        assert_eq!(sheets.len(), 3);
         let all = every_compiled_combination();
-        let distinct: std::collections::HashSet<String> = all.iter().map(compile).collect();
+        let distinct: std::collections::HashSet<String> =
+            all.iter().map(|s| compile(s, None)).collect();
         // Web faces share their system stack, so heading and body each give
         // three stacks, not nine.
         assert_eq!(distinct.len(), 6 * 3 * 3 * 3 * 3);
@@ -429,31 +1150,26 @@ mod tests {
             .and_then(|(_, rest)| rest.split_once('}'))
             .map(|(root, _)| root)
             .expect("base.css has a :root block");
-        let declared: std::collections::HashMap<&str, &str> = root
+        let declared: HashMap<&str, &str> = root
             .lines()
             .filter_map(|l| l.trim().strip_suffix(';'))
             .filter_map(|l| l.split_once(": "))
             .collect();
-        for (name, value) in root_declarations(&ThemeSettings::kernel_defaults()) {
+        for (name, value) in root_declarations(&ThemeSettings::kernel_defaults(), None) {
             assert_eq!(
-                declared.get(name).copied(),
+                declared.get(name.as_ref()).copied(),
                 Some(value.as_ref()),
                 "{name} in base.css's :root"
             );
         }
     }
 
+    /// A theme without palettes, stock included, compiles exactly the part
+    /// (c) sheet: one rule and no colour, whatever scheme or accent is
+    /// stored.
     #[test]
-    fn the_sheet_has_one_rule_and_no_scheme_block_yet() {
-        let css = compile(&ThemeSettings::kernel_defaults());
-        assert_eq!(RULE_COUNT, 1, "part (d) changes this on purpose");
-        assert!(scheme_blocks(&ThemeSettings::kernel_defaults()).is_empty());
-        for colour in ["color", "#", "oklch", "rgb", "@media", "scheme", "accent"] {
-            assert!(
-                !css.contains(colour),
-                "{colour} in a part (c) sheet:\n{css}"
-            );
-        }
+    fn a_theme_without_palettes_compiles_no_colour() {
+        let css = compile(&ThemeSettings::kernel_defaults(), None);
         assert_eq!(
             css,
             format!(
@@ -462,6 +1178,182 @@ mod tests {
                  {SYSTEM_SANS};\n    --font-code: {SYSTEM_MONO};\n}}\n"
             )
         );
+        for scheme in Scheme::ALL {
+            let settings = ThemeSettings {
+                scheme: *scheme,
+                accent: Some("#aa3300".into()),
+                ..ThemeSettings::kernel_defaults()
+            };
+            assert_eq!(compile(&settings, None), css);
+        }
+    }
+
+    /// With a palette, every colour property `base.css` reads is set in
+    /// both modes from the sheet alone, every palette token is a concrete
+    /// OKLCH value in each mode, and no property is an alias of itself.
+    #[test]
+    fn a_palette_sets_every_colour_base_css_reads_in_both_modes() {
+        let colours = base_css_colours();
+        for palette in repository_palettes() {
+            for scheme in Scheme::ALL {
+                let css = palette_sheet(&palette, *scheme, None);
+                for rule in parse(&css) {
+                    for (name, value) in &rule.declarations {
+                        assert_ne!(*value, format!("var({name})"), "an identity alias");
+                    }
+                }
+                for mode in Mode::ALL {
+                    let props = resolve(&css, Some(mode.as_str()), Mode::Light);
+                    let at = format!("{} {scheme:?} {}", palette.id, mode.as_str());
+                    for (token, value) in palette.tokens(mode).named() {
+                        if token == "accent" {
+                            continue;
+                        }
+                        assert_eq!(props[&format!("--{token}")], value.css(), "{at}");
+                    }
+                    assert!(props["--accent"].starts_with("oklch("), "{at}");
+                    for name in &colours {
+                        colour(&props, &format!("var({name})"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every pair `base.css` draws meets its threshold, for every palette in
+    /// both modes and with every accent an owner might enter.
+    #[test]
+    fn every_pair_base_css_draws_meets_its_threshold() {
+        let pairs = pairs();
+        for palette in repository_palettes() {
+            for accent in accents() {
+                let css = palette_sheet(&palette, Scheme::Device, accent.as_deref());
+                for mode in Mode::ALL {
+                    let props = resolve(&css, Some(mode.as_str()), mode);
+                    for (fg, bg, least) in &pairs {
+                        let ratio = contrast_of(&props, fg, bg);
+                        assert!(
+                            ratio >= *least,
+                            "{fg} on {bg} is {ratio:.2}:1, under {least}:1 ({} {} {accent:?})",
+                            palette.id,
+                            mode.as_str()
+                        );
+                    }
+                    // A hovered primary button, drawn at its opacity over
+                    // the page or a card.
+                    let alpha: f64 = props["--button-hover-opacity"].parse().unwrap();
+                    for backdrop in ["--gray-50", "--surface"] {
+                        let behind = colour(&props, &format!("var({backdrop})")).to_display();
+                        let over = |name: &str| -> [f64; 3] {
+                            let drawn = colour(&props, &format!("var({name})")).to_display();
+                            std::array::from_fn(|i| {
+                                linear_from_srgb(
+                                    alpha * srgb_from_linear(drawn[i])
+                                        + (1.0 - alpha) * srgb_from_linear(behind[i]),
+                                )
+                            })
+                        };
+                        let ratio = contrast(over("--on-primary"), over("--gradient-primary"));
+                        assert!(
+                            ratio >= 4.5,
+                            "--on-primary on a hovered --gradient-primary over {backdrop} is \
+                             {ratio:.2}:1 ({} {} {accent:?})",
+                            palette.id,
+                            mode.as_str()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fills the palette check holds to their contrast
+    /// (`Tokens::check`) are the fills the sheet draws.
+    #[test]
+    fn the_palette_check_mixes_the_fills_the_sheet_draws() {
+        for palette in fixtures() {
+            let css = palette_sheet(&palette, Scheme::Device, None);
+            for mode in Mode::ALL {
+                let props = resolve(&css, Some(mode.as_str()), mode);
+                let t = palette.tokens(mode);
+                let surface = t.surface.to_oklab();
+                let fills = [
+                    ("--message-error-bg", t.error, STATE_FILL),
+                    ("--notice-error-bg", t.error, STATE_FILL),
+                    ("--message-ok-bg", t.ok, STATE_FILL),
+                    ("--notice-ok-bg", t.ok, STATE_FILL),
+                    ("--message-warn-bg", t.warn, STATE_FILL),
+                    ("--notice-warn-bg", t.warn, STATE_FILL),
+                    ("--button-secondary", t.text, BUTTON_SECONDARY),
+                    ("--button-secondary-hover", t.text, BUTTON_SECONDARY_HOVER),
+                ];
+                for (name, ink, share) in fills {
+                    let drawn = colour(&props, &format!("var({name})"));
+                    let checked = ink.to_oklab().mix(surface, share);
+                    assert!(
+                        (drawn.l - checked.l).abs() < 1e-12
+                            && (drawn.a - checked.a).abs() < 1e-12
+                            && (drawn.b - checked.b).abs() < 1e-12,
+                        "{name} in {}",
+                        mode.as_str()
+                    );
+                }
+                assert_eq!(
+                    props["--gradient-hero"],
+                    "linear-gradient(var(--surface-header), var(--surface-header))"
+                );
+            }
+        }
+    }
+
+    /// Each owner scheme against each reader choice (none stored, light,
+    /// dark, device) on a light and on a dark device: the page colour and
+    /// the `color-scheme` the root resolves to. "Device" follows the device
+    /// even on a blog fixed to the other mode, and with none stored the
+    /// page follows the owner.
+    #[test]
+    fn the_owner_scheme_and_the_reader_choice_resolve_as_designed() {
+        for palette in fixtures() {
+            for owner in Scheme::ALL {
+                let css = palette_sheet(&palette, *owner, None);
+                for chosen in [None, Some("light"), Some("dark"), Some("device")] {
+                    for device in Mode::ALL {
+                        let props = resolve(&css, chosen, device);
+                        let want = expected_mode(*owner, chosen, device);
+                        let at = format!(
+                            "{} owner {owner:?}, chosen {chosen:?}, device {}",
+                            palette.id,
+                            device.as_str()
+                        );
+                        assert_eq!(props["--page"], palette.tokens(want).page.css(), "{at}");
+                        assert_eq!(
+                            used_scheme(&props["color-scheme"], device),
+                            want.as_str(),
+                            "{at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The owner's accent, adjusted to the palette per mode, is the
+    /// sheet's `--accent` in that mode, with that mode's `--on-accent`.
+    #[test]
+    fn an_adjusted_accent_is_compiled_per_mode() {
+        let palette = &fixtures()[0];
+        let accent = "#00ff7f";
+        let adjusted = adjust(palette, Some(accent));
+        assert!(adjusted.light.moved && adjusted.dark.accent != adjusted.light.accent);
+        let css = palette_sheet(palette, Scheme::Device, Some(accent));
+        for mode in Mode::ALL {
+            let props = resolve(&css, Some(mode.as_str()), mode);
+            let want = adjusted.mode(mode);
+            assert_eq!(props["--accent"], want.accent.css());
+            assert_eq!(props["--on-accent"], want.on_accent.css());
+            assert_eq!(props["--primary"], "var(--accent)");
+            assert_eq!(props["--on-primary"], "var(--on-accent)");
+        }
     }
 
     #[test]
@@ -618,22 +1510,30 @@ mod tests {
             pick(&["airy", "regular", "compact"]),
             pick(FONTS),
             pick(FONTS),
+            pick(&["device", "light", "dark"]),
+            pick(&["bonaccia", "burrasca"]),
+            pick(&["#00ff7f", "#AA3300", ""]),
         )
-            .prop_map(|(size, line, density, heading, body)| {
-                let fields = [
-                    ("text_size", size),
-                    ("line_length", line),
-                    ("density", density),
-                    ("font_heading", heading),
-                    ("font_body", body),
-                ];
-                Value::Object(
-                    fields
-                        .into_iter()
-                        .filter_map(|(key, value)| Some((key.to_string(), value?)))
-                        .collect(),
-                )
-            })
+            .prop_map(
+                |(size, line, density, heading, body, scheme, palette, accent)| {
+                    let fields = [
+                        ("text_size", size),
+                        ("line_length", line),
+                        ("density", density),
+                        ("font_heading", heading),
+                        ("font_body", body),
+                        ("scheme", scheme),
+                        ("palette", palette),
+                        ("accent", accent),
+                    ];
+                    Value::Object(
+                        fields
+                            .into_iter()
+                            .filter_map(|(key, value)| Some((key.to_string(), value?)))
+                            .collect(),
+                    )
+                },
+            )
     }
 
     proptest! {
@@ -650,11 +1550,12 @@ mod tests {
                 let Ok(settings) = ThemeSettings::validate(&schema, &raw) else {
                     continue;
                 };
-                let css = compile(&settings);
-                check_sheet(&css);
+                let palette = SheetPalette::new(&schema, &settings);
+                let css = compile(&settings, palette.as_ref());
+                check_sheet(&css, if palette.is_some() { RULE_COUNT } else { 1 });
                 let (read, issues) = ThemeSettings::read(&schema, &settings.to_stored());
                 prop_assert!(issues.is_empty(), "{issues:?}");
-                prop_assert_eq!(&css, &compile(&read));
+                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(&schema, &read).as_ref()));
                 // A sheet made from the kernel defaults with only the
                 // compiled fields copied over is the same sheet: nothing
                 // else of the input reaches it.
@@ -664,9 +1565,13 @@ mod tests {
                     density: settings.density,
                     font_heading: settings.font_heading,
                     font_body: settings.font_body,
+                    scheme: settings.scheme,
+                    palette: settings.palette.clone(),
+                    accent: settings.accent.clone(),
                     ..ThemeSettings::kernel_defaults()
                 };
-                prop_assert_eq!(&css, &compile(&typed_only));
+                let typed_palette = SheetPalette::new(&schema, &typed_only);
+                prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref()));
                 for value in raw.as_object().unwrap().values() {
                     if let Value::String(s) = value
                         && s.len() >= 2
@@ -687,15 +1592,19 @@ mod tests {
         use proptest::strategy::ValueTree;
         let mut runner = proptest::test_runner::TestRunner::deterministic();
         let strategy = settings_input();
-        let defaults = compile(&rich().defaults);
+        let schema = rich();
+        let defaults = compile(
+            &schema.defaults,
+            SheetPalette::new(&schema, &schema.defaults).as_ref(),
+        );
         let mut compiled_values = 0;
         for _ in 0..2000 {
             let raw = strategy.new_tree(&mut runner).unwrap().current();
             // Counted only when the input's own values reached the sheet:
             // an empty object, or one whose values all equal the defaults,
             // validates without exercising them.
-            if let Ok(settings) = ThemeSettings::validate(&rich(), &raw)
-                && compile(&settings) != defaults
+            if let Ok(settings) = ThemeSettings::validate(&schema, &raw)
+                && compile(&settings, SheetPalette::new(&schema, &settings).as_ref()) != defaults
             {
                 compiled_values += 1;
             }

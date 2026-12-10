@@ -3363,7 +3363,7 @@ fn init_tracing(to_stderr: bool) -> Result<system_log::SystemLogReceiver> {
     let filter = telemetry::log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let (log_layer, log_receiver) = system_log::SystemLogLayer::new();
 
-    // Trace export, off by default: then no layer wants a Gander span and
+    // Trace export, off by default: then no layer wants a telemetry span and
     // none is ever built (`docs/tracing.md`).
     let export = telemetry::export::ExportSettings::from_env()?;
     let provider = if export.otlp {

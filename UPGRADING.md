@@ -140,6 +140,18 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### The tracing target is now `trovato::telemetry`
+
+**Who is affected:** an operator whose `RUST_LOG` or `EnvFilter` directive, or
+whose log or collector rule, names the old target (the old design name).
+**Check before you upgrade:** search your configuration for that old target.
+
+**What changed.** The kernel's telemetry spans use the tracing target
+`trovato::telemetry` instead. Change `RUST_LOG=<old target>=trace` to
+`RUST_LOG=trovato::telemetry=trace`, and any collector rule that matched the
+old target the same way. A rule left on the old target matches nothing and
+fails silently. See [docs/tracing.md](docs/tracing.md).
+
 ### Search takes `type` and `sort`; plugins get `search-items`
 
 `/search` and `GET /api/v1/search` now read `type` (repeat it or give a comma
@@ -1290,6 +1302,32 @@ item or in a private group's item.
 **What to do.** Before upgrading, check which roles hold these two permissions
 on the permissions page. Revoke them from any role that should not read the
 files on content it cannot otherwise see.
+
+### `style-src` no longer allows `'unsafe-inline'` (BL-68)
+
+**Who is affected:** a theme or a plugin whose templates, or whose JavaScript,
+render a `style="..."` attribute or a `<style>` element.
+
+**What changed.** The default Content-Security-Policy's `style-src` directive
+dropped `'unsafe-inline'`, the same way `script-src` already carried none. A
+browser enforcing the policy now ignores any `style` attribute and any
+`<style>` element wherever it appears — a stock template, a theme's template,
+or markup a plugin's JavaScript inserts — rather than running it. Nothing
+refuses to load and nothing errors: the element or attribute that carried the
+style renders without it, visually degraded, exactly as an inline script
+already degrades under `script-src` (BL-08). The stock templates, the stock
+JavaScript, and the installer, fallback-error and group pages that render outside the
+theme engine carry no `style=` of their own any more, their declarations
+having moved to the stylesheet for their area, a `data-*` attribute plus a
+stylesheet rule, or a CSSOM assignment (`el.style.foo = ...`, which this
+directive does not touch) from a script file.
+
+**How to find out.** `grep -rn 'style=' plugins/*/templates plugins/*/static/js`
+(or the equivalent for an out-of-tree theme) finds every attribute that would
+now be ignored; `grep -rln '<style' plugins/*/templates` finds a `<style>`
+element the same way. Run the site with `CSP_REPORT_ONLY=true` and watch the
+browser console, or a configured `CSP_REPORT_URI`, for a `style-src` violation
+naming the file to fix.
 
 ## v0.105.0 — 2026-11-25
 

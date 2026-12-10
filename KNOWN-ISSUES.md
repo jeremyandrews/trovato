@@ -25,18 +25,14 @@ independent review of those findings is welcome; the brief written for one is
 [docs/security/REVIEW-BRIEF.md](docs/security/REVIEW-BRIEF.md). It does not
 block 1.0.
 
-### Content-Security-Policy still allows inline styles
+### Inline scripts and event handlers still block under the policy
 
-`style-src` keeps `'unsafe-inline'`
-(`crates/kernel/src/middleware/security_headers.rs`) because the base template
-and the admin screens carry inline `style=` attributes, 305 of them across 44
-templates. Extracting the styles allows the directive to be tightened.
-
-`script-src` does not carry `'unsafe-inline'`, but not because nothing needs it:
-four templates still depend on inline `<script>` blocks (account recovery,
-sessions, passkeys and the admin recovery settings) and five more on inline `on*=`
-handlers, and the enforcing policy blocks every one of them. Those have to move to
-`static/js/` as well. See BL-08 in [docs/BACKLOG.md](docs/BACKLOG.md).
+`style-src` no longer carries `'unsafe-inline'` (BL-68, closed). `script-src`
+never did, but not because nothing needs it: four templates still depend on
+inline `<script>` blocks (account recovery, sessions, passkeys and the admin
+recovery settings) and five more on inline `on*=` handlers, and the enforcing
+policy blocks every one of them. Those have to move to `static/js/`. See BL-08
+in [docs/BACKLOG.md](docs/BACKLOG.md).
 
 ### Dependency advisories are fixed, not suppressed
 

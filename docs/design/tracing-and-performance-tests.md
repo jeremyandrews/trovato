@@ -45,23 +45,23 @@ Each fact in the brief was checked against `99f7a68`:
    per-query tracking "would require wrapping the `PgPool` and is not done".
    Unchanged from `28a029b` (#80).
 3. `docs/BACKLOG.md` records `G-NO-REQUEST-PROFILER` as written. **Changed:**
-   not three but seven design documents name Gander. What they intended:
+   not three but seven design documents name this feature under its old design name. What they intended:
    - `docs/design/Design-Web-Layer.md`: "We wrap the entire application in a
-     custom profiling middleware ("Gander")", logging with
-     `target: "gander"`; the profiler "logs detailed JSON traces for slow
+     custom profiling middleware (under the old design name)", logging under
+     a dedicated tracing target; the profiler "logs detailed JSON traces for slow
      requests, including breakdown of DB query duration, WASM tap invocation
      duration, and template rendering duration ... structured for ingestion by
      tools like Jaeger or Honeycomb".
-   - `docs/design/Design-Overview.md`: "Gander-style observability", drawn as
-     the outermost box of the kernel ("Profiler ◄── Gander Middleware").
-   - `docs/design/Architecture.md`: "Observability: Gander profiling
+   - `docs/design/Design-Overview.md`: "observability", drawn as
+     the outermost box of the kernel ("Profiler ◄── Telemetry Middleware").
+   - `docs/design/Architecture.md`: "Observability: profiling
      middleware, Prometheus metrics, health check".
    - `docs/design/Overview.md` (since merged into `Design-Overview.md`), `Phases.md` and `Design-Project-Meta.md` list
-     "Gander profiling middleware" as Phase 1 scope (marked complete, though
-     nothing was built), and `ai-integration.md` asks for "Gander integration
+     "profiling middleware" as Phase 1 scope (marked complete, though
+     nothing was built), and `ai-integration.md` asks for "integration
      for profiling" of AI requests (latency, model, plugin).
    This design honours each: the profiler stays the outermost layer, the spans
-   use the tracing target `gander`, the slow request line carries the database,
+   use the tracing target `trovato::telemetry`, the slow request line carries the database,
    plugin and render breakdown, export speaks OTLP so Jaeger, Honeycomb or
    Grafana Tempo read it, and AI provider calls are outgoing call spans with
    their provider and model.
@@ -164,8 +164,8 @@ variable) or span export.
 
 ### 3. Spans
 
-All spans use the tracing target `gander` at `TRACE` level. With export off
-no layer is interested in that target, every callsite is disabled once and
+All spans use the tracing target `trovato::telemetry` at `TRACE` level. With export off
+and no `RUST_LOG` directive naming that target, no layer is interested in it, every callsite is disabled once and
 for all, and a span costs one relaxed atomic load: no allocation, no clock
 read. `RUST_LOG` defaults never enable `trace`, so the log does not change.
 
@@ -209,7 +209,7 @@ with tracing off, and it is a privacy fix.
 
 A test seeds a password, an email, a password reset token, an API token and a
 search term, makes requests carrying them under a subscriber that captures
-every Gander span and event at `TRACE` and the log at the production default,
+every telemetry span and event at `TRACE` and the log at the production default,
 and fails if any span, event, log line, `Server-Timing` value or metrics output
 contains any of them. It also checks the signed-in user's id and name against
 the spans, the header and the metrics (the existing login audit line records

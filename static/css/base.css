@@ -37,6 +37,7 @@
     /* Surfaces and the text on fills. */
     --surface: white;
     --on-primary: white;
+    --on-danger: var(--on-primary);
     --on-hero: white;
     --on-hero-muted: rgba(255, 255, 255, 0.6);
     --gradient-primary: linear-gradient(var(--primary), var(--primary));
@@ -64,6 +65,21 @@
     --message-warn-border: #fde68a;
     --rule: #eee;
     --rule-strong: #ddd;
+
+    /* Controls, the skip link and the hero lens's fill, each its own
+       property so a theme's palette can hold it to its contrast
+       (docs/design/themes.md, "Colour and contrast"); by default the
+       property each rule read before, which a theme's sheet may set. */
+    --control-border: var(--gray-200);
+    --button-secondary: var(--gray-200);
+    --button-secondary-hover: var(--gray-300);
+    --focus-ring: var(--primary-light);
+    --skip-link: var(--gray-900);
+    --hero-fill: var(--gray-900);
+    /* A hovered primary button fades a little over what is behind it; a
+       palette's sheet sets 1, since the fade would lower its label's
+       contrast, and the lift and glow still mark the hover. */
+    --button-hover-opacity: 0.9;
 
     /* Shape and motion. */
     --layout-gap: 2.5rem;
@@ -183,17 +199,17 @@ a {
 }
 
 .button--secondary {
-    background: var(--gray-200);
+    background: var(--button-secondary);
     color: var(--gray-700);
 }
 
 .button--secondary:hover {
-    background: var(--gray-300);
+    background: var(--button-secondary-hover);
 }
 
 .button--danger {
     background: var(--danger);
-    color: var(--on-primary);
+    color: var(--on-danger);
 }
 
 .button-link {
@@ -328,7 +344,7 @@ a {
     width: auto;
     height: auto;
     padding: 0.75rem 1.5rem;
-    background: var(--gray-900);
+    background: var(--skip-link);
     color: var(--on-primary);
     font-size: 1rem;
     font-weight: 600;
@@ -391,7 +407,7 @@ a {
 .gather-exposed-filters .form-text {
     padding: 0.5rem 0.875rem;
     font-size: 0.875rem;
-    border: 1.5px solid var(--gray-200);
+    border: 1.5px solid var(--control-border);
     border-radius: var(--radius);
     transition: all var(--transition-fast);
     background: var(--gray-50);
@@ -403,7 +419,7 @@ a {
 .gather-exposed-filters .form-text:focus {
     outline: 2px solid transparent;
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-light);
+    box-shadow: 0 0 0 3px var(--focus-ring);
     background: var(--surface);
 }
 
@@ -435,7 +451,7 @@ a {
 .gather-exposed-filters .form-submit:hover,
 .gather-exposed-filters .btn:hover,
 .btn:hover {
-    opacity: 0.9;
+    opacity: var(--button-hover-opacity);
     box-shadow: var(--shadow-sm), var(--shadow-glow);
     transform: translateY(-1px);
 }
@@ -449,7 +465,7 @@ a {
 
 .gather-exposed-filters .btn--secondary:hover,
 .btn--secondary:hover {
-    background: var(--gray-200);
+    background: var(--button-secondary);
     box-shadow: none;
     transform: none;
     opacity: 1;
@@ -651,7 +667,7 @@ a {
 .login-form__input {
     width: 100%;
     padding: 0.75rem 1rem;
-    border: 1.5px solid var(--gray-200);
+    border: 1.5px solid var(--control-border);
     border-radius: var(--radius-lg);
     font-size: 0.9375rem;
     font-family: inherit;
@@ -663,7 +679,7 @@ a {
 .login-form__input:focus {
     outline: 2px solid transparent;
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-light);
+    box-shadow: 0 0 0 3px var(--focus-ring);
     background: var(--surface);
 }
 
@@ -709,7 +725,7 @@ a {
 }
 
 .login-form__submit:hover {
-    opacity: 0.9;
+    opacity: var(--button-hover-opacity);
     transform: translateY(-1px);
     box-shadow: var(--shadow), var(--shadow-glow);
 }
@@ -854,7 +870,7 @@ a {
 .comment-form textarea {
     width: 100%;
     padding: 0.75rem 1rem;
-    border: 1.5px solid var(--gray-200);
+    border: 1.5px solid var(--control-border);
     border-radius: var(--radius);
     font-family: inherit;
     font-size: 0.9375rem;
@@ -865,7 +881,7 @@ a {
 .comment-form textarea:focus {
     outline: 2px solid transparent;
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-light);
+    box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .replying-indicator {
@@ -920,7 +936,7 @@ form input[type="email"],
 form input[type="search"],
 form textarea,
 form select {
-    border: 1.5px solid var(--gray-200);
+    border: 1.5px solid var(--control-border);
     border-radius: var(--radius);
     padding: 0.5rem 0.875rem;
     font-size: 0.875rem;
@@ -938,7 +954,7 @@ form textarea:focus,
 form select:focus {
     outline: 2px solid transparent;
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-light);
+    box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -1422,7 +1438,7 @@ form select:focus {
     color: #fff;
     border-radius: 0.5rem;
     overflow: hidden;
-    background: var(--gray-900);
+    background: var(--hero-fill);
 }
 
 .lens--hero .lens-layout--overlay {
@@ -1655,4 +1671,29 @@ form select:focus {
 
 .post-list__group-label {
     margin: 1.5rem 0 0.5rem;
+}
+
+/* Group pages (plugins/trovato_groups): tabs in a row, facts in a grid,
+   tables with room. Here, not in a <style> element, because style-src
+   carries no 'unsafe-inline' (BL-68). */
+.group-tabs{list-style:none;display:flex;flex-wrap:wrap;gap:.25rem 1rem;padding:0;margin:0 0 1rem;border-bottom:1px solid #cbd5e1}
+.group-tabs a{display:block;padding:.5rem .75rem;text-decoration:none;border-bottom:3px solid transparent}
+.group-tabs a[aria-current=page]{border-bottom-color:#6366f1;font-weight:600}
+.group-summary,.group-meta{color:#475569}
+.group-facts{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1.5rem;margin:1rem 0}
+.group-facts dt{font-weight:600}.group-facts dd{margin:0}
+table.group-members,table.group-directory,.group-page table{border-collapse:collapse;width:100%;margin:1rem 0}
+.group-members th,.group-members td,.group-directory th,.group-directory td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid #e2e8f0;vertical-align:top}
+.group-action,.group-roles{display:inline-block;margin:0 .5rem .25rem 0}
+.my-groups,.group-content,.group-types{list-style:none;padding:0}
+.my-groups li,.group-content li{padding:.5rem 0;border-bottom:1px solid #e2e8f0}
+.group-types{display:flex;flex-wrap:wrap;gap:.5rem 1rem}
+
+/* The built-in fallback error page (middleware/error_page.rs), which has no
+   theme to lean on and cannot carry a style attribute (BL-68). */
+main.error-fallback {
+    max-width: 600px;
+    margin: 100px auto;
+    text-align: center;
+    font-family: sans-serif;
 }

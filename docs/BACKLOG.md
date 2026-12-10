@@ -15,7 +15,7 @@ Trovato.
 A line number is where the thing is at `d3f4cd7`; the source documents' own line
 numbers are often stale and are not repeated.
 
-In short: 123 distinct findings, 91 of them open, and 24 proposed as blocking the
+In short: 123 distinct findings, 91 of them open, and 23 proposed as blocking the
 1.0 tag, plus 25 marked as a Ritrovo gate by the ruling of 2026-09-17. The [Tally](#tally) lists them and [Why these block 1.0](#why-these-block-10)
 argues each.
 
@@ -195,7 +195,7 @@ the local test run is a stronger gate than CI, which is advice rather than a def
 |---|---|---|---|---|---|
 | BL-66 (security review) | The security findings from private development were fixed by their author and never independently re-verified. Nothing in the tree records a review; `docs/security-audit.md` is the cargo-audit suppression policy. | `KNOWN-ISSUES.md` "Security"; `ROADMAP.md` "Security review, in public" | open | post | n/a (process) |
 | BL-67 (page-builder CSS) | The page-builder sanitizer allowed the `style` attribute wholesale; the TODO was to restrict it to a property allowlist. It now allows no `style` at all (A13b): the four standard components that wrote one from a prop (Hero, Call to Action, Section, Columns) take a declared variant instead, a component's classes come only from its declared list, and the TODO is gone. What is left: the page builder's output no longer needs `'unsafe-inline'`, but the stock templates still do, so dropping it from `style-src` is BL-68's half; and if a site ever needs a CSS property per component (a custom colour), that would be a declared, validated field rendered into a class or a nonce'd sheet, not a property allowlist. `trovato_page_builder` is off by default. | `crates/kernel/src/content/page_builder.rs` (`build_sanitizer`) | partly fixed (A13b) | 1.0 | additive; may refuse stored content that uses other properties |
-| BL-68 (CSP `style-src`) | `style-src` keeps `'unsafe-inline'` for 305 inline `style=` attributes and 22 `<style>` blocks across the stock templates. KNOWN-ISSUES.md said `script-src` no longer needs an inline exception; the scripts that need one are simply blocked (BL-08). | `crates/kernel/src/middleware/security_headers.rs:37`; `templates/` | open | 1.0 | additive to the plugin contract; tightening it breaks any theme or plugin markup that carries `style=` |
+| BL-68 (CSP `style-src`) | `style-src` kept `'unsafe-inline'`. The row's count (305 attributes, 22 blocks) was never independently verified and was wrong: the real count at B134 was 179 inline `style=` attributes across the stock `templates/user/`, `templates/form/` and `templates/elements/comments.html`, 21 more built by `static/js/scolta.js`, `media-picker.js` and `ai-admin.js` as markup strings, 10 in `crates/kernel/src/routes/install.rs` and `middleware/error_page.rs`'s fallback page, and three `<style>` blocks (`templates/form/file-upload.html`, the installer page in `crates/kernel/src/routes/install.rs`, and the group pages' `STYLE` constant in `plugins/trovato_groups/src/lib.rs`) — the admin templates this row and BL-08 once named (`dashboard.html`, `ai-assistant.html`, `recovery.html`, `ai-providers.html`, `field-list.html`, `search-config.html`) already carried none. Every static declaration moved to the stylesheet for its area (`theme.css`, `forms.css`, `scolta.css`, `media-picker.css`, a new `install.css`; the group pages' rules went to `base.css`); the one genuinely data-driven value (a comment thread's indent) became a class picked by a clamped depth, never a nonce; every element a script toggled visibility on took the `hidden` attribute instead of `style="display: none"` in its initial markup, which needed no change to the `.hidden`/`.style.display` CSSOM calls already toggling it (two call sites in `static/js/media-picker.js` did rely on restoring `style.display = ''` to reveal an element next to a conflicting `display` rule, which `hidden`'s UA default would have then still hidden; those became `.hidden = false` instead, matching the convention most of `static/js/` already used). `error_page.rs`'s fallback page — the one rendered when the theme itself cannot — links `base.css` and takes its old centred layout from a `main.error-fallback` rule there; the one named difference is that the sheet's `body` rule now also applies to that page. No `<style>` block varies per response, so none needed a nonce. | `crates/kernel/src/middleware/security_headers.rs` (`DEFAULT_CSP`) | fixed (B134) | closed | additive to the plugin contract: a theme or plugin fragment that still emits `style=` keeps rendering, with that attribute silently ignored, same as `CHANGELOG.md`/`UPGRADING.md` describe |
 | BL-69 (`tap_perm`) | `tap_perm` was declared and never dispatched, so the kernel knew no plugin's permissions: config import refused one no role already held, and the permission grid could not show or grant one. It is now dispatched at boot and stored in `plugin_permission`, the grid renders each with the plugin that declared it, and config import accepts a declared name. A plugin enabled while the server runs registers on the next restart, which KNOWN-ISSUES.md records. | `crates/kernel/src/plugin/permission_registry.rs`; `crates/kernel/src/state.rs`; `crates/kernel/src/config_storage/yaml.rs` | fixed (#93) | closed | n/a |
 | BL-70 (theme taps) | `tap_theme` and `tap_preprocess_item` are declared and not dispatched, each pending a decision about its semantics. The pinning test matches `dispatch("tap_theme"` only, so a `dispatch_to_plugin("tap_theme", …)` would pass it. | `crates/wit/kernel.wit:371-383`; `crates/kernel/tests/plugin_surfaces_test.rs:216-238` | open | post | additive, though the preprocess overwrite rules are permanent once shipped |
 | BL-71 (test isolation) | Some tests were said to fail on a second run against the same database. The concrete cases (fixed WebAuthn usernames) were fixed in `a4fcc7a`, and spot checks of the remaining fixed-name tests found them cleaning up after themselves. Two consecutive full runs on one database would settle it. | `ROADMAP.md` "Test isolation" | cannot reproduce | 1.0.x | n/a |
@@ -269,7 +269,7 @@ bear out is recorded as such in the row rather than dropped.
 | `G-QUEUE-WORKER-ERROR-IS-SUCCESS` | BL-50 | The SDK half: `crates/kernel/src/cron/mod.rs:228-231` treats any returned output as success, so a `#[plugin_tap]` worker returning `{"status":"error"}` has its job deleted with no retry and no dead letter. Only `#[plugin_tap_result]` can signal failure, and nothing in the signature says so. |
 | `G-USER-API-NO-ADMIN-BYPASS` | BL-33 | Was re-confirmed at `crates/kernel/src/host/user.rs:49` against `crates/kernel/src/tap/request_state.rs:100-102`; closed by #96, which gave the kernel one notion of administrator. |
 | `G-API-RATE-LIMITS-FIXED` | BL-01 | Two halves BL-01 did not carry: the limits are not per role (`crates/kernel/src/middleware/rate_limit.rs:99-120`, one `api` figure for everyone), and API tokens exist with no page to manage them, so a site cannot issue one through the interface. Both fixed in B69 Part 1: per-role counts through `RateLimitConfig::count_for`, and the token page at `/user/tokens`. |
-| `G-NO-REQUEST-PROFILER` | BL-17 | Nothing called Gander exists in this tree, which is worth recording because three design documents name it. Pull request #80 is open against BL-17. **Closed by BG14** (#264, #265 and the part 3 pull request): a request profile counts every statement, cache call, plugin call, render and outgoing call; Gander spans cover each of them and export over OTLP; `performance_test` holds seven pages to exact counts. See [tracing.md](tracing.md) and [design/tracing-and-performance-tests.md](design/tracing-and-performance-tests.md). |
+| `G-NO-REQUEST-PROFILER` | BL-17 | Nothing under the old design name exists in this tree, which is worth recording because three design documents named it when this was written. Pull request #80 is open against BL-17. **Closed by BG14** (#264, #265 and the part 3 pull request): a request profile counts every statement, cache call, plugin call, render and outgoing call; telemetry spans cover each of them and export over OTLP; `performance_test` holds seven pages to exact counts. See [tracing.md](tracing.md) and [design/tracing-and-performance-tests.md](design/tracing-and-performance-tests.md). |
 
 ### The 24 that are new
 
@@ -606,7 +606,7 @@ the [Tally](#tally) counts from and are not folded into it.
 | BL-165 (G-SEARCH-COUNTS-EVERY-MATCH) | A one-word search takes about 7 seconds at 20,000,000 posts (6.1 to 9.3 s over five requests). Both of its slow statements cross the alert threshold: the `SELECT COUNT(*), numnode(to_tsquery(...))` that counts every match for the pager, and the page of results after it. The common word matches millions of posts, and the count reads all of them to number the pages. (B307 changed the count's `websearch_to_tsquery` call to `to_tsquery` with a hand-built prefix query; the same statement is still the slow one.) | `crates/kernel/src/search/mod.rs:460-486` (the count), `:493-579` (the page) | open | 1.0.x | n/a |
 | BL-166 (G-TAG-PAGE-SLOW-AT-SCALE) | A tag page (`/blog/tag/topic-1`, about 80,000 posts tagged) takes 214 ms at the median at 20,000,000 posts, against 12 ms for an item page on the same site; it runs 15 statements warm in `performance_test`. Not explained yet; the gather selects posts by a tag held in `fields`. | the blog plugin's tag gather; `crates/kernel/src/gather/` | open | 1.0.x | n/a |
 | BL-167 (G-LISTINGS-COST-FOUR-ITEM-PAGES) | The front page and the feed each take 40 to 43 ms at the median at 20,000,000 posts, four times an item page (10 ms), and the front page runs 14 statements warm and 16 cold for a signed-out visitor (`performance_counts.toml`). These are the budgets BG11 starts from. | `crates/kernel/tests/fixtures/performance_counts.toml` (`front.*`, `feed.*`) | open | post | n/a |
-| BL-168 (G-LOG-LINES-CARRY-URLS-AND-KEYS) | Four log lines carry what the Gander spans are kept free of. Outgoing request warnings log the full URL, query string included; a Redis set failure logs the full cache key; the AI assist error logs reqwest's error, which carries the URL; sqlx's slow statement warning logs the whole SQL text, with any literal `format!` built into it. None was introduced by BG14; the spans, metrics and `Server-Timing` are checked by `telemetry_privacy_test`, the log at warn level is not. | `crates/kernel/src/host/http.rs:145-266`; `crates/kernel/src/cache/mod.rs:88`; `crates/kernel/src/routes/api_ai_assist.rs:159`; sqlx's `QueryLogger` | open | 1.0.x | n/a |
+| BL-168 (G-LOG-LINES-CARRY-URLS-AND-KEYS) | Four log lines carry what the telemetry spans are kept free of. Outgoing request warnings log the full URL, query string included; a Redis set failure logs the full cache key; the AI assist error logs reqwest's error, which carries the URL; sqlx's slow statement warning logs the whole SQL text, with any literal `format!` built into it. None was introduced by BG14; the spans, metrics and `Server-Timing` are checked by `telemetry_privacy_test`, the log at warn level is not. | `crates/kernel/src/host/http.rs:145-266`; `crates/kernel/src/cache/mod.rs:88`; `crates/kernel/src/routes/api_ai_assist.rs:159`; sqlx's `QueryLogger` | open | 1.0.x | n/a |
 | BL-169 (G-FRONT-PAGE-LOOKUP-UNCOUNTED) | The front page's path lookup runs before the request profile starts, so its one statement on a cold `/` is in no count, no span and no `Server-Timing`. | `crates/kernel/src/routes/front.rs` (`with_front_page`, outside `track_request_timing`) | open | post | n/a |
 | BL-170 (G-SQLX-EVENT-BUILT-PER-STATEMENT) | With the query listener installed, sqlx builds its statement event (the summary and a copy of the SQL) for every statement, in a request or not, whenever `RUST_LOG` has no DEBUG directive: `tracing-subscriber`'s per-layer filters cannot make `enabled!` say no for one layer. Under the default `RUST_LOG` of the time (`tower_http=debug`, until B428) sqlx already did this before BG14 through the `log` bridge. A listener that is a whole subscriber of its own, or an upstream change, would remove it. | `crates/kernel/src/telemetry/query_listener.rs` (module docs) | open | post | n/a |
 | BL-171 (G-PER-REQUEST-SMALL-ALLOCATIONS) | Two small costs on every request: the `Server-Timing` detail check clones the signed-in `User` out of the cache to read one flag, and recording a tap's duration allocates two label strings per plugin call. Neither shows in the benchmarks. | `crates/kernel/src/middleware/query_profiler.rs` (`shows_detail`); `crates/kernel/src/metrics/mod.rs` (`record_tap`) | open | post | n/a |
@@ -615,7 +615,7 @@ the [Tally](#tally) counts from and are not folded into it.
 
 123 distinct findings after merging duplicates. By status: 84 open, 5 partly fixed
 (BL-03, BL-06, BL-07, BL-21, BL-25), 31 fixed, 2 that do not reproduce, and 1 decided
-(BL-109). By class: 24 proposed to block 1.0, 34 to ship in 1.0.x, 33 to wait until
+(BL-109). By class: 23 proposed to block 1.0, 34 to ship in 1.0.x, 33 to wait until
 after 1.0, and 32 closed. The two partitions cross at three rows: of the two that do
 not reproduce, BL-14 is closed and BL-71 stays in 1.0.x until two consecutive runs
 on one database confirm it; and BL-02 is fixed in the kernel and stays in 1.0 for
@@ -624,8 +624,11 @@ BL-109. Everything not closed — 91 rows — is what "open" means in the paragr
 above, and the five partly fixed rows are inside it, each one open on the half its
 row names.
 
-The 24: BL-01, BL-02, BL-06, BL-07, BL-08, BL-21, BL-22, BL-46, BL-57, BL-67,
-BL-68, BL-73, BL-74, BL-85, BL-87, BL-92, BL-93, BL-98, BL-99, BL-100,
+BL-68 closed at B134, which is why the fixed count moved from 30 to 31 and the
+1.0 class from 24 to 23.
+
+The 23: BL-01, BL-02, BL-06, BL-07, BL-08, BL-21, BL-22, BL-46, BL-57, BL-67,
+BL-73, BL-74, BL-85, BL-87, BL-92, BL-93, BL-98, BL-99, BL-100,
 BL-104, BL-112, BL-118, BL-120.
 
 Four of the 30 that stood here before closed in the fix series — BL-09, BL-11,
@@ -730,13 +733,10 @@ pointing `base_url` at localhost, is refused with no allowance. One policy: priv
 addresses refused everywhere unless an operator allows them, enforced at the
 resolver. That also gives BL-51 its test allowance. Medium.
 
-**BL-67 and BL-68, the page-builder allowlist and inline styles.** Neither is a day
-one problem: the page builder is off by default, and `'unsafe-inline'` for styles is
-defence in depth. They block for another reason: removing `'unsafe-inline'` after
-1.0 would break every theme and plugin fragment carrying `style=`, including the
-page builder's own output, which is why the two have to be designed together and
-before the tag. If inline styles are decided to stay, that becomes a recorded
-permanent decision and both rows move to post.
+**BL-67, the page-builder allowlist.** Not a day one problem: the page builder is
+off by default. It blocks for another reason: its own output had to stop needing
+`'unsafe-inline'` before `style-src` could drop it (BL-68, closed at B134), which is
+why the two had to be designed together and before the tag.
 
 **BL-69, `tap_perm` not dispatched.** Day one for any site with a non-admin role that
 uses a stock plugin with its own permission (comments, media, translation): the only

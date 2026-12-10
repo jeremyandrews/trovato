@@ -35,9 +35,10 @@ use std::sync::Arc;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::compile::{COMPILER, compile, is_sheet_hash, sheet_hash};
+use super::accent::adjust;
+use super::compile::{COMPILER, SheetPalette, compile, is_sheet_hash, sheet_hash};
 use super::registry::{ADMIN_THEME_KEY, DEFAULT_THEME_KEY, STOCK, ThemeInfo};
-use super::settings::ThemeSettings;
+use super::settings::{ThemeSchema, ThemeSettings};
 use super::sheet::SheetRef;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 
@@ -65,18 +66,24 @@ pub const CSS_PREFIX: &str = "theme_css.";
 pub struct BlogTheme {
     pub theme: String,
     pub settings: Arc<ThemeSettings>,
+    /// The theme's palette the settings chose, with their accent adjusted
+    /// to it; `None` for a theme without palettes, whose sheet has no
+    /// colour.
+    pub palette: Option<Arc<SheetPalette>>,
     /// The per blog sheet its pages link (`/_theme/{sha256}.css`).
     pub sheet: SheetRef,
 }
 
 impl BlogTheme {
-    /// `theme` with `settings`, linking the sheet this binary compiles from
-    /// them, with no stored row behind it.
-    pub fn compiled(theme: String, settings: Arc<ThemeSettings>) -> Self {
+    /// `theme` with `settings` and their palette in `schema`, linking the
+    /// sheet this binary compiles from them, with no stored row behind it.
+    pub fn compiled(theme: String, settings: Arc<ThemeSettings>, schema: &ThemeSchema) -> Self {
+        let palette = SheetPalette::new(schema, &settings).map(Arc::new);
         Self {
-            sheet: SheetRef::compiled(&settings),
+            sheet: SheetRef::compiled(&settings, palette.as_deref()),
             theme,
             settings,
+            palette,
         }
     }
 }
@@ -86,6 +93,7 @@ impl Default for BlogTheme {
         Self::compiled(
             STOCK.to_string(),
             Arc::new(ThemeSettings::kernel_defaults()),
+            &ThemeSchema::default(),
         )
     }
 }
@@ -238,6 +246,20 @@ fn read_settings(tenant: Uuid, theme: &ThemeInfo, stored: Option<&Value>) -> Arc
 /// The network only keys are read from the default tenant's rows only; a
 /// blog row for one is ignored.
 pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
+    build_map_reusing(themes, rows, None)
+}
+
+/// [`build_map`], adjusting each accent once: a blog whose palette and
+/// accent are those it had in `previous` keeps its adjustment, and blogs
+/// with the same theme, palette and accent share one. The adjustment is
+/// most of a palette blog's cost in a rebuild, so a save, which rebuilds
+/// the whole map while holding `ThemeEngine::lock_applying`, adjusts only
+/// what changed.
+pub fn build_map_reusing(
+    themes: &[ThemeInfo],
+    rows: &[ThemeRow],
+    previous: Option<&ThemeMap>,
+) -> ThemeMap {
     let network = |key: &str| {
         rows.iter()
             .find(|r| r.tenant_id == DEFAULT_TENANT_ID && r.key == key)
@@ -252,9 +274,11 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
     );
     let stock = ThemeInfo::stock();
     let info = |name: &str| loaded(themes, name).unwrap_or(&stock);
+    let fallback_schema = &info(&fallback_name).schema;
     let fallback = BlogTheme::compiled(
         fallback_name.clone(),
-        Arc::new(info(&fallback_name).schema.defaults.clone()),
+        Arc::new(fallback_schema.defaults.clone()),
+        fallback_schema,
     );
     let admin = network(ADMIN_THEME_KEY)
         .and_then(Value::as_str)
@@ -296,30 +320,49 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
         offered_to_all.iter().any(|n| n == name)
             || (extra.iter().any(|n| n == name) && loaded(themes, name).is_some())
     };
-    let blogs = own
-        .into_iter()
-        .map(|(tenant, own)| {
-            let theme = match own.default {
-                Some(name) if may_choose(&own.extra, name) => name.to_string(),
-                _ => fallback_name.clone(),
+    let mut shared: HashMap<(String, String, Option<String>), Arc<SheetPalette>> = HashMap::new();
+    let mut blogs = HashMap::with_capacity(own.len());
+    for (tenant, own) in own {
+        let theme = match own.default {
+            Some(name) if may_choose(&own.extra, name) => name.to_string(),
+            _ => fallback_name.clone(),
+        };
+        let saved = own.settings.get(theme.as_str()).copied();
+        let settings = read_settings(tenant, info(&theme), saved);
+        let schema = &info(&theme).schema;
+        let palette = schema.palette(&settings).map(|chosen| {
+            let kept = previous
+                .and_then(|map| map.blogs.get(&tenant))
+                .filter(|before| before.settings.accent == settings.accent)
+                .and_then(|before| before.palette.clone())
+                .filter(|before| before.palette == *chosen);
+            let key = (theme.clone(), chosen.id.clone(), settings.accent.clone());
+            let adjusted = || {
+                kept.unwrap_or_else(|| {
+                    Arc::new(SheetPalette {
+                        palette: chosen.clone(),
+                        accent: adjust(chosen, settings.accent.as_deref()),
+                    })
+                })
             };
-            let saved = own.settings.get(theme.as_str()).copied();
-            let settings = read_settings(tenant, info(&theme), saved);
-            let sheet = blog_sheet(
-                &settings,
-                saved.is_some(),
-                own.css.get(theme.as_str()).copied(),
-            );
-            (
-                tenant,
-                BlogTheme {
-                    theme,
-                    settings,
-                    sheet,
-                },
-            )
-        })
-        .collect();
+            shared.entry(key).or_insert_with(adjusted).clone()
+        });
+        let sheet = blog_sheet(
+            &settings,
+            palette.as_deref(),
+            saved.is_some(),
+            own.css.get(theme.as_str()).copied(),
+        );
+        blogs.insert(
+            tenant,
+            BlogTheme {
+                theme,
+                settings,
+                palette,
+                sheet,
+            },
+        );
+    }
     ThemeMap {
         admin,
         fallback,
@@ -344,9 +387,15 @@ pub fn stored_sheet(value: &Value) -> Option<(String, u64, i64)> {
 /// supplies the settings revision, and is marked to be brought up to date
 /// on first serve when it does not hold this hash from this compiler and the
 /// blog has saved settings. One compile per blog per map rebuild, a few
-/// microseconds each.
-fn blog_sheet(settings: &ThemeSettings, saved: bool, css: Option<&Value>) -> SheetRef {
-    let compiled = SheetRef::compiled(settings);
+/// microseconds each, with the accent adjustment [`build_map_reusing`]
+/// works out only when a blog's palette or accent changed.
+fn blog_sheet(
+    settings: &ThemeSettings,
+    palette: Option<&SheetPalette>,
+    saved: bool,
+    css: Option<&Value>,
+) -> SheetRef {
+    let compiled = SheetRef::compiled(settings, palette);
     let stored = css.and_then(stored_sheet);
     let current = stored.as_ref().is_some_and(|(sha256, compiler, _)| {
         *sha256 == compiled.sha256 && *compiler == u64::from(COMPILER)
@@ -407,7 +456,8 @@ pub async fn read_rows(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ThemeRow>> {
 pub(crate) async fn rebuild_locked(pool: &sqlx::PgPool, engine: &super::ThemeEngine) -> bool {
     match read_rows(pool).await {
         Ok(rows) => {
-            engine.set_map(build_map(&engine.themes(), &rows));
+            let previous = engine.map();
+            engine.set_map(build_map_reusing(&engine.themes(), &rows, Some(&previous)));
             true
         }
         Err(e) => {
@@ -608,7 +658,11 @@ pub async fn write(
                 .unwrap_or_else(ThemeInfo::stock);
             let settings = ThemeSettings::validate(&theme.schema, &value)
                 .map_err(|e| WriteError::Refused(e.message))?;
-            sheet = Some((name, sheet_hash(&compile(&settings))));
+            let css = compile(
+                &settings,
+                SheetPalette::new(&theme.schema, &settings).as_ref(),
+            );
+            sheet = Some((name, sheet_hash(&css)));
             settings.to_stored()
         }
     };
@@ -753,6 +807,63 @@ mod tests {
         }
     }
 
+    /// A rebuild adjusts an accent only for a blog whose palette or accent
+    /// changed, and blogs with the same palette and accent share one.
+    #[test]
+    fn a_rebuild_adjusts_only_the_accents_that_changed() {
+        let palettes = crate::theme::palette::tests::fixtures();
+        let mut harbour = theme("harbour", false);
+        harbour.schema.defaults.palette = Some(palettes[0].id.clone());
+        harbour.schema.palettes = palettes;
+        let themes = vec![ThemeInfo::stock(), harbour];
+        let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let saved = |values: Value| json!({ "v": 1, "values": values });
+        let rows = |a_density: &str, b_accent: &str| {
+            vec![
+                row(a, DEFAULT_THEME_KEY, json!("harbour")),
+                row(
+                    a,
+                    "theme_settings.harbour",
+                    saved(json!({ "accent": "#0055aa", "density": a_density })),
+                ),
+                row(b, DEFAULT_THEME_KEY, json!("harbour")),
+                row(
+                    b,
+                    "theme_settings.harbour",
+                    saved(json!({ "accent": b_accent })),
+                ),
+                row(c, DEFAULT_THEME_KEY, json!("harbour")),
+                row(
+                    c,
+                    "theme_settings.harbour",
+                    saved(json!({ "accent": "#0055aa" })),
+                ),
+            ]
+        };
+        let palette = |map: &ThemeMap, tenant| map.blog(tenant).palette.clone().unwrap();
+        let first = build_map(&themes, &rows("regular", "#0055aa"));
+        assert_eq!(first.blog(a).settings.accent.as_deref(), Some("#0055aa"));
+        assert!(
+            Arc::ptr_eq(&palette(&first, a), &palette(&first, c)),
+            "one adjustment for one palette and accent"
+        );
+
+        let second = build_map_reusing(&themes, &rows("airy", "#aa3300"), Some(&first));
+        assert!(Arc::ptr_eq(&palette(&first, a), &palette(&second, a)));
+        assert!(Arc::ptr_eq(&palette(&first, c), &palette(&second, c)));
+        assert_ne!(
+            first.blog(a).sheet.sha256,
+            second.blog(a).sheet.sha256,
+            "its other settings changed, so its sheet is compiled again"
+        );
+        assert!(!Arc::ptr_eq(&palette(&first, b), &palette(&second, b)));
+        assert_eq!(
+            *palette(&second, b),
+            SheetPalette::new(&themes[1].schema, &second.blog(b).settings).unwrap(),
+            "a changed accent is adjusted again"
+        );
+    }
+
     #[test]
     fn a_missing_themes_offered_offers_every_theme_but_the_extra_only_ones() {
         let themes = themes();
@@ -874,7 +985,7 @@ mod tests {
         let settings = json!({ "v": 1, "values": { "density": "airy" } });
         let compiled = {
             let (s, _) = ThemeSettings::read(&ThemeInfo::stock().schema, &settings);
-            sheet_hash(&compile(&s))
+            sheet_hash(&compile(&s, None))
         };
         let with_css = |css: Value| {
             build_map(
@@ -928,7 +1039,7 @@ mod tests {
         assert_eq!(map.blog(a).sheet.sha256, compiled);
         assert!(map.blog(a).sheet.needs_store);
         // Nothing saved: the defaults' sheet, nothing to store.
-        let defaults = sheet_hash(&compile(&ThemeSettings::kernel_defaults()));
+        let defaults = sheet_hash(&compile(&ThemeSettings::kernel_defaults(), None));
         let map = build_map(&themes, &[row(a, DEFAULT_THEME_KEY, json!("stock"))]);
         assert_eq!(map.blog(a).sheet.sha256, defaults);
         assert!(!map.blog(a).sheet.needs_store);

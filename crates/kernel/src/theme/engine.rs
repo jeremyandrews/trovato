@@ -767,11 +767,10 @@ fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
 /// by besides stock. Filled as [`ThemeEngine::with_themes`] loads them.
 type ChainTable = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
 
-/// The URL of `tenant`'s compiled sheet, `/_theme/{sha256}.css` (themes
-/// part (c)), read from the theme map.
-fn blog_sheet_url(map: &SharedMap, tenant: uuid::Uuid) -> String {
-    let sha256 = read_map(map).blog(tenant).sheet.sha256.clone();
-    format!("/_theme/{sha256}.css")
+/// The URL of a blog's compiled sheet, `/_theme/{sha256}.css` (themes
+/// part (c)), from its entry in the theme map.
+fn blog_sheet_url(entry: &super::choice::BlogTheme) -> String {
+    format!("/_theme/{}.css", entry.sheet.sha256)
 }
 
 /// The stylesheets a page drawn in a render scope links before its page
@@ -788,6 +787,9 @@ struct SiteSheets {
     chain: Vec<String>,
     /// The blog's compiled sheet, outside `/admin`.
     blog: Option<String>,
+    /// The owner's scheme, when that sheet has scheme blocks (its theme has
+    /// palettes): the page then carries the reader's colour scheme control.
+    scheme: Option<&'static str>,
 }
 
 impl SiteSheets {
@@ -816,10 +818,11 @@ fn site_stylesheets(
     scope: Option<RenderScope>,
 ) -> SiteSheets {
     let version = crate::update_status::running_version();
+    let map = read_map(map);
     let theme = match scope {
         None => super::registry::STOCK.to_string(),
-        Some(scope) if scope.admin => read_map(map).admin.clone(),
-        Some(scope) => read_map(map).blog(scope.tenant).theme.clone(),
+        Some(scope) if scope.admin => map.admin.clone(),
+        Some(scope) => map.blog(scope.tenant).theme.clone(),
     };
     let chain = match chains.read() {
         Ok(table) => table.get(&theme).cloned(),
@@ -835,14 +838,19 @@ fn site_stylesheets(
             Vec::new(),
         ),
     };
-    let blog = scope
+    let entry = scope
         .filter(|scope| !scope.admin)
-        .map(|scope| blog_sheet_url(map, scope.tenant));
+        .map(|scope| map.blog(scope.tenant));
+    let blog = entry.map(blog_sheet_url);
+    let scheme = entry
+        .filter(|entry| entry.palette.is_some())
+        .map(|entry| entry.settings.scheme.as_str());
     SiteSheets {
         base: format!("/static/css/base.css?v={version}"),
         theme_css,
         chain,
         blog,
+        scheme,
     }
 }
 
@@ -1146,7 +1154,9 @@ impl ThemeEngine {
             "blog_stylesheet",
             move |_: &std::collections::HashMap<String, tera::Value>| {
                 let url = match current_render_scope() {
-                    Some(scope) if !scope.admin => blog_sheet_url(&map, scope.tenant),
+                    Some(scope) if !scope.admin => {
+                        blog_sheet_url(read_map(&map).blog(scope.tenant))
+                    }
                     _ => String::new(),
                 };
                 Ok(tera::Value::String(url))
@@ -1675,6 +1685,7 @@ impl ThemeEngine {
             tenant,
             &blog.theme,
             &blog.settings,
+            blog.palette.as_deref(),
             &blog.sheet,
             requested,
         );
@@ -1753,7 +1764,15 @@ impl ThemeEngine {
         let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
         let entry = match map.blogs.get(&tenant) {
             Some(entry) if entry.theme == default => entry.clone(),
-            _ => super::choice::BlogTheme::compiled(default.clone(), self.theme_defaults(&default)),
+            _ => {
+                let stock = super::settings::ThemeSchema::default();
+                let schema = self.loaded(&default).map_or(&stock, |info| &info.schema);
+                super::choice::BlogTheme::compiled(
+                    default.clone(),
+                    self.theme_defaults(&default),
+                    schema,
+                )
+            }
         };
         map.blogs.insert(tenant, entry);
         self.set_map(map);
