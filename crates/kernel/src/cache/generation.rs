@@ -126,11 +126,13 @@ pub enum CacheKind {
     GroupTypes,
     /// Stored lens configurations (`display::store`, B478c).
     Lenses,
+    /// Vote kinds (`votes::kinds`, B294a).
+    VoteKinds,
 }
 
 impl CacheKind {
     /// Every kind, for a writer that may have touched any of them.
-    pub const ALL: [CacheKind; 17] = [
+    pub const ALL: [CacheKind; 18] = [
         CacheKind::Permissions,
         CacheKind::Users,
         CacheKind::Items,
@@ -148,6 +150,7 @@ impl CacheKind {
         CacheKind::TenantDomains,
         CacheKind::GroupTypes,
         CacheKind::Lenses,
+        CacheKind::VoteKinds,
     ];
 
     /// The field name in the Redis hash.
@@ -170,6 +173,7 @@ impl CacheKind {
             CacheKind::TenantDomains => "tenant_domains",
             CacheKind::GroupTypes => "group_types",
             CacheKind::Lenses => "lenses",
+            CacheKind::VoteKinds => "vote_kinds",
         }
     }
 
@@ -200,6 +204,7 @@ impl CacheKind {
             "tenant_domain" => CacheKind::TenantDomains,
             "group_type" => CacheKind::GroupTypes,
             "lens_config" => CacheKind::Lenses,
+            "vote_kind" => CacheKind::VoteKinds,
             _ => return None,
         })
     }

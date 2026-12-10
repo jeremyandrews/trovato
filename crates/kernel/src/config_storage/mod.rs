@@ -351,6 +351,10 @@ pub enum ConfigEntity {
     #[serde(rename = "lens")]
     Lens(ConfigLens),
 
+    /// A vote kind, `vote_kind.<name>` (`votes::kinds`).
+    #[serde(rename = "vote_kind")]
+    VoteKind(crate::votes::VoteKind),
+
     /// Whether a plugin is enabled.
     #[serde(rename = "plugin_status")]
     PluginStatus(ConfigPluginStatus),
@@ -381,6 +385,7 @@ impl ConfigEntity {
             Self::TextFormat(_) => "text_format",
             Self::File(_) => "file",
             Self::Lens(_) => "lens",
+            Self::VoteKind(_) => "vote_kind",
             Self::PluginStatus(_) => "plugin_status",
             Self::PluginRow(r) => &r.table,
         }
@@ -408,6 +413,7 @@ impl ConfigEntity {
             Self::TextFormat(f) => f.format.clone(),
             Self::File(f) => f.id.to_string(),
             Self::Lens(l) => format!("{}.{}", l.item_type, l.lens),
+            Self::VoteKind(k) => k.name.clone(),
             Self::PluginStatus(p) => p.name.clone(),
             Self::PluginRow(r) => r.id.clone(),
         }
@@ -699,6 +705,9 @@ pub mod entity_types {
 
     /// Lens configurations, `lens.<item_type>.<lens>` (B478c).
     pub const LENS: &str = "lens";
+
+    /// Vote kinds, `vote_kind.<name>` (B294a).
+    pub const VOTE_KIND: &str = "vote_kind";
 
     /// Menu link definitions.
     pub const MENU_LINK: &str = "menu_link";

@@ -905,6 +905,16 @@ impl UserService {
                 .bind(id)
                 .fetch_all(&mut *tx)
                 .await?;
+        // The items whose pages show a vote of this account, to purge once the
+        // recount commits.
+        let voted_items: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT DISTINCT CASE v.target_type WHEN 'item' THEN v.target_id ELSE c.item_id END \
+             FROM vote v LEFT JOIN comment c ON v.target_type = 'comment' AND c.id = v.target_id \
+             WHERE v.user_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
         let counts = super::user_erasure::erase(
             &mut tx,
             id,
@@ -975,6 +985,12 @@ impl UserService {
             bump(CacheKind::Gather);
             crate::menu::invalidate_config_menus();
             crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_owned()]);
+            crate::edge_cache::purge(
+                voted_items
+                    .into_iter()
+                    .flatten()
+                    .map(crate::edge_cache::tags::item_tag),
+            );
             if let Err(error) = self.inner.files.erase_pending_files().await {
                 tracing::error!(%error, "account files remain queued for erasure");
             }
