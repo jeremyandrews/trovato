@@ -37,9 +37,10 @@ added to the suite, a doubled target or a slow new test still fails.
 failures were a 24 minute registry outage at Chainguard and are left alone.
 
 `scripts/ci-flake-hunt.sh --runs N [--shard K] [--filter <target>] [--out
-FILE]` runs each shard's two passes on a fresh database N times, never stops
+FILE]` runs each shard's two passes N times, each on a fresh database of its
+own and an emptied Redis, never stops
 at a failure, and prints every test that failed, how often, and the first
 line of each distinct message. CI runs it as the *Flake hunt* job on a
 dispatch of the workflow (input `runs`, 5 by default) and nightly on `main`,
-never on a pull request. docs/testing-ci.md says how each gate measures and
+where it is the only job, never on a pull request. docs/testing-ci.md says how each gate measures and
 how to run the hunt.

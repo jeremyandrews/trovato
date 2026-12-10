@@ -31,7 +31,7 @@ pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
 
 # gate <case> <gate> <args...>: run a gate with the case's configuration; 0
-# when it passes, 1 when it fails. Its output is kept in $WORK/out.
+# when it passes, nonzero when it does not. Its output is kept in $WORK/out.
 gate() {
   local c=$1 g=$2; shift 2
   local rc=0
@@ -44,15 +44,25 @@ gate() {
   fi
   return $rc
 }
-verdict() { if gate "$@"; then echo pass; else echo fail; fi; }
+# verdict <case> <gate> <args...>: pass; fail, when the gate failed on a
+# budget (an `::error::` line saying what went over); or error, when it
+# stopped for any other reason (a report it could not read, a malformed
+# line, a usage error), which is neither verdict, so a gate that cannot run
+# never counts as one that caught a slowdown or agreed with itself.
+verdict() {
+  if gate "$@"; then echo pass
+  elif grep -Eq '::error::.*( over | times off)' "$WORK/out"; then echo fail
+  else echo error
+  fi
+}
 
 # same <name> <verdict a1> <verdict a2>: (a).
 same() {
-  if [ "$2" = "$3" ]; then pass "$1: one verdict for both attempts ($2)"; else fail "$1: attempt 1 $2, attempt 2 $3"; fi
+  if [ "$2" = "$3" ] && [ "$2" != error ]; then pass "$1: one verdict for both attempts ($2)"; else fail "$1: attempt 1 $2, attempt 2 $3"; sed 's/^/     /' "$WORK/out" | tail -5; fi
 }
 # fails <name> <verdict>: (b).
 fails() {
-  if [ "$2" = fail ]; then pass "$1: fails"; else fail "$1: passed"; sed 's/^/     /' "$WORK/out" | tail -15; fi
+  if [ "$2" = fail ]; then pass "$1: fails"; else fail "$1: $2"; sed 's/^/     /' "$WORK/out" | tail -15; fi
 }
 
 # copy <case> <attempt> <dir>: a writable copy of one attempt's shards.
@@ -219,10 +229,11 @@ fails "shard: a1 shard 1 with every target and pass 1.6 times slower" "$(verdict
 mkdir -p "$WORK/c"
 cp "$FIX/$C/budgets.txt" "$FIX/$C/slow-tests.txt" "$WORK/c/"
 awk '/^[a-z_-]+::/ && NF == 2 { print $0, "1.0"; next } { print }' "$FIX/$C/weights.txt" > "$WORK/c/weights.txt"
-if BUDGETS="$WORK/c/budgets.txt" WEIGHTS="$WORK/c/weights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$FIX/$C"/a1/shard-{1,2,3,4} > "$WORK/out" 2>&1; then
-  fail "weights: a scale of 1.0 is refused"
-else
+if ! BUDGETS="$WORK/c/budgets.txt" WEIGHTS="$WORK/c/weights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$FIX/$C"/a1/shard-{1,2,3,4} > "$WORK/out" 2>&1 \
+  && grep -q "must be a number from 0 to under 0.8" "$WORK/out"; then
   pass "weights: a scale of 1.0 is refused"
+else
+  fail "weights: a scale of 1.0 is refused"
 fi
 
 echo

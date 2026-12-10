@@ -593,9 +593,14 @@ way a Test shard does and counts:
 ```
 
 Each run of a shard is `scripts/ci-test-shard.sh` twice on one database,
-with the same partition, the same bundle and `RUST_TEST_THREADS=4`; the
-database (`<name>_hunt`, beside the one `DATABASE_URL` names) is dropped and
-created again before every run and dropped at the end. `--filter` runs only
+with the same partition, the same bundle and `RUST_TEST_THREADS=4`. The
+database is the hunt's own, `<name>_hunt_<pid>` beside the one
+`DATABASE_URL` names: the hunt creates it (and stops if it exists, rather
+than drop a database it did not make), drops and creates it again before
+every run, and drops it at the end, also when interrupted. Two hunts on one
+server never share one. The Redis database `REDIS_URL` names is emptied
+before every run (the hunt speaks to Redis itself, so it takes a host name or
+IPv4 address and plain credentials). `--filter` runs only
 the named targets, in the shards that hold them (the shard script's `ONLY`).
 It never stops at a failure. It prints, and with `--out` writes, a table of
 every test that failed at least once: in how many of the runs, in which
@@ -607,8 +612,10 @@ about ten minutes on a Mac Studio.
 
 In CI it is the *Flake hunt* job of `ci.yml`, four shards at once: on a
 dispatch of the workflow (`gh workflow run ci.yml --ref <branch> -f
-runs=5`; `runs=0` skips it) and nightly on `main`. Each shard's table is
+runs=5`; `runs=0` skips it) and nightly on `main`, where it is the only
+job that runs. Each shard's table is
 its job summary and the `flake-hunt-shard-N` artifact, with every pass's
 log. The job may go red; the workflow does not, and it never runs on a pull
-request.
+request. `scripts/ci-flake-hunt-test.sh` tests the script itself with
+stand-ins for the shard script, psql and Redis.
 

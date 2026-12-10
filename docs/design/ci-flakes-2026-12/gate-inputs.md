@@ -131,6 +131,14 @@ measure of `main` on 2026-12-10 is 3081 to 3185 s against its ceiling of
 (The replay counts more old failures than CI recorded because it replays
 attempts whose gate CI skipped after a failed test.)
 
+The suite row's split and fail counts do not compare like with like: the new
+measure reads lower than the old (3133 s against 3291 s on the run the last
+baseline came from), and each commit's baseline is in the old units, so the
+new gate also had more headroom. A split needs a ceiling between a commit's
+two measurements, so how far apart they are is the measure that does not
+depend on the threshold; it is the spread below. The split count shows only
+that no commit's two measurements straddled its ceiling.
+
 - **Suite**: how far apart two measurements of one commit were, over the 59
   commits measured more than once, with the scales fitted on every other
   commit's runs (left out, so a commit's own runs do not fit its scales):
@@ -142,7 +150,12 @@ attempts whose gate CI skipped after a failed test.)
   medians 72, 100, 162 and 168 s on shards 1 to 4 became 40, 20, 21 and 57 s.
   Every split left is from before B488 (2026-12-06 and 07), shards within
   about 100 s of their budget with 350 to 650 s of building in them, whose
-  variance stays: building is not divided by anything.
+  variance stays: building is not divided by anything. Seven of the 16 are
+  new, commits the old gate passed twice: shard 3 of run 47755055339, for
+  one, 1161 and 1170 s of wall time, reads 1215 and 1157 s, the first on an
+  index of the fast kind, where the calibrated targets grow and the
+  building does not shrink. Since B488 neither gate split a shard (530
+  shard results), with every shard 200 s or more under its budget.
 - **Drift**: the one split left is `tenant_isolation_test` on 2026-12-05
   (22.4 s against a weight of that day).
 - **Target**: the one split left is run 48173847387, `zz_operator_cli_test`

@@ -42,8 +42,8 @@ on:
         description: Flake hunt runs per shard (0 for none)
         default: "5"
         required: false
-  # Nightly, the flake hunt on `main` (the workflow's other jobs run too, and
-  # their time budgets only warn, as on a push to `main`).
+  # Nightly, the flake hunt on `main`, and nothing else: every other job
+  # skips a scheduled run.
   schedule:
     - cron: "17 3 * * *"
 
@@ -62,6 +62,7 @@ env:
 
 jobs:
   fmt:
+    if: github.event_name != 'schedule'
     name: Format
     runs-on: ubuntu-latest
     steps:
@@ -74,6 +75,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   tla:
+    if: github.event_name != 'schedule'
     name: TLA+ model check
     runs-on: ubuntu-latest
     # The specs under verification/tla/ (B405): cache generations across Redis
@@ -99,10 +101,12 @@ jobs:
   # "Lean / Lean proofs and differential test": this job's name, then the name
   # of the job inside lean.yml.
   lean:
+    if: github.event_name != 'schedule'
     name: Lean
     uses: ./.github/workflows/lean.yml
 
   clippy:
+    if: github.event_name != 'schedule'
     name: Clippy
     runs-on: ubuntu-latest
     steps:
@@ -189,6 +193,7 @@ jobs:
   # job's slowest shard is usually it. docs/testing-ci.md has the budget, where
   # each shard's minutes go, and how to remeasure them.
   test:
+    if: github.event_name != 'schedule'
     name: Test (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
@@ -254,6 +259,7 @@ jobs:
         run: |
           ./scripts/ci-scripts-test.sh
           ./scripts/ci-time-budgets-test.sh
+          ./scripts/ci-flake-hunt-test.sh
 
       # Reclaim the ~25-30 GB of preinstalled toolchains we never use.
       #
@@ -705,7 +711,7 @@ jobs:
     # Not only after green shards: a shard that failed its own budget has
     # uploaded complete timings, and the summary is most worth reading then.
     # The gates below need every shard's timings, so they wait for green.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -849,6 +855,7 @@ jobs:
   # Codecov merges the four uploads for the commit. One job, it took 42 to 48
   # minutes and would have set every pull request's wall clock.
   coverage:
+    if: github.event_name != 'schedule'
     name: Coverage (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang. Expected 26 minutes
@@ -967,6 +974,7 @@ jobs:
           fail_ci_if_error: false
 
   audit:
+    if: github.event_name != 'schedule'
     name: Security Audit
     runs-on: ubuntu-latest
     # PINNED, deliberately. `cargo audit` fetches the advisory database before it
@@ -1009,6 +1017,7 @@ jobs:
         run: ./scripts/security-audit.sh
 
   semver:
+    if: github.event_name != 'schedule'
     name: SDK Semver Gate
     runs-on: ubuntu-latest
     # PF-5 / NFR-2 — the frozen-contract breakage guard. The enforceable plugin
@@ -1072,6 +1081,7 @@ jobs:
         run: ./scripts/semver-check.sh "${{ github.event.pull_request.base.sha || github.event.before }}"
 
   sql-guard:
+    if: github.event_name != 'schedule'
     name: SQL Custom-Expr Guard
     runs-on: ubuntu-latest
     # PF-5 durable convention (the SQLI-1 class). The gather pipeline renders via
@@ -1101,6 +1111,7 @@ jobs:
           fi
 
   plugin-build-parity:
+    if: github.event_name != 'schedule'
     name: Plugin Build Parity Guard
     runs-on: ubuntu-latest
     # Coverage runs only on pushes to main, so a pull request never shows it.
@@ -1117,6 +1128,7 @@ jobs:
         run: ./scripts/ci-check-plugin-build-parity.sh
 
   build:
+    if: github.event_name != 'schedule'
     name: Build
     runs-on: ubuntu-latest
     steps:
@@ -1137,6 +1149,7 @@ jobs:
         run: ./scripts/ci-build-plugins.sh
 
   doc:
+    if: github.event_name != 'schedule'
     name: Doc Check
     runs-on: ubuntu-latest
     steps:
@@ -1162,6 +1175,7 @@ jobs:
   # files vendored in crates/search-index/assets move together; see
   # docs/design/incremental-search-index.md.
   pagefind-harness:
+    if: github.event_name != 'schedule'
     name: Pagefind Harness
     runs-on: ubuntu-latest
     env:
@@ -1202,6 +1216,7 @@ jobs:
   # bundle is what its source builds (the kernel serves the bundle from
   # static/, so a source change without a rebuild would never reach a site).
   editor:
+    if: github.event_name != 'schedule'
     name: Page builder editor
     runs-on: ubuntu-latest
     defaults:
@@ -1229,6 +1244,7 @@ jobs:
   # The kernel's own browser scripts under static/js: their tests run on
   # Node's built-in runner, with no packages to install.
   static-js:
+    if: github.event_name != 'schedule'
     name: Static JavaScript
     runs-on: ubuntu-latest
     steps:
@@ -1337,6 +1353,7 @@ jobs:
           retention-days: 7
 
   terminology:
+    if: github.event_name != 'schedule'
     name: Terminology Check
     runs-on: ubuntu-latest
     steps:
@@ -1391,6 +1408,7 @@ jobs:
   # dependencies are a cached layer of their own (see "Build the dependency
   # layer"), and the test binary builds while the image does.
   cluster:
+    if: github.event_name != 'schedule'
     name: Cluster (two nodes)
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
@@ -1507,6 +1525,7 @@ jobs:
   # first parent of the commit under test: the base branch tip for a pull
   # request's merge commit, the previous commit on a push to main.
   rollback:
+    if: github.event_name != 'schedule'
     name: Rollback (previous binary on this schema)
     runs-on: ubuntu-latest
     services:
@@ -1600,6 +1619,7 @@ jobs:
   # The example manifests under deploy/kubernetes/ against the Kubernetes API
   # schemas. kubeconform is one static binary.
   kubernetes-manifests:
+    if: github.event_name != 'schedule'
     name: Kubernetes manifests
     runs-on: ubuntu-latest
     steps:
@@ -1618,6 +1638,7 @@ jobs:
   # static AWS key in a workflow, pinned base images. Nothing is planned or
   # applied, and the job has no AWS credentials at all.
   infrastructure:
+    if: github.event_name != 'schedule'
     name: Infrastructure
     runs-on: ubuntu-latest
     permissions:
