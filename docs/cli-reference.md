@@ -20,6 +20,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
 | `trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]` | Create a blog, seed its owner, author and moderator roles, and make the owner its member holding `owner`. |
+| `trovato blog domain add <machine_name> <hostname>` | Route a further host name to an existing blog; only `default` may take the `BASE_DOMAIN` apex. |
 | `trovato blog member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a blog holding one or more of its roles (the same answer whether or not the account exists); list the blog's members. |
 | `trovato blog role add <machine_name> <role> [--permission <p>]...` | Add a role of the blog's own, or permissions to one; a network only permission is refused. |
 | `trovato blog disable <machine_name>` / `enable <machine_name>` | Disable a blog (503 "not available" to all but its members) or enable it again, live. |
@@ -224,6 +225,22 @@ needs this command.
 domain is refused if it is `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`,
 or a reserved name. There is no admin screen for this yet; the CLI is the
 only way to create a blog today.
+
+## `trovato blog domain add`
+
+```
+trovato blog domain add <machine_name> <hostname>
+```
+
+Adds `hostname` to an existing blog as a further, non-primary domain,
+served with no restart (running servers pick it up within a poll), through `services::tenant_service::add_domain`.
+It is refused for the same names `blog create --domain` refuses, and for a
+name another blog already holds (the error names that blog). One exception:
+`default`, the network itself, may take the bare `BASE_DOMAIN`, so the
+network's front page answers there too
+([the network's own front page](deployment/hosted-tenancy.md#the-networks-own-front-page)).
+`NETWORK_HOST` is refused for every blog. The blog's address, and the
+network's (`SITE_URL`), stay as they were.
 
 ## `trovato blog member`, `role`, `disable` and `enable`
 

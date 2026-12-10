@@ -139,6 +139,11 @@ pub struct ConfigItem {
     /// Unix timestamp when changed (default: current time).
     #[serde(default)]
     pub changed: i64,
+
+    /// The item's own comment setting, `open`, `closed` or `hidden`. Absent
+    /// follows its type on insert and keeps what the item has on re-import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_mode: Option<String>,
 }
 
 /// One language's translation of a content item, as a config file.
