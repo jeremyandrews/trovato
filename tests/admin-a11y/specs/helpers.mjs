@@ -48,10 +48,12 @@ export async function withAliasedItem(page, alias, body) {
   const title = (await first.innerText()).trim();
   const id = href.split('/item/')[1].split(/[/?#]/)[0];
   const setAlias = async (value) => {
-    // A save that does not leave the edit form within 20 s is tried once more
+    // A save that does not leave the edit form within 20 s is tried again (three attempts)
     // from a fresh load, so one slow response does not spend the whole test budget.
     for (let attempt = 1; ; attempt++) {
       await page.goto(`/admin/content/${id}/edit`);
+      // Let the form's scripts finish before the submit is pressed.
+      await page.waitForLoadState('networkidle').catch(() => {});
       await page.fill('#url_alias', value);
       try {
         await Promise.all([
@@ -60,7 +62,11 @@ export async function withAliasedItem(page, alias, body) {
         ]);
         return;
       } catch (err) {
-        if (attempt >= 2) throw err;
+        if (attempt >= 3) {
+          const notes = await page.locator('[role=alert], .messages, .form-error').allInnerTexts().catch(() => []);
+          err.message += `\nform messages: ${JSON.stringify(notes)}`;
+          throw err;
+        }
       }
     }
   };
