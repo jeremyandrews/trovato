@@ -17,8 +17,12 @@ use uuid::Uuid;
 /// Create a user that is deleted (cascading its TOTP rows) when the test ends.
 async fn user(app: &TestApp) -> Uuid {
     let name = common::username("totp");
-    app.create_test_user(&name, "correct horse battery 9", &format!("{name}@test.local"))
-        .await;
+    app.create_test_user(
+        &name,
+        "correct horse battery 9",
+        &format!("{name}@test.local"),
+    )
+    .await;
     let id = common::user_id_of(app, &name).await;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
@@ -43,11 +47,19 @@ fn an_unconfirmed_enrolment_never_counts() {
             .unwrap();
 
         assert!(UserTotp::find(&app.db, id).await.unwrap().is_some());
-        assert!(UserTotp::find_confirmed(&app.db, id).await.unwrap().is_none());
+        assert!(
+            UserTotp::find_confirmed(&app.db, id)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         assert!(UserTotp::confirm(&app.db, id).await.unwrap());
         assert!(!UserTotp::confirm(&app.db, id).await.unwrap(), "only once");
-        let row = UserTotp::find_confirmed(&app.db, id).await.unwrap().unwrap();
+        let row = UserTotp::find_confirmed(&app.db, id)
+            .await
+            .unwrap()
+            .unwrap();
         // The stored bytes are sealed, and open only for this user.
         assert_ne!(row.secret, t.secret().as_ref());
         assert_eq!(
@@ -96,7 +108,10 @@ fn a_recovery_code_is_single_use_and_a_new_batch_replaces_the_old() {
             .await
             .unwrap();
         drop(conn);
-        assert_eq!(UserRecoveryCode::count_unused(&app.db, id).await.unwrap(), 10);
+        assert_eq!(
+            UserRecoveryCode::count_unused(&app.db, id).await.unwrap(),
+            10
+        );
 
         let (code, _) = &batch[0];
         let unused = UserRecoveryCode::find_unused(&app.db, id).await.unwrap();
@@ -106,7 +121,10 @@ fn a_recovery_code_is_single_use_and_a_new_batch_replaces_the_old() {
             .expect("the issued code is found");
         assert!(UserRecoveryCode::mark_used(&app.db, hit.id).await.unwrap());
         assert!(!UserRecoveryCode::mark_used(&app.db, hit.id).await.unwrap());
-        assert_eq!(UserRecoveryCode::count_unused(&app.db, id).await.unwrap(), 9);
+        assert_eq!(
+            UserRecoveryCode::count_unused(&app.db, id).await.unwrap(),
+            9
+        );
 
         let fresh = totp::generate_recovery_codes(&sb, id);
         let fresh_hashes: Vec<Vec<u8>> = fresh.iter().map(|(_, h)| h.clone()).collect();

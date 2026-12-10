@@ -2294,11 +2294,17 @@ mod config_tests {
     fn encryption_key_accepts_hex_or_base64() {
         let hex_key = "11".repeat(32);
         let config = with_db(&[("ENCRYPTION_KEY", &hex_key)]);
-        assert_eq!(config.encryption_key.map(|k| *k.as_bytes()), Some([0x11u8; 32]));
+        assert_eq!(
+            config.encryption_key.map(|k| *k.as_bytes()),
+            Some([0x11u8; 32])
+        );
 
         let b64_key = "ERERERERERERERERERERERERERERERERERERERERERE=";
         let config = with_db(&[("ENCRYPTION_KEY", b64_key)]);
-        assert_eq!(config.encryption_key.map(|k| *k.as_bytes()), Some([0x11u8; 32]));
+        assert_eq!(
+            config.encryption_key.map(|k| *k.as_bytes()),
+            Some([0x11u8; 32])
+        );
     }
 
     /// Present but not 32 bytes either way is a startup error, never a
@@ -2325,7 +2331,10 @@ mod config_tests {
         let hex_key = "ab".repeat(32);
         let config = with_db(&[("ENCRYPTION_KEY", &hex_key)]);
         let dump = format!("{config:?}");
-        assert!(!dump.contains(&hex_key) && !dump.contains("171, 171"), "key leaked");
+        assert!(
+            !dump.contains(&hex_key) && !dump.contains("171, 171"),
+            "key leaked"
+        );
         assert!(dump.contains("<redacted>"));
     }
 
