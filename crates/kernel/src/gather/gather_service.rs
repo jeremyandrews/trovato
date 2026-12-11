@@ -1670,6 +1670,22 @@ impl GatherService {
             );
         }
 
+        // A filter naming a ranked candidate provider nobody registered can
+        // match nothing. Say so before any work: an administrator gets the
+        // error naming the plugin to enable, anyone else no rows and no total
+        // (an aggregate gather would otherwise still return its one row).
+        let provider_errors = Self::ranked_provider_errors(definition);
+        if !provider_errors.is_empty() {
+            if viewer.is_admin() || viewer.has_permission("administer site") {
+                anyhow::bail!("{}", provider_errors.join("; "));
+            }
+            tracing::error!(
+                errors = %provider_errors.join("; "),
+                "gather names an unregistered ranked provider"
+            );
+            return Ok(GatherResult::empty(page, requested.min(max_page)));
+        }
+
         // Apply exposed filters
         let mut resolved_definition = self
             .resolve_exposed_filters(definition.clone(), exposed_filters)
@@ -3332,13 +3348,13 @@ impl GatherService {
         let mut relevance_order: Option<Vec<Uuid>> = None;
         let definition_network_wide = definition.network_wide;
         for filter in definition.filters {
-            let Some(name) = ranked::provider_name(&filter).map(str::to_owned) else {
+            let Some(name) = ranked::provider_name(&filter) else {
                 resolved_filters.push(filter);
                 continue;
             };
-            let Some(provider) = self.ranked_providers.get(&name) else {
+            let Some(provider) = self.ranked_providers.get(name) else {
                 if viewer.is_admin() || viewer.has_permission("administer site") {
-                    anyhow::bail!("{}", ranked::unregistered_message(&filter.field, &name));
+                    anyhow::bail!("{}", ranked::unregistered_message(&filter.field, name));
                 }
                 tracing::error!(provider = %name, "gather names an unregistered ranked provider");
                 resolved_filters.push(filter);

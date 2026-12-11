@@ -118,6 +118,14 @@ impl RankedProviders {
         Self { providers }
     }
 
+    /// Every registered provider name.
+    #[cfg(test)]
+    fn names(&self) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = self.providers.keys().copied().collect();
+        names.sort_unstable();
+        names
+    }
+
     /// The provider registered under `name`.
     pub fn get(&self, name: &str) -> Option<&Arc<dyn RankedCandidateProvider>> {
         self.providers.get(name)
@@ -210,5 +218,18 @@ impl RankedCandidateProvider for SemanticProvider {
                 _ => Candidates::NoMatch,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The names validation accepts and the providers that can run are one set.
+    #[test]
+    fn registered_names_match_the_runtime_registry() {
+        let mut declared: Vec<&str> = KERNEL_PROVIDERS.to_vec();
+        declared.sort_unstable();
+        assert_eq!(declared, RankedProviders::kernel(None, None, 1).names());
     }
 }

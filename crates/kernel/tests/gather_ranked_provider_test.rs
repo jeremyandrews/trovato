@@ -244,3 +244,83 @@ fn an_unanswered_exposed_filter_on_an_unknown_provider_still_fails() {
         assert_eq!(anonymous, 0, "never the unfiltered list");
     });
 }
+
+/// A set mixing a valid entity with a Gather naming an unknown provider is
+/// refused whole: a dry run names the plugin to enable, and a real import
+/// writes neither file.
+#[tokio::test]
+async fn a_mixed_set_with_an_unknown_provider_writes_nothing() {
+    let db = trovato_test_utils::ScratchDb::create("rankedmixed").await;
+    trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+    let dir: PathBuf = std::env::temp_dir().join(format!("trovato_mixed_{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("category.ranked_mixed_topics.yml"),
+        "id: ranked_mixed_topics\nlabel: Topics\ndescription: null\nhierarchy: 0\nweight: 0\n",
+    )
+    .unwrap();
+    let query = json!({
+        "query_id": "ranked_mixed",
+        "label": "Ranked mixed",
+        "definition": unknown_provider_definition(),
+        "display": {},
+        "plugin": "core"
+    });
+    std::fs::write(
+        dir.join("gather_query.ranked_mixed.yml"),
+        serde_json::to_string(&query).unwrap(),
+    )
+    .unwrap();
+
+    let storage = DirectConfigStorage::new(db.pool().clone());
+    for dry_run in [true, false] {
+        let err = import_config(&storage, db.pool(), &dir, dry_run)
+            .await
+            .expect_err("an unknown provider must fail the set");
+        let text = format!("{err:#?}");
+        assert!(
+            text.contains("trovato_no_such_provider") && text.contains("enable"),
+            "dry_run={dry_run}: names the plugin to enable: {text}"
+        );
+    }
+    let categories: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM category WHERE id = 'ranked_mixed_topics'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(categories, 0, "the valid entity is not written either");
+}
+
+/// The provider error comes before the current item check: an administrator
+/// sees it even where a second filter names an item the standalone gather does
+/// not have, and a visitor gets no rows and no total.
+#[test]
+fn an_unknown_provider_is_reported_before_the_current_item_check() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_conference_items().await;
+        let definition: QueryDefinition = serde_json::from_value(json!({
+            "base_table": "item",
+            "item_type": "conference",
+            "stage_aware": true,
+            "filters": [
+                {"field": "id", "operator": {"ranked": "trovato_no_such_provider"}, "value": "rust"},
+                {"field": "fields.tags", "operator": "equals", "value": "current_item.fields.tags"}
+            ]
+        }))
+        .expect("the definition parses");
+
+        let err = run(app, &definition, &admin_ctx())
+            .await
+            .expect_err("an administrator sees the provider error");
+        assert!(
+            format!("{err:#}").contains("trovato_no_such_provider"),
+            "{err:#}"
+        );
+        let anonymous = run(app, &definition, &QueryContext::default())
+            .await
+            .expect("no error for a visitor");
+        assert_eq!(anonymous, 0);
+    });
+}
