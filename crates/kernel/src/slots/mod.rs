@@ -96,7 +96,18 @@ pub const SLOTS: &[SlotDef] = &[
         default_from: Some(MAIL_TRANSPORT),
     },
     SlotDef {
-<<<<<<< HEAD
+        id: TEXT_TRANSLATE,
+        tap: "tap_slot_text_translate",
+        builtin: "builtin",
+        mode: Mode::One,
+        // A translator that could read the database or send mail through the
+        // kernel would reach past the texts it was handed. A failure is shown
+        // to the editor and nothing is saved, so there is no fall over.
+        failure_rule: "services::text_translate::translate",
+        forbidden_interfaces: &["db", "mail"],
+        default_from: None,
+    },
+    SlotDef {
         id: MESSAGE_SEND,
         tap: "tap_slot_message_send",
         builtin: "builtin",
@@ -118,16 +129,6 @@ pub const SLOTS: &[SlotDef] = &[
         failure_rule: "services::geo::GeoService::lookup",
         // A provider reads no site data and sends no mail: it is handed an
         // address and answers a point.
-=======
-        id: TEXT_TRANSLATE,
-        tap: "tap_slot_text_translate",
-        builtin: "builtin",
-        mode: Mode::One,
-        // A translator that could read the database or send mail through the
-        // kernel would reach past the texts it was handed. A failure is shown
-        // to the editor and nothing is saved, so there is no fall over.
-        failure_rule: "services::text_translate::translate",
->>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
         forbidden_interfaces: &["db", "mail"],
         default_from: None,
     },

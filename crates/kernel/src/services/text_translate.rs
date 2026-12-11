@@ -17,14 +17,15 @@ use trovato_sdk::types::{
 };
 
 use crate::services::ai_provider::{
-    AiCallError, AiCaller, AiOperationType, ChatRequest, ResolvedProvider,
+    AiCallError, AiCaller, AiOperationType, ChatRequest, KernelAiSource, ResolvedProvider,
 };
+use crate::services::ai_switch::AiFeature;
 use crate::slots::{self, Provider};
 use crate::state::AppState;
 use crate::tap::{DispatchOutcome, RequestState, UserContext};
 
 /// What the usage log records the built in provider's calls as.
-pub const USAGE_SOURCE: &str = "translate";
+pub const USAGE_SOURCE: &str = KernelAiSource::Translate.entry().0;
 
 /// The most tokens one batch's answer may use.
 const MAX_ANSWER_TOKENS: u32 = 8192;
@@ -75,6 +76,16 @@ const FAILED: &str =
 /// Whether the built in provider has an AI provider to use: one enabled, with a
 /// chat model.
 pub async fn builtin_available(state: &AppState) -> bool {
+    // The AI switch (B409): translation is generated text, so the `generation`
+    // feature (or all AI) being off hides the action; `chat_once` enforces it too.
+    if state
+        .ai_providers()
+        .ai_refusal(AiFeature::Generation)
+        .await
+        .is_some()
+    {
+        return false;
+    }
     matches!(
         state
             .ai_providers()
@@ -263,6 +274,11 @@ async fn builtin_batch(
     {
         Ok(completion) => completion,
         Err(AiCallError::BudgetExceeded) => return Err(TranslateError::Budget),
+        Err(AiCallError::Disabled(_)) => {
+            return Err(TranslateError::Failed(
+                "AI is turned off for this site, so nothing was translated.".to_string(),
+            ));
+        }
         Err(e) => {
             tracing::warn!(error = %e, "translation request failed");
             return Err(TranslateError::Failed(FAILED.to_string()));

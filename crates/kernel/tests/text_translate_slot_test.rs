@@ -210,6 +210,8 @@ async fn make_item(app: &TestApp, title: &str, status: i16, author: Uuid) -> Uui
                 promote: Some(0),
                 sticky: Some(0),
                 fields: Some(serde_json::json!({
+                    "field_start_date": "2026-05-01",
+                    "field_end_date": "2026-05-02",
                     "field_city": "Barga",
                     "field_country": "Italy",
                     "field_editor_notes": {
@@ -978,6 +980,8 @@ fn saving_a_long_text_needs_the_text_format_of_the_original() {
                     promote: Some(0),
                     sticky: Some(0),
                     fields: Some(serde_json::json!({
+                        "field_start_date": "2026-05-01",
+                        "field_end_date": "2026-05-02",
                         "field_editor_notes": {"value": "<p>Notes</p>", "format": "full_html"}
                     })),
                     stage_id: Some(LIVE_STAGE_ID),
@@ -1140,5 +1144,49 @@ fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
         assert_eq!(title, "Pagina");
         assert_eq!(fields["prefill"], "Scritto a mano", "{fields}");
         assert!(!machine);
+    });
+}
+
+/// The AI switch (B409): with the `generation` feature off the built in
+/// provider's action is hidden, a post is refused, and the provider is never
+/// called. Turning it back on restores the action.
+#[test]
+fn the_ai_switch_hides_the_built_in_action_and_stops_the_call() {
+    run_test(async {
+        take_turn().await;
+        let app = shared_app().await;
+        let mock = Mock::start().await;
+        point_ai_at(app, &mock).await;
+        let b = Backend {
+            app,
+            names: PROVIDER_LABEL,
+            mock: Some(&mock),
+        };
+        b.setup().await;
+        let item = b.item("Conference switch").await;
+        let who = b.editor().await;
+        let path = format!("/admin/content/{item}/translate/it");
+
+        let feature = trovato_kernel::services::ai_switch::AiFeature::Generation;
+        app.state
+            .ai_providers()
+            .set_ai_off(true, Some(feature), "b319 test", "switch test")
+            .await
+            .expect("turn generation off");
+        {
+            let (status, html) = page(app, &who, &path).await;
+            assert_eq!(status, StatusCode::OK, "{html}");
+            assert!(!html.contains(PREFILL), "switched off, no action");
+            let (status, _) = submit(app, &who, item, &[("title", "t")], ACTION, None).await;
+            assert_ne!(status, StatusCode::OK, "a post is refused");
+            assert!(mock.requests().is_empty(), "the provider was not called");
+        }
+        app.state
+            .ai_providers()
+            .set_ai_off(false, Some(feature), "b319 test", "switch test")
+            .await
+            .expect("turn generation on");
+        let (_, html) = page(app, &who, &path).await;
+        assert!(html.contains(PREFILL), "on again, the action is back");
     });
 }

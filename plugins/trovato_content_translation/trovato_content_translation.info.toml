@@ -14,11 +14,8 @@ weight = 0
 [migrations]
 files = [
     "migrations/001_create_item_translation.sql",
-<<<<<<< HEAD
     "migrations/002_tenant_id.sql",
-=======
-    "migrations/002_add_machine_draft.sql",
->>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
+    "migrations/003_add_machine_draft.sql",
 ]
 
 # Declared plugin capabilities (WASM-1, deny-unless-declared). The kernel

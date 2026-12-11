@@ -166,7 +166,6 @@ not declare the `mail` host interface, since a transport that could also send ma
 through the kernel would send through itself. The plugin that ships with it is
 `trovato_mail_postmark`.
 
-<<<<<<< HEAD
 ## The message slot
 
 `message.send`, `chain`, setting `SLOT_MESSAGE_SEND` (default `builtin`), tap
@@ -275,7 +274,7 @@ sends nothing. The address is not logged. Operators: [deployment/geocoding.md](.
 The plugin that ships with it is `trovato_geo_nominatim`, tested against a mock on
 `127.0.0.1`; `crates/kernel/tests/geo_slot_test.rs` is the contract suite, run
 against the built in provider and the plugin.
-=======
+
 ## The text translate slot, built in
 
 `text.translate`, mode `one`, setting `SLOT_TEXT_TRANSLATE` (`builtin` by
@@ -311,6 +310,11 @@ in provider happens to use the AI send path.
 **Forbidden host interfaces:** `db` and `mail`. A translator is handed the texts
 and needs nothing else of the kernel.
 
+**The AI switch.** Translation counts as the `generation` AI feature: with it, or
+all AI, switched off at `/admin/system/ai`, the built in provider is not
+available, the action is hidden, and `chat_once` refuses a post. A plugin
+provider is not the AI send path and is not affected.
+
 **What reaches a provider.** Only the title and the `Text` and `TextLong` fields
 of the item as the editor may see it (`load_for_view_filtered`: the item
 decision and the field tier). Text formats are reapplied on save: a `TextLong`
@@ -329,7 +333,6 @@ a column of `trovato_content_translation`) that the translation screen shows.
 
 The fixture provider is `plugins/test_text_translate`; the suite is
 `crates/kernel/tests/text_translate_slot_test.rs`. No vendor plugin ships.
->>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
 
 ## Planned slots
 
@@ -341,12 +344,6 @@ Next:
 
 Candidates, none built yet:
 
-<<<<<<< HEAD
-- `text.translate` (`one`): machine translation for editors.
-=======
-- `message.send` (`chain`): SMS and chat notifications.
-- `geo.geocode` (`chain`): address to coordinates, results cached.
->>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
 - `file.scan` (`all`): malware scanning on upload; any "infected" refuses.
 - `privacy.consent` (`one`): the consent banner and the scripts it gates,
   described as data like the human check. Waiting: the research in

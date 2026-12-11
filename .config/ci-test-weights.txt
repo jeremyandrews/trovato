@@ -343,7 +343,6 @@ trovato-kernel::search_settings_test 6.0
 trovato-kernel::search_snippet_escape_test 4.3
 trovato-kernel::search_switches_test 5.2
 trovato-kernel::search_test 0.0
-<<<<<<< HEAD
 trovato-kernel::security_event_atomicity_test 5.3
 trovato-kernel::server_timing_test 5.2
 trovato-kernel::session_ended_security_test 4.0
@@ -353,27 +352,14 @@ trovato-kernel::site_queries_test 7.1
 trovato-kernel::site_url_ip_test 4.8
 trovato-kernel::sitemap_test 4.1
 trovato-kernel::slots_test 17.1
+trovato-kernel::text_translate_slot_test 35.0
 trovato-kernel::smtp_config_source_test 9.8
 trovato-kernel::spam_moderation_test 1.9
-=======
-trovato-kernel::security_event_atomicity_test 4.5
-trovato-kernel::server_timing_test 4.2
-trovato-kernel::session_ended_security_test 3.2
-trovato-kernel::session_management_test 5.8
-trovato-kernel::site_operations_test 5.5
-trovato-kernel::site_queries_test 5.5
-trovato-kernel::site_url_ip_test 3.6
-trovato-kernel::sitemap_test 3.4
-trovato-kernel::slots_test 20.5
-trovato-kernel::smtp_config_source_test 9.0
-trovato-kernel::spam_moderation_test 2.0
->>>>>>> cf7db1b5 ([B319] Add slots_test and text_translate_slot_test to the test weights)
 trovato-kernel::sqlx_listener_test 0.1
 trovato-kernel::stage_admin_test 4.8
 trovato-kernel::stage_read_test 4.6
 trovato-kernel::stage_test 4.8
 trovato-kernel::stage_workflow_test 9.0
-<<<<<<< HEAD
 trovato-kernel::structure_write_services_test 4.0
 trovato-kernel::system_log_login_test 3.9
 trovato-kernel::telemetry_privacy_test 4.3
@@ -385,20 +371,6 @@ trovato-kernel::text_format_config_test 4.3
 trovato-kernel::text_formats_test 4.6
 trovato-kernel::theme_choice_test 32.7 0.2
 trovato-kernel::theme_sheet_test 23.9 0.3
-=======
-trovato-kernel::structure_write_services_test 3.2
-trovato-kernel::system_log_login_test 3.2
-trovato-kernel::telemetry_privacy_test 3.8
-trovato-kernel::template_context_test 5.5
-trovato-kernel::tenant_host_resolution_test 3.9
-trovato-kernel::tenant_isolation_test 21.4
-trovato-kernel::term_autocomplete_test 4.3
-trovato-kernel::text_format_config_test 3.2
-trovato-kernel::text_formats_test 3.7
-trovato-kernel::text_translate_slot_test 35.0
-trovato-kernel::theme_choice_test 23.8
-trovato-kernel::theme_sheet_test 22.2
->>>>>>> cf7db1b5 ([B319] Add slots_test and text_translate_slot_test to the test weights)
 trovato-kernel::theme_test 0.0
 trovato-kernel::tile_audience_test 4.6
 trovato-kernel::tile_search_form_test 4.5

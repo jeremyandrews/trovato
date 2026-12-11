@@ -542,7 +542,6 @@ offer the slot or does not implement its tap, and the plugin cannot be disabled
 until the setting is changed. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md)
 and [docs/design/slots.md](docs/design/slots.md).
 
-<<<<<<< HEAD
 ### Text messages: the `message.send` slot
 
 Nothing changes unless `SLOT_MESSAGE_SEND` is set: with it unset or `builtin`, no
@@ -562,7 +561,7 @@ Who is affected: only a site that chooses a plugin for the slot, under the rules
 the mail slot (the server refuses to start if the plugin is missing or does not fit,
 and it cannot be disabled until the setting is changed). The recipient's number and
 the message go to the vendor chosen. See [docs/deployment/message-slot.md](docs/deployment/message-slot.md)
-=======
+
 ### Machine translation prefill for editors
 
 Nothing changes for a site with no AI provider configured: the translation form
@@ -589,7 +588,6 @@ draft is marked, and the translation screen says so. A saved `TextLong`
 translation now keeps its original's text format, so its filter runs when the
 translation is shown, as it does for an edit. See
 [docs/deployment/text-translate-slot.md](docs/deployment/text-translate-slot.md)
->>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
 and [docs/design/slots.md](docs/design/slots.md).
 
 ### MCP and API token writes now return a proposal a person applies
