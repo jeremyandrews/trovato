@@ -104,7 +104,24 @@ impl BatchService {
         total: u64,
         current_operation: Option<String>,
     ) -> Result<()> {
+        self.record_progress(id, processed, total, current_operation, None)
+            .await
+    }
+
+    /// [`Self::update_progress`], also keeping `tally` as the operation's
+    /// result so far, so a run that is picked up again knows what it had done.
+    pub async fn record_progress(
+        &self,
+        id: Uuid,
+        processed: u64,
+        total: u64,
+        current_operation: Option<String>,
+        tally: Option<serde_json::Value>,
+    ) -> Result<()> {
         let mut operation = self.get(id).await?.context("batch operation not found")?;
+        if tally.is_some() {
+            operation.result = tally;
+        }
 
         operation.progress.total = total;
         operation.progress.update(processed, current_operation);
@@ -119,11 +136,21 @@ impl BatchService {
         Ok(())
     }
 
-    /// Complete a batch operation with a result.
-    pub async fn complete(&self, id: Uuid, result: Option<serde_json::Value>) -> Result<()> {
+    /// Complete a batch operation of `total` items with a result.
+    pub async fn complete(
+        &self,
+        id: Uuid,
+        total: u64,
+        result: Option<serde_json::Value>,
+    ) -> Result<()> {
         let mut operation = self.get(id).await?.context("batch operation not found")?;
+        // A cancel that landed while the last chunk ran stands.
+        if operation.status == BatchStatus::Cancelled {
+            return Ok(());
+        }
 
         operation.status = BatchStatus::Complete;
+        operation.progress.total = total;
         operation.progress.complete();
         operation.result = result;
         operation.updated = chrono::Utc::now().timestamp();
@@ -142,6 +169,9 @@ impl BatchService {
     /// Fail a batch operation with an error.
     pub async fn fail(&self, id: Uuid, error: &str) -> Result<()> {
         let mut operation = self.get(id).await?.context("batch operation not found")?;
+        if operation.status == BatchStatus::Cancelled {
+            return Ok(());
+        }
 
         operation.status = BatchStatus::Failed;
         operation.error = Some(error.to_string());

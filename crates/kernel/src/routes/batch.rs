@@ -10,7 +10,7 @@ use serde::Serialize;
 use tower_sessions::Session;
 use uuid::Uuid;
 
-use crate::batch::{BatchOperation, BatchStatus, CreateBatch};
+use crate::batch::{BatchOperation, BatchStatus, CreateBatch, SubmitError};
 use crate::error::AppError;
 use crate::routes::helpers::require_csrf_header;
 use crate::routes::item::get_user_context;
@@ -81,9 +81,44 @@ struct BatchProgressResponse {
     current_operation: Option<String>,
 }
 
-/// Create a new batch operation.
+/// Create a bulk action batch for `user` and start it: the one submit path of
+/// the content list form and `POST /api/v1/batch`.
 ///
-/// POST /api/batch
+/// A selection that fits in a request has run when this returns; a larger one
+/// is queued and a drain of the batch queue is started on a spawned task, so
+/// nobody waits for cron (cron and the resident runner drain it too).
+pub(crate) async fn submit_batch(
+    state: &AppState,
+    user: &UserContext,
+    operation_type: &str,
+    params: serde_json::Value,
+) -> Result<BatchOperation, AppError> {
+    let submitted = state
+        .batch_executor()
+        .submit(user, operation_type, params)
+        .await
+        .map_err(|e| match e {
+            SubmitError::Unknown(name) => {
+                AppError::bad_request(format!("No bulk action is named \"{name}\"."))
+            }
+            SubmitError::Forbidden => AppError::forbidden("You may not run this bulk action."),
+            SubmitError::Invalid(reason) => AppError::bad_request(reason),
+            SubmitError::Internal(e) => AppError::internal_ctx(e, "create batch operation"),
+        })?;
+    if submitted.queued {
+        let cron = state.cron().clone();
+        tokio::spawn(async move {
+            if let Err(e) = cron.drain_batch_jobs().await {
+                tracing::warn!(error = %e, "batch queue drain failed");
+            }
+        });
+    }
+    Ok(submitted.operation)
+}
+
+/// Create and start a bulk action batch.
+///
+/// POST /api/v1/batch
 async fn create_batch(
     State(state): State<AppState>,
     session: Session,
@@ -97,11 +132,7 @@ async fn create_batch(
     }
     verify_csrf(&session, &headers).await?;
 
-    let operation = state
-        .batch()
-        .create(input, user.id)
-        .await
-        .map_err(|e| AppError::internal_ctx(e, "create batch operation"))?;
+    let operation = submit_batch(&state, &user, &input.operation_type, input.params).await?;
 
     Ok((
         StatusCode::CREATED,
@@ -114,7 +145,7 @@ async fn create_batch(
 
 /// Get batch operation status.
 ///
-/// GET /api/batch/{id}
+/// GET /api/v1/batch/{id}
 async fn get_batch(
     State(state): State<AppState>,
     session: Session,
@@ -131,7 +162,7 @@ async fn get_batch(
 
 /// Cancel a batch operation.
 ///
-/// POST /api/batch/{id}/cancel
+/// POST /api/v1/batch/{id}/cancel
 async fn cancel_batch(
     State(state): State<AppState>,
     session: Session,
@@ -170,7 +201,7 @@ async fn cancel_batch(
 
 /// Delete a batch operation.
 ///
-/// DELETE /api/batch/{id}
+/// DELETE /api/v1/batch/{id}
 async fn delete_batch(
     State(state): State<AppState>,
     session: Session,
