@@ -36,6 +36,7 @@ The document is one JSON object. Its shape is fixed by
 | `plugin_errors` | array | `{"plugin", "error"}` for each plugin that could not contribute |
 | `items` | array | Authored items, as ActivityStreams objects |
 | `comments` | array | Authored comments, as ActivityStreams objects |
+| `votes` | array | The account's own votes: `kind`, `target_type`, `target_id`, `value`, `reaction`, `created`, `changed` (not ActivityStreams, a Trovato record) |
 | `not_included` | array of strings | What the export leaves out, in words |
 
 ## ActivityStreams mapping

@@ -26,7 +26,13 @@ fn plugins() -> Vec<&'static str> {
     [GOOD, BAD].into_iter().chain(STOCK).collect()
 }
 
+/// The plugin status rows are site wide: one test restoring them while another
+/// exports would disable a plugin under it. Each test holds this until its
+/// cleanups ran.
+static PLUGIN_STATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn app() -> TestApp {
+    common::hold_until_cleanup(PLUGIN_STATE.lock().await);
     trovato_test_utils::env::load_dotenv();
     common::ensure_database_migrated(&trovato_test_utils::env::database_url()).await;
     let pool = sqlx::PgPool::connect(&trovato_test_utils::env::database_url())
