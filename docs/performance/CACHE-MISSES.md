@@ -37,6 +37,7 @@ server.
 ## Reading the numbers
 
 `locale` exists only when the locale plugin is enabled, so the performance
-test fixture, which does not enable it, shows no locale misses either way. Its
-item page loses the term lookup: the recorded counts drop by the misses and
-the statement named in the PR.
+test fixture, which does not enable it, shows no locale misses either way. On its item page the term lookup is gone: warm goes from 13 statements, 15
+cache gets and 2 misses to 12, 13 and 0, and the `select ... from item where
+id = any($)` statement leaves the item pages (anonymous and signed in, cold
+and warm). No other page in the fixture changed.
