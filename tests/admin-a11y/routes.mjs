@@ -24,9 +24,14 @@ export const routes = kernel
     // A route the kernel serves only while a plugin is enabled says so in
     // its gate column.
     const plugin = (cells[5] || '').match(/plugin (\w+) enabled/);
-    return { path: cells[0].replaceAll('`', ''), methods: cells[1], group: cells[2], plugin: plugin ? plugin[1] : null };
+    // A hosted network's own blog screens exist only on its network host in
+    // `host` mode; the seeded site is a single site, where they are the not
+    // found page. Their axe check is the host mode screenshot run's
+    // (docs/tutorial/images/screenshot.mjs with AXE=1, docs/images/bg4/).
+    const hostOnly = /network host in `host` mode/.test(cells[5] || '');
+    return { path: cells[0].replaceAll('`', ''), methods: cells[1], group: cells[2], plugin: plugin ? plugin[1] : null, hostOnly };
   })
-  .filter((r) => /GET/.test(r.methods) && !NOT_PAGES.has(r.path));
+  .filter((r) => /GET/.test(r.methods) && !NOT_PAGES.has(r.path) && !r.hostOnly);
 
 /**
  * The routes the generated site has nothing to open for, and why. Any other
