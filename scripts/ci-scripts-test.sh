@@ -190,8 +190,21 @@ echo "cargo $*" >> "$WORK_LOG"
 case "$1 $2" in
   "metadata "*) cat "$FAKE_METADATA" ;;
   "test --no-run")
-    for a in "$@"; do case "$a" in ci_shard_bundle_*) n=$a ;; esac; done
-    [ -z "${n:-}" ] || echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"$n\"},\"executable\":\"$FAKE_BUNDLE\"}" ;;
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = --test ]; then
+        case "$a" in
+          # With FAKE_PARTS set, each part of a split bundle is its own
+          # binary (bundle.part<k>), so a target run from the wrong part shows.
+          ci_shard_bundle_all_[0-9]*) exe=$FAKE_BUNDLE; [ -z "${FAKE_PARTS:-}" ] || exe="$FAKE_BUNDLE.part${a##*_}"
+            echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"$a\",\"kind\":[\"test\"]},\"executable\":\"$exe\"}" ;;
+          ci_shard_bundle_*) echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"$a\",\"kind\":[\"test\"]},\"executable\":\"$FAKE_BUNDLE\"}" ;;
+          *) echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"$a\",\"kind\":[\"test\"]},\"executable\":\"${FAKE_REST:-/nowhere}/$(echo "$a" | tr - _)-0123abcd\",\"manifest_path\":\"${FAKE_PKG:-/nowhere}/Cargo.toml\"}" ;;
+        esac
+      fi
+      prev=$a
+    done
+    echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"trovato\",\"kind\":[\"bin\"]},\"executable\":\"/fake/target/debug/trovato\"}" ;;
   "test --no-fail-fast")
     prev=""
     for a in "$@"; do
@@ -209,11 +222,14 @@ echo "host: x86_64-unknown-linux-gnu"
 EOF
 cat > "$WORK/bb/bundle" <<'EOF'
 #!/bin/sh
+# Called by another name (a part, bundle.part<k>), it lists FAKE_LIST.<name>
+# when there is one and logs under that name.
+me=$(basename "$0")
 if [ "$1" = --list ]; then
   [ -z "${FAKE_LIST_FAIL:-}" ] || exit 101
-  cat "$FAKE_LIST"; exit 0
+  if [ -r "$FAKE_LIST.$me" ]; then cat "$FAKE_LIST.$me"; else cat "$FAKE_LIST"; fi; exit 0
 fi
-echo "bundle $*" >> "$WORK_LOG"
+echo "$me $*" >> "$WORK_LOG"
 shift # --exact
 n=0; for a in "$@"; do case "$a" in -Z) break ;; esac; n=$((n + 1)); done
 printf '\nrunning %d tests\n' "$n"
@@ -270,6 +286,74 @@ LIST="$WORK/empty.list" expect "bundle: a listing of no tests fails the shard" 1
 sed 's/"name": "mcp_test"/"name": "ci_shard_bundle"/' "$WORK/bundle.json" > "$WORK/reserved.json"
 META="$WORK/reserved.json" expect "bundle: another package's target named ci_shard_bundle is refused" 1 bshard
 if grep -qF "trovato-mcp ci_shard_bundle" "$WORK/out" && ! grep -q "cargo test" "$WORK/bundle.log"; then pass "bundle: by name, before anything builds"; else fail "bundle: by name, before anything builds"; sed 's/^/     /' "$WORK/out"; fi
+# PREBUILD and PREBUILT (B219): one build of every target, then shards that
+# run from it and build nothing. A stand-in for a target outside the bundle
+# (FAKE_REST-<target>) passes one test and logs where it ran.
+mkdir -p "$WORK/pkg" "$WORK/rest"
+for t in mcp_test dashed_test; do
+  cat > "$WORK/rest/$t-0123abcd" <<'EOF'
+#!/bin/sh
+echo "rest $(basename "$0") in $(pwd) manifest $CARGO_MANIFEST_DIR bootstrap $RUSTC_BOOTSTRAP args $*" >> "$WORK_LOG"
+printf '\nrunning 1 test\ntest only ... ok <0.010s>\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+EOF
+  chmod +x "$WORK/rest/$t-0123abcd"
+done
+pshard() { bshard FAKE_REST="$WORK/rest" FAKE_PKG="$WORK/pkg" "$@"; }
+M="$WORK/prebuilt/manifest.txt"
+mkdir -p "$WORK/prebuilt"
+expect "prebuild: every target builds, and nothing runs" 0 pshard PREBUILD="$M" SHARD= TOTAL_SHARDS=
+logs "prebuild: one bundle of every shard's kernel targets" "--test ci_shard_bundle_all"
+logs "prebuild: and the other targets in the same cargo invocation" "--test dashed-test --test mcp_test --test ci_shard_bundle_all"
+if grep -qE "^bundle |cargo test --no-fail-fast" "$WORK/bundle.log"; then fail "prebuild: runs no test"; sed 's/^/     log:    /' "$WORK/bundle.log"; else pass "prebuild: runs no test"; fi
+B="$WORK/btarget/ci-bundle/all/ci_shard_bundle_all.rs"
+if grep -qx 'mod a_test;' "$B" && grep -qx 'mod b_test;' "$B" && grep -qx 'mod dir_test;' "$B"; then pass "prebuild: the bundle holds every bundleable kernel target"; else fail "prebuild: the bundle holds every bundleable kernel target"; cat "$B"; fi
+has "prebuild: the manifest names the bundle" "$M" "bundle $WORK/bb/bundle"
+has "prebuild: a target outside the bundle, with its package directory" "$M" "test trovato-mcp mcp_test $WORK/rest/mcp_test-0123abcd $WORK/pkg"
+has "prebuild: a kernel target the bundle cannot hold" "$M" "test trovato-kernel dashed-test $WORK/rest/dashed_test-0123abcd $WORK/pkg"
+has "prebuild: the binaries the tests start" "$M" "bin /fake/target/debug/trovato"
+if [ -e "$K/tests/ci_shard_bundle_all.rs" ]; then fail "prebuild: the generated file is removed on exit"; else pass "prebuild: the generated file is removed on exit"; fi
+expect "prebuilt: a shard runs from the manifest" 0 pshard PREBUILT="$M" TIMINGS_FILE="$WORK/pre.txt"
+if grep -q "^cargo test" "$WORK/bundle.log"; then fail "prebuilt: and builds nothing"; sed 's/^/     log:    /' "$WORK/bundle.log"; else pass "prebuilt: and builds nothing"; fi
+logs "prebuilt: a bundled target runs exactly its own tests" "bundle --exact a_test::one a_test::two -Z"
+logs "prebuilt: another target runs from its binary, in its package, as cargo runs it" "rest mcp_test-0123abcd in $WORK/pkg manifest $WORK/pkg bootstrap 1 args -Z unstable-options --report-time"
+if grep -q "^trovato-mcp::mcp_test " "$WORK/pre.txt" && grep -q "^trovato-kernel::dashed-test " "$WORK/pre.txt" && grep -q "^trovato-kernel::a_test " "$WORK/pre.txt"; then pass "prebuilt: every target is timed under its own name"; else fail "prebuilt: every target is timed under its own name"; cat "$WORK/pre.txt"; fi
+grep -v ' mcp_test ' "$M" > "$WORK/prebuilt/short.txt"
+expect "prebuilt: a target the manifest does not name fails the shard" 1 pshard PREBUILT="$WORK/prebuilt/short.txt"
+logs "prebuilt: and the targets after it still run" "bundle --exact dir_test::inner -Z"
+grep -v '^module dir_test ' "$M" > "$WORK/prebuilt/nomodule.txt"
+expect "prebuilt: a bundled target the manifest does not hold fails the shard" 1 pshard PREBUILT="$WORK/prebuilt/nomodule.txt"
+has "prebuild: the manifest says which bundle holds a kernel target" "$M" "module a_test $WORK/bb/bundle"
+# BUNDLE_PARTS: the kernel targets split over several bundles, round robin.
+M2="$WORK/prebuilt/parts.txt"
+expect "prebuild: BUNDLE_PARTS splits the bundle" 0 pshard PREBUILD="$M2" BUNDLE_PARTS=2 SHARD= TOTAL_SHARDS=
+logs "prebuild: every part in the one cargo invocation" "--test ci_shard_bundle_all_1 --test ci_shard_bundle_all_2"
+P1="$WORK/btarget/ci-bundle/all/ci_shard_bundle_all_1.rs"
+P2="$WORK/btarget/ci-bundle/all/ci_shard_bundle_all_2.rs"
+if grep -qx 'mod a_test;' "$P1" && grep -qx 'mod b_test;' "$P2" && grep -qx 'mod dir_test;' "$P1" && ! grep -q 'mod a_test;' "$P2"; then
+  pass "prebuild: each target in exactly one part"
+else
+  fail "prebuild: each target in exactly one part"; cat "$P1" "$P2"
+fi
+if [ "$(grep -c '^module ' "$M2")" = 3 ] && [ "$(grep -c '^bundle ' "$M2")" = 2 ]; then pass "prebuild: the manifest names both parts and every target"; else fail "prebuild: the manifest names both parts and every target"; cat "$M2"; fi
+if ls "$K"/tests/ci_shard_bundle_all* > /dev/null 2>&1; then fail "prebuild: every generated part is removed on exit"; else pass "prebuild: every generated part is removed on exit"; fi
+expect "prebuilt: a shard runs from the parts" 0 pshard PREBUILT="$M2"
+logs "prebuilt: a target of the first part runs exactly its own tests" "bundle --exact dir_test::inner -Z"
+# Each part its own binary with its own tests: a target must run from the
+# part that holds it (b_test is the second part's; the first lists none of
+# it, so running it from there runs nothing).
+ln -sf bundle "$WORK/bb/bundle.part1"; ln -sf bundle "$WORK/bb/bundle.part2"
+printf 'a_test::one: test\na_test::two: test\ndir_test::inner: test\n' > "$WORK/bundle.list.bundle.part1"
+printf 'b_test::solo: test\n' > "$WORK/bundle.list.bundle.part2"
+M3="$WORK/prebuilt/parts3.txt"
+expect "prebuild: each part its own binary" 0 pshard FAKE_PARTS=1 PREBUILD="$M3" BUNDLE_PARTS=2 SHARD= TOTAL_SHARDS=
+expect "prebuilt: a shard runs from parts that are separate binaries" 0 pshard FAKE_PARTS=1 PREBUILT="$M3"
+logs "prebuilt: a target of the first part runs from the first part" "bundle.part1 --exact a_test::one a_test::two -Z"
+logs "prebuilt: a target of the second part runs from the second part" "bundle.part2 --exact b_test::solo -Z"
+if grep -q "bundle.part1 --exact b_test" "$WORK/bundle.log"; then fail "prebuilt: and not from the first"; else pass "prebuilt: and not from the first"; fi
+expect "prebuild: BUNDLE_PARTS without PREBUILD is refused" 1 bshard BUNDLE_PARTS=2
+expect "prebuilt: a missing manifest fails" 1 pshard PREBUILT="$WORK/prebuilt/none.txt"
+expect "prebuilt: PREBUILD and PREBUILT at once fail" 1 pshard PREBUILD="$M.2" PREBUILT="$M"
+expect "prebuilt: BUNDLE=0 is refused" 1 pshard PREBUILT="$M" BUNDLE=0
 # PLAN_FILE (what scripts/test-all.sh asks the partition through): the lanes
 # together hold every target exactly once, and nothing is built.
 cat > "$WORK/plan.json" <<'EOF'
@@ -521,18 +605,33 @@ expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-suc
 real() { BUDGETS="$ROOT/.config/ci-budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
 expect "budgets: the repository's file has a target budget" 0 real target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
 expect "budgets: the repository's file has a shard budget" 0 real shard "$WORK/s/under" 1
+# Since B219 no shard builds anything, so none has a `shard<N>` line of its
+# own (shard 4's 1300 s was for building the kernel library): every shard
+# reads the one `shard` budget.
 expect "budgets: the repository's file has shard 4's budget" 0 real shard "$WORK/s/under" 4
-if grep -q "against shard 4's 1300 s budget" "$WORK/out"; then pass "budgets: shard 4's is its own line"; else fail "budgets: shard 4's is its own line"; sed 's/^/     /' "$WORK/out"; fi
+repo_shard=$(awk '{ sub(/#.*/, "") } $1 == "shard" { v = $2 } END { print v }' "$ROOT/.config/ci-budgets.txt")
+if grep -q "against shard 4's ${repo_shard} s budget" "$WORK/out"; then pass "budgets: shard 4 reads the one shard budget"; else fail "budgets: shard 4 reads the one shard budget (${repo_shard} s)"; sed 's/^/     /' "$WORK/out"; fi
+if grep -Eq '^shard[0-9]+[[:space:]]' "$ROOT/.config/ci-budgets.txt"; then fail "budgets: no shard has a budget line of its own"; else pass "budgets: no shard has a budget line of its own"; fi
 expect "budgets: the repository's file has a drift factor" 0 real drift "$WORK/d/1"
 expect "budgets: the repository's file has a suite baseline, tolerance and index_min" 0 real suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
 expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
-for key in target shard shard4 drift suite_tolerance index_min; do
+for key in target shard drift suite_tolerance index_min; do
   grep -v "^$key " "$ROOT/.config/ci-budgets.txt" > "$WORK/missing-$key.txt"
 done
 expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$WORK/missing-target.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
 expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
 expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 expect "budgets: without its index_min line the suite gate fails" 1 env BUDGETS="$WORK/missing-index_min.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+
+# A Test shard's passes compile nothing (B219), so no cache result may
+# excuse its overrun: the shard records `true` itself and takes no other
+# job's cache-hit.txt.
+awk '/^  test:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.github/workflows/ci.yml" > "$WORK/test-job"
+if grep -qE '^          echo true > target/ci-timings/cache-hit\.txt$' "$WORK/test-job" && [ "$(grep -c 'cache-hit' "$WORK/test-job")" -eq 1 ]; then
+  pass "test job: an overrun fails whatever Build tests' cache restored"
+else
+  fail "test job: an overrun fails whatever Build tests' cache restored"; grep -n 'cache-hit' "$WORK/test-job" | sed 's/^/     /'
+fi
 
 # The Test time budgets job runs after failed shards too, for its summary;
 # its gates wait for every shard to pass.
@@ -562,11 +661,11 @@ if grep -q "job 'coverage' does not build" "$WORK/out" && grep -q "keeps its own
 else
   fail "parity: it names the job and the hand-kept list"; sed 's/^/     /' "$WORK/out"
 fi
-# A Test job that does not call the script at all.
-awk '/^  test:/ { inc = 1 } /^  coverage:/ { inc = 0 }
+# A Build tests job that does not call the script at all.
+awk '/^  build-tests:/ { inc = 1 } /^  unit-tests:/ { inc = 0 }
   inc && /run: \.\/scripts\/ci-build-plugins\.sh/ { print "        run: echo no plugins"; next }
   { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/no-call.yml"
-expect "parity: a Test job that skips the script fails" 1 parity "$WORK/no-call.yml"
+expect "parity: a Build tests job that skips the script fails" 1 parity "$WORK/no-call.yml"
 # Coverage's call made conditional: the step would be skipped on the pushes to
 # main that are the only place Coverage runs.
 awk '/^  coverage:/ { inc = 1 }
@@ -578,9 +677,9 @@ if grep -q "job 'coverage' runs .* only under a step 'if:'" "$WORK/out"; then
 else
   fail "parity: it says the call is conditional"; sed 's/^/     /' "$WORK/out"
 fi
-# A plugin the Test job builds on top of the script, spelled so no literal
-# `-p` or `release/<name>.wasm` appears.
-awk '/^  test:/ { inc = 1 }
+# A plugin the Build tests job builds on top of the script, spelled so no
+# literal `-p` or `release/<name>.wasm` appears.
+awk '/^  build-tests:/ { inc = 1 }
   inc && /run: \.\/scripts\/ci-build-plugins\.sh/ {
     print; print "      - name: One more plugin"; print "        run: |"
     print "          cargo build --package new_plugin --target wasm32-wasip1 --release"
@@ -588,8 +687,8 @@ awk '/^  test:/ { inc = 1 }
     print "          cp \"target/wasm32-wasip1/release/$p.wasm\" \"plugins/$p/\""
     inc = 0; next }
   { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/extra-step.yml"
-expect "parity: a Test-only plugin build beside the script fails" 1 parity "$WORK/extra-step.yml"
-if grep -q "job 'test' builds or copies wasm32-wasip1 plugins outside" "$WORK/out" && grep -q "keeps its own list" "$WORK/out"; then
+expect "parity: a Build-tests-only plugin build beside the script fails" 1 parity "$WORK/extra-step.yml"
+if grep -q "job 'build-tests' builds or copies wasm32-wasip1 plugins outside" "$WORK/out" && grep -q "keeps its own list" "$WORK/out"; then
   pass "parity: it names the extra build, --package included"
 else
   fail "parity: it names the extra build, --package included"; sed 's/^/     /' "$WORK/out"
@@ -1295,12 +1394,14 @@ has "coverage: the report is written" "$WORK/cov/log" "cargo llvm-cov report --l
 if grep -q nextest "$WORK/cov/log"; then fail "coverage: shard 3 runs no unit part"; else pass "coverage: shard 3 runs no unit part"; fi
 
 # ── the Test job's step conditions (B371) ───────────────────────────────────
-# From the plugin build on, no step of the Test job may take the default
-# `success()` condition, or a failing unit or doc step would skip the
-# integration passes. Each must say `!cancelled()` (or `always()`).
+# From the unpacking of the prebuilt tests on (the plugin build, before
+# B219), no step of the Test job may take the default `success()`
+# condition, or a failing guard would skip the budget steps after it. Each
+# must say `!cancelled()` (or `always()`). A job without the anchor step is
+# reported, so renaming it cannot make the check pass on nothing.
 
-default_condition_steps() {
-  awk '
+default_condition_steps() { # <workflow> [<anchor step>]
+  awk -v anchor="${2:-Unpack the tests}" '
     /^  test:/ { job = 1; next }
     job && /^  [a-z]/ { job = 0 }
     !job { next }
@@ -1308,11 +1409,11 @@ default_condition_steps() {
       if (open && !guarded) print step
       step = $0; sub(/^      - (name|uses):[[:space:]]*/, "", step)
       open = started; guarded = 0
-      if (step == "Build WASM plugins") started = 1
+      if (step == anchor) started = 1
       next
     }
     open && /^        if:/ && /(!cancelled\(\)|always\(\))/ { guarded = 1 }
-    END { if (open && !guarded) print step }
+    END { if (open && !guarded) print step; if (!started) print "(no step named " anchor ")" }
   ' "$1"
 }
 default_condition_steps "$ROOT/.github/workflows/ci.yml" > "$WORK/unguarded"
@@ -1325,7 +1426,7 @@ fi
 git -C "$ROOT" show origin/main:.github/workflows/ci.yml > "$WORK/main-ci.yml" 2> /dev/null || true
 if [ -s "$WORK/main-ci.yml" ] && grep -q "Run integration tests" "$WORK/main-ci.yml" \
   && ! grep -q "id: pass1" "$WORK/main-ci.yml"; then
-  default_condition_steps "$WORK/main-ci.yml" > "$WORK/unguarded-main"
+  default_condition_steps "$WORK/main-ci.yml" "Build WASM plugins" > "$WORK/unguarded-main"
   if [ -s "$WORK/unguarded-main" ]; then pass "test job: the check finds the unguarded steps of the old workflow"; else fail "test job: the check finds the unguarded steps of the old workflow"; fi
 fi
 
