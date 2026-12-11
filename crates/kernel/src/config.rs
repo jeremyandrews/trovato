@@ -435,6 +435,12 @@ pub struct RuntimeConfig {
     /// 100,000), whichever is smaller.
     pub system_log_max_rows: i64,
 
+    /// Days the erasure ledger keeps a deleted account's id
+    /// (`ERASURE_LEDGER_RETENTION_DAYS`, default 400). Set it longer than
+    /// the oldest backup you keep, or a restore of that backup cannot be
+    /// erased again by `trovato user replay-erasures`.
+    pub erasure_ledger_retention_days: i64,
+
     /// Whether the kernel may ask GitHub whether a newer release exists.
     ///
     /// `UPDATE_CHECK=0` (or `false`/`off`/`no`) turns it off for the process, which
@@ -1244,6 +1250,12 @@ impl Config {
                 "SYSTEM_LOG_MAX_ROWS",
                 crate::system_log::DEFAULT_MAX_ROWS,
             ),
+            erasure_ledger_retention_days: parse_or(
+                get,
+                "ERASURE_LEDGER_RETENTION_DAYS",
+                crate::services::user_erasure::DEFAULT_LEDGER_RETENTION_DAYS,
+            )
+            .max(1),
             site_url: site_url.clone(),
             gather_access: crate::gather::GatherAccessConfig::from_lookup(get),
             // 30 days.

@@ -1113,6 +1113,7 @@ async fn edit_user_submit(
         language: None,
         data: None,
         display_name: Some(values.display_name.clone()),
+        data_retention_days: None,
     };
 
     let user_ctx = admin_user_context(&state, &current_user).await;
