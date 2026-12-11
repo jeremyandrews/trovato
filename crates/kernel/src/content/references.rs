@@ -9,12 +9,12 @@
 //! - The rows of an item's row values carry the row's stage (the Live
 //!   stage's id for a Live item); the rows of an open stage revision carry
 //!   that stage, so a reference added in a stage counts before publish and a
-//!   Live edit never drops it. A publish moves them to Live ([`drop_stage`]
-//!   after the Live row takes the revision's values, [`move_rows`] for an
+//!   Live edit never drops it. A publish moves them to Live (`drop_stage`
+//!   after the Live row takes the revision's values, `move_rows` for an
 //!   item made in the stage); a discard deletes them.
 //! - `source_live_published` is true on the Live rows of a source that is
 //!   Live and published, and is kept so when its status or stage changes
-//!   ([`sync_published`], [`move_rows`]).
+//!   (`sync_published`, `move_rows`).
 //! - No row names its own source, nor an id that is not an item of the
 //!   source's blog; `tenant_id` is the source's blog.
 //!

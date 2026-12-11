@@ -37,8 +37,8 @@
 //! A write rewrites them when they change, and a status change of the row
 //! sets `source_live_published` on its Live rows. A discard deletes the
 //! stage's rows. A publish's moves are the publish's own
-//! ([`crate::content::references::move_rows`] and
-//! [`crate::content::references::drop_stage`]), as for unique claims.
+//! (`references::move_rows` and
+//! `references::drop_stage`), as for unique claims.
 
 use std::collections::BTreeSet;
 
