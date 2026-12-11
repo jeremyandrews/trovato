@@ -10070,10 +10070,10 @@ async fn registered_routes(app: &TestApp) -> (std::collections::BTreeSet<Route>,
         let mut paths = Vec::new();
         match arg.as_str() {
             "admin_nav::PREFERENCES" => {
-                paths.push(trovato_kernel::routes::admin_nav::PREFERENCES.to_string())
+                paths.push(trovato_kernel::routes::admin_nav::PREFERENCES.to_string());
             }
             "admin_nav::SEARCH" => {
-                paths.push(trovato_kernel::routes::admin_nav::SEARCH.to_string())
+                paths.push(trovato_kernel::routes::admin_nav::SEARCH.to_string());
             }
             "&g.group.landing_href()" => {
                 for group in trovato_kernel::routes::admin_nav::GROUPS {

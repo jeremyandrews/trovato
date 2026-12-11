@@ -1567,20 +1567,29 @@ change the navigation every other test reads.
 
 **Route coverage.** `tenant_isolation_test`'s
 `every_route_has_an_isolation_row_or_is_network_wide` lists every route the
-test app registers and fails, naming each, for any route no row in the file
-reaches and that is not on its commented network wide list (the probes, the
-domain check endpoint, the installer, metrics, the cron trigger and the mail
-webhook). The kernel's routes are read from every `.route(` call in its
-source (a string, a module constant or a `format!` of constants); a `.route(`
-whose path the scan cannot read fails the test until it is listed with where
-its routes come from instead: the API routes from `kernel_api()`, the
-account routes from their table, the admin shell from `admin_nav`, plugin
-routes from the loaded plugins' `api` menu entries and owned vocabularies,
-gather routes and feeds from the gather rows. It found 280 of 344 routes with
-no row. Each now has one in `ROUTE_ROWS`: a read asked by the network
+test app could register, as a method and a path, and fails, naming each,
+for any route no row in the file reaches with that method and that is not
+on its commented network wide list (the probes, the domain check endpoint,
+the installer, metrics, the cron trigger and the mail webhook). The
+kernel's routes are read from every `.route(` call in its source (the path a
+string, a module constant or a `format!` of constants, the methods those
+its method router chains) and from the account tables; a `.route(` whose
+path the scan cannot read fails the test until it is listed with where its
+routes come from instead: the API routes from `kernel_api()`, the admin
+shell from `admin_nav`, plugin routes from the `api` menu entries and owned
+vocabularies of every plugin `ci-build-plugins.sh` builds, each loaded on a
+runtime of its own whether this app enables it or not, gather routes and
+feeds (with their arguments) from the gathers. It found 280 of 344 paths
+with no row, then, keyed by method, 130 more routes (the form handlers
+behind pages that had a `GET` row, and the routes of plugins the app does
+not enable). Each now has one in `ROUTE_ROWS`: a read asked by the network
 administrator on blog A with blog B's ids in the path, a write by A's own
-owner (refused for every network page and action). None leaked; none was
-changed. On the way, two things blog hosts did differently from a single
+owner, as its form posts it with the session's token (refused for every
+network page and action). The kernel forms that act on B's comment or
+category by id are also posted by the network administrator with the form
+A renders for its own (token and build id), so only the blog filter stands
+between the handler and B: each answers `404`, B is unchanged, and the
+same form approves A's own comment. None leaked; none was changed. On the way, two things blog hosts did differently from a single
 site were fixed: a blog's pages showed the network's site name and slogan,
 never the blog's own (`SiteConfig::all_shown_here`, still one statement),
 and an item type lookup on a blog's host ran two statements where a single
