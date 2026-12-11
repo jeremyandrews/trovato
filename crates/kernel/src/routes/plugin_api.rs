@@ -1631,7 +1631,13 @@ fn apply_plugin_headers(
     static WARNED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+    // Every `cache-control` the plugin named, whatever the case of the name,
+    // reaches the cache layer as its own line, sorted by name then value so
+    // the order never depends on the map's: the cache layer merges them
+    // (`edge_cache::merge_plugin_cache_control`, B400h).
+    let mut cache_control: Vec<(&str, &str)> = Vec::new();
     for (name, value) in headers {
+        let original = name.as_str();
         let name = name.to_ascii_lowercase();
         let Some(&allowed) = PLUGIN_RESPONSE_HEADERS.iter().find(|h| **h == name) else {
             let name: String = name.chars().take(MAX_NAME).collect();
@@ -1648,6 +1654,9 @@ fn apply_plugin_headers(
             continue;
         }
         match HeaderValue::from_str(value) {
+            Ok(_) if allowed == "cache-control" && !value.chars().any(char::is_control) => {
+                cache_control.push((original, value));
+            }
             Ok(header_value) if !value.chars().any(char::is_control) => {
                 response
                     .headers_mut()
@@ -1658,6 +1667,14 @@ fn apply_plugin_headers(
                 header = %name,
                 "dropping a response header whose value holds a control character"
             ),
+        }
+    }
+    cache_control.sort_unstable();
+    for (_, value) in cache_control {
+        if let Ok(header_value) = HeaderValue::from_str(value) {
+            response
+                .headers_mut()
+                .append(header::CACHE_CONTROL, header_value);
         }
     }
 }

@@ -403,7 +403,10 @@ fn a_plugin_contradicting_cache_control_is_tightened() {
     common::run_test(async {
         let (cache_control, vary) = plugin_cache_headers("GET", &["public, private"], None).await;
         assert_eq!(cache_control, ["private"]);
-        assert!(vary.is_empty(), "a private response needs no Vary: {vary:?}");
+        assert!(
+            vary.is_empty(),
+            "a private response needs no Vary: {vary:?}"
+        );
         let (cache_control, _) =
             plugin_cache_headers("GET", &["public, no-store, s-maxage=600"], None).await;
         assert_eq!(cache_control, ["no-store"]);
