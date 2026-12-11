@@ -136,6 +136,24 @@ impl Snapshot {
         }
     }
 
+    /// The blogs whose stored rows make `plugin` run under its policy, by id.
+    fn blogs_running(&self, plugin: &str) -> Vec<Uuid> {
+        if matches!(
+            self.policy(plugin),
+            BlogPolicy::Required | BlogPolicy::NetworkOnly
+        ) {
+            return Vec::new();
+        }
+        let mut blogs: Vec<Uuid> = self
+            .enabled
+            .keys()
+            .copied()
+            .filter(|blog| self.active_on(*blog, plugin))
+            .collect();
+        blogs.sort();
+        blogs
+    }
+
     fn insert(&mut self, blog: Uuid, plugin: String, by_operator: bool) {
         self.enabled
             .entry(blog)
@@ -291,6 +309,17 @@ pub fn here() -> Option<Here> {
 /// `plugin`'s policy as held in memory.
 pub fn policy_of(plugin: &str) -> BlogPolicy {
     snapshot().policy(plugin)
+}
+
+/// The blogs `plugin` runs on because of a per blog row, by id, as held in
+/// memory: for a [`BlogPolicy::BlogChoice`] plugin the blogs that enabled it
+/// (or the operator enabled it on), for a [`BlogPolicy::OperatorAssigned`]
+/// one the blogs the operator enabled it on. Empty for a
+/// [`BlogPolicy::Required`] plugin, which runs on every blog without a row,
+/// and for a [`BlogPolicy::NetworkOnly`] one, which runs on none. What the
+/// network admin's plugin screen lists.
+pub fn blogs_running(plugin: &str) -> Vec<Uuid> {
+    snapshot().blogs_running(plugin)
 }
 
 /// One catalogue plugin as a blog's own roles see it.
@@ -552,6 +581,32 @@ mod tests {
             snapshot.insert(*blog, (*plugin).to_string(), true);
         }
         snapshot
+    }
+
+    #[test]
+    fn the_blogs_a_plugin_runs_on_follow_its_policy_and_who_enabled_it() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut snapshot = snapshot_with(
+            &[
+                ("chosen", BlogPolicy::BlogChoice),
+                ("assigned", BlogPolicy::OperatorAssigned),
+                ("only", BlogPolicy::NetworkOnly),
+            ],
+            &[(a, "chosen"), (a, "assigned"), (a, "only"), (a, "fixed")],
+        );
+        // A row the blog stored counts for its choice, never for an operator
+        // assigned plugin.
+        snapshot.insert(b, "chosen".to_string(), false);
+        snapshot.insert(b, "assigned".to_string(), false);
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(snapshot.blogs_running("chosen"), both);
+        assert_eq!(snapshot.blogs_running("assigned"), vec![a]);
+        assert!(snapshot.blogs_running("only").is_empty());
+        assert!(
+            snapshot.blogs_running("fixed").is_empty(),
+            "required runs everywhere, with or without a row"
+        );
     }
 
     #[test]

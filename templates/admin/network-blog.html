@@ -1,0 +1,136 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+{#- One blog of the network (routes::admin_network): its state, domains,
+    members and the plugins it may be given. Every row button belongs to the
+    one actions form (actions_form_id) and posts to its own address. Context:
+    blog_name, machine_name, enabled, domains, members, plugins, blog_path,
+    domain_form, member_form, actions_form, actions_form_id. -#}
+
+{% block page_title %}{{ blog_name }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Machine name: {machine_name}. Every change here applies at once, with no restart.", machine_name=machine_name) }}</p>{% endblock page_intro %}
+
+{% block content %}
+<p><a href="/admin/network/blogs">{{ t(s="Back to blogs") }}</a></p>
+{{ actions_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+
+<section class="admin-card" aria-labelledby="blog-state-heading">
+    <h2 id="blog-state-heading">{{ t(s="State") }}</h2>
+    {% if enabled %}
+    <p>{{ t(s="The blog is enabled: it answers everyone.") }}</p>
+    <p><button type="submit" form="{{ actions_form_id }}" formaction="{{ blog_path }}/status" name="enabled" value="0" class="button button--danger">{{ t(s="Disable this blog") }}</button></p>
+    {% else %}
+    <p>{{ t(s="The blog is disabled: it answers only its own members, and everyone else gets a not available page.") }}</p>
+    <p><button type="submit" form="{{ actions_form_id }}" formaction="{{ blog_path }}/status" name="enabled" value="1" class="button">{{ t(s="Enable this blog") }}</button></p>
+    {% endif %}
+</section>
+
+<section class="admin-card" aria-labelledby="blog-domains-heading">
+    <h2 id="blog-domains-heading">{{ t(s="Domains") }}</h2>
+    {% if domains %}
+    <div class="table-scroll" role="region" aria-labelledby="domains-caption" tabindex="0">
+        <table class="table">
+            <caption id="domains-caption">{{ t(s="The domains this blog answers on") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Domain") }}</th>
+                    <th scope="col">{{ t(s="Primary") }}</th>
+                    <th scope="col">{{ t(s="Operations") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for domain in domains %}
+                {% set key = "domain-" ~ loop.index %}
+                <tr>
+                    <th scope="row"><code id="row-{{ key }}">{{ domain.hostname }}</code></th>
+                    <td>{% if domain.is_primary %}{{ t(s="Primary domain") }}{% else %}{{ t(s="No") }}{% endif %}</td>
+                    <td class="operations">
+                        {% if not domain.is_primary %}
+                        {{ list::row_button(form=actions_form_id, formaction=blog_path ~ "/domains/primary", name="hostname", value=domain.hostname, text=t(s="Make primary", ctx="row action"), id="act-primary-" ~ key, row_id="row-" ~ key) }}
+                        {{ list::row_button(form=actions_form_id, formaction=blog_path ~ "/domains/remove", name="hostname", value=domain.hostname, text=t(s="Remove domain", ctx="row action"), id="act-remove-" ~ key, row_id="row-" ~ key, btn_class="link-button link-button--danger") }}
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    {{ list::empty(message=t(s="This blog has no domains, so no host serves it.")) }}
+    {% endif %}
+    <h3>{{ t(s="Add a domain") }}</h3>
+    {{ domain_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</section>
+
+<section class="admin-card" aria-labelledby="blog-members-heading">
+    <h2 id="blog-members-heading">{{ t(s="Members") }}</h2>
+    {% if members %}
+    <div class="table-scroll" role="region" aria-labelledby="members-caption" tabindex="0">
+        <table class="table">
+            <caption id="members-caption">{{ t(s="Members of this blog and their roles on it") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Username") }}</th>
+                    <th scope="col">{{ t(s="Email address") }}</th>
+                    <th scope="col">{{ t(s="Roles") }}</th>
+                    <th scope="col">{{ t(s="Operations") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for member in members %}
+                <tr>
+                    <th scope="row"><span id="row-{{ member.user_id }}">{{ member.name }}</span></th>
+                    <td>{{ member.mail }}</td>
+                    <td>{% if member.roles %}{{ member.roles | join(sep=", ") }}{% else %}{{ t(s="None") }}{% endif %}</td>
+                    <td class="operations">
+                        {{ list::row_button(form=actions_form_id, formaction=blog_path ~ "/members/remove", name="user_id", value=member.user_id, text=t(s="Remove member", ctx="row action"), id="act-remove-" ~ member.user_id, row_id="row-" ~ member.user_id, btn_class="link-button link-button--danger") }}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    {{ list::empty(message=t(s="This blog has no members.")) }}
+    {% endif %}
+    <h3>{{ t(s="Add a member") }}</h3>
+    {{ member_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</section>
+
+<section class="admin-card" aria-labelledby="blog-plugins-heading">
+    <h2 id="blog-plugins-heading">{{ t(s="Plugins") }}</h2>
+    <p>{{ t(s="The catalogue plugins a blog runs only when assigned: those whose policy is each blog chooses or assigned by the network. Required plugins run on every blog.") }}</p>
+    {% if plugins %}
+    <div class="table-scroll" role="region" aria-labelledby="plugins-caption" tabindex="0">
+        <table class="table">
+            <caption id="plugins-caption">{{ t(s="Plugins this blog may be given") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Plugin") }}</th>
+                    <th scope="col">{{ t(s="Policy") }}</th>
+                    <th scope="col">{{ t(s="Runs on this blog") }}</th>
+                    <th scope="col">{{ t(s="Operations") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for plugin in plugins %}
+                <tr>
+                    <th scope="row"><code id="row-plugin-{{ plugin.name }}">{{ plugin.name }}</code></th>
+                    <td>{{ t(s=plugin.policy) }}</td>
+                    <td>{% if plugin.runs %}{{ t(s="Yes") }}{% else %}{{ t(s="No") }}{% endif %}</td>
+                    <td class="operations">
+                        {% if plugin.runs %}
+                        {{ list::row_button(form=actions_form_id, formaction=blog_path ~ "/plugins/unassign", name="plugin", value=plugin.name, text=t(s="Unassign", ctx="row action"), id="act-unassign-" ~ plugin.name, row_id="row-plugin-" ~ plugin.name) }}
+                        {% else %}
+                        {{ list::row_button(form=actions_form_id, formaction=blog_path ~ "/plugins/assign", name="plugin", value=plugin.name, text=t(s="Assign", ctx="row action"), id="act-assign-" ~ plugin.name, row_id="row-plugin-" ~ plugin.name) }}
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    {{ list::empty(message=t(s="No catalogue plugin is assigned per blog."), add_url="/admin/network/plugins", add_label=t(s="Plugins per blog")) }}
+    {% endif %}
+</section>
+{% endblock content %}

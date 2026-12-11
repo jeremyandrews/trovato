@@ -52,6 +52,14 @@ pub struct BlogItemType {
     pub item_type: ItemType,
 }
 
+/// A type a blog's host sees, with whether the blog owns it.
+#[derive(sqlx::FromRow)]
+struct VisibleItemType {
+    own: bool,
+    #[sqlx(flatten)]
+    item_type: ItemType,
+}
+
 /// Input for creating a new content type.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateItemType {
@@ -85,14 +93,26 @@ impl ItemType {
         pool: &PgPool,
         type_name: &str,
     ) -> Result<Option<(Option<Uuid>, Self)>> {
-        if let Some(blog) = crate::tenant_scope::blog_host_tenant()
-            && let Some(own) = Self::find_own(pool, blog, type_name).await?
-        {
-            return Ok(Some((Some(blog), own)));
-        }
-        Ok(Self::find_network(pool, type_name)
-            .await?
-            .map(|row| (None, row)))
+        let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+            return Ok(Self::find_network(pool, type_name)
+                .await?
+                .map(|row| (None, row)));
+        };
+        // One statement on a blog's host as on a single site (hosted tenancy
+        // part 11): the blog's own type first, else the network's.
+        let sql = format!(
+            "SELECT * FROM (\
+             SELECT TRUE AS own, {BLOG_COLS} FROM blog_item_type WHERE tenant_id = $1 AND type = $2 \
+             UNION ALL SELECT FALSE AS own, {NETWORK_COLS} FROM item_type WHERE type = $2\
+             ) visible ORDER BY own DESC LIMIT 1"
+        );
+        let row = sqlx::query_as::<_, VisibleItemType>(AssertSqlSafe(sql))
+            .bind(blog)
+            .bind(type_name)
+            .fetch_optional(pool)
+            .await
+            .context("failed to fetch item type")?;
+        Ok(row.map(|row| (row.own.then_some(blog), row.item_type)))
     }
 
     /// The network type with this machine name, whatever the request's blog.

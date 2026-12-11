@@ -1,0 +1,50 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+{#- The network's blogs (routes::admin_network), on a hosted network's own
+    host only. Context: blogs (name, machine_name, enabled, primary_domain,
+    members), create_form. -#}
+
+{% block page_title %}{{ t(s="Blogs") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Every blog of this network. A blog is served at its domains as soon as it is created, with no restart.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<p><a href="/admin/network/plugins">{{ t(s="Plugins per blog") }}</a></p>
+{% if blogs %}
+<div class="table-scroll" role="region" aria-labelledby="blogs-caption" tabindex="0">
+    <table class="table">
+        <caption id="blogs-caption">{{ t(s="Blogs, by machine name") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Name") }}</th>
+                <th scope="col">{{ t(s="Machine name") }}</th>
+                <th scope="col">{{ t(s="Status") }}</th>
+                <th scope="col">{{ t(s="Primary domain") }}</th>
+                <th scope="col">{{ t(s="Members") }}</th>
+                <th scope="col">{{ t(s="Operations") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for blog in blogs %}
+            <tr>
+                <th scope="row"><span id="row-{{ blog.machine_name }}">{{ blog.name }}</span></th>
+                <td><code>{{ blog.machine_name }}</code></td>
+                <td>{% if blog.enabled %}{{ list::status(label=t(s="Enabled"), kind="done") }}{% else %}{{ list::status(label=t(s="Disabled"), kind="attention") }}{% endif %}</td>
+                <td>{% if blog.primary_domain %}<code>{{ blog.primary_domain }}</code>{% else %}{{ t(s="None") }}{% endif %}</td>
+                <td>{{ blog.members }}</td>
+                <td class="operations">
+                    {{ list::row_action(href="/admin/network/blogs/" ~ blog.machine_name, text=t(s="Manage", ctx="row action"), id="act-manage-" ~ blog.machine_name, row_id="row-" ~ blog.machine_name) }}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% else %}
+{{ list::empty(message=t(s="The network has no blogs yet.")) }}
+{% endif %}
+
+<section class="admin-card" aria-labelledby="create-blog-heading">
+    <h2 id="create-blog-heading">{{ t(s="Create a blog") }}</h2>
+    {{ create_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</section>
+{% endblock content %}
