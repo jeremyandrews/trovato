@@ -1,6 +1,7 @@
 import Trovato.Access
 import Trovato.Json
 import Trovato.Schema
+import Trovato.EdgeCacheJson
 
 /-!
 # `trovato_spec`: the model as an oracle
@@ -12,6 +13,10 @@ about. Every line is answered: one that does not parse (a blank line included)
 with `{"error": "..."}`, so the differential test reports it instead of
 hanging. Each answer is flushed
 at once, so a caller may write a case and read its answer in turn.
+
+`trovato_spec --edge-cache` reads one edge cache `Input` per line instead
+and writes the `Output` of `Trovato.EdgeCache.layer`
+(`Trovato.EdgeCacheJson`, B400h).
 
 `trovato_spec --schema` prints `Trovato.Schema.schema` instead.
 
@@ -30,14 +35,14 @@ def answer (echo : Bool) (line : String) : String :=
   | .ok facts => (if echo then toJson facts else toJson (Trovato.Access.decide_item_access facts)).compress
   | .error e => (Json.mkObj [("error", Json.str e)]).compress
 
-partial def loop (echo : Bool) (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
+partial def loop (answer : String → String) (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
   let line ← stdin.getLine
   if line.isEmpty then return
   -- Every line gets an answer, a blank one too (an error), so a caller
   -- that writes a line and waits for its answer never waits forever.
-  stdout.putStrLn (answer echo line.trimAsciiEnd.toString)
+  stdout.putStrLn (answer line.trimAsciiEnd.toString)
   stdout.flush
-  loop echo stdin stdout
+  loop answer stdin stdout
 
 def main (args : List String) : IO UInt32 := do
   match args with
@@ -45,8 +50,11 @@ def main (args : List String) : IO UInt32 := do
     for l in Trovato.Schema.schema do IO.println l
     return 0
   | [] | ["--echo"] =>
-    loop (args == ["--echo"]) (← IO.getStdin) (← IO.getStdout)
+    loop (answer (args == ["--echo"])) (← IO.getStdin) (← IO.getStdout)
+    return 0
+  | ["--edge-cache"] =>
+    loop Trovato.EdgeCacheJson.answer (← IO.getStdin) (← IO.getStdout)
     return 0
   | _ =>
-    IO.eprintln "usage: trovato_spec [--schema | --echo]  (facts on stdin, one JSON object a line)"
+    IO.eprintln "usage: trovato_spec [--schema | --echo | --edge-cache]  (facts on stdin, one JSON object a line)"
     return 2

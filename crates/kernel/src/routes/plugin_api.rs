@@ -1616,7 +1616,12 @@ fn is_safe_location(location: &str, allow_http: bool) -> bool {
 /// Set the headers a plugin asked for that are on [`PLUGIN_RESPONSE_HEADERS`]
 /// and hold no control character. A themed page is not a download, so it
 /// takes no `content-disposition`.
-fn apply_plugin_headers(
+///
+/// Every `cache-control` the plugin named is appended as its own line,
+/// sorted by name then value, for the cache layer to merge
+/// (`crate::middleware::edge_cache::merge_plugin_cache_control`, B400h).
+/// Public for the edge cache differential test.
+pub fn apply_plugin_headers(
     plugin: &str,
     headers: &HashMap<String, String>,
     themed: bool,
