@@ -1386,7 +1386,16 @@ every kind is an item.
    changed label; an import dropping a field with values stops.
    Depends on: 2.
 
-4. **Unique fields (BG11e).**
+4. **Unique fields (BG11e).** Split in two:
+   **4a (BG11p4, done):** `item_unique` and the `unique` setting, claims
+   written by `content::item_write::apply_row_effects` in every item write's
+   transaction (`ItemService`, `trovato import`, config import of items,
+   `trovato generate`, stage publish and discard), stage claims, the `unique`
+   error code; `unique` turned on only for a field with no values yet, and
+   claims deleted when it is turned off. **4b (BG11p4b):** the batched backfill
+   when `unique` is turned on for a field with values, "unique: being checked",
+   the duplicate list on the field page and the `unique` checkbox in the field
+   UI. The text below is the part as first planned.
    Scope: `item_unique` as specified; claims written and released in the item
    write transaction; `unique` in the field UI and config; turning it on queues
    the batched backfill with a duplicate report; stage claims and release on

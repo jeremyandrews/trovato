@@ -1,0 +1,66 @@
+2026-12-10T13:00:26Z redis: deleted 2 non-session keys
+2026-12-10T13:00:28Z server started pid 134704 against trovato_10m
+2026-12-10T13:00:28Z smoke / -> 200
+2026-12-10T13:00:28Z smoke /blog/feed.xml -> 200
+2026-12-10T13:00:29Z smoke /blog/tag/topic-1 -> 200
+2026-12-10T13:00:36Z smoke /search?q=river -> 200
+2026-12-10T13:00:56Z BEGIN warm-anonymous: scripts/bench.sh --pages front item feed category --runs 3 --requests 2000 --label 10m --out benchmarks/results/B5-73280b2c/10m/warm-anonymous.json
+2026-12-10T13:09:31Z END warm-anonymous rc=0; over the part: host_busy=9.6 kw1_busy=7.3 neighbor_load=2.3
+2026-12-10T13:09:51Z BEGIN warm-admin: scripts/bench.sh --pages admin --login gen_admin:bench-password-1 --runs 3 --requests 2000 --label 10m --out benchmarks/results/B5-73280b2c/10m/warm-admin.json
+2026-12-10T15:01:06Z step runner swapped (measure6.sh: reruns skip pages over 1 s median); warm-admin bench (pid 135011) keeps running
+2026-12-10T18:49:48Z waited for pid 135011
+2026-12-10T18:50:08Z BEGIN cold-anonymous: scripts/bench.sh --cold --pages item front category --runs 3 --label 10m --out benchmarks/results/B5-73280b2c/10m/cold-anonymous.json
+2026-12-10T19:58:12Z END cold-anonymous rc=0; over the part: host_busy=10.8 kw1_busy=0.6 neighbor_load=10.2
+2026-12-10T19:58:32Z BEGIN cold-admin: scripts/bench.sh --cold --pages admin --login gen_admin:bench-password-1 --runs 3 --label 10m --out benchmarks/results/B5-73280b2c/10m/cold-admin.json
+2026-12-10T21:48:15Z END cold-admin rc=0; over the part: host_busy=14.5 kw1_busy=2.8 neighbor_load=11.7
+2026-12-10T21:48:35Z BEGIN search: scripts/bench.sh --pages search --runs 3 --requests 50 --label 10m --out benchmarks/results/B5-73280b2c/10m/search.json
+2026-12-10T22:24:32Z END search rc=1; over the part: host_busy=16.4 kw1_busy=7.8 neighbor_load=8.6
+2026-12-10T22:24:32Z rerun: warm-anonymous noisy pages: category feed front item; rerun with --requests 4000
+2026-12-10T22:24:52Z BEGIN warm-anonymous-rerun-4000: scripts/bench.sh --pages category feed front item --runs 3 --requests 4000 --label 10m rerun requests 4000 --out benchmarks/results/B5-73280b2c/10m/warm-anonymous-rerun-4000.json
+2026-12-10T23:11:54Z END warm-anonymous-rerun-4000 rc=0; over the part: host_busy=16.3 kw1_busy=7.3 neighbor_load=9.0
+2026-12-10T23:11:54Z rerun: warm-admin admin skipped, median over 1 s
+2026-12-10T23:11:54Z rerun: warm-admin steady, none needed
+2026-12-10T23:11:54Z rerun: cold-anonymous noisy pages: category front item; rerun with --requests 400
+2026-12-10T23:12:14Z BEGIN cold-anonymous-rerun-400: scripts/bench.sh --cold --pages category front item --runs 1 --requests 400 --label 10m rerun requests 400 --out benchmarks/results/B5-73280b2c/10m/cold-anonymous-rerun-400.json
+2026-12-10T23:58:30Z END cold-anonymous-rerun-400 rc=0; over the part: host_busy=9.2 kw1_busy=0.7 neighbor_load=8.5
+2026-12-10T23:58:30Z rerun: cold-admin steady, none needed
+2026-12-10T23:58:50Z BEGIN goose-anonymous-8-run1: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-8-run1.md --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-8-run1.json
+2026-12-11T00:01:08Z END goose-anonymous-8-run1 rc=0; over the part: host_busy=18.6 kw1_busy=7.4 neighbor_load=11.2
+2026-12-11T00:01:28Z BEGIN goose-anonymous-8-run2: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-8-run2.md --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-8-run2.json
+2026-12-11T00:03:45Z END goose-anonymous-8-run2 rc=0; over the part: host_busy=18.7 kw1_busy=7.5 neighbor_load=11.2
+2026-12-11T00:04:05Z BEGIN goose-anonymous-8-run3: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-8-run3.md --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-8-run3.json
+2026-12-11T00:06:23Z END goose-anonymous-8-run3 rc=0; over the part: host_busy=19.1 kw1_busy=7.0 neighbor_load=12.1
+2026-12-11T00:06:43Z BEGIN goose-anonymous-32-run1: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 32 --increase-rate 32 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run1.md --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run1.json
+2026-12-11T00:09:01Z END goose-anonymous-32-run1 rc=0; over the part: host_busy=16.9 kw1_busy=7.6 neighbor_load=9.3
+2026-12-11T00:09:21Z BEGIN goose-anonymous-32-run2: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 32 --increase-rate 32 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run2.md --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run2.json
+2026-12-11T00:11:39Z END goose-anonymous-32-run2 rc=0; over the part: host_busy=17.5 kw1_busy=7.6 neighbor_load=9.9
+2026-12-11T00:11:59Z BEGIN goose-anonymous-32-run3: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 32 --increase-rate 32 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run3.md --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run3.json
+2026-12-11T00:14:18Z END goose-anonymous-32-run3 rc=0; over the part: host_busy=16.6 kw1_busy=6.7 neighbor_load=9.9
+2026-12-11T00:14:38Z BEGIN goose-anonymous-100-run1: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 100 --increase-rate 100 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-100-run1.md --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-100-run1.json
+2026-12-11T00:17:06Z END goose-anonymous-100-run1 rc=0; over the part: host_busy=17.3 kw1_busy=7.5 neighbor_load=9.8
+2026-12-11T00:17:26Z BEGIN goose-anonymous-100-run2: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 100 --increase-rate 100 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-100-run2.md --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-100-run2.json
+2026-12-11T00:19:52Z END goose-anonymous-100-run2 rc=0; over the part: host_busy=16.2 kw1_busy=7.0 neighbor_load=9.2
+2026-12-11T00:20:12Z BEGIN goose-anonymous-100-run3: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 100 --increase-rate 100 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-100-run3.md --report-file benchmarks/results/B5-73280b2c/10m/goose-anonymous-100-run3.json
+2026-12-11T00:22:35Z END goose-anonymous-100-run3 rc=0; over the part: host_busy=16.7 kw1_busy=7.6 neighbor_load=9.1
+2026-12-11T00:22:55Z BEGIN goose-editor-8-run1: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios editor --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-run1.md --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-run1.json
+2026-12-11T00:24:12Z END goose-editor-8-run1 rc=1; over the part: host_busy=16.3 kw1_busy=7.5 neighbor_load=8.8
+2026-12-11T00:24:32Z BEGIN goose-editor-8-run2: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios editor --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-run2.md --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-run2.json
+2026-12-11T00:25:50Z END goose-editor-8-run2 rc=1; over the part: host_busy=15.2 kw1_busy=6.4 neighbor_load=8.8
+2026-12-11T00:26:10Z BEGIN goose-editor-8-run3: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios editor --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-run3.md --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-run3.json
+2026-12-11T00:27:27Z END goose-editor-8-run3 rc=1; over the part: host_busy=16.4 kw1_busy=7.5 neighbor_load=8.9
+2026-12-11T00:27:35Z server stopped
+2026-12-11T00:27:36Z DONE steps: wait:135011 cold-anonymous cold-admin search rerun goose-anonymous goose-editor stop
+2026-12-11T00:29:03Z redis: deleted 2 non-session keys
+2026-12-11T00:29:08Z server started pid 178416 against trovato_10m
+2026-12-11T00:29:09Z smoke / -> 200
+2026-12-11T00:29:09Z smoke /blog/feed.xml -> 200
+2026-12-11T00:29:09Z smoke /blog/tag/topic-1 -> 200
+2026-12-11T00:29:28Z smoke /search?q=river -> 200
+2026-12-11T00:29:48Z BEGIN goose-editor-8-timeout300-run1: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios editor --users 8 --increase-rate 8 --run-time 120s --timeout 300 --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-timeout300-run1.md --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-timeout300-run1.json
+2026-12-11T00:32:28Z END goose-editor-8-timeout300-run1 rc=0; over the part: host_busy=15.0 kw1_busy=6.9 neighbor_load=8.1
+2026-12-11T00:32:48Z BEGIN goose-editor-8-timeout300-run2: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios editor --users 8 --increase-rate 8 --run-time 120s --timeout 300 --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-timeout300-run2.md --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-timeout300-run2.json
+2026-12-11T00:35:09Z END goose-editor-8-timeout300-run2 rc=0; over the part: host_busy=12.8 kw1_busy=7.3 neighbor_load=5.5
+2026-12-11T00:35:29Z BEGIN goose-editor-8-timeout300-run3: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios editor --users 8 --increase-rate 8 --run-time 120s --timeout 300 --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-timeout300-run3.md --report-file benchmarks/results/B5-73280b2c/10m/goose-editor-8-timeout300-run3.json
+2026-12-11T00:37:52Z END goose-editor-8-timeout300-run3 rc=0; over the part: host_busy=12.6 kw1_busy=6.8 neighbor_load=5.8
+2026-12-11T00:37:58Z server stopped
+2026-12-11T00:37:58Z DONE steps: start goose-editor-timeout300 stop

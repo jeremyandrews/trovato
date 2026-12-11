@@ -1,0 +1,97 @@
+{
+  "label": "10k rerun requests 4000",
+  "requests": 4000,
+  "concurrency": 8,
+  "cold": false,
+  "signed_in": false,
+  "pages": {
+    "category": {
+      "path": "/blog/tag/topic-1",
+      "median_ms": 41.740390000000005,
+      "p99_ms": 162.496376,
+      "runs": [
+        {
+          "median_ms": 39.206968,
+          "p99_ms": 146.687531,
+          "errors": 0
+        },
+        {
+          "median_ms": 41.740390000000005,
+          "p99_ms": 162.496376,
+          "errors": 0
+        },
+        {
+          "median_ms": 42.859625,
+          "p99_ms": 186.914838,
+          "errors": 0
+        }
+      ]
+    },
+    "feed": {
+      "path": "/blog/feed.xml",
+      "median_ms": 107.942283,
+      "p99_ms": 323.009954,
+      "runs": [
+        {
+          "median_ms": 107.148231,
+          "p99_ms": 338.643258,
+          "errors": 0
+        },
+        {
+          "median_ms": 107.942283,
+          "p99_ms": 304.104918,
+          "errors": 0
+        },
+        {
+          "median_ms": 116.082088,
+          "p99_ms": 323.009954,
+          "errors": 0
+        }
+      ]
+    },
+    "front": {
+      "path": "/",
+      "median_ms": 93.999327,
+      "p99_ms": 286.11438300000003,
+      "runs": [
+        {
+          "median_ms": 99.316063,
+          "p99_ms": 286.11438300000003,
+          "errors": 0
+        },
+        {
+          "median_ms": 90.113551,
+          "p99_ms": 336.978326,
+          "errors": 0
+        },
+        {
+          "median_ms": 93.999327,
+          "p99_ms": 265.88302400000003,
+          "errors": 0
+        }
+      ]
+    },
+    "item": {
+      "path": "/item/a591c6c4-50e5-480f-1005-e982d8a76703",
+      "median_ms": 25.562713000000002,
+      "p99_ms": 100.678535,
+      "runs": [
+        {
+          "median_ms": 26.486029000000002,
+          "p99_ms": 102.878833,
+          "errors": 0
+        },
+        {
+          "median_ms": 23.455151,
+          "p99_ms": 100.371078,
+          "errors": 0
+        },
+        {
+          "median_ms": 25.562713000000002,
+          "p99_ms": 100.678535,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

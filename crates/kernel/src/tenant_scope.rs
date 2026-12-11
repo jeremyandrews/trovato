@@ -157,7 +157,9 @@ pub const PER_BLOG_TABLES: &[&str] = &[
 /// group tables (hosted tenancy part 7): a group type (`NULL` for the
 /// network's) and a relationship name their blog, and the counts and
 /// individual roles hang off a blog's group; a plugin reaches groups through
-/// the `group-api` host interface, which answers per blog.
+/// the `group-api` host interface, which answers per blog. The unique field
+/// claims (`item_unique`, BG11p4) are keyed by their blog and written only by
+/// the kernel's item writes.
 pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "plugin_queue",
     "config_revision",
@@ -173,6 +175,7 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "group_membership_role",
     "blog_item_type",
     "blog_text_format",
+    "item_unique",
 ];
 
 /// Plugin owned tables that hold one blog's content and name it in

@@ -55,6 +55,7 @@ rand = { workspace = true }
 regex = { workspace = true }
 sqlparser = { workspace = true }
 sha2 = { workspace = true }
+unicode-normalization = { workspace = true }
 hostname = { workspace = true }
 async-trait = { workspace = true }
 urlencoding = { workspace = true }

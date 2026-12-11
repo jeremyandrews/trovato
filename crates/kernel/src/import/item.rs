@@ -16,6 +16,7 @@ use super::{
     require_order, require_user,
 };
 use crate::content::file_refs::{self, FileReferences};
+use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
 use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -371,6 +372,24 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     .context("failed to update the item")?;
 
     file_refs::sync_item_file_references(&mut run.tx, r.id, &refs).await?;
+    // The row's side effects (its unique claims): a value another item
+    // holds refuses the record, and the import rolls back. A type change
+    // releases what the old type's fields claimed.
+    apply_row_effects(
+        &mut run.tx,
+        stored.as_ref().map(|s| ItemRow {
+            id: s.id,
+            item_type: &s.item_type,
+            fields: &s.fields,
+        }),
+        Some(ItemRow {
+            id: r.id,
+            item_type: &r.item_type,
+            fields: &fields,
+        }),
+        WriteStage::Row,
+    )
+    .await?;
 
     Ok(if stored.is_none() {
         Outcome::Created
@@ -385,6 +404,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
 /// set to it, its base the item's current revision on the stage's first
 /// change. The item row and its file references are Live's and stay as they
 /// are. Unchanged when the stage's pending revision already says the same.
+/// The revision's unique values are claimed for the stage.
 async fn import_pending_revision(
     run: &mut Run<'_>,
     r: &ItemRecord,
@@ -447,6 +467,21 @@ async fn import_pending_revision(
         stored.current_revision_id,
         revision_author,
         r.changed,
+    )
+    .await?;
+    apply_row_effects(
+        &mut run.tx,
+        Some(ItemRow {
+            id: stored.id,
+            item_type: &stored.item_type,
+            fields: &current.2,
+        }),
+        Some(ItemRow {
+            id: stored.id,
+            item_type: &stored.item_type,
+            fields,
+        }),
+        WriteStage::Pending(stage),
     )
     .await?;
     Ok(Outcome::Updated)

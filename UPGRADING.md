@@ -370,6 +370,23 @@ nothing. No site has a vote kind until one is imported, so nothing changes for
 anyone who does nothing. A plugin may now export `tap_vote`. See
 [docs/votes.md](docs/votes.md).
 
+### Unique fields: a new table and a trigger, nothing to do
+
+A field definition may now say `"constraints": {"unique": true}` (on `Text`,
+`Email`, `Integer`, `Link`, `Telephone` and `Date`; a `Text` field may say
+`{"case_insensitive": true}`), and no two items of the type on one blog may
+then hold one value. The migration adds the `item_unique` table and a trigger
+on `item_type` and `blog_item_type`; the previous release never reads the
+table. No field is unique until one is set, and while none is, a rollback
+needs nothing. Once one is, the previous release writes items without
+claiming their values: before rolling back, turn `unique` off on every field
+(which deletes its claims), and turn it on again after upgrading once more,
+when the backfill allows it on a field with values (until then, only on a
+field with none). Until the backfill lands, `unique` is refused on a
+field that already holds values: a config import, or a plugin declaration,
+that turns it on for such a field fails with a message saying so. See
+[docs/design/Design-Content-Model.md](docs/design/Design-Content-Model.md#unique-fields).
+
 ## v0.106.0 — 2026-12-06
 
 ### Uploaded images lose their metadata by default (behavior change)

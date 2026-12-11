@@ -239,6 +239,29 @@ impl DirectConfigStorage {
     }
 
     async fn save_item_type(&self, item_type: &ItemType) -> Result<()> {
+        // A definition the kernel cannot hold is refused here too, as the
+        // registry and the YAML import refuse it: config is written straight
+        // to this storage by `trovato config import` and by tests.
+        if let Some(fields) = item_type.settings.get("fields").and_then(|f| f.as_array()) {
+            // A field this cannot read is left to the registry, which reads
+            // the type the same way, as before.
+            for raw in fields {
+                let Ok(field) =
+                    serde_json::from_value::<trovato_sdk::types::FieldDefinition>(raw.clone())
+                else {
+                    continue;
+                };
+                if let Some(problem) =
+                    crate::content::field_values::field_definition_problem(&field)
+                {
+                    anyhow::bail!(
+                        "item type '{}', field '{}': {problem}",
+                        item_type.type_name,
+                        field.field_name
+                    );
+                }
+            }
+        }
         let input = crate::models::item_type::CreateItemType {
             type_name: item_type.type_name.clone(),
             label: item_type.label.clone(),
@@ -1166,6 +1189,25 @@ impl DirectConfigStorage {
                 item.id
             );
         }
+        // The row as it was, locked, for the upsert's side effects: the
+        // unique values it held and may release. An id no row has yet has
+        // nothing to lock, so imports of one id first take a lock of their
+        // own: two that both found no row would otherwise each claim as a
+        // create, and the second, an update of the first, would keep the
+        // first's claims beside its own.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('config_item:' || $1::text, 0))",
+        )
+        .bind(item.id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to lock the item's id")?;
+        let stored: Option<(String, serde_json::Value)> =
+            sqlx::query_as("SELECT type, fields FROM item WHERE id = $1 FOR UPDATE")
+                .bind(item.id)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("failed to read the stored item")?;
         sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1210,6 +1252,28 @@ impl DirectConfigStorage {
             item.id,
             &item.item_type,
             &item.fields,
+        )
+        .await?;
+        // The upsert keeps a stored item's type; a value another item of it
+        // holds refuses the import of this one.
+        let item_type = stored
+            .as_ref()
+            .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
+        crate::content::item_write::apply_row_effects(
+            &mut tx,
+            stored
+                .as_ref()
+                .map(|(t, f)| crate::content::item_write::ItemRow {
+                    id: item.id,
+                    item_type: t,
+                    fields: f,
+                }),
+            Some(crate::content::item_write::ItemRow {
+                id: item.id,
+                item_type,
+                fields: &item.fields,
+            }),
+            crate::content::item_write::WriteStage::Row,
         )
         .await?;
         tx.commit().await.context("failed to commit item import")?;

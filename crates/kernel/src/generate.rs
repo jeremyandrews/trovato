@@ -12,6 +12,8 @@
 //! - `--tags` terms in the kernel's `tags` vocabulary (`topic-<n>`);
 //! - `--items` published `blog` posts (the `trovato_blog` plugin's type), each
 //!   with a body, two tags and one revision, newest first by number;
+//! - each post's unique field claims, when the `blog` type has a unique field
+//!   (`content::item_write::apply_row_effects`, the same as every item write);
 //! - `--comments` published comments, spread over the posts newest first;
 //! - the site marked installed, its front page set to `/blog`;
 //! - an `account.created` security event for every account, the
@@ -320,6 +322,7 @@ pub async fn generate(
         rows: items,
         seconds: started.elapsed().as_secs_f64(),
     });
+    claim_unique_values(pool, options, &progress).await?;
 
     // Comments: comment `n` belongs to post `1 + (n - 1) % items`, so the
     // newest posts have the most. With the comment triggers that write the
@@ -413,6 +416,57 @@ pub async fn generate(
         seconds: started.elapsed().as_secs_f64(),
     });
     Ok(report)
+}
+
+/// The row side effects of the generated posts
+/// ([`crate::content::item_write::apply_row_effects`]), which the batched
+/// inserts above do not run: when the `blog` type has a unique field, each
+/// post claims its values, `options.batch` posts per transaction. A type with
+/// none (the plugin's own) costs one read of its definitions.
+async fn claim_unique_values(
+    pool: &PgPool,
+    options: &GenerateOptions,
+    progress: &(impl Fn(&str) + Send + Sync),
+) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let definitions = crate::content::file_refs::load_field_definitions(&mut conn, "blog").await?;
+    drop(conn);
+    if crate::content::unique::unique_fields(&definitions).is_empty() {
+        return Ok(());
+    }
+    progress("unique claims");
+    let batch = i64::try_from(options.batch.max(1))?;
+    let mut after: Option<Uuid> = None;
+    loop {
+        let mut tx = pool.begin().await?;
+        let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+            "SELECT id, fields FROM item WHERE type = 'blog' AND ($1::uuid IS NULL OR id > $1) \
+             ORDER BY id LIMIT $2",
+        )
+        .bind(after)
+        .bind(batch)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = rows.last().map(|r| r.0) else {
+            return Ok(());
+        };
+        for (id, fields) in &rows {
+            crate::content::item_write::apply_row_effects(
+                &mut tx,
+                None,
+                Some(crate::content::item_write::ItemRow {
+                    id: *id,
+                    item_type: "blog",
+                    fields,
+                }),
+                crate::content::item_write::WriteStage::Row,
+            )
+            .await
+            .context("claiming the generated posts' unique values")?;
+        }
+        tx.commit().await?;
+        after = Some(last);
+    }
 }
 
 /// Whether `wanted` is already generated here. Any other database that is

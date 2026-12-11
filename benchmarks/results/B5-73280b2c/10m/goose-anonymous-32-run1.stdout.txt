@@ -1,0 +1,261 @@
+00:06:43 [INFO] Output verbosity level: INFO
+00:06:43 [INFO] Logfile verbosity level: WARN
+00:06:43 [INFO] users = 32
+00:06:43 [INFO] run_time = 120
+00:06:43 [INFO] increase_rate = 32.0
+00:06:43 [INFO] report_file = ["benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run1.md", "benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run1.json"]
+00:06:43 [INFO] scenarios = Scenarios { active: ["anonymous"] }
+00:06:43 [INFO] global host configured: http://127.0.0.1:3000
+00:06:43 [INFO] [scheduler]: allocating transactions and scenarios with RoundRobin scheduler
+00:06:43 [INFO] [scheduler]: initializing 32 user states...
+00:06:43 [INFO] entering GooseAttack phase: Increase
+00:06:43 [INFO] [user 1]: launching user from anonymous
+00:06:43 [INFO] [user 2]: launching user from anonymous
+00:06:43 [INFO] [user 3]: launching user from anonymous
+00:06:43 [INFO] [user 4]: launching user from anonymous
+00:06:43 [INFO] [user 5]: launching user from anonymous
+00:06:43 [INFO] [user 6]: launching user from anonymous
+00:06:43 [INFO] [user 7]: launching user from anonymous
+00:06:43 [INFO] [user 8]: launching user from anonymous
+00:06:43 [INFO] [user 9]: launching user from anonymous
+00:06:43 [INFO] [user 10]: launching user from anonymous
+00:06:43 [INFO] [user 11]: launching user from anonymous
+00:06:43 [INFO] [user 12]: launching user from anonymous
+00:06:43 [INFO] [user 13]: launching user from anonymous
+00:06:43 [INFO] [user 14]: launching user from anonymous
+00:06:43 [INFO] [user 15]: launching user from anonymous
+00:06:43 [INFO] [user 16]: launching user from anonymous
+00:06:43 [INFO] [user 17]: launching user from anonymous
+00:06:43 [INFO] [user 18]: launching user from anonymous
+00:06:43 [INFO] [user 19]: launching user from anonymous
+00:06:43 [INFO] [user 20]: launching user from anonymous
+00:06:44 [INFO] [user 21]: launching user from anonymous
+00:06:44 [INFO] [user 22]: launching user from anonymous
+00:06:44 [INFO] [user 23]: launching user from anonymous
+00:06:44 [INFO] [user 24]: launching user from anonymous
+00:06:44 [INFO] [user 25]: launching user from anonymous
+00:06:44 [INFO] [user 26]: launching user from anonymous
+00:06:44 [INFO] [user 27]: launching user from anonymous
+00:06:44 [INFO] [user 28]: launching user from anonymous
+00:06:44 [INFO] [user 29]: launching user from anonymous
+00:06:44 [INFO] [user 30]: launching user from anonymous
+00:06:44 [INFO] [user 31]: launching user from anonymous
+00:06:44 [INFO] [user 32]: launching user from anonymous
+00:06:44 [INFO] printing running metrics after 1 seconds...
+
+ === PER SCENARIO METRICS ===
+ ------------------------------------------------------------------------------
+ Name                     |  # users |  # times run | scenarios/s | iterations
+ ------------------------------------------------------------------------------
+ 1: anonymous             |       32 |            0 |        0.00 |       0.00
+ 2: search                |        0 |            0 |        0.00 |       0.00
+ 3: editor                |        0 |            0 |        0.00 |       0.00
+ -------------------------+----------+--------------+-------------+------------
+ Aggregated               |       32 |            0 |        0.00 |       0.00
+ ------------------------------------------------------------------------------
+ Name                     |    Avg (ms) |        Min |         Max |     Median
+ ------------------------------------------------------------------------------
+   1: anonymous           |           0 |          0 |           0 |          0
+   2: search              |           0 |          0 |           0 |          0
+   3: editor              |           0 |          0 |           0 |          0
+ -------------------------+-------------+------------+-------------+-----------
+ Aggregated               |           0 |          0 |           0 |          0
+
+ === PER TRANSACTION METRICS ===
+ ------------------------------------------------------------------------------
+ Name                     |   # times run |        # fails |  trans/s |  fail/s
+ ------------------------------------------------------------------------------
+ 1: anonymous            
+   1:                     |            12 |         0 (0%) |    12.00 |    0.00
+   2:                     |             0 |         0 (0%) |     0.00 |    0.00
+   3:                     |             0 |         0 (0%) |     0.00 |    0.00
+   4:                     |             0 |         0 (0%) |     0.00 |    0.00
+   5:                     |             0 |         0 (0%) |     0.00 |    0.00
+ 2: search               
+   1:                     |             0 |         0 (0%) |     0.00 |    0.00
+ 3: editor               
+   1:                     |             0 |         0 (0%) |     0.00 |    0.00
+   2:                     |             0 |         0 (0%) |     0.00 |    0.00
+   3:                     |             0 |         0 (0%) |     0.00 |    0.00
+ -------------------------+---------------+----------------+----------+--------
+ Aggregated               |            12 |         0 (0%) |    12.00 |    0.00
+ ------------------------------------------------------------------------------
+ Name                     |    Avg (ms) |        Min |         Max |     Median
+ ------------------------------------------------------------------------------
+ 1: anonymous            
+   1:                     |         246 |         80 |         559 |        169
+   2:                     |           0 |          0 |           0 |          0
+   3:                     |           0 |          0 |           0 |          0
+   4:                     |           0 |          0 |           0 |          0
+   5:                     |           0 |          0 |           0 |          0
+ 2: search               
+   1:                     |           0 |          0 |           0 |          0
+ 3: editor               
+   1:                     |           0 |          0 |           0 |          0
+   2:                     |           0 |          0 |           0 |          0
+   3:                     |           0 |          0 |           0 |          0
+ -------------------------+-------------+------------+-------------+-----------
+ Aggregated               |         246 |         80 |         559 |        169
+
+ === PER REQUEST METRICS ===
+ ------------------------------------------------------------------------------
+ Name                     |        # reqs |        # fails |    req/s |  fail/s
+ ------------------------------------------------------------------------------
+ GET front                |            14 |         0 (0%) |    14.00 |    0.00
+ ------------------------------------------------------------------------------
+ Name                     |    Avg (ms) |        Min |         Max |     Median
+ ------------------------------------------------------------------------------
+ GET front                |         245 |         79 |         558 |        169
+ ------------------------------------------------------------------------------
+ Name                     |                                        Status codes 
+ ------------------------------------------------------------------------------
+ GET front                |                                            12 [200]
+ -------------------------+----------------------------------------------------
+ Aggregated               |                                            12 [200] 
+
+All 32 users launched, resetting metrics (disable with --no-reset-metrics).
+
+00:06:44 [INFO] entering GooseAttack phase: Maintain
+00:08:44 [INFO] entering GooseAttack phase: Decrease
+00:08:44 [INFO] [user 1]: exiting from anonymous
+00:08:44 [INFO] [user 6]: exiting from anonymous
+00:08:44 [INFO] [user 4]: exiting from anonymous
+00:08:44 [INFO] [user 26]: exiting from anonymous
+00:08:44 [INFO] [user 11]: exiting from anonymous
+00:08:44 [INFO] [user 3]: exiting from anonymous
+00:08:44 [INFO] [user 22]: exiting from anonymous
+00:08:44 [INFO] [user 5]: exiting from anonymous
+00:08:44 [INFO] [user 2]: exiting from anonymous
+00:08:44 [INFO] [user 31]: exiting from anonymous
+00:08:44 [INFO] [user 8]: exiting from anonymous
+00:08:44 [INFO] [user 7]: exiting from anonymous
+00:08:45 [INFO] [user 23]: exiting from anonymous
+00:08:45 [INFO] [user 29]: exiting from anonymous
+00:08:45 [INFO] [user 28]: exiting from anonymous
+00:08:45 [INFO] [user 18]: exiting from anonymous
+00:08:45 [INFO] [user 30]: exiting from anonymous
+00:08:45 [INFO] [user 25]: exiting from anonymous
+00:08:45 [INFO] [user 17]: exiting from anonymous
+00:08:45 [INFO] [user 10]: exiting from anonymous
+00:08:45 [INFO] [user 27]: exiting from anonymous
+00:08:45 [INFO] [user 9]: exiting from anonymous
+00:08:45 [INFO] [user 15]: exiting from anonymous
+00:08:45 [INFO] [user 19]: exiting from anonymous
+00:08:45 [INFO] [user 12]: exiting from anonymous
+00:08:45 [INFO] [user 32]: exiting from anonymous
+00:08:45 [INFO] [user 13]: exiting from anonymous
+00:08:46 [INFO] [user 20]: exiting from anonymous
+00:08:46 [INFO] [user 24]: exiting from anonymous
+00:08:46 [INFO] [user 14]: exiting from anonymous
+00:08:46 [INFO] [user 21]: exiting from anonymous
+00:08:46 [INFO] [user 16]: exiting from anonymous
+00:08:46 [INFO] markdown report file written to: benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run1.md
+00:08:46 [INFO] json report file written to: benchmarks/results/B5-73280b2c/10m/goose-anonymous-32-run1.json
+00:08:46 [INFO] entering GooseAttack phase: Shutdown
+00:08:46 [INFO] printing final metrics after 120 seconds...
+
+ === PER SCENARIO METRICS ===
+ ------------------------------------------------------------------------------
+ Name                     |  # users |  # times run | scenarios/s | iterations
+ ------------------------------------------------------------------------------
+ 1: anonymous             |       32 |          319 |        2.66 |       9.97
+ 2: search                |        0 |            0 |        0.00 |       0.00
+ 3: editor                |        0 |            0 |        0.00 |       0.00
+ -------------------------+----------+--------------+-------------+------------
+ Aggregated               |       32 |          319 |        2.66 |       9.97
+ ------------------------------------------------------------------------------
+ Name                     |    Avg (ms) |        Min |         Max |     Median
+ ------------------------------------------------------------------------------
+   1: anonymous           |      11,475 |      9,187 |      17,199 |     11,469
+   2: search              |           0 |          0 |           0 |          0
+   3: editor              |           0 |          0 |           0 |          0
+ -------------------------+-------------+------------+-------------+-----------
+ Aggregated               |      11,475 |      9,187 |      17,199 |     11,469
+
+ === PER TRANSACTION METRICS ===
+ ------------------------------------------------------------------------------
+ Name                     |   # times run |        # fails |  trans/s |  fail/s
+ ------------------------------------------------------------------------------
+ 1: anonymous            
+   1:                     |            20 |         0 (0%) |     0.17 |    0.00
+   2:                     |           344 |         0 (0%) |     2.87 |    0.00
+   3:                     |           996 |         0 (0%) |     8.30 |    0.00
+   4:                     |           341 |         0 (0%) |     2.84 |    0.00
+   5:                     |           332 |         0 (0%) |     2.77 |    0.00
+ 2: search               
+   1:                     |             0 |         0 (0%) |     0.00 |    0.00
+ 3: editor               
+   1:                     |             0 |         0 (0%) |     0.00 |    0.00
+   2:                     |             0 |         0 (0%) |     0.00 |    0.00
+   3:                     |             0 |         0 (0%) |     0.00 |    0.00
+ -------------------------+---------------+----------------+----------+--------
+ Aggregated               |         2,033 |         0 (0%) |    16.94 |    0.00
+ ------------------------------------------------------------------------------
+ Name                     |    Avg (ms) |        Min |         Max |     Median
+ ------------------------------------------------------------------------------
+ 1: anonymous            
+   1:                     |       1,188 |        882 |       1,340 |      1,204
+   2:                     |       1,488 |        310 |       5,094 |      1,434
+   3:                     |       1,643 |        286 |       6,666 |      1,614
+   4:                     |       3,872 |      1,777 |       7,443 |      3,457
+   5:                     |       1,161 |        230 |       4,556 |      1,073
+ 2: search               
+   1:                     |           0 |          0 |           0 |          0
+ 3: editor               
+   1:                     |           0 |          0 |           0 |          0
+   2:                     |           0 |          0 |           0 |          0
+   3:                     |           0 |          0 |           0 |          0
+ -------------------------+-------------+------------+-------------+-----------
+ Aggregated               |       1,907 |        230 |       7,443 |      1,614
+
+ === PER REQUEST METRICS ===
+ ------------------------------------------------------------------------------
+ Name                     |        # reqs |        # fails |    req/s |  fail/s
+ ------------------------------------------------------------------------------
+ GET feed                 |           332 |         0 (0%) |     2.77 |    0.00
+ GET front                |           369 |         0 (0%) |     3.08 |    0.00
+ GET item                 |           998 |         0 (0%) |     8.32 |    0.00
+ GET tag                  |           341 |         0 (0%) |     2.84 |    0.00
+ -------------------------+---------------+----------------+----------+--------
+ Aggregated               |         2,040 |         0 (0%) |    17.00 |    0.00
+ ------------------------------------------------------------------------------
+ Name                     |    Avg (ms) |        Min |         Max |     Median
+ ------------------------------------------------------------------------------
+ GET feed                 |       1,160 |        230 |       4,556 |      1,073
+ GET front                |       1,456 |        246 |       5,094 |      1,384
+ GET item                 |       1,639 |        147 |       6,665 |      1,614
+ GET tag                  |       3,872 |      1,777 |       7,440 |      3,457
+ -------------------------+-------------+------------+-------------+-----------
+ Aggregated               |       1,901 |        147 |       7,440 |      1,614
+ ------------------------------------------------------------------------------
+ Slowest page load within specified percentile of requests (in ms):
+ ------------------------------------------------------------------------------
+ Name                     |    50% |    75% |    98% |    99% |  99.9% | 99.99%
+ ------------------------------------------------------------------------------
+ GET feed                 |   1073 |   1335 |   2867 |   3752 |   4556 |   4556
+ GET front                |   1384 |   1794 |   3195 |   3457 |   5094 |   5094
+ GET item                 |   1614 |   2007 |   3817 |   5079 |   6586 |   6665
+ GET tag                  |   3457 |   4489 |   7111 |   7373 |   7440 |   7440
+ -------------------------+--------+--------+--------+--------+--------+-------
+ Aggregated               |   1614 |   2343 |   6193 |   6652 |   7373 |   7440
+ ------------------------------------------------------------------------------
+ Name                     |                                        Status codes 
+ ------------------------------------------------------------------------------
+ GET feed                 |                                           332 [200]
+ GET front                |                                           369 [200]
+ GET item                 |                                           998 [200]
+ GET tag                  |                                           341 [200]
+ -------------------------+----------------------------------------------------
+ Aggregated               |                                         2,040 [200] 
+
+ === OVERVIEW ===
+ ------------------------------------------------------------------------------
+ Action       Started               Stopped             Elapsed    Users
+ ------------------------------------------------------------------------------
+ Increasing:  2026-12-11 00:06:43 - 2026-12-11 00:06:44 (00:00:01, 0 -> 32)
+ Maintaining: 2026-12-11 00:06:44 - 2026-12-11 00:08:44 (00:02:00, 32)
+ Decreasing:  2026-12-11 00:08:44 - 2026-12-11 00:08:46 (00:00:02, 0 <- 32)
+
+ Target host: http://127.0.0.1:3000/
+ goose v0.19.2
+ ------------------------------------------------------------------------------
