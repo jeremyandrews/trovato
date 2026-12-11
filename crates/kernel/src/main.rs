@@ -167,6 +167,12 @@ enum Commands {
         #[command(subcommand)]
         action: SearchAction,
     },
+    /// The item reference index (`item_reference`): which items reference
+    /// which.
+    References {
+        #[command(subcommand)]
+        action: ReferencesAction,
+    },
     /// Item and revision management commands.
     Item {
         #[command(subcommand)]
@@ -611,6 +617,20 @@ enum SearchAction {
 }
 
 #[derive(Subcommand)]
+enum ReferencesAction {
+    /// Rewrite every item's rows of the item reference index from its
+    /// fields and its open stage revisions, 1,000 items per transaction.
+    /// Safe to run on a live site, and again: it writes what the item writes
+    /// would have. Run once after upgrading to the release that adds the
+    /// index, and to repair it.
+    Rebuild {
+        /// Rebuild only this blog (its machine name); every blog otherwise.
+        #[arg(long)]
+        blog: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum LocaleAction {
     /// Import a gettext `.po` file's translations of the interface into one
     /// language: every translated entry, added or replacing the one stored.
@@ -931,6 +951,7 @@ async fn main() -> Result<()> {
         Some(Commands::Message { action }) => run_message_command(action).await,
         Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
+        Some(Commands::References { action }) => run_references_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Stage { action }) => run_stage_command(action).await,
         Some(Commands::Drupal { action }) => run_drupal_command(action).await,
@@ -3518,6 +3539,27 @@ async fn run_search_command(action: SearchAction) -> Result<()> {
                 "A full search index rebuild will run at the next cron run \
                  (if the trovato_search plugin is installed)."
             );
+        }
+    }
+    Ok(())
+}
+
+/// `trovato references rebuild`.
+async fn run_references_command(action: ReferencesAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        ReferencesAction::Rebuild { blog } => {
+            let reports =
+                trovato_kernel::content::references::rebuild_blogs(&pool, blog.as_deref()).await?;
+            for (name, report) in reports {
+                println!(
+                    "Rebuilt the references of {} items on '{name}': {} references.",
+                    report.items, report.references
+                );
+            }
         }
     }
     Ok(())

@@ -1,6 +1,7 @@
 # Media, tiles and menu links as items
 
-Status: design and part plan (BG15a). No code yet; each part in
+Status: design and part plan (BG15a). Part 1, the item reference index
+(BG15b), is built; the rest is not yet. Each part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (BG11a), whose kinds,
 generic field validation, row effects, aggregate store and Kind access step it
@@ -307,8 +308,9 @@ CREATE INDEX item_reference_published ON item_reference (target_id) WHERE source
 
 - Written by BG11a's `content::item_write::apply_row_effects` in the item
   write transaction, from every field that names an item: `Media` fields
-  (below), `RecordReference` fields, `Link` fields whose value targets an item
-  (`item:{id}`, below), and `File` fields and `/files/` paths embedded in text,
+  (below), `RecordReference` fields (since BG15b), `Link` values whose
+  `target_item` names an item (below; BG15s maps them), and `File` fields and
+  `/files/` paths embedded in text,
   mapped to the media item that owns the file (`file_managed.media_id`,
   below). Every
   writer of BG11a's list (`ItemService`, `trovato import`, config import, stage
@@ -320,7 +322,8 @@ CREATE INDEX item_reference_published ON item_reference (target_id) WHERE source
   status or stage changes; it is the index's own copy for one hot query
   (file serving, below), rebuildable like the rest.
 - No row is written for a reference to an id that is not an item of the
-  source's blog; the write is refused by `check_item` first.
+  source's blog. (`check_item` does not refuse such a `RecordReference`
+  value yet; until a part makes it, the value saves and writes no row.)
 - No row is written for a media item's own source field, nor for any
   reference whose target is the source item itself: a media item owns its
   file, it does not use it, so a published image nobody uses has no use and
@@ -1294,14 +1297,16 @@ store), BG11u (stages for non content kinds).
 
 ### Reference index
 
-1. **The item reference index (BG15b).**
+1. **The item reference index (BG15b).** Done.
    Scope: `item_reference` as specified, written by `apply_row_effects` from
-   `RecordReference` fields and `Link` values with `target_item` (the `File`
-   and `Media` mappings join in BG15c and BG15k); `source_live_published`
-   kept on status and stage changes; stage revisions' rows with their stage;
-   `trovato references rebuild`; a backfill of existing `RecordReference`
-   values.
-   Migration: additive (the table; its indexes in a `-- no-transaction` file).
+   `RecordReference` fields (the `File` and `Media` mappings join in BG15c
+   and BG15k; `Link` values with `target_item` moved to BG15s, which adds the
+   key); `source_live_published` kept on status and stage changes; stage
+   revisions' rows with their stage; `trovato references rebuild`, which is
+   the backfill of existing `RecordReference` values (`UPGRADING.md` says to
+   run it once after the upgrade).
+   Migration: additive (the table and its two indexes in one file, built on
+   the new, empty table).
    Tests first: `crates/kernel/tests/item_reference_test.rs`: an item with two
    references written through `ItemService`, `trovato import`, config import
    and plugin `save-item` gets two rows each; an update dropping one drops its
@@ -1595,7 +1600,8 @@ store), BG11u (stages for non content kinds).
 18. **Menus as config and the menu link kind (BG15s).**
     Scope: the `menu` table and `menu.*.yml`; kind 7, `item.menu_name` and
     its partial index; the default link type; `Link` values with
-    `target_item`; `ItemService` for kind 7 without the parent checks (BG15t);
+    `target_item`, mapped into `item_reference` by `apply_row_effects` (moved
+    here from BG15b); `ItemService` for kind 7 without the parent checks (BG15t);
     the menu link Kind rule; navigation reading link items as new functions;
     `trovato generate --menu-links N`.
     Migration: additive.

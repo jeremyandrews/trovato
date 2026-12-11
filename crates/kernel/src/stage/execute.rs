@@ -667,8 +667,10 @@ async fn execute_batch(
             .await
             .context("failed to move staged items to the target stage")?;
             debug!(rows = %moved.rows_affected(), "moved items");
-            // Their unique claims, made in the stage, are the target's now.
+            // Their unique claims and references, made in the stage, are the
+            // target's now.
             crate::content::item_write::move_claims(tx, &ids, source, target).await?;
+            crate::content::references::move_rows(tx, &ids, source, target).await?;
             counts.items_published += ids.len() as i64;
         }
         PublishStep::PublishRevision { .. } => {
@@ -852,6 +854,9 @@ async fn publish_revisions(
         .execute(&mut **tx)
         .await
         .context("failed to drop the published pending revisions")?;
+    // The stage's references of these items are Live's now: the Live rows
+    // follow the published values below.
+    crate::content::references::drop_stage(tx, &items, source).await?;
     // After the pointers go: what the stage alone held, and Live no longer
     // does, is released.
     for row in &rows {

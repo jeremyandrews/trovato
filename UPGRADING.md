@@ -427,6 +427,23 @@ field that already holds values: a config import, or a plugin declaration,
 that turns it on for such a field fails with a message saying so. See
 [docs/design/Design-Content-Model.md](docs/design/Design-Content-Model.md#unique-fields).
 
+### The item reference index: a new table; run `trovato references rebuild` once
+
+The migration adds `item_reference`, one row per item that references
+another item (from `RecordReference` fields in this release), written by
+every item save. The table is created empty: after upgrading, run once
+
+```
+trovato references rebuild
+```
+
+to write the rows of the items already stored. It runs online, a thousand
+items per transaction, and can be run again at any time; nothing reads the
+index yet, so until it has run nothing behaves differently. The previous
+release never reads the table, so a rollback needs nothing; it does not
+write the table either, so after upgrading again, run the rebuild again.
+See [docs/cli-reference.md](docs/cli-reference.md#trovato-references-rebuild).
+
 ## v0.106.0 — 2026-12-06
 
 ### Uploaded images lose their metadata by default (behavior change)

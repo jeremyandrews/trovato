@@ -157,11 +157,22 @@ pub(crate) fn file_field_ids_in(
 }
 
 /// The field definitions of `item_type`, read inside the caller's
-/// transaction. A type with no row, or no parseable field list, has none, so
+/// transaction, as the request's blog sees them (its own type of the name
+/// first). A type with no row, or no parseable field list, has none, so
 /// only the string scan applies to its items.
 pub(crate) async fn load_field_definitions(
     conn: &mut PgConnection,
     item_type: &str,
+) -> Result<Vec<FieldDefinition>> {
+    load_field_definitions_on(conn, item_type, crate::tenant_scope::blog_host_tenant()).await
+}
+
+/// [`load_field_definitions`] as the blog `blog` sees them (`None`: the
+/// network's types only).
+pub(crate) async fn load_field_definitions_on(
+    conn: &mut PgConnection,
+    item_type: &str,
+    blog: Option<Uuid>,
 ) -> Result<Vec<FieldDefinition>> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT settings -> 'fields' FROM (\
@@ -170,18 +181,49 @@ pub(crate) async fn load_field_definitions(
              WHERE type = $1 ORDER BY rank LIMIT 1",
     )
     .bind(item_type)
-    .bind(crate::tenant_scope::blog_host_tenant())
+    .bind(blog)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields")?
     .flatten();
-    Ok(match raw {
+    Ok(parse_definitions(raw))
+}
+
+/// The field definitions of `item_type` as item `id`'s own blog sees them,
+/// whichever host the caller serves: a network host write to a blog's item
+/// judges it by the blog's own type of the name. One statement.
+pub(crate) async fn load_item_field_definitions(
+    conn: &mut PgConnection,
+    id: Uuid,
+    item_type: &str,
+) -> Result<Vec<FieldDefinition>> {
+    let raw: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT settings -> 'fields' FROM (\
+                SELECT type, settings, 0 AS rank FROM blog_item_type \
+                WHERE tenant_id = (SELECT NULLIF(tenant_id, $3) FROM item WHERE id = $2) \
+                UNION ALL SELECT type, settings, 1 FROM item_type) t \
+             WHERE type = $1 ORDER BY rank LIMIT 1",
+    )
+    .bind(item_type)
+    .bind(id)
+    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+    .fetch_optional(&mut *conn)
+    .await
+    .context("failed to read the item type's fields")?
+    .flatten();
+    Ok(parse_definitions(raw))
+}
+
+/// The definitions a type's stored `fields` list holds; none when it is no
+/// list, and an entry that does not parse is skipped.
+fn parse_definitions(raw: Option<serde_json::Value>) -> Vec<FieldDefinition> {
+    match raw {
         Some(serde_json::Value::Array(defs)) => defs
             .into_iter()
             .filter_map(|d| serde_json::from_value(d).ok())
             .collect(),
         _ => Vec::new(),
-    })
+    }
 }
 
 /// The field definitions of `item_type` with its rules across fields (field

@@ -126,6 +126,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `trovato migrate`
   - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`
   - `trovato queue-runner`: `disable`, `enable`, `show`
+  - `trovato references`: `rebuild`
   - `trovato search`: `rebuild`
   - `trovato serve`
   - `trovato stage`: `discard`, `list`, `publish`, `publishes`, `review`
