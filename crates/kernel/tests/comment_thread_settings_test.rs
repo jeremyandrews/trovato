@@ -456,3 +456,119 @@ fn the_content_type_form_saves_comment_settings() {
         assert!(form.contains("<option value=\"hidden\" selected>"));
     });
 }
+
+/// Each `sqlx::query` statement a future issues, as its fields.
+struct Statements(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={value:?} ", field.name()));
+            }
+        }
+        if event.metadata().target() == "sqlx::query" {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+}
+
+/// The page `uri` for `cookies` on a cold user cache, and how many of its
+/// statements read the users table.
+async fn user_reads(app: &TestApp, cookies: &str, uri: &str) -> (String, usize) {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    common::scoped_subscribers_see_every_callsite();
+    app.state.users().clear_local();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Statements(seen.clone()));
+    let (status, html) = page(app, cookies, uri).with_subscriber(subscriber).await;
+    assert_eq!(status, StatusCode::OK, "{uri}");
+    let reads = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.contains("FROM users"))
+        .count();
+    (html, reads)
+}
+
+/// A reply from depth 4 says whom it answers, for the phone layout where the
+/// indent stops. Its parent's author is named when the parent is on the same
+/// page, whose authors are looked up anyway; a parent on an earlier page is
+/// said to be there, so the page reads no user beyond its own authors.
+#[test]
+fn a_deep_reply_names_its_parent_without_another_user_read() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, first) = member(app).await;
+        let (_, second) = member(app).await;
+        let (viewer, _) = member(app).await;
+        let name = |id: Uuid| async move {
+            sqlx::query_scalar::<_, String>("SELECT name FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let second_name = name(second).await;
+
+        // One chain, depth 0 to 4, the authors alternating: the depth 4
+        // reply is by `first`, answering `second`.
+        let chain = |item_id: Uuid| async move {
+            let mut parent = None;
+            for depth in 0..5i16 {
+                let id = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, \
+                     status, created, changed, depth) \
+                     VALUES ($1, $2, $3, $4, $5, 'plain_text', 1, $6, $6, $7)",
+                )
+                .bind(id)
+                .bind(item_id)
+                .bind(parent)
+                .bind(if depth % 2 == 0 { first } else { second })
+                .bind(format!("Depth {depth}"))
+                .bind(1_600_000_000 + i64::from(depth))
+                .bind(depth)
+                .execute(&app.db)
+                .await
+                .expect("insert comment");
+                parent = Some(id);
+            }
+        };
+
+        let whole_type = content_type(app, serde_json::json!({})).await;
+        let whole = item(app, &whole_type).await;
+        chain(whole).await;
+        let (_, html) = page(app, &viewer, &format!("/item/{whole}")).await;
+        assert!(
+            html.contains(&format!("In reply to {second_name}")),
+            "the parent on the same page is named"
+        );
+
+        let paged_type = content_type(app, serde_json::json!({ "comment_per_page": 1 })).await;
+        let paged = item(app, &paged_type).await;
+        chain(paged).await;
+        let uri = format!("/item/{paged}");
+        // Everything but the user cache warm, for both pages.
+        page(app, &viewer, &uri).await;
+        page(app, &viewer, &format!("{uri}?page=5")).await;
+        let (_, top_reads) = user_reads(app, &viewer, &uri).await;
+        let (deep, deep_reads) = user_reads(app, &viewer, &format!("{uri}?page=5")).await;
+        assert!(top_reads > 0, "setup: a cold user cache reads the author");
+        assert!(deep.contains("Depth 4"), "page 5 is the depth 4 reply");
+        assert!(
+            deep.contains("In reply to a comment on an earlier page"),
+            "the parent on an earlier page is said to be there"
+        );
+        assert!(!deep.contains(&format!("In reply to {second_name}")));
+        assert_eq!(
+            deep_reads, top_reads,
+            "the deep reply's page reads no user the first page does not"
+        );
+    });
+}

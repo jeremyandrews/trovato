@@ -25,7 +25,8 @@
 //!
 //! It does nothing when the same site is already there, and refuses any other
 //! database that is not empty: a different generated site, a run that did not
-//! finish, or a real site.
+//! finish, or a real site. `--demo themes` writes the theme demo blogs instead
+//! ([`demo`]), under the same rule.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +35,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+pub mod demo;
 
 /// What to generate.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -146,39 +149,11 @@ pub async fn generate(
         bail!("--admin-password must be at least 12 characters");
     }
     let wanted = serde_json::to_value(options)?;
-    let existing: Option<serde_json::Value> =
-        // `site_config`'s key is `(tenant_id, key)`; `SiteConfig::set` below
-        // writes the network's (default tenant's) row, so read that one.
-        sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2")
-            .bind(MARKER)
-            .bind(crate::models::DEFAULT_TENANT_ID)
-            .fetch_optional(pool)
-            .await?;
-    if let Some(existing) = existing {
-        if existing == wanted {
-            return Ok(GenerateReport {
-                already_present: true,
-                ..GenerateReport::default()
-            });
-        }
-        bail!(
-            "this database already holds a generated site ({existing}); generate into an empty one"
-        );
-    }
-    // Anything else in the database is a real site, or a run that did not
-    // finish (the marker is written last): never write into either. The
-    // anonymous user is the one row a migrated database starts with.
-    let has_content: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM item) OR EXISTS (SELECT 1 FROM comment) \
-         OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000')",
-    )
-    .fetch_one(pool)
-    .await?;
-    if has_content {
-        bail!(
-            "this database holds content `trovato generate` did not write, or a run that did \
-             not finish; generate into an empty database"
-        );
+    if already_generated(pool, &wanted).await? {
+        return Ok(GenerateReport {
+            already_present: true,
+            ..GenerateReport::default()
+        });
     }
     let blog: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = 'blog')")
@@ -438,6 +413,48 @@ pub async fn generate(
         seconds: started.elapsed().as_secs_f64(),
     });
     Ok(report)
+}
+
+/// Whether `wanted` is already generated here. Any other database that is
+/// not empty is refused: a different generated site, a run that did not
+/// finish (the marker is written last), or a real site.
+async fn already_generated(pool: &PgPool, wanted: &serde_json::Value) -> Result<bool> {
+    let existing: Option<serde_json::Value> =
+        // `site_config`'s key is `(tenant_id, key)`; `SiteConfig::set`
+        // writes the network's (default tenant's) row, so read that one.
+        sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2")
+            .bind(MARKER)
+            .bind(crate::models::DEFAULT_TENANT_ID)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(existing) = existing {
+        if &existing == wanted {
+            return Ok(true);
+        }
+        bail!(
+            "this database already holds a generated site ({existing}); generate into an empty one"
+        );
+    }
+    // A migrated database starts with the anonymous user, the default blog
+    // and the Live stage tag, and nothing else any of these tables hold.
+    let has_content: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM item) OR EXISTS (SELECT 1 FROM comment) \
+         OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000') \
+         OR EXISTS (SELECT 1 FROM category_tag WHERE id <> $1) \
+         OR EXISTS (SELECT 1 FROM file_managed) \
+         OR EXISTS (SELECT 1 FROM tenant WHERE id <> $2)",
+    )
+    .bind(crate::models::stage::LIVE_STAGE_ID)
+    .bind(crate::models::DEFAULT_TENANT_ID)
+    .fetch_one(pool)
+    .await?;
+    if has_content {
+        bail!(
+            "this database holds content `trovato generate` did not write, or a run that did \
+             not finish; generate into an empty database"
+        );
+    }
+    Ok(false)
 }
 
 /// The comment triggers that write to the comment's post, off while comments

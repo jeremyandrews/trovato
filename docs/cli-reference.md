@@ -36,7 +36,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
 | `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
 | `trovato export groups [--output <file>]` | Write the site's groups (types, groups, memberships with roles, open invitations, content relationships) as import records. |
-| `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks). |
+| `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks); `--demo themes` writes the theme demo blogs instead. |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
 
 ## `trovato migrate`
@@ -412,6 +412,37 @@ Comment text is not added to search. `--items 20000000`, with the default
 20,000,000 comments, takes about half an hour on a Mac Studio.
 
 The blog plugin must be on the plugin path: the posts are its `blog` type.
+
+### Demo content
+
+```
+trovato generate --demo themes --admin-password <PASSWORD>
+```
+
+Writes the five demo blogs the theme screenshots and accessibility checks
+read, under the same rules: an empty database only, nothing written when the
+same demo is already there. Run it from a checkout: the text and photos are
+read from `assets/demo/` (`themes.toml`, the photos, and `SOURCES.md` saying
+where each photo came from). Each blog answers at `<name>.demo.test`, so point
+those names at the server (a hosts file entry, or Chromium's
+`--host-resolver-rules`) and set `TENANT_RESOLUTION_METHOD=host`:
+
+- `sailing.demo.test`, a sailing log: places, conditions, positions, wide
+  photos, a post with no photo and one in Greek;
+- `family.demo.test`, a family journal: two authors with avatars, 32 long
+  posts over three years, an Italian post, a comment thread six deep;
+- `kernel.demo.test`, kernel news: code, a `diff` block, mail quoted three
+  levels deep and a 40 comment thread;
+- `photos.demo.test`, photography: 24 photo posts, eight each wide, tall and
+  square;
+- `magazine.demo.test`, a magazine: three authors, four categories and one
+  sticky lead.
+
+The posts are `demo_post` items, a type only the demo creates, holding the
+fields themes read (`field_image`, `field_place`, `field_conditions` at most
+60 characters, `field_position` as a validated `latitude, longitude`). Every
+author and `demo_admin`, a network administrator, sign in with the given
+password.
 
 ## `trovato item delete`
 

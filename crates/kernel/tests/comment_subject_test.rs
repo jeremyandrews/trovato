@@ -304,7 +304,7 @@ fn a_comment_posted_with_no_subject_renders_with_nothing_extra() {
         assert!(page.contains(&format!("Plain remark {tag}")));
         assert!(
             !page.contains("comment__subject"),
-            "a comment with no subject must not render a subject heading at all, page was:\n{page}"
+            "a comment with no subject must not render a subject at all, page was:\n{page}"
         );
     });
 }
