@@ -1,7 +1,7 @@
 name = "test_text_translate"
 description = "B319 fixture: a text.translate provider that marks each text with the target language"
-version = "0.106.0"
-api_version = "0.106"
+version = "0.107.0"
+api_version = "0.107"
 default_enabled = false
 dependencies = []
 
