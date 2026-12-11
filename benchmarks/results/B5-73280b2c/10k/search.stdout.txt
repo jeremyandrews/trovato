@@ -1,0 +1,6 @@
+search run 1: median 32.24 ms, p99 81.70 ms, 0 errors
+search run 2: median 31.02 ms, p99 115.45 ms, 0 errors
+search run 3: median 34.93 ms, p99 112.15 ms, 0 errors
+| page | median ms | p99 ms | runs (median / p99) | errors |
+|---|---|---|---|---|
+| search | 32.24 | 112.15 | 32.24 / 81.70, 31.02 / 115.45, 34.93 / 112.15 | 0 |

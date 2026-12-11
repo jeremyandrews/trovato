@@ -1,0 +1,19 @@
+front run 1: median 48.18 ms, p99 426.28 ms, 0 errors
+front run 2: median 56.66 ms, p99 243.52 ms, 0 errors
+front run 3: median 55.99 ms, p99 422.80 ms, 0 errors
+item run 1: median 44.50 ms, p99 610.48 ms, 0 errors
+item run 2: median 28.35 ms, p99 490.61 ms, 0 errors
+item run 3: median 32.87 ms, p99 234.92 ms, 1 errors
+feed run 1: median 72.32 ms, p99 971.69 ms, 0 errors
+feed run 2: median 66.29 ms, p99 780.79 ms, 0 errors
+feed run 3: median 64.36 ms, p99 1018.55 ms, 0 errors
+category run 1: median 5131.67 ms, p99 9244.35 ms, 5 errors
+category run 2: median 4907.46 ms, p99 9102.32 ms, 2 errors
+category run 3: median 5089.11 ms, p99 9325.73 ms, 4 errors
+| page | median ms | p99 ms | runs (median / p99) | errors |
+|---|---|---|---|---|
+| category | 5089.11 | 9244.35 | 5131.67 / 9244.35, 4907.46 / 9102.32, 5089.11 / 9325.73 | 11 |
+| feed | 66.29 | 971.69 | 72.32 / 971.69, 66.29 / 780.79, 64.36 / 1018.55 | 0 |
+| front | 55.99 | 422.80 | 48.18 / 426.28, 56.66 / 243.52, 55.99 / 422.80 | 0 |
+| item | 32.87 | 490.61 | 44.50 / 610.48, 28.35 / 490.61, 32.87 / 234.92 | 1 |
+12 requests failed; the timings above leave them out

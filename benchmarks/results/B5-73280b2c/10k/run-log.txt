@@ -1,0 +1,71 @@
+2026-12-09T02:19:47Z redis: deleted 0 non-session keys
+2026-12-09T02:19:51Z server started pid 22664 against trovato_10k
+2026-12-09T02:19:51Z smoke / -> 200
+2026-12-09T02:19:51Z smoke /blog/feed.xml -> 200
+2026-12-09T02:19:51Z smoke /blog/tag/topic-1 -> 200
+2026-12-09T02:19:51Z smoke /search?q=river -> 200
+2026-12-09T02:20:11Z BEGIN warm-anonymous: scripts/bench.sh --pages front item feed category --runs 3 --requests 2000 --label 10k --out benchmarks/results/B5-73280b2c/10k/warm-anonymous.json
+2026-12-09T02:22:46Z END warm-anonymous rc=0
+2026-12-09T02:23:06Z BEGIN warm-admin: scripts/bench.sh --pages admin --login gen_admin:bench-password-1 --runs 3 --requests 2000 --label 10k --out benchmarks/results/B5-73280b2c/10k/warm-admin.json
+2026-12-09T02:23:57Z END warm-admin rc=0
+2026-12-09T02:24:17Z BEGIN cold-anonymous: scripts/bench.sh --cold --pages item front category --runs 3 --label 10k --out benchmarks/results/B5-73280b2c/10k/cold-anonymous.json
+2026-12-09T04:53:10Z END cold-anonymous (bench exited 03:25Z; the waiter missed it: the container PID 1 does not reap, so the exited bench stayed a zombie)
+2026-12-09T04:53:30Z BEGIN cold-admin: scripts/bench.sh --cold --pages admin --login gen_admin:bench-password-1 --runs 3 --label 10k --out benchmarks/results/B5-73280b2c/10k/cold-admin.json
+2026-12-09T05:14:03Z END cold-admin rc=0
+2026-12-09T05:14:23Z BEGIN search: scripts/bench.sh --pages search --runs 3 --requests 50 --label 10k --out benchmarks/results/B5-73280b2c/10k/search.json
+2026-12-09T05:14:31Z END search rc=0
+2026-12-09T05:14:31Z rerun: warm-anonymous noisy pages: category feed front item; rerun with --requests 4000
+2026-12-09T05:14:51Z BEGIN warm-anonymous-rerun-4000: scripts/bench.sh --pages category feed front item --runs 3 --requests 4000 --label 10k rerun requests 4000 --out benchmarks/results/B5-73280b2c/10k/warm-anonymous-rerun-4000.json
+2026-12-09T05:23:24Z END warm-anonymous-rerun-4000 rc=0
+2026-12-09T05:23:24Z rerun: warm-admin noisy pages: admin; rerun with --requests 4000
+2026-12-09T05:23:44Z BEGIN warm-admin-rerun-4000: scripts/bench.sh --login gen_admin:bench-password-1 --pages admin --runs 3 --requests 4000 --label 10k rerun requests 4000 --out benchmarks/results/B5-73280b2c/10k/warm-admin-rerun-4000.json
+2026-12-09T05:25:55Z END warm-admin-rerun-4000 rc=0
+2026-12-09T05:25:55Z rerun: cold-anonymous noisy pages: category front item; rerun with --requests 400
+2026-12-09T05:26:15Z BEGIN cold-anonymous-rerun-400: scripts/bench.sh --cold --pages category front item --runs 1 --requests 400 --label 10k rerun requests 400 --out benchmarks/results/B5-73280b2c/10k/cold-anonymous-rerun-400.json
+2026-12-09T06:07:21Z END cold-anonymous-rerun-400 rc=0
+2026-12-09T06:07:21Z rerun: cold-admin noisy pages: admin; rerun with --requests 400
+2026-12-09T06:07:41Z BEGIN cold-admin-rerun-400: scripts/bench.sh --login gen_admin:bench-password-1 --cold --pages admin --runs 1 --requests 400 --label 10k rerun requests 400 --out benchmarks/results/B5-73280b2c/10k/cold-admin-rerun-400.json
+2026-12-09T06:21:22Z END cold-admin-rerun-400 rc=0
+2026-12-09T06:21:42Z BEGIN goose-anonymous-8-run1: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-8-run1.md --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-8-run1.json
+2026-12-09T06:23:43Z END goose-anonymous-8-run1 rc=0
+2026-12-09T06:24:03Z BEGIN goose-anonymous-8-run2: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-8-run2.md --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-8-run2.json
+2026-12-09T06:26:05Z END goose-anonymous-8-run2 rc=0
+2026-12-09T06:26:25Z BEGIN goose-anonymous-8-run3: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-8-run3.md --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-8-run3.json
+2026-12-09T06:28:26Z END goose-anonymous-8-run3 rc=0
+2026-12-09T06:28:46Z BEGIN goose-anonymous-32-run1: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 32 --increase-rate 32 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-32-run1.md --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-32-run1.json
+2026-12-09T06:30:48Z END goose-anonymous-32-run1 rc=0
+2026-12-09T06:31:08Z BEGIN goose-anonymous-32-run2: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 32 --increase-rate 32 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-32-run2.md --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-32-run2.json
+2026-12-09T06:33:09Z END goose-anonymous-32-run2 rc=0
+2026-12-09T06:33:29Z BEGIN goose-anonymous-32-run3: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 32 --increase-rate 32 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-32-run3.md --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-32-run3.json
+2026-12-09T06:35:31Z END goose-anonymous-32-run3 rc=0
+2026-12-09T06:35:51Z BEGIN goose-anonymous-100-run1: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 100 --increase-rate 100 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-100-run1.md --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-100-run1.json
+2026-12-09T06:37:52Z END goose-anonymous-100-run1 rc=0
+2026-12-09T06:38:12Z BEGIN goose-anonymous-100-run2: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 100 --increase-rate 100 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-100-run2.md --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-100-run2.json
+2026-12-09T06:40:15Z END goose-anonymous-100-run2 rc=0
+2026-12-09T06:40:35Z BEGIN goose-anonymous-100-run3: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios anonymous --users 100 --increase-rate 100 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-100-run3.md --report-file benchmarks/results/B5-73280b2c/10k/goose-anonymous-100-run3.json
+2026-12-09T06:42:37Z END goose-anonymous-100-run3 rc=0
+2026-12-09T06:42:57Z BEGIN goose-editor-8-run1: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios editor --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-editor-8-run1.md --report-file benchmarks/results/B5-73280b2c/10k/goose-editor-8-run1.json
+2026-12-09T06:44:58Z END goose-editor-8-run1 rc=0
+2026-12-09T06:45:18Z BEGIN goose-editor-8-run2: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios editor --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-editor-8-run2.md --report-file benchmarks/results/B5-73280b2c/10k/goose-editor-8-run2.json
+2026-12-09T06:47:20Z END goose-editor-8-run2 rc=0
+2026-12-09T06:47:40Z BEGIN goose-editor-8-run3: /work/target/release/loadtest --host http://127.0.0.1:3000 --scenarios editor --users 8 --increase-rate 8 --run-time 120s --report-file benchmarks/results/B5-73280b2c/10k/goose-editor-8-run3.md --report-file benchmarks/results/B5-73280b2c/10k/goose-editor-8-run3.json
+2026-12-09T06:49:41Z END goose-editor-8-run3 rc=0
+2026-12-09T08:22:03Z server stopped (it exited 06:49Z; the stop step missed it, zombie)
+2026-12-09T08:22:10Z redis: deleted 2 non-session keys
+2026-12-09T08:22:22Z server started pid 71799 against trovato_10k
+2026-12-09T08:22:23Z smoke / -> 200
+2026-12-09T08:22:23Z smoke /blog/feed.xml -> 200
+2026-12-09T08:22:23Z smoke /blog/tag/topic-1 -> 200
+2026-12-09T08:22:24Z smoke /search?q=river -> 200
+2026-12-09T08:22:44Z BEGIN warm-anonymous-diagnostic-fresh-server: scripts/bench.sh --pages front item feed category --runs 3 --requests 2000 --label 10k diagnostic, fresh server --out benchmarks/results/B5-73280b2c/10k/warm-anonymous-diagnostic-fresh-server.json
+2026-12-09T08:35:45Z END warm-anonymous-diagnostic-fresh-server rc=0
+2026-12-09T08:35:52Z server stopped
+2026-12-09T08:35:52Z DONE steps: start warm-diag stop
+2026-12-09T08:35:57Z redis: deleted 3 non-session keys
+2026-12-09T08:36:06Z server started pid 72444 against trovato_10k
+2026-12-09T08:36:06Z smoke / -> 200
+2026-12-09T08:36:06Z smoke /blog/feed.xml -> 200
+2026-12-09T08:36:07Z smoke /blog/tag/topic-1 -> 200
+2026-12-09T08:36:07Z smoke /search?q=river -> 200
+2026-12-09T08:36:07Z DONE steps: start
+2026-12-09T08:38:00Z server stopped (after idle curl checks)

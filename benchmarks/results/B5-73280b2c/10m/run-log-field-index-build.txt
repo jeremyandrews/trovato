@@ -1,0 +1,8 @@
+2026-12-10T02:05:45Z redis: deleted 6 non-session keys
+2026-12-10T02:05:48Z server started pid 133554 against trovato_10m
+2026-12-10T02:05:48Z smoke / -> 200
+2026-12-10T02:05:48Z smoke /blog/feed.xml -> 200
+2026-12-10T02:05:50Z smoke /blog/tag/topic-1 -> 200
+2026-12-10T02:06:08Z smoke /search?q=river -> 200
+2026-12-10T02:06:08Z DONE steps: start
+2026-12-10T12:45:20Z server stopped after the field index build; measurement starts on a fresh server

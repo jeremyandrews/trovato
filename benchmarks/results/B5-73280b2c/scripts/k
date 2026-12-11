@@ -1,0 +1,8 @@
+#!/bin/bash
+# kubectl for the ks1 cluster, always with its own kubeconfig. Where the API
+# server is reached through a local forwarder (macOS local network privacy
+# blocks Homebrew kubectl on the Mac this ran from), set KS1_SERVER, for
+# example https://127.0.0.1:16443; the certificate name stays ks1.pozza.
+args=(--kubeconfig "$HOME/.kube/ks1.yaml")
+[ -n "${KS1_SERVER:-}" ] && args+=(--server "$KS1_SERVER" --tls-server-name ks1.pozza)
+exec kubectl "${args[@]}" "$@"

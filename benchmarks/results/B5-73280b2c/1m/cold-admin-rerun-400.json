@@ -1,0 +1,21 @@
+{
+  "label": "1m rerun requests 400",
+  "requests": 400,
+  "concurrency": 1,
+  "cold": true,
+  "signed_in": true,
+  "pages": {
+    "admin": {
+      "path": "/admin/content",
+      "median_ms": 177.285931,
+      "p99_ms": 908.278007,
+      "runs": [
+        {
+          "median_ms": 177.285931,
+          "p99_ms": 908.278007,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

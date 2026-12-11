@@ -1,0 +1,4 @@
+--cold: concurrency forced to 1, no warmup, 200 requests per page per run
+(--concurrency 8 ignored: a cold request is never raced by another)
+item run 1: median 28.70 ms, p99 7372.96 ms, 0 errors
+item run 2: median 24.88 ms, p99 5534.73 ms, 0 errors
