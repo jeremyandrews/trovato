@@ -313,8 +313,10 @@ pub(crate) async fn write_document(
             let row = row?;
             let object = if field == "items" {
                 item_object(&row, base, &profile, &files, unavailable)
-            } else {
+            } else if field == "comments" {
                 comment_object(&row, base, &profile)
+            } else {
+                row
             };
             serde_json::to_writer(&mut *out, &object)?;
             first = false;

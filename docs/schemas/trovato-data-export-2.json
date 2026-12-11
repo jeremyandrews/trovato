@@ -69,6 +69,7 @@
       "type": "array",
       "items": {"allOf": [{"$ref": "#/$defs/object"}, {"required": ["inReplyTo"], "properties": {"type": {"const": "Note"}}}]}
     },
+    "votes": {"type": "array", "items": {"type": "object", "required": ["kind", "target_type", "target_id"]}},
     "not_included": {"type": "array", "items": {"type": "string"}}
   },
   "$defs": {
