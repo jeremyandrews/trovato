@@ -323,7 +323,15 @@ async fn bulk(
         )
         .await;
     let status = response.status();
-    (status, body_of(response).await)
+    // A redirect has no body worth reading; its address names the batch the
+    // list will report on.
+    let location = response
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = body_of(response).await;
+    (status, location.unwrap_or(body))
 }
 
 #[test]
@@ -447,12 +455,13 @@ async fn stored_status(app: &TestApp, id: Uuid) -> Option<i16> {
         .expect("read the item's status")
 }
 
-/// The flash the next `GET /admin/content` shows, which is where the bulk
+/// The flash the next `GET` of `at` shows (the address a bulk action redirected
+/// to, which names its batch), which is where the bulk
 /// action reports what it did.
-async fn flash_after(app: &TestApp, cookies: &str, bucket: &str) -> String {
+async fn flash_after(app: &TestApp, cookies: &str, bucket: &str, at: &str) -> String {
     let page = app
         .request_with_cookies(
-            Request::get("/admin/content")
+            Request::get(at)
                 .header("x-forwarded-for", test_ip_for(bucket))
                 .body(Body::empty())
                 .unwrap(),
@@ -501,7 +510,7 @@ fn bulk_publish_and_unpublish_change_exactly_the_selected_items() {
             "an item that was not selected must not change"
         );
         assert_eq!(
-            flash_after(app, &cookies, bucket).await,
+            flash_after(app, &cookies, bucket, &body).await,
             "Done: 2 items published."
         );
 
@@ -510,7 +519,7 @@ fn bulk_publish_and_unpublish_change_exactly_the_selected_items() {
         assert_eq!(stored_status(app, first).await, Some(0));
         assert_eq!(stored_status(app, second).await, Some(0));
         assert_eq!(
-            flash_after(app, &cookies, bucket).await,
+            flash_after(app, &cookies, bucket, &body).await,
             "Done: 2 items unpublished."
         );
     });
@@ -546,7 +555,7 @@ fn bulk_delete_removes_exactly_the_selected_items() {
             "an item that was not selected must not be deleted"
         );
         assert_eq!(
-            flash_after(app, &cookies, bucket).await,
+            flash_after(app, &cookies, bucket, &body).await,
             "Done: 2 items deleted."
         );
     });
@@ -566,7 +575,7 @@ fn an_id_naming_no_item_is_counted_as_failed_and_the_rest_still_happen() {
         assert_eq!(status, StatusCode::SEE_OTHER, "bulk publish: {body}");
         assert_eq!(stored_status(app, real).await, Some(1));
         assert_eq!(
-            flash_after(app, &cookies, bucket).await,
+            flash_after(app, &cookies, bucket, &body).await,
             "Error: 1 item published. Failed: 1."
         );
     });
@@ -614,7 +623,7 @@ fn a_selection_with_an_unreadable_id_writes_nothing() {
             Some(0),
             "no part of a selection with an unreadable id may be acted on"
         );
-        let flash = flash_after(app, &cookies, bucket).await;
+        let flash = flash_after(app, &cookies, bucket, "/admin/content").await;
         assert!(
             flash.starts_with("Error: Nothing was changed:")
                 && flash.contains("not a valid item id"),

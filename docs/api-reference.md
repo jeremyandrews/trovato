@@ -670,19 +670,40 @@ worked on from the network host.
 
 ## Batch Operations
 
+A batch runs one of the content list's bulk actions: `publish`, `unpublish`,
+`promote`, `demote`, `sticky`, `unsticky`, `delete` or `move_to_stage`. The
+content list's bulk form and this endpoint share one executor. It works in
+chunks of 100 items, as the user who submitted the batch: before every chunk it
+reads the batch again (a cancelled batch stops) and reads the user's roles from
+the database, and a user who no longer holds the permissions of the action stops
+the run, which is marked `failed`. An item the user may not change counts as
+failed and is left alone.
+
 ### Create Batch
 
 ```
 POST /api/v1/batch
 Content-Type: application/json
+X-CSRF-Token: <token>
 
-{"operation_type": "export", "params": { ... }}
+{"operation_type": "publish", "params": {"item_ids": ["<uuid>", "<uuid>"]}}
 ```
+
+`move_to_stage` also takes `"stage": "<stage uuid>"` in `params`. Each id counts
+once. A selection of 100 items or fewer has run when the call returns; a larger
+one is queued and runs in the background.
 
 **Response (201):**
 ```json
-{"id": "<uuid>", "status": "Pending"}
+{"id": "<uuid>", "status": "complete"}
 ```
+`status` is `pending` for a queued batch.
+
+**Errors:** 400 when `operation_type` names no bulk action, or `params` do not
+name at least one item id (or, for a move, a stage); 401 when nobody is signed
+in; 403 when the CSRF token is missing or the caller does not hold the
+permissions the action needs (the same ones the content list asks: `publish`
+needs an edit permission and `publish content`, `delete` a delete permission).
 
 ### Get Status
 
@@ -690,26 +711,33 @@ Content-Type: application/json
 GET /api/v1/batch/{id}
 ```
 
+Only the user who created the batch, or an administrator, can read it.
+
 **Response (200):**
 ```json
 {
   "id": "<uuid>",
-  "operation_type": "export",
-  "status": "Running",
+  "operation_type": "publish",
+  "status": "running",
   "progress": {
-    "total": 100,
-    "processed": 42,
-    "percentage": 42,
-    "current_operation": "Exporting items..."
+    "total": 250,
+    "processed": 100,
+    "percentage": 40,
+    "current_operation": "Publish selected"
   },
-  "result": null,
+  "result": {"succeeded": 100, "failed": 0, "chunks": 1},
   "error": null,
   "created": 1708000000,
   "updated": 1708000100
 }
 ```
 
-Status values: `Pending`, `Running`, `Completed`, `Failed`, `Cancelled`.
+Status values: `pending`, `running`, `complete`, `failed`, `cancelled`.
+
+When the batch is `complete`, `result` is `{ "succeeded", "failed", "chunks",
+"message" }`, where `message` is the sentence the content list shows ("250 items
+published." or "5 items published. Failed: 3."). A `failed` batch has the reason
+in `error`.
 
 ### Cancel Batch
 

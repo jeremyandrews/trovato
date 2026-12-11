@@ -43,19 +43,12 @@ const DELETE_FORM_ID: &str = "content_delete_form";
 /// The bulk form, offering `actions` and, when there are any, the stages a
 /// move can target. Both option lists are `(value, label)`; the action labels
 /// are English sources the form templates translate, the stage labels data.
-fn bulk_form(actions: &[(&str, &str)], stages: &[(String, &str)]) -> crate::form::Form {
+fn bulk_form(actions: Vec<(String, String)>, stages: &[(String, &str)]) -> crate::form::Form {
     let mut form = crate::form::Form::new(BULK_FORM_ID)
         .action("/admin/content/bulk?confirm=delete")
         .element(
             "action",
-            FormElement::select(
-                actions
-                    .iter()
-                    .map(|(value, label)| ((*value).to_string(), (*label).to_string()))
-                    .collect(),
-            )
-            .title("Bulk action")
-            .weight(0),
+            FormElement::select(actions).title("Bulk action").weight(0),
         );
     if !stages.is_empty() {
         // The target of "Move selected to stage"; the other actions ignore
@@ -203,9 +196,13 @@ async fn list_content(
                 .then_some(if admitted { "admin" } else { "item" })
         };
         let delete = deleter || allowed(&state, &item, "delete", &viewer).await;
+        // The confirmation screen needs `view` on the source, which an editor's
+        // row is not checked for above, so the link is offered on both.
+        let clone =
+            may_clone(&viewer, &item.item_type) && allowed(&state, &item, "view", &viewer).await;
         operations.insert(
             item.id.to_string(),
-            serde_json::json!({ "edit": edit, "translate": editor, "delete": delete }),
+            serde_json::json!({ "edit": edit, "translate": editor, "delete": delete, "clone": clone }),
         );
         shown.push(item);
     }
@@ -284,23 +281,17 @@ async fn list_content(
     context.insert("states", &states);
     context.insert("authors", &authors);
     context.insert("content_types", &content_types);
-    // The bulk select's options. Stage labels are data; the others are
-    // English sources the form templates translate.
-    let mut bulk_options = vec![
-        ("publish", "Publish selected"),
-        ("unpublish", "Unpublish selected"),
-        ("promote", "Promote selected to front page"),
-        ("demote", "Remove selected from front page"),
-        ("sticky", "Make selected sticky"),
-        ("unsticky", "Make selected not sticky"),
-        ("delete", "Delete selected"),
-    ];
-    if !stages.is_empty() {
-        bulk_options.push(("move_to_stage", "Move selected to stage"));
-    }
-    // Only the actions the viewer may take are offered; the bulk handler asks
-    // the same question again.
-    bulk_options.retain(|(action, _)| bulk_action_offered(&viewer, action));
+    // The bulk select's options, from the registry: only the actions the
+    // viewer may take, the same question the bulk handler asks again. The labels
+    // are English sources the form templates translate. A move is offered
+    // only when there is a stage to move to.
+    let bulk_options: Vec<(String, String)> = state
+        .batch_executor()
+        .registry()
+        .offered(&viewer)
+        .filter(|action| !action.needs_stage() || !stages.is_empty())
+        .map(|action| (action.name.clone(), action.label.clone()))
+        .collect();
     let stage_options: Vec<(String, &str)> = stages
         .iter()
         .map(|s| (s.id.to_string(), s.label.as_str()))
@@ -313,7 +304,7 @@ async fn list_content(
             &state,
             &session,
             &user,
-            bulk_form(&bulk_options, &stage_options),
+            bulk_form(bulk_options, &stage_options),
             &[],
         )
         .await
@@ -324,6 +315,9 @@ async fn list_content(
     };
     context.insert("bulk_form", &bulk_form_html);
     context.insert("bulk_form_id", BULK_FORM_ID);
+    if let Some(panel) = show_batch(&state, &session, &viewer, params.get("batch")).await {
+        context.insert("batch", &panel);
+    }
     let list = query.view(total, items.len(), Some(&sort));
     // The filter's selects: the type (its labels are data) and the status.
     let type_options: Vec<(String, String)> = content_types
@@ -834,11 +828,19 @@ async fn render_content_form_page(
                 "/admin/content/:id",
                 &path,
                 Some(&item_id.to_string()),
-                vec![
-                    serde_json::json!({"title": "View", "path": format!("/item/{item_id}"), "active": false}),
-                    serde_json::json!({"title": "Edit", "path": &path, "active": true}),
-                    serde_json::json!({"title": "Revisions", "path": format!("/item/{item_id}/revisions"), "active": false}),
-                ],
+                {
+                    let mut tabs = vec![
+                        serde_json::json!({"title": "View", "path": format!("/item/{item_id}"), "active": false}),
+                        serde_json::json!({"title": "Edit", "path": &path, "active": true}),
+                        serde_json::json!({"title": "Revisions", "path": format!("/item/{item_id}/revisions"), "active": false}),
+                    ];
+                    if may_clone(user_ctx, &item.item_type)
+                        && allowed(state, item, "view", user_ctx).await
+                    {
+                        tabs.push(serde_json::json!({"title": "Clone", "path": format!("/admin/content/{item_id}/clone"), "active": false}));
+                    }
+                    tabs
+                },
             ),
         );
     }
@@ -1592,6 +1594,161 @@ async fn delete_content(
     }
 }
 
+/// The clone confirmation form's id.
+const CLONE_FORM_ID: &str = "clone_content_form";
+
+/// Whether `viewer` may clone an item of `item_type`: held implicitly by an
+/// administrator and by `administer content`, as the permission grid lists it
+/// (B306).
+fn may_clone(viewer: &crate::tap::UserContext, item_type: &str) -> bool {
+    crate::content::ItemService::may_clone(viewer, item_type)
+}
+
+/// The clone confirmation form: a checkbox for translations, shown only when
+/// the source has any, and a Clone button.
+fn clone_form(has_translations: bool) -> crate::form::Form {
+    use crate::form::FormElement;
+    let mut form = crate::form::Form::new(CLONE_FORM_ID);
+    if has_translations {
+        form = form.element(
+            "with_translations",
+            FormElement::checkbox()
+                .title("Also copy translations")
+                .weight(0),
+        );
+    }
+    form.element("op", FormElement::submit("Clone").weight(10))
+}
+
+/// GET /admin/content/{id}/clone
+async fn clone_content_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(item_id): Path<uuid::Uuid>,
+) -> Response {
+    let user = match require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let viewer = admin_user_context(&state, &user).await;
+    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
+        return render_not_found();
+    };
+    if !may_clone(&viewer, &item.item_type) || !allowed(&state, &item, "view", &viewer).await {
+        return render_forbidden("You do not have permission to clone this content.");
+    }
+    render_clone_form(&state, &session, &user, &item, &[]).await
+}
+
+async fn render_clone_form(
+    state: &AppState,
+    session: &Session,
+    user: &crate::models::User,
+    item: &crate::models::Item,
+    errors: &[crate::form::ValidationError],
+) -> Response {
+    let translations = state
+        .items()
+        .list_translations(item.id)
+        .await
+        .unwrap_or_default();
+    let form_html = match super::admin_form::render(
+        state,
+        session,
+        user,
+        clone_form(!translations.is_empty()),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+
+    let mut context = tera::Context::new();
+    context.insert("item", item);
+    context.insert("clone_form", &form_html);
+    context.insert("path", &format!("/admin/content/{}/clone", item.id));
+
+    let viewer = super::helpers::user_context_for(state, user).await;
+    render_admin_template(state, &viewer, "admin/content-clone.html", context).await
+}
+
+/// POST /admin/content/{id}/clone
+async fn clone_content_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(item_id): Path<uuid::Uuid>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let viewer = admin_user_context(&state, &user).await;
+    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
+        return render_not_found();
+    };
+    if !may_clone(&viewer, &item.item_type) || !allowed(&state, &item, "view", &viewer).await {
+        return render_forbidden("You do not have permission to clone this content.");
+    }
+
+    let form_state =
+        match super::admin_form::check(&state, &session, &user, &posted, CLONE_FORM_ID, Vec::new())
+            .await
+        {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                return render_clone_form(&state, &session, &user, &item, &errors).await;
+            }
+            Err(Err(response)) => return response,
+        };
+
+    let with_translations = posted.contains("with_translations");
+    match state
+        .items()
+        .clone_item_localized(
+            item_id,
+            &viewer,
+            with_translations,
+            state.locale().map(|l| l.as_ref()),
+        )
+        .await
+    {
+        Ok(new_item) => {
+            admin_form::submitted(&state, &user, &form_state, &posted).await;
+            tracing::info!(source_id = %item_id, new_item_id = %new_item.id, "content cloned");
+            flash::set(
+                &session,
+                flash::Level::Status,
+                "The item was cloned as a new draft.",
+            )
+            .await;
+            // The admin edit form needs `edit any content`; an editor without
+            // it edits through the item page's own form, decided per item.
+            let destination = if viewer.can(EDIT_ANY_CONTENT) {
+                format!("/admin/content/{}/edit", new_item.id)
+            } else {
+                format!("/item/{}/edit", new_item.id)
+            };
+            Redirect::to(&destination).into_response()
+        }
+        Err(e) => {
+            // A refusal the person can read: a field, publish or file gate, or
+            // a value the field check rejects.
+            if let Some(errors) = write_refusal(&e) {
+                return render_clone_form(&state, &session, &user, &item, &errors).await;
+            }
+            if e.to_string().contains("access denied") {
+                return render_forbidden("You may not clone this item.");
+            }
+            tracing::error!(error = %e, "failed to clone content");
+            render_server_error("Failed to clone content.")
+        }
+    }
+}
+
 /// Bulk action form data, read from the body the content list screen posts.
 ///
 /// The screen posts one `ids[]` pair per checked box. That shape is read by
@@ -1654,8 +1811,55 @@ impl BulkActionForm {
     }
 }
 
-/// The bulk actions that set an item's promote or sticky flag.
-const PROMOTION_ACTIONS: &[&str] = &["promote", "demote", "sticky", "unsticky"];
+/// The bulk action the list is showing, from its `?batch=<id>`.
+///
+/// A batch that has ended is told as a flash message, the way the list has
+/// always reported a bulk action, so it reads and is styled as every other
+/// outcome. It is set again on every visit to the URL while the batch record lives. A running one is returned for the progress
+/// panel above the table. Only the person who submitted the batch, or an
+/// administrator, sees either; an id that is not a batch, or not theirs, shows
+/// nothing.
+async fn show_batch(
+    state: &AppState,
+    session: &Session,
+    viewer: &crate::tap::UserContext,
+    id: Option<&String>,
+) -> Option<serde_json::Value> {
+    use crate::batch::BatchStatus;
+    use crate::i18n::UiMessage;
+
+    let id = uuid::Uuid::parse_str(id?).ok()?;
+    let operation = state.batch().get(id).await.ok().flatten()?;
+    if operation.owner_id != viewer.id && !viewer.is_admin() {
+        return None;
+    }
+    let progress = &operation.progress;
+    let message = match operation.status {
+        BatchStatus::Pending | BatchStatus::Running => {
+            return Some(serde_json::json!({
+                "id": operation.id,
+                "processed": progress.processed,
+                "total": progress.total,
+                "percentage": progress.percentage,
+            }));
+        }
+        BatchStatus::Complete => operation
+            .result
+            .as_ref()
+            .and_then(|r| r.get("message_ui"))
+            .and_then(|m| serde_json::from_value::<UiMessage>(m.clone()).ok())?,
+        BatchStatus::Failed => UiMessage::new("The bulk action stopped: {reason}")
+            .arg("reason", operation.error.unwrap_or_default())
+            .error(),
+        BatchStatus::Cancelled => {
+            UiMessage::new("The bulk action was cancelled after {processed} of {total} items.")
+                .arg("processed", progress.processed.to_string())
+                .arg("total", progress.total.to_string())
+        }
+    };
+    flash::set(session, flash::Level::Status, message).await;
+    None
+}
 
 /// Bulk operations on content items.
 ///
@@ -1690,36 +1894,29 @@ async fn bulk_content_action(
     // A bulk action is gated on the permissions for the action it performs, not
     // on one permission for the whole screen: bulk delete is a delete, and a
     // role that may publish must not get a delete for free by routing it
-    // through this endpoint. Bulk publish and unpublish each change an item's
-    // published state, so they need `publish content` on top of the edit
-    // permission — the same answer `ItemService::gate_publish` would give one
-    // item at a time, asked once here so the screen refuses rather than
-    // reporting every item as failed. A move to another stage is an edit, and
-    // each item's move is then decided by the workflow in
-    // `ItemService::update`. An unrecognized action asks for the edit
-    // permission and is then rejected as unknown below.
-    let required = bulk_permissions(&form.action);
-    let mut holder = None;
-    for permissions in required {
-        match require_any_permission(&state, &session, permissions).await {
-            Ok(user) => holder = Some(user),
-            Err(redirect) => return redirect,
+    // through this endpoint. The registry holds each action's permission sets
+    // (publish and unpublish need `publish content` on top of the edit
+    // permission, promote and sticky the publish or administer permission),
+    // asked once here so the screen refuses rather than reporting every item as
+    // failed; the executor asks again, as the user the database has, before
+    // every chunk. A move to another stage is an edit, and each item's move is
+    // then decided by the workflow in `ItemService::update`. An unrecognized
+    // action asks for the edit permission and is then rejected as unknown below.
+    let registry = state.batch_executor().registry();
+    let action = registry.get(&form.action);
+    let user = match action {
+        Some(_) => require_login(&state, &session).await,
+        None => {
+            require_any_permission(&state, &session, &[EDIT_ANY_CONTENT, "edit own content"]).await
         }
-    }
-    let Some(user) = holder else {
-        // Unreachable: every arm above names at least one permission.
-        return render_server_error("No permission to check for this action.");
     };
-    // Promote and sticky are set by a holder of `publish content` or
-    // `administer content`, the answer `ItemService::gate_promotion` gives one
-    // item at a time, asked once here for the same reason as publish above.
-    if PROMOTION_ACTIONS.contains(&form.action.as_str()) {
-        let ctx = admin_user_context(&state, &user).await;
-        if !(ctx.can(crate::content::PUBLISH_CONTENT)
-            || ctx.can(crate::content::ADMINISTER_CONTENT))
-        {
-            return render_forbidden("You may not promote items or make them sticky.");
-        }
+    let user = match user {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let user_ctx = admin_user_context(&state, &user).await;
+    if action.is_some_and(|action| !action.permits(&user_ctx)) {
+        return render_forbidden("You do not have permission to view this page.");
     }
     // The form token and the saved state of the list's bulk form. The
     // confirmation page rebuilds a bulk delete under this form's id, so a
@@ -1736,12 +1933,7 @@ async fn bulk_content_action(
             Err(Err(response)) => return response,
         };
 
-    // Validate action before processing
-    if !matches!(
-        form.action.as_str(),
-        "publish" | "unpublish" | "delete" | "move_to_stage"
-    ) && !PROMOTION_ACTIONS.contains(&form.action.as_str())
-    {
+    let Some(action) = action else {
         flash::set(
             &session,
             flash::Level::Error,
@@ -1750,7 +1942,7 @@ async fn bulk_content_action(
         )
         .await;
         return Redirect::to("/admin/content").into_response();
-    }
+    };
 
     // Never act on part of a selection the browser did not send cleanly. The
     // value is echoed escaped and cut short: it is whatever the client sent.
@@ -1779,13 +1971,14 @@ async fn bulk_content_action(
     // A move needs a target, and the target must be a stage id. Refused whole,
     // before any write; whether the stage exists, and whether this user may
     // move each item there, is the service's decision per item.
-    let target_stage = if form.action == "move_to_stage" {
+    let mut params = serde_json::json!({ "item_ids": form.ids });
+    if action.needs_stage() {
         match form
             .stage
             .as_deref()
             .and_then(|v| uuid::Uuid::parse_str(v.trim()).ok())
         {
-            Some(stage) => Some(stage),
+            Some(stage) => params["stage"] = serde_json::json!(stage),
             None => {
                 flash::set(
                     &session,
@@ -1796,146 +1989,19 @@ async fn bulk_content_action(
                 return Redirect::to("/admin/content").into_response();
             }
         }
-    } else {
-        None
-    };
-
-    let user_ctx = admin_user_context(&state, &user).await;
-
-    let mut success_count = 0u32;
-    let mut fail_count = 0u32;
-    match form.action.as_str() {
-        "publish" | "unpublish" => {
-            let new_status: i16 = if form.action == "publish" { 1 } else { 0 };
-            for id in &form.ids {
-                let update = crate::models::UpdateItem {
-                    author_id: None,
-                    created: None,
-                    stage_id: None,
-                    title: None,
-                    status: Some(new_status),
-                    fields: None,
-                    promote: None,
-                    sticky: None,
-                    log: Some(format!("Bulk {}", form.action)),
-                };
-                // `Ok(None)` is an id that names no item: a failure, as the
-                // delete arm's `Ok(false)` is, not a success.
-                match state.items().update(*id, update, &user_ctx).await {
-                    Ok(Some(_)) => success_count += 1,
-                    Ok(None) => fail_count += 1,
-                    Err(e) => {
-                        tracing::warn!(item_id = %id, error = %e, "bulk action failed");
-                        fail_count += 1;
-                    }
-                }
-            }
-        }
-        "promote" | "demote" | "sticky" | "unsticky" => {
-            let (promote, sticky) = match form.action.as_str() {
-                "promote" => (Some(1), None),
-                "demote" => (Some(0), None),
-                "sticky" => (None, Some(1)),
-                _ => (None, Some(0)),
-            };
-            for id in &form.ids {
-                let update = crate::models::UpdateItem {
-                    author_id: None,
-                    created: None,
-                    stage_id: None,
-                    title: None,
-                    status: None,
-                    fields: None,
-                    promote,
-                    sticky,
-                    log: Some(format!("Bulk {}", form.action)),
-                };
-                match state.items().update(*id, update, &user_ctx).await {
-                    Ok(Some(_)) => success_count += 1,
-                    Ok(None) => fail_count += 1,
-                    Err(e) => {
-                        tracing::warn!(item_id = %id, error = %e, "bulk action failed");
-                        fail_count += 1;
-                    }
-                }
-            }
-        }
-        "move_to_stage" => {
-            for id in &form.ids {
-                let update = crate::models::UpdateItem {
-                    author_id: None,
-                    created: None,
-                    stage_id: target_stage,
-                    title: None,
-                    status: None,
-                    fields: None,
-                    promote: None,
-                    sticky: None,
-                    log: Some("Bulk move to stage".to_string()),
-                };
-                match state.items().update(*id, update, &user_ctx).await {
-                    Ok(Some(_)) => success_count += 1,
-                    Ok(None) => fail_count += 1,
-                    Err(e) => {
-                        tracing::warn!(item_id = %id, error = %e, "bulk move failed");
-                        fail_count += 1;
-                    }
-                }
-            }
-        }
-        "delete" => {
-            for id in &form.ids {
-                match state.items().delete(*id, &user_ctx).await {
-                    Ok(true) => success_count += 1,
-                    Ok(false) => fail_count += 1,
-                    Err(e) => {
-                        tracing::warn!(item_id = %id, error = %e, "bulk delete failed");
-                        fail_count += 1;
-                    }
-                }
-            }
-        }
-        _ => unreachable!(), // Validated above
     }
 
-    // One whole sentence per action, singular and plural, so each can be
-    // translated; the failures are a second sentence of their own.
-    let (one, many) = match form.action.as_str() {
-        "publish" => ("{count} item published.", "{count} items published."),
-        "unpublish" => ("{count} item unpublished.", "{count} items unpublished."),
-        "delete" => ("{count} item deleted.", "{count} items deleted."),
-        "move_to_stage" => ("{count} item moved.", "{count} items moved."),
-        "promote" => (
-            "{count} item promoted to the front page.",
-            "{count} items promoted to the front page.",
-        ),
-        "demote" => (
-            "{count} item removed from the front page.",
-            "{count} items removed from the front page.",
-        ),
-        "sticky" => ("{count} item made sticky.", "{count} items made sticky."),
-        "unsticky" => (
-            "{count} item made not sticky.",
-            "{count} items made not sticky.",
-        ),
-        _ => unreachable!(),
+    // The one submit path: a selection that fits in this request has run when
+    // this returns, a larger one runs on the queue. Either way the list shows
+    // the batch, so a person sees where it is and how it ended.
+    let operation = match super::batch::submit_batch(&state, &user_ctx, &form.action, params).await
+    {
+        Ok(operation) => operation,
+        Err(e) => return e.into_response(),
     };
-    let msg = if fail_count > 0 {
-        // The failures follow as a number: "2 items published. Failed: 1."
-        crate::i18n::UiMessage::new(format!("{one} Failed: {{failed}}."))
-            .plural(
-                format!("{many} Failed: {{failed}}."),
-                i64::from(success_count),
-            )
-            .arg("failed", fail_count.to_string())
-            .error()
-    } else {
-        crate::i18n::UiMessage::new(one).plural(many, i64::from(success_count))
-    };
-    flash::set(&session, flash::Level::Status, msg).await;
     admin_form::submitted(&state, &user, &form_state, &posted).await;
 
-    Redirect::to("/admin/content").into_response()
+    Redirect::to(&format!("/admin/content?batch={}", operation.id)).into_response()
 }
 
 /// Build admin content routes.
@@ -1956,37 +2022,11 @@ pub fn router() -> Router<AppState> {
             "/admin/content/{id}/delete",
             get(delete_content_form).post(delete_content),
         )
+        .route(
+            "/admin/content/{id}/clone",
+            get(clone_content_form).post(clone_content_submit),
+        )
         .route("/admin/content/bulk", post(bulk_content_action))
-}
-
-/// The permission sets a bulk action needs: one of each set must be held. The
-/// "own" permissions admit an author to act on their own items, as on Drupal;
-/// every item is then checked by the service, so an author's selection of
-/// someone else's item fails for that item and changes nothing.
-fn bulk_permissions(action: &str) -> &'static [&'static [&'static str]] {
-    const EDIT: &[&str] = &["edit any content", "edit own content"];
-    const DELETE: &[&str] = &["delete any content", "delete own content"];
-    const PUBLISH: &[&str] = &[crate::content::PUBLISH_CONTENT];
-    match action {
-        "delete" => &[DELETE],
-        "publish" | "unpublish" => &[EDIT, PUBLISH],
-        _ => &[EDIT],
-    }
-}
-
-/// Whether the content list offers a bulk action to this viewer: the
-/// permissions `bulk_permissions` names, and for promote and sticky the
-/// publish or administer permission the bulk handler also asks for.
-fn bulk_action_offered(viewer: &crate::tap::UserContext, action: &str) -> bool {
-    let holds = bulk_permissions(action)
-        .iter()
-        .all(|set| set.iter().any(|p| viewer.can(p)));
-    if PROMOTION_ACTIONS.contains(&action) {
-        return holds
-            && (viewer.can(crate::content::PUBLISH_CONTENT)
-                || viewer.can(crate::content::ADMINISTER_CONTENT));
-    }
-    holds
 }
 
 #[cfg(test)]

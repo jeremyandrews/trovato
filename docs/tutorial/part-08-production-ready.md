@@ -48,8 +48,9 @@ EOF
   Without it, `/metrics` answers 404 to everyone outside the container.
 - **`HEALTH_TOKEN`** does the same for the detailed health report.
 - **`CRON_KEY`** is the secret in `/cron/{key}`, the address an outside caller
-  uses to run the scheduled tasks. Unset, it is `default-cron-key`, which anyone
-  can guess. Until now it was `tutorial-cron-key`.
+  uses to run the scheduled tasks. Unset or empty, HTTP cron is switched off and
+  the route refuses every key; the built-in scheduler still runs cron. Generate
+  one with `openssl rand -hex 32`.
 
 `METRICS_TOKEN` and `HEALTH_TOKEN` must be at least 32 characters. With a shorter
 one the kernel refuses to start, and `docker logs ritrovo-kernel` says why:
@@ -700,6 +701,19 @@ The redirect works at once, on every server. Do the same whenever you change an
 alias, on the aliases screen or in an item's **URL Alias** field. The
 **Redirects** list also holds the redirects the kernel made for the gathers
 Ritrovo gave an alias in Part 2.
+
+You will not always remember to do this at the moment an address changes.
+**Reports > Page not found** (`/admin/reports/page-not-found`) lists every
+address a visitor requested that the site answered 404 for, aggregated by
+path and language, most frequent first, with the referring page that sent
+them there. While the redirects plugin is on, each row has a **Create
+redirect** link that opens the add form with the broken path already filled
+in, so fixing a stale link a visitor actually hit takes the same two clicks
+as the walkthrough above, starting from the report instead of from memory.
+Its own settings screen, **Reports > Page not found > Settings**, holds how
+long an entry is kept, how many rows it keeps at most, and a list of paths it
+never bothers recording (the common scans for another CMS's admin and
+install files, out of the box).
 
 > **Do it this way.** Keep secrets in an env file outside the repository, each
 > from `openssl rand -hex 32`, and put tokens on health and metrics

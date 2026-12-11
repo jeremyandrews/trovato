@@ -216,6 +216,10 @@ struct AppStateInner {
     /// Batch operations service.
     batch: Arc<BatchService>,
 
+    /// Runs the bulk actions of the content list and `/api/v1/batch`; holds the
+    /// registry of them.
+    batch_executor: Arc<crate::batch::BatchExecutor>,
+
     /// Stage service for publish operations.
     stage: Arc<StageService>,
 
@@ -328,6 +332,9 @@ struct AppStateInner {
     /// The configured front page path, cached, and the application `/` is
     /// dispatched through (`routes::front`).
     front_page: crate::routes::front::FrontPageConfig,
+
+    /// The 404 log's channel, writer and settings (B306).
+    not_found_log: crate::middleware::not_found_log::NotFoundLogState,
 
     /// Comment service (available when comments plugin is enabled).
     ///
@@ -1430,6 +1437,10 @@ impl AppState {
         // check_access + field-access seam over its result page.
         gather.set_item_service(items.clone());
 
+        // The ranked candidate provider plugins (`trovato_semantic`) are called
+        // through the same dispatcher and services every tap is.
+        gather.set_ranked_plugins(tap_dispatcher.clone(), tap_services.clone());
+
         // Late-bind the lightweight-record registry into gather (P11g / D-54), so
         // a gather naming a `record_type` resolves it to its table + field map.
         gather.set_record_types(record_types.clone());
@@ -1459,6 +1470,16 @@ impl AppState {
 
         // Create batch service
         let batch = Arc::new(BatchService::new(redis.clone()));
+        // The one executor of bulk actions, and the cron service that drains
+        // the batch queue with it.
+        let batch_executor = Arc::new(crate::batch::BatchExecutor::new(
+            batch.clone(),
+            items.clone(),
+            permissions.clone(),
+            db.clone(),
+            Arc::new(crate::batch::BulkActionRegistry::kernel_actions()),
+        ));
+        cron.set_batch_executor(batch_executor.clone());
 
         // Create stage service
         let stage = Arc::new(
@@ -1520,6 +1541,9 @@ impl AppState {
             audit_trail.clone(),
             Some(redirect_cache.clone()),
         ));
+        let not_found_log = crate::middleware::not_found_log::NotFoundLogState::new(
+            crate::middleware::not_found_log::NotFoundLogSettings::load(&db).await,
+        );
         let menu_links = Arc::new(services::menu_link::MenuLinkService::new(
             db.clone(),
             audit_trail.clone(),
@@ -1815,6 +1839,7 @@ impl AppState {
                 metrics,
                 rate_limiter,
                 batch,
+                batch_executor,
                 stage,
                 languages: parking_lot::RwLock::new(language_set),
                 users,
@@ -1847,6 +1872,7 @@ impl AppState {
                 locale,
                 redirect_cache,
                 front_page: crate::routes::front::FrontPageConfig::default(),
+                not_found_log,
                 comments,
                 tenant_domains: tenant_domains.clone(),
             }),
@@ -2029,6 +2055,7 @@ impl AppState {
                 self.front_page().clear();
                 self.gather().clear_site_settings();
                 self.items().view_counter().clear();
+                self.not_found_log().reload_settings(self.db()).await;
             }
             CacheKind::Themes => {
                 // A failed read keeps the map in use; retried next poll.
@@ -2421,6 +2448,11 @@ impl AppState {
         &self.inner.batch
     }
 
+    /// The executor of bulk actions, and through it their registry.
+    pub fn batch_executor(&self) -> &Arc<crate::batch::BatchExecutor> {
+        &self.inner.batch_executor
+    }
+
     /// Get the stage service.
     pub fn stage(&self) -> &Arc<StageService> {
         &self.inner.stage
@@ -2676,6 +2708,11 @@ impl AppState {
     /// The hostname-to-tenant directory `TenantResolution::Host` reads.
     pub fn tenant_domains(&self) -> &Arc<crate::middleware::TenantDirectory> {
         &self.inner.tenant_domains
+    }
+
+    /// The 404 log's channel, writer and settings.
+    pub fn not_found_log(&self) -> &crate::middleware::not_found_log::NotFoundLogState {
+        &self.inner.not_found_log
     }
 
     /// Get the comment service (if comments plugin is enabled).
