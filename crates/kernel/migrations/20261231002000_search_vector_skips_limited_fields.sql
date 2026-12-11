@@ -4,7 +4,7 @@
 -- field holds would find the item for a viewer who may not see that field.
 -- A field whose `settings.access.view` is true is left out of it; the screen
 -- that sets the limit recomputes the type's vectors. The rest of the function
--- is 20261215000001_link_list_telephone_search.sql, which this replaces.
+-- is 20261231001901_item_search_vector_has_page.sql, which this replaces.
 CREATE OR REPLACE FUNCTION item_search_vector(
     p_id UUID,
     p_type TEXT,
@@ -18,8 +18,14 @@ DECLARE
     comment_text TEXT;
     switches JSONB;
     item_comment_mode TEXT;
+    type_settings JSONB;
 BEGIN
-    SELECT settings->'search' INTO switches FROM item_type WHERE type = p_type;
+    SELECT settings INTO type_settings FROM item_type WHERE type = p_type;
+    IF type_settings->>'has_page' = 'false' THEN
+        RETURN ''::tsvector;
+    END IF;
+
+    switches := type_settings->'search';
     IF jsonb_typeof(switches) = 'object' AND switches->'include' = 'false'::jsonb THEN
         RETURN ''::tsvector;
     END IF;
