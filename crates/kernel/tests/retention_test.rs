@@ -75,7 +75,9 @@ fn input(author: Uuid, title: &str) -> CreateItem {
         status: Some(1),
         promote: None,
         sticky: None,
-        fields: None,
+        fields: Some(
+            serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" }),
+        ),
         stage_id: None,
         language: Some("en".to_string()),
         log: None,
