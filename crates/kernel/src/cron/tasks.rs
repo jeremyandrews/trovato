@@ -32,6 +32,8 @@ pub struct CronTasks {
     /// The site log's retention: days and rows, the smaller set kept. From
     /// [`crate::config::RuntimeConfig`]; the defaults otherwise.
     system_log_retention: (i64, i64),
+    /// Days an erased account's id stays in the erasure ledger.
+    erasure_ledger_retention_days: i64,
     /// How the update check reaches the release endpoint, and whether it may.
     ///
     /// `None` disables the check outright, which is what `UPDATE_CHECK=0` produces
@@ -78,6 +80,8 @@ impl CronTasks {
                 crate::system_log::DEFAULT_RETENTION_DAYS,
                 crate::system_log::DEFAULT_MAX_ROWS,
             ),
+            erasure_ledger_retention_days:
+                crate::services::user_erasure::DEFAULT_LEDGER_RETENTION_DAYS,
             update_check: None,
             archive_worker: None,
         }
@@ -96,6 +100,8 @@ impl CronTasks {
                 crate::system_log::DEFAULT_RETENTION_DAYS,
                 crate::system_log::DEFAULT_MAX_ROWS,
             ),
+            erasure_ledger_retention_days:
+                crate::services::user_erasure::DEFAULT_LEDGER_RETENTION_DAYS,
             update_check: None,
             archive_worker: None,
         }
@@ -191,6 +197,25 @@ impl CronTasks {
         if max_rows > 0 {
             self.system_log_retention.1 = max_rows;
         }
+    }
+
+    /// Set how long the erasure ledger keeps an id; a value that is not
+    /// positive keeps the default.
+    pub fn set_erasure_ledger_retention_days(&mut self, days: i64) {
+        if days > 0 {
+            self.erasure_ledger_retention_days = days;
+        }
+    }
+
+    /// Drop ledger entries older than the ledger's window.
+    pub async fn prune_erasure_ledger(&self) -> Result<u64> {
+        crate::services::user_erasure::prune_ledger(
+            &self.pool,
+            self.erasure_ledger_retention_days,
+            chrono::Utc::now(),
+        )
+        .await
+        .context("failed to prune the erasure ledger")
     }
 
     /// Prune the site log to the smaller of its day and row caps.
