@@ -1,0 +1,45 @@
+{
+  "label": "10m rerun requests 400",
+  "requests": 400,
+  "concurrency": 1,
+  "cold": true,
+  "signed_in": false,
+  "pages": {
+    "category": {
+      "path": "/blog/tag/topic-1",
+      "median_ms": 678.111484,
+      "p99_ms": 1190.727509,
+      "runs": [
+        {
+          "median_ms": 678.111484,
+          "p99_ms": 1190.727509,
+          "errors": 0
+        }
+      ]
+    },
+    "front": {
+      "path": "/",
+      "median_ms": 50.652389,
+      "p99_ms": 215.16183999999998,
+      "runs": [
+        {
+          "median_ms": 50.652389,
+          "p99_ms": 215.16183999999998,
+          "errors": 0
+        }
+      ]
+    },
+    "item": {
+      "path": "/item/a591c6c4-50e5-480f-1005-e982d8a76703",
+      "median_ms": 32.609055999999995,
+      "p99_ms": 134.035988,
+      "runs": [
+        {
+          "median_ms": 32.609055999999995,
+          "p99_ms": 134.035988,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

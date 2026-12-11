@@ -1,0 +1,18 @@
+front run 1: median 44.05 ms, p99 146.69 ms, 0 errors
+front run 2: median 40.30 ms, p99 160.76 ms, 0 errors
+front run 3: median 37.06 ms, p99 88.21 ms, 0 errors
+item run 1: median 19.94 ms, p99 117.85 ms, 0 errors
+item run 2: median 20.51 ms, p99 32.17 ms, 0 errors
+item run 3: median 20.93 ms, p99 38.63 ms, 0 errors
+feed run 1: median 43.72 ms, p99 98.40 ms, 0 errors
+feed run 2: median 41.27 ms, p99 62.29 ms, 0 errors
+feed run 3: median 40.88 ms, p99 65.24 ms, 0 errors
+category run 1: median 410.35 ms, p99 1024.74 ms, 0 errors
+category run 2: median 463.46 ms, p99 1479.24 ms, 0 errors
+category run 3: median 427.19 ms, p99 1336.04 ms, 0 errors
+| page | median ms | p99 ms | runs (median / p99) | errors |
+|---|---|---|---|---|
+| category | 427.19 | 1336.04 | 410.35 / 1024.74, 463.46 / 1479.24, 427.19 / 1336.04 | 0 |
+| feed | 41.27 | 65.24 | 43.72 / 98.40, 41.27 / 62.29, 40.88 / 65.24 | 0 |
+| front | 40.30 | 146.69 | 44.05 / 146.69, 40.30 / 160.76, 37.06 / 88.21 | 0 |
+| item | 20.51 | 38.63 | 19.94 / 117.85, 20.51 / 32.17, 20.93 / 38.63 | 0 |

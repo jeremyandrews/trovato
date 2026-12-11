@@ -29,7 +29,7 @@ def goose(d, scen, users):
 
 
 def gmed(runs, name, key):
-    vals = [r[name][key] for r in runs if name in r and key in r[name]]
+    vals = [r[name][key] for r in runs if name in r and r[name].get(key) is not None]
     return statistics.median(vals) if vals else None
 
 
@@ -62,12 +62,19 @@ def main():
     cold = bench(d, "cold-anonymous")
     a8 = goose(d, "anonymous", 8)
     ed = goose(d, "editor", 8)
+    ed_src = "editor, 8 users"
+    if ed and all(r["_all"]["count"] == 0 for r in ed):
+        files = sorted(glob.glob(f"{d}/goose-editor-8-timeout300-run*.md"))
+        ed = [goose_md(f) for f in files]
+        ed_src = "editor, 8 users, `--timeout 300` (the default runs could not start)"
     rows = []
 
     def row(name, tp50, tp99, tput, mp50, mp99, mtput, nerr, src):
         parts = [("p50", mp50 <= tp50 if mp50 is not None else None),
                  ("p99", mp99 <= tp99 if mp99 is not None else None),
                  ("throughput", mtput >= tput if mtput is not None else None)]
+        if mp50 is None and mp99 is None:
+            parts = [("not measured", False)]
         v = verdict(parts)
         if nerr:
             v += "; errors: timing not trusted until explained"
@@ -88,10 +95,10 @@ def main():
     adm = wadm["admin"]
     row("Authenticated editor page (admin content list)", 20, 80, 100, adm["median_ms"], adm["p99_ms"],
         gmed(ed, "admin_content", "rps"), errs(wadm, "admin") + gfails(ed, "admin_content"),
-        "`warm-admin.json` admin; req/s: Goose `admin_content`, editor, 8 users")
+        f"`warm-admin.json` admin; req/s: Goose `admin_content`, {ed_src}")
     row("Item save (authenticated editor)", 40, 150, 50, gmed(ed, "save", "p50"), gmed(ed, "save", "p99"),
         gmed(ed, "save", "rps"), gfails(ed, "save"),
-        "Goose `save`, editor, 8 users (form post plus the page it redirects to, to its headers)")
+        f"Goose `save`, {ed_src} (form post plus the page it redirects to, to its headers)")
 
     print(f"| Scenario | Target p50 ms | Target p99 ms | Target req/s | Measured p50 ms | Measured p99 ms | Measured req/s | Errors | Result | Source |")
     print("|---|---|---|---|---|---|---|---|---|---|")

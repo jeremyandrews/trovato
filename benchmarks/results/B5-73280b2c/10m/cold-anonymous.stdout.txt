@@ -1,0 +1,16 @@
+--cold: concurrency forced to 1, no warmup, 200 requests per page per run
+(--concurrency 8 ignored: a cold request is never raced by another)
+item run 1: median 32.39 ms, p99 120.49 ms, 0 errors
+item run 2: median 34.57 ms, p99 113.69 ms, 0 errors
+item run 3: median 45.49 ms, p99 122.91 ms, 0 errors
+front run 1: median 83.53 ms, p99 196.33 ms, 0 errors
+front run 2: median 81.15 ms, p99 202.12 ms, 0 errors
+front run 3: median 71.99 ms, p99 178.92 ms, 0 errors
+category run 1: median 474.45 ms, p99 1182.49 ms, 0 errors
+category run 2: median 472.03 ms, p99 1250.33 ms, 0 errors
+category run 3: median 476.17 ms, p99 1295.17 ms, 0 errors
+| page | median ms | p99 ms | runs (median / p99) | errors |
+|---|---|---|---|---|
+| category | 474.45 | 1250.33 | 474.45 / 1182.49, 472.03 / 1250.33, 476.17 / 1295.17 | 0 |
+| front | 81.15 | 196.33 | 83.53 / 196.33, 81.15 / 202.12, 71.99 / 178.92 | 0 |
+| item | 34.57 | 120.49 | 32.39 / 120.49, 34.57 / 113.69, 45.49 / 122.91 | 0 |

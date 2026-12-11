@@ -75,6 +75,8 @@ def goose_md(path):
         if len(cells) < 3 or cells[1] in ("Name", "----") or set(cells[1]) <= set("-: "):
             continue
         name = cells[1] or "Aggregated"
+        if name.startswith("\u2514"):  # Goose's per status code sub-row
+            continue
         num = lambda x: float(x.replace(",", ""))
         if section == "## Request Metrics":
             out.setdefault(name, {}).update(count=int(num(cells[2])), fails=int(num(cells[3])), rps=num(cells[7]))
@@ -82,7 +84,10 @@ def goose_md(path):
             out.setdefault(name, {}).update(p50=num(cells[2]), p99=num(cells[8]))
         elif section == "## Status Code Metrics" and name in out:
             out[name]["codes"] = cells[2]
-    agg = out.pop("Aggregated")
+    agg = out.pop("Aggregated", None)
+    if agg is None:  # a run that made no request (its scenario could not start)
+        out["_all"] = {"rps": 0.0, "count": 0, "fails": 0, "duration": 120, "p50": None, "p99": None}
+        return out
     out["_all"] = {"rps": agg["rps"], "count": agg["count"], "fails": agg["fails"], "duration": 120,
                    "p50": agg.get("p50"), "p99": agg.get("p99")}
     return out

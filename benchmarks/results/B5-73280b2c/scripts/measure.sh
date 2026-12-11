@@ -91,6 +91,15 @@ rerun() {
     local name=${pair%%:*} base=${pair##*:}
     [ -f "$out/$name.json" ] || continue
     pages=$(noisy_pages "$out/$name.json")
+    # A page over a second at its median misses its target many times over;
+    # doubling its requests would take hours and tell nothing new.
+    local slow; slow=$(python3 -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+print(" ".join(sorted(p for p,v in d["pages"].items() if v["median_ms"]>1000)))' "$out/$name.json")
+    for p in $slow; do
+      case " $pages " in *" $p "*) log "rerun: $name $p skipped, median over 1 s"; pages=$(echo " $pages " | sed "s/ $p / /" | xargs) ;; esac
+    done
     [ -z "$pages" ] && { log "rerun: $name steady, none needed"; continue; }
     req=$((base * 2))
     log "rerun: $name noisy pages: $pages; rerun with --requests $req"
@@ -116,6 +125,13 @@ for step in "$@"; do
     warm-diag) part warm-anonymous-diagnostic-fresh-server scripts/bench.sh --pages "front item feed category" --runs 3 --requests 2000 --label "$scale diagnostic, fresh server" --out "$out/warm-anonymous-diagnostic-fresh-server.json" ;;
     goose-anonymous) for users in 8 32 100; do for r in 1 2 3; do goose anonymous "$users" "$r"; done; done ;;
     goose-editor) for r in 1 2 3; do goose editor 8 "$r"; done ;;
+    goose-editor-timeout300)
+      for r in 1 2 3; do
+        base="$out/goose-editor-8-timeout300-run$r"
+        part "goose-editor-8-timeout300-run$r" /work/target/release/loadtest --host http://127.0.0.1:3000 \
+          --scenarios editor --users 8 --increase-rate 8 --run-time 120s --timeout 300 \
+          --report-file "$base.md" --report-file "$base.json"
+      done ;;
     stop) stop_server ;;
     *) log "unknown step $step"; exit 2 ;;
   esac
