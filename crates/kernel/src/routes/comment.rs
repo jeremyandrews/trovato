@@ -2461,42 +2461,14 @@ mod tests {
     /// message, and only the first time for that template.
     #[test]
     fn a_failed_thread_is_logged_at_error_once_with_the_template_and_message() {
-        #[derive(Clone, Default)]
-        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-            type Writer = Captured;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
-        let captured = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(captured.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
         let template = format!("elements/comments-{}.html", Uuid::now_v7().simple());
         let error = tera::Error::msg("Variable `csrf_token` not found in context");
         let viewer = crate::tap::UserContext::anonymous();
-        tracing::subscriber::with_default(subscriber, || {
+        let ((), log) = crate::test_log::capture_logs(tracing::Level::TRACE, || {
             thread_render_failed(&template, &error, &viewer);
             thread_render_failed(&template, &error, &viewer);
         });
 
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<&str> = log.lines().filter(|l| l.contains(&template)).collect();
         assert_eq!(lines.len(), 1, "logged once per template, log was:\n{log}");
         assert!(lines[0].contains("ERROR"), "at error, log was:\n{log}");

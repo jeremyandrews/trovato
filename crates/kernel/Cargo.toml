@@ -142,6 +142,9 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 # `wuff` unpacks a WOFF2 into the OpenType font `ttf-parser` reads.
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
+# Installs the unit tests' log capture subscriber before `main`, so no test
+# thread reaches a callsite before it exists (src/test_log.rs, B575c).
+ctor = "1"
 
 # Turns terminal echo off while the command line reads a password
 # (`trovato user create`, `user reset-password`), and (`fs`) opens each

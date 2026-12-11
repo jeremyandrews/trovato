@@ -1272,43 +1272,15 @@ mod tests {
 
     #[test]
     fn an_unknown_decision_from_a_newer_plugin_counts_as_allow() {
-        #[derive(Clone, Default)]
-        struct Captured(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-            type Writer = Captured;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
         // A unit variant and a variant with a payload, as a later SDK might add.
         for output in [
             "\"AllowWithNote\"",
             r#"{"AllowModifiedRequest":{"messages":[]}}"#,
         ] {
-            let captured = Captured::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(captured.clone())
-                .with_ansi(false)
-                .with_max_level(tracing::Level::TRACE)
-                .finish();
-            let verdict = tracing::subscriber::with_default(subscriber, || {
+            let (verdict, log) = crate::test_log::capture_logs(tracing::Level::TRACE, || {
                 aggregate_ai_request_decisions([("newer", output)])
             });
             assert_eq!(verdict, AiRequestVerdict::Allow, "{output}");
-            let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
             assert!(
                 log.contains("WARN")
                     && log.contains("newer")
