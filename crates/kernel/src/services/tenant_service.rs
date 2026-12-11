@@ -470,7 +470,7 @@ async fn refuse_taken(pool: &PgPool, hostname: &str) -> Result<()> {
     Ok(())
 }
 
-/// Check a new blog's machine name: a slug ([`is_valid_machine_name`]),
+/// Check a new blog's machine name: a lowercase slug of letters, digits, `-` and `_`,
 /// without `_` when it names a hostname under `base_domain`, and not a
 /// reserved label.
 pub fn check_machine_name(machine_name: &str, base_domain: Option<&str>) -> Result<(), Refusal> {
