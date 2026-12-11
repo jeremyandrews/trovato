@@ -2638,8 +2638,8 @@ impl ItemService {
             id,
             user.id,
             input,
-            moderated_state.as_deref(),
             refs.as_ref(),
+            moderated_state.as_deref(),
             locked.as_ref(),
         )
         .await?;
