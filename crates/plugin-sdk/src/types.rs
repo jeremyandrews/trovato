@@ -1596,7 +1596,7 @@ impl AdminNavDefinition {
 }
 
 // =============================================================================
-// Plugin-served requests (`tap_api`) — added in KERNEL_API_VERSION (0,99)
+// Plugin-served requests (`tap_page`) — added in KERNEL_API_VERSION (0,99)
 // =============================================================================
 
 /// A `tap_menu` entry that can be a navigation link **or** a plugin-served
@@ -1614,9 +1614,9 @@ impl AdminNavDefinition {
 /// plain navigation entry, and a plugin needing both returns
 /// `Vec<serde_json::Value>`.
 ///
-/// To be routed, an entry needs `handler_type = "api"` and a non-empty
+/// To be routed, an entry needs `handler_type = "route"` and a non-empty
 /// `callback`. `permission` is the gate the kernel checks before dispatching to
-/// `tap_api`; empty means public.
+/// `tap_page`; empty means public.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct MenuRoute {
@@ -1624,7 +1624,7 @@ pub struct MenuRoute {
     pub path: String,
     /// Human-readable title.
     pub title: String,
-    /// Handler name passed to `tap_api` as [`ApiRequest::callback`].
+    /// Handler name passed to `tap_page` as [`ApiRequest::callback`].
     #[serde(default)]
     pub callback: String,
     /// Required permission; empty is public.
@@ -1642,7 +1642,8 @@ pub struct MenuRoute {
     /// HTTP method: `GET`, `POST`, `PUT` or `DELETE`.
     #[serde(default)]
     pub method: String,
-    /// `"page"`, `"api"` or `"form"`. Only `"api"` is routed to `tap_api`.
+    /// `"page"`, `"route"` or `"form"`. Only `"route"` is routed to `tap_page`;
+    /// `"api"` is refused (a JSON operation is a tool, declared in `tap_tools`).
     #[serde(default)]
     pub handler_type: String,
     /// Whether this is a local task (tab-style navigation).
@@ -1667,7 +1668,7 @@ impl MenuRoute {
     /// Defaults to invisible in navigation and public; call
     /// [`MenuRoute::permission`] to gate it, which any route that writes
     /// should.
-    pub fn api(
+    pub fn route(
         method: impl Into<String>,
         path: impl Into<String>,
         callback: impl Into<String>,
@@ -1682,7 +1683,7 @@ impl MenuRoute {
             weight: 0,
             visible: false,
             method: method.into().to_uppercase(),
-            handler_type: "api".into(),
+            handler_type: "route".into(),
             local_task: false,
             request_headers: Vec::new(),
         }
@@ -1767,7 +1768,7 @@ impl From<MenuDefinition> for MenuRoute {
     }
 }
 
-/// One file a plugin-served multipart request uploaded, handed to `tap_api` in
+/// One file a plugin-served multipart request uploaded, handed to `tap_page` in
 /// [`ApiRequest::files`] (**G-FILE-NO-HOST-API**, BL-107).
 ///
 /// Before this existed, a plugin route's body was UTF-8 text capped at 256 KiB
@@ -1821,14 +1822,14 @@ impl UploadedFile {
     }
 }
 
-/// One HTTP request handed to a plugin's `tap_api` (**G-NO-PLUGIN-HTTP**).
+/// One HTTP request handed to a plugin's `tap_page` (**G-NO-PLUGIN-HTTP**).
 ///
 /// Before `KERNEL_API_VERSION (0,99)` there was **no surface through which a
 /// plugin served a request**, and therefore no way for an authenticated user to
 /// write a plugin-owned table: [`MenuDefinition::callback`] was dropped on
 /// deserialize, the form taps were never dispatched from any route, and
 /// `tap_form_ajax` was admin-only and service-less. A `MenuDefinition` with
-/// `handler_type = "api"` and a `callback` is now routed here.
+/// `handler_type = "route"` and a `callback` is now routed here.
 ///
 /// The dispatch carries a live services handle and the authenticated
 /// [`ApiRequest::user_id`], so the tap can write. The menu entry's `permission`
@@ -1867,7 +1868,7 @@ pub struct ApiRequest {
     /// the plugin serves.
     ///
     /// A plugin serving an HTML form has to put a valid token in it, and
-    /// `tap_api` is one call with no way to ask the kernel for one. The kernel
+    /// `tap_page` is one call with no way to ask the kernel for one. The kernel
     /// hands over a stand in here: write it into the page verbatim (escaping is
     /// fine, hashing or splitting is not) and the kernel replaces it with a real
     /// token when the page is served; a page that never writes it mints no
@@ -2015,7 +2016,7 @@ impl ApiRequest {
     }
 }
 
-/// What a plugin's `tap_api` returns for one request.
+/// What a plugin's `tap_page` returns for one request.
 ///
 /// The kernel serves `status`, `body` and `content_type` as given, the
 /// [`Self::headers`] on its list, and a redirect to a [`Self::location`] it
@@ -3099,9 +3100,13 @@ pub struct AssistantScope {
     /// Starter questions offered as chips on an empty conversation. At most 6.
     #[serde(default)]
     pub suggestions: Vec<String>,
-    /// The tools the model may call inside this scope.
+    /// The tools the model may call inside this scope: names of tools in the
+    /// kernel's registry, the kernel's own or any plugin's. A scope naming a
+    /// tool that is not registered is dropped at boot with a reason. What a
+    /// call does, who may make it and whether it becomes a proposal is the
+    /// tool's own effect and permission, as on every other surface.
     #[serde(default)]
-    pub tools: Vec<AssistantTool>,
+    pub tools: Vec<String>,
 }
 
 /// What the `{scope_id}` path segment of a conversation URL means.
@@ -3117,54 +3122,6 @@ pub enum AssistantIdKind {
     String,
     /// The scope is site-wide and takes no id. A `scope_id` in the path is a 404.
     None,
-}
-
-/// One tool the model may call inside a scope.
-///
-/// A [`AssistantToolKind::Read`] tool is executed as soon as the model calls it.
-/// A [`AssistantToolKind::Write`] tool is **never** executed by the model: the
-/// kernel calls it in [`AssistantToolMode::Describe`] to get a description,
-/// records a proposal, and only executes it when the person applies it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct AssistantTool {
-    /// Tool name, `[a-z0-9_]+`, unique within the scope. This is the name the
-    /// model calls.
-    pub name: String,
-    /// What the tool does, written for the model to read.
-    pub description: String,
-    /// A JSON Schema object describing the arguments. Use
-    /// `{"type":"object","properties":{}}` for a tool that takes none. The
-    /// kernel checks required keys are present and that declared property types
-    /// match before dispatching; it does not validate more deeply than that.
-    pub parameters: serde_json::Value,
-    /// Whether calling this tool changes anything.
-    pub kind: AssistantToolKind,
-    /// How much a person should think before applying this. Ignored for
-    /// [`AssistantToolKind::Read`].
-    pub risk: AssistantRisk,
-}
-
-/// Whether a tool reads or writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssistantToolKind {
-    /// Executed immediately when the model calls it; changes nothing.
-    Read,
-    /// Never executed by the model. Becomes a proposal the person applies.
-    Write,
-}
-
-/// How much care applying a write deserves. Rendered on the proposal card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssistantRisk {
-    /// Trivially reversible: a label, a note, a flag.
-    Low,
-    /// The ordinary case.
-    Normal,
-    /// Destructive or hard to undo. Rendered distinctly.
-    High,
 }
 
 /// Input to `tap_assistant_context`: the kernel asking a plugin to describe the
@@ -3210,62 +3167,6 @@ pub struct AssistantContext {
     /// Links shown to the person in the header.
     #[serde(default)]
     pub links: Vec<AssistantLink>,
-}
-
-/// Whether the kernel wants a description of a write or wants it carried out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssistantToolMode {
-    /// Describe what this call would do, and **change nothing**. The kernel
-    /// sends this when the model proposes a write; the summary becomes the text
-    /// on the proposal card the person reads.
-    Describe,
-    /// Carry the call out. Sent for a read tool the model called, and for a
-    /// write tool only after the person applied its proposal.
-    Execute,
-}
-
-/// Input to `tap_assistant_tool`: one tool call to describe or to carry out.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct AssistantToolCall {
-    /// The scope the conversation is in.
-    pub scope: String,
-    /// The scope id, when the scope takes one.
-    #[serde(default)]
-    pub scope_id: Option<String>,
-    /// The tool name. Always one the scope declared: the kernel never dispatches
-    /// a name it does not know.
-    pub tool: String,
-    /// The arguments, already checked against the tool's schema for required
-    /// keys and declared property types.
-    pub arguments: serde_json::Value,
-    /// Describe or execute.
-    pub mode: AssistantToolMode,
-    /// The person the conversation belongs to. The tap also runs with that
-    /// person's real permissions, so `current_user_has_permission` is the check
-    /// to make.
-    pub user_id: String,
-    /// The proposal this call belongs to, set on both the `Describe` that
-    /// creates a proposal and the `Execute` that applies it.
-    #[serde(default)]
-    pub proposal_id: Option<String>,
-}
-
-/// What a tool call produced.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct AssistantToolResult {
-    /// Whether the call succeeded. `false` puts `content` in front of the model
-    /// as an error and leaves everything unchanged.
-    pub ok: bool,
-    /// What the model reads. The kernel truncates it to the site's configured
-    /// cap and appends `[result truncated]`.
-    pub content: String,
-    /// One sentence the **person** reads in the transcript. A `Describe` must
-    /// set it: it is the proposal card's description.
-    #[serde(default)]
-    pub summary: Option<String>,
 }
 
 impl AssistantScope {
@@ -3317,56 +3218,17 @@ impl AssistantScope {
         self
     }
 
-    /// Add one tool.
-    pub fn tool(mut self, tool: AssistantTool) -> Self {
-        self.tools.push(tool);
+    /// Add one tool, by its registered name.
+    pub fn tool(mut self, tool: impl Into<String>) -> Self {
+        self.tools.push(tool.into());
         self
     }
 
     /// Set every tool at once.
-    pub fn tools(mut self, tools: impl IntoIterator<Item = AssistantTool>) -> Self {
-        self.tools = tools.into_iter().collect();
+    pub fn tools<S: Into<String>>(mut self, tools: impl IntoIterator<Item = S>) -> Self {
+        self.tools = tools.into_iter().map(Into::into).collect();
         self
     }
-}
-
-impl AssistantTool {
-    /// A read tool: executed as soon as the model calls it, changes nothing.
-    pub fn read(name: impl Into<String>, description: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            description: description.into(),
-            parameters: no_parameters(),
-            kind: AssistantToolKind::Read,
-            risk: AssistantRisk::Low,
-        }
-    }
-
-    /// A write tool: becomes a proposal the person has to apply.
-    pub fn write(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        risk: AssistantRisk,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            description: description.into(),
-            parameters: no_parameters(),
-            kind: AssistantToolKind::Write,
-            risk,
-        }
-    }
-
-    /// Set the JSON Schema object describing the arguments.
-    pub fn parameters(mut self, parameters: serde_json::Value) -> Self {
-        self.parameters = parameters;
-        self
-    }
-}
-
-/// The JSON Schema for a tool that takes no arguments.
-pub fn no_parameters() -> serde_json::Value {
-    serde_json::json!({"type": "object", "properties": {}})
 }
 
 impl AssistantContextRequest {
@@ -3382,34 +3244,6 @@ impl AssistantContextRequest {
             scope_id,
             user_id: user_id.into(),
         }
-    }
-}
-
-impl AssistantToolCall {
-    /// Build a tool call. The kernel constructs these; a plugin receives them.
-    pub fn new(
-        scope: impl Into<String>,
-        scope_id: Option<String>,
-        tool: impl Into<String>,
-        arguments: serde_json::Value,
-        mode: AssistantToolMode,
-        user_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            scope: scope.into(),
-            scope_id,
-            tool: tool.into(),
-            arguments,
-            mode,
-            user_id: user_id.into(),
-            proposal_id: None,
-        }
-    }
-
-    /// Attach the proposal this call belongs to.
-    pub fn proposal(mut self, proposal_id: impl Into<String>) -> Self {
-        self.proposal_id = Some(proposal_id.into());
-        self
     }
 }
 
@@ -3440,33 +3274,337 @@ impl AssistantContext {
     }
 }
 
-impl AssistantToolResult {
-    /// A successful result: `content` for the model, `summary` for the person.
-    pub fn ok(content: impl Into<String>, summary: impl Into<String>) -> Self {
+// =============================================================================
+// Tools (`tap_tools`, `tap_tool`) — added in KERNEL_API_VERSION (0,107)
+// =============================================================================
+
+/// What a tool does to the site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEffect {
+    /// Changes nothing.
+    Read,
+    /// Changes something a person can undo from the UI.
+    Write,
+    /// A delete, or anything a person cannot undo from the UI.
+    Destructive,
+}
+
+/// One operation a plugin exposes to machines, returned from `tap_tools`.
+///
+/// This is the only way a plugin exposes an operation: the kernel puts the tool
+/// in its registry, and the JSON API (`/api/v1/tools`), MCP and the AI
+/// Assistant all call it through the one invoker, with the same input
+/// validation, permission check, write policy and audit as a kernel tool.
+///
+/// The registry drops a declaration with a recorded reason (shown on the
+/// plugins admin page), never failing a boot, when: `name` is not
+/// `<plugin>_<action>` (`[a-z][a-z0-9_]*`, at most 64 characters, starting with
+/// the plugin's own name and an underscore), `name` clashes with a kernel tool
+/// or another declaration, a schema is not a JSON Schema object that compiles,
+/// or `effect` is not `read` and `describe` is false.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ToolDeclaration {
+    /// `<plugin>_<action>`.
+    pub name: String,
+    /// A short title for a person.
+    pub title: String,
+    /// What the tool does, written for a model to read.
+    pub description: String,
+    /// JSON Schema (2020-12) of the input object. A property the audit must not
+    /// store carries `"x-sensitive": true`. Objects that list `properties` and
+    /// say nothing about `additionalProperties` refuse unknown properties.
+    pub input_schema: serde_json::Value,
+    /// JSON Schema (2020-12) of the output object.
+    pub output_schema: serde_json::Value,
+    /// What the tool does to the site.
+    pub effect: ToolEffect,
+    /// Whether calling it twice with the same input leaves the site as calling
+    /// it once does.
+    #[serde(default)]
+    pub idempotent: bool,
+    /// The permission the caller must hold: one this plugin declares in
+    /// `tap_perm`, or a kernel one.
+    pub permission: String,
+    /// Whether the plugin answers [`ToolMode::Describe`] for this tool without
+    /// changing anything. Required for `write` and `destructive` tools.
+    #[serde(default)]
+    pub describe: bool,
+}
+
+impl ToolDeclaration {
+    fn with_effect(
+        effect: ToolEffect,
+        name: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        permission: impl Into<String>,
+    ) -> Self {
         Self {
-            ok: true,
-            content: content.into(),
-            summary: Some(summary.into()),
+            name: name.into(),
+            title: title.into(),
+            description: description.into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            output_schema: serde_json::json!({"type": "object"}),
+            effect,
+            idempotent: effect == ToolEffect::Read,
+            permission: permission.into(),
+            describe: effect != ToolEffect::Read,
         }
     }
 
-    /// A successful read whose content is its own summary.
-    pub fn data(content: impl Into<String>) -> Self {
+    /// A read tool.
+    pub fn read(
+        name: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        permission: impl Into<String>,
+    ) -> Self {
+        Self::with_effect(ToolEffect::Read, name, title, description, permission)
+    }
+
+    /// A write tool. It answers `describe` (see [`ToolMode::Describe`]).
+    pub fn write(
+        name: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        permission: impl Into<String>,
+    ) -> Self {
+        Self::with_effect(ToolEffect::Write, name, title, description, permission)
+    }
+
+    /// A destructive tool. It answers `describe`.
+    pub fn destructive(
+        name: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        permission: impl Into<String>,
+    ) -> Self {
+        Self::with_effect(
+            ToolEffect::Destructive,
+            name,
+            title,
+            description,
+            permission,
+        )
+    }
+
+    /// Set the input schema.
+    #[must_use]
+    pub fn input_schema(mut self, schema: serde_json::Value) -> Self {
+        self.input_schema = schema;
+        self
+    }
+
+    /// Set the output schema.
+    #[must_use]
+    pub fn output_schema(mut self, schema: serde_json::Value) -> Self {
+        self.output_schema = schema;
+        self
+    }
+
+    /// Say whether calling twice with one input equals calling once.
+    #[must_use]
+    pub fn idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent = idempotent;
+        self
+    }
+}
+
+/// Whether the kernel wants a description of a call or wants it carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolMode {
+    /// Say what this call would do and **change nothing**. Sent before a
+    /// `write` or `destructive` call is stored as a proposal; `summary` is the
+    /// sentence the person reads.
+    Describe,
+    /// Carry the call out.
+    Execute,
+}
+
+/// Input to `tap_tool`: one call, from the kernel's invoker only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ToolRequest {
+    /// The tool name, always one this plugin declared.
+    pub tool: String,
+    /// The input, already validated against the tool's input schema.
+    pub input: serde_json::Value,
+    /// Describe or execute.
+    pub mode: ToolMode,
+    /// The caller. The tap runs with the caller's real permissions, so
+    /// `current_user_has_permission` is the check to make for anything finer
+    /// than the tool's own permission.
+    pub user_id: String,
+    /// The surface the call came by: `api`, `mcp`, `assistant` or `form`.
+    pub channel: String,
+    /// The proposal this call belongs to, on the `describe` that stores it and
+    /// the `execute` that applies it.
+    #[serde(default)]
+    pub proposal_id: Option<String>,
+}
+
+impl ToolRequest {
+    /// Build a request, as the kernel does; a plugin's own tests use it too.
+    pub fn new(
+        tool: impl Into<String>,
+        input: serde_json::Value,
+        mode: ToolMode,
+        user_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            tool: tool.into(),
+            input,
+            mode,
+            user_id: user_id.into(),
+            channel: "api".to_string(),
+            proposal_id: None,
+        }
+    }
+}
+
+/// Why a tool call failed. `kind` is one of `not_found`, `invalid_input`,
+/// `forbidden`, `conflict`; anything else is an internal error whose message
+/// goes to the log, not the caller.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolFailure {
+    /// The kind of failure.
+    pub kind: String,
+    /// What to tell the caller (not for `internal`).
+    pub message: String,
+}
+
+/// What `tap_tool` answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResponse {
+    /// Whether the call succeeded.
+    pub ok: bool,
+    /// The output, matching the tool's output schema. `null` for a `describe`
+    /// and for a failure.
+    #[serde(default)]
+    pub output: serde_json::Value,
+    /// One sentence a person reads. A `describe` must set it.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Set when `ok` is false.
+    #[serde(default)]
+    pub error: Option<ToolFailure>,
+}
+
+impl ToolResponse {
+    /// A successful `execute`.
+    pub fn output(output: serde_json::Value) -> Self {
         Self {
             ok: true,
-            content: content.into(),
+            output,
             summary: None,
+            error: None,
         }
     }
 
-    /// A failed call. The message reaches the model and the transcript.
-    pub fn failed(message: impl Into<String>) -> Self {
-        let message = message.into();
+    /// A successful `execute` with a sentence for the person.
+    pub fn output_with_summary(output: serde_json::Value, summary: impl Into<String>) -> Self {
+        Self {
+            summary: Some(summary.into()),
+            ..Self::output(output)
+        }
+    }
+
+    /// The answer to `describe`: what the call would do, nothing done.
+    pub fn described(summary: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            output: serde_json::Value::Null,
+            summary: Some(summary.into()),
+            error: None,
+        }
+    }
+
+    /// A failure of `kind` (see [`ToolFailure`]).
+    pub fn failed(kind: &str, message: impl Into<String>) -> Self {
         Self {
             ok: false,
-            content: message.clone(),
-            summary: Some(message),
+            output: serde_json::Value::Null,
+            summary: None,
+            error: Some(ToolFailure {
+                kind: kind.to_string(),
+                message: message.into(),
+            }),
         }
+    }
+
+    /// An input the tool refuses.
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::failed("invalid_input", message)
+    }
+
+    /// A thing the tool could not find.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::failed("not_found", message)
+    }
+
+    /// A refusal for want of a permission the tool checks itself.
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::failed("forbidden", message)
+    }
+}
+
+/// The contract test every plugin with a `write` or `destructive` tool runs:
+/// each answers [`ToolMode::Describe`] with a sentence and changes nothing.
+///
+/// `handler` is the plugin's `tap_tool` body. `sample` gives a valid input for
+/// a tool. `observe` returns a snapshot of whatever the tool changes (a
+/// plugin's tests on the native target usually hold it in a `thread_local`);
+/// it is compared before and after each describe.
+///
+/// # Panics
+///
+/// When a write or destructive tool declares it does not describe, answers a
+/// describe without `ok` and a non-empty `summary`, or the snapshot changed.
+pub fn assert_tools_describe_without_changing_anything<S, H, O>(
+    declarations: &[ToolDeclaration],
+    handler: H,
+    sample: S,
+    observe: O,
+) where
+    H: Fn(ToolRequest) -> ToolResponse,
+    S: Fn(&ToolDeclaration) -> serde_json::Value,
+    O: Fn() -> String,
+{
+    for declaration in declarations.iter().filter(|d| d.effect != ToolEffect::Read) {
+        assert!(
+            declaration.describe,
+            "{} is {:?} and must declare that it describes",
+            declaration.name, declaration.effect
+        );
+        let before = observe();
+        let answer = handler(ToolRequest::new(
+            declaration.name.clone(),
+            sample(declaration),
+            ToolMode::Describe,
+            "00000000-0000-0000-0000-000000000001",
+        ));
+        assert!(
+            answer.ok,
+            "{} refused describe: {:?}",
+            declaration.name, answer.error
+        );
+        assert!(
+            answer
+                .summary
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "{} answered describe without a summary",
+            declaration.name
+        );
+        assert_eq!(
+            before,
+            observe(),
+            "{} changed something while describing",
+            declaration.name
+        );
     }
 }
 
@@ -4260,26 +4398,18 @@ mod tests {
         .description("Configure a widget")
         .prompt("You configure a test widget.")
         .suggestions(["What colour is it?"])
-        .tool(AssistantTool::read("read_widget", "Read the widget"))
-        .tool(
-            AssistantTool::write("set_widget_color", "Set the colour", AssistantRisk::Normal)
-                .parameters(serde_json::json!({
-                    "type": "object",
-                    "required": ["color"],
-                    "properties": {"color": {"type": "string"}}
-                })),
-        );
+        .tool("widgets_read")
+        .tool("widgets_set_color");
 
         let json = serde_json::to_string(&scope).unwrap();
         assert!(json.contains(r#""id_kind":"string""#), "{json}");
-        assert!(json.contains(r#""kind":"read""#), "{json}");
-        assert!(json.contains(r#""kind":"write""#), "{json}");
-        assert!(json.contains(r#""risk":"normal""#), "{json}");
-
+        assert!(
+            json.contains(r#""tools":["widgets_read","widgets_set_color"]"#),
+            "{json}"
+        );
         let back: AssistantScope = serde_json::from_str(&json).unwrap();
         assert_eq!(back.name, "test_widget");
-        assert_eq!(back.tools.len(), 2);
-        assert_eq!(back.tools[1].kind, AssistantToolKind::Write);
+        assert_eq!(back.tools, ["widgets_read", "widgets_set_color"]);
     }
 
     #[test]
@@ -4305,55 +4435,6 @@ mod tests {
             serde_json::to_string(&AssistantIdKind::None).unwrap(),
             r#""none""#
         );
-        assert_eq!(
-            serde_json::to_string(&AssistantToolMode::Describe).unwrap(),
-            r#""describe""#
-        );
-        assert_eq!(
-            serde_json::to_string(&AssistantToolMode::Execute).unwrap(),
-            r#""execute""#
-        );
-        assert_eq!(
-            serde_json::to_string(&AssistantRisk::High).unwrap(),
-            r#""high""#
-        );
-    }
-
-    #[test]
-    fn assistant_tool_call_round_trips_including_the_proposal_id() {
-        let json = r#"{"scope":"s","scope_id":"7","tool":"t","arguments":{"a":1},
-                       "mode":"execute","user_id":"u","proposal_id":"p"}"#;
-        let call: AssistantToolCall = serde_json::from_str(json).unwrap();
-        assert_eq!(call.mode, AssistantToolMode::Execute);
-        assert_eq!(call.proposal_id.as_deref(), Some("p"));
-        assert_eq!(call.arguments["a"], 1);
-
-        // scope_id and proposal_id are optional on the wire.
-        let bare = r#"{"scope":"s","tool":"t","arguments":{},"mode":"describe","user_id":"u"}"#;
-        let call: AssistantToolCall = serde_json::from_str(bare).unwrap();
-        assert!(call.scope_id.is_none());
-        assert!(call.proposal_id.is_none());
-    }
-
-    #[test]
-    fn assistant_tool_result_constructors_say_what_they_mean() {
-        let ok = AssistantToolResult::ok("full detail", "one sentence");
-        assert!(ok.ok);
-        assert_eq!(ok.summary.as_deref(), Some("one sentence"));
-
-        let data = AssistantToolResult::data("rows");
-        assert!(data.ok);
-        assert!(data.summary.is_none());
-
-        let failed = AssistantToolResult::failed("nope");
-        assert!(!failed.ok);
-        assert_eq!(failed.content, "nope");
-        assert_eq!(failed.summary.as_deref(), Some("nope"));
-
-        // `summary` is optional on the wire, so a plugin that omits it parses.
-        let parsed: AssistantToolResult =
-            serde_json::from_str(r#"{"ok":true,"content":"c"}"#).unwrap();
-        assert!(parsed.summary.is_none());
     }
 
     #[test]
@@ -4369,18 +4450,6 @@ mod tests {
         let bare: AssistantContext =
             serde_json::from_str(r#"{"title":"t","snapshot":"s"}"#).unwrap();
         assert!(bare.links.is_empty());
-    }
-
-    #[test]
-    fn a_tool_with_no_arguments_declares_an_empty_object_schema() {
-        let tool = AssistantTool::read("read_widget", "Read it");
-        assert_eq!(tool.parameters["type"], "object");
-        assert!(
-            tool.parameters["properties"]
-                .as_object()
-                .unwrap()
-                .is_empty()
-        );
     }
 }
 

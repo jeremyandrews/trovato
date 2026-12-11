@@ -22,9 +22,8 @@ use uuid::Uuid;
 use super::audit;
 use super::definition::Effect;
 use super::error::ToolError;
-use super::invoke::{Origin, invoke_origin, resolve_user};
+use super::invoke::{Origin, declared_descriptor_of, invoke_origin, resolve_user};
 use super::principal::{Channel, Credential, Mode, Principal};
-use super::registry::registry;
 use crate::models::SiteConfig;
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -153,16 +152,10 @@ impl Proposal {
 
     /// The input as a person or the audit record should see it: values the
     /// tool's schema marks `x-sensitive` are replaced. A registry tool's schema
-    /// is its input schema; an Assistant tool's is the `parameters` its plugin
-    /// declares.
+    /// is its input schema, kernel tool or plugin tool alike.
     pub fn display_input(&self, state: &AppState) -> Value {
-        if self.conversation_id.is_none()
-            && let Some(tool) = registry().get(&self.tool)
-        {
-            return audit::redact(tool.input_schema_ref(), &self.input);
-        }
-        match plugin_tool_parameters(state, self.scope.as_deref(), &self.tool) {
-            Some(schema) => audit::redact(&schema, &self.input),
+        match declared_descriptor_of(state, &self.tool) {
+            Some(tool) => audit::redact(&tool.input_schema, &self.input),
             None => self.input.clone(),
         }
     }
@@ -179,13 +172,6 @@ impl Proposal {
         }
         self.conversation_id.is_none() && viewer.can(REVIEW_PERMISSION)
     }
-}
-
-/// The `parameters` schema an Assistant scope declares for `tool`, when the
-/// scope and the tool still exist.
-pub fn plugin_tool_parameters(state: &AppState, scope: Option<&str>, tool: &str) -> Option<Value> {
-    let scope = state.assistant_scopes().get(scope?)?;
-    scope.tool(tool).map(|t| t.parameters.clone())
 }
 
 fn now() -> i64 {
@@ -502,7 +488,7 @@ fn cut(text: &str) -> String {
     crate::services::ai_tools::truncate_on_char_boundary(text, MAX_OUTCOME_BYTES)
 }
 
-fn refusal_words(error: &ToolError) -> String {
+pub(crate) fn refusal_words(error: &ToolError) -> String {
     match error {
         ToolError::Internal => "The change could not be made.".to_string(),
         other => other.to_string(),
@@ -595,25 +581,37 @@ pub async fn apply(
         return Err(DecideError::Busy);
     };
 
-    let ran: Result<String, String> =
-        if registry().get(&proposal.tool).is_some() && proposal.conversation_id.is_none() {
-            match invoke_origin(
-                state,
-                &principal,
-                Channel::Form,
-                &proposal.tool,
-                proposal.input.clone(),
-                Mode::Execute,
-                Origin::Apply(proposal.id),
-            )
-            .await
-            {
-                Ok(done) => Ok(applied_outcome(&done.into_value())),
-                Err(error) => Err(refusal_words(&error)),
-            }
-        } else {
-            apply_plugin_tool(state, &user, &proposal).await
-        };
+    // An Assistant proposal also needs the scope it was made in: a person who
+    // has lost the right to use that Assistant may not apply it, wherever they
+    // press Apply.
+    let gate = if proposal.conversation_id.is_some() {
+        crate::services::ai_assistant::may_apply(
+            state,
+            &user,
+            proposal.scope.as_deref(),
+            &proposal.tool,
+            &proposal.effect,
+        )
+    } else {
+        Ok(())
+    };
+    let ran: Result<String, String> = match gate {
+        Err(words) => Err(words),
+        Ok(()) => match invoke_origin(
+            state,
+            &principal,
+            Channel::Form,
+            &proposal.tool,
+            proposal.input.clone(),
+            Mode::Execute,
+            Origin::Apply(proposal.id),
+        )
+        .await
+        {
+            Ok(done) => Ok(applied_outcome(&done.into_value())),
+            Err(error) => Err(refusal_words(&error)),
+        },
+    };
 
     let (state_now, text) = match &ran {
         Ok(text) => (APPLIED, text.clone()),
@@ -648,35 +646,6 @@ pub async fn apply(
         Ok(_) => Ok(proposal),
         Err(words) => Err(DecideError::Refused(words)),
     }
-}
-
-/// Run an Assistant proposal's plugin tool as `user` and record the decision,
-/// which the invoker does for a registry tool.
-async fn apply_plugin_tool(
-    state: &AppState,
-    user: &UserContext,
-    proposal: &Proposal,
-) -> Result<String, String> {
-    let started = std::time::Instant::now();
-    let result =
-        crate::services::ai_assistant::execute_plugin_proposal(state, user, proposal).await;
-    let record = audit::Record {
-        tool: proposal.tool.clone(),
-        effect: proposal.effect.clone(),
-        channel: Channel::Assistant.as_str().to_string(),
-        user_id: Some(user.id),
-        credential_id: None,
-        credential_kind: Credential::Session.kind().to_string(),
-        oauth_client_id: None,
-        input: proposal.display_input(state),
-        outcome: if result.is_ok() { "ok" } else { "refused" }.to_string(),
-        proposal_id: Some(proposal.id),
-        duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-    };
-    if let Err(e) = audit::write(state.db(), record).await {
-        tracing::error!(error = %e, "failed to record a proposal decision");
-    }
-    result
 }
 
 /// Reject proposal `id` as `person`. Nothing runs.

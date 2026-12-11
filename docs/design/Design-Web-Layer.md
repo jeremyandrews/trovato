@@ -103,7 +103,7 @@ There are three kinds of route.
    kernel registers an Axum route for it at startup
    (`routes::plugin_api::build_plugin_api_router`). A request is authorized
    against the entry's permission, then dispatched to the owning plugin's
-   `tap_api` with the authenticated user. State changing methods need a CSRF
+   `tap_page` with the authenticated user. State changing methods need a CSRF
    token, except when an `Authorization: Bearer` API token authenticated the
    request, because a browser never attaches that header by itself. Entries
    that are unusable, such as a missing callback, a relative path or a path

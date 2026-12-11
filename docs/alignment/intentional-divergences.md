@@ -30,7 +30,7 @@ Each section documents one deliberate design choice: what Trovato does, why, and
 
 ## 3. RenderElement JSON, Not Raw HTML
 
-**Trovato approach:** Plugins normally produce no HTML. They build `RenderElement` JSON trees using the SDK's fluent builder API. The kernel converts these to HTML via Tera templates. Text values pass through `FilterPipeline` based on the declared `#format`. A plugin that returns an HTML body from an API route (`tap_api`) is the exception, and that plugin must escape what it prints.
+**Trovato approach:** Plugins normally produce no HTML. They build `RenderElement` JSON trees using the SDK's fluent builder API. The kernel converts these to HTML via Tera templates. Text values pass through `FilterPipeline` based on the declared `#format`. A plugin that returns an HTML body from an API route (`tap_page`) is the exception, and that plugin must escape what it prints.
 
 **Why:** XSS is a common vulnerability class. Render trees pass through the kernel, which escapes text by default, so the usual plugin path does not depend on developer discipline.
 

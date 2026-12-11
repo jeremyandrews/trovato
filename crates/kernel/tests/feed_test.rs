@@ -4,7 +4,7 @@
 //! The unit tests in `routes::feed` cover registration rules and XML rendering.
 //! What is pinned here is that a declared feed is actually served, with real
 //! content from a real query execution — the defect being that
-//! `trovato_feeds` declared page-style routes with callbacks and no `tap_api`,
+//! `trovato_feeds` declared page-style routes with callbacks and no `tap_page`,
 //! so `/rss/insights.xml` and `/rss/planet-drupal.xml` 404ed and its RSS
 //! builders were dead code.
 //!

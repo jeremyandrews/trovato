@@ -9,7 +9,7 @@ dependencies = []
 implements = [
     "tap_perm",
     "tap_menu",
-    "tap_api",
+    "tap_page",
     "tap_admin_nav",
 ]
 weight = 0

@@ -1,8 +1,8 @@
 # Tools: one definition, one invoker, one audit
 
 Status: points 1, 2, 5 and the first half of 6 are built (B419a), and point 3,
-the write policy and proposals, is built (B419b). Point 4 and the later
-surfaces are **planned** and marked so below.
+the write policy and proposals, is built (B419b). Plugins declare tools (B419e,
+section 7). Point 4 and the later surfaces are **planned** and marked so below.
 
 ## Words
 
@@ -130,10 +130,12 @@ so an agent can see whether a person applied its proposal. A caller sees only
 its own: another's is `NotFound`.
 
 **The Assistant** uses the same table and the same apply path. Its tools are
-still a plugin's (`tap_assistant_tool`), not registry tools, so its rows carry
-the conversation and scope, only the conversation's owner sees them, and apply
-hands them to the plugin dispatch as the person applying instead of the invoker.
-B419e replaces that with registry tools.
+registry tools, the kernel's or a plugin's (B419e), called through
+`tools::invoke_for_conversation`; its rows carry the conversation and scope, and
+only the conversation's owner sees them. Applying one runs the invoker as the
+person applying, after checking that the scope is still one they may open. Risk
+on the card comes from the tool's effect: `destructive` is high, any other
+write normal.
 
 ## 4. Credential grants (built, B419c)
 
@@ -206,8 +208,8 @@ Built in B419a:
   `structuredContent`.
 
 Planned: every kernel JSON route becomes a thin adapter over the invoker
-(B419d), plugins declare tools (B419e), MCP moves into the kernel over HTTP
-(B419f, B419g), and HTML forms call the invoker (B419h).
+(B419d), MCP moves into the kernel over HTTP (B419f, B419g), and HTML forms
+call the invoker (B419h).
 
 ## The registered tools
 
@@ -250,3 +252,66 @@ registry. The deprecated unversioned `/api/...` aliases are removed.
 Parity: `GET /api/v1/tools` and MCP `tools/list` are both projections of
 `tools::catalog`, and a test on each side compares it with the catalog for the
 same caller.
+
+## 7. Plugin tools (B419e)
+
+A plugin exposes an operation to machines in exactly one way: it declares a tool
+and answers it through one tap. Nothing else about a plugin operation differs
+from a kernel tool: the JSON API, MCP and the Assistant reach it through the
+same invoker, access checks, write policy and audit.
+
+**Declaration.** `tap_tools` is dispatched once at boot, without services, and
+returns `ToolDeclaration`s: `name`, `title`, `description`, `input_schema`,
+`output_schema`, `effect`, `idempotent`, `permission` and `describe`. The
+gathering is `tools::PluginTools::from_tap_results_checked`. A declaration is
+dropped, with the reason recorded (`PluginTools::rejections`) and shown on
+`/admin/plugins`, never a failed boot, when:
+
+- the name is not `<plugin>_<action>` (`[a-z][a-z0-9_]*`, at most 64
+  characters, starting with the plugin's own name and an underscore);
+- it clashes with a kernel tool (the kernel registry is consulted first, so a
+  plugin cannot shadow one) or with another plugin's tool;
+- a schema is not a JSON Schema object that compiles (the input schema must be
+  `"type": "object"`);
+- the permission is not a kernel permission or one the plugin declares in
+  `tap_perm`;
+- `effect` is `write` or `destructive` and `describe` is false.
+
+**Execution.** `tap_tool` is called only by the invoker (the handlers built from
+a declaration live in `tools/plugin.rs` and are reachable only through `Tool`'s
+private entry points), with `{tool, input, mode, user_id, channel,
+proposal_id}`, and answers `{ok, output, summary, error}`. It runs with
+services and the caller's real permissions (credential scopes applied). The
+input was validated and the permission checked before the tap ran; in debug
+builds and tests the output is validated against `output_schema`. A failure
+kind `not_found`, `invalid_input`, `forbidden` or `conflict` maps to the same
+`ToolError`; any other is `Internal`, its message logged.
+
+A `write` or `destructive` tool answers `describe` with a `summary` and changes
+nothing; the SDK's `assert_tools_describe_without_changing_anything` lets a
+plugin prove it, comparing a snapshot of what the tool changes before and after.
+
+**Live enable and disable.** The set is per `AppState`. Every plugin that
+declared tools stays in it; the tools of a plugin that is enabled are live, and
+only live tools are listed (`catalog`) or found (`invoke`, `describe_tool`,
+`descriptor_of`). `AppState::set_plugin_enabled` and the plugins admin toggle
+flip a plugin's tools with `PluginTools::set_plugin_live`, which bumps
+`PluginTools::change_count`. The MCP surface compares that count between
+requests to send `notifications/tools/list_changed` (B419f wires the
+notification). A server only has the WASM of the plugins it loaded at startup,
+so enabling a plugin that was disabled at startup adds its tools at the next
+restart; disabling one removes them at once.
+
+**What `tap_api` was.** `tap_api` is gone. A JSON operation a plugin served
+through it is a tool. A page for a browser (HTML, a form, a redirect, a
+download) is a plugin page route: a menu entry with `handler_type = "route"` and
+a `callback`, served by `tap_page`. The menu registry drops a plugin entry with
+`handler_type = "api"` (recorded and shown like a dropped tool), so the router
+guard covers plugin routes with no plugin allowlist: no plugin route can be a
+JSON route that is not a tool.
+
+**Assistant scopes.** `AssistantScope.tools` is a list of registered tool names.
+A scope naming an unknown tool is dropped at boot with a reason; a tool that
+leaves the registry later (its plugin is disabled) is no longer offered to the
+model and any call to it is refused. A scope keeps its prompt, its
+`tap_assistant_context` and its launcher.

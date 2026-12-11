@@ -218,3 +218,59 @@ const PENDING: &[(&str, &str)] = &[
     ("POST", "/api/v1/block-editor/upload"),
     ("POST", "/api/v1/block-editor/preview"),
 ];
+
+/// The guard covers plugin routes too, with no plugin allowlist (B419e): a
+/// plugin route that serves JSON (`handler_type = "api"`) is refused when the
+/// menu registry is built, with a reason, and a page route is served.
+#[test]
+fn a_plugin_json_route_that_is_not_a_tool_is_refused() {
+    use trovato_kernel::menu::MenuRegistry;
+    let menus = serde_json::json!([
+        {"path": "/w/data", "title": "Data", "handler_type": "api", "callback": "data", "method": "GET"},
+        {"path": "/w/page", "title": "Page", "handler_type": "page", "callback": "page", "method": "GET"},
+    ]);
+    let registry = MenuRegistry::from_tap_results(vec![("widgets".to_string(), menus.to_string())]);
+    let served: Vec<&str> = registry.all().map(|m| m.path.as_str()).collect();
+    assert!(!served.contains(&"/w/data"), "{served:?}");
+    assert!(served.contains(&"/w/page"), "{served:?}");
+    let refused = registry.rejections();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].plugin, "widgets");
+    assert!(refused[0].reason.contains("tap_tools"), "{refused:?}");
+}
+
+/// No source file of the kernel, the SDK or a plugin mentions a removed tap or
+/// type (the upgrade notes and the changelog say what was removed).
+#[test]
+fn the_removed_taps_are_gone_from_the_source() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut hits = Vec::new();
+    for dir in ["crates", "plugins"] {
+        scan(&root.join(dir), &mut hits);
+    }
+    assert!(hits.is_empty(), "removed names still in source: {hits:#?}");
+}
+
+fn scan(dir: &std::path::Path, hits: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if path.is_dir() {
+            if name != "target" && name != ".git" && name != "node_modules" {
+                scan(&path, hits);
+            }
+        } else if path.ends_with("tools_surface_guard_test.rs") {
+            continue;
+        } else if let Ok(text) = std::fs::read_to_string(&path) {
+            for needle in [
+                concat!("tap", "_api"),
+                concat!("tap_assistant", "_tool"),
+                concat!("AssistantTool", "Kind"),
+            ] {
+                if text.contains(needle) {
+                    hits.push(format!("{} mentions {needle}", path.display()));
+                }
+            }
+        }
+    }
+}

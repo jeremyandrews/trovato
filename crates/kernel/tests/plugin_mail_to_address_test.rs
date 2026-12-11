@@ -16,8 +16,7 @@ mod common;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use common::TestApp;
 use common::smtp_sink::{Envelope, SmtpSink};
 use trovato_kernel::plugin_mail_allow::PluginMailAddressAllow;
@@ -26,7 +25,6 @@ use uuid::Uuid;
 
 const PLUGIN: &str = "test_members";
 const SITE_FROM: &str = "no-reply@b483.example.test";
-const BUCKET: &str = "plugin_mail_to_address_test";
 const GUEST_DOMAIN: &str = "guests.b483.example.test";
 
 struct Fixture {
@@ -164,13 +162,6 @@ fn subject(tag: &str) -> String {
     format!("{tag} {}", Uuid::now_v7().simple())
 }
 
-async fn text_body(response: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 4_000_000)
-        .await
-        .unwrap();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
 /// Ask the plugin to mail `address`; returns its JSON answer and raw text.
 async fn mail_address(
     app: &TestApp,
@@ -178,23 +169,16 @@ async fn mail_address(
     subject: &str,
     body: &str,
 ) -> (serde_json::Value, String) {
-    let path = format!(
-        "/test-members/mail-address?address={}&subject={}&body={}",
+    let query = format!(
+        "address={}&subject={}&body={}",
         urlencoding::encode(address),
         urlencoding::encode(subject),
         urlencoding::encode(body)
     );
-    let response = app
-        .request(
-            Request::get(path)
-                .header("x-forwarded-for", common::test_ip_for(BUCKET))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let text = text_body(response).await;
-    let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let (status, json) =
+        common::call_tool_as_member(app, "test_members_mail_address", &query).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let text = json.to_string();
     deliver_queued(app).await;
     (json, text)
 }

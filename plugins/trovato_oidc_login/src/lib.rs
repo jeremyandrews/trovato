@@ -35,12 +35,12 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("GET", PATH, "index")
+        MenuRoute::route("GET", PATH, "index")
             .title("External login")
             .permission(PERMISSION),
-        MenuRoute::api("GET", "/admin/config/external-login/:provider", "edit")
+        MenuRoute::route("GET", "/admin/config/external-login/:provider", "edit")
             .permission(PERMISSION),
-        MenuRoute::api("POST", "/admin/config/external-login/:provider", "save")
+        MenuRoute::route("POST", "/admin/config/external-login/:provider", "save")
             .permission(PERMISSION),
     ]
 }
@@ -78,7 +78,7 @@ fn settings_form(config: &Value) -> Value {
 
 /// Present provider presets and save validated configuration through the form pipeline.
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
     let Ok(presets) =
         serde_json::from_str::<serde_json::Map<String, Value>>(include_str!("../presets.json"))
     else {

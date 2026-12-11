@@ -277,6 +277,12 @@ pub(crate) async fn do_invoke(
         return Err(format!("{ERR_TARGET_NOT_FOUND}: {target}"));
     };
 
+    // The tool taps belong to the invoker: no manifest can publish them to
+    // another plugin, whatever `public_functions` lists.
+    if matches!(function, "tap_tool" | "tap_tools") {
+        return Err(format!("{ERR_PERMISSION_DENIED}: {target}::{function}"));
+    }
+
     // Callee consent gate (Model C): None ⇒ deny; function must be published.
     if !function_is_public(plugin.info.capabilities.as_ref(), function) {
         return Err(format!("{ERR_PERMISSION_DENIED}: {target}::{function}"));
@@ -631,6 +637,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, format!("{ERR_PERMISSION_DENIED}: inv_perm::secret"));
+    }
+
+    #[tokio::test]
+    async fn the_tool_taps_are_never_callable_by_another_plugin() {
+        let runtime = runtime_with_fixture("inv_tool", ECHO_WAT, Some(&["tap_tool", "tap_tools"]));
+        for function in ["tap_tool", "tap_tools"] {
+            let err = do_invoke(&runtime, &anon_state(), "inv_tool", function, "{}")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                format!("{ERR_PERMISSION_DENIED}: inv_tool::{function}")
+            );
+        }
     }
 
     #[tokio::test]
