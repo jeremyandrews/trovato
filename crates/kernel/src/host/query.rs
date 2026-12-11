@@ -149,16 +149,12 @@ pub fn plan(
     if !definition.includes.is_empty() {
         return Err(invalid("includes are not accepted from a plugin"));
     }
-    if definition
-        .all_filters()
-        .iter()
-        .any(|f| {
-            matches!(
-                f.operator,
-                FilterOperator::SemanticSimilarity | FilterOperator::Ranked(_)
-            )
-        })
-    {
+    if definition.all_filters().iter().any(|f| {
+        matches!(
+            f.operator,
+            FilterOperator::SemanticSimilarity | FilterOperator::Ranked(_)
+        )
+    }) {
         return Err(invalid(
             "semantic_similarity and ranked filters are not accepted from a plugin",
         ));

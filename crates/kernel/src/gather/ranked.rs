@@ -23,6 +23,9 @@ use uuid::Uuid;
 /// supply it once the vector code leaves the kernel.
 pub const SEMANTIC_PROVIDER: &str = "trovato_semantic";
 
+/// What the usage log records a semantic filter's query embedding as.
+const SEMANTIC_SEARCH_USAGE_SOURCE: &str = KernelAiSource::SemanticFilter.entry().0;
+
 /// Every provider name the kernel registers.
 const KERNEL_PROVIDERS: &[&str] = &[SEMANTIC_PROVIDER];
 
@@ -152,7 +155,7 @@ impl SemanticProvider {
             return None;
         }
 
-        let caller = AiCaller::kernel(KernelAiSource::SemanticFilter.entry().0, false);
+        let caller = AiCaller::kernel(SEMANTIC_SEARCH_USAGE_SOURCE, false);
         let embedding = match ai.embed(query_text, &caller).await {
             Ok(Some(result)) => result,
             Ok(None) => return None,

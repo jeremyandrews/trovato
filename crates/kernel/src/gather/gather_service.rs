@@ -3341,10 +3341,7 @@ impl GatherService {
                 resolved_filters.push(filter);
                 continue;
             };
-            match provider
-                .candidates(&filter, definition_network_wide)
-                .await
-            {
+            match provider.candidates(&filter, definition_network_wide).await {
                 ranked::Candidates::Ranked(ids) if !ids.is_empty() => {
                     if relevance_order.is_none() {
                         relevance_order = Some(ids.clone());
@@ -3375,7 +3372,7 @@ impl GatherService {
     /// candidate provider the kernel does not register, each naming the plugin
     /// to enable. The save paths (the admin editor, a config import) refuse a
     /// definition with any; a run answers it through
-    /// [`Self::resolve_ranked_filters`].
+    /// `resolve_ranked_filters`.
     pub fn ranked_provider_errors(definition: &QueryDefinition) -> Vec<String> {
         ranked::unregistered_provider_errors(definition)
     }
