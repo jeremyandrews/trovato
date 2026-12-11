@@ -126,6 +126,7 @@ trovato-kernel::config_storage_test 4.1
 trovato-kernel::contact_form_test 6.2
 trovato-kernel::content_lock_test 5.0
 trovato-kernel::content_moderation_test 4.9
+trovato-kernel::moderation_workflows_test 5.0
 trovato-kernel::content_type_duplicate_field_test 4.1
 trovato-kernel::content_type_edit_keeps_fields_test 4.6
 trovato-kernel::content_type_field_shape_test 4.4
