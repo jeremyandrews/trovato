@@ -83,6 +83,19 @@ pub async fn for_job<F: Future>(tenant: Option<Uuid>, future: F) -> F::Output {
     }
 }
 
+/// The scope a command run with `--blog <machine_name>` runs in: the blog's,
+/// as a request on its own host, or the network host's when the name is the
+/// network's own site. A name no blog has is an error naming it.
+pub async fn of_blog(pool: &sqlx::PgPool, machine_name: &str) -> anyhow::Result<Scope> {
+    let tenant = crate::models::tenant::Tenant::find_by_machine_name(pool, machine_name)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{machine_name}'"))?;
+    Ok(Scope {
+        tenant: tenant.id,
+        network_host: tenant.id == DEFAULT_TENANT_ID,
+    })
+}
+
 /// Whether a row stored for `row_tenant` is visible in the current scope.
 pub fn admits(row_tenant: Uuid) -> bool {
     tenant().is_none_or(|tenant| tenant == row_tenant)

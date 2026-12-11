@@ -9483,3 +9483,566 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
         assert_eq!(rows, 0, "the stale switch stored a row");
     });
 }
+
+// ---- BG43a: a config directory loaded into one blog ----
+
+use trovato_kernel::config_storage::{DirectConfigStorage, yaml as config_yaml};
+
+/// Every per blog table a config import writes, and one row per stored row
+/// of `tenant`: what "this blog is byte for byte as it was" is checked by.
+const BLOG_TABLE_CHECKSUMS: &[&str] = &[
+    "SELECT 'item', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM item t WHERE tenant_id = $1",
+    "SELECT 'item_revision', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM item_revision t WHERE tenant_id = $1",
+    "SELECT 'category', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM category t WHERE tenant_id = $1",
+    "SELECT 'category_tag', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM category_tag t WHERE tenant_id = $1",
+    "SELECT 'url_alias', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM url_alias t WHERE tenant_id = $1",
+    "SELECT 'menu_link', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM menu_link t WHERE tenant_id = $1",
+    "SELECT 'tile', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM tile t WHERE tenant_id = $1",
+    "SELECT 'file_managed', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM file_managed t WHERE tenant_id = $1",
+    "SELECT 'gather_query', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.query_id), '')) FROM gather_query t WHERE tenant_id = $1",
+    "SELECT 'blog_item_type', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.type), '')) FROM blog_item_type t WHERE tenant_id = $1",
+    "SELECT 'blog_text_format', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.format), '')) FROM blog_text_format t WHERE tenant_id = $1",
+    "SELECT 'site_config', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.key), '')) FROM site_config t WHERE tenant_id = $1",
+];
+
+/// The row count and checksum of every table in [`BLOG_TABLE_CHECKSUMS`] for
+/// `tenant`.
+async fn blog_checksums(app: &TestApp, tenant: Uuid) -> Vec<(String, i64, String)> {
+    let mut sums = Vec::new();
+    for sql in BLOG_TABLE_CHECKSUMS {
+        sums.push(
+            sqlx::query_as(*sql)
+                .bind(tenant)
+                .fetch_one(&app.db)
+                .await
+                .expect("checksum"),
+        );
+    }
+    sums
+}
+
+/// One row a config set holds: where it is stored, every row holding its
+/// key with that row's blog (`NULL` for the network's), and how to remove
+/// it wherever it landed.
+struct ConfigRow {
+    file: String,
+    content: serde_json::Value,
+    key: String,
+    stored: &'static str,
+    remove: &'static [&'static str],
+}
+
+/// A site's config directory, every name and id unique to this run: an item
+/// type with a field, a gather, a text format, a menu link, an alias, a
+/// tile, a category with a tag, a variable a blog may hold, and an item of
+/// the set's own type. Each row is removed when the test ends, wherever an
+/// import put it.
+fn site_config(app: &TestApp) -> Vec<ConfigRow> {
+    let m = short_suffix();
+    let (type_name, format) = (format!("bg43a_type_{m}"), format!("bg43a_fmt_{m}"));
+    let (gather, category) = (format!("bg43a_gather_{m}"), format!("bg43a_cat_{m}"));
+    let variable = format!("theme_settings.bg43a_{m}");
+    let (item, tag, alias, link, tile) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    let mut definition = listing_gather(&gather, None, &format!("/bg43a-{m}/feed"));
+    definition.definition.item_type = Some(type_name.clone());
+    let at = 1_767_225_600;
+    let rows = vec![
+        ConfigRow {
+            file: format!("item_type.{type_name}.yml"),
+            content: json!({"type": type_name, "label": "BG43a type", "description": null,
+                "has_title": true, "title_label": null, "plugin": "core",
+                "settings": {"fields": [{"field_name": "field_note",
+                    "field_type": {"Text": {"max_length": null}}, "label": "Note"}]}}),
+            key: type_name.clone(),
+            stored: "SELECT tenant_id FROM blog_item_type WHERE type = $1 \
+                     UNION ALL SELECT NULL FROM item_type WHERE type = $1",
+            remove: &[
+                "DELETE FROM blog_item_type WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ],
+        },
+        ConfigRow {
+            file: format!("text_format.{format}.yml"),
+            content: json!({"format": format, "name": "BG43a format", "weight": 0,
+                "filter": "html", "allowed_tags": ["p"], "allowed_attributes": {},
+                "convert_newlines": false, "convert_urls": false}),
+            key: format.clone(),
+            stored: "SELECT tenant_id FROM blog_text_format WHERE format = $1 \
+                     UNION ALL SELECT NULL FROM text_format WHERE format = $1",
+            remove: &[
+                "DELETE FROM blog_text_format WHERE format = $1",
+                "DELETE FROM text_format WHERE format = $1",
+            ],
+        },
+        ConfigRow {
+            file: format!("category.{category}.yml"),
+            content: json!({"id": category, "label": "BG43a category", "description": null,
+                "hierarchy": 0, "weight": 0}),
+            key: category.clone(),
+            stored: "SELECT tenant_id FROM category WHERE id = $1",
+            remove: &[
+                "DELETE FROM category_tag WHERE category_id = $1",
+                "DELETE FROM category WHERE id = $1",
+            ],
+        },
+        ConfigRow {
+            file: format!("tag.{tag}.yml"),
+            content: json!({"id": tag, "category_id": category, "label": "BG43a tag",
+                "description": null, "slug": null, "weight": 0, "created": at, "changed": at}),
+            key: tag.to_string(),
+            stored: "SELECT tenant_id FROM category_tag WHERE id::text = $1",
+            remove: &["DELETE FROM category_tag WHERE id::text = $1"],
+        },
+        ConfigRow {
+            file: format!("gather_query.{gather}.yml"),
+            content: json!({"query_id": gather, "label": "BG43a gather", "description": null,
+                "definition": definition.definition, "display": definition.display,
+                "plugin": "core"}),
+            key: gather.clone(),
+            stored: "SELECT tenant_id FROM gather_query WHERE query_id = $1",
+            remove: &["DELETE FROM gather_query WHERE query_id = $1"],
+        },
+        ConfigRow {
+            file: format!("url_alias.{alias}.yml"),
+            content: json!({"id": alias, "source": format!("/item/{item}"),
+                "alias": format!("/bg43a-{m}"), "language": "en", "stage_id": LIVE_STAGE_ID,
+                "created": at, "changed": at}),
+            key: alias.to_string(),
+            stored: "SELECT tenant_id FROM url_alias WHERE id::text = $1",
+            remove: &["DELETE FROM url_alias WHERE id::text = $1"],
+        },
+        ConfigRow {
+            file: format!("item.{item}.yml"),
+            content: json!({"id": item, "type": type_name, "title": format!("BG43a item {m}"),
+                "language": "en", "status": 1, "promote": false, "sticky": false,
+                "created": at, "changed": at, "fields": {"field_note": [{"value": "note"}]}}),
+            key: item.to_string(),
+            stored: "SELECT tenant_id FROM item WHERE id::text = $1",
+            remove: &[
+                "DELETE FROM url_alias WHERE source = '/item/' || $1",
+                "DELETE FROM item WHERE id::text = $1",
+            ],
+        },
+        ConfigRow {
+            file: format!("tile.{tile}.yml"),
+            content: json!({"id": tile, "machine_name": format!("bg43a_tile_{m}"),
+                "label": "BG43a tile", "region": "sidebar_first", "tile_type": "static",
+                "config": {"body": "BG43a"}, "visibility": {}, "weight": 0, "status": 1,
+                "plugin": "core", "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
+            key: tile.to_string(),
+            stored: "SELECT tenant_id FROM tile WHERE id::text = $1",
+            remove: &["DELETE FROM tile WHERE id::text = $1"],
+        },
+        ConfigRow {
+            file: format!("menu_link.{link}.yml"),
+            content: json!({"id": link, "menu_name": "main", "path": format!("/item/{item}"),
+                "title": "BG43a link", "weight": 0, "hidden": false, "plugin": "core",
+                "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
+            key: link.to_string(),
+            stored: "SELECT tenant_id FROM menu_link WHERE id::text = $1",
+            remove: &["DELETE FROM menu_link WHERE id::text = $1"],
+        },
+        ConfigRow {
+            file: format!("variable.{variable}.yml"),
+            content: json!({"key": variable, "value": {"accent": "#123456"}}),
+            key: variable.clone(),
+            stored: "SELECT tenant_id FROM site_config WHERE key = $1",
+            remove: &["DELETE FROM site_config WHERE key = $1"],
+        },
+    ];
+    for row in &rows {
+        let (db, key, remove) = (app.db.clone(), row.key.clone(), row.remove);
+        defer_cleanup(move || async move {
+            for sql in remove {
+                let _ = sqlx::query(sql).bind(&key).execute(&db).await;
+            }
+        });
+    }
+    rows
+}
+
+/// `rows` written as a config directory. JSON is YAML, so each file is the
+/// row's JSON.
+fn config_dir(rows: &[ConfigRow]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("config dir");
+    for row in rows {
+        std::fs::write(dir.path().join(&row.file), row.content.to_string()).expect("config file");
+    }
+    dir
+}
+
+/// The config storage `trovato config` builds, without file storage.
+fn config_storage(app: &TestApp) -> DirectConfigStorage {
+    DirectConfigStorage::new(app.db.clone())
+}
+
+/// `trovato config import <dir> --blog <machine name of tenant>`.
+async fn import_into(
+    app: &TestApp,
+    tenant: Uuid,
+    dir: &std::path::Path,
+    dry_run: bool,
+) -> anyhow::Result<config_yaml::ConfigOpResult> {
+    let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant).await)
+        .await
+        .expect("the blog's scope");
+    let storage = config_storage(app);
+    tenant_scope::scope(
+        scope,
+        config_yaml::import_config(&storage, &app.db, dir, dry_run),
+    )
+    .await
+}
+
+/// The blogs holding `row`'s key: `Some(blog)`, or `None` for the network.
+async fn holders_of(app: &TestApp, row: &ConfigRow) -> Vec<Option<Uuid>> {
+    sqlx::query_scalar(row.stored)
+        .bind(&row.key)
+        .fetch_all(&app.db)
+        .await
+        .expect("holders")
+}
+
+/// A config directory imported into blog A lands every row on A, and leaves
+/// blog B and the network as they were.
+#[test]
+fn a_config_directory_imported_into_a_blog_lands_every_row_on_it() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43a-a", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43a-b", admin).await;
+        item_on(app, tenant_b, "BG43a B's own", admin, json!({}))
+            .await
+            .expect("B's item");
+        let rows = site_config(app);
+        let dir = config_dir(&rows);
+        let b_before = blog_checksums(app, tenant_b).await;
+
+        let result = import_into(app, tenant_a, dir.path(), false)
+            .await
+            .expect("import into A");
+
+        let mut failures = Vec::new();
+        for row in &rows {
+            let holders = holders_of(app, row).await;
+            if holders != vec![Some(tenant_a)] {
+                failures.push(format!(
+                    "{}: held by {holders:?}, expected A only",
+                    row.file
+                ));
+            }
+        }
+        if blog_checksums(app, tenant_b).await != b_before {
+            failures.push("blog B changed".to_string());
+        }
+        if result.skipped != 0 || result.total() != rows.len() {
+            failures.push(format!("summary: {result:?}"));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// An export of blog A holds A's own rows and nothing of B's or the
+/// network's (not even a network gather A inherits), and importing it into A
+/// again changes nothing.
+#[test]
+fn a_blogs_config_export_holds_only_its_rows_and_reimports_unchanged() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43a-xa", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43a-xb", admin).await;
+        let (rows_a, rows_b) = (site_config(app), site_config(app));
+        import_into(app, tenant_a, config_dir(&rows_a).path(), false)
+            .await
+            .expect("import into A");
+        import_into(app, tenant_b, config_dir(&rows_b).path(), false)
+            .await
+            .expect("import into B");
+        let inherited = bg4l_name("bg43a_net");
+        delete_gather_later(app, &inherited);
+        app.state
+            .gather()
+            .register_query(listing_gather(
+                &inherited,
+                None,
+                &format!("/bg43a-{}/feed", short_suffix()),
+            ))
+            .await
+            .expect("a network gather");
+
+        let out = tempfile::tempdir().expect("export dir");
+        let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant_a).await)
+            .await
+            .expect("A's scope");
+        tenant_scope::scope(
+            scope,
+            config_yaml::export_config(&config_storage(app), &app.db, out.path(), false),
+        )
+        .await
+        .expect("export A");
+        let files: std::collections::BTreeSet<String> = std::fs::read_dir(out.path())
+            .expect("read export")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+
+        let mut failures = Vec::new();
+        for row in &rows_a {
+            if !files.contains(&row.file) {
+                failures.push(format!("A's {} not exported", row.file));
+            }
+        }
+        for row in &rows_b {
+            if files.contains(&row.file) {
+                failures.push(format!("B's {} exported", row.file));
+            }
+        }
+        let a_files: std::collections::BTreeSet<&str> =
+            rows_a.iter().map(|r| r.file.as_str()).collect();
+        for file in &files {
+            if !a_files.contains(file.as_str()) {
+                failures.push(format!("{file} is not A's own and was exported"));
+            }
+        }
+
+        let a_before = blog_checksums(app, tenant_a).await;
+        let again = import_into(app, tenant_a, out.path(), false)
+            .await
+            .expect("re-import into A");
+        if again.total() != 0 || again.unchanged != rows_a.len() {
+            failures.push(format!("re-import changed something: {again:?}"));
+        }
+        if blog_checksums(app, tenant_a).await != a_before {
+            failures.push("re-import changed A's rows".to_string());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// Under `--blog`, a file of a network only type and a variable no blog may
+/// hold are each skipped with a warning naming the file, and nothing is
+/// written anywhere.
+#[test]
+fn a_blog_import_skips_what_only_the_network_holds() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43a-skip", admin).await;
+        let m = short_suffix();
+        let (role, plugin, variable) = (
+            Uuid::now_v7(),
+            format!("bg43a_plugin_{m}"),
+            format!("bg43a_var_{m}"),
+        );
+        let cases = [
+            (
+                format!("role.{role}.yml"),
+                json!({"id": role, "name": format!("bg43a role {m}"), "created": 1_767_225_600}),
+                "SELECT count(*) FROM roles WHERE id::text = $1",
+                role.to_string(),
+            ),
+            (
+                format!("plugin_status.{plugin}.yml"),
+                json!({"name": plugin, "enabled": true}),
+                "SELECT count(*) FROM plugin_status WHERE name = $1",
+                plugin.clone(),
+            ),
+            (
+                format!("variable.{variable}.yml"),
+                json!({"key": variable, "value": "x"}),
+                "SELECT count(*) FROM site_config WHERE key = $1",
+                variable.clone(),
+            ),
+        ];
+        let a_before = blog_checksums(app, tenant_a).await;
+        let mut failures = Vec::new();
+        for (file, content, stored, key) in cases {
+            let dir = tempfile::tempdir().expect("config dir");
+            std::fs::write(dir.path().join(&file), content.to_string()).expect("config file");
+            match import_into(app, tenant_a, dir.path(), false).await {
+                Ok(result) => {
+                    if result.skipped != 1 || result.total() != 0 {
+                        failures.push(format!("{file}: {result:?}"));
+                    }
+                    if !result.warnings.iter().any(|w| w.contains(&file)) {
+                        failures.push(format!("{file}: no warning names it: {result:?}"));
+                    }
+                }
+                Err(e) => failures.push(format!("{file}: {e:#}")),
+            }
+            let count: i64 = sqlx::query_scalar(stored)
+                .bind(&key)
+                .fetch_one(&app.db)
+                .await
+                .expect("count");
+            if count != 0 {
+                failures.push(format!("{file}: written ({count} rows)"));
+            }
+        }
+        if blog_checksums(app, tenant_a).await != a_before {
+            failures.push("blog A changed".to_string());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// Under `--blog`, a file whose id or key another blog or the network holds
+/// is refused: the import fails naming it, and nothing at all is written.
+#[test]
+fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43a-ra", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43a-rb", admin).await;
+        let rows_b = site_config(app);
+        import_into(app, tenant_b, config_dir(&rows_b).path(), false)
+            .await
+            .expect("import into B");
+        let network_gather = bg4l_name("bg43a_refuse");
+        delete_gather_later(app, &network_gather);
+        let shared = listing_gather(
+            &network_gather,
+            None,
+            &format!("/bg43a-{}/feed", short_suffix()),
+        );
+        app.state
+            .gather()
+            .register_query(shared.clone())
+            .await
+            .expect("a network gather");
+        let mut taken: Vec<(String, serde_json::Value)> = rows_b
+            .iter()
+            .filter(|r| !r.file.starts_with("item_type.") && !r.file.starts_with("text_format."))
+            .filter(|r| !r.file.starts_with("variable."))
+            .map(|r| {
+                let mut content = r.content.clone();
+                // Of a type A sees, so only the id stops it.
+                if r.file.starts_with("item.") {
+                    content["type"] = json!(ITEM_TYPE);
+                    content["fields"] = json!({});
+                }
+                (r.file.clone(), content)
+            })
+            .collect();
+        taken.push((
+            format!("gather_query.{network_gather}.yml"),
+            json!({"query_id": network_gather, "label": "taken", "description": null,
+                "definition": shared.definition, "display": shared.display, "plugin": "core"}),
+        ));
+        taken.push((
+            format!("item_type.{ITEM_TYPE}.yml"),
+            json!({"type": ITEM_TYPE, "label": "taken", "description": null, "has_title": true,
+                "title_label": null, "plugin": "core", "settings": {}}),
+        ));
+
+        let a_before = blog_checksums(app, tenant_a).await;
+        let b_before = blog_checksums(app, tenant_b).await;
+        let mut failures = Vec::new();
+        for (file, content) in taken {
+            let dir = tempfile::tempdir().expect("config dir");
+            std::fs::write(dir.path().join(&file), content.to_string()).expect("config file");
+            match import_into(app, tenant_a, dir.path(), false).await {
+                Ok(result) => failures.push(format!("{file}: imported: {result:?}")),
+                Err(e) if !format!("{e:#}").contains(&file) => {
+                    failures.push(format!("{file}: the refusal does not name it: {e:#}"));
+                }
+                Err(_) => {}
+            }
+        }
+        if blog_checksums(app, tenant_a).await != a_before {
+            failures.push("blog A changed".to_string());
+        }
+        if blog_checksums(app, tenant_b).await != b_before {
+            failures.push("blog B changed".to_string());
+        }
+        let label: String =
+            sqlx::query_scalar("SELECT label FROM gather_query WHERE query_id = $1")
+                .bind(&network_gather)
+                .fetch_one(&app.db)
+                .await
+                .expect("the network gather");
+        if label != shared.label {
+            failures.push(format!("the network gather was changed: {label}"));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// `--blog` naming no blog is refused before anything is read or written.
+#[test]
+fn a_blog_machine_name_that_names_no_blog_is_refused() {
+    run_test(async {
+        let app = host_app();
+        let name = format!("bg43a-none-{}", short_suffix());
+        let err = tenant_scope::of_blog(&app.db, &name)
+            .await
+            .expect_err("an unknown blog");
+        assert!(format!("{err:#}").contains(&name), "{err:#}");
+    });
+}
+
+/// `trovato import --blog A --in-process` writes A's rows only.
+#[test]
+fn an_in_process_content_import_for_a_blog_writes_only_its_rows() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43a-ca", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43a-cb", admin).await;
+        item_on(app, tenant_b, "BG43a B's own", admin, json!({}))
+            .await
+            .expect("B's item");
+        let b_before = blog_checksums(app, tenant_b).await;
+        let (item, tile) = (Uuid::now_v7(), Uuid::now_v7());
+        let records = format!(
+            "{}\n{}\n",
+            json!({"type": "item", "id": item, "item_type": ITEM_TYPE, "title": "BG43a content",
+                   "author_id": admin, "created": 1_388_534_400, "changed": 1_388_534_400}),
+            json!({"type": "tile", "id": tile, "machine_name": format!("bg43a_c_{}", short_suffix()),
+                   "label": "BG43a tile", "region": "sidebar_first",
+                   "config": {"body": "<p>A</p>", "format": "filtered_html"},
+                   "created": 1_388_534_400, "changed": 1_388_534_400}),
+        );
+        let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant_a).await)
+            .await
+            .expect("A's scope");
+        let report = tenant_scope::scope(
+            scope,
+            trovato_kernel::import::import(&app.state, records.as_bytes(), false),
+        )
+        .await
+        .expect("import into A");
+
+        let mut failures = Vec::new();
+        for (sql, id) in [
+            ("SELECT tenant_id FROM item WHERE id = $1", item),
+            ("SELECT tenant_id FROM tile WHERE id = $1", tile),
+        ] {
+            let stored = stored_tenant(app, sql, id).await;
+            if stored != Some(tenant_a) {
+                failures.push(format!("{sql}: {stored:?}, report {report:?}"));
+            }
+        }
+        if blog_checksums(app, tenant_b).await != b_before {
+            failures.push("blog B changed".to_string());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}

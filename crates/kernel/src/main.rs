@@ -2662,7 +2662,6 @@ async fn run_import_command(
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-    let tenant = blog_tenant(state.db(), blog).await?;
     let run = async {
         if let Some(data) = &stdin_data {
             import::import_with(&state, data.as_slice(), dry_run, options).await
@@ -2677,11 +2676,8 @@ async fn run_import_command(
     // In the same scope a server's job for the same site runs in, so the
     // database ends the same whichever path ran: a blog's, or the network's
     // own site (every model write and delete scoped to it).
-    let scope = match tenant {
-        Some(tenant) => tenant_scope::Scope {
-            tenant,
-            network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
-        },
+    let scope = match blog {
+        Some(blog) => tenant_scope::of_blog(state.db(), blog).await?,
         None => tenant_scope::Scope {
             tenant: models::tenant::DEFAULT_TENANT_ID,
             network_host: true,
@@ -2697,10 +2693,7 @@ async fn blog_tenant(pool: &sqlx::PgPool, blog: Option<&str>) -> Result<Option<U
     let Some(blog) = blog else {
         return Ok(None);
     };
-    let tenant = models::tenant::Tenant::find_by_machine_name(pool, blog)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
-    Ok(Some(tenant.id))
+    Ok(Some(tenant_scope::of_blog(pool, blog).await?.tenant))
 }
 
 /// Hand the import to the running server and wait for its result: `None`

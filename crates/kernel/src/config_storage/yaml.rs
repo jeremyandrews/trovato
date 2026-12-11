@@ -176,6 +176,11 @@ struct VarYaml {
 pub struct ConfigOpResult {
     pub counts: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
+    /// Files an import into one blog skipped, each named in a warning.
+    pub skipped: usize,
+    /// Entities an import into one blog found already stored as the file
+    /// says, so left alone.
+    pub unchanged: usize,
 }
 
 impl ConfigOpResult {
