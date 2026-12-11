@@ -848,6 +848,7 @@ pub async fn import_config_with_env(
     validate_references(storage, pool, &mut parsed, &mut failures).await;
     validate_gather_feeds(storage, &parsed, &mut failures).await;
     validate_record_gather_fields(storage, &parsed, &mut failures);
+    validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
     resolve_secrets(storage, pool, &mut parsed, env, &mut failures).await;
 
@@ -1050,6 +1051,26 @@ async fn validate_gather_feeds(
     }
 }
 
+/// Refuse, before anything is written, a gather whose filter names a ranked
+/// candidate provider the kernel does not register, so a dry run reports it
+/// and a real import never applies part of the set.
+fn validate_gather_providers(
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::GATHER_QUERY).into_iter().flatten() {
+        let Some(query) = pe.entity.as_gather_query() else {
+            continue;
+        };
+        for error in crate::gather::GatherService::ranked_provider_errors(&query.definition) {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error,
+            });
+        }
+    }
+}
+
 /// Refuse a record gather whose `fields` names something its record type does
 /// not declare, before anything is written. The record types are read from the
 /// manifests on disk; without them the check is left to the save.
@@ -1244,8 +1265,10 @@ fn validate_item_comment_modes(
 }
 
 /// Refuse an imported item type whose field definitions the kernel cannot
-/// hold ([`crate::content::field_values::field_definition_problem`]), as the
-/// admin field form and a plugin's declaration are refused.
+/// hold ([`crate::content::field_values::field_definition_problem`]), or whose
+/// rules across fields and title constraints it cannot
+/// ([`crate::content::rules::type_problem`]), as the admin forms, the type
+/// registry and a plugin's declaration refuse them.
 fn validate_item_type_fields(
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
     kinds: &crate::content::field_kinds::FieldKinds,
@@ -1285,6 +1308,14 @@ fn validate_item_type_fields(
                 });
             }
         }
+        if let Some(problem) =
+            crate::content::rules::type_problem(&definitions, &item_type.settings)
+        {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: problem,
+            });
+        }
     }
 }
 
@@ -1292,7 +1323,7 @@ fn validate_item_type_fields(
 /// ([`crate::content::field_value::canonicalize_field_values`]: a
 /// Telephone's `e164`, a Link without its empty members), as every other
 /// write path does, then run them through the judgement every item write
-/// gets ([`crate::content::item_checks::check_values`]): constraints, shape,
+/// gets ([`crate::content::item_checks::check_write`]): constraints, shape,
 /// cardinality, and that a `CategoryReference` field holds tags of its
 /// category. Before the first write, so a refused value imports nothing, and
 /// what is written is what passed. An item the database already holds is
@@ -1338,13 +1369,30 @@ async fn validate_item_field_values(
             .filter_map(|d| serde_json::from_value(d.clone()).ok())
             .collect()
     };
-    let mut definitions: HashMap<String, Vec<FieldDefinition>> = parsed
-        .get(entity_types::ITEM_TYPE)
-        .into_iter()
-        .flatten()
-        .filter_map(|pe| pe.entity.as_item_type())
-        .map(|t| (t.type_name.clone(), parse_fields(t.settings.get("fields"))))
-        .collect();
+    // Each type's field definitions, and its rules across fields and title
+    // constraints.
+    let type_checks = |name: &str,
+                       settings: &serde_json::Value,
+                       title_label: Option<&str>|
+     -> (Vec<FieldDefinition>, crate::content::rules::TypeRules) {
+        let defs = parse_fields(settings.get("fields"));
+        let rules =
+            crate::content::rules::TypeRules::from_settings(name, settings, &defs, title_label);
+        (defs, rules)
+    };
+    let mut definitions: HashMap<String, (Vec<FieldDefinition>, crate::content::rules::TypeRules)> =
+        parsed
+            .get(entity_types::ITEM_TYPE)
+            .into_iter()
+            .flatten()
+            .filter_map(|pe| pe.entity.as_item_type())
+            .map(|t| {
+                (
+                    t.type_name.clone(),
+                    type_checks(&t.type_name, &t.settings, t.title_label.as_deref()),
+                )
+            })
+            .collect();
     let missing: Vec<String> = item_types
         .into_iter()
         .filter(|t| !definitions.contains_key(t))
@@ -1352,17 +1400,18 @@ async fn validate_item_field_values(
         .into_iter()
         .collect();
     if !missing.is_empty() {
-        match sqlx::query_as::<_, (String, Option<serde_json::Value>)>(
-            "SELECT type, settings -> 'fields' FROM item_type WHERE type = ANY($1)",
+        match sqlx::query_as::<_, (String, serde_json::Value, Option<String>)>(
+            "SELECT type, COALESCE(settings, '{}'::jsonb), title_label FROM item_type \
+             WHERE type = ANY($1)",
         )
         .bind(&missing)
         .fetch_all(pool)
         .await
         {
-            Ok(rows) => definitions.extend(
-                rows.into_iter()
-                    .map(|(name, fields)| (name, parse_fields(fields.as_ref()))),
-            ),
+            Ok(rows) => definitions.extend(rows.into_iter().map(|(name, settings, label)| {
+                let checks = type_checks(&name, &settings, label.as_deref());
+                (name, checks)
+            })),
             Err(e) => {
                 failures.push(ConfigImportFailure {
                     filename: first_filename,
@@ -1375,7 +1424,7 @@ async fn validate_item_field_values(
 
     for pe in parsed.get_mut(entity_types::ITEM).into_iter().flatten() {
         if let ConfigEntity::Item(item) = &mut pe.entity
-            && let Some(defs) = definitions.get(&item.item_type)
+            && let Some((defs, _)) = definitions.get(&item.item_type)
         {
             crate::content::field_value::canonicalize_field_values(
                 &mut item.fields,
@@ -1408,7 +1457,7 @@ async fn validate_item_field_values(
         .flat_map(|(_, item)| {
             definitions
                 .get(&item.item_type)
-                .map(|defs| field_values::category_tag_ids(&item.fields, defs, None))
+                .map(|(defs, _)| field_values::category_tag_ids(&item.fields, defs, None))
                 .unwrap_or_default()
         })
         .filter(|id| !categories.contains_key(id))
@@ -1435,15 +1484,18 @@ async fn validate_item_field_values(
     // An item the target already holds is an update: a value it keeps as
     // stored is not judged again, as on every other write path.
     let ids: Vec<Uuid> = items.iter().map(|(_, item)| item.id).collect();
-    let stored: HashMap<Uuid, serde_json::Value> =
-        match sqlx::query_as::<_, (Uuid, serde_json::Value)>(
-            "SELECT id, fields FROM item WHERE id = ANY($1)",
+    let stored: HashMap<Uuid, (String, serde_json::Value)> =
+        match sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
+            "SELECT id, title, fields FROM item WHERE id = ANY($1)",
         )
         .bind(&ids)
         .fetch_all(pool)
         .await
         {
-            Ok(rows) => rows.into_iter().collect(),
+            Ok(rows) => rows
+                .into_iter()
+                .map(|(id, title, fields)| (id, (title, fields)))
+                .collect(),
             Err(e) => {
                 failures.push(ConfigImportFailure {
                     filename: items[0].0.filename.clone(),
@@ -1454,15 +1506,22 @@ async fn validate_item_field_values(
         };
 
     for (pe, item) in items {
-        let Some(defs) = definitions.get(&item.item_type) else {
+        let Some((defs, type_rules)) = definitions.get(&item.item_type) else {
             continue;
         };
+        let stored = stored.get(&item.id);
         // The one judgement every item write runs: constraints, then shape,
-        // cardinality and categories.
-        let errors = crate::content::item_checks::check_values(
-            &item.fields,
+        // cardinality and categories, then the type's rules and title
+        // constraints.
+        let errors = crate::content::item_checks::check_write(
             defs,
-            stored.get(&item.id),
+            type_rules,
+            Some(&item.fields),
+            stored.map(|(_, fields)| fields),
+            crate::content::item_checks::Titles {
+                input: &item.title,
+                stored: stored.map(|(title, _)| title.as_str()),
+            },
             &categories,
             kinds,
         );

@@ -20,7 +20,7 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{
-    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template,
+    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template, render_error,
     render_not_found, render_server_error, require_permission,
 };
 
@@ -824,6 +824,17 @@ async fn add_content_type_submit(
             )
             .await
         }
+        Err(e @ CreateContentTypeError::InvalidRules { .. }) => {
+            render_content_type_form(
+                &state,
+                &session,
+                &user,
+                None,
+                &form.values(),
+                &[ValidationError::form(e.to_string())],
+            )
+            .await
+        }
         Err(CreateContentTypeError::Other(e)) => {
             tracing::error!(error = %e, "failed to create content type");
             render_server_error("Failed to create content type.")
@@ -985,6 +996,21 @@ async fn edit_content_type_submit(
             Redirect::to("/admin/structure/types").into_response()
         }
         Err(e) => {
+            if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
+                e.downcast_ref::<CreateContentTypeError>()
+            {
+                let mut values = form.values();
+                values["machine_name"] = serde_json::Value::from(type_name.as_str());
+                return render_content_type_form(
+                    &state,
+                    &session,
+                    &user,
+                    Some(&type_name),
+                    &values,
+                    &[ValidationError::form(refused.to_string())],
+                )
+                .await;
+            }
             tracing::error!(error = %e, "failed to update content type");
             render_server_error("Failed to update content type.")
         }
@@ -2054,6 +2080,12 @@ async fn delete_field_submit(
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()
         }
         Err(e) => {
+            // A rule across fields still names the field: say so.
+            if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
+                e.downcast_ref::<CreateContentTypeError>()
+            {
+                return render_error(&refused.to_string());
+            }
             tracing::error!(error = %e, "failed to delete field");
             render_server_error("Failed to delete field.")
         }

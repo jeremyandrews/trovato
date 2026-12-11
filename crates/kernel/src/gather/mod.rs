@@ -17,6 +17,7 @@ mod handlers;
 pub mod joinable;
 mod paging;
 mod query_builder;
+pub mod ranked;
 pub mod types;
 
 #[allow(unused_imports)]

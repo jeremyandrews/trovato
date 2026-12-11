@@ -166,7 +166,7 @@ impl MailTransport for PluginMailTransport {
 
 /// How long a chain may spend before it stops trying further providers: well
 /// inside the outbox claim lease, so a retry never overlaps a live attempt.
-const CHAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const CHAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The providers of one slot, tried in order.
 pub struct ChainMailTransport {
@@ -385,7 +385,7 @@ pub fn build_transport(
 }
 
 /// The least healthy of several breaker states.
-fn worst_breaker<'a>(states: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+pub(crate) fn worst_breaker<'a>(states: impl Iterator<Item = &'a str>) -> Option<&'static str> {
     let mut worst: Option<&'static str> = None;
     for s in states {
         let s: &'static str = match s {

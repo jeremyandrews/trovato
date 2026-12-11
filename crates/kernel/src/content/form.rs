@@ -101,6 +101,8 @@ pub struct FormBuilder {
     /// What the person the form is for may upload, shown on a file field
     /// (`with_upload_limit`). `None` shows no size.
     upload_limit: Option<crate::file::UploadLimitSummary>,
+    /// Whether the title may be left empty (`with_title_optional`).
+    title_optional: bool,
 }
 
 /// Weight of the title element: first.
@@ -128,7 +130,16 @@ impl FormBuilder {
             layout_allowed: false,
             field_kinds: Default::default(),
             upload_limit: None,
+            title_optional: false,
         }
+    }
+
+    /// Leave the title element optional: the type's `at_least_one` rule
+    /// naming the title decides whether it is needed
+    /// ([`crate::content::rules::TypeRules::title_optional`]).
+    pub fn with_title_optional(mut self, optional: bool) -> Self {
+        self.title_optional = optional;
+        self
     }
 
     /// Tell a file field what the person the form is for may upload, so it
@@ -264,8 +275,10 @@ impl FormBuilder {
             .unwrap_or_else(|| "Title".to_string());
         let mut title = FormElement::textfield()
             .title(title_label)
-            .required()
             .weight(TITLE_WEIGHT);
+        if !self.title_optional {
+            title = title.required();
+        }
         if let Some(item) = item {
             title = title.default_value(item.title.clone());
         }

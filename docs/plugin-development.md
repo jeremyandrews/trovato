@@ -916,6 +916,49 @@ FieldDefinition::new("field_stream_url", FieldType::Text { max_length: None })
           equals: "1"
 ```
 
+#### Rules across fields
+
+A rule that names several fields of a type is anchored on one of them with
+`FieldDefinition::rule(Rule)`, stored in that field's `settings.rules`; the
+kernel lifts it into the type's rules (`item_type.settings.rules`, where a
+site's own rules live) and judges it on every write path, with the same
+field, code and message as a field constraint. `"title"` names the item
+title in any rule.
+
+| Rule | Code | Meaning |
+|------|------|---------|
+| `Rule::AtLeastOne(vec!["title".into(), "body".into()])` | `at_least_one` | at least one named field is not empty |
+| `Rule::Compare(CompareRule { left, op: CompareOp::Lt, right })` | `compare` | `lt`, `le`, `gt`, `ge`, `eq`, `ne` between two numbers, two dates (compared by date) or two text fields; skipped while either is empty |
+| `Rule::RequiredWhen(RequiredWhenRule { field, when: RuleCondition::equals("topic", "other") })` | `required_when` | `field` is required while the condition holds; `RuleCondition::not_empty("company")` holds for any value |
+
+A type whose rule names a field it does not have, compares fields of
+different kinds, or requires a field that has a `visible_when` is refused when
+it is registered, with the plugin named in the log. On an update a rule is
+judged only when the save changes a field it names. A type whose
+`at_least_one` rule names the title lets the form leave the title empty. A
+field a rule names cannot be deleted from the type until the rule is changed.
+
+```rust
+use trovato_sdk::types::{CompareOp, CompareRule, Rule};
+
+FieldDefinition::new("cfp_closes", FieldType::Date)
+    .label("CFP closes")
+    .rule(Rule::Compare(CompareRule {
+        left: "cfp_closes".into(),
+        op: CompareOp::Lt,
+        right: "event_ends".into(),
+    }))
+```
+
+```yaml
+    - field_name: cfp_closes
+      field_type: Date
+      label: CFP closes
+      settings:
+        rules:
+          - compare: { left: cfp_closes, op: lt, right: event_ends }
+```
+
 ### Working with Items
 
 ```rust
@@ -2446,6 +2489,54 @@ pub fn tap_slot_mail_transport(request: MailTransportRequest) -> MailTransportRe
 `tap_slot_` plus the slot id with dots as underscores. The rules, the modes and
 how to add a slot are in [design/slots.md](design/slots.md); how an operator
 chooses the mail provider is in [deployment/mail-slot.md](deployment/mail-slot.md).
+
+The second slot is `message.send`, for text messages (SMS or a chat gateway):
+
+```toml
+# my_sms.info.toml
+[taps]
+implements = ["tap_slot_message_send"]
+
+[slots]
+provides = ["message.send"]
+
+[capabilities]
+host_interfaces = ["http", "logging", "variables"]   # never "db", "mail" or "message"
+```
+
+```rust
+#[plugin_tap]
+pub fn tap_slot_message_send(request: MessageSendRequest) -> MessageSendResponse {
+    // request.to is E.164, request.body is plain text of at most 1600
+    // characters, request.message_id is stable across retries (deduplicate on
+    // it if the vendor can), request.sender is the operator's sender id.
+    MessageSendResponse::Accepted { reference: None, message: None }
+}
+```
+
+The failure rule is mail's. `plugins/trovato_message_twilio` is the worked
+example; [deployment/message-slot.md](deployment/message-slot.md) is how an
+operator chooses it.
+
+### Sending a text message from a plugin
+
+A plugin that declares the `message` host interface can queue one text message:
+
+```rust
+let id = host::message_send("+14155550100", "Your table is ready")?; // the message id
+```
+
+The kernel normalises the recipient to E.164, refuses a body that is empty or
+over 1600 characters, and enforces the site's daily cap and the recipient's
+hourly cap (`MESSAGE_DAILY_LIMIT`, `MESSAGE_RECIPIENT_HOURLY_LIMIT`). Success
+means queued: the message worker sends it through the site's provider with
+retries, and delivery is not reported back. A refusal is one of
+`ERR_MESSAGE_NOT_CONFIGURED` (no provider), `ERR_MESSAGE_INVALID_RECIPIENT`,
+`ERR_MESSAGE_INVALID_BODY`, `ERR_MESSAGE_DAILY_LIMIT` or
+`ERR_MESSAGE_RECIPIENT_LIMIT` ([plugin-error-codes.md](plugin-error-codes.md));
+nothing is queued, and a retry loop on a refusal only fills the log. A provider
+plugin must not declare `message`. A recipient over 256 bytes or a body over 6400 bytes is refused before it is read, and the id buffer must hold 24 bytes (`msg-` and up to 19 digits) and lie inside the plugin's memory, checked before anything is queued. The number and the body go to the vendor the
+operator chose.
 
 ---
 

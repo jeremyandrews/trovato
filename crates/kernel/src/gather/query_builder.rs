@@ -1473,13 +1473,13 @@ impl GatherQueryBuilder {
                 let uuid = filter.value.as_uuid()?;
                 self.build_category_filter(&filter.field, vec![uuid], true)
             }
-            FilterOperator::SemanticSimilarity => {
-                // Semantic similarity requires pgvector. At query-build time
-                // we cannot run an async embedding request, so this operator
-                // is handled at the GatherService level. If it reaches here,
-                // the vector store is not available — return no-match.
+            FilterOperator::SemanticSimilarity | FilterOperator::Ranked(_) => {
+                // A ranked filter needs an async provider call. At query-build time
+                // we cannot run an async request, so this operator
+                // is resolved at the GatherService level. If it reaches here,
+                // the provider found nothing or could not run: no match.
                 tracing::warn!(
-                    "SemanticSimilarity filter reached query builder; pgvector may not be available"
+                    "ranked candidate filter left unresolved (no candidates, or no provider could run); it matches no rows"
                 );
                 Some(sql_false())
             }

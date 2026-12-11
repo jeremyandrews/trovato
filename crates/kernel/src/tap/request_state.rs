@@ -327,6 +327,14 @@ pub struct RequestServices {
     /// reports it rather than pretending to send.
     pub email: Option<Arc<crate::services::email::EmailService>>,
 
+    /// Text message queue, for the `message` host interface (B318).
+    ///
+    /// The same `MessageService` the kernel's own sends use, so a plugin meets the
+    /// same provider check and the same daily and per recipient caps. `None` in
+    /// serviceless and test contexts, where the host function reports
+    /// `ERR_NO_SERVICES` rather than pretending to queue.
+    pub message: Option<Arc<crate::services::message::MessageService>>,
+
     /// The item service, for the access decision the `item-api` host functions
     /// make — and for nothing else.
     ///
@@ -411,6 +419,7 @@ impl RequestServices {
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
+            message: None,
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
@@ -441,6 +450,7 @@ impl RequestServices {
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
+            message: None,
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
@@ -484,6 +494,13 @@ impl RequestServices {
     #[must_use]
     pub fn with_email(mut self, email: Arc<crate::services::email::EmailService>) -> Self {
         self.email = Some(email);
+        self
+    }
+
+    /// Attach the site's message service, enabling the `message` host interface.
+    #[must_use]
+    pub fn with_message(mut self, message: Arc<crate::services::message::MessageService>) -> Self {
+        self.message = Some(message);
         self
     }
 
@@ -646,6 +663,7 @@ impl std::fmt::Debug for RequestServices {
             )
             .field("field_access_cache", &"Cache<(Option<Uuid>, String), bool>")
             .field("email", &self.email.as_ref().map(|_| "EmailService"))
+            .field("message", &self.message.as_ref().map(|_| "MessageService"))
             .field(
                 "crypto_keys",
                 &self.crypto_keys.as_ref().map(|_| "CryptoKeyRegistry"),
