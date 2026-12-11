@@ -103,10 +103,6 @@ fn a_semantic_gather_with_the_plugin_disabled_fails_loudly() {
 fn a_semantic_gather_with_the_plugin_enabled_reaches_the_provider() {
     run_test(async {
         let app = common::semantic::app();
-        let db = app.db.clone();
-        common::defer_cleanup(move || async move {
-            common::semantic::restore_plugin_row(&db).await;
-        });
         app.ensure_conference_items().await;
         let total = run(app, &admin_ctx())
             .await

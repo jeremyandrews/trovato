@@ -83,7 +83,7 @@ static PREVIOUS_ROW: std::sync::OnceLock<Option<(i16, String, i64, i64)>> =
 
 /// Put the plugin's `plugin_status` row back as [`app`] found it (removed when
 /// there was none), so the shared database does not keep the plugin enabled.
-/// A test that calls [`app`] registers this with `defer_cleanup`.
+/// [`app`] registers this with `defer_cleanup` for the calling test.
 pub async fn restore_plugin_row(db: &PgPool) {
     let Some(previous) = PREVIOUS_ROW.get() else {
         return;
@@ -120,12 +120,17 @@ pub async fn restore_plugin_row(db: &PgPool) {
 ///
 /// When the database is unreachable or the plugin cannot be installed.
 pub fn app() -> &'static super::TestApp {
-    APP.get_or_init(|| {
+    let app = APP.get_or_init(|| {
         let handle = super::shared_runtime_handle();
         std::thread::spawn(move || handle.block_on(build_app()))
             .join()
             .expect("semantic app init thread panicked")
-    })
+    });
+    let db = app.db.clone();
+    super::defer_cleanup(move || async move {
+        restore_plugin_row(&db).await;
+    });
+    app
 }
 
 async fn build_app() -> super::TestApp {
