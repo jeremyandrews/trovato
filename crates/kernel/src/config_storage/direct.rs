@@ -742,6 +742,9 @@ impl DirectConfigStorage {
         // An imported gather is written straight to the table, past
         // `register_query`, so it is checked here. Execution checks it again.
         let mut errors = crate::gather::GatherService::validate_definition(&query.definition);
+        errors.extend(crate::gather::GatherService::ranked_provider_errors(
+            &query.definition,
+        ));
         // A record gather may name only the fields its record type declares,
         // read from the manifests on disk when this storage has them.
         if let Some(plugins) = &self.plugins {
