@@ -63,6 +63,41 @@ assertion `left == right` failed:
  right: 1
 ```
 
+## Twenty more full runs, with the plugin WASM built
+
+The first series ran before the plugin WASM was built, so the two
+`tap::registry` tests failed at once instead of loading plugins, and the
+parallel tests beside the named one ran a different mix of work from the
+after series. This series repeats it at the same commit, 767b64a4, in a
+separate checkout holding the same built WASM as the after runs
+(`./scripts/ci-build-plugins.sh`), so every lib test passes but these two.
+
+The named test failed in **2 of 20** runs, its sibling in **2 of 20**, and
+nothing else failed.
+
+| Run | named test | services warn_once sibling | lib result |
+| --- | --- | --- | --- |
+| 1 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 2 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 3 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 4 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 5 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 6 | FAILED | ok | FAILED. 3004 passed; 1 failed; 1 ignored |
+| 7 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 8 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 9 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 10 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 11 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 12 | ok | FAILED | FAILED. 3004 passed; 1 failed; 1 ignored |
+| 13 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 14 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 15 | FAILED | ok | FAILED. 3004 passed; 1 failed; 1 ignored |
+| 16 | ok | FAILED | FAILED. 3004 passed; 1 failed; 1 ignored |
+| 17 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 18 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 19 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+| 20 | ok | ok | ok. 3005 passed; 0 failed; 1 ignored |
+
 ## Twenty runs of the test alone
 
 Each run is `cargo test -p trovato-kernel --lib
