@@ -1234,6 +1234,9 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // are written to `system_log`.
     system_log::spawn_writer(state.db().clone(), log_receiver);
 
+    // The 404 log (`/admin/reports/page-not-found`).
+    state.not_found_log().spawn_writer(state.db().clone()).await;
+
     // Create a cancellation token for coordinated shutdown of background tasks.
     let shutdown_token = tokio_util::sync::CancellationToken::new();
 
@@ -1340,6 +1343,22 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             source = ?scheduler_config.source,
             "Built-in cron scheduler starting"
         );
+        // HTTP cron needs a `CRON_KEY` (B376). Without one `POST /cron/{key}`
+        // refuses every key, so say so once: loudly when the built-in scheduler is
+        // also off, because then cron never runs at all.
+        if state.runtime().cron_key.is_none() {
+            if scheduler_config.enabled() {
+                info!(
+                    "CRON_KEY has no usable value: HTTP cron is disabled; the built-in scheduler runs cron"
+                );
+            } else {
+                tracing::warn!(
+                    "CRON_KEY is unset, empty or the retired example value: HTTP cron is disabled, \
+                     and the built-in cron scheduler is off too, so cron only runs from the admin \
+                     reports page. Set CRON_KEY or CRON_INTERVAL_SECS"
+                );
+            }
+        }
         tokio::spawn(async move { cron.run_scheduler(token).await })
     };
 
@@ -1502,10 +1521,18 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // Middleware layers (last added = first executed in request flow):
         // TraceLayer → track_request_timing → security_headers → CORS → cache headers →
         // resolve_tenant → session → rate_limit(per-IP) → bearer_auth → api_token →
-        // rate_limit(per-user) → install_check → negotiate_language → redirect → routes
+        // rate_limit(per-user) → install_check → negotiate_language → not_found_log →
+        // redirect → routes
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             trovato_kernel::middleware::check_redirect,
+        ))
+        // The 404 log (B306): records a final 404 keyed on exactly the path
+        // and language `check_redirect` just matched against. Directly
+        // outside it, inside `negotiate_language`.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trovato_kernel::middleware::record_not_found,
         ))
         // Who is acting and from where, for the audit rows the write services
         // record. Inside the session and API token layers, which it reads.
