@@ -95,6 +95,10 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // Delete a past revision of an item the user may delete. The current
     // revision is never deleted. Granted by no migration.
     "delete revisions",
+    // How long an item is kept: it is deleted that many days after it was
+    // created (B385b). Granted by no migration; an administrator holds it
+    // implicitly. A member's own default needs no permission.
+    "set item retention",
     // See an item's view count ("N reads") when the site counts views
     // (B160, `content::view_counter`). Drupal's statistics permission of the
     // same name. Granted by no migration.

@@ -123,6 +123,12 @@ database even if the service check above it did not.
 `view revisions` and `delete revisions` are granted by no migration; an
 administrator holds both implicitly, as every permission here.
 
+`set item retention` lets a user set how long an item is kept: it is deleted that
+many days after it was created, by cron, through the ordinary delete path (see
+[data retention](deployment/data-retention.md)). It is granted by no migration;
+an administrator holds it implicitly. A member's own default, set on their
+account page, needs no permission.
+
 An item in a group is decided by group permissions, not by the site
 permissions above, for every operation its group type governs: a role holding
 `edit any content` cannot edit a private group's content it is not a member
