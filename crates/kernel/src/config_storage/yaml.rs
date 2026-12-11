@@ -1197,6 +1197,7 @@ async fn validate_references(
     validate_menu_link_parents(storage, parsed, failures).await;
     validate_role_permissions(pool, parsed, failures).await;
     validate_workflow(pool, parsed, failures).await;
+    validate_moderation_workflows(pool, parsed, failures).await;
     let none = crate::content::field_kinds::FieldKinds::default();
     // A kind counts when its plugin is enabled once the set is imported.
     let incoming: Vec<super::ConfigPluginStatus> = parsed
@@ -1871,7 +1872,44 @@ async fn known_permissions(pool: &PgPool) -> std::result::Result<HashSet<String>
             .iter()
             .flat_map(|k| [k.vote_permission(), k.results_permission()]),
     );
+    // `use <workflow> transition <id>` for every transition of every stored
+    // moderation workflow (B301), the same dynamic-permission pattern.
+    let stored_workflows_value =
+        crate::models::SiteConfig::get(pool, crate::content::moderation::WORKFLOWS_KEY)
+            .await
+            .map_err(|e| format!("failed to read the moderation workflows: {e:#}"))?;
+    let stored_workflows = crate::content::moderation::all_stored(stored_workflows_value.as_ref());
+    known.extend(
+        crate::content::moderation::derived_permissions(&stored_workflows)
+            .into_iter()
+            .map(|p| p.name),
+    );
     Ok(known)
+}
+
+/// The permissions an incoming `moderation.workflows` variable in this
+/// import grants, added to `known` so a role file and a new workflow can
+/// arrive in the same import ([`known_permissions`] only sees what is
+/// already stored).
+fn extend_with_incoming_moderation_permissions(
+    known: &mut HashSet<String>,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+) {
+    let Some(vars) = parsed.get(entity_types::VARIABLE) else {
+        return;
+    };
+    for pe in vars {
+        if let ConfigEntity::Variable { key, value } = &pe.entity
+            && key == crate::content::moderation::WORKFLOWS_KEY
+            && let Ok(workflows) = crate::content::moderation::parse_workflows(value)
+        {
+            known.extend(
+                crate::content::moderation::derived_permissions(&workflows)
+                    .into_iter()
+                    .map(|p| p.name),
+            );
+        }
+    }
 }
 
 /// Reject a `workflow.editorial` variable the kernel could not use as written.
@@ -1932,6 +1970,193 @@ async fn validate_workflow(
             filename: pe.filename.clone(),
             error,
         });
+    }
+}
+
+/// Reject a `moderation.workflows` variable `config import` is about to
+/// store (B301).
+///
+/// [`crate::content::moderation::problems`] catches everything the value says
+/// about itself: an unknown state, a workflow with no published state, and so
+/// on. This adds what needs the database and the rest of the import set:
+///
+/// - a content type, stored or arriving in this same import, naming a
+///   moderation workflow that is in neither the incoming value nor already
+///   stored;
+/// - a workflow change that drops a state some stored `item_revision` of a
+///   type using that workflow still holds, since nothing in this run rewrites
+///   stored revisions (`UPGRADING.md`): one count query per removed state,
+///   scoped to the types that use the workflow.
+async fn validate_moderation_workflows(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let incoming = parsed.get(entity_types::VARIABLE).and_then(|vars| {
+        vars.iter().find_map(|pe| match &pe.entity {
+            ConfigEntity::Variable { key, value }
+                if key == crate::content::moderation::WORKFLOWS_KEY =>
+            {
+                Some((pe, value.clone()))
+            }
+            _ => None,
+        })
+    });
+
+    if let Some((pe, value)) = &incoming {
+        for error in crate::content::moderation::problems(value) {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error,
+            });
+        }
+    }
+
+    // A batch with neither a workflow replacement nor a content type cannot
+    // change any assignment: skip the reads.
+    if incoming.is_none()
+        && parsed
+            .get(entity_types::ITEM_TYPE)
+            .is_none_or(Vec::is_empty)
+    {
+        return;
+    }
+
+    let stored_value =
+        match crate::models::SiteConfig::get(pool, crate::content::moderation::WORKFLOWS_KEY).await
+        {
+            Ok(value) => value,
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: "(moderation workflows)".to_string(),
+                    error: format!("failed to read the stored moderation workflows: {e:#}"),
+                });
+                return;
+            }
+        };
+
+    // The workflows this import set can actually supply: the incoming value
+    // if there is one, else what is already stored.
+    let effective: HashMap<String, crate::content::moderation::ModerationWorkflow> =
+        match &incoming {
+            Some((_, value)) => crate::content::moderation::all_stored(Some(value)),
+            None => crate::content::moderation::all_stored(stored_value.as_ref()),
+        }
+        .into_iter()
+        .map(|w| (w.id.clone(), w))
+        .collect();
+
+    // Every moderated type, stored or incoming, and the workflow id it names.
+    let mut type_workflow: HashMap<String, String> = HashMap::new();
+    match ItemType::list(pool).await {
+        Ok(rows) => {
+            for row in rows {
+                if crate::content::moderation::is_moderated(&row.settings) {
+                    type_workflow.insert(
+                        row.type_name,
+                        crate::content::moderation::workflow_of(&row.settings),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            failures.push(ConfigImportFailure {
+                filename: "(moderation workflows)".to_string(),
+                error: format!("failed to read the content types: {e:#}"),
+            });
+            return;
+        }
+    }
+    if let Some(types) = parsed.get(entity_types::ITEM_TYPE) {
+        for pe in types {
+            if let ConfigEntity::ItemType(t) = &pe.entity {
+                if crate::content::moderation::is_moderated(&t.settings) {
+                    type_workflow.insert(
+                        t.type_name.clone(),
+                        crate::content::moderation::workflow_of(&t.settings),
+                    );
+                } else {
+                    // The incoming type replaces the stored one: it no
+                    // longer depends on any workflow.
+                    type_workflow.remove(&t.type_name);
+                }
+            }
+        }
+    }
+
+    for (type_name, workflow_id) in &type_workflow {
+        if !effective.contains_key(workflow_id) {
+            failures.push(ConfigImportFailure {
+                filename: format!("item_type.{type_name}"),
+                error: format!(
+                    "content type '{type_name}' names the moderation workflow '{workflow_id}', \
+                     which is neither stored nor in this import"
+                ),
+            });
+        }
+    }
+
+    // A state an incoming workflow drops that a stored revision still holds,
+    // for one of the types that use it.
+    let Some((pe, _)) = &incoming else { return };
+    let stored: HashMap<String, crate::content::moderation::ModerationWorkflow> =
+        crate::content::moderation::all_stored(stored_value.as_ref())
+            .into_iter()
+            .map(|w| (w.id.clone(), w))
+            .collect();
+    for (id, new_workflow) in &effective {
+        let Some(old_workflow) = stored.get(id) else {
+            continue;
+        };
+        let new_states: HashSet<&str> = new_workflow.states.iter().map(|s| s.id.as_str()).collect();
+        let removed: Vec<&str> = old_workflow
+            .states
+            .iter()
+            .map(|s| s.id.as_str())
+            .filter(|s| !new_states.contains(s))
+            .collect();
+        if removed.is_empty() {
+            continue;
+        }
+        let types_using: Vec<String> = type_workflow
+            .iter()
+            .filter(|(_, w)| *w == id)
+            .map(|(t, _)| t.clone())
+            .collect();
+        if types_using.is_empty() {
+            continue;
+        }
+        for state in removed {
+            let count: i64 = match sqlx::query_scalar(
+                "SELECT COUNT(*) FROM item_revision r JOIN item i ON i.id = r.item_id \
+                 WHERE r.moderation_state = $1 AND i.type = ANY($2)",
+            )
+            .bind(state)
+            .bind(&types_using)
+            .fetch_one(pool)
+            .await
+            {
+                Ok(count) => count,
+                Err(e) => {
+                    failures.push(ConfigImportFailure {
+                        filename: pe.filename.clone(),
+                        error: format!(
+                            "failed to check stored revisions in state '{state}': {e:#}"
+                        ),
+                    });
+                    continue;
+                }
+            };
+            if count > 0 {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!(
+                        "workflow '{id}' drops state '{state}', which {count} stored revision(s) \
+                         of a type using it still hold"
+                    ),
+                });
+            }
+        }
     }
 }
 
@@ -2003,6 +2228,8 @@ async fn validate_role_permissions(
             }
         }
     }
+    // And for a `moderation.workflows` variable this same import carries.
+    extend_with_incoming_moderation_permissions(&mut known, parsed);
 
     for pe in roles {
         let Some(permissions) = pe.role_permissions.as_ref() else {

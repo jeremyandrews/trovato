@@ -945,6 +945,38 @@ answers `inherit` and behaves exactly as it did. After upgrading, grant
 `set item comment status` to any role other than an administrator that should
 be able to use the new control.
 
+### Moderation states and transitions are site configuration (B301)
+
+**Who is affected:** nobody who keeps the three states Draft, Published and
+Archived. A site that wants another state or transition.
+
+**What changed.** The states and transitions a moderated content type's items
+move through used to be three compiled-in constants and a database check
+constraint; they are now one site configuration variable,
+`moderation.workflows`, parsed into a typed workflow a type names in its
+settings (`moderation_workflow`, defaulting to the shipped `editorial`
+workflow). The migration drops the check constraint and seeds the variable
+with exactly the old three states and five transitions under their old
+permission names (`use editorial transition publish`, and so on), so an
+existing site's roles, items and revisions are unaffected: nothing to do.
+One behaviour change: a save that asks for a stage move together with a draft
+over a published item used to be accepted with the move silently dropped; it is
+now refused with a message to save the move separately.
+
+See [docs/design/moderation-workflows.md](docs/design/moderation-workflows.md).
+
+To add a workflow, write a `variable.moderation_workflows.yml` naming
+`moderation.workflows` with the existing workflows plus the new one (`config
+export` gives you the existing ones), and a content type's YAML names it in
+`settings.moderation_workflow`; `config import` validates both. A
+transition's permission is derived the same way a stored text format's `use
+<format>` permission is, so it shows up on the permission grid and in a role
+file's accepted permissions as soon as the workflow is imported.
+
+**How to find out.** Nothing to grep for on a site that only uses
+`editorial`; `config export` on a site that already has a custom
+`moderation.workflows` value shows what it has.
+
 ### Search needs `access content` and counts only what it shows
 
 **Who is affected:** visitors holding `search content` without

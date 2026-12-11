@@ -2337,11 +2337,13 @@ fn same_second_places(revisions: &[crate::models::ItemRevision]) -> Vec<(usize, 
     places
 }
 
-/// A revision as the revision templates show it.
+/// A revision as the revision templates show it. `workflow` is the item's
+/// type's moderation workflow, `None` on a type that is not moderated.
 fn revision_summary(
     revision: &crate::models::ItemRevision,
     authors: &std::collections::HashMap<Uuid, String>,
     current: Option<Uuid>,
+    workflow: Option<&crate::content::moderation::ModerationWorkflow>,
 ) -> serde_json::Value {
     serde_json::json!({
         "id": revision.id,
@@ -2354,10 +2356,9 @@ fn revision_summary(
         "author": authors.get(&revision.author_id),
         "is_current": Some(revision.id) == current,
         // The moderation state, on a revision of a moderated type.
-        "state": revision
-            .moderation_state
-            .as_deref()
-            .map(crate::content::moderation::label),
+        "state": workflow.and_then(|w| {
+            revision.moderation_state.as_deref().map(|s| w.label(s))
+        }),
     })
 }
 
@@ -2378,9 +2379,10 @@ async fn list_revisions(
         };
 
     let authors = revision_authors(&state, &revisions).await;
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
     let mut rev_data: Vec<serde_json::Value> = revisions
         .iter()
-        .map(|rev| revision_summary(rev, &authors, item.current_revision_id))
+        .map(|rev| revision_summary(rev, &authors, item.current_revision_id, workflow.as_ref()))
         .collect();
     for (row, (n, of)) in rev_data.iter_mut().zip(same_second_places(&revisions)) {
         if of > 1 {
@@ -2505,6 +2507,7 @@ async fn preview_revision(
     .await;
     let fields_html = tree.lens.html();
     let authors = revision_authors(&state, &revisions).await;
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
 
     let mut context = tera::Context::new();
     context.insert("path", &format!("/item/{id}/revisions/{rev_id}"));
@@ -2512,7 +2515,12 @@ async fn preview_revision(
     context.insert("item_title", &item.title);
     context.insert(
         "revision",
-        &revision_summary(revision, &authors, item.current_revision_id),
+        &revision_summary(
+            revision,
+            &authors,
+            item.current_revision_id,
+            workflow.as_ref(),
+        ),
     );
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("fields_html", &fields_html);
@@ -2610,11 +2618,14 @@ async fn latest_version(
     .await;
     let fields_html = tree.lens.html();
     let authors = revision_authors(&state, std::slice::from_ref(&revision)).await;
-    let latest_state = crate::content::moderation::label(crate::content::moderation::state_of(
-        revision.moderation_state.as_deref(),
-        revision.status,
-    ))
-    .to_lowercase();
+    let workflow = items.moderation_workflow(&item.item_type).await;
+    let latest_state = workflow
+        .as_ref()
+        .map(|w| {
+            w.label(&w.state_of(revision.moderation_state.as_deref(), revision.status))
+                .to_lowercase()
+        })
+        .unwrap_or_default();
 
     let mut context = tera::Context::new();
     context.insert("path", &format!("/item/{id}/latest"));
@@ -2622,7 +2633,12 @@ async fn latest_version(
     context.insert("item_title", &item.title);
     context.insert(
         "revision",
-        &revision_summary(&revision, &authors, item.current_revision_id),
+        &revision_summary(
+            &revision,
+            &authors,
+            item.current_revision_id,
+            workflow.as_ref(),
+        ),
     );
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("latest_state", &latest_state);
@@ -2693,6 +2709,7 @@ async fn compare_revisions(
         &content_type_fields,
     );
     let authors = revision_authors(&state, &revisions).await;
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
 
     let mut context = tera::Context::new();
     context.insert("path", &format!("/item/{id}/revisions/compare"));
@@ -2700,11 +2717,11 @@ async fn compare_revisions(
     context.insert("item_title", &item.title);
     context.insert(
         "from",
-        &revision_summary(from, &authors, item.current_revision_id),
+        &revision_summary(from, &authors, item.current_revision_id, workflow.as_ref()),
     );
     context.insert(
         "to",
-        &revision_summary(to, &authors, item.current_revision_id),
+        &revision_summary(to, &authors, item.current_revision_id, workflow.as_ref()),
     );
     context.insert("comparison", &comparison);
 
@@ -2834,7 +2851,13 @@ async fn confirm_delete_revision(
     };
 
     let authors = revision_authors(&state, &revisions).await;
-    let summary = revision_summary(revision, &authors, item.current_revision_id);
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let summary = revision_summary(
+        revision,
+        &authors,
+        item.current_revision_id,
+        workflow.as_ref(),
+    );
     let path = format!("/item/{id}/revisions/{rev_id}/delete");
     // The buttons are markup in the pipeline form: its action is outside
     // `/admin`, so the form renders with the site's form templates, whose

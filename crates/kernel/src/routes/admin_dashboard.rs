@@ -210,9 +210,30 @@ async fn waiting(
     let mut rows = Vec::new();
     let mut total = 0;
     if may_review {
-        let drafts = crate::models::Item::list_moderated(
+        // The states a draft waits to be reviewed in: every non-published
+        // state that is not the default revision (what Draft means today),
+        // across whichever workflows are in use.
+        let type_workflows = match state.items().moderation_type_workflows().await {
+            Ok(pairs) => pairs,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to read the moderation workflows");
+                Vec::new()
+            }
+        };
+        let mut review_states: Vec<String> = Vec::new();
+        for (_, workflow) in &type_workflows {
+            for s in workflow.states.iter().filter(|s| !s.default_revision) {
+                if !review_states.contains(&s.id) {
+                    review_states.push(s.id.clone());
+                }
+            }
+        }
+        let drafts = crate::models::Item::list_moderated_for_workflows(
             state.db(),
-            Some(crate::content::moderation::DRAFT),
+            &type_workflows,
+            &[],
+            Some(&review_states),
+            None,
             200,
         )
         .await
@@ -236,7 +257,7 @@ async fn waiting(
         rows.push(PanelRow {
             text: count(n, "{count} draft to review", "{count} drafts to review"),
             detail: None,
-            href: Some("/admin/content/moderated?state=draft".to_string()),
+            href: Some("/admin/content/moderated".to_string()),
             status_line: None,
         });
     }
