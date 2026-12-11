@@ -10545,7 +10545,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/user/{none}"),
     ("GET", "/user/{none}/cancel"),
     ("GET", "/users/bg4j-missing"),
-    // The form handlers of the pages above (keyed by method since review):
+    // The form handlers of the pages above (coverage is keyed by method):
     // each posts its form with the session's token, so the handler is
     // reached. Asked by A's owner; with B's ids by the network
     // administrator too (`b_form_rows`).
