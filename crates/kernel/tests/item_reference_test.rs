@@ -430,7 +430,15 @@ fn a_plugin_save_item_writes_a_row_per_reference() {
             .unwrap_or_else(|| panic!("the plugin created an item: {out}"))
             .parse()
             .unwrap();
-        assert_eq!(rows_of(app, &[id]).await, two_rows(a, b, id));
+        // A plugin's create is unpublished unless it says otherwise
+        // (`host::item`), so its rows are not published.
+        assert_eq!(
+            rows_of(app, &[id]).await,
+            sorted(vec![
+                row(a, id, "field_ref", LIVE, false),
+                row(b, id, "field_refs", LIVE, false),
+            ])
+        );
     });
 }
 
