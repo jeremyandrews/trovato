@@ -2187,12 +2187,14 @@ ApiResponse::with_status(200, csv)
 Any other name (`set-cookie`, `location`, `content-type`, `content-length`, the
 security headers the kernel sets) is ignored and logged once. A value holding a
 line break or another control character is dropped with a warning. A themed
-response ignores `content-disposition`. `cache-control` is kept only on a
-response no visitor's session or credentials went into: when the request
-carries the session cookie or an `Authorization` header, or the response sets
-a cookie, the kernel serves `private, no-store` instead. A page that renders
-no form and sets no status message opens no session and sets no cookie, so its
-`cache-control` survives.
+response ignores `content-disposition`. `cache-control` is a ceiling the
+kernel only tightens (`docs/deployment/cdn.md`, "A plugin's own
+`Cache-Control`"): only allowlisted directives that parse are kept, a request
+carrying the session cookie or an `Authorization` header, a method other than
+`GET` or `HEAD`, or a response that sets a cookie gets `private, no-store`
+instead, and contradicting directives are tightened (`public, private` becomes
+`private`). A page that renders no form and sets no status message opens no
+session and sets no cookie, so its `cache-control` survives.
 
 A response may redirect. `ApiResponse::redirect(location)` answers 303, and
 `redirect_with_status(location, status)` takes 301, 302, 303, 307 or 308. A

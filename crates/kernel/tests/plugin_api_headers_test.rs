@@ -323,6 +323,186 @@ fn a_plugin_cache_control_survives_only_a_cookie_free_request() {
     });
 }
 
+/// What the cache middleware sends for a plugin response carrying the given
+/// `Cache-Control` lines (and `Vary`, if any) to an anonymous request: the
+/// `Cache-Control` values and the `Vary` values, in order.
+async fn plugin_cache_headers(
+    method: &str,
+    cache_control: &[&str],
+    vary: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let app = app();
+    let lines: Vec<String> = cache_control.iter().map(|s| (*s).to_string()).collect();
+    let vary = vary.map(str::to_string);
+    let router = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::any(move || {
+                let lines = lines.clone();
+                let vary = vary.clone();
+                async move {
+                    let mut response = "page".into_response();
+                    for line in &lines {
+                        response.headers_mut().append(
+                            header::CACHE_CONTROL,
+                            header::HeaderValue::from_str(line).unwrap(),
+                        );
+                    }
+                    if let Some(vary) = vary {
+                        response
+                            .headers_mut()
+                            .insert(header::VARY, header::HeaderValue::from_str(&vary).unwrap());
+                    }
+                    response
+                        .extensions_mut()
+                        .insert(trovato_kernel::middleware::PluginBody);
+                    response
+                }
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            app.state.clone(),
+            trovato_kernel::middleware::set_cache_headers,
+        ));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri("/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let values = |name| {
+        response
+            .headers()
+            .get_all(name)
+            .iter()
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .collect::<Vec<_>>()
+    };
+    (values(header::CACHE_CONTROL), values(header::VARY))
+}
+
+/// A request whose method is not GET or HEAD is private, whatever a plugin
+/// said (B400h).
+#[test]
+fn a_plugin_public_cache_control_on_a_post_is_private_no_store() {
+    common::run_test(async {
+        let (cache_control, _) =
+            plugin_cache_headers("POST", &["public, s-maxage=600"], None).await;
+        assert_eq!(cache_control, ["private, no-store"]);
+    });
+}
+
+/// A plugin's contradicting directives are tightened: `private` beats
+/// `public`, and `no-store` drops `public` and `s-maxage` (B400h).
+#[test]
+fn a_plugin_contradicting_cache_control_is_tightened() {
+    common::run_test(async {
+        let (cache_control, vary) = plugin_cache_headers("GET", &["public, private"], None).await;
+        assert_eq!(cache_control, ["private"]);
+        assert!(
+            vary.is_empty(),
+            "a private response needs no Vary: {vary:?}"
+        );
+        let (cache_control, _) =
+            plugin_cache_headers("GET", &["public, no-store, s-maxage=600"], None).await;
+        assert_eq!(cache_control, ["no-store"]);
+    });
+}
+
+/// A malformed or unknown plugin directive is dropped, never passed through
+/// (B400h).
+#[test]
+fn a_plugin_malformed_cache_control_directive_is_dropped() {
+    common::run_test(async {
+        let (cache_control, vary) =
+            plugin_cache_headers("GET", &["public, s-maxage=6x0, foo=bar"], None).await;
+        assert_eq!(cache_control, ["public"]);
+        assert_eq!(vary, ["Cookie"]);
+    });
+}
+
+/// Repeated `Cache-Control` lines are merged into one header: the smallest
+/// `max-age` wins (B400h).
+#[test]
+fn repeated_plugin_cache_control_lines_merge_into_one() {
+    common::run_test(async {
+        let (cache_control, _) = plugin_cache_headers(
+            "GET",
+            &["public, max-age=600", "MAX-AGE=60, s-maxage=30"],
+            None,
+        )
+        .await;
+        assert_eq!(cache_control, ["public, max-age=60, s-maxage=30"]);
+    });
+}
+
+/// A plugin response a shared cache may store gains `Vary: Cookie` once,
+/// beside every dimension the plugin named (B400h).
+#[test]
+fn a_shared_cacheable_plugin_response_varies_on_cookie() {
+    common::run_test(async {
+        let (cache_control, vary) =
+            plugin_cache_headers("GET", &["public, s-maxage=600"], Some("Accept-Language")).await;
+        assert_eq!(cache_control, ["public, s-maxage=600"]);
+        assert_eq!(vary, ["Accept-Language, Cookie"]);
+        let (_, vary) =
+            plugin_cache_headers("GET", &["s-maxage=600"], Some("cookie, Accept")).await;
+        assert_eq!(vary, ["cookie, Accept"]);
+    });
+}
+
+/// A comma inside a quoted value is part of that value: directives written
+/// inside an unknown extension's quotes are not read as directives.
+#[test]
+fn directives_inside_a_quoted_value_are_not_read() {
+    common::run_test(async {
+        let (cache_control, vary) = plugin_cache_headers(
+            "GET",
+            &["x=\"a, public, s-maxage=600, b\", no-transform"],
+            None,
+        )
+        .await;
+        assert_eq!(cache_control, ["no-transform"]);
+        assert_eq!(vary, ["Cookie"]);
+    });
+}
+
+/// A qualified `private="field"` or `no-cache="field"` is kept as the
+/// stricter unqualified directive, never dropped.
+#[test]
+fn a_qualified_private_is_kept_as_private() {
+    common::run_test(async {
+        let (cache_control, vary) = plugin_cache_headers(
+            "GET",
+            &["private=\"Content-Disposition, Set-Cookie\", s-maxage=600"],
+            None,
+        )
+        .await;
+        assert_eq!(cache_control, ["private, s-maxage=600"]);
+        assert!(
+            vary.is_empty(),
+            "a private response needs no Vary: {vary:?}"
+        );
+        let (cache_control, _) =
+            plugin_cache_headers("GET", &["public, no-cache=\"Set-Cookie\""], None).await;
+        assert_eq!(cache_control, ["public, no-cache"]);
+    });
+}
+
+/// A `Vary` value that is not ASCII keeps every dimension it names.
+#[test]
+fn a_vary_value_that_is_not_ascii_keeps_every_dimension() {
+    common::run_test(async {
+        let (_, vary) =
+            plugin_cache_headers("GET", &["public"], Some("Origin, X-\u{e9}t\u{e9}")).await;
+        assert_eq!(vary, ["Origin, X-\u{e9}t\u{e9}, Cookie"]);
+    });
+}
+
 #[test]
 fn a_redirect_answers_with_its_status_and_location() {
     common::run_test(async {

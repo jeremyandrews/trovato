@@ -1,8 +1,8 @@
 name: Lean
 
-# The Lean model of the item access rule (B400a): the proofs build, they use
-# no axiom beyond Lean's three standard ones, and the Rust rule gives the same
-# answer as the model on generated facts. The differential test target also
+# The Lean models of the item access rule (B400a) and the edge cache headers
+# (B400h): the proofs build, they use no axiom beyond Lean's three standard
+# ones, and the Rust gives the same answer as each model on generated cases. The differential test target also
 # checks the oracle's schema against verification/schema.txt.
 # verification/README.md says what is proven and what a failure here means.
 #
@@ -51,7 +51,8 @@ jobs:
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang. A cold run spends most
     # of its time building the kernel's test target; the Lean build takes
-    # under a minute. The nightly million cases add about four minutes.
+    # under a minute. The nightly million cases add about four minutes, and
+    # the edge cache test's million about two more.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
@@ -107,7 +108,7 @@ jobs:
       - name: Differential test
         env:
           TROVATO_SPEC_BIN: ${{ github.workspace }}/verification/.lake/build/bin/trovato_spec
-        run: cargo test -p trovato-kernel --test access_lean_differential_test -- --nocapture
+        run: cargo test -p trovato-kernel --test access_lean_differential_test --test edge_cache_lean_differential_test -- --nocapture
 
 
       - name: Cache proof checkers
