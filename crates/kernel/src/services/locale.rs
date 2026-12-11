@@ -285,7 +285,10 @@ mod tests {
 
     /// A service with nothing loaded, over a pool that never connects.
     fn service() -> (LocaleService, Arc<Metrics>) {
-        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none")
+        // A short acquire timeout, so a load against the dead address fails at once.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(500))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
             .expect("the url parses; no connection is made");
         let metrics = Arc::new(Metrics::new());
         (LocaleService::new(pool, metrics.clone()), metrics)
