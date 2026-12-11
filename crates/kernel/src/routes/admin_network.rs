@@ -158,10 +158,12 @@ fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
         Refusal::HostnameInvalid(_) => {
             ValidationError::field(domain_field, "Enter a hostname, such as blog.example.org.")
         }
-        Refusal::HostnameReserved(_) => ValidationError::field(
-            domain_field,
-            "This domain is reserved: it is the base domain or under it, the network host, or a special use name.",
-        ),
+        Refusal::HostnameReserved { .. } | Refusal::CustomDomainReserved(_) => {
+            ValidationError::field(
+                domain_field,
+                "This domain is reserved: it is the base domain or under it, the network host, or a special use name.",
+            )
+        }
         Refusal::HostnameTaken { .. } => {
             ValidationError::field(domain_field, "A blog already answers on this domain.")
         }
@@ -1291,7 +1293,14 @@ mod tests {
                 Some("machine_name"),
             ),
             (Refusal::MachineNameTaken("x".into()), Some("machine_name")),
-            (Refusal::HostnameReserved("a".into()), Some("hostname")),
+            (
+                Refusal::HostnameReserved {
+                    hostname: "a".into(),
+                    blog: "b".into(),
+                },
+                Some("hostname"),
+            ),
+            (Refusal::CustomDomainReserved("a".into()), Some("hostname")),
             (
                 Refusal::HostnameTaken {
                     hostname: "a".into(),

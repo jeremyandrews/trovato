@@ -50,9 +50,18 @@ pub enum Refusal {
     /// Not a hostname at all.
     #[error("{0} is not a valid hostname")]
     HostnameInvalid(String),
-    /// A reserved name (`may_take`).
-    #[error("{0} cannot be used as a domain of this blog")]
-    HostnameReserved(String),
+    /// A reserved name, asked for as a new blog's custom domain
+    /// ([`is_reserved_domain`]).
+    #[error("{0} cannot be used as a custom domain")]
+    CustomDomainReserved(String),
+    /// A reserved name, asked for as another domain of a blog (`may_take`).
+    #[error("{hostname} cannot be a domain of {blog}")]
+    HostnameReserved {
+        /// The hostname asked for, normalised.
+        hostname: String,
+        /// The blog's machine name.
+        blog: String,
+    },
     /// Another blog, or this one, already answers on it.
     #[error("{hostname} is already a domain of {holder}")]
     HostnameTaken {
@@ -241,7 +250,11 @@ pub async fn add_domain(
         normalize_host(hostname).ok_or_else(|| Refusal::HostnameInvalid(hostname.to_string()))?;
     let tenant = tenant_named(pool, machine_name).await?;
     if !may_take(&hostname, tenant.id, base_domain, network_host) {
-        return Err(Refusal::HostnameReserved(hostname).into());
+        return Err(Refusal::HostnameReserved {
+            hostname,
+            blog: machine_name.to_string(),
+        }
+        .into());
     }
     refuse_taken(pool, &hostname).await?;
     sqlx::query(
@@ -501,7 +514,7 @@ pub fn check_custom_domain(
     let normalized =
         normalize_host(domain).ok_or_else(|| Refusal::HostnameInvalid(domain.to_string()))?;
     if is_reserved_domain(&normalized, base_domain, network_host) {
-        return Err(Refusal::HostnameReserved(normalized));
+        return Err(Refusal::CustomDomainReserved(normalized));
     }
     Ok(normalized)
 }
@@ -583,7 +596,7 @@ mod tests {
         for reserved in ["a.trovato.blog", "trovato.site", "localhost"] {
             assert_eq!(
                 check_custom_domain(reserved, base, Some("trovato.site")),
-                Err(Refusal::HostnameReserved(reserved.to_string())),
+                Err(Refusal::CustomDomainReserved(reserved.to_string())),
                 "{reserved}"
             );
         }
