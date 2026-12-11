@@ -1309,27 +1309,43 @@ pub(crate) async fn render_thread(
     let may_read_profiles = viewer.is_admin()
         || viewer.has_permission(super::user_profile::ACCESS_USER_PROFILES)
         || viewer.has_permission("administer users");
+    let depth_of = |comment: &Comment| if settings.threaded { comment.depth } else { 0 };
+    // What a reply from depth 4 answers, for "In reply to": the author of
+    // the comment it answers when that comment is on this page (`Some(Some)`),
+    // and `Some(None)` when it is on an earlier page, whose author would cost
+    // a lookup this page does not otherwise make. Only this page's comments
+    // are indexed, never the whole thread.
+    let on_page: std::collections::HashMap<Uuid, Uuid> =
+        shown.iter().map(|c| (c.id, c.author_id)).collect();
+    let answered = |comment: &Comment| {
+        comment
+            .parent_id
+            .filter(|_| depth_of(comment) >= 4)
+            .map(|parent| on_page.get(&parent).copied())
+    };
     let mut names: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
     let mut linked: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    for comment in shown {
-        if !names.contains_key(&comment.author_id)
-            && let Ok(Some(user)) = state.users().find_by_id(comment.author_id).await
+    for author in shown.iter().map(|comment| comment.author_id) {
+        if !names.contains_key(&author)
+            && let Ok(Some(user)) = state.users().find_by_id(author).await
         {
             if may_read_profiles && user.is_active() && !user.is_anonymous() {
                 linked.insert(user.id);
             }
-            names.insert(comment.author_id, user.shown_name().to_string());
+            names.insert(author, user.shown_name().to_string());
         }
     }
+    let places = thread_places(&shown.iter().map(depth_of).collect::<Vec<_>>());
 
     // Edit and Delete links where the pages behind them would let the viewer
     // in, decided from the permissions already loaded: no query per comment.
     let rendered: Vec<serde_json::Value> = shown
         .iter()
-        .map(|comment| {
+        .zip(places)
+        .map(|(comment, (replies_follow, lists_closed))| {
             serde_json::json!({
                 "id": comment.id,
-                "depth": if settings.threaded { comment.depth } else { 0 },
+                "depth": depth_of(comment),
                 "created": comment.created,
                 "author_name": names.get(&comment.author_id),
                 // Plain text: the template prints it with autoescape on, never
@@ -1342,6 +1358,10 @@ pub(crate) async fn render_thread(
                 "tombstone": comment.tombstone,
                 "can_edit": crate::services::comment::permission_allows(comment, "edit", viewer),
                 "can_delete": crate::services::comment::permission_allows(comment, "delete", viewer),
+                "in_reply_to": answered(comment).flatten().and_then(|author| names.get(&author)),
+                "in_reply_to_earlier_page": answered(comment).is_some_and(|author| author.is_none()),
+                "replies_follow": replies_follow,
+                "lists_closed": lists_closed,
             })
         })
         .collect();
@@ -1397,6 +1417,39 @@ pub(crate) async fn render_thread(
         Ok(html) => html,
         Err(e) => thread_render_failed(&template, &e, viewer),
     }
+}
+
+/// Where each comment of a page sits in the nested lists of
+/// `elements/comments.html`, from the page's depths in thread order: whether
+/// its replies follow (its `<li>` stays open around their `<ol>`), and how
+/// many reply lists close after it. A page that starts inside a thread
+/// starts its outer list there.
+pub(crate) fn thread_places(depths: &[i16]) -> Vec<(bool, usize)> {
+    // The depths of the comments whose reply lists are open, shallowest first.
+    let mut open: Vec<i16> = Vec::new();
+    depths
+        .iter()
+        .enumerate()
+        .map(|(n, &depth)| match depths.get(n + 1) {
+            Some(&next) if next > depth => {
+                open.push(depth);
+                (true, 0)
+            }
+            next => {
+                // `open` rises from its start, so the lists that close are its
+                // deepest end: each depth is pushed and popped once.
+                let mut closed = 0;
+                while open
+                    .last()
+                    .is_some_and(|&d| next.is_none_or(|&next| d >= next))
+                {
+                    open.pop();
+                    closed += 1;
+                }
+                (false, closed)
+            }
+        })
+        .collect()
 }
 
 /// The permission whose holders are told a comment thread failed to render.
@@ -2311,6 +2364,24 @@ pub fn api() -> super::api::ApiRoutes {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// BG27fa: where each comment of a page sits in the nested lists, for a
+    /// page starting at the top, one starting inside a thread, and a jump past
+    /// the depth cap.
+    #[test]
+    fn thread_places_open_and_close_the_reply_lists() {
+        for (depths, places) in [
+            (
+                &[0, 1, 2, 1, 0][..],
+                &[(true, 0), (true, 0), (false, 1), (false, 1), (false, 0)][..],
+            ),
+            (&[2, 3, 0], &[(true, 0), (false, 1), (false, 0)]),
+            (&[3, 2, 3], &[(false, 0), (true, 0), (false, 1)]),
+            (&[6, 7, 9], &[(true, 0), (true, 0), (false, 2)]),
+        ] {
+            assert_eq!(thread_places(depths), places, "{depths:?}");
+        }
+    }
 
     const UNPUBLISHED: i16 = 0;
     const PUBLISHED: i16 = 1;

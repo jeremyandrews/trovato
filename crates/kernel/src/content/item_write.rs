@@ -5,10 +5,11 @@
 //! The writers: `ItemService` creates, updates and stage saves (through
 //! `Item::create_with_file_refs`, `Item::update_with_file_refs` and
 //! `Item::insert_stage_revision_checked`), `trovato import` (`import::item`),
-//! config import of items (`config_storage::direct`), `trovato generate`, a
-//! stage publish (`stage::execute`, which moves rows and makes revisions
-//! current with its own SQL) and a stage discard (`stage::service`). A
-//! deleted item's effects go by `ON DELETE CASCADE`.
+//! config import of items (`config_storage::direct`), `trovato generate` (and
+//! its `--demo` posts, `generate::demo`), a stage publish (`stage::execute`,
+//! which moves rows and makes revisions current with its own SQL) and a stage
+//! discard (`stage::service`). A deleted item's effects go by
+//! `ON DELETE CASCADE`.
 //!
 //! In this part the one effect is the unique field claims (`item_unique`,
 //! [`crate::content::unique`]). Later parts add theirs here, beside them,

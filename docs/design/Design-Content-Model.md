@@ -221,7 +221,8 @@ the one function for an item row's side effects, called in the write's own
 transaction by every writer: `ItemService` creates, updates and stage saves
 (through `Item::create_with_file_refs`, `Item::update_with_file_refs` and
 `Item::insert_stage_revision_checked`), `trovato import`, config import of
-items, `trovato generate`, a stage publish and a stage discard. It inserts the
+items, `trovato generate` (and its `--demo` posts), a stage publish and a
+stage discard. It inserts the
 keys the write adds with `INSERT ... ON CONFLICT DO NOTHING RETURNING`; a key
 another item holds is the `unique` refusal of its field, and the transaction
 rolls back, so two concurrent creates of one value give one item and one
