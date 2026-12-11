@@ -3711,30 +3711,42 @@ mod tests {
         );
     }
 
-    /// The comment thread with one comment at each depth in `depths`.
+    /// The comment thread with one comment at each depth in `depths`, the
+    /// `n`th by `AUTHORS[n]` with id `c{n}`, placed as `render_thread` places
+    /// them.
     fn render_comment_thread(depths: &[i16]) -> String {
         let engine = ThemeEngine::new(&[stock_templates()], None, Default::default()).unwrap();
+        let places = crate::routes::comment::thread_places(depths);
+        let mut parents: Vec<&str> = Vec::new();
         let comments: Vec<serde_json::Value> = depths
             .iter()
-            .map(|depth| {
-                serde_json::json!({
-                    "id": format!("c{depth}"),
+            .zip(places)
+            .enumerate()
+            .map(|(n, (&depth, (replies_follow, lists_closed)))| {
+                parents.truncate(usize::try_from(depth).unwrap());
+                let comment = serde_json::json!({
+                    "id": format!("c{n}"),
                     "depth": depth,
                     "created": 1_764_000_000,
-                    "author_name": "Ada",
+                    "author_name": AUTHORS[n],
                     "author_url": "",
-                    "subject": "",
+                    "subject": if n == 0 { "The roof is on" } else { "" },
                     "body_html": "<p>Hi</p>",
                     "can_edit": false,
                     "can_delete": false,
-                })
+                    "in_reply_to": parents.last(),
+                    "replies_follow": replies_follow,
+                    "lists_closed": lists_closed,
+                });
+                parents.push(AUTHORS[n]);
+                comment
             })
             .collect();
         let mut ctx = tera::Context::new();
         ctx.insert("comments", &comments);
         ctx.insert("total", &comments.len());
         ctx.insert("comment_outcome", "");
-        ctx.insert("can_reply", &false);
+        ctx.insert("can_reply", &true);
         ctx.insert("can_comment", &false);
         ctx.insert("comments_open", &true);
         ctx.insert("user_logged_in", &true);
@@ -3750,12 +3762,16 @@ mod tests {
             .expect("the comment thread renders")
     }
 
-    /// The `class` attribute of the comment with id `c{depth}`.
-    fn comment_class(html: &str, depth: i16) -> String {
-        let marker = format!("id=\"comment-c{depth}\"");
+    const AUTHORS: [&str; 10] = [
+        "Ada", "Bruno", "Chiara", "Dario", "Elena", "Fabio", "Giulia", "Hugo", "Ines", "Jonas",
+    ];
+
+    /// The `class` attribute of the comment with id `c{n}`.
+    fn comment_class(html: &str, n: usize) -> String {
+        let marker = format!("id=\"comment-c{n}\"");
         let at = html
             .find(&marker)
-            .unwrap_or_else(|| panic!("no comment at depth {depth}: {html}"));
+            .unwrap_or_else(|| panic!("no comment c{n}: {html}"));
         let open = html[..at].rfind("<article").expect("the comment's article");
         let tag = &html[open..at];
         let start = tag.find("class=\"").expect("a class attribute") + 7;
@@ -3778,9 +3794,9 @@ mod tests {
                 "depth {depth}"
             );
         }
-        for depth in [7, 9] {
+        for (n, depth) in [(7, 7), (8, 9)] {
             assert_eq!(
-                comment_class(&html, depth),
+                comment_class(&html, n),
                 format!("comment comment--depth-{depth} comment--deep"),
                 "depth {depth} is capped"
             );
@@ -3803,12 +3819,182 @@ mod tests {
         }
         let cap = ".comment--depth-6, .comment--deep { margin-inline-start: 12rem; }";
         assert!(css.contains(cap), "base.css has `{cap}`");
+        // BG27fa: below 30rem the indent stops at depth 3, and the comment
+        // says whom it answers instead.
+        let phone = "@media (max-width: 30rem) { .comment--depth-4, .comment--depth-5, \
+                     .comment--depth-6, .comment--deep { margin-inline-start: 6rem; } \
+                     .comment__in-reply-to { display: block; } }";
+        assert!(css.contains(phone), "base.css has `{phone}`");
         assert_eq!(
             css.matches(".comment--depth-").count(),
-            7,
-            "only the depth 0 colour and the six indent rules name a depth class, so nothing\
-             later overrides an indent"
+            10,
+            "only the depth 0 colour, the six indent rules and the phone cap name a depth \
+             class, so nothing later overrides an indent"
         );
+    }
+
+    /// The tags of `html` that shape a thread, as a tree: which comment each
+    /// comment's `li` sits in (`None` at the top), how many lists deep it is,
+    /// and the article's own markup.
+    fn thread_tree(html: &str) -> Vec<(String, Option<String>, usize, String)> {
+        enum Open {
+            List,
+            Item(Option<String>),
+        }
+        let mut stack: Vec<Open> = Vec::new();
+        let mut found = Vec::new();
+        for (at, _) in html.match_indices('<') {
+            let tag = &html[at + 1..];
+            let name: String = tag
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
+                .collect();
+            match name.as_str() {
+                "ol" => stack.push(Open::List),
+                "li" => stack.push(Open::Item(None)),
+                "/ol" | "/li" => {
+                    stack.pop().expect("a closing tag that matches");
+                }
+                "article" => {
+                    let id = tag["article".len()..]
+                        .split("id=\"comment-")
+                        .nth(1)
+                        .and_then(|rest| rest.split('"').next())
+                        .expect("an id")
+                        .to_string();
+                    let mut items = stack.iter().rev().filter_map(|open| match open {
+                        Open::Item(id) => Some(id),
+                        Open::List => None,
+                    });
+                    assert!(items.next().is_some(), "{id} is in a list item");
+                    let parent = items.next().cloned().flatten();
+                    let lists = stack.iter().filter(|o| matches!(o, Open::List)).count();
+                    if let Some(Open::Item(own)) = stack.last_mut() {
+                        *own = Some(id.clone());
+                    }
+                    let end = at + tag.find("</article>").expect("the article closes");
+                    found.push((id, parent, lists, html[at..end].to_string()));
+                }
+                _ => {}
+            }
+        }
+        assert!(stack.is_empty(), "every list closes: {html}");
+        found
+    }
+
+    /// BG27fa: a thread is nested lists, each reply in an `ol` inside its
+    /// parent's `li`, so a screen reader announces how deep it is. Each
+    /// comment has one heading, `h(3 + depth)` up to `h6`, holding its author,
+    /// its time and its subject; the Reply link's name says whom it answers;
+    /// from depth 4 the comment says so in text too.
+    #[test]
+    fn a_thread_is_nested_lists_with_one_heading_per_comment() {
+        let depths = [0, 1, 2, 3, 4, 5, 6, 7, 1, 0];
+        let html = render_comment_thread(&depths);
+        assert!(
+            html.contains("<ol class=\"comments__list\" role=\"list\">"),
+            "{html}"
+        );
+        let tree = thread_tree(&html);
+        let parents = [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(0),
+            None,
+        ];
+        assert_eq!(tree.len(), depths.len(), "{html}");
+        for (n, (id, parent, lists, article)) in tree.iter().enumerate() {
+            let depth = depths[n];
+            assert_eq!(id, &format!("c{n}"));
+            assert_eq!(
+                parent.as_deref(),
+                parents[n].map(|p| format!("c{p}")).as_deref(),
+                "the parent of c{n}"
+            );
+            assert_eq!(
+                *lists,
+                usize::try_from(depth).unwrap() + 1,
+                "c{n}'s list level"
+            );
+            assert!(
+                article.contains(&format!("comment--depth-{depth}")),
+                "c{n} keeps its depth class: {article}"
+            );
+
+            let level = (3 + depth).min(6);
+            assert_eq!(article.matches("<h").count(), 1, "one heading: {article}");
+            let open = format!("<h{level} class=\"comment__heading\">");
+            let start = article
+                .find(&open)
+                .unwrap_or_else(|| panic!("{open} in {article}"));
+            let heading = &article[start..article.find(&format!("</h{level}>")).unwrap()];
+            assert!(heading.contains(AUTHORS[n]), "the author: {heading}");
+            assert!(heading.contains("<time"), "the time: {heading}");
+            if n == 0 {
+                assert!(heading.contains("The roof is on"), "the subject: {heading}");
+            }
+
+            assert!(
+                article.contains(&format!(
+                    "class=\"comment__reply-link\" data-parent-id=\"c{n}\" \
+                     aria-label=\"Reply to {}\"",
+                    AUTHORS[n]
+                )),
+                "c{n}'s Reply link names its author: {article}"
+            );
+            let answers = parents[n].map(|p| format!("In reply to {}", AUTHORS[p]));
+            match answers {
+                Some(text) if depth >= 4 => {
+                    let said = article
+                        .find(&text)
+                        .unwrap_or_else(|| panic!("{text}: {article}"));
+                    let body = article.find("comment__body").unwrap();
+                    assert!(said < body, "above the body: {article}");
+                }
+                _ => assert!(!article.contains("In reply to"), "c{n}: {article}"),
+            }
+        }
+    }
+
+    /// BG27fa: the comment pages show one comment with the same one heading,
+    /// one level under the heading it sits beneath.
+    #[test]
+    fn the_single_comment_heading_holds_author_time_and_subject() {
+        let engine = ThemeEngine::new(&[stock_templates()], None, Default::default()).unwrap();
+        // A site's own comment-page.html sets no level: 2.
+        for (level, expected) in [(Some(2), "h2"), (Some(3), "h3"), (None, "h2")] {
+            let mut ctx = tera::Context::new();
+            ctx.insert(
+                "shown",
+                &serde_json::json!({
+                    "id": "c1", "author_name": "Ada", "created": 1_764_000_000,
+                    "subject": "The roof is on", "body_html": "<p>Hi</p>",
+                }),
+            );
+            ctx.insert("shown_class", "");
+            if let Some(level) = level {
+                ctx.insert("shown_heading", &level);
+            }
+            let html = engine
+                .tera()
+                .render("elements/comment-single.html", &ctx)
+                .expect("one comment renders");
+            let open = format!("<{expected} class=\"comment__heading\">");
+            let start = html
+                .find(&open)
+                .unwrap_or_else(|| panic!("{open} in {html}"));
+            let heading = &html[start..html.find(&format!("</{expected}>")).unwrap()];
+            for part in ["Ada", "<time", "The roof is on"] {
+                assert!(heading.contains(part), "{part} in {heading}");
+            }
+            assert_eq!(html.matches("<h").count(), 1, "{html}");
+        }
     }
 
     /// BG27a: rules a theme that keeps the stock `page.html` and `site-nav.js`

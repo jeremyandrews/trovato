@@ -1,0 +1,1238 @@
+# The words of `trovato generate --demo themes` (crates/kernel/src/generate/demo.rs).
+# Written for the demo: every person, boat, house and patch here is invented.
+# Photos are the files beside this one; SOURCES.md says where each came from.
+
+[[person]]
+name = "elena"
+display_name = "Elena Marchetti"
+
+[[person]]
+name = "bruno"
+display_name = "Bruno Kastelic"
+
+[[person]]
+name = "marta"
+display_name = "Marta Bellandi"
+avatar = "avatar-1.jpg"
+
+[[person]]
+name = "luca"
+display_name = "Luca Bellandi"
+avatar = "avatar-2.jpg"
+
+[[person]]
+name = "nonna_rosa"
+display_name = "Nonna Rosa"
+
+[[person]]
+name = "giorgio"
+display_name = "Giorgio Bellandi"
+
+[[person]]
+name = "sofia"
+display_name = "Sofia Bellandi"
+
+[[person]]
+name = "pietro"
+display_name = "Pietro Ruggeri"
+
+[[person]]
+name = "karin"
+display_name = "Karin Frost"
+
+[[person]]
+name = "dmitri"
+display_name = "Dmitri Volkov"
+
+[[person]]
+name = "aisha"
+display_name = "Aisha Rahman"
+
+[[person]]
+name = "tobias"
+display_name = "Tobias Lindqvist"
+
+[[person]]
+name = "mei"
+display_name = "Mei Tanaka"
+
+[[person]]
+name = "oskar"
+display_name = "Oskar Nowak"
+
+[[person]]
+name = "priya"
+display_name = "Priya Raman"
+
+[[person]]
+name = "ines"
+display_name = "Ines Varga"
+
+[[person]]
+name = "amara"
+display_name = "Amara Okafor"
+
+[[person]]
+name = "tomas"
+display_name = "Tomás Ibarra"
+
+[[person]]
+name = "hanna"
+display_name = "Hanna Virtanen"
+
+# Alt text by photo: what is visible, said once.
+[alt]
+"avatar-1.jpg" = "A ripe yellow lemon hangs among green leaves on a branch against a blue sky."
+"avatar-2.jpg" = "A white porcelain cup on a saucer in front of a blurred espresso machine."
+"family-01.jpg" = "A farmhouse ringed by cypress trees sits on a hilltop above rolling Tuscan hills veiled in golden morning mist."
+"family-02.jpg" = "Gnarled old olive trees stand in rows on dry bare ground under a pale sky."
+"family-03.jpg" = "An old wall of rough limestone blocks, overgrown with ivy and shrubs, lines a narrow village lane below a pale rocky cliff."
+"family-04.jpg" = "Rows of leeks and cabbages grow in a kitchen garden edged with red flowers, with hedges and trees behind."
+"magazine-01.jpg" = "A street vendor's cart is piled with cauliflowers, carrots, cucumbers, cabbages and green beans."
+"magazine-02.jpg" = "Looking up from a city street at a stone office building with tall windows next to a modern glass and concrete block under a blue sky."
+"magazine-03.jpg" = "Wooden library shelves packed with colourful books, with more bookcases in the room behind."
+"magazine-04.jpg" = "Several bicycles with front baskets stand parked in a row under a covered shelter beside a concrete wall."
+"photo-01.jpg" = "Rocky green mountain slopes with thin waterfalls under low dramatic clouds."
+"photo-02.jpg" = "Lit apartment towers below a dark mountain are reflected in calm water at night, seen past a wooden jetty."
+"photo-03.jpg" = "Lush ferns and young beech leaves fill the floor of a dense green forest."
+"photo-04.jpg" = "A long ridge of rippled pale sand runs across a flat, hazy desert to the horizon."
+"photo-05.jpg" = "Hills of orange, yellow and green autumn trees are mirrored in a still lake under a blue sky with white clouds."
+"photo-06.jpg" = "A cobbled lane lined with pollarded trees and a wooden fence leads past a meadow toward a village with a windmill."
+"photo-07.jpg" = "The brick and stone dome of a small Byzantine church, topped by a cross, rises over tiled roofs against a blue sky."
+"photo-08.jpg" = "Close view of ripe golden wheat ears in a field under a hazy sky."
+"photo-09.jpg" = "A tall, bare-branched tree with a few fresh green leaves stands above a wooded slope under a pale sky."
+"photo-10.jpg" = "An ornate pale stone baroque bell tower rises against a soft cloudy sky."
+"photo-11.jpg" = "A waterfall spills down a mossy limestone cliff into a pool surrounded by trees."
+"photo-12.jpg" = "A tall dark wooden door is set into a weathered whitewashed wall along a narrow sunlit lane under a blue sky."
+"photo-13.jpg" = "Looking down the tight spiral of a white staircase with glass and steel railings."
+"photo-14.jpg" = "Mossy stone steps strewn with red fallen leaves climb through a quiet forest."
+"photo-15.jpg" = "A small red and white striped lighthouse stands on a stone pier beside blue water."
+"photo-16.jpg" = "A leafy citrus tree with clusters of white blossoms grows in a terracotta pot beside a greenhouse window."
+"photo-17.jpg" = "Worn, rounded paving stones of an ancient Roman street fit together like a puzzle."
+"photo-18.jpg" = "A lavender-blue hibiscus flower with a dark centre and pale stamen fills the frame."
+"photo-19.jpg" = "A cluster of bright pink-red geranium flowers against a blurred green background."
+"photo-20.jpg" = "A sliced seeded loaf of bread beside a serrated knife on a wooden board."
+"photo-21.jpg" = "Broken seashells and pebbles mixed with strands of dark seaweed on a beach."
+"photo-22.jpg" = "A slender branch with purple and yellow autumn leaves against a soft blurred background."
+"photo-23.jpg" = "Ripe red peaches in a shiny metal colander."
+"photo-24.jpg" = "Close view of rough, deeply cracked grey-brown tree bark."
+"sailing-01.jpg" = "A lone sailing yacht silhouetted on a glittering silver sea under a grey sky."
+"sailing-02.jpg" = "Rows of moored sailboats with tall masts reflected in calm harbour water under white clouds."
+"sailing-03.jpg" = "A moored sailboat and its jetty sit among rough grey water flooding a rocky harbour under an overcast sky."
+"sailing-04.jpg" = "Small boats lie at anchor in a turquoise bay beneath a towering ochre limestone cliff."
+"sailing-05.jpg" = "A small motorboat and a wooded islet are silhouetted against a vivid orange and purple sunset over the sea, framed by palm fronds."
+"sailing-06.jpg" = "Close view of the varnished golden wooden gunwale of a classic sailboat."
+
+# A sailing log: places, conditions, positions and wide photos.
+[[blog]]
+machine_name = "sailing"
+name = "Log of the Gabbiano"
+authors = ["elena", "bruno"]
+
+[[blog.post]]
+title = "Leaving Marina di Pisa before the wind fills in"
+author = "elena"
+date = "2025-05-03 06:40"
+image = "sailing-02.jpg"
+place = "Marina di Pisa, Tuscany"
+conditions = "NW 8 kn, slight sea, clear"
+position = "43.6741, 10.2733"
+body = '''
+<p>We slipped the lines at twenty to seven, with the harbour still grey and the fishing boats already back from the night. Bruno had the engine warm by six; I had the coffee on by five past.</p>
+<p>The forecast promised a northwesterly filling in by eleven, so the plan was simple: motor clear of the river mouth, raise the main in the lee of the breakwater and be beam reaching down the coast before the sea built.</p>
+<p>It worked, for once. By nine the engine was off, the log read 5.8 knots and the only sound was the water along the hull.</p>
+'''
+
+[[blog.post]]
+title = "Capraia from the south"
+author = "bruno"
+date = "2025-05-04 18:15"
+image = "sailing-04.jpg"
+place = "Cala del Porto, Capraia"
+conditions = "W 12 kn, moderate sea, good visibility"
+position = "43.0517, 9.8411"
+body = '''
+<p>Thirty one miles, most of them close hauled. Capraia shows itself late: a brown hump that refuses to get bigger for two hours, then suddenly fills the bow.</p>
+<p>The anchorage under the cliffs was full by four, so we took a mooring buoy and paid for it gladly. Elena swam to the rocks and back before the sun went behind the ridge.</p>
+'''
+
+[[blog.post]]
+title = "A day of no wind, and what we did with it"
+author = "elena"
+date = "2025-05-06 21:05"
+image = "sailing-06.jpg"
+place = "Cala del Porto, Capraia"
+conditions = "Calm, glassy sea, 29 °C in the cockpit"
+position = "43.0517, 9.8411"
+body = '''
+<p>No wind at all. The flags hung like laundry and the sea was a mirror until the afternoon ferry broke it.</p>
+<p>We varnished the toe rail, which has been waiting since March, restitched the leech of the genoa where it chafes on the spreader, and read. Bruno finished the pilot book for Corsica twice.</p>
+'''
+
+[[blog.post]]
+title = "Crossing to Corsica: thirty eight miles of everything the forecast did not mention"
+author = "bruno"
+date = "2025-05-08 20:30"
+image = "sailing-03.jpg"
+place = "Macinaggio, Cap Corse"
+conditions = "NE 18 to 24 kn, rough sea, squalls"
+position = "42.9625, 9.4519"
+body = '''
+<p>The forecast said northeast ten to fifteen. The sea said otherwise from the first hour. We put the second reef in at ten, then furled the genoa to the size of a tea towel and still made six knots.</p>
+<p>Two squalls crossed us before noon, each with ten minutes of rain so heavy the bow disappeared. Nothing broke. Elena steered most of the afternoon and says she enjoyed it, which I believe about half of.</p>
+<p>Macinaggio was full but the harbour master found us a place on the end of the fuel pontoon. We ate in the cockpit and were asleep before ten.</p>
+'''
+
+[[blog.post]]
+title = "Round the cape"
+author = "elena"
+date = "2025-05-11 19:45"
+image = "sailing-01.jpg"
+place = "Centuri, Cap Corse"
+conditions = "W 10 kn, slight sea, haze"
+position = "42.9667, 9.3500"
+body = '''
+<p>Cap Corse has a reputation and we treated it with respect: we rounded it at seven in the morning, before the afternoon acceleration, and gave the Giraglia a full mile.</p>
+<p>Centuri is a harbour built for boats half our size. We anchored outside instead, in sand, and rowed in for lobster we could not afford.</p>
+'''
+
+[[blog.post]]
+title = "Notes on anchoring in Saint Florent"
+author = "bruno"
+date = "2025-05-14 08:00"
+image = "sailing-04.jpg"
+place = "Golfe de Saint Florent"
+conditions = "SW 6 kn, smooth sea"
+position = "42.6841, 9.2967"
+body = '''
+<p>The bay is shallow, sandy and enormous, and still somehow everyone anchors within thirty metres of each other. We went further out, to five metres over clean sand, and laid forty metres of chain.</p>
+<p>A list for next time: the weed is thick near the river mouth; the holding east of the citadel is excellent; the afternoon breeze swings boats through ninety degrees, so leave room.</p>
+'''
+
+[[blog.post]]
+title = "Weather day"
+author = "elena"
+date = "2025-05-16 17:20"
+place = "Golfe de Saint Florent"
+conditions = "Mistral, W 30 kn gusting 40, rough"
+position = "42.6841, 9.2967"
+body = '''
+<p>The mistral arrived overnight. No photos today: the camera stayed below and so did we, mostly.</p>
+<p>The anchor held. We set an alarm for every two hours and took turns checking the transits. By evening the gusts were dropping and the sky had that scrubbed blue that comes after.</p>
+'''
+
+[[blog.post]]
+title = "Calvi under a red sky"
+author = "bruno"
+date = "2025-05-19 21:40"
+image = "sailing-05.jpg"
+place = "Calvi, Balagne"
+conditions = "NW 14 kn, moderate sea"
+position = "42.5667, 8.7569"
+body = '''
+<p>A long reach down the west coast with the swell from the mistral still running under us. The citadel of Calvi appeared exactly where the chart said it would, which never stops feeling like a small miracle.</p>
+<p>We watched the sun go down from the bow with the last of the Capraia wine.</p>
+'''
+
+[[blog.post]]
+title = "Galéria and the red rocks"
+author = "elena"
+date = "2025-05-22 18:10"
+image = "sailing-03.jpg"
+place = "Golfe de Galéria"
+conditions = "S 8 kn, slight sea"
+position = "42.4122, 8.6481"
+body = '''
+<p>The rocks here are the colour of rust and the water above the sand is a green that does not look real. We anchored for lunch and stayed the night.</p>
+'''
+
+[[blog.post]]
+title = "Back across, overnight"
+author = "bruno"
+date = "2025-05-26 07:30"
+image = "sailing-01.jpg"
+place = "Off Gorgona"
+conditions = "E 10 kn, slight sea, moonlit"
+position = "43.4300, 9.9000"
+body = '''
+<p>We left Macinaggio at six in the evening and sailed through the night: three hour watches, a half moon, and two container ships whose lights we watched for an hour before either of us believed they were moving.</p>
+<p>Dawn off Gorgona, with the island black against a pink sky and the smell of land long before we could see the coast.</p>
+'''
+
+[[blog.post]]
+title = "Home, and the list of things to fix"
+author = "elena"
+date = "2025-05-27 16:00"
+image = "sailing-02.jpg"
+place = "Marina di Pisa, Tuscany"
+conditions = "SW 6 kn, smooth sea"
+position = "43.6741, 10.2733"
+body = '''
+<p>Three hundred and twelve miles in twenty four days. Things that broke: the galley tap, the starboard reading light, one winch handle (overboard, off Calvi). Things that did not: us.</p>
+<ul><li>Replace the galley tap before July.</li><li>Second reefing line is too short.</li><li>Buy a winch handle that floats.</li></ul>
+'''
+
+[[blog.post]]
+title = "Autumn shakedown to Gorgona"
+author = "bruno"
+date = "2025-09-20 19:00"
+image = "sailing-06.jpg"
+place = "Gorgona, Tuscan Archipelago"
+conditions = "N 12 kn, moderate sea, cool"
+position = "43.4317, 9.9089"
+body = '''
+<p>A weekend sail to test the new reefing lines. Gorgona is still a prison island, so no landing: we hove to off the north coast for lunch and sailed home on a beam reach in the last of the light.</p>
+'''
+
+[[blog.post]]
+title = "Ένα ταξίδι στις Κυκλάδες"
+author = "bruno"
+date = "2025-10-12 12:00"
+language = "el"
+image = "sailing-05.jpg"
+place = "Νάουσα, Πάρος"
+conditions = "Μελτέμι, Β 20 κόμβοι, ταραγμένη θάλασσα"
+position = "37.1236, 25.2364"
+body = '''
+<p>Φέτος το φθινόπωρο δανειστήκαμε το σκάφος ενός φίλου για μια εβδομάδα στις Κυκλάδες. Το μελτέμι φυσούσε ακόμα δυνατά και κάθε πρωί αποφασίζαμε μαζί αν θα φύγουμε ή αν θα μείνουμε στο λιμάνι.</p>
+<p>Στη Νάουσα αράξαμε δίπλα στα ψαροκάικα και φάγαμε χταπόδι στη σχάρα, ενώ ο ήλιος έδυε πίσω από την Αντίπαρο.</p>
+'''
+
+# A family journal: two authors with avatars, long stories over three years,
+# and a family thread six deep.
+[[blog]]
+machine_name = "family"
+name = "Casa Bellandi"
+authors = ["marta", "luca"]
+
+[[blog.post]]
+title = "We bought a ruin"
+author = "marta"
+date = "2023-02-11 20:30"
+image = "family-01.jpg"
+body = '''
+<p>There, it is written down, so it must be true. On Thursday afternoon, in a notary's office in Montepulciano that smelled of floor polish and old paper, we signed for a stone farmhouse with no roof over half of it, no water, no electricity and a fig tree growing out of what used to be the kitchen.</p>
+<p>People have asked us why. The honest answer is that we stood in the doorway in October, looking down the valley with the mist lying in it like milk in a saucer, and neither of us could think of a single reason not to. The sensible reasons came later, in a long list Luca keeps on his phone, and by then it was too late.</p>
+<p>This journal is for the family, for our friends, and for us, so that in ten years we can remember what it was like before. Expect a lot of photographs of walls.</p>
+'''
+
+[[blog.post]]
+title = "The first walk round with a builder"
+author = "luca"
+date = "2023-03-04 18:00"
+image = "family-03.jpg"
+body = '''
+<p>Signor Fabbri walked the whole house in silence, tapping walls with the handle of a screwdriver and occasionally saying "mah". At the end he stood in the yard for a long time and then told us the walls were good, the roof was bad, and the floor of the hayloft was "a philosophical question".</p>
+<p>We have decided to take that as encouragement.</p>
+'''
+
+[[blog.post]]
+title = "What the fig tree knows"
+author = "marta"
+date = "2023-04-16 21:10"
+body = '''
+<p>The fig tree in the old kitchen is at least forty years old, according to Nonna Rosa, who came to see the house on Sunday and spent most of the visit talking to it. Its roots have lifted the floor tiles into a small hill, and its trunk has grown around an iron hook that must once have held a pot over the fire.</p>
+<p>Every builder we have spoken to says it has to go. Every member of the family says it has to stay. We are, for now, living with the contradiction, and so is the tree.</p>
+<p>In the evening the light comes through the hole in the roof and falls exactly on its leaves, and I understand why nobody wants to cut it down.</p>
+'''
+
+[[blog.post]]
+title = "Water, finally"
+author = "luca"
+date = "2023-06-02 19:45"
+image = "family-02.jpg"
+body = '''
+<p>After three months of letters, two visits to the comune and one memorable afternoon with a man and a divining rod, we have water. Not in the house, not yet, but in a tap at the end of a blue pipe in the middle of the olive grove.</p>
+<p>Sofia filled a bucket and poured it over her own head, which seems as good a ceremony as any.</p>
+'''
+
+[[blog.post]]
+title = "A summer of clearing"
+author = "marta"
+date = "2023-08-20 20:00"
+image = "family-02.jpg"
+body = '''
+<p>Six weeks, eleven skips, one wheelbarrow with a wobbling wheel and more brambles than I knew existed in Tuscany. We have found under them: a stone trough, a bread oven, a terrace wall nobody knew was there, two snakes, a rusted Vespa and a great many bottles.</p>
+<p>The olive trees, freed at last, look almost embarrassed, like people who have taken off a heavy coat in a warm room.</p>
+'''
+
+[[blog.post]]
+title = "Il nostro amico polacco e la cantina"
+author = "luca"
+date = "2023-09-30 21:00"
+language = "it"
+image = "family-04.jpg"
+body = '''
+<p>Questo fine settimana è venuto a trovarci Łukasz, un vecchio amico di Gdańsk che lavora la pietra da trent'anni. Ha guardato i muri della cantina, ha bevuto il caffè in piedi e ha detto che si possono salvare tutti, tranne uno.</p>
+<p>La sera abbiamo mangiato pici al ragù sotto il fico, e lui ci ha raccontato di quando ha restaurato una chiesa vicino a Kraków ascoltando Dvořák tutto il giorno. Sofia ha chiesto se la cantina può avere la musica anche lei. Abbiamo detto di sì.</p>
+'''
+
+[[blog.post]]
+title = "The roof is on"
+author = "marta"
+date = "2023-11-25 17:30"
+image = "family-01.jpg"
+body = '''
+<p>It rained for nine days in November and for the first time in what must be twenty years the rain did not fall inside the house. The new roof is chestnut beams, terracotta tiles saved from the old one wherever they were whole, and new ones from a yard in Siena where we could not tell them apart.</p>
+<p>We stood under it on Saturday, the four of us and the builders, listening to the rain on the tiles and saying nothing at all. Then Signor Fabbri opened a bottle of vin santo and we said a great deal.</p>
+<p>The family, as you will see below, has opinions about what we should do next.</p>
+'''
+
+[[blog.post.comment]]
+by = "nonna_rosa"
+subject = "Finalmente"
+text = "Now you can put a table under the fig tree and invite your grandmother to lunch."
+
+[[blog.post.comment]]
+by = "marta"
+depth = 1
+text = "The table is already ordered. Lunch is on the first Sunday of spring, and you are sitting at the head."
+
+[[blog.post.comment]]
+by = "giorgio"
+depth = 2
+text = "Who is cooking? Last time Luca made the ragù we were still talking about it at Easter, and not kindly."
+
+[[blog.post.comment]]
+by = "luca"
+depth = 3
+text = "That was one time, and the pot was too small. I have bought a bigger pot."
+
+[[blog.post.comment]]
+by = "sofia"
+depth = 4
+text = "Papà, the problem was not the pot."
+
+[[blog.post.comment]]
+by = "nonna_rosa"
+depth = 5
+text = "I will bring the ragù. Luca can bring the wine, he is good at choosing wine."
+
+[[blog.post.comment]]
+by = "luca"
+depth = 6
+subject = "Agreed"
+text = "Agreed, and thank you. I will try not to take it personally."
+
+[[blog.post.comment]]
+by = "pietro"
+text = "Beautiful work on the beams. Did you treat the chestnut before it went up, or leave it as it was?"
+
+[[blog.post.comment]]
+by = "marta"
+depth = 1
+text = "Two coats of linseed oil on the ground, Pietro. Signor Fabbri would not hear of anything else."
+
+[[blog.post]]
+title = "Winter, and the stove that smokes"
+author = "luca"
+date = "2024-01-14 20:15"
+body = '''
+<p>We spent our first nights in the house over New Year, in sleeping bags in the one room with a door that closes, around a cast iron stove that heats the room beautifully and smokes like a fishing boat whenever the wind is from the east.</p>
+<p>Marta read by torchlight. I tried to fix the flue with a roll of aluminium tape and made it worse. The children declared it the best holiday of their lives, which tells you something about children.</p>
+'''
+
+[[blog.post]]
+title = "Lunch under the fig tree"
+author = "marta"
+date = "2024-03-17 21:00"
+image = "family-04.jpg"
+body = '''
+<p>Nonna Rosa sat at the head of the table, as promised, and the ragù was hers, as promised. Eighteen people, three generations, one very long table made from two trestles and a door.</p>
+<p>It was cold in the shade and warm in the sun, so the whole table slowly migrated across the yard during the afternoon, chairs and all, following the light.</p>
+'''
+
+[[blog.post]]
+title = "Plaster, and the colour of the walls"
+author = "luca"
+date = "2024-04-28 19:00"
+image = "family-03.jpg"
+body = '''
+<p>We have argued about lime plaster for a month. Marta wants it the colour of the stone; I want it the colour of the stone in the evening, which she says is not a colour. The plasterer, wisely, has left us samples and gone on holiday.</p>
+'''
+
+[[blog.post]]
+title = "The bread oven works"
+author = "marta"
+date = "2024-05-19 20:40"
+image = "family-04.jpg"
+body = '''
+<p>We found the oven under the brambles last summer and Pietro rebuilt its dome over the winter. On Saturday we lit it for the first time: four hours of olive prunings, then the embers swept out, then the loaves in.</p>
+<p>The first batch burned. The second was the best bread any of us has eaten. We are keeping the first batch's crust as a lesson.</p>
+'''
+
+[[blog.post]]
+title = "Electricity, and the end of the torch years"
+author = "luca"
+date = "2024-06-23 22:00"
+body = '''
+<p>The house has electricity. I switched on the light in the kitchen and the four of us stood looking at a single bulb hanging from a beam as if it were a sunset.</p>
+'''
+
+[[blog.post]]
+title = "The hayloft floor, solved"
+author = "marta"
+date = "2024-07-21 18:30"
+image = "family-01.jpg"
+body = '''
+<p>Signor Fabbri's philosophical question has an answer: new oak joists set into the old holes, the old boards lifted, numbered, cleaned and laid back on top. Every board has a pencilled number on its underside, which I find unaccountably moving.</p>
+'''
+
+[[blog.post]]
+title = "August, and nobody works"
+author = "luca"
+date = "2024-08-15 12:00"
+image = "family-02.jpg"
+body = '''
+<p>Ferragosto. The builders are at the sea, the comune is closed, and we are sitting in the shade of the olive trees with our feet in a bucket of well water. Progress this month: none. Happiness this month: considerable.</p>
+'''
+
+[[blog.post]]
+title = "Our first harvest, all forty kilos of it"
+author = "marta"
+date = "2024-11-03 20:00"
+image = "family-02.jpg"
+body = '''
+<p>The olives were small this year because of the dry summer, and the trees were still recovering from a decade of neglect, so we did not expect much. We picked for two days with nets and rakes and the whole family, and took forty one kilos to the mill in Montefollonico.</p>
+<p>It made just over five litres of oil, bright green and peppery enough to make you cough. We have given most of it away and regret nothing.</p>
+'''
+
+[[blog.post]]
+title = "A long letter about the windows"
+author = "luca"
+date = "2024-12-08 21:30"
+image = "family-03.jpg"
+body = '''
+<p>This post is long, because the windows have been the longest decision of the whole project, and because several of you have asked why we chose chestnut frames when the joiner in Pienza offered aluminium at half the price and twice the speed.</p>
+<p>The short answer is that the house told us. The old frames, the few that survived, were chestnut, and the stone around them had been cut for their exact depth. An aluminium frame would have needed the reveals widened, and the reveals are the oldest stone in the house.</p>
+<p>The long answer involves three visits to the joiner, a sample frame that lived on our kitchen table for a month, a disagreement about glazing bars that I lost, and a great deal of arithmetic about heat that Marta did on the back of an envelope and that I still do not fully follow.</p>
+<p>The windows arrive in February. We will photograph every single one.</p>
+'''
+
+[[blog.post]]
+title = "Christmas in the house"
+author = "marta"
+date = "2024-12-27 19:00"
+body = '''
+<p>Our first Christmas with a roof, a floor, water, light and a stove that only smokes a little. Twelve of us for lunch, and Nonna Rosa's cappelletti in brodo, and nobody said a word about the walls.</p>
+'''
+
+[[blog.post]]
+title = "The windows arrive"
+author = "luca"
+date = "2025-02-14 18:00"
+image = "family-03.jpg"
+body = '''
+<p>Fourteen windows, two doors, one van, and a joiner who would not let anyone else carry them. Every frame fitted. I may have cried a little at the third one.</p>
+'''
+
+[[blog.post]]
+title = "A floor of old tiles"
+author = "marta"
+date = "2025-03-09 20:10"
+body = '''
+<p>The kitchen floor is down: terracotta tiles from a demolished farmhouse near Pienza, every one a slightly different shape, laid by a man who hummed opera all day and refused to use a spirit level. It is not flat. It is perfect.</p>
+'''
+
+[[blog.post]]
+title = "What we would do differently"
+author = "luca"
+date = "2025-04-12 21:20"
+body = '''
+<p>Two years in, a list for anyone thinking of doing the same:</p>
+<ul><li>Get the water first. Everything else waits for water.</li><li>Find the builder before the house, not after.</li><li>Keep a notebook of every measurement, and keep it dry.</li><li>Do not argue about plaster in May. Argue in November, when nobody can plaster anyway.</li></ul>
+'''
+
+[[blog.post]]
+title = "Spring in the olive grove"
+author = "marta"
+date = "2025-04-27 19:30"
+image = "family-02.jpg"
+body = '''
+<p>The trees are covered in tiny white flowers, so small you only notice them when the wind shakes the pollen loose in clouds. Sofia has decided she is allergic to olives. She is not; she is allergic to pruning.</p>
+'''
+
+[[blog.post]]
+title = "The kitchen, at last"
+author = "luca"
+date = "2025-05-25 20:00"
+image = "family-04.jpg"
+body = '''
+<p>A sink, a cooker, a long table, and the fig tree, still growing through the floor, now with a ring of old tiles around it like a fountain. We cooked our first proper dinner in it on Friday. Nobody burned anything.</p>
+'''
+
+[[blog.post]]
+title = "Guests"
+author = "marta"
+date = "2025-06-15 21:00"
+body = '''
+<p>Our first guests who are not family stayed for a week: Elena and Bruno, who sail, and who spent most of the week asking whether the house could be made to float. It cannot. They have promised to come back anyway.</p>
+'''
+
+[[blog.post]]
+title = "The cellar, and the music"
+author = "luca"
+date = "2025-07-06 19:40"
+body = '''
+<p>The cellar is finished, as Łukasz said it would be, with all its walls but one. Where the bad wall was there is now a new one in matching stone, and a shelf for wine, and a small speaker Sofia insisted on, which plays Dvořák to the bottles.</p>
+'''
+
+[[blog.post]]
+title = "Heat"
+author = "marta"
+date = "2025-08-03 14:00"
+body = '''
+<p>Forty degrees in the valley. The stone walls are sixty centimetres thick and the house stays cool until evening, which is the best argument for stone I have ever heard.</p>
+'''
+
+[[blog.post]]
+title = "The second harvest"
+author = "luca"
+date = "2025-10-26 20:30"
+image = "family-02.jpg"
+body = '''
+<p>Three hundred and twenty kilos this year. The trees have remembered what they are for. The mill gave us forty two litres and a free lunch, and we gave half of it away again.</p>
+'''
+
+[[blog.post]]
+title = "A small room for Nonna"
+author = "marta"
+date = "2025-11-09 18:50"
+image = "family-03.jpg"
+body = '''
+<p>The old stable is becoming a room for Nonna Rosa, on the ground floor, with a door that opens onto the yard and the fig tree. She has asked for three things: a window facing east, a shelf for her books, and no stairs. We can manage all three.</p>
+'''
+
+[[blog.post]]
+title = "Notes from the comune"
+author = "luca"
+date = "2025-11-23 21:00"
+body = '''
+<p>The final inspection is booked for January. The inspector has asked for a list of every material used in the restoration, which I now have, in four notebooks, and which I will type up over Christmas as a gift to my future self.</p>
+'''
+
+[[blog.post]]
+title = "The first frost"
+author = "marta"
+date = "2025-12-01 08:30"
+image = "family-01.jpg"
+body = '''
+<p>White on the grass this morning, and on the roof tiles, and mist in the valley exactly as it was the first day we saw the house. I took the same photograph from the same doorway. It is the same view and an entirely different house.</p>
+'''
+
+[[blog.post]]
+title = "Three years"
+author = "luca"
+date = "2025-12-06 20:00"
+body = '''
+<p>Three years since the notary's office. We did not count the cost in money, because we would have stopped. We counted it in Sundays, and there were about a hundred and fifty of them, and nearly every one was good.</p>
+'''
+
+[[blog.post]]
+title = "Preparing for winter"
+author = "marta"
+date = "2025-12-08 19:15"
+body = '''
+<p>Wood stacked, gutters cleared, the stove flue swept by a man who looked at Luca's aluminium tape and laughed for a full minute. We are ready.</p>
+'''
+
+[[blog.post]]
+title = "A note on this journal"
+author = "luca"
+date = "2025-12-09 21:00"
+body = '''
+<p>Some of you have asked whether we will keep writing now that the house is nearly done. We will. A house is never done; it just changes what it needs from you.</p>
+'''
+
+# Kernel news: code, quoted mail three levels deep, a diff, and a long thread.
+[[blog]]
+machine_name = "kernel"
+name = "Kernel Weekly"
+authors = ["karin"]
+
+[[blog.post]]
+title = "Merge window notes: a new reclaim heuristic lands in mm"
+author = "karin"
+date = "2025-11-24 09:00"
+body = '''
+<p>The memory management pull for this cycle carries the patch set this site has followed since the summer: a change to how the page reclaim path picks between anonymous and file backed pages when a cgroup is close to its limit.</p>
+<p>The heart of it is a small change to the scan balance. Previously the ratio was fixed per reclaim pass; now it follows the refault distance of the last few hundred evictions:</p>
+<pre><code class="language-c">static unsigned long scan_balance(struct lruvec *lruvec)
+{
+	unsigned long anon = lruvec_refaults(lruvec, LRU_ANON);
+	unsigned long file = lruvec_refaults(lruvec, LRU_FILE);
+
+	/* Scan more of whichever list is refaulting less. */
+	if (anon + file == 0)
+		return SCAN_EQUAL;
+	return anon * 100 / (anon + file);
+}
+</code></pre>
+<p>The patch that went in is short. This is the hunk that matters:</p>
+<pre><code class="language-diff">--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2412,9 +2412,12 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
+-	ap = swappiness * (total_cost + 1);
+-	ap /= anon_cost + 1;
+-	fp = (200 - swappiness) * (total_cost + 1);
+-	fp /= file_cost + 1;
++	balance = scan_balance(lruvec);
++	if (balance == SCAN_EQUAL)
++		balance = swappiness / 2;
++	ap = balance * (total_cost + 1);
++	ap /= anon_cost + 1;
++	fp = (100 - balance) * (total_cost + 1);
++	fp /= file_cost + 1;
+</code></pre>
+<p>Benchmarks posted with the series show the largest gain on hosts running many small containers, where the old fixed ratio tended to evict file pages that were about to be read again.</p>
+'''
+
+[[blog.post.comment]]
+by = "dmitri"
+text = "The refault window is the part I worry about. A few hundred evictions is nothing on a machine with a terabyte of memory."
+
+[[blog.post.comment]]
+by = "aisha"
+depth = 1
+text = "The window scales with the lruvec size in v4 of the series. It was fixed in v2, which is probably the version you read."
+
+[[blog.post.comment]]
+by = "dmitri"
+depth = 2
+text = "Fair, I was looking at v2. Is the scaling linear?"
+
+[[blog.post.comment]]
+by = "aisha"
+depth = 3
+text = "Square root of the number of pages, clamped. There was a long thread about linear versus logarithmic and the square root was the compromise."
+
+[[blog.post.comment]]
+by = "tobias"
+depth = 4
+text = "Compromises in mm have a way of becoming permanent. I would like to see numbers from a database workload before I believe it."
+
+[[blog.post.comment]]
+by = "mei"
+depth = 5
+text = "There are PostgreSQL numbers in the cover letter of v5. Small win on reads, flat on writes."
+
+[[blog.post.comment]]
+by = "tobias"
+depth = 6
+text = "Thanks, I missed that. Flat on writes is what I wanted to hear."
+
+[[blog.post.comment]]
+by = "oskar"
+depth = 7
+text = "Flat on writes with the default swappiness. Has anyone tried it with swappiness at zero?"
+
+[[blog.post.comment]]
+by = "mei"
+depth = 8
+text = "Yes: with swappiness at zero the new path never runs, because anon scanning is off anyway. Same numbers as before."
+
+[[blog.post.comment]]
+by = "priya"
+text = "How does this interact with multi generational LRU? I thought most distributions had switched to that by now."
+
+[[blog.post.comment]]
+by = "karin"
+depth = 1
+text = "It only touches the classic LRU path. With MGLRU enabled none of this code runs. I should have said so in the article."
+
+[[blog.post.comment]]
+by = "priya"
+depth = 2
+text = "So the gain is for people who turned MGLRU off, or kernels built without it."
+
+[[blog.post.comment]]
+by = "dmitri"
+depth = 3
+text = "Which is more systems than you would think. Several embedded vendors still build without it."
+
+[[blog.post.comment]]
+by = "oskar"
+depth = 4
+text = "And some cloud providers, for reasons nobody will explain in public."
+
+[[blog.post.comment]]
+by = "tobias"
+text = "The diff in the article drops the cost scaling for the anon side. Is that deliberate?"
+
+[[blog.post.comment]]
+by = "aisha"
+depth = 1
+text = "Deliberate. The balance already folds in the refault cost, so scaling by anon_cost again double counted it. The commit message explains it."
+
+[[blog.post.comment]]
+by = "tobias"
+depth = 2
+text = "Got it. That should probably be a comment in the code rather than only in the commit message."
+
+[[blog.post.comment]]
+by = "karin"
+depth = 3
+text = "There is a follow up patch adding exactly that comment, queued for the next cycle."
+
+[[blog.post.comment]]
+by = "mei"
+text = "Nice write up. The code excerpt made the change much easier to follow than the mailing list thread."
+
+[[blog.post.comment]]
+by = "karin"
+depth = 1
+text = "Thank you. The thread was ninety messages long; the code is twelve lines."
+
+[[blog.post.comment]]
+by = "oskar"
+text = "Any regressions reported in the first week of the merge window?"
+
+[[blog.post.comment]]
+by = "dmitri"
+depth = 1
+text = "One, on a 32 bit ARM board, where the division overflowed. Fixed in rc2 by switching to div64_u64."
+
+[[blog.post.comment]]
+by = "oskar"
+depth = 2
+text = "Of course it was 32 bit ARM. It is always 32 bit ARM."
+
+[[blog.post.comment]]
+by = "priya"
+depth = 3
+text = "Somebody has to keep the division helpers honest."
+
+[[blog.post.comment]]
+by = "aisha"
+text = "For anyone wanting to test: the new behaviour can be compared against the old one with a boot parameter until the next release."
+
+[[blog.post.comment]]
+by = "tobias"
+depth = 1
+text = "Which parameter? It is not in the documentation yet."
+
+[[blog.post.comment]]
+by = "aisha"
+depth = 2
+text = "vmscan.fixed_balance=1 restores the old ratio. Documentation patch is in the mm tree."
+
+[[blog.post.comment]]
+by = "mei"
+depth = 3
+text = "Ran both on my laptop for a week. I could not tell the difference, which I suppose is the point."
+
+[[blog.post.comment]]
+by = "dmitri"
+depth = 4
+text = "A laptop is the case where it should make no difference. The interesting machines are the crowded ones."
+
+[[blog.post.comment]]
+by = "priya"
+text = "Will this be backported to the stable trees?"
+
+[[blog.post.comment]]
+by = "karin"
+depth = 1
+text = "Unlikely. It changes behaviour rather than fixing a bug, and stable takes fixes."
+
+[[blog.post.comment]]
+by = "oskar"
+depth = 2
+text = "Some distributions will carry it anyway. They always do."
+
+[[blog.post.comment]]
+by = "tobias"
+text = "One more question about the refault distance: is it per node or per cgroup?"
+
+[[blog.post.comment]]
+by = "aisha"
+depth = 1
+text = "Per lruvec, so per cgroup per node."
+
+[[blog.post.comment]]
+by = "tobias"
+depth = 2
+text = "Then a cgroup spread over two nodes can balance differently on each. Interesting."
+
+[[blog.post.comment]]
+by = "dmitri"
+depth = 3
+text = "That was raised in review and judged a feature: the nodes really can have different working sets."
+
+[[blog.post.comment]]
+by = "mei"
+text = "Looking forward to the follow up on the writeback side you mentioned last week."
+
+[[blog.post.comment]]
+by = "karin"
+depth = 1
+text = "Next issue, if the series survives another round of review."
+
+[[blog.post.comment]]
+by = "priya"
+text = "Thanks for keeping the diff readable. Small things matter."
+
+[[blog.post.comment]]
+by = "oskar"
+text = "Bookmarked. This is the clearest explanation of get_scan_count I have read."
+
+[[blog.post]]
+title = "The scheduler thread that would not end, in three quotes"
+author = "karin"
+date = "2025-11-17 08:30"
+body = '''
+<p>Last week's discussion of the proposed latency nice interface ran to well over a hundred messages. Three of them, quoted in order, capture the argument better than any summary could:</p>
+<blockquote>
+<p>On Tue, Nov 11, Dmitri Volkov wrote:</p>
+<blockquote>
+<p>On Mon, Nov 10, Aisha Rahman wrote:</p>
+<blockquote>
+<p>On Mon, Nov 10, Tobias Lindqvist wrote:</p>
+<p>A latency hint that applications set for themselves will be set by every application, and then it means nothing.</p>
+</blockquote>
+<p>Only if it is free. Make the hint cost something: a task that asks for low latency gets a shorter slice, so it cannot also ask for more throughput.</p>
+</blockquote>
+<p>A shorter slice is exactly what an interactive task wants anyway. You have described a hint that is free for the tasks most likely to abuse it.</p>
+</blockquote>
+<p>The series is now in its sixth version. The cost model has changed twice. Nobody has yet found a cost that only the wrong tasks would mind paying.</p>
+'''
+
+[[blog.post]]
+title = "Rust in the kernel, two years later: what the driver authors say"
+author = "karin"
+date = "2025-11-10 09:15"
+body = '''
+<p>We asked six people who maintain drivers written in Rust what has changed since the first ones were merged. The answers were less about the language than about the build: toolchain versions, bindings, and how long it takes to get a new abstraction reviewed.</p>
+<p>The most common complaint was not the borrow checker but the time it takes for a binding to a C interface to be accepted, because every binding needs a reviewer who knows both sides.</p>
+'''
+
+[[blog.post]]
+title = "A small fix with a long history: the off by one in the ext4 extent cache"
+author = "karin"
+date = "2025-11-03 08:45"
+body = '''
+<p>A one line patch to the ext4 extent status cache merged this week closes a bug first reported nine years ago. The fix:</p>
+<pre><code class="language-diff">--- a/fs/ext4/extents_status.c
++++ b/fs/ext4/extents_status.c
+@@ -931,7 +931,7 @@ static int __es_remove_extent(struct inode *inode, ext4_lblk_t lblk,
+-	if (end < es->es_lblk + es->es_len) {
++	if (end < es->es_lblk + es->es_len - 1) {
+</code></pre>
+<p>The original report described a file that occasionally read one block of zeros after a truncate and a write raced. Nobody could reproduce it reliably until a fuzzer found a twelve line program that did it every time.</p>
+'''
+
+[[blog.post]]
+title = "Release candidate seven, and a quiet week"
+author = "karin"
+date = "2025-10-27 09:00"
+body = '''
+<p>The seventh release candidate was the smallest of the cycle: forty one commits, mostly driver fixes, and a revert in the networking tree. The final release is expected next Sunday unless something surprising turns up.</p>
+'''
+
+[[blog.post]]
+title = "Reading a lockdep splat, slowly"
+author = "karin"
+date = "2025-10-20 08:30"
+body = '''
+<p>Lockdep reports look frightening and are mostly logical. This one, from a filesystem test run last week, is a classic inversion:</p>
+<pre><code>======================================================
+WARNING: possible circular locking dependency detected
+------------------------------------------------------
+kworker/3:1/412 is trying to acquire lock:
+ffff8881023a4d70 (&sb->s_type->i_mutex_key#14){+.+.}, at: demo_writeback+0x5a/0x1c0
+
+but task is already holding lock:
+ffff888104b2c0a8 (&ei->i_data_sem){++++}, at: demo_map_blocks+0x8e/0x2f0
+</code></pre>
+<p>Read it from the bottom: the worker holds the inode's data semaphore and wants the inode mutex, while elsewhere the write path takes the mutex first and the semaphore second. Two paths, two orders, one deadlock waiting for the right timing.</p>
+'''
+
+[[blog.post]]
+title = "Maintainer summit: five things that were decided and three that were not"
+author = "karin"
+date = "2025-10-13 10:00"
+body = '''
+<p>The maintainer summit met for a day this year, which is shorter than usual and, by most accounts, better. Decided: a common format for reporting regressions, a single place for the process documentation, and a longer review period for new system calls. Not decided: anything about email.</p>
+'''
+
+# Photography: 24 photo posts, eight each wide, tall and square.
+[[blog]]
+machine_name = "photos"
+name = "Ines Varga, photographs"
+authors = ["ines"]
+
+[[blog.post]]
+title = "Weather over the ridge"
+author = "ines"
+date = "2025-10-01 10:00"
+image = "photo-01.jpg"
+body = "<p>Cloud came down over the ridge an hour before sunset and the waterfalls appeared one by one as it lifted.</p>"
+
+[[blog.post]]
+title = "The city, after rain"
+author = "ines"
+date = "2025-10-02 10:00"
+image = "photo-02.jpg"
+body = "<p>Long exposure from the far shore, twenty seconds, the water still enough to hold every light.</p>"
+
+[[blog.post]]
+title = "Undergrowth in May"
+author = "ines"
+date = "2025-10-03 10:00"
+image = "photo-03.jpg"
+body = "<p>The light under the beeches in May is green from above and below.</p>"
+
+[[blog.post]]
+title = "The long dune"
+author = "ines"
+date = "2025-10-04 10:00"
+image = "photo-04.jpg"
+body = "<p>I walked forty minutes along the crest of this dune to find the line I wanted.</p>"
+
+[[blog.post]]
+title = "October in the valley"
+author = "ines"
+date = "2025-10-05 10:00"
+image = "photo-05.jpg"
+body = "<p>No wind at all for an hour: the only time I have seen the lake this still.</p>"
+
+[[blog.post]]
+title = "The lane to the windmill"
+author = "ines"
+date = "2025-10-06 10:00"
+image = "photo-06.jpg"
+body = "<p>The village is behind the trees; the windmill is the only thing that shows over them.</p>"
+
+[[blog.post]]
+title = "Dome and roofs"
+author = "ines"
+date = "2025-10-07 10:00"
+image = "photo-07.jpg"
+body = "<p>Taken from the hill above the old town, waiting for the cloud to clear the dome.</p>"
+
+[[blog.post]]
+title = "Wheat, late afternoon"
+author = "ines"
+date = "2025-10-08 10:00"
+image = "photo-08.jpg"
+body = "<p>Ten minutes before the harvesters came through.</p>"
+
+[[blog.post]]
+title = "Spring comes late up here"
+author = "ines"
+date = "2025-10-09 10:00"
+image = "photo-09.jpg"
+body = "<p>A single tree, still bare at the top, already in leaf at the bottom.</p>"
+
+[[blog.post]]
+title = "The bell tower at noon"
+author = "ines"
+date = "2025-10-10 10:00"
+image = "photo-10.jpg"
+body = "<p>Midday light is supposed to be wrong for stone. I disagree.</p>"
+
+[[blog.post]]
+title = "Behind the water"
+author = "ines"
+date = "2025-10-11 10:00"
+image = "photo-11.jpg"
+body = "<p>The path goes behind the fall; this is from halfway along it.</p>"
+
+[[blog.post]]
+title = "The red door"
+author = "ines"
+date = "2025-10-12 10:00"
+image = "photo-12.jpg"
+body = "<p>Every boss on this door is a different size, which you only see in a photograph.</p>"
+
+[[blog.post]]
+title = "Spiral"
+author = "ines"
+date = "2025-11-13 10:00"
+image = "photo-13.jpg"
+body = "<p>Looking straight down from the top floor, holding the camera over the rail with both hands.</p>"
+
+[[blog.post]]
+title = "Stairs in the beech wood"
+author = "ines"
+date = "2025-11-14 10:00"
+image = "photo-14.jpg"
+body = "<p>Taken on the way down, with the low sun coming through from the left.</p>"
+
+[[blog.post]]
+title = "The harbour light"
+author = "ines"
+date = "2025-11-15 10:00"
+image = "photo-15.jpg"
+body = "<p>The smallest lighthouse I know, at the end of a very long pier.</p>"
+
+[[blog.post]]
+title = "Branches over the courtyard"
+author = "ines"
+date = "2025-11-16 10:00"
+image = "photo-16.jpg"
+body = "<p>A potted lemon tree that has lived in this window for longer than I have lived in this house.</p>"
+
+[[blog.post]]
+title = "Old street, worn smooth"
+author = "ines"
+date = "2025-11-17 10:00"
+image = "photo-17.jpg"
+body = "<p>A Roman street, still in use, with two thousand years of feet in it.</p>"
+
+[[blog.post]]
+title = "Hibiscus"
+author = "ines"
+date = "2025-11-18 10:00"
+image = "photo-18.jpg"
+body = "<p>One flower, one morning, gone by the evening.</p>"
+
+[[blog.post]]
+title = "Geraniums on the sill"
+author = "ines"
+date = "2025-11-19 10:00"
+image = "photo-19.jpg"
+body = "<p>My neighbour's window box, every summer, without fail.</p>"
+
+[[blog.post]]
+title = "Bread, Sunday"
+author = "ines"
+date = "2025-11-20 10:00"
+image = "photo-20.jpg"
+body = "<p>The loaf a friend bakes every Sunday, photographed before anyone was allowed to touch it.</p>"
+
+[[blog.post]]
+title = "What the tide left"
+author = "ines"
+date = "2025-11-21 10:00"
+image = "photo-21.jpg"
+body = "<p>Low tide, after a storm: shell, stone and weed in equal parts.</p>"
+
+[[blog.post]]
+title = "The last leaves"
+author = "ines"
+date = "2025-11-22 10:00"
+image = "photo-22.jpg"
+body = "<p>The last branch on the tree outside the studio, the week before the first frost.</p>"
+
+[[blog.post]]
+title = "Peaches in the colander"
+author = "ines"
+date = "2025-11-23 10:00"
+image = "photo-23.jpg"
+body = "<p>From the market, washed and drying.</p>"
+
+[[blog.post]]
+title = "Bark"
+author = "ines"
+date = "2025-11-24 10:00"
+image = "photo-24.jpg"
+body = "<p>The oldest tree in the park, from twenty centimetres away.</p>"
+
+# A magazine: three authors, four categories and one sticky lead.
+[[blog]]
+machine_name = "magazine"
+name = "The Quarter"
+authors = ["amara", "tomas", "hanna"]
+categories = ["City", "Food", "Books", "Travel"]
+
+[[blog.post]]
+title = "The market that feeds the east side, and the families who have run it for ninety years"
+author = "amara"
+date = "2025-12-05 07:00"
+image = "magazine-01.jpg"
+category = "Food"
+sticky = true
+body = '''
+<p>At five in the morning the covered market on Via Lunga is already loud. Forklifts reverse with their alarms going, crates of cauliflower slide off pallets, and the first coffee of the day is poured at a counter that has stood in the same place since 1934.</p>
+<p>Three families hold most of the stalls, and have for three generations. We spent a month with them, from the wholesale auction at four to the last discounted crate at two, to understand how a market survives when supermarkets open on every corner.</p>
+<p>The answer, mostly, is that it changes slowly and on purpose: a stall that sold only potatoes in 1960 now sells forty kinds of vegetable, but still weighs them on the same brass scale.</p>
+'''
+
+[[blog.post]]
+title = "Looking up: the office blocks nobody notices"
+author = "tomas"
+date = "2025-12-03 09:00"
+image = "magazine-02.jpg"
+category = "City"
+body = '''
+<p>Walk the length of the business district with your eyes above the shop fronts and a second city appears: stone cornices, tiled spandrels, a clock nobody has wound since 1978.</p>
+'''
+
+[[blog.post]]
+title = "Six books for the long nights"
+author = "hanna"
+date = "2025-12-01 18:00"
+image = "magazine-03.jpg"
+category = "Books"
+body = '''
+<p>December is for books you can finish in a week of evenings. Our six this year include a novel set entirely on a night train, a history of the lighthouse keepers of the northern coast, and a slim book of recipes from a monastery kitchen.</p>
+'''
+
+[[blog.post]]
+title = "By bicycle to the lake, and back by the slow train"
+author = "tomas"
+date = "2025-11-28 08:00"
+image = "magazine-04.jpg"
+category = "Travel"
+body = '''
+<p>Fifty eight kilometres out, mostly downhill, with lunch on the shore and the regional train home with the bicycle hanging from a hook in the luggage van.</p>
+'''
+
+[[blog.post]]
+title = "The bakery that opens at midnight"
+author = "amara"
+date = "2025-11-25 23:30"
+category = "Food"
+body = '''
+<p>There is no sign. There is a door, a light, and from midnight until two a queue of night shift workers, students and taxi drivers waiting for the first bread of the next day.</p>
+'''
+
+[[blog.post]]
+title = "A new reading room in the old customs house"
+author = "hanna"
+date = "2025-11-21 10:00"
+image = "magazine-03.jpg"
+category = "Books"
+body = '''
+<p>The city library's newest branch opened on Saturday in the former customs house by the river, with eleven thousand books, forty seats and the best window view in the city.</p>
+'''
+
+[[blog.post]]
+title = "Night buses, ranked"
+author = "tomas"
+date = "2025-11-18 22:00"
+image = "magazine-02.jpg"
+category = "City"
+body = '''
+<p>We rode all nine night routes in one week. The N4 wins for its view of the river; the N7 loses for a timetable that appears to be a work of fiction.</p>
+'''
+
+[[blog.post]]
+title = "Winter soup, three ways"
+author = "amara"
+date = "2025-11-14 12:00"
+image = "magazine-01.jpg"
+category = "Food"
+body = '''
+<p>One pot of beans, one bunch of cavolo nero, one stale loaf: three soups from the same shopping bag, from the cooks at the market on Via Lunga.</p>
+'''
+
+[[blog.post]]
+title = "Three villages by the coast road"
+author = "hanna"
+date = "2025-11-09 09:30"
+image = "magazine-04.jpg"
+category = "Travel"
+body = '''
+<p>The coast road south of the city passes three villages most drivers never stop in. We stopped in all three, and ate very well in two of them.</p>
+'''
+
+[[blog.post]]
+title = "The last independent cinema"
+author = "tomas"
+date = "2025-11-04 20:00"
+category = "City"
+body = '''
+<p>Two screens, one projectionist, a cat called Fellini and a programme chosen by the owner's mood. It has outlived four multiplexes.</p>
+'''
