@@ -221,8 +221,9 @@ jobs:
     if: github.event_name != 'schedule'
     name: Build tests
     runs-on: ubuntu-latest
-    # BUDGET: expected time plus half, to catch a hang. Expected 12 minutes
-    # warm (B219); a cold dependency cache adds about six.
+    # BUDGET: expected time plus half, to catch a hang. Expected 8 minutes
+    # warm (B219's runs: 7.5 to 9); a cold dependency cache adds about six,
+    # and 14 plus half is 21, rounded up.
     timeout-minutes: 25
     env:
       # The same as the shards had when they built, so the build, and the
@@ -571,9 +572,10 @@ jobs:
       matrix:
         # THE SHARD COUNT, the one place it is set (B219): the partition
         # (TOTAL_SHARDS below), the job names and the Test time budgets job
-        # all read it as `strategy.job-total`. Chosen by measurement
-        # (docs/testing-ci.md, "Compile once"); to try another count, change
-        # this list and nothing else.
+        # all read it as `strategy.job-total`. Four, chosen by measurement
+        # (docs/testing-ci.md, "Where a Test shard's minutes go"); to try
+        # another count, change this list, then set the `shard` budget in
+        # .config/ci-budgets.txt from that count's runs.
         shard: [1, 2, 3, 4]
     services:
       postgres:
@@ -658,8 +660,8 @@ jobs:
       # Polls this run's artifacts for Build tests' (in the background of
       # every shard's setup above, Build tests has been building), and stops
       # with Build tests' own conclusion if it ends without one. One call a
-      # poll, and the job list every fourth: six shards for eight minutes stay
-      # far inside the token's API limit.
+      # poll, and the job list every fourth: four shards for even the step's
+      # whole 20 minutes stay far inside the token's API limit.
       - name: Wait for Build tests
         timeout-minutes: 20
         env:

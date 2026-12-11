@@ -18,7 +18,7 @@ as their own binaries, and the binaries the tests start (`trovato`,
 `trovato-mcp`). It packs them, the manifest that names them and the plugins
 into one artifact, `prebuilt-tests`.
 
-**Test**, six shards. Each shard is one runner with its own Postgres and
+**Test**, four shards. Each shard is one runner with its own Postgres and
 Redis, which builds nothing. It starts with every other job, sets up (Node,
 the Pagefind CLI, MinIO), waits for the `prebuilt-tests` artifact and unpacks
 it, then:
@@ -117,7 +117,7 @@ fixture four times. Now:
 shard by itself, as it always did; that is what a local run, the Coverage
 job and the flake hunt use.
 
-**The shard count** is the Test job's matrix, `shard: [1, 2, 3, 4, 5, 6]`,
+**The shard count** is the Test job's matrix, `shard: [1, 2, 3, 4]`,
 the one place it is set: `TOTAL_SHARDS` (the partition), the job names and
 the Test time budgets job read it as `strategy.job-total`. To measure
 another count, change that list on a branch and push; "Where a Test shard's
@@ -305,9 +305,9 @@ in [the test pyramid](testing-pyramid.md).
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
 | One target's test time, twice its faster pass, calibrated | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
-| A shard's integration passes, its targets calibrated | 1200 s; shard 4, which builds the kernel library in its first pass, 1300 s; and 1500 s of wall time, as measured (`shard_wall`) | the same |
+| A shard's integration passes, its targets calibrated | 1100 s, and 1500 s of wall time, as measured (`shard_wall`) | the same |
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
-| A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-01, below) | `timeout-minutes` on the Test job |
+| A Test shard | 50 minutes: 20 to wait for Build tests (its own step cancel), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
 
@@ -343,7 +343,7 @@ checks against made-up output; it runs first in the Unit tests job and in
 
 ### Where a Test shard's minutes go
 
-Measured 2026-12-01 and 2026-12-07 (B488) from the job step times and the `test-timings-shard-N`
+Measured 2026-12-01, 2026-12-07 (B488) and 2026-12-11 (B219) from the job step times and the `test-timings-shard-N`
 artifacts, in seconds. *Setup* is the runner, the containers, the toolchain,
 the cache restore, the WASM plugins, Node, Pagefind and MinIO. *Unit* is the
 shard's unit or doc step (shard 4: the wait for disk space). *Build* is the
@@ -371,6 +371,28 @@ shard's test binaries, and on shard 4 the kernel library too.
 | | 2 | 119 | 189 | 48 | 291 | 290 | 15.6 min |
 | | 3 | 132 | 226 | 85 | 354 | 352 | 19.1 min |
 | | 4 | 111 | 68 | 205 | 279 | 279 | 15.7 min |
+| 48740628642, B219's four shards (*Unit*: the wait for Build tests; *Build*: download, unpacking and the pass's setup) | 1 | 60 | 358 | 42 | 351 | 353 | 19.3 min |
+| | 2 | 60 | 411 | 37 | 492 | 485 | 24.6 min |
+| | 3 | 60 | 403 | 112 | 432 | 414 | 23.8 min |
+| | 4 | 60 | 372 | 32 | 361 | 367 | 19.6 min |
+
+B219 tried three counts, one run each, on a busy account (other runs' jobs
+queued beside these), and kept four, the lowest pull request wall clock:
+
+| Shards | Run | Wall | The run ended on | Test shards' end, from Build tests' start | Own work per shard, normalized |
+| --- | --- | --- | --- | --- | --- |
+| 6 | 48730882859 | 35.6 min | Cluster (queued 9 minutes, then a cold image build) | 20.7 min | 512 to 659 s |
+| 5 | 48736319093 | 30.2 min | a Coverage shard | 24.4 min | 674 to 781 s |
+| 4 | 48740628642 | 26.2 min | a Coverage shard | 24.8 min | 805 to 919 s |
+
+More shards shorten the Test job, but not the pull request: from four shards
+up the Test shards end within a minute or two of Coverage's slowest shard and
+Cluster, and each extra shard is one more job in the runner queue. To
+measure a count again, change the Test job's matrix on a branch, push, and
+compare the runs' wall clocks and each shard's *Shard time budget* line.
+A new count changes each shard's share of the targets, so set the `shard`
+budget again from that count's runs (.config/ci-budgets.txt says how it
+was set); the `@per_target` weight is per target and holds at any count.
 
 Run 46748047179, the same change before the `--workspace` fix below, took
 18.3, 20.7, 15.0 and 14.2 minutes. Against 45438628822, the pass 1 and 2
@@ -404,9 +426,10 @@ Runner speed alone moves a shard by two minutes or so: run 46754833195's
 tests took a fifth longer than 46748047179's on the same commit's partition.
 A shard that restores no cache (8 of 25 shard starts in the runs above, most
 of them before B371 stopped pull requests saving caches) spends another four
-to six minutes building dependencies. If warm shards settle above 20 minutes
-again, the recorded remedy is backlog key `ci-split-unit-doc-job`: move the
-unit and doc steps to their own job.
+to six minutes building dependencies. B219 took both the building and the
+unit and doc steps off the shards (backlog key `ci-split-unit-doc-job` was
+the second): Build tests, Unit tests and Doc tests run beside them, and a
+cold cache now costs Build tests its minutes, not every shard.
 
 ## Keeping tests short
 
@@ -422,9 +445,9 @@ measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 | Gate | Where it runs | Budget | Fails when |
 | --- | --- | --- | --- |
 | Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times in its faster pass, doubled and divided by its calibration, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt`; or its slower pass alone does |
-| Shard | each Test shard, step *Shard time budget* | `shard 1200`, `shard4 1300` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget, or more than `shard_wall` seconds of wall time; it prints the shard's ten most expensive targets |
-| Weights drift | *Test time budgets* job, after the four shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
-| Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | the four shards' targets, both passes, each divided by its calibration, add up to more than 5% over the baseline |
+| Shard | each Test shard, step *Shard time budget* | `shard 1100` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget, or more than `shard_wall` seconds of wall time; it prints the shard's ten most expensive targets |
+| Weights drift | *Test time budgets* job, after the Test shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
+| Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | every Test shard's targets, both passes, each divided by its calibration, add up to more than 5% over the baseline |
 
 How each one measures:
 
@@ -451,7 +474,7 @@ How each one measures:
   fails): a shard over budget after a build that restored no exact cache is
   reported, not failed, as when the shards built.
 - **Weights drift** and **Suite ratchet** need every shard, so they run in
-  the *Test time budgets* job, which downloads the four `test-timings-shard-N`
+  the *Test time budgets* job, which downloads every `test-timings-shard-N`
   artifacts after the Test shards; the two gates run when every shard
   passed. On a push to `main` both warn instead of failing (the pull request
   already passed them). The job summary shows each shard against its budget,

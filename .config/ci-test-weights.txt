@@ -23,29 +23,28 @@
 # What a target not listed here is scheduled at.
 @default 10
 
-# What every target costs on top of its run time: building it in the first
-# pass. Since B488 the shard's kernel targets compile into one bundle
-# (scripts/ci-test-shard.sh), so a target is a module of that crate and not
-# a binary of its own: the first passes of 47890022149 spent 48 to 85 s
-# building 89 targets each on shards 1 to 3, against 3.2 s a target before.
-@per_target 0.5
+# What every target costs on top of its run time. Until B219 that was
+# building it in the shard's first pass (B488's bundle: 48 to 85 s for 89
+# targets, 0.5 s a target). Since B219 Build tests compiles every test
+# binary and the shards build nothing, so what is left is starting each
+# target's tests: the first passes of B219's runs 48725841235, 48730882859
+# and 48740628642 spent 5 to 10 s besides their tests on 58 to 87 targets,
+# 0.1 s a target.
+@per_target 0.1
 
 # What each shard does inside its integration passes besides its targets,
 # in the same seconds. The partition balances the passes alone, which is what
-# the shard budgets in .config/ci-budgets.txt count; the unit and doc steps
-# before the passes are not counted here. (Until B488 these lines held those
-# steps, so a shard with a short step got the most pass time, and shard 3,
-# with the doc tests, went over its budget with every test green.) Shard 4
-# has no unit or doc step, so its first pass also builds the kernel library
-# and the test fixture: 205 s of building in 47890022149 against 48 to 85 s
-# on the others.
+# the shard budgets in .config/ci-budgets.txt count. Until B219 shard 4's
+# first pass also built the kernel library and the test fixture (`@shard4
+# 150`), and shard 3, which ran the doc tests, carried 60 s (B384b). Since
+# B219 no shard builds anything or runs a unit or doc step (Build tests,
+# Unit tests and Doc tests are jobs of their own), and every shard measured
+# the same 5 to 10 s of setting up (runs above), which `@per_target` covers,
+# so every shard starts at 0. A shard with no line starts at 0 too.
 @shard1 0
 @shard2 0
-# Shard 3 also runs the doc tests; its passes measured 1202 s against the 1200 s budget
-# in run 47689176235 (B384b) with a planned load equal to the others, so it carries
-# 60 s of fixed cost until the next full remeasure (docs/testing-ci.md, Remeasuring).
-@shard3 60
-@shard4 150
+@shard3 0
+@shard4 0
 
 trovato-doc-convert::convert_test 3.5
 trovato-kernel::access_administration_pages_test 4.7
