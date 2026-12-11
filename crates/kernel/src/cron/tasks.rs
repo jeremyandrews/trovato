@@ -34,9 +34,6 @@ pub struct CronTasks {
     system_log_retention: (i64, i64),
     /// Days an erased account's id stays in the erasure ledger.
     erasure_ledger_retention_days: i64,
-    /// Whether the redirects plugin is enabled, so the clearing pass knows
-    /// whether the `redirect` table exists to check against.
-    redirects_enabled: bool,
     /// How the update check reaches the release endpoint, and whether it may.
     ///
     /// `None` disables the check outright, which is what `UPDATE_CHECK=0` produces
