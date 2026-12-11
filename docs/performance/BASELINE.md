@@ -11,7 +11,7 @@ report also holds every run's own figures.
   merge of TP6 (`[TP6] Benchmark: cold requests, signed in pages and real
   saves (#550)`). No commit tagged TP2, TP3, TP4, TP5, TP7 or TP8 had merged
   when this was measured.
-- **Measured:** 2026-12-09 and 2026-12-10 (UTC). Every timestamp is in each
+- **Measured:** 2026-12-09 to 2026-12-11 (UTC). Every timestamp is in each
   scale point's `run-log.txt`.
 
 ## Host
@@ -37,10 +37,17 @@ report also holds every run's own figures.
   was running. The other guests on `epyc.pozza` did run: `kw2` (Roon), `kw3`
   (Plex, a Trovato site), `kw4` (Minecraft), and guests outside the cluster.
   Their load is recorded as **neighbor load**: the host's busy hardware
-  threads minus `kw1`'s own, from the cluster's Prometheus, logged at the end
-  of every measured part in `run-log.txt`. It was 3 to 6 during the runs kept
-  as the baseline (it includes about 3 of the host's own overhead under
-  load), and reached 20 to 23 while Plex transcoded.
+  threads minus `kw1`'s own, from the cluster's Prometheus. It is logged at
+  the end of every measured part in `run-log.txt` from the 1 million scale
+  point on; for the 10 thousand parts, and the 10 million warm signed in run
+  whose end line was lost, it was read back from Prometheus afterwards
+  (`neighbor-load.txt` in those scale points' directories). Over the kept
+  runs it ranged from 2.3 to 12.1 (it includes about 3 of the host's own
+  overhead under load), so each scale point below states its own range; it
+  reached 20 to 23 while Plex transcoded.
+- `node-placement.txt` lists, from the cluster's metrics, every pod `kw1`
+  ran over the whole measurement (its DaemonSets and the bench pod), and
+  shows no load test pod anywhere and Minecraft only on `kw4`.
 - `system-info.txt` holds the node description, `lscpu`, `free -h`,
   `uname -a`, the toolchain and server versions and the PostgreSQL settings.
 
@@ -99,24 +106,35 @@ scenario's mix (the `anonymous` mix asks for an item three times as often as
 each other page), not a page measured alone.
 
 ## Results
-Result compares the measured p50, p99 and req/s with the target; "missed"
-names which of the three missed. The gather listing row's p99 target is 60
+
+Result compares the measured p50 and p99 with the target; "missed" names
+which missed, and "not measured" names a target this method did not
+measure. No throughput target is judged: the plan's throughput is a page's
+own single node rate, and no run measured a page alone at full rate. The
+req/s shown is that page's share of a Goose scenario's mix, where the other
+pages of the mix (for the editor, the admin content list it browses before
+every save) set the pace, so it is context, not a verdict. The cold item
+page has no rate at all: a cold request runs one at a time after its caches
+are emptied and the server settles, so a rate over a cold run would measure
+the settling, not the page. The gather listing row's p99 target is 60
 ms at 10 thousand and 1 million items and 150 ms at 10 million, as the plan
 sets it.
 
 ### 10 thousand items
 
 Database `trovato_10k`; reports in `benchmarks/results/B5-73280b2c/10k/`.
-Measured 2026-12-09 02:20 to 06:50 UTC, neighbor load about 3 to 5 (the
-reruns about 6 to 7).
+Measured 2026-12-09 02:20 to 06:50 UTC. Neighbor load (`10k/neighbor-load.txt`)
+2.5 to 5.5 for the first runs, the cold reruns and the Goose `anonymous`
+runs; 6.3 and 6.9 for the warm reruns; 9.0 to 9.3 for the Goose `editor`
+runs.
 
-| Scenario | Target p50 ms | Target p99 ms | Target req/s | Measured p50 ms | Measured p99 ms | Measured req/s | Errors | Result | Source |
+| Scenario | Target p50 ms | Target p99 ms | Target req/s | Measured p50 ms | Measured p99 ms | Measured req/s within its scenario mix | Errors | Result | Source |
 |---|---|---|---|---|---|---|---|---|---|
-| Anonymous warm item page | 8 | 25 | 400 | 17.45 | 57.82 | 99.0 | 0 | missed (p50, p99, throughput) | `warm-anonymous.json` item; req/s: Goose `item`, anonymous, 8 users |
-| Anonymous cold item page | 15 | 50 | 150 | 10.76 | 74.39 | not measured | 0 | missed (p99) | `cold-anonymous.json` item; req/s not measurable: a cold request runs alone |
-| Gather listing page (tag page) | 15 | 60 | 150 | 30.15 | 89.45 | 33.0 | 0 | missed (p50, p99, throughput) | `warm-anonymous.json` category; req/s: Goose `tag`, anonymous, 8 users |
-| Authenticated editor page (admin content list) | 20 | 80 | 100 | 51.06 | 227.27 | 37.5 | 0 | missed (p50, p99, throughput) | `warm-admin.json` admin; req/s: Goose `admin_content`, editor, 8 users |
-| Item save (authenticated editor) | 40 | 150 | 50 | 97.00 | 725.00 | 37.5 | 0 | missed (p50, p99, throughput) | Goose `save`, editor, 8 users (form post plus the page it redirects to, to its headers) |
+| Anonymous warm item page | 8 | 25 | 400 | 17.45 | 57.82 | 99.0 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | `warm-anonymous.json` item; req/s: Goose `item`, anonymous, 8 users |
+| Anonymous cold item page | 15 | 50 | 150 | 10.76 | 74.39 | not measured | 0 | missed (p99); not measured: throughput | `cold-anonymous.json` item; a cold request runs alone, one at a time |
+| Gather listing page (tag page) | 15 | 60 | 150 | 30.15 | 89.45 | 33.0 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | `warm-anonymous.json` category; req/s: Goose `tag`, anonymous, 8 users |
+| Authenticated editor page (admin content list) | 20 | 80 | 100 | 51.06 | 227.27 | 37.5 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | `warm-admin.json` admin; req/s: Goose `admin_content`, editor, 8 users |
+| Item save (authenticated editor) | 40 | 150 | 50 | 97.00 | 725.00 | 37.5 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | Goose `save`, editor, 8 users (form post plus the page it redirects to, to its headers) |
 
 | Goose anonymous | users | total req/s | item p50 ms | item p99 ms | failures |
 |---|---|---|---|---|---|
@@ -159,13 +177,13 @@ Measured 2026-12-09 22:32 to 2026-12-10 02:05 UTC, on a server started after
 the item field index was built; neighbor load 3.5 to 7.7 for every part but the
 second and third Goose `editor` runs (10.5 and 8.2).
 
-| Scenario | Target p50 ms | Target p99 ms | Target req/s | Measured p50 ms | Measured p99 ms | Measured req/s | Errors | Result | Source |
+| Scenario | Target p50 ms | Target p99 ms | Target req/s | Measured p50 ms | Measured p99 ms | Measured req/s within its scenario mix | Errors | Result | Source |
 |---|---|---|---|---|---|---|---|---|---|
-| Anonymous warm item page | 8 | 25 | 400 | 16.29 | 77.04 | 36.8 | 0 | missed (p50, p99, throughput) | `warm-anonymous.json` item; req/s: Goose `item`, anonymous, 8 users |
-| Anonymous cold item page | 15 | 50 | 150 | 10.32 | 87.38 | not measured | 0 | missed (p99) | `cold-anonymous.json` item; req/s not measurable: a cold request runs alone |
-| Gather listing page (tag page) | 15 | 60 | 150 | 124.00 | 876.98 | 12.3 | 0 | missed (p50, p99, throughput) | `warm-anonymous.json` category; req/s: Goose `tag`, anonymous, 8 users |
-| Authenticated editor page (admin content list) | 20 | 80 | 100 | 297.23 | 1730.42 | 7.9 | 0 | missed (p50, p99, throughput) | `warm-admin.json` admin; req/s: Goose `admin_content`, editor, 8 users |
-| Item save (authenticated editor) | 40 | 150 | 50 | 268.00 | 1036.00 | 7.8 | 0 | missed (p50, p99, throughput) | Goose `save`, editor, 8 users (form post plus the page it redirects to, to its headers) |
+| Anonymous warm item page | 8 | 25 | 400 | 16.29 | 77.04 | 36.8 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | `warm-anonymous.json` item; req/s: Goose `item`, anonymous, 8 users |
+| Anonymous cold item page | 15 | 50 | 150 | 10.32 | 87.38 | not measured | 0 | missed (p99); not measured: throughput | `cold-anonymous.json` item; a cold request runs alone, one at a time |
+| Gather listing page (tag page) | 15 | 60 | 150 | 124.00 | 876.98 | 12.3 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | `warm-anonymous.json` category; req/s: Goose `tag`, anonymous, 8 users |
+| Authenticated editor page (admin content list) | 20 | 80 | 100 | 297.23 | 1730.42 | 7.9 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | `warm-admin.json` admin; req/s: Goose `admin_content`, editor, 8 users |
+| Item save (authenticated editor) | 40 | 150 | 50 | 268.00 | 1036.00 | 7.8 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | Goose `save`, editor, 8 users (form post plus the page it redirects to, to its headers) |
 
 | Goose anonymous | users | total req/s | item p50 ms | item p99 ms | failures |
 |---|---|---|---|---|---|
@@ -202,19 +220,20 @@ Throughput from 8 to 100 users: +13 percent (within the plan's 20 percent).
 Database `trovato_10m`; reports in `benchmarks/results/B5-73280b2c/10m/`.
 Measured 2026-12-10 13:00 to 2026-12-11 00:38 UTC, on a server started after
 the item field index was built. Neighbor load 2.3 for the warm anonymous
-runs, then 8 to 12 from 19:00 on (the cold runs, search, the reruns and the
+runs, 8.3 over the five and a half hour warm signed in run
+(`10m/neighbor-load.txt`), then 8 to 12 from 19:00 on (the cold runs, search, the reruns and the
 Goose runs): those figures are upper bounds. The admin content list's
 timing comes with 1,365 failed requests and cannot be trusted until they are
 explained (below). Search has no JSON report: `scripts/bench.sh` writes none
 when a run has no successful request.
 
-| Scenario | Target p50 ms | Target p99 ms | Target req/s | Measured p50 ms | Measured p99 ms | Measured req/s | Errors | Result | Source |
+| Scenario | Target p50 ms | Target p99 ms | Target req/s | Measured p50 ms | Measured p99 ms | Measured req/s within its scenario mix | Errors | Result | Source |
 |---|---|---|---|---|---|---|---|---|---|
-| Anonymous warm item page | 8 | 25 | 400 | 20.51 | 38.63 | 8.2 | 0 | missed (p50, p99, throughput) | `warm-anonymous.json` item; req/s: Goose `item`, anonymous, 8 users |
-| Anonymous cold item page | 15 | 50 | 150 | 34.57 | 120.49 | not measured | 0 | missed (p50, p99) | `cold-anonymous.json` item; req/s not measurable: a cold request runs alone |
-| Gather listing page (tag page) | 15 | 150 | 150 | 427.19 | 1336.04 | 2.8 | 0 | missed (p50, p99, throughput) | `warm-anonymous.json` category; req/s: Goose `tag`, anonymous, 8 users |
-| Authenticated editor page (admin content list) | 20 | 80 | 100 | 17522.46 | 44925.65 | 0.3 | 1365 | missed (p50, p99, throughput); errors: timing not trusted until explained | `warm-admin.json` admin; req/s: Goose `admin_content`, editor, 8 users, `--timeout 300` (the default runs could not start) |
-| Item save (authenticated editor) | 40 | 150 | 50 | 342.00 | 964.00 | 0.3 | 0 | missed (p50, p99, throughput) | Goose `save`, editor, 8 users, `--timeout 300` (the default runs could not start) (form post plus the page it redirects to, to its headers) |
+| Anonymous warm item page | 8 | 25 | 400 | 20.51 | 38.63 | 8.2 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | `warm-anonymous.json` item; req/s: Goose `item`, anonymous, 8 users |
+| Anonymous cold item page | 15 | 50 | 150 | 34.57 | 120.49 | not measured | 0 | missed (p50, p99); not measured: throughput | `cold-anonymous.json` item; a cold request runs alone, one at a time |
+| Gather listing page (tag page) | 15 | 150 | 150 | 427.19 | 1336.04 | 2.8 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | `warm-anonymous.json` category; req/s: Goose `tag`, anonymous, 8 users |
+| Authenticated editor page (admin content list) | 20 | 80 | 100 | 17522.46 | 44925.65 | 0.3 | 1365 | missed (p50, p99); not measured: throughput alone (req/s is the mix share); errors: timing not trusted until explained | `warm-admin.json` admin; req/s: Goose `admin_content`, editor, 8 users, `--timeout 300` (the default runs could not start) |
+| Item save (authenticated editor) | 40 | 150 | 50 | 342.00 | 964.00 | 0.3 | 0 | missed (p50, p99); not measured: throughput alone (req/s is the mix share) | Goose `save`, editor, 8 users, `--timeout 300` (the default runs could not start) (form post plus the page it redirects to, to its headers) |
 
 | Goose anonymous | users | total req/s | item p50 ms | item p99 ms | failures |
 |---|---|---|---|---|---|
@@ -242,7 +261,7 @@ Throughput from 8 to 100 users: +10 percent (within the plan's 20 percent).
 | feed | 10m rerun requests 4000, warm, 4000 requests, 3 run(s) | 209.27 | 461.15 | 0 | `warm-anonymous-rerun-4000.json` |
 | front | 10m rerun requests 4000, warm, 4000 requests, 3 run(s) | 183.62 | 428.14 | 0 | `warm-anonymous-rerun-4000.json` |
 | item | 10m rerun requests 4000, warm, 4000 requests, 3 run(s) | 70.61 | 210.35 | 0 | `warm-anonymous-rerun-4000.json` |
-| search | warm, `--requests 50` | 57,424.51 (one success) | 57,424.51 | 149 of 150 | `search.stdout.txt` |
+| search | warm, `--requests 50` | not measurable | not measurable | 149 of 150 | `search.stdout.txt`: runs 1 and 2 had no successful request; run 3 had one, 57,424.51 ms |
 
 ## What broke or stood out under load
 
@@ -269,8 +288,9 @@ Each of these is reported, not fixed: this baseline changes no kernel code.
 - **Search (BL-165).** 32.24 ms median at 10 thousand, 5,157.97 ms at 1
   million. At 10 million 149 of the 150 timed requests failed, after about 10
   s each (`500`, one `403`), and the one that succeeded took 57,424.51 ms
-  (`10m/search.stdout.txt`; `scripts/bench.sh` wrote no JSON, since no run
-  had a successful request). The server log has `search failed
+  (`10m/search.stdout.txt`; `scripts/bench.sh` wrote no JSON, since runs 1
+  and 2 had no successful request, so the scale point has no median or p99
+  for search). The server log has `search failed
   error=failed to find the rows plugins decide` (64 times) and `failed to
   count search results` (6 times) with the pool at 10 of 10 connections.
 - **Tag page `500`s at 10 million and 100 users.** Goose `anonymous`, 100
@@ -304,9 +324,18 @@ Each of these is reported, not fixed: this baseline changes no kernel code.
 The rule for a run whose p99 is more than twice its median: rerun that page
 once with twice the requests, keep both, labelled. Almost every page tripped
 it, at every scale point; the reruns are in the "every other page" tables
-with their label, and each has its own JSON. Pages with a median over 1 s at
-10 million (the admin content list) were not rerun: they miss their targets
-many times over and a rerun at that speed would take most of a day.
+with their label, and each has its own JSON. Two departures from the rule,
+both leaving runs that qualified without a rerun:
+
+- Pages with a median over 1 s at 10 million (the admin content list, whose
+  first warm signed in run had a 16,777 ms median and a 42,379 ms p99) were
+  not rerun: they miss their targets many times over and a rerun at that
+  speed would take most of a day.
+- Search was left out of the rerun step at every scale point. At 10
+  thousand items its runs qualified (p99 81.70, 115.45 and 112.15 ms against
+  medians of 32.24, 31.02 and 34.93 ms) and were not rerun; at 1 million no
+  run qualified; at 10 million it had no figures to rerun. `scripts/measure.sh`
+  now includes search in the rerun step.
 
 Neighbor load moved the numbers. At 10 thousand items the first warm run
 (02:20, neighbor load about 3 to 5) gave the item page 17.45 ms; the rerun at
@@ -341,6 +370,13 @@ machine, including the Mac Studio runs in `benchmarks/results/TP6/`.
   also has `performance_test.log`; `10m/` has the field index build's log.
 - `1m-during-field-index-build/`: the first 1 million attempt, stopped,
   evidence for the field index finding.
+- `10k/neighbor-load.txt`, `10m/neighbor-load.txt`: neighbor load for the
+  parts whose `run-log.txt` end line lacks it, read back from Prometheus.
+- `node-placement.txt`: every pod `kw1` ran during the measurement.
 - `scripts/`: the scripts that ran the measurement (`measure.sh`, `gen.sh`,
-  `perftest.sh`), checked the node (`quiet.sh`, `neighbor.sh`) and built
-  these tables from the reports (`tables.py`, `summarize.py`).
+  `perftest.sh`), checked the node (`quiet.sh`, `neighbor.sh`, through the
+  `k` and `wb` wrappers) and built these tables from the reports
+  (`tables.py`, `summarize.py`), with their tests (`test_scripts.sh`,
+  `test_tables.py`). After the run they were made to stop on a failure
+  they used to log and carry on past: the scripts as run are at commit
+  `8eb043e2`, and `scripts/README.md` lists what changed.

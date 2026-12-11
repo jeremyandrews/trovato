@@ -2,7 +2,7 @@
 """B5: summarize one scale point's reports into Markdown tables.
 
 Usage: summarize.py <results dir for one scale point>
-Reads scripts/bench.sh JSON reports and Goose JSON reports; prints tables.
+Reads scripts/bench.sh JSON reports and Goose Markdown reports; prints tables.
 """
 import glob
 import re
@@ -24,42 +24,6 @@ def bench(path):
             "errors": sum(r["errors"] for r in v["runs"]),
             "runs": [(r["median_ms"], r["p99_ms"], r["errors"]) for r in v["runs"]],
         }
-    return out
-
-
-def pct(hist, q):
-    """Percentile q (0..1) from Goose's times_us histogram, in ms."""
-    items = sorted((int(k), c) for k, c in hist.items())
-    total = sum(c for _, c in items)
-    want = q * total
-    seen = 0
-    for us, c in items:
-        seen += c
-        if seen >= want:
-            return us / 1000.0
-    return items[-1][0] / 1000.0
-
-
-def goose(path):
-    d = json.load(open(path))
-    dur = d["raw_metrics"]["duration"]
-    out = {}
-    agg = 0
-    for key, r in d["raw_metrics"]["requests"].items():
-        name = r["path"]
-        hist = r["raw_data"]["times_us"]
-        n = r["success_count"] + r["fail_count"]
-        agg += n
-        out[name] = {
-            "count": n,
-            "fails": r["fail_count"],
-            "codes": r["status_code_counts"],
-            "rps": n / dur,
-            "p50": pct(hist, 0.50),
-            "p99": pct(hist, 0.99),
-        }
-    out["_all"] = {"rps": agg / dur, "count": agg, "duration": dur,
-                   "fails": sum(v["fails"] for k, v in out.items() if k != "_all")}
     return out
 
 

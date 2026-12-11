@@ -85,8 +85,8 @@ concede "fast at any scale" before the first fix ships.
   EPYC host that document targets, and the two are not comparable to each
   other, which is why one fixed host is the rule from here on.
 - **Recorded baseline.** `docs/performance/BASELINE.md` holds the first
-  numbers taken this way: every Targets row at all three scale points, for
-  one pinned commit on one named host, with every report under
+  numbers taken this way: every Targets row's latency at all three scale
+  points, for one pinned commit on one named host, with every report under
   `benchmarks/results/B5-73280b2c/`. A fix's before and after are measured
   on that host and compared with it.
 - **Warmup, run length, what is recorded.** `bench`'s defaults (200 warmup

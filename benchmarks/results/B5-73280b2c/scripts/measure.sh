@@ -1,12 +1,13 @@
 #!/bin/bash
 # B5: measure one scale point inside the workbench.
 # Usage: measure.sh <scale> <db> <step>...
-# Steps: start warm-anonymous warm-admin cold-anonymous cold-admin search
+# Steps: start smoke warm-anonymous warm-admin cold-anonymous cold-admin search
 #        rerun goose-anonymous goose-editor stop wait:<pid>
 # Writes under /work/trovato/benchmarks/results/B5-73280b2c/<scale>/.
 set -u
+WORK=${WORK:-/work}
 scale=$1 db=$2; shift 2
-cd /work/trovato
+cd "$WORK/trovato" || exit 1
 export DATABASE_URL=postgres://trovato:bench@127.0.0.1:5432/$db
 export REDIS_URL=redis://127.0.0.1:6379
 export TROVATO_ADMIN_PASSWORD=bench-password-1
@@ -34,8 +35,19 @@ start_server() {
   for i in $(seq 1 600); do curl -sf http://127.0.0.1:3000/health/live >/dev/null && break; sleep 1; done
   curl -sf http://127.0.0.1:3000/health/live >/dev/null || { log "server did not start"; exit 1; }
   log "server started pid $(cat /work/serve.pid) against $db"
+  smoke
+}
+
+# Every page answers before anything is timed; the feed and the tag page must
+# answer 200, or the run stops here.
+smoke() {
+  local p code
   for p in / /blog/feed.xml /blog/tag/topic-1 "/search?q=river"; do
-    log "smoke $p -> $(curl -s -o /dev/null -w '%{http_code}' --max-time 120 "http://127.0.0.1:3000$p")"
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 "http://127.0.0.1:3000$p")
+    log "smoke $p -> $code"
+    case "$p" in /blog/feed.xml|/blog/tag/topic-1)
+      [ "$code" = 200 ] || { log "smoke failed: $p answered $code; not measuring"; exit 1; } ;;
+    esac
   done
 }
 
@@ -87,7 +99,7 @@ print(" ".join(sorted(p for p,v in d["pages"].items() if any(r["p99_ms"]>2*r["me
 
 rerun() {
   local req pages
-  for pair in "warm-anonymous:2000" "warm-admin:2000" "cold-anonymous:200" "cold-admin:200"; do
+  for pair in "warm-anonymous:2000" "warm-admin:2000" "cold-anonymous:200" "cold-admin:200" "search:50"; do
     local name=${pair%%:*} base=${pair##*:}
     [ -f "$out/$name.json" ] || continue
     pages=$(noisy_pages "$out/$name.json")
@@ -116,6 +128,7 @@ for step in "$@"; do
   case "$step" in
     wait:*) pid=${step#wait:}; while alive "$pid"; do sleep 5; done; log "waited for pid $pid" ;;
     start) redis_reset; start_server ;;
+    smoke) smoke ;;
     warm-anonymous) part warm-anonymous scripts/bench.sh --pages "front item feed category" --runs 3 --requests 2000 --label "$scale" --out "$out/warm-anonymous.json" ;;
     warm-admin) part warm-admin scripts/bench.sh --pages admin --login gen_admin:bench-password-1 --runs 3 --requests 2000 --label "$scale" --out "$out/warm-admin.json" ;;
     cold-anonymous) part cold-anonymous scripts/bench.sh --cold --pages "item front category" --runs 3 --label "$scale" --out "$out/cold-anonymous.json" ;;
