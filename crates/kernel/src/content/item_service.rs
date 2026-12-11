@@ -1407,9 +1407,7 @@ impl ItemService {
             language: Some(source.language.clone()),
             log: Some(format!("Cloned from {source_id}")),
         };
-        let new_item = self
-            .create_moderated(input, None, None, user)
-            .await?;
+        let new_item = self.create_moderated(input, None, None, user).await?;
 
         if with_translations
             && let Err(e) = self
