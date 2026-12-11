@@ -9660,7 +9660,7 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
         let (db, key, remove) = (app.db.clone(), row.key.clone(), row.remove);
         defer_cleanup(move || async move {
             for sql in remove {
-                let _ = sqlx::query(sql).bind(&key).execute(&db).await;
+                let _ = sqlx::query(*sql).bind(&key).execute(&db).await;
             }
         });
     }
@@ -9849,7 +9849,7 @@ fn a_blog_import_skips_what_only_the_network_holds() {
         let cases = [
             (
                 format!("role.{role}.yml"),
-                json!({"id": role, "name": format!("bg43a role {m}"), "created": 1_767_225_600}),
+                json!({"id": role, "name": format!("bg43a role {m}"), "created": "2026-01-01T00:00:00Z"}),
                 "SELECT count(*) FROM roles WHERE id::text = $1",
                 role.to_string(),
             ),
