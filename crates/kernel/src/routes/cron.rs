@@ -20,7 +20,7 @@ use super::helpers::require_permission;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/cron/{key}", post(run_cron))
-        .route("/cron/status", get(cron_status))
+        .route("/cron/status", get(cron_status).post(run_cron_status_key))
 }
 
 /// Cron run response.
@@ -49,23 +49,51 @@ where
     tokio::spawn(fut).await
 }
 
+/// Whether `provided` is the configured cron key, compared in constant time so
+/// the answer does not leak how much of a guess was right. Both sides are
+/// hashed first, so the compared operands have the same length whatever the
+/// configured key's length is.
+fn key_matches(expected: &str, provided: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    let a = Sha256::digest(expected.as_bytes());
+    let b = Sha256::digest(provided.as_bytes());
+    a.as_slice().ct_eq(b.as_slice()).into()
+}
+
+/// `POST /cron/status`: the static status route shadows `/cron/{key}` for the
+/// literal key `status`, so a POST there is handled as that key.
+async fn run_cron_status_key(State(state): State<AppState>) -> Response {
+    run_cron(State(state), Path("status".to_string())).await
+}
+
 /// Run cron tasks (protected by secret key).
 async fn run_cron(State(state): State<AppState>, Path(key): Path<String>) -> Response {
     // Validate cron key. Resolved once at startup rather than read from the
-    // environment on every request to this endpoint.
-    let expected_key = &state.runtime().cron_key;
-    if &key != expected_key {
-        info!(provided_key = %key, "invalid cron key");
-        return (
+    // environment on every request to this endpoint. A site with no key has
+    // HTTP cron switched off: every key is refused, so a stranger cannot
+    // trigger cron on a site that never chose a secret.
+    let refuse = |message: &str| {
+        (
             StatusCode::FORBIDDEN,
             Json(CronResponse {
                 status: "error".to_string(),
                 tasks: None,
                 duration_ms: None,
-                message: Some("Invalid cron key".to_string()),
+                message: Some(message.to_string()),
             }),
         )
-            .into_response();
+            .into_response()
+    };
+    let Some(expected_key) = state.runtime().cron_key.as_deref() else {
+        info!("cron request refused: HTTP cron is disabled, CRON_KEY is not set");
+        return refuse("HTTP cron is disabled on this site: set CRON_KEY");
+    };
+    if !key_matches(expected_key, &key) {
+        // Never the key itself: a near miss of the real secret does not belong
+        // in a log.
+        info!("cron request refused: invalid cron key");
+        return refuse("Invalid cron key");
     }
 
     // Run cron on its own task rather than inline.

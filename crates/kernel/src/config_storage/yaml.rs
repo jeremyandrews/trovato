@@ -2231,6 +2231,24 @@ async fn known_permissions(pool: &PgPool) -> std::result::Result<HashSet<String>
             .into_iter()
             .map(|p| p.name),
     );
+    // `clone {type} content` for every registered content type (B306).
+    let types = crate::models::ItemType::list(pool)
+        .await
+        .map_err(|e| format!("failed to read the content types: {e:#}"))?;
+    known.extend(
+        types
+            .iter()
+            .map(|t| format!("clone {} content", t.type_name)),
+    );
+    // `vote <kind>` and `view <kind> results` for every stored vote kind.
+    let kinds = crate::votes::kinds::list(pool)
+        .await
+        .map_err(|e| format!("failed to read the vote kinds: {e:#}"))?;
+    known.extend(
+        kinds
+            .iter()
+            .flat_map(|k| [k.vote_permission(), k.results_permission()]),
+    );
     Ok(known)
 }
 
@@ -2577,6 +2595,16 @@ async fn validate_role_permissions(
     }
     // And for a `moderation.workflows` variable this same import carries.
     extend_with_incoming_moderation_permissions(&mut known, parsed);
+
+    // And `clone {type} content` for every content type the same import
+    // creates, so a role may be granted it in the import that adds the type.
+    if let Some(types) = parsed.get(entity_types::ITEM_TYPE) {
+        for pe in types {
+            if let ConfigEntity::ItemType(item_type) = &pe.entity {
+                known.insert(format!("clone {} content", item_type.type_name));
+            }
+        }
+    }
 
     for pe in roles {
         let Some(permissions) = pe.role_permissions.as_ref() else {

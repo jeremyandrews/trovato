@@ -47,7 +47,7 @@ use crate::state::AppState;
 /// or alias source on an account route in the first place; this skip is the
 /// second half of that fix, for any row written before the refusal existed
 /// or by direct SQL.
-fn skips_redirects(path: &str) -> bool {
+pub(crate) fn skips_redirects(path: &str) -> bool {
     path.starts_with("/admin")
         || path.starts_with("/api")
         || path.starts_with("/static")
@@ -287,6 +287,23 @@ mod tests {
         assert!(!skips_redirects("/_themes"));
         assert!(!skips_redirects("/_themes/old-post"));
         assert!(!skips_redirects("/_theme-archive"));
+    }
+
+    #[test]
+    fn system_paths_are_skipped() {
+        for path in [
+            "/admin/content",
+            "/api/v1/items",
+            "/static/css/app.css",
+            "/files/x.png",
+            "/file/x.png",
+            "/install",
+            "/oauth/authorize",
+            "/",
+        ] {
+            assert!(skips_redirects(path), "{path}");
+        }
+        assert!(!skips_redirects("/some/broken/link"));
     }
 
     #[test]

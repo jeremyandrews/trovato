@@ -1935,6 +1935,40 @@ impl CronService {
             _ => {}
         }
 
+        // Keep the 404 log to its caps (`/admin/reports/page-not-found`).
+        match bounded(
+            "cleanup_not_found_log",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_not_found_log(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "pruned the 404 log");
+                tasks_run.push(format!("cleanup_not_found_log: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to prune the 404 log"),
+            _ => {}
+        }
+
+        // Remove 404 log entries a redirect, alias or item now answers for.
+        match bounded(
+            "clear_resolved_not_found_log",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.clear_resolved_not_found_log(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "cleared resolved 404 log entries");
+                tasks_run.push(format!("clear_resolved_not_found_log: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to clear resolved 404 log entries"),
+            _ => {}
+        }
+
         // Prune the kernel-internal security audit stream (one bounded policy)
         match bounded(
             "cleanup_security_audit_log",
