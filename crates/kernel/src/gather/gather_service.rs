@@ -3227,6 +3227,9 @@ impl GatherService {
     /// must place no constraint. See [`Self::resolve_exposed_filters`].
     fn exposed_filter_is_unanswered(filter: &QueryFilter) -> bool {
         filter.exposed
+            // A filter naming an unregistered provider is never dropped as
+            // match-all: it must reach `resolve_ranked_filters` and fail there.
+            && !ranked::provider_name(filter).is_some_and(|name| !ranked::is_registered(name))
             && !matches!(
                 filter.operator,
                 FilterOperator::IsNull | FilterOperator::IsNotNull

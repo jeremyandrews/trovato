@@ -162,8 +162,8 @@ fn editor_refuses_an_unknown_ranked_provider() {
             "save refused: {text}"
         );
         assert!(
-            text.contains("trovato_no_such_provider"),
-            "names it: {text}"
+            text.contains("trovato_no_such_provider") && text.contains("enable the plugin"),
+            "names the plugin to enable: {text}"
         );
         assert!(stored.is_none(), "nothing stored");
     });
@@ -213,5 +213,34 @@ fn semantic_similarity_is_the_trovato_semantic_provider() {
         }))
         .unwrap();
         assert!(trovato_kernel::gather::GatherService::ranked_provider_errors(&named).is_empty());
+    });
+}
+
+/// An exposed filter on an unregistered provider that the reader left
+/// unanswered is not dropped as match-all: it still fails for an
+/// administrator and lists nothing for anyone else.
+#[test]
+fn an_unanswered_exposed_filter_on_an_unknown_provider_still_fails() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_conference_items().await;
+        let definition: QueryDefinition = serde_json::from_value(json!({
+            "base_table": "item",
+            "item_type": "conference",
+            "stage_aware": true,
+            "filters": [{
+                "field": "id",
+                "operator": {"ranked": "trovato_no_such_provider"},
+                "value": null,
+                "exposed": true
+            }]
+        }))
+        .expect("the definition parses");
+
+        assert!(run(app, &definition, &admin_ctx()).await.is_err());
+        let anonymous = run(app, &definition, &QueryContext::default())
+            .await
+            .expect("no error for a visitor");
+        assert_eq!(anonymous, 0, "never the unfiltered list");
     });
 }
