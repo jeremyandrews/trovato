@@ -249,7 +249,7 @@ made (depth 0), so the depth check has no special case to get wrong.
 | `stage.transition` | `tap_item_update` (enriched) | `item_id, stage_before, stage_after` | workflow stages |
 | `moderation.transition` | `tap_item_update` (enriched, new call site) | `item_id, revision_id, moderation_from, moderation_to` | moderation |
 | `import.completed` | new call site in `config_storage/yaml.rs` | `entity_counts: {type: count}, item_ids: [uuid]` | imports |
-| `assistant.tool_call` | `tap_assistant_tool` | `tool_name, scope` | AI/assistant |
+| `assistant.tool_call` | the tool invoker, on channel `assistant` | `tool_name, scope` | AI/assistant |
 
 **Events with no single item** (`cron.tick` above all) still need to hand an
 action an item to act on, for cases like "publish whatever is due." The fix

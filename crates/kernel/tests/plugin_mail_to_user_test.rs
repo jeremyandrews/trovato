@@ -140,18 +140,9 @@ async fn mail_user(
 
 /// Call the fixture's mail route with `query` as built by the caller.
 async fn mail_user_query(app: &TestApp, query: &str) -> (serde_json::Value, String) {
-    let path = format!("/test-members/mail-user?{query}");
-    let response = app
-        .request(
-            Request::get(path)
-                .header("x-forwarded-for", common::test_ip_for(BUCKET))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let text = text_body(response).await;
-    let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let (status, json) = common::call_tool_as_member(app, "test_members_mail_user", query).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let text = json.to_string();
     deliver_queued(app).await;
     (json, text)
 }

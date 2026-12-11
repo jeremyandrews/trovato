@@ -51,17 +51,14 @@ pub fn router() -> Router<AppState> {
 }
 
 /// The risk a person is told: a destructive proposal is high, anything else
-/// that writes is normal. An Assistant proposal carries the plugin's own word.
-fn risk_of(proposal: &Proposal) -> &str {
-    proposal
-        .details
-        .get("risk")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(if proposal.is_destructive() {
-            "high"
-        } else {
-            "normal"
-        })
+/// that writes is normal. It comes from the recorded effect alone; a plugin's
+/// own words never set it.
+fn risk_of(proposal: &Proposal) -> &'static str {
+    if proposal.is_destructive() {
+        "high"
+    } else {
+        "normal"
+    }
 }
 
 async fn list_proposals(
@@ -82,13 +79,14 @@ async fn list_proposals(
             .find(|a| **a == wanted)
             .map(|a| (*a).to_string())
     };
-    // The registry's tools, and the Assistant plugin tools the viewer's
-    // proposals name, which the registry does not hold.
+    // The registry's tools, the plugins' tools, and any tool the viewer's
+    // proposals name that is no longer registered.
     let mut tool_names: Vec<String> = crate::tools::registry()
         .names()
         .into_iter()
         .map(str::to_string)
         .collect();
+    tool_names.extend(state.plugin_tools().declared_names());
     match proposals::tool_names(state.db(), &viewer).await {
         Ok(named) => tool_names.extend(named),
         Err(e) => tracing::warn!(error = %e, "failed to list the proposals' tools"),

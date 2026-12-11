@@ -37,7 +37,9 @@
             <tr>
                 {% if plugin.name is matching("^[a-z0-9_-]+$") %}{% set key = plugin.name %}{% else %}{% set key = "pos." ~ loop.index %}{% endif %}
                 <th scope="row" id="plugin-{{ plugin.name }}"><code id="row-{{ key }}">{{ plugin.name }}</code>{% if plugin.raw_sql %} <span class="badge badge--raw-sql" data-raw-sql="{{ plugin.name }}" title="{{ t(s='Holds raw_sql: runs SQL the kernel does not compile') }}">{{ t(s="raw SQL") }}</span>{% endif %}</th>
-                <td>{{ plugin.description }}</td>
+                <td>{{ plugin.description }}{% if plugin.tools | length > 0 %}
+                    <div class="plugin-tools" data-plugin-tools="{{ plugin.name }}">{{ t(s="Tools:") }} {% for tool in plugin.tools %}<code>{{ tool }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</div>
+                {% endif %}</td>
                 <td>{{ plugin.version }}</td>
                 <td>{{ plugin.dependencies }}</td>
                 <td>
@@ -62,6 +64,29 @@
         </tbody>
     </table>
 </div>
+{% if dropped | length > 0 %}
+<div class="table-scroll" role="region" aria-labelledby="dropped-caption" tabindex="0">
+    <table class="table" id="plugin-dropped">
+        <caption id="dropped-caption">{{ t(s="Declarations dropped at startup") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Plugin") }}</th>
+                <th scope="col">{{ t(s="Declaration") }}</th>
+                <th scope="col">{{ t(s="Reason") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for drop in dropped %}
+            <tr>
+                <th scope="row"><code>{{ drop.plugin }}</code></th>
+                <td><code>{{ drop.declaration }}</code></td>
+                <td>{{ drop.reason }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endif %}
 {{ toggle_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 {% else %}
 <div class="empty-state"><p>{{ t(s="No plugins found.") }}</p></div>

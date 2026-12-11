@@ -8990,7 +8990,7 @@ async fn plugins_on(app: &TestApp, host: &str) -> (bool, bool) {
 fn contributions_here(app: &TestApp) -> (bool, bool, bool) {
     let registry = app.state.tap_dispatcher().registry();
     (
-        registry.has_tap("tap_api"),
+        registry.has_tap("tap_page"),
         registry.has_tap("tap_form_alter"),
         app.state.is_plugin_enabled(ROUTES_PLUGIN),
     )

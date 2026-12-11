@@ -2,7 +2,7 @@
 //! Book-style page trees, driven through the **real** `trovato_book` wasm.
 //!
 //! Nothing here mocks the dispatcher. The plugin is installed, its migration runs,
-//! and its `tap_api` and `tap_item_view` are reached through the real router, so what
+//! and its `tap_page` and `tap_item_view` are reached through the real router, so what
 //! is under test is the plugin against a live host: the `db` capability writing a
 //! plugin-owned table, the reading order over rows that actually exist, and the
 //! decoration that lands on an item page.

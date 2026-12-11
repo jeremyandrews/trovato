@@ -18,14 +18,12 @@ mod common;
 
 use std::sync::OnceLock;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use common::TestApp;
 use trovato_sdk::host_errors;
 use uuid::Uuid;
 
 const PLUGIN: &str = "test_members";
-const BUCKET: &str = "user_directory_test";
 
 static CAPABLE: OnceLock<TestApp> = OnceLock::new();
 static WITHOUT_CAPABILITY: OnceLock<TestApp> = OnceLock::new();
@@ -86,76 +84,40 @@ fn without_capability() -> &'static TestApp {
     })
 }
 
-/// GET `/test-members/users?ids=...` and return the JSON answer.
+/// Call the load tool with `ids` and return the JSON answer.
 async fn load(app: &TestApp, ids: &[String]) -> serde_json::Value {
-    let response = app
-        .request(
-            Request::get(format!("/test-members/users?ids={}", ids.join(",")))
-                .header("x-forwarded-for", common::test_ip_for(BUCKET))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 4_000_000)
-        .await
-        .unwrap();
-    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        panic!(
-            "the fixture answers JSON: {}",
-            String::from_utf8_lossy(&bytes)
-        )
-    })
+    let (status, json) = common::call_tool_as_member(
+        app,
+        "test_members_load_users",
+        &format!("ids={}", ids.join(",")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    json
 }
 
-/// GET `/test-members/find-by-name?name=...` and return the JSON answer.
+/// Call the find-by-name tool and return the JSON answer.
 async fn find_by_name(app: &TestApp, name: &str) -> serde_json::Value {
-    let response = app
-        .request(
-            Request::get(format!(
-                "/test-members/find-by-name?name={}",
-                urlencoding::encode(name)
-            ))
-            .header("x-forwarded-for", common::test_ip_for(BUCKET))
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 4_000_000)
-        .await
-        .unwrap();
-    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        panic!(
-            "the fixture answers JSON: {}",
-            String::from_utf8_lossy(&bytes)
-        )
-    })
+    let (status, json) = common::call_tool_as_member(
+        app,
+        "test_members_find_by_name",
+        &format!("name={}", urlencoding::encode(name)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    json
 }
 
-/// GET `/test-members/find-by-name-prefix?prefix=...` and return the JSON answer.
+/// Call the find-by-name-prefix tool and return the JSON answer.
 async fn find_by_name_prefix(app: &TestApp, prefix: &str) -> serde_json::Value {
-    let response = app
-        .request(
-            Request::get(format!(
-                "/test-members/find-by-name-prefix?prefix={}",
-                urlencoding::encode(prefix)
-            ))
-            .header("x-forwarded-for", common::test_ip_for(BUCKET))
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 4_000_000)
-        .await
-        .unwrap();
-    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        panic!(
-            "the fixture answers JSON: {}",
-            String::from_utf8_lossy(&bytes)
-        )
-    })
+    let (status, json) = common::call_tool_as_member(
+        app,
+        "test_members_find_by_name_prefix",
+        &format!("prefix={}", urlencoding::encode(prefix)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    json
 }
 
 /// An active user and a blocked one; returns their ids and names.

@@ -76,7 +76,7 @@ interface strings and the content translations. This page used to say that
 `trovato_locale` handles the first at `/admin/config/locale` by importing `.po`
 files. It does not, in either half. The plugin is 47 lines: it implements `tap_menu`
 and `tap_perm` only, declares no host interfaces, and registers its two menu entries
-with a `callback` and no `tap_api` behind it, so both paths are a startup warning and
+with a `callback` and no `tap_page` behind it, so both paths are a startup warning and
 a 404. And `LocaleService::import_translations`
 (`crates/kernel/src/services/locale.rs:74`) has no caller anywhere in the tree: no
 route, no CLI command, no config entity, so no `.po` file can be imported by any
@@ -224,7 +224,7 @@ which carries the reasoning.
 
 `tap_theme` and `tap_preprocess_item` are in the WIT and nothing dispatches them.
 Each needs a decision first, and neither is what a plugin-served page uses to reach
-the theme — that is the `theme` field on the `tap_api` response, added at 0.101 and
+the theme — that is the `theme` field on the `tap_page` response, added at 0.101 and
 used by `plugins/trovato_contact`.
 
 `tap_theme` is `() -> string` and nothing consumes what it would return. A tap that

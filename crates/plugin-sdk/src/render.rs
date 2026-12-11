@@ -193,7 +193,7 @@ pub fn link(href: &str, text: &str) -> ElementBuilder {
 /// Escape text for an HTML text node or a double-quoted or single-quoted
 /// attribute value.
 ///
-/// The kernel does not sanitize HTML a plugin writes itself (a `tap_api` body,
+/// The kernel does not sanitize HTML a plugin writes itself (a `tap_page` body,
 /// a view tap's string), so anything in it that a visitor or an editor typed has
 /// to pass through this first. `&`, `<`, `>`, `"` and `'` are replaced; nothing
 /// else is touched.

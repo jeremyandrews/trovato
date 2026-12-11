@@ -163,36 +163,42 @@ async fn csrf(app: &TestApp, cookies: &str) -> String {
     );
 }
 
-/// Create a club and its vocabulary through the fixture's API, as a user
+/// A signed in creator: the browser session for the pages, and a token for the
+/// fixture's tools. Reads as its session cookies where a `&str` is wanted.
+struct Creator {
+    cookies: String,
+    token: String,
+}
+
+impl std::ops::Deref for Creator {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.cookies
+    }
+}
+
+/// Create a club and its vocabulary through the fixture's tool, as a user
 /// holding `create test clubs`. The plugin answers with what the host gave.
 async fn create_club(
     app: &TestApp,
-    cookies: &str,
+    creator: &Creator,
     slug: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    let token = csrf(app, cookies).await;
-    let response = app
-        .request_with_cookies(
-            Request::post(format!("/tov/clubs/{slug}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("X-CSRF-Token", token)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-            cookies,
-        )
-        .await;
-    let status = response.status();
-    let text = body_of(response).await;
-    (
-        status,
-        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+    let mut input = body;
+    input["slug"] = serde_json::json!(slug);
+    common::call_tool(
+        app,
+        &creator.token,
+        "test_owned_vocabulary_create_club",
+        input,
     )
+    .await
 }
 
 /// A club with one vocabulary, made through the plugin; its slug, id and
 /// vocabulary id.
-async fn club(app: &TestApp, creator: &str) -> (String, String, String) {
+async fn club(app: &TestApp, creator: &Creator) -> (String, String, String) {
     let slug = unique("rowers").replace('_', "-");
     let id = unique("club");
     let vocabulary = unique("boats");
@@ -227,10 +233,11 @@ async fn disable_plugin(app: &TestApp) {
 }
 
 /// A creator: a user holding `create test clubs`.
-async fn creator(app: &TestApp) -> String {
+async fn creator(app: &TestApp) -> Creator {
     let (cookies, id) = user(app, "ov_creator").await;
     grant(app, id, PERM_CREATE).await;
-    cookies
+    let token = common::tool_token(app, id).await;
+    Creator { cookies, token }
 }
 
 /// The migration adds the owner columns as NULL: the vocabularies a site
@@ -307,10 +314,13 @@ fn a_plugin_creates_and_lists_owned_vocabularies() {
             serde_json::json!({"id": club_id, "vocabulary": vocabulary, "label": "Again"}),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            refused["error_code"],
-            trovato_sdk::host_errors::ERR_VOCABULARY_EXISTS
+        assert_ne!(status, StatusCode::OK, "{refused}");
+        assert!(
+            refused.to_string().contains(&format!(
+                "code {}",
+                trovato_sdk::host_errors::ERR_VOCABULARY_EXISTS
+            )),
+            "{refused}"
         );
 
         // An owner type the plugin did not declare.
@@ -323,28 +333,41 @@ fn a_plugin_creates_and_lists_owned_vocabularies() {
             }),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            refused["error_code"],
-            trovato_sdk::host_errors::ERR_VOCABULARY_OWNER_UNDECLARED
+        assert_ne!(status, StatusCode::OK, "{refused}");
+        assert!(
+            refused.to_string().contains(&format!(
+                "code {}",
+                trovato_sdk::host_errors::ERR_VOCABULARY_OWNER_UNDECLARED
+            )),
+            "{refused}"
         );
 
         // A bad id.
-        let (_, refused) = create_club(
+        let (status, refused) = create_club(
             app,
             &creator,
             &slug,
             serde_json::json!({"id": club_id, "vocabulary": "Not A Name", "label": "X"}),
         )
         .await;
-        assert_eq!(
-            refused["error_code"],
-            trovato_sdk::host_errors::ERR_VOCABULARY_INVALID
+        assert_ne!(status, StatusCode::OK, "{refused}");
+        assert!(
+            refused.to_string().contains(&format!(
+                "code {}",
+                trovato_sdk::host_errors::ERR_VOCABULARY_INVALID
+            )),
+            "{refused}"
         );
 
-        let (status, listed) = get(app, &creator, &format!("/tov/clubs/{slug}/vocabularies")).await;
+        let (status, listed) = common::call_tool(
+            app,
+            &creator.token,
+            "test_owned_vocabulary_list_vocabularies",
+            serde_json::json!({"slug": slug}),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{listed}");
-        let listed: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+        let listed: Vec<serde_json::Value> = serde_json::from_value(listed).unwrap();
         let ids: Vec<&str> = listed.iter().filter_map(|v| v["id"].as_str()).collect();
         assert_eq!(ids, vec![vocabulary.as_str()]);
         disable_plugin(app).await;

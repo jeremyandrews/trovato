@@ -10,7 +10,7 @@ implements = [
     "tap_perm",
     "tap_menu",
     "tap_admin_nav",
-    "tap_api",
+    "tap_page",
     "tap_item_insert",
     "tap_item_update",
     "tap_item_delete",

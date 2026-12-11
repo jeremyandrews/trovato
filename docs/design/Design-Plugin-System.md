@@ -188,7 +188,7 @@ The contract names some taps the kernel never calls. A manifest may list them an
 
 | Tap | State |
 |-----|-------|
-| `tap_theme`, `tap_preprocess_item` | Not dispatched, for reasons recorded in [KNOWN-ISSUES.md](../../KNOWN-ISSUES.md). [ROADMAP.md](../../ROADMAP.md) mentions them in the section on the contact form and the plugin surfaces it needed. A plugin page reaches the theme through the `theme` field of its `tap_api` response instead. |
+| `tap_theme`, `tap_preprocess_item` | Not dispatched, for reasons recorded in [KNOWN-ISSUES.md](../../KNOWN-ISSUES.md). [ROADMAP.md](../../ROADMAP.md) mentions them in the section on the contact form and the plugin surfaces it needed. A plugin page reaches the theme through the `theme` field of its `tap_page` response instead. |
 | `tap_item_view_alter`, `tap_categories_term_insert`, `tap_categories_term_update`, `tap_categories_term_delete`, `tap_user_export` | Declared in the WIT and not dispatched. ROADMAP.md has no entry for them. |
 | `tap_enable`, `tap_disable`, `tap_uninstall` | Declared and not dispatched. ROADMAP.md has no entry for them. |
 | `tap_ai_request`, `tap_chat_actions` | Declared and not dispatched. The three `tap_assistant_*` taps replace `tap_chat_actions`. |
