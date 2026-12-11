@@ -188,9 +188,11 @@ The blog's plugins come first because a config directory does not enable
 them: its `plugin_status` files are skipped under `--blog`, each with a
 warning. So are its roles, languages, stages, lenses, search field
 configurations and vote kinds, which are the network's, and any variable
-that is not one of a blog's own settings. A file whose id another blog or
-the network already holds stops the import with nothing written; loading
-one directory into two blogs as two copies is not built yet.
+that is not one of a blog's own settings, and any row the network holds
+exactly as the file says (a built in text format, say), which the blog
+inherits already. Any other file whose id another blog or the network
+holds stops the import with nothing written; loading one directory into
+two blogs as two copies is not built yet.
 
 `trovato config export ./out --blog myblog` writes that blog's own
 configuration only, and importing it into the same blog again reports every

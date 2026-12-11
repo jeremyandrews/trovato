@@ -9486,7 +9486,9 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
 
 // ---- BG43a: a config directory loaded into one blog ----
 
-use trovato_kernel::config_storage::{DirectConfigStorage, yaml as config_yaml};
+use trovato_kernel::config_storage::{
+    ConfigEntity, ConfigStorage, DirectConfigStorage, yaml as config_yaml,
+};
 
 /// Every per blog table a config import writes, and one row per stored row
 /// of `tenant`: what "this blog is byte for byte as it was" is checked by.
@@ -9841,6 +9843,7 @@ fn a_blog_import_skips_what_only_the_network_holds() {
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43a-skip", admin).await;
         let m = short_suffix();
+        let bad_role = Uuid::now_v7();
         let (role, plugin, variable) = (
             Uuid::now_v7(),
             format!("bg43a_plugin_{m}"),
@@ -9863,6 +9866,13 @@ fn a_blog_import_skips_what_only_the_network_holds() {
                 json!({"id": role, "name": format!("bg43a role {m}"), "created": "2026-01-01T00:00:00Z"}),
                 "SELECT count(*) FROM roles WHERE id::text = $1",
                 role.to_string(),
+            ),
+            // Not even a role: skipped unread, never failing the set.
+            (
+                format!("role.{bad_role}.yml"),
+                json!({"nonsense": true}),
+                "SELECT count(*) FROM roles WHERE id::text = $1",
+                bad_role.to_string(),
             ),
             (
                 format!("plugin_status.{plugin}.yml"),
@@ -10020,16 +10030,198 @@ fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
     });
 }
 
-/// `--blog` naming no blog is refused before anything is read or written.
+/// `trovato config --blog` naming no blog, or the network's own site, is
+/// refused naming it: the command resolves it before anything is written.
 #[test]
 fn a_blog_machine_name_that_names_no_blog_is_refused() {
     run_test(async {
         let app = host_app();
-        let name = format!("bg43a-none-{}", short_suffix());
-        let err = tenant_scope::of_blog(&app.db, &name)
+        let network: String = sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id = $1")
+            .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+            .fetch_one(&app.db)
             .await
-            .expect_err("an unknown blog");
-        assert!(format!("{err:#}").contains(&name), "{err:#}");
+            .expect("the network's machine name");
+        for name in [format!("bg43a-none-{}", short_suffix()), network] {
+            let err = trovato_kernel::config_storage::blog::scope(&app.db, &name)
+                .await
+                .expect_err("not a blog");
+            assert!(format!("{err:#}").contains(&name), "{err:#}");
+        }
+    });
+}
+
+/// Under a blog's scope the config storage never updates a row another blog
+/// or the network holds, even when no import checked first (two imports at
+/// once): a tile and a gather of B's, a network gather, and a plugin row
+/// whose file is named for a new id but whose body names B's row.
+#[test]
+fn a_blog_write_never_updates_a_row_held_elsewhere() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        enable_redirects(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43a-wa", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43a-wb", admin).await;
+        let rows_b = site_config(app);
+        import_into(app, tenant_b, config_dir(&rows_b).path(), false)
+            .await
+            .expect("import into B");
+        let redirect_b = tenant_scope::scope(
+            scope_of(tenant_b),
+            Redirect::create(
+                &app.db,
+                &format!("/bg43a-old-{}", short_suffix()),
+                "/bg43a-new",
+                301,
+                "en",
+            ),
+        )
+        .await
+        .expect("B's redirect");
+        let network_gather = bg4l_name("bg43a_write");
+        delete_gather_later(app, &network_gather);
+        let shared = listing_gather(
+            &network_gather,
+            None,
+            &format!("/bg43a-{}/feed", short_suffix()),
+        );
+        app.state
+            .gather()
+            .register_query(shared.clone())
+            .await
+            .expect("a network gather");
+        let content = |prefix: &str| {
+            rows_b
+                .iter()
+                .find(|r| r.file.starts_with(prefix))
+                .expect("B's row")
+                .content
+                .clone()
+        };
+        let mut b_gather = content("gather_query.");
+        b_gather["label"] = json!("taken");
+        let mut b_tile = content("tile.");
+        b_tile["label"] = json!("taken");
+        let entities = [
+            ConfigEntity::Tile(serde_json::from_value(b_tile).expect("tile")),
+            ConfigEntity::GatherQuery(serde_json::from_value(b_gather).expect("gather")),
+            ConfigEntity::GatherQuery(Box::new(trovato_kernel::gather::GatherQuery {
+                label: "taken".to_string(),
+                ..shared.clone()
+            })),
+        ];
+
+        let a_before = blog_checksums(app, tenant_a).await;
+        let b_before = blog_checksums(app, tenant_b).await;
+        let storage = config_storage(app);
+        let mut failures = Vec::new();
+        for entity in &entities {
+            let saved = tenant_scope::scope(scope_of(tenant_a), storage.save(entity)).await;
+            if saved.is_ok() {
+                failures.push(format!(
+                    "{} {} was written",
+                    entity.entity_type(),
+                    entity.id()
+                ));
+            }
+        }
+
+        // A redirect file named for a new id, whose body is B's row.
+        let plugins_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let plugin_storage = config_storage(app).with_plugins(
+            trovato_kernel::config_storage::PluginConfigSet::discover(&[plugins_dir]).await,
+        );
+        let dir = tempfile::tempdir().expect("config dir");
+        let file = format!("redirect.{}.yml", Uuid::now_v7());
+        std::fs::write(
+            dir.path().join(&file),
+            json!({"id": redirect_b.id, "source": "/bg43a-hijacked", "destination": "/x",
+                   "status_code": 301, "language": "en", "created": 1_767_225_600})
+            .to_string(),
+        )
+        .expect("redirect file");
+        let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant_a).await)
+            .await
+            .expect("A's scope");
+        let imported = tenant_scope::scope(
+            scope,
+            config_yaml::import_config(&plugin_storage, &app.db, dir.path(), false),
+        )
+        .await;
+        if !imported.as_ref().is_err_and(|e| {
+            format!("{e:#}").contains(&format!("{file}: redirect '{}' is stored", redirect_b.id))
+        }) {
+            failures.push(format!("{file}: not refused: {imported:?}"));
+        }
+        let stored: (Uuid, String) =
+            sqlx::query_as("SELECT tenant_id, source FROM redirect WHERE id = $1")
+                .bind(redirect_b.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("B's redirect row");
+        if stored != (tenant_b, redirect_b.source.clone()) {
+            failures.push(format!("B's redirect became {stored:?}"));
+        }
+
+        if blog_checksums(app, tenant_a).await != a_before {
+            failures.push("blog A changed".to_string());
+        }
+        if blog_checksums(app, tenant_b).await != b_before {
+            failures.push("blog B changed".to_string());
+        }
+        let label: String =
+            sqlx::query_scalar("SELECT label FROM gather_query WHERE query_id = $1")
+                .bind(&network_gather)
+                .fetch_one(&app.db)
+                .await
+                .expect("the network gather");
+        if label != shared.label {
+            failures.push(format!("the network gather was changed: {label}"));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// Two files of one name on a blog export to two paths and import back
+/// unchanged.
+#[test]
+fn a_blogs_files_of_one_name_reimport_unchanged() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43a-files", admin).await;
+        for _ in 0..2 {
+            let file = file_on(app, tenant_a, admin, "bg43a-same.txt").await;
+            sqlx::query("UPDATE file_managed SET status = 1 WHERE id = $1")
+                .bind(file.id)
+                .execute(&app.db)
+                .await
+                .expect("make the file permanent");
+        }
+        let storage = config_storage(app).with_files(app.state.files().clone());
+        let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant_a).await)
+            .await
+            .expect("A's scope");
+        let out = tempfile::tempdir().expect("export dir");
+        tenant_scope::scope(
+            scope,
+            config_yaml::export_config(&storage, &app.db, out.path(), false),
+        )
+        .await
+        .expect("export A");
+        let again = tenant_scope::scope(
+            scope,
+            config_yaml::import_config(&storage, &app.db, out.path(), false),
+        )
+        .await
+        .expect("re-import into A");
+        assert!(
+            again.total() == 0 && again.unchanged == 2,
+            "re-import changed something: {again:?}"
+        );
     });
 }
 

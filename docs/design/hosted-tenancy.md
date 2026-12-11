@@ -1598,9 +1598,15 @@ The class is decided once, in `config_storage::blog`. Under `--blog`:
 - The cache bump and the search index rebuild after an import stay whole:
   the cache generations and the static index are network wide.
 
-`--blog` naming the network's own site runs as the command without the
-flag. Plugin migrations a network enabled plugin has pending are still run
-by an import, as without the flag (and as a server's boot runs them).
+`--blog` naming the network's own site, or no blog, is refused before
+anything is written, schema preparation included. An import into a blog
+runs no plugin migrations (a server's boot runs them for the network),
+resolves no `env:` value, and knows a plugin row by the key in its body,
+the one it is written under, whatever the file is named. The storage's own
+upserts of items, tiles, menu links and gathers update nothing another
+blog or the network holds under `--blog`, which holds against two imports
+running at once, not only the import's own check. A network only file is
+skipped unread, so a malformed one stops nothing.
 
 **Left for later (BG43b).** Loading one config directory into two blogs as
 two copies, with ids remapped; until then the second import is refused on

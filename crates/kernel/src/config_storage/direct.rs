@@ -774,7 +774,10 @@ impl DirectConfigStorage {
         let display_json =
             serde_json::to_value(&query.display).context("failed to serialize display")?;
 
-        sqlx::query(
+        // Under `--blog`, a row another blog or the network holds is never
+        // updated here or below (the import checks first; this holds against
+        // a concurrent import too). Outside a blog each upsert is as it was.
+        let saved = sqlx::query(
             r#"
             INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -785,6 +788,7 @@ impl DirectConfigStorage {
                 display = EXCLUDED.display,
                 plugin = EXCLUDED.plugin,
                 changed = EXCLUDED.changed
+            WHERE NOT $10 OR gather_query.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id
             "#,
         )
         .bind(&query.query_id)
@@ -797,11 +801,11 @@ impl DirectConfigStorage {
         .bind(now)
         // A blog's own gather under `--blog`; shared (`NULL`) otherwise.
         .bind(crate::tenant_scope::blog_host_tenant())
+        .bind(crate::tenant_scope::blog_host_tenant().is_some())
         .execute(&self.pool)
         .await
         .context("failed to save gather query")?;
-
-        Ok(())
+        held_elsewhere(saved, "gather query", &query.query_id)
     }
 
     async fn delete_gather_query(&self, id: &str) -> Result<bool> {
@@ -1220,7 +1224,7 @@ impl DirectConfigStorage {
                 .fetch_optional(&mut *tx)
                 .await
                 .context("failed to read the stored item")?;
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
                               promote, sticky, stage_id, language, item_group_id, comment_mode,
@@ -1236,6 +1240,7 @@ impl DirectConfigStorage {
                 created = COALESCE($14, item.created),
                 changed = EXCLUDED.changed,
                 comment_mode = COALESCE($15, item.comment_mode)
+            WHERE NOT $17 OR item.tenant_id = EXCLUDED.tenant_id
             "#,
         )
         .bind(item.id)
@@ -1257,9 +1262,11 @@ impl DirectConfigStorage {
                 .as_stored(),
         )
         .bind(crate::tenant_scope::write_tenant())
+        .bind(crate::tenant_scope::blog_host_tenant().is_some())
         .execute(&mut *tx)
         .await
         .context("failed to save item")?;
+        held_elsewhere(saved, "item", &item.id.to_string())?;
 
         crate::content::file_refs::sync_item_file_references_for(
             &mut tx,
@@ -1615,7 +1622,7 @@ impl DirectConfigStorage {
         // `stage_id` is bound rather than left to the column default: a tile
         // config file must declare one to parse, and a default would silently
         // put every imported tile on Live regardless of what it declared.
-        sqlx::query(
+        let saved = sqlx::query(
             "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
              weight, status, plugin, stage_id, created, changed, tenant_id) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
@@ -1623,7 +1630,8 @@ impl DirectConfigStorage {
              label = EXCLUDED.label, region = EXCLUDED.region, config = EXCLUDED.config, \
              visibility = EXCLUDED.visibility, weight = EXCLUDED.weight, \
              status = EXCLUDED.status, plugin = EXCLUDED.plugin, \
-             stage_id = EXCLUDED.stage_id, changed = EXCLUDED.changed",
+             stage_id = EXCLUDED.stage_id, changed = EXCLUDED.changed \
+             WHERE NOT $15 OR tile.tenant_id = EXCLUDED.tenant_id",
         )
         .bind(tile.id)
         .bind(&tile.machine_name)
@@ -1639,10 +1647,11 @@ impl DirectConfigStorage {
         .bind(tile.created)
         .bind(tile.changed)
         .bind(crate::tenant_scope::write_tenant())
+        .bind(crate::tenant_scope::blog_host_tenant().is_some())
         .execute(&self.pool)
         .await
         .context("failed to save tile")?;
-        Ok(())
+        held_elsewhere(saved, "tile", &tile.id.to_string())
     }
 
     async fn delete_tile(&self, id: &str) -> Result<bool> {
@@ -1687,7 +1696,7 @@ impl DirectConfigStorage {
         // `parent_id` is a foreign key onto this same table, so the caller has
         // to save ancestors first; `config_storage::yaml` orders the menu-link
         // group for exactly that reason.
-        sqlx::query(
+        let saved = sqlx::query(
             "INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, hidden, \
              plugin, stage_id, created, changed, tenant_id) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
@@ -1696,7 +1705,8 @@ impl DirectConfigStorage {
              title = EXCLUDED.title, parent_id = EXCLUDED.parent_id, \
              weight = EXCLUDED.weight, hidden = EXCLUDED.hidden, \
              plugin = EXCLUDED.plugin, stage_id = EXCLUDED.stage_id, \
-             changed = EXCLUDED.changed",
+             changed = EXCLUDED.changed \
+             WHERE NOT $13 OR menu_link.tenant_id = EXCLUDED.tenant_id",
         )
         .bind(link.id)
         .bind(&link.menu_name)
@@ -1710,10 +1720,11 @@ impl DirectConfigStorage {
         .bind(link.created)
         .bind(link.changed)
         .bind(crate::tenant_scope::write_tenant())
+        .bind(crate::tenant_scope::blog_host_tenant().is_some())
         .execute(&self.pool)
         .await
         .context("failed to save menu link")?;
-        Ok(())
+        held_elsewhere(saved, "menu link", &link.id.to_string())
     }
 
     async fn delete_menu_link(&self, id: &str) -> Result<bool> {
@@ -1937,6 +1948,15 @@ impl ConfigStorage for DirectConfigStorage {
                 files.upload_ceiling()
             })
     }
+}
+
+/// An upsert that wrote nothing: its id is held by another blog or the
+/// network, which a write under `--blog` never updates.
+fn held_elsewhere(saved: sqlx::postgres::PgQueryResult, what: &str, id: &str) -> Result<()> {
+    if saved.rows_affected() == 0 {
+        anyhow::bail!("{what} '{id}' is stored on another blog or the network");
+    }
+    Ok(())
 }
 
 /// Row type for variable queries.

@@ -554,9 +554,10 @@ blog (its own item types, gathers, text formats, categories, tags, aliases,
 menu links, tiles, files, items, translations, its own settings, and the
 rows of a plugin config table that has `tenant_id`), and an export writes
 that blog's own rows only, never another blog's, nor a network item type,
-format or gather the blog merely inherits. A name no blog has is refused
-before anything is read or written; the network's own site's name
-(`default`) runs as the command without the flag.
+format or gather the blog merely inherits. A name no blog has, and the
+network's own site's (`default`, whose config the commands without the
+flag handle), are refused before anything is written. An import into a
+blog runs no plugin migrations and resolves no `env:` value.
 
 - A file the blog cannot hold is skipped, with one warning naming it and
   why, and counted as `skipped` in the summary: a `plugin_status` file (a

@@ -38,6 +38,19 @@ pub fn network_only(entity_type: &str) -> Option<&'static str> {
     }
 }
 
+/// The scope `trovato config import|export --blog <machine_name>` runs in:
+/// the blog's own. A name no blog has, and the network's own site (whose
+/// config the commands without `--blog` handle), are refused naming it.
+pub async fn scope(pool: &PgPool, machine_name: &str) -> Result<crate::tenant_scope::Scope> {
+    let scope = crate::tenant_scope::of_blog(pool, machine_name).await?;
+    if scope.network_host {
+        anyhow::bail!(
+            "'{machine_name}' is the network's own site, not a blog: run the command without --blog"
+        );
+    }
+    Ok(scope)
+}
+
 /// Why a variable is not a blog's to hold, `None` for one it may: the keys a
 /// blog's own settings hold ([`crate::models::SiteConfig::blog_role_may_write`]).
 pub fn variable_not_per_blog(key: &str) -> Option<&'static str> {
@@ -182,4 +195,24 @@ pub async fn tile_names_held_elsewhere(
     .await
     .context("failed to read which blogs hold these tile machine names")?;
     Ok(held.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every kernel config type has a blog policy: the network's alone, a
+    /// per blog type whose stored rows name their blog, or a variable, keyed
+    /// by blog. A type added without one fails here.
+    #[test]
+    fn every_config_type_has_a_blog_policy() {
+        for entity_type in super::super::yaml::ENTITY_TYPE_ORDER {
+            assert!(
+                network_only(entity_type).is_some()
+                    || holders_sql(entity_type).is_some()
+                    || *entity_type == entity_types::VARIABLE,
+                "{entity_type} has no blog policy in config_storage::blog"
+            );
+        }
+    }
 }
