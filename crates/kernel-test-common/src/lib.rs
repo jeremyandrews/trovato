@@ -21,6 +21,7 @@ pub mod import_fixture;
 pub mod perf;
 pub mod plugin_copy;
 pub mod search_index;
+pub mod semantic;
 pub mod smtp_sink;
 
 use axum::Router;

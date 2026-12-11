@@ -78,7 +78,9 @@ fn result_ids(items: &[serde_json::Value]) -> Vec<String> {
 #[test]
 fn semantic_filter_without_provider_returns_empty_not_all() {
     run_test(async {
-        let app = shared_app().await;
+        // The filter needs the plugin to reach the provider, which is what this
+        // degradation is: the plugin is there and no embedding provider is.
+        let app = common::semantic::app();
         app.ensure_conference_items().await;
 
         // Conferences exist, so a *widened* (dropped) filter would return > 0,
@@ -268,7 +270,7 @@ fn item_create_and_update_run_index_best_effort() {
 
 /// Read path — store→gather composition, gated on pgvector. Seeds an embedding
 /// directly via the store (bypassing the provider-dependent embed call), then
-/// proves a `similarity_search` result feeds an `id IN (...)` gather that
+/// proves the `trovato_semantic` plugin ranked ids feed an `id IN (...)` gather that
 /// returns the item. Skips with a message when pgvector is unavailable.
 #[test]
 fn embedding_search_feeds_gather_when_pgvector_available() {
@@ -296,16 +298,9 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
             .await
             .expect("store embedding");
 
-        let hits = store
-            .similarity_search(&embedding, model, 100)
-            .await
-            .expect("similarity search");
-        assert!(
-            hits.iter().any(|h| h.item_id == target),
-            "stored embedding should be found"
-        );
-
-        let ids: Vec<Uuid> = hits.into_iter().map(|h| h.item_id).collect();
+        // The ranking is the `trovato_semantic` plugin's, asked as the kernel asks.
+        let ids = common::semantic::candidates(&app.db, &embedding, model, 100, false).await;
+        assert!(ids.contains(&target), "stored embedding should be found");
         let definition = QueryDefinition {
             base_table: "item".to_string(),
             item_type: Some("conference".to_string()),
@@ -352,7 +347,7 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
 /// gather sort **overrides** that relevance order. Gated on pgvector.
 ///
 /// The query-embedding HTTP call still needs a live provider, so the ranked
-/// order is derived from a real `similarity_search` over directly-seeded
+/// order is derived from the plugin's real similarity search over directly-seeded
 /// embeddings; the gather is then driven with that ranked id set plus the
 /// `relevance_order` the semantic pre-pass would have recorded. This proves
 /// the `ORDER BY array_position(...)` composes through the full gather pipeline
@@ -420,15 +415,11 @@ fn semantic_relevance_order_default_and_sort_override() {
         }
 
         // The ranked order the semantic pre-pass would produce.
-        let hits = store
-            .similarity_search(&q, model, 100)
-            .await
-            .expect("similarity search");
-        let ranked: Vec<Uuid> = hits.into_iter().map(|h| h.item_id).collect();
+        let ranked = common::semantic::candidates(&app.db, &q, model, 100, false).await;
         assert_eq!(
             ranked,
             vec![zeta, mike, alpha],
-            "similarity_search should rank closest-first"
+            "the plugin should rank closest-first"
         );
 
         // Unsorted gather: relevance order drives the result order.

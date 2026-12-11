@@ -1437,6 +1437,10 @@ impl AppState {
         // check_access + field-access seam over its result page.
         gather.set_item_service(items.clone());
 
+        // The ranked candidate provider plugins (`trovato_semantic`) are called
+        // through the same dispatcher and services every tap is.
+        gather.set_ranked_plugins(tap_dispatcher.clone(), tap_services.clone());
+
         // Late-bind the lightweight-record registry into gather (P11g / D-54), so
         // a gather naming a `record_type` resolves it to its table + field map.
         gather.set_record_types(record_types.clone());
