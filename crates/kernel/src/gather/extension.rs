@@ -28,15 +28,6 @@ pub struct FilterContext {
     pub stage_id: Uuid,
 }
 
-/// Context passed to relationship handlers during SQL generation.
-#[derive(Debug, Clone)]
-pub struct RelationshipContext {
-    /// Base table name.
-    pub base_table: String,
-    /// Current stage UUID.
-    pub stage_id: Uuid,
-}
-
 /// Context passed to sort handlers during SQL generation.
 #[derive(Debug, Clone)]
 pub struct SortContext {
@@ -75,26 +66,6 @@ pub trait FilterHandler: Send + Sync {
         let _ = (config, pool);
         Box::pin(async move { Ok(filter) })
     }
-}
-
-/// Join specification returned by relationship handlers.
-#[derive(Debug, Clone)]
-pub struct JoinSpec {
-    /// Target table to join.
-    pub target_table: String,
-    /// Alias for the joined table.
-    pub alias: String,
-    /// Join type (inner, left, right).
-    pub join_type: super::types::JoinType,
-    /// ON condition expression.
-    pub on_condition: SimpleExpr,
-}
-
-/// Handler for custom relationship/join types.
-pub trait RelationshipHandler: Send + Sync {
-    /// Build a join specification.
-    fn build_join(&self, config: &serde_json::Value, ctx: &RelationshipContext)
-    -> Result<JoinSpec>;
 }
 
 /// Handler for custom sort operators.
@@ -172,16 +143,15 @@ pub struct SortExtension {
 struct FilterRegistration {
     handler_name: String,
     config: serde_json::Value,
-}
-
-struct RelationshipRegistration {
-    handler_name: String,
-    config: serde_json::Value,
+    /// The plugin that declared it; `None` for a kernel built-in.
+    plugin: Option<String>,
 }
 
 struct SortRegistration {
     handler_name: String,
     config: serde_json::Value,
+    /// The plugin that declared it; `None` for a kernel built-in.
+    plugin: Option<String>,
 }
 
 /// Validate an extension name: must be non-empty, alphanumeric/underscore/hyphen,
@@ -201,15 +171,11 @@ fn is_valid_extension_name(name: &str) -> bool {
 pub struct GatherExtensionRegistry {
     /// Built-in filter handler implementations, keyed by handler name.
     filter_handlers: HashMap<String, Box<dyn FilterHandler>>,
-    /// Built-in relationship handler implementations.
-    relationship_handlers: HashMap<String, Box<dyn RelationshipHandler>>,
     /// Built-in sort handler implementations.
     sort_handlers: HashMap<String, Box<dyn SortHandler>>,
 
     /// Registered filter extensions: extension name → registration.
     filter_extensions: HashMap<String, FilterRegistration>,
-    /// Registered relationship extensions.
-    relationship_extensions: HashMap<String, RelationshipRegistration>,
     /// Registered sort extensions.
     sort_extensions: HashMap<String, SortRegistration>,
 }
@@ -225,10 +191,8 @@ impl GatherExtensionRegistry {
     pub fn new() -> Self {
         let mut registry = Self {
             filter_handlers: HashMap::new(),
-            relationship_handlers: HashMap::new(),
             sort_handlers: HashMap::new(),
             filter_extensions: HashMap::new(),
-            relationship_extensions: HashMap::new(),
             sort_extensions: HashMap::new(),
         };
 
@@ -251,6 +215,7 @@ impl GatherExtensionRegistry {
             FilterRegistration {
                 handler_name: "jsonb_array_contains".to_string(),
                 config: serde_json::Value::Null,
+                plugin: None,
             },
         );
 
@@ -260,15 +225,6 @@ impl GatherExtensionRegistry {
     /// Register a built-in filter handler by name.
     pub fn register_filter_handler(&mut self, name: &str, handler: Box<dyn FilterHandler>) {
         self.filter_handlers.insert(name.to_string(), handler);
-    }
-
-    /// Register a built-in relationship handler by name.
-    pub fn register_relationship_handler(
-        &mut self,
-        name: &str,
-        handler: Box<dyn RelationshipHandler>,
-    ) {
-        self.relationship_handlers.insert(name.to_string(), handler);
     }
 
     /// Register a built-in sort handler by name.
@@ -312,6 +268,7 @@ impl GatherExtensionRegistry {
                     FilterRegistration {
                         handler_name: filter.handler,
                         config: filter.config,
+                        plugin: Some(plugin_name.clone()),
                     },
                 );
             }
@@ -324,26 +281,12 @@ impl GatherExtensionRegistry {
                     ));
                     continue;
                 }
-                if !self.relationship_handlers.contains_key(&rel.handler) {
-                    warnings.push(format!(
-                        "plugin '{}': relationship '{}' references unknown handler '{}'",
-                        plugin_name, rel.name, rel.handler
-                    ));
-                    continue;
-                }
-                if self.relationship_extensions.contains_key(&rel.name) {
-                    warnings.push(format!(
-                        "plugin '{}': relationship '{}' overwrites existing extension",
-                        plugin_name, rel.name
-                    ));
-                }
-                self.relationship_extensions.insert(
-                    rel.name,
-                    RelationshipRegistration {
-                        handler_name: rel.handler,
-                        config: rel.config,
-                    },
-                );
+                // No relationship handler exists to build a join: the extension
+                // point was never consulted, so a declaration is only reported.
+                warnings.push(format!(
+                    "plugin '{}': relationship '{}' references unknown handler '{}'",
+                    plugin_name, rel.name, rel.handler
+                ));
             }
 
             for sort in decl.sorts {
@@ -372,6 +315,7 @@ impl GatherExtensionRegistry {
                     SortRegistration {
                         handler_name: sort.handler,
                         config: sort.config,
+                        plugin: Some(plugin_name.clone()),
                     },
                 );
             }
@@ -381,38 +325,52 @@ impl GatherExtensionRegistry {
     }
 
     /// Look up a filter extension, returning the handler and its config.
+    ///
+    /// An extension a plugin declared is found only where the plugin runs:
+    /// on a blog that does not run it (hosted tenancy part 10) it is absent,
+    /// whichever gather names it, and a gather that does matches nothing.
     pub fn get_filter(&self, name: &str) -> Option<(&dyn FilterHandler, &serde_json::Value)> {
-        let reg = self.filter_extensions.get(name)?;
+        let reg = self
+            .filter_extensions
+            .get(name)
+            .filter(|reg| declared_here(reg.plugin.as_deref()))?;
         let handler = self.filter_handlers.get(&reg.handler_name)?;
         Some((handler.as_ref(), &reg.config))
     }
 
-    /// Look up a relationship extension.
-    pub fn get_relationship(
-        &self,
-        name: &str,
-    ) -> Option<(&dyn RelationshipHandler, &serde_json::Value)> {
-        let reg = self.relationship_extensions.get(name)?;
-        let handler = self.relationship_handlers.get(&reg.handler_name)?;
-        Some((handler.as_ref(), &reg.config))
-    }
-
-    /// Look up a sort extension.
+    /// Look up a sort extension, where its plugin runs (see
+    /// [`Self::get_filter`]).
     pub fn get_sort(&self, name: &str) -> Option<(&dyn SortHandler, &serde_json::Value)> {
-        let reg = self.sort_extensions.get(name)?;
+        let reg = self
+            .sort_extensions
+            .get(name)
+            .filter(|reg| declared_here(reg.plugin.as_deref()))?;
         let handler = self.sort_handlers.get(&reg.handler_name)?;
         Some((handler.as_ref(), &reg.config))
     }
 
-    /// Check if a filter extension is registered.
+    /// Check if a filter extension is registered, where its plugin runs.
     pub fn has_filter(&self, name: &str) -> bool {
-        self.filter_extensions.contains_key(name)
+        self.filter_extensions
+            .get(name)
+            .is_some_and(|reg| declared_here(reg.plugin.as_deref()))
     }
 
-    /// List all registered filter extension names.
+    /// List the registered filter extension names, of the plugins that run
+    /// in the current scope.
     pub fn filter_names(&self) -> Vec<&str> {
-        self.filter_extensions.keys().map(|s| s.as_str()).collect()
+        self.filter_extensions
+            .iter()
+            .filter(|(_, reg)| declared_here(reg.plugin.as_deref()))
+            .map(|(name, _)| name.as_str())
+            .collect()
     }
+}
+
+/// Whether an extension declared by `plugin` (`None`: the kernel's) is
+/// available in the current scope.
+fn declared_here(plugin: Option<&str>) -> bool {
+    plugin.is_none_or(crate::plugin::blog_plugins::active_here)
 }
 
 #[cfg(test)]
@@ -487,6 +445,64 @@ mod tests {
         let warnings = registry.apply_declarations(vec![("test_plugin".to_string(), decl)]);
         assert!(warnings.is_empty());
         assert!(registry.has_filter("category_tag"));
+    }
+
+    /// A filter a plugin declared is absent on a blog that does not run the
+    /// plugin (hosted tenancy part 10), whichever gather names it; on the
+    /// blog that runs it, and outside a blog, it is there. The kernel's own
+    /// built-in stays everywhere.
+    #[tokio::test]
+    async fn a_plugins_filter_is_absent_on_a_blog_that_does_not_run_it() {
+        use crate::plugin::blog_plugins::{self, BlogPolicy};
+        let mut registry = GatherExtensionRegistry::new();
+        let decl = GatherExtensionDeclaration {
+            filters: vec![FilterExtension {
+                name: "bg4m_unit_tag".to_string(),
+                handler: "hierarchical_in".to_string(),
+                config: serde_json::json!({}),
+            }],
+            relationships: vec![],
+            sorts: vec![],
+        };
+        let warnings = registry.apply_declarations(vec![("bg4m_unit_filter".to_string(), decl)]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        blog_plugins::set_for_tests(
+            &[("bg4m_unit_filter", BlogPolicy::BlogChoice)],
+            &[(a, "bg4m_unit_filter")],
+        );
+        let registry = std::sync::Arc::new(registry);
+        let on = |blog: uuid::Uuid| {
+            let registry = registry.clone();
+            crate::tenant_scope::scope(
+                crate::tenant_scope::Scope {
+                    tenant: blog,
+                    network_host: false,
+                },
+                async move {
+                    (
+                        registry.get_filter("bg4m_unit_tag").is_some(),
+                        registry.has_filter("bg4m_unit_tag"),
+                        registry.filter_names().contains(&"bg4m_unit_tag"),
+                        registry.get_filter("jsonb_array_contains").is_some(),
+                    )
+                },
+            )
+        };
+        assert_eq!(
+            on(a).await,
+            (true, true, true, true),
+            "the blog that runs it"
+        );
+        assert_eq!(
+            on(b).await,
+            (false, false, false, true),
+            "a blog that does not"
+        );
+        assert!(
+            registry.get_filter("bg4m_unit_tag").is_some(),
+            "outside a blog"
+        );
     }
 
     #[test]

@@ -37,7 +37,10 @@ members = [
     "plugins/trovato_page_builder",
     "plugins/trovato_captcha",
     "plugins/trovato_mail_postmark",
+    "plugins/trovato_message_twilio",
+    "plugins/test_message_send",
     "plugins/trovato_geo_nominatim",
+    "plugins/trovato_doc_ingest",
     "plugins/test_geo_caller",
     "plugins/test_doc_convert",
     "plugins/test_geo_provider",
@@ -203,7 +206,7 @@ serde_json = "1"
 serde_yml = "=0.0.12"
 toml = "0.8"
 moka = { version = "0.12", features = ["future", "sync"] }
-redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "cluster-async"] }
+redis = { version = "0.27", features = ["connection-manager", "tokio-comp", "tokio-rustls-comp", "cluster-async"] }
 dashmap = "6"
 tera = "1"
 tracing = "0.1"
@@ -226,6 +229,8 @@ regex = "1"
 # statement for relations and function calls rather than re-matching its text.
 sqlparser = { version = "0.63", features = ["visitor"] }
 sha2 = "0.10"
+# Unicode NFC for unique field keys (BG11p4); the version already in Cargo.lock.
+unicode-normalization = "0.1"
 hostname = "0.4"
 async-trait = "0.1"
 urlencoding = "2"
@@ -261,6 +266,13 @@ lettre = { version = "0.11", default-features = false, features = ["tokio1-rustl
 # Word and line diffs for the revision compare page. Default features (`std`,
 # `text`) pull in no other crate.
 similar = "3.2"
+# TOTP (RFC 6238) for second-factor enrolment (B350). Default features off;
+# `otpauth` builds the `otpauth://` URL the QR code encodes, `gen_secret`
+# generates the random secret.
+totp-rs = { version = "6", default-features = false, features = ["otpauth", "gen_secret"] }
+# QR code rendering as inline SVG for the TOTP setup page (B350). No
+# dependencies of its own, so it cannot pull in a second `image` version.
+qrcodegen = "1"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

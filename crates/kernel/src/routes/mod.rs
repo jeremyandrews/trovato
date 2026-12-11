@@ -25,6 +25,7 @@ pub mod admin_list;
 pub mod admin_mail;
 pub mod admin_menu;
 pub mod admin_nav;
+pub mod admin_network;
 pub mod admin_pathauto;
 pub mod admin_performance;
 pub mod admin_proposals;
@@ -88,6 +89,9 @@ pub mod route_metadata;
 pub mod search;
 pub mod sessions;
 pub mod sitemap;
+mod sitemap_index;
+mod sitemap_items;
+mod sitemap_pages;
 pub mod static_files;
 #[cfg(test)]
 mod template_script_tests;
@@ -97,6 +101,7 @@ pub mod tile_admin;
 pub mod user_data_export;
 pub mod user_delete;
 pub mod user_profile;
+pub mod votes;
 pub mod webauthn;
 
 use axum::Router;
@@ -114,6 +119,10 @@ macro_rules! plugin_gate {
             use axum::response::IntoResponse;
             if state.is_plugin_enabled($plugin) {
                 next.run(req).await
+            } else if state.is_network_enabled($plugin) {
+                // Enabled, but not run by this blog (hosted tenancy part
+                // 10): the answer of a path nothing serves, naming no plugin.
+                crate::routes::helpers::render_not_found()
             } else {
                 crate::error::AppError::with_status(
                     axum::http::StatusCode::NOT_FOUND,

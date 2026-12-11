@@ -65,7 +65,11 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     } else if let Some((plugin, rest)) = plugin_path(path) {
         // A plugin's own files (a page builder component's stylesheet, for
         // one), from its `static/` directory, while it is enabled.
-        match state.plugin_static_dir(plugin) {
+        // On a blog that does not run it, as if it were absent.
+        match state
+            .plugin_static_dir(plugin)
+            .filter(|_| crate::plugin::blog_plugins::active_here(plugin))
+        {
             Some(dir) => resolve_static_file(std::slice::from_ref(dir), rest).await,
             None => None,
         }

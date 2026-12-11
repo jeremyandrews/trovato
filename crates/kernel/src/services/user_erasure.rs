@@ -32,6 +32,11 @@ pub struct Entry {
 /// Account identifiers covered by the live schema guard.
 pub const REGISTRY: &[Entry] = &[
     Entry {
+        column: "erased_account.user_id",
+        action: Action::Keep,
+        reason: "The erasure ledger holds the bare id of a deleted account so a restored backup can be erased again; it names nothing else and expires with ERASURE_LEDGER_RETENTION_DAYS.",
+    },
+    Entry {
         column: "data_export_job.user_id",
         action: Action::Cascade,
         reason: "Queue archive parts for storage erasure before the account removes its jobs.",
@@ -107,6 +112,11 @@ pub const REGISTRY: &[Entry] = &[
         reason: "The account owns this row through its foreign key.",
     },
     Entry {
+        column: "vote.user_id",
+        action: Action::DeleteRows,
+        reason: "Remove the account's votes and recount every target they voted on.",
+    },
+    Entry {
         column: "external_identity.user_id",
         action: Action::Cascade,
         reason: "Delete the account’s provider links and any encrypted refresh tokens.",
@@ -150,6 +160,16 @@ pub const REGISTRY: &[Entry] = &[
         column: "mail_outbox.recipient",
         action: Action::DeleteRows,
         reason: "Remove pending mail except the deletion confirmation.",
+    },
+    Entry {
+        column: "message_outbox.locked_by",
+        action: Action::Keep,
+        reason: "The message worker owns this lease.",
+    },
+    Entry {
+        column: "message_outbox.recipient",
+        action: Action::Keep,
+        reason: "A phone number a sender gave, linked to no account; the body is cleared after seven days and the row deleted after ninety.",
     },
     Entry {
         column: "mail_suppression.address",
@@ -234,6 +254,16 @@ pub const REGISTRY: &[Entry] = &[
     },
     Entry {
         column: "webauthn_credentials.user_id",
+        action: Action::Cascade,
+        reason: "The account owns this row through its foreign key.",
+    },
+    Entry {
+        column: "user_totp.user_id",
+        action: Action::Cascade,
+        reason: "The account owns this row through its foreign key.",
+    },
+    Entry {
+        column: "user_recovery_codes.user_id",
         action: Action::Cascade,
         reason: "The account owns this row through its foreign key.",
     },
@@ -530,6 +560,7 @@ pub(crate) async fn erase(
     .execute(&mut **tx)
     .await?;
     for statement in [
+        "SELECT vote_purge_user_votes($1)",
         "UPDATE config_revision SET author_id=NULL WHERE author_id=$1",
         "UPDATE stage_deletion SET deleted_by=NULL WHERE deleted_by=$1",
         "UPDATE stage_publish SET user_id=NULL WHERE user_id=$1",
@@ -546,4 +577,108 @@ pub(crate) async fn erase(
         sqlx::query(statement).bind(id).execute(&mut **tx).await?;
     }
     Ok(impact)
+}
+
+/// Days the erasure ledger keeps an id when `ERASURE_LEDGER_RETENTION_DAYS`
+/// is not set. Longer than a year, so it outlasts a typical backup rotation.
+pub const DEFAULT_LEDGER_RETENTION_DAYS: i64 = 400;
+
+/// Append a deleted account's id to the erasure ledger, inside the deleting
+/// transaction. The ledger holds the bare id and the time, nothing else.
+///
+/// # Errors
+///
+/// Fails when the insert does, which rolls the deletion back with it: an
+/// erasure the ledger cannot record would not survive a restore.
+pub async fn record_erasure(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO erased_account (user_id) VALUES ($1) \
+         ON CONFLICT (user_id) DO UPDATE SET erased_at = now()",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Ledger entries one pruning statement removes at most, so a backlog is
+/// worked off in small committed steps rather than one transaction.
+const PRUNE_BATCH: i64 = 1000;
+
+/// Ledger entries read at once by [`replay_erasures`].
+const REPLAY_BATCH: i64 = 200;
+
+/// Drop ledger entries erased more than `days` before `now`. Returns how many.
+/// Deletes in batches, each committed, so a backlog larger than one cron
+/// timeout still shrinks tick by tick. A window too long to name a date
+/// (nothing is that old) prunes nothing.
+///
+/// # Errors
+///
+/// Fails when the delete does.
+pub async fn prune_ledger(
+    pool: &sqlx::PgPool,
+    days: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<u64> {
+    let Some(cutoff) = chrono::Duration::try_days(days).and_then(|d| now.checked_sub_signed(d))
+    else {
+        return Ok(0);
+    };
+    let mut total = 0;
+    loop {
+        let result = sqlx::query(
+            "DELETE FROM erased_account WHERE user_id IN \
+             (SELECT user_id FROM erased_account WHERE erased_at < $1 LIMIT $2)",
+        )
+        .bind(cutoff)
+        .bind(PRUNE_BATCH)
+        .execute(pool)
+        .await?;
+        total += result.rows_affected();
+        if (result.rows_affected() as i64) < PRUNE_BATCH {
+            return Ok(total);
+        }
+    }
+}
+
+/// Erase again every ledger account that exists in the database, as after a
+/// restore from a backup taken before the account was deleted. Each goes
+/// through the ordinary account deletion. `deleted` is called with each id
+/// once its deletion has committed, so a caller can report progress even when
+/// a later account fails. Returns how many were deleted.
+///
+/// # Errors
+///
+/// Fails on the first account whose deletion fails; the ones before it stay
+/// deleted (and were reported) and a second run continues with the rest.
+pub async fn replay_erasures(
+    pool: &sqlx::PgPool,
+    users: &super::user::UserService,
+    sessions: &super::session_registry::SessionRegistry,
+    mut deleted: impl FnMut(uuid::Uuid),
+) -> anyhow::Result<usize> {
+    let actor = crate::tap::UserContext::background();
+    let mut count = 0;
+    let mut after = uuid::Uuid::nil();
+    loop {
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT e.user_id FROM erased_account e JOIN users u ON u.id = e.user_id \
+             WHERE e.user_id > $1 ORDER BY e.user_id LIMIT $2",
+        )
+        .bind(after)
+        .bind(REPLAY_BATCH)
+        .fetch_all(pool)
+        .await?;
+        let Some(last) = ids.last().copied() else {
+            return Ok(count);
+        };
+        for id in ids {
+            if users.delete(id, &actor, sessions).await? {
+                count += 1;
+                deleted(id);
+            }
+        }
+        after = last;
+    }
 }

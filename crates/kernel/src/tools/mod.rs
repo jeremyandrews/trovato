@@ -11,12 +11,18 @@ mod builtin;
 mod definition;
 mod error;
 mod invoke;
+mod plugin;
 mod principal;
 pub mod proposals;
 mod registry;
+pub mod surface_allowlist;
 
 pub use definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};
 pub use error::ToolError;
-pub use invoke::{Invoked, catalog, catalog_in, describe_tool, invoke, invoke_in, user_context};
+pub use invoke::{
+    Invoked, catalog, catalog_in, describe_tool, descriptor_of, invoke, invoke_for_conversation,
+    invoke_in, user_context,
+};
+pub use plugin::{PluginTools, ToolRejection};
 pub use principal::{Channel, Credential, Mode, Principal};
 pub use registry::{Registry, RegistryError, is_valid_tool_name, registry};

@@ -74,6 +74,7 @@ struct UserServiceInner {
     /// Counts `cache` hits and misses.
     metrics: Arc<Metrics>,
     audit: AuditTrail,
+    release_policies: Arc<super::anonymous_release::AnonymousReleasePolicies>,
 }
 
 /// Set `user_id`'s password from the command line, where no site is running,
@@ -286,6 +287,7 @@ impl UserService {
                     .build(),
                 metrics,
                 audit,
+                release_policies: Arc::default(),
             }),
         }
     }
@@ -809,7 +811,37 @@ impl UserService {
         acting_user: &UserContext,
         sessions: &crate::services::session_registry::SessionRegistry,
     ) -> Result<bool> {
-        self.delete_account(id, acting_user, sessions, false).await
+        self.delete_account(id, acting_user, sessions, false, false)
+            .await
+    }
+
+    /// [`Self::delete`] for a person who chose to release their content as
+    /// anonymous. Every item and comment nothing forbids releasing (see
+    /// [`super::anonymous_release`]) is kept under the anonymous author; the
+    /// rest is deleted as in [`Self::delete`].
+    pub async fn delete_releasing(
+        &self,
+        id: Uuid,
+        acting_user: &UserContext,
+        sessions: &crate::services::session_registry::SessionRegistry,
+    ) -> Result<bool> {
+        self.delete_account(id, acting_user, sessions, false, true)
+            .await
+    }
+
+    /// The providers that may forbid a release as anonymous.
+    pub fn release_policies(&self) -> &Arc<super::anonymous_release::AnonymousReleasePolicies> {
+        &self.inner.release_policies
+    }
+
+    /// What releasing `id`'s content as anonymous would keep and what it would
+    /// still delete, for the confirmation screens. Writes nothing.
+    pub async fn release_preview(
+        &self,
+        id: Uuid,
+    ) -> Result<super::anonymous_release::ReleaseCounts> {
+        let mut conn = self.inner.pool.acquire().await?;
+        super::anonymous_release::release(&mut conn, id, &self.inner.release_policies, false).await
     }
 
     pub(crate) async fn delete_account(
@@ -818,6 +850,7 @@ impl UserService {
         acting_user: &UserContext,
         sessions: &crate::services::session_registry::SessionRegistry,
         reassign: bool,
+        release: bool,
     ) -> Result<bool> {
         anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
         let mut tx = self.inner.pool.begin().await?;
@@ -861,11 +894,27 @@ impl UserService {
         if reassign {
             User::reattribute_content(&mut tx, id).await?;
         }
+        let released = if release && !reassign {
+            super::anonymous_release::release(&mut tx, id, &self.inner.release_policies, true)
+                .await?
+        } else {
+            Default::default()
+        };
         let affected_types: Vec<String> =
             sqlx::query_scalar("SELECT machine_name FROM group_type g WHERE EXISTS (SELECT 1 FROM item i WHERE i.type=g.machine_name AND i.author_id=$1)")
                 .bind(id)
                 .fetch_all(&mut *tx)
                 .await?;
+        // The items whose pages show a vote of this account, to purge once the
+        // recount commits.
+        let voted_items: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT DISTINCT CASE v.target_type WHEN 'item' THEN v.target_id ELSE c.item_id END \
+             FROM vote v LEFT JOIN comment c ON v.target_type = 'comment' AND c.id = v.target_id \
+             WHERE v.user_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
         let counts = super::user_erasure::erase(
             &mut tx,
             id,
@@ -881,6 +930,8 @@ impl UserService {
         .await?;
         let deleted = User::delete_row(&mut tx, id).await?;
         if deleted {
+            // The bare id, so a restored backup can be erased again.
+            super::user_erasure::record_erasure(&mut tx, id).await?;
             // Deliberately **no** `.user(...)`: `security_audit_log.user_id`
             // references `users` with `ON DELETE SET NULL`, and by now the
             // account is gone, so an insert naming its id would fail the
@@ -907,7 +958,10 @@ impl UserService {
                 .detail("revisions_anonymized", counts.revisions)
                 .detail("audit_rows_pseudonymized", audit_kept)
                 .detail("audit_rows_erased", audit_erased)
-                .detail("sessions_revoked", sessions_revoked);
+                .detail("sessions_revoked", sessions_revoked)
+                .detail("anonymous_release_opt_in", release && !reassign)
+                .detail("items_released", released.items)
+                .detail("comments_released", released.comments);
             if actor.is_some() {
                 self.inner.audit.security_in(&mut tx, event).await?;
             } else {
@@ -933,6 +987,12 @@ impl UserService {
             bump(CacheKind::Gather);
             crate::menu::invalidate_config_menus();
             crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_owned()]);
+            crate::edge_cache::purge(
+                voted_items
+                    .into_iter()
+                    .flatten()
+                    .map(crate::edge_cache::tags::item_tag),
+            );
             if let Err(error) = self.inner.files.erase_pending_files().await {
                 tracing::error!(%error, "account files remain queued for erasure");
             }

@@ -2593,6 +2593,54 @@
         block-size: 4.5rem;
     }
 
+    .gather-block-row--relationship {
+        margin-block-end: var(--space-4);
+        padding: var(--space-2);
+        border: 1px solid var(--border);
+        border-radius: 0.25rem;
+    }
+
+    .gather-relationship-row__main {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-2);
+    }
+
+    .gather-relationship-row__main > .form-text,
+    .gather-relationship-row__main > .form-select {
+        flex: 1 1 11rem;
+        inline-size: auto;
+        min-inline-size: 0;
+    }
+
+    .gather-relationship-row__main > .gather-block-row__remove {
+        flex: none;
+    }
+
+    .gather-relationship-row__main > [data-role="rel-mode"] {
+        flex-basis: 17rem;
+    }
+
+    .gather-relationship-row__conditions {
+        margin-block-start: var(--space-3);
+        padding-inline-start: var(--space-4);
+        border-inline-start: 2px solid var(--border);
+    }
+
+    .gather-relationship-row__heading {
+        font-size: var(--step--1);
+        font-weight: 600;
+        margin-block: 0 var(--space-2);
+    }
+
+    .gather-relationship-row__hint {
+        font-size: var(--step--1);
+        color: var(--text-muted);
+        margin-block-start: var(--space-1);
+        margin-block-end: 0;
+    }
+
     /* URL alias patterns (admin/pathauto.html). */
     .pathauto-pattern {
         inline-size: 100%;

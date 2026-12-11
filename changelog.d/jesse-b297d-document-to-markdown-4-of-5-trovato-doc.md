@@ -1,0 +1,1 @@
+B297d: new plugin trovato_doc_ingest converts a document attached to an item into a Markdown long text field, with a mapping admin page, a status and a convert again button on the item form, and a convert existing action; the tap_form_ajax input gains item_id.

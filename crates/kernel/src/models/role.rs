@@ -95,6 +95,10 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // Delete a past revision of an item the user may delete. The current
     // revision is never deleted. Granted by no migration.
     "delete revisions",
+    // How long an item is kept: it is deleted that many days after it was
+    // created (B385b). Granted by no migration; an administrator holds it
+    // implicitly. A member's own default needs no permission.
+    "set item retention",
     // See an item's view count ("N reads") when the site counts views
     // (B160, `content::view_counter`). Drupal's statistics permission of the
     // same name. Granted by no migration.
@@ -108,16 +112,27 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // tenancy part 8, `services::blog_roles`): what a blog's owner role
     // holds. Granted by no migration.
     "administer blog members",
+    // A blog's own item types, gathers and text formats (hosted tenancy part 9):
+    // what a blog's owner role holds to define and edit the blog's own, never
+    // a network definition, which stays `administer site`. Granted by no
+    // migration but the blog owner seeding.
+    "administer blog item types",
+    "administer blog gathers",
+    "administer blog text formats",
+    // Enable and disable, on the blog, the catalogue plugins offered to blogs
+    // (hosted tenancy part 10, `plugin::blog_plugins`). Never install,
+    // upgrade or remove plugin code, which stays the operator's. Granted by
+    // no migration but the blog owner seeding.
+    "administer blog plugins",
     // Content moderation (B158, `content::moderation`): one permission per
-    // transition of the Editorial workflow, named as Drupal names them, and
-    // the latest (draft) revision of an item ahead of its published one, with
-    // the moderated content list. Granted by no migration; an administrator
-    // holds them implicitly.
-    "use editorial transition create_new_draft",
-    "use editorial transition publish",
-    "use editorial transition archive",
-    "use editorial transition archived_draft",
-    "use editorial transition archived_published",
+    // Content moderation (B158, B301, `content::moderation`): the latest
+    // moderated content list. Granted by no migration; an administrator
+    // holds it implicitly. The transition permissions themselves
+    // (`use <workflow> transition <id>`) are not here: they are derived from
+    // the stored `moderation.workflows` variable, one per transition of every
+    // workflow a site has defined, the same way a text format's `use
+    // <format>` permission is (`routes::admin_user::grid_permissions`,
+    // `config_storage::yaml::known_permissions`).
     "view latest version",
     // `/admin/content` without `edit any content`: the list of what the viewer
     // may see, with Edit and Delete where the item allows them. Drupal's
@@ -271,6 +286,18 @@ pub fn is_network_only(permission: &str) -> bool {
         || (permission.starts_with("use ")
             && !permission.starts_with("use editorial transition ")
             && !BLOG_USABLE_FORMAT_PERMISSIONS.contains(&permission))
+}
+
+/// Whether `permission` is `use <format>` for a text format `blog` owns, the
+/// one `use ...` permission outside the network's list a blog role may hold.
+pub fn is_blog_format_permission(blog: Uuid, permission: &str) -> bool {
+    // A format named like a network permission (`ai`, `stages`) never makes
+    // that permission the blog's to hold.
+    !NETWORK_ONLY_PERMISSIONS.contains(&permission)
+        && !KERNEL_PERMISSIONS.contains(&permission)
+        && permission
+            .strip_prefix("use ")
+            .is_some_and(|format| crate::content::text_format::blog_owns(blog, format))
 }
 
 /// A user's assignments on one blog: the names of the roles assigned there
@@ -436,18 +463,25 @@ impl Role {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Get all permissions for this role.
+    /// Get all permissions for this role, sorted by name.
+    ///
+    /// Sorted here rather than by the statement, whose text the performance
+    /// fixtures pin: without an order the rows came in whatever order the
+    /// plan read them, the order written under a sequential scan and the
+    /// key's under an index scan, so two reads of the same rows could differ
+    /// (and a config export of the role with them).
     pub async fn get_permissions<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         role_id: Uuid,
     ) -> Result<Vec<String>> {
-        let permissions = sqlx::query_scalar::<_, String>(
+        let mut permissions = sqlx::query_scalar::<_, String>(
             "SELECT permission FROM role_permissions WHERE role_id = $1",
         )
         .bind(role_id)
         .fetch_all(pool)
         .await
         .context("failed to get role permissions")?;
+        permissions.sort_unstable();
 
         Ok(permissions)
     }
@@ -691,7 +725,7 @@ impl Role {
         for (role, permission) in rows {
             roles.insert(role);
             if let Some(permission) = permission
-                && !is_network_only(&permission)
+                && (!is_network_only(&permission) || is_blog_format_permission(tenant, &permission))
             {
                 permissions.insert(permission);
             }

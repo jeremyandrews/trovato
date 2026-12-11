@@ -20,9 +20,50 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{
-    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template,
+    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template, render_error,
     render_not_found, render_server_error, require_permission,
 };
+
+/// Require `administer site`, and refuse every blog's host as a missing page:
+/// what is keyed by a type's machine name alone (the search field
+/// configuration and the reindex of a type's items) is the network's, and a
+/// blog's own type of the same name would share it.
+async fn require_network_type_admin(
+    state: &AppState,
+    session: &Session,
+) -> Result<crate::models::User, axum::response::Response> {
+    if crate::tenant_scope::blog_host_tenant().is_some() {
+        return Err(render_not_found());
+    }
+    require_permission(state, session, "administer site").await
+}
+
+/// Require the permission that administers item types here: `administer site`
+/// on the network host and a single site, and on a blog's own host
+/// `administer blog item types`, which opens that blog's own types only. A
+/// type named in the path that is not the blog's own (a network type, or
+/// another blog's) answers as a missing one.
+async fn require_type_admin(
+    state: &AppState,
+    session: &Session,
+    type_name: Option<&str>,
+) -> Result<crate::models::User, axum::response::Response> {
+    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        return require_permission(state, session, "administer site").await;
+    };
+    let user = require_permission(state, session, "administer blog item types").await?;
+    if let Some(name) = type_name {
+        let own = crate::models::ItemType::find_own(state.db(), blog, name)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !own {
+            return Err(render_not_found());
+        }
+    }
+    Ok(user)
+}
 
 // =============================================================================
 // Form data
@@ -62,6 +103,7 @@ const FIELD_TYPE_OPTIONS: &[(&str, &str)] = &[
     ("link", "Link"),
     ("list", "List (fixed choices)"),
     ("telephone", "Telephone"),
+    ("datetime", "Date and time"),
 ];
 
 /// The preview choices of a content type: value and English label,
@@ -129,11 +171,15 @@ struct ContentTypeFormData {
     promote_default: Option<String>,
     sticky_default: Option<String>,
     moderation: Option<String>,
+    moderation_workflow: Option<String>,
+    sitemap: Option<String>,
+    sitemap_exclude_field: Option<String>,
     preview_mode: Option<String>,
     comment_mode: Option<String>,
     comment_threading: Option<String>,
     comment_order: Option<String>,
     comment_per_page: Option<String>,
+    allow_anonymous_release: Option<String>,
 }
 
 /// The per-type defaults the content type form edits, by settings key. Each
@@ -162,11 +208,15 @@ impl ContentTypeFormData {
             promote_default: get("promote_default"),
             sticky_default: get("sticky_default"),
             moderation: get("moderation"),
+            moderation_workflow: get("moderation_workflow"),
+            sitemap: get("sitemap"),
+            sitemap_exclude_field: get("sitemap_exclude_field"),
             preview_mode: get("preview_mode"),
             comment_mode: get("comment_mode"),
             comment_threading: get("comment_threading"),
             comment_order: get("comment_order"),
             comment_per_page: get("comment_per_page"),
+            allow_anonymous_release: get("allow_anonymous_release"),
         }
     }
 
@@ -199,6 +249,19 @@ impl ContentTypeFormData {
                 serde_json::Value::Bool(self.switch(key)),
             );
         }
+        settings.insert("sitemap".to_string(), self.sitemap.is_some().into());
+        settings.insert(
+            "sitemap_exclude_field".to_string(),
+            self.exclude_field().into(),
+        );
+        settings.insert(
+            crate::services::anonymous_release::SETTING.to_string(),
+            serde_json::Value::Bool(self.allow_anonymous_release.is_some()),
+        );
+        settings.insert(
+            crate::content::moderation::WORKFLOW_SETTING.to_string(),
+            serde_json::Value::from(self.moderation_workflow()),
+        );
         settings.insert(
             crate::content::preview::SETTING.to_string(),
             serde_json::Value::from(self.preview_mode().as_str()),
@@ -209,10 +272,27 @@ impl ContentTypeFormData {
         serde_json::Value::Object(settings)
     }
 
+    /// The field that leaves a page out of the sitemap, empty for none.
+    fn exclude_field(&self) -> &str {
+        self.sitemap_exclude_field
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+    }
+
     /// The preview mode this submission asks for; an unknown value is the
     /// default.
     fn preview_mode(&self) -> crate::content::preview::PreviewMode {
         crate::content::preview::PreviewMode::parse(self.preview_mode.as_deref())
+    }
+
+    /// The moderation workflow this submission asks for; an empty or absent
+    /// value is [`crate::content::moderation::EDITORIAL`].
+    fn moderation_workflow(&self) -> String {
+        self.moderation_workflow
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::content::moderation::EDITORIAL.to_string())
     }
 
     /// The comment settings this submission asks for; anything unrecognised
@@ -242,6 +322,11 @@ impl ContentTypeFormData {
         for key in DEFAULT_SWITCHES {
             values[*key] = serde_json::Value::Bool(self.switch(key));
         }
+        values["moderation_workflow"] = serde_json::Value::from(self.moderation_workflow());
+        values[crate::services::anonymous_release::SETTING] =
+            serde_json::Value::Bool(self.allow_anonymous_release.is_some());
+        values["sitemap"] = self.sitemap.is_some().into();
+        values["sitemap_exclude_field"] = self.exclude_field().into();
         values[crate::content::preview::SETTING] =
             serde_json::Value::from(self.preview_mode().as_str());
         for (key, value) in self.comment_settings().to_settings() {
@@ -251,6 +336,48 @@ impl ContentTypeFormData {
     }
 }
 
+/// The checkbox fields of content type `type_name` (none on the add page), as
+/// `(machine name, label)`.
+fn boolean_fields_of(state: &AppState, type_name: Option<&str>) -> Vec<(String, String)> {
+    type_name
+        .and_then(|name| state.content_types().get(name))
+        .map(|def| {
+            def.fields
+                .iter()
+                .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Boolean))
+                .map(|f| (f.field_name.clone(), f.label.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The options of the sitemap exclusion select: none, then each checkbox field.
+fn sitemap_field_options(boolean_fields: &[(String, String)]) -> Vec<(String, String)> {
+    std::iter::once((String::new(), "None".to_string()))
+        .chain(boolean_fields.iter().cloned())
+        .collect()
+}
+
+/// The refusal of `field` as the sitemap's exclusion field of `type_name`
+/// (none on the add page), unless it is empty or one of the type's own
+/// checkbox fields.
+fn sitemap_field_error(
+    state: &AppState,
+    type_name: Option<&str>,
+    field: &str,
+) -> Option<ValidationError> {
+    (!field.is_empty()
+        && !boolean_fields_of(state, type_name)
+            .iter()
+            .any(|(name, _)| name == field))
+    .then(|| {
+        ValidationError::field(
+            "sitemap_exclude_field",
+            "Choose one of this content type's checkbox fields.",
+        )
+    })
+}
+
 /// The content type add and edit form, showing `values`. On the edit form
 /// the machine name is read only. `cancel` is the Cancel link beside the
 /// button.
@@ -258,7 +385,9 @@ fn content_type_form(
     action: &str,
     editing: bool,
     values: &serde_json::Value,
+    boolean_fields: &[(String, String)],
     cancel: String,
+    workflows: &[crate::content::moderation::ModerationWorkflow],
 ) -> crate::form::Form {
     let mut machine_name = FormElement::textfield()
         .title("Machine name")
@@ -281,6 +410,11 @@ fn content_type_form(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
     };
+    // Unlike the switches above, this one is on when nothing is stored.
+    let allow_release = values
+        .get(crate::services::anonymous_release::SETTING)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     let per_page = values
         .get(crate::content::comment_settings::PER_PAGE)
         .cloned()
@@ -424,13 +558,76 @@ fn content_type_form(
                     FormElement::checkbox()
                         .title("Moderate content of this type")
                         .description(
-                            "Items move between Draft, Published and Archived by transitions \
-                             each role is granted (use editorial transition …). A draft saved \
-                             over a published item waits beside it: visitors keep seeing the \
-                             published version until the draft is published.",
+                            "Items move between the chosen workflow's states by transitions \
+                             each role is granted (use <workflow> transition …). A save into a \
+                             state that is not the default revision, over a published item, \
+                             waits beside it: visitors keep seeing the published version until \
+                             a later transition publishes it.",
                         )
                         .default_value(switch("moderation"))
                         .weight(4),
+                )
+                .child(
+                    "moderation_workflow",
+                    FormElement::select(
+                        workflows
+                            .iter()
+                            .map(|w| (w.id.clone(), w.label.clone()))
+                            .collect(),
+                    )
+                    .title("Moderation workflow")
+                    .description(
+                        "Which workflow's states and transitions this type's items move \
+                         through. Workflows are defined through config import.",
+                    )
+                    .default_value(value_or(
+                        values,
+                        crate::content::moderation::WORKFLOW_SETTING,
+                        crate::content::moderation::EDITORIAL,
+                    ))
+                    .weight(5),
+                )
+                .child(
+                    "allow_anonymous_release",
+                    FormElement::checkbox()
+                        .title("Allow release as anonymous")
+                        .description(
+                            "When a person deletes their account they may choose to keep their \
+                             posts and comments without their name. Untick this to delete \
+                             items of this type (and comments on them) with the account \
+                             regardless of that choice.",
+                        )
+                        .default_value(allow_release)
+                        .weight(5),
+                ),
+        )
+        .element(
+            "sitemap_settings",
+            FormElement::fieldset()
+                .title("Sitemap")
+                .weight(7)
+                .child(
+                    "sitemap",
+                    FormElement::checkbox()
+                        .title("List this type's pages in the sitemap")
+                        .default_value(
+                            values
+                                .get("sitemap")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(true),
+                        )
+                        .weight(0),
+                )
+                .child(
+                    "sitemap_exclude_field",
+                    FormElement::select(sitemap_field_options(boolean_fields))
+                        .title("Leave a page out of the sitemap when this field is checked")
+                        .description(
+                            "One of this type's checkbox fields. Empty lists every page of the \
+                             type.",
+                        )
+                        .default_value(value_or(values, "sitemap_exclude_field", ""))
+                        .weight(1),
                 ),
         )
         .element(
@@ -449,7 +646,7 @@ fn content_type_form(
 ///
 /// GET /admin/structure/types
 async fn list_content_types(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
+    if let Err(redirect) = require_type_admin(&state, &session, None).await {
         return redirect;
     }
 
@@ -483,12 +680,25 @@ async fn render_content_type_form(
         Some(type_name) => format!("/admin/structure/types/{type_name}/edit"),
         None => "/admin/structure/types/add".to_string(),
     };
+    let boolean_fields = boolean_fields_of(state, editing);
     let cancel = cancel_link(state, user, "/admin/structure/types").await;
+    let workflows = state
+        .items()
+        .list_moderation_workflows()
+        .await
+        .unwrap_or_else(|_| vec![crate::content::moderation::builtin_editorial()]);
     let form_html = match admin_form::render(
         state,
         session,
         user,
-        content_type_form(&action, editing.is_some(), values, cancel),
+        content_type_form(
+            &action,
+            editing.is_some(),
+            values,
+            &boolean_fields,
+            cancel,
+            &workflows,
+        ),
         errors,
     )
     .await
@@ -509,7 +719,7 @@ async fn render_content_type_form(
 ///
 /// GET /admin/structure/types/add
 async fn add_content_type_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -525,7 +735,7 @@ async fn add_content_type_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -537,6 +747,7 @@ async fn add_content_type_submit(
     if form.label.trim().is_empty() {
         errors.push(ValidationError::field("label", "Name is required."));
     }
+    errors.extend(sitemap_field_error(&state, None, form.exclude_field()));
 
     if form.machine_name.trim().is_empty() {
         errors.push(ValidationError::field(
@@ -613,6 +824,17 @@ async fn add_content_type_submit(
             )
             .await
         }
+        Err(e @ CreateContentTypeError::InvalidRules { .. }) => {
+            render_content_type_form(
+                &state,
+                &session,
+                &user,
+                None,
+                &form.values(),
+                &[ValidationError::form(e.to_string())],
+            )
+            .await
+        }
         Err(CreateContentTypeError::Other(e)) => {
             tracing::error!(error = %e, "failed to create content type");
             render_server_error("Failed to create content type.")
@@ -628,7 +850,7 @@ async fn edit_content_type_form(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -661,6 +883,20 @@ async fn edit_content_type_form(
                 .unwrap_or(false),
         );
     }
+    values[crate::services::anonymous_release::SETTING] = serde_json::Value::Bool(
+        db_type
+            .as_ref()
+            .is_none_or(|it| crate::services::anonymous_release::type_allows(&it.settings)),
+    );
+    let setting = |key: &str| db_type.as_ref().and_then(|it| it.settings.get(key));
+    values["sitemap"] = setting("sitemap")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+        .into();
+    values["sitemap_exclude_field"] = setting("sitemap_exclude_field")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .into();
     values[crate::content::preview::SETTING] = serde_json::Value::from(
         crate::content::preview::PreviewMode::of(db_type.as_ref().map(|it| &it.settings)).as_str(),
     );
@@ -671,6 +907,12 @@ async fn edit_content_type_form(
     {
         values[key] = value;
     }
+    values[crate::content::moderation::WORKFLOW_SETTING] = serde_json::Value::from(
+        db_type
+            .as_ref()
+            .map(|it| crate::content::moderation::workflow_of(&it.settings))
+            .unwrap_or_else(|| crate::content::moderation::EDITORIAL.to_string()),
+    );
 
     render_content_type_form(&state, &session, &user, Some(&type_name), &values, &[]).await
 }
@@ -685,7 +927,7 @@ async fn edit_content_type_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -701,6 +943,11 @@ async fn edit_content_type_submit(
     if form.label.trim().is_empty() {
         errors.push(ValidationError::field("label", "Name is required."));
     }
+    errors.extend(sitemap_field_error(
+        &state,
+        Some(&type_name),
+        form.exclude_field(),
+    ));
 
     let form_state = match admin_form::check(
         &state,
@@ -749,6 +996,21 @@ async fn edit_content_type_submit(
             Redirect::to("/admin/structure/types").into_response()
         }
         Err(e) => {
+            if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
+                e.downcast_ref::<CreateContentTypeError>()
+            {
+                let mut values = form.values();
+                values["machine_name"] = serde_json::Value::from(type_name.as_str());
+                return render_content_type_form(
+                    &state,
+                    &session,
+                    &user,
+                    Some(&type_name),
+                    &values,
+                    &[ValidationError::form(refused.to_string())],
+                )
+                .await;
+            }
             tracing::error!(error = %e, "failed to update content type");
             render_server_error("Failed to update content type.")
         }
@@ -921,7 +1183,7 @@ async fn manage_fields(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -968,7 +1230,7 @@ async fn add_field(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1257,6 +1519,8 @@ struct FieldEditValues {
     filterable: bool,
     /// A List field's allowed values, one `key|label` per line.
     allowed_values: Option<String>,
+    /// A Date and time field's default zone, `None` for any other kind.
+    default_zone: Option<String>,
 }
 
 /// Parse a List field's "Allowed values" textarea: one `key|label` per line,
@@ -1348,6 +1612,21 @@ fn field_edit_form(
                 .weight(2),
         );
     }
+    if let Some(default_zone) = &values.default_zone {
+        form = form.element(
+            "default_zone",
+            FormElement::select(Vec::new())
+                .title("Default time zone")
+                .description(
+                    "The zone the time zone select starts on for new values. Leave empty \
+                     for UTC.",
+                )
+                .option_groups(crate::content::datetime::zone_option_groups())
+                .data_options()
+                .default_value(default_zone.clone())
+                .weight(2),
+        );
+    }
     if let Some(allowed_values) = &values.allowed_values {
         form = form.element(
             "allowed_values",
@@ -1381,6 +1660,8 @@ fn field_edit_form(
                 .description(
                     if matches!(field.field_type, trovato_sdk::types::FieldType::Link) {
                         "A Link field holds a single value: this must be 1."
+                    } else if matches!(field.field_type, trovato_sdk::types::FieldType::DateTime) {
+                        "A Date and time field holds a single value: this must be 1."
                     } else {
                         "Maximum number of values. Use 1 for a single value, -1 for unlimited."
                     },
@@ -1444,6 +1725,8 @@ async fn render_field_edit(
         category: field_category(field).map(str::to_string),
         filterable: filterable.marked,
         allowed_values: is_list_field.then(|| allowed_values_text(field)),
+        default_zone: matches!(field.field_type, trovato_sdk::types::FieldType::DateTime)
+            .then(|| crate::content::datetime::default_zone_setting(&field.settings)),
     });
     let path = format!("/admin/structure/types/{type_name}/fields/{field_name}/edit");
     let viewer = super::helpers::user_context_for(state, user).await;
@@ -1484,7 +1767,7 @@ async fn edit_field_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1501,7 +1784,7 @@ async fn edit_field_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1552,7 +1835,28 @@ async fn edit_field_submit(
             "A Link field holds a single value: Number of values must be 1.",
         ));
     }
+    if matches!(field.field_type, trovato_sdk::types::FieldType::DateTime) && cardinality != 1 {
+        errors.push(ValidationError::field(
+            "cardinality",
+            "A Date and time field holds a single value: Number of values must be 1.",
+        ));
+    }
 
+    let is_datetime_field = matches!(field.field_type, trovato_sdk::types::FieldType::DateTime);
+    let default_zone_input = posted
+        .get("default_zone")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if is_datetime_field
+        && !default_zone_input.is_empty()
+        && default_zone_input.parse::<chrono_tz::Tz>().is_err()
+    {
+        errors.push(ValidationError::field(
+            "default_zone",
+            "The default time zone is not a time zone the kernel knows.",
+        ));
+    }
     let is_list_field = matches!(field.field_type, trovato_sdk::types::FieldType::List);
     let allowed_values_input = posted.get("allowed_values").unwrap_or_default().to_string();
     let allowed_values = if is_list_field {
@@ -1609,6 +1913,7 @@ async fn edit_field_submit(
                     category,
                     filterable,
                     allowed_values: is_list_field.then_some(allowed_values_input),
+                    default_zone: is_datetime_field.then(|| default_zone_input.clone()),
                 };
                 return render_field_edit(
                     &state,
@@ -1629,17 +1934,27 @@ async fn edit_field_submit(
         crate::gather::field_index::SETTING,
         serde_json::Value::Bool(filterable),
     )];
+    let mut settings_changes = Vec::new();
+    if filterable_offered {
+        settings_changes.extend(filterable_setting);
+    }
+    if is_datetime_field {
+        settings_changes.push((
+            "default_zone",
+            if default_zone_input.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(default_zone_input.clone())
+            },
+        ));
+    }
     let edit = crate::content::FieldEdit {
         label: &label,
         required,
         cardinality,
         category: category.as_deref(),
         allowed_values: allowed_values.as_deref(),
-        settings: if filterable_offered {
-            &filterable_setting
-        } else {
-            &[]
-        },
+        settings: &settings_changes,
     };
     match state
         .content_types()
@@ -1678,7 +1993,7 @@ async fn delete_field_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1724,7 +2039,7 @@ async fn delete_field_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1765,6 +2080,12 @@ async fn delete_field_submit(
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()
         }
         Err(e) => {
+            // A rule across fields still names the field: say so.
+            if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
+                e.downcast_ref::<CreateContentTypeError>()
+            {
+                return render_error(&refused.to_string());
+            }
             tracing::error!(error = %e, "failed to delete field");
             render_server_error("Failed to delete field.")
         }
@@ -1951,7 +2272,7 @@ async fn manage_search_config(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2083,7 +2404,7 @@ async fn save_search_switches(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -2165,7 +2486,7 @@ async fn add_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2240,7 +2561,7 @@ async fn remove_search_config_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2286,7 +2607,7 @@ async fn remove_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2341,7 +2662,7 @@ async fn reindex_content_type(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };

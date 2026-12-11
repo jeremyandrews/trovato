@@ -47,7 +47,7 @@ routes check, so the two ways into the same operation agree.
 | `/admin/content` | GET | `edit any content` |
 | `/admin/content/add` | GET | `create content` |
 | `/admin/content/add/{type}` | GET, POST | `create {type} content` |
-| `/admin/content/{id}/edit` | GET, POST | `edit any content` |
+| `/admin/content/{id}/edit` | GET, POST | `access administration pages` or `edit any content` to ask; then the item's own edit decision (`edit any content`, `edit any {type}`, `edit {type} content`, `edit own content`, `edit own {type}` or a plugin's grant) |
 | `/admin/content/{id}/delete` | POST | `delete any content` |
 | `/admin/content/bulk` | POST | `edit any content`; plus `publish content` when the action is `publish` or `unpublish`; `delete any content` when it is `delete` |
 
@@ -123,6 +123,12 @@ database even if the service check above it did not.
 `view revisions` and `delete revisions` are granted by no migration; an
 administrator holds both implicitly, as every permission here.
 
+`set item retention` lets a user set how long an item is kept: it is deleted that
+many days after it was created, by cron, through the ordinary delete path (see
+[data retention](deployment/data-retention.md)). It is granted by no migration;
+an administrator holds it implicitly. A member's own default, set on their
+account page, needs no permission.
+
 An item in a group is decided by group permissions, not by the site
 permissions above, for every operation its group type governs: a role holding
 `edit any content` cannot edit a private group's content it is not a member
@@ -131,6 +137,28 @@ site rules to decide, while what a group role grants them still counts; a
 migration grants it to every role holding `administer site`, and an
 administrator holds it implicitly. See
 [Groups](groups.md).
+
+### Content moderation workflows
+
+| Route | Method | Permission |
+|---|---|---|
+| `/admin/content/moderated` | GET | `view latest version` or `edit any content` |
+| `/item/{id}/latest` | GET | view access to the item, and `view latest version` or `view revisions` |
+
+Which states and transitions a moderated type's items move through is site
+configuration (`moderation.workflows`, `docs/design/moderation-workflows.md`),
+not a fixed list, so the permission that gates a move is derived rather than
+fixed too: one `use <workflow id> transition <transition id>` per transition
+of every workflow a site has defined, named exactly as `use editorial
+transition publish` always was. These are not in `KERNEL_PERMISSIONS`, the
+same way `use <format>` (above) is not: `routes::admin_user::grid_permissions`
+lists one per transition, under the provider "Moderation workflows", and
+`config import`'s role validation (`config_storage::yaml::known_permissions`)
+accepts them the same way. `view latest version` (draft-ahead-of-published
+read access and the moderated list) is the one fixed permission; it stays in
+`KERNEL_PERMISSIONS` because every workflow needs it, whatever states and
+transitions it defines. An administrator holds every derived permission
+implicitly, like every permission here.
 
 ## Comments, files and media
 

@@ -762,6 +762,98 @@ fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
     }
 }
 
+/// Each loaded theme's own sheets along its `base` chain
+/// ([`chain_stylesheets`]), by machine name: the themes a render can be drawn
+/// by besides stock. Filled as [`ThemeEngine::with_themes`] loads them.
+type ChainTable = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
+
+/// The URL of a blog's compiled sheet, `/_theme/{sha256}.css` (themes
+/// part (c)), from its entry in the theme map.
+fn blog_sheet_url(entry: &super::choice::BlogTheme) -> String {
+    format!("/_theme/{}.css", entry.sheet.sha256)
+}
+
+/// The stylesheets a page drawn in a render scope links before its page
+/// builder sheets, by part, in the order they are linked: see
+/// [`site_stylesheets`].
+#[derive(Debug, Clone, serde::Serialize)]
+struct SiteSheets {
+    /// The shared component sheet, `base.css`.
+    base: String,
+    /// The stock look, `theme.css`, when the stock theme draws the page.
+    theme_css: Option<String>,
+    /// Otherwise each theme's own sheet along its `base` chain, the farthest
+    /// base first.
+    chain: Vec<String>,
+    /// The blog's compiled sheet, outside `/admin`.
+    blog: Option<String>,
+    /// The owner's scheme, when that sheet has scheme blocks (its theme has
+    /// palettes): the page then carries the reader's colour scheme control.
+    scheme: Option<&'static str>,
+}
+
+impl SiteSheets {
+    /// Every sheet, in the order `base.html` links them.
+    fn into_list(self) -> Vec<String> {
+        let mut out = vec![self.base];
+        out.extend(self.theme_css);
+        out.extend(self.chain);
+        out.extend(self.blog);
+        out
+    }
+}
+
+/// The stylesheets a page drawn in `scope` links before its page builder
+/// sheets: the shared `base.css`; the stock look `theme.css` when the stock
+/// theme draws it, otherwise each theme's own sheet along its `base` chain;
+/// then the blog's compiled sheet, outside `/admin`.
+///
+/// `base.html` links exactly these (`site_stylesheets()`, by part), and the
+/// page builder canvas links them for the blog's front end
+/// (`canvas_stylesheets()`, as one list), so the canvas is styled as the
+/// page is.
+fn site_stylesheets(
+    map: &SharedMap,
+    chains: &ChainTable,
+    scope: Option<RenderScope>,
+) -> SiteSheets {
+    let version = crate::update_status::running_version();
+    let map = read_map(map);
+    let theme = match scope {
+        None => super::registry::STOCK.to_string(),
+        Some(scope) if scope.admin => map.admin.clone(),
+        Some(scope) => map.blog(scope.tenant).theme.clone(),
+    };
+    let chain = match chains.read() {
+        Ok(table) => table.get(&theme).cloned(),
+        Err(poisoned) => poisoned.into_inner().get(&theme).cloned(),
+    };
+    let (theme_css, chain) = match chain {
+        // A theme that is loaded draws the page with its own sheets.
+        Some(chain) => (None, chain),
+        // The stock theme, and the stock set drawing for a theme that is
+        // not loaded ([`ThemeEngine::tera`]).
+        None => (
+            Some(format!("/static/css/theme.css?v={version}")),
+            Vec::new(),
+        ),
+    };
+    let entry = scope
+        .filter(|scope| !scope.admin)
+        .map(|scope| map.blog(scope.tenant));
+    let blog = entry.map(blog_sheet_url);
+    let scheme = entry
+        .filter(|entry| entry.palette.is_some())
+        .map(|entry| entry.settings.scheme.as_str());
+    SiteSheets {
+        base: format!("/static/css/base.css?v={version}"),
+        theme_css,
+        chain,
+        blog,
+        scheme,
+    }
+}
+
 /// A theme's static files, each relative path with the content hash of the
 /// file served under it: the theme's own `static/` over its bases', the
 /// precedence `/static/themes/<machine name>/` serves with. Computed once,
@@ -835,6 +927,9 @@ pub struct ThemeEngine {
     /// Shared with each template set's `blog_stylesheet()` function, which
     /// links the request's blog's sheet.
     map: SharedMap,
+    /// Each loaded theme's chain sheets, shared with each template set's
+    /// `site_stylesheets()` and `canvas_stylesheets()` functions.
+    chains: ChainTable,
     /// The compiled per blog stylesheets served at `/_theme/{sha256}.css`
     /// (themes part (c)).
     sheets: super::sheet::SheetCache,
@@ -955,12 +1050,15 @@ impl ThemeEngine {
     ) -> Result<Self> {
         let mut tera = Self::build_tera(template_dirs, locale)?;
         let map = SharedMap::default();
+        let chains = ChainTable::default();
         Self::register_blog_stylesheet(&mut tera, map.clone());
+        Self::register_site_stylesheets(&mut tera, map.clone(), chains.clone());
         Ok(Self {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
             map,
+            chains,
             sheets: Default::default(),
             repairs: Default::default(),
             defaults: Self::stock_defaults(),
@@ -1024,6 +1122,7 @@ impl ThemeEngine {
             themes: Vec::new(),
             refused: Vec::new(),
             map: SharedMap::default(),
+            chains: ChainTable::default(),
             sheets: Default::default(),
             repairs: Default::default(),
             defaults: Self::stock_defaults(),
@@ -1056,12 +1155,40 @@ impl ThemeEngine {
             move |_: &std::collections::HashMap<String, tera::Value>| {
                 let url = match current_render_scope() {
                     Some(scope) if !scope.admin => {
-                        let sha256 = read_map(&map).blog(scope.tenant).sheet.sha256.clone();
-                        format!("/_theme/{sha256}.css")
+                        blog_sheet_url(read_map(&map).blog(scope.tenant))
                     }
                     _ => String::new(),
                 };
                 Ok(tera::Value::String(url))
+            },
+        );
+    }
+
+    /// Register `site_stylesheets()` and `canvas_stylesheets()` on `tera`.
+    ///
+    /// `site_stylesheets()`: the sheets `base.html` links for the current
+    /// render, by part (`base`, `theme_css`, `chain`, `blog`:
+    /// [`site_stylesheets`]). `canvas_stylesheets()`: the sheets the
+    /// page builder canvas links, those a front end page of the current
+    /// render's blog links before its components' own, the standard
+    /// components' sheet last, whatever page (an `/admin` form) renders it.
+    fn register_site_stylesheets(tera: &mut Tera, map: SharedMap, chains: ChainTable) {
+        let (site_map, site_chains) = (map.clone(), chains.clone());
+        tera.register_function(
+            "site_stylesheets",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                let sheets = site_stylesheets(&site_map, &site_chains, current_render_scope());
+                serde_json::to_value(sheets).map_err(|e| tera::Error::msg(e.to_string()))
+            },
+        );
+        tera.register_function(
+            "canvas_stylesheets",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                let mut sheets = site_stylesheets(&map, &chains, current_blog_scope()).into_list();
+                sheets.push(crate::content::page_builder::STANDARD_STYLESHEET.to_string());
+                Ok(tera::Value::Array(
+                    sheets.into_iter().map(tera::Value::String).collect(),
+                ))
             },
         );
     }
@@ -1558,6 +1685,7 @@ impl ThemeEngine {
             tenant,
             &blog.theme,
             &blog.settings,
+            blog.palette.as_deref(),
             &blog.sheet,
             requested,
         );
@@ -1636,7 +1764,15 @@ impl ThemeEngine {
         let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
         let entry = match map.blogs.get(&tenant) {
             Some(entry) if entry.theme == default => entry.clone(),
-            _ => super::choice::BlogTheme::compiled(default.clone(), self.theme_defaults(&default)),
+            _ => {
+                let stock = super::settings::ThemeSchema::default();
+                let schema = self.loaded(&default).map_or(&stock, |info| &info.schema);
+                super::choice::BlogTheme::compiled(
+                    default.clone(),
+                    self.theme_defaults(&default),
+                    schema,
+                )
+            }
         };
         map.blogs.insert(tenant, entry);
         self.set_map(map);
@@ -1669,6 +1805,19 @@ impl ThemeEngine {
                     Self::register_theme_name(&mut tera, &info.machine_name);
                     Self::register_theme_assets(&mut tera, Some(&info));
                     Self::register_blog_stylesheet(&mut tera, self.map.clone());
+                    Self::register_site_stylesheets(
+                        &mut tera,
+                        self.map.clone(),
+                        self.chains.clone(),
+                    );
+                    match self.chains.write() {
+                        Ok(mut table) => {
+                            table.insert(info.machine_name.clone(), chain_stylesheets(&info))
+                        }
+                        Err(poisoned) => poisoned
+                            .into_inner()
+                            .insert(info.machine_name.clone(), chain_stylesheets(&info)),
+                    };
                     self.defaults.insert(
                         info.machine_name.clone(),
                         Arc::new(info.schema.defaults.clone()),
@@ -1792,7 +1941,7 @@ impl ThemeEngine {
     /// `#type`, what the SDK's `render` builders produce) drawn through
     /// [`Self::render_element`], anything else returned as it is.
     ///
-    /// Used for a themed `tap_api` body and for `tap_item_view` output, which
+    /// Used for a themed `tap_page` body and for `tap_item_view` output, which
     /// before this showed a render tree as its JSON text. A tree that fails to
     /// render is logged and left out rather than shown as JSON.
     pub fn render_plugin_output(&self, raw: &str) -> String {
@@ -2204,6 +2353,9 @@ impl ThemeEngine {
     /// resolved to for this viewer (empty if it has none; see
     /// `routes::helpers::render_page_builder_field`).
     ///
+    /// A component that cannot be drawn hides only itself; `may_edit` (the
+    /// viewer may compose layouts) shows a placeholder naming it instead.
+    ///
     /// Call this from route handlers before passing content to Tera context.
     /// The rendered HTML string can then be output with `| safe` in templates,
     /// and the stylesheets linked in the page head.
@@ -2211,6 +2363,7 @@ impl ThemeEngine {
         &self,
         page_json: &serde_json::Value,
         references: &crate::content::page_builder::ResolvedReferences,
+        may_edit: bool,
     ) -> Result<crate::content::page_builder::RenderedPage> {
         let page: crate::content::page_builder::PuckPage =
             serde_json::from_value(page_json.clone())
@@ -2220,6 +2373,28 @@ impl ThemeEngine {
             self.tera(),
             &self.components,
             references,
+            may_edit,
+        )
+    }
+
+    /// [`Self::render_page_builder_content`] for the editor's canvas: the
+    /// top level components' zones drawn as empty slots
+    /// (`content::page_builder::render_puck_preview`).
+    pub fn render_page_builder_preview(
+        &self,
+        page_json: &serde_json::Value,
+        references: &crate::content::page_builder::ResolvedReferences,
+        may_edit: bool,
+    ) -> Result<crate::content::page_builder::RenderedPage> {
+        let page: crate::content::page_builder::PuckPage =
+            serde_json::from_value(page_json.clone())
+                .context("failed to parse page builder JSON")?;
+        crate::content::page_builder::render_puck_preview(
+            &page,
+            self.tera(),
+            &self.components,
+            references,
+            may_edit,
         )
     }
 
@@ -3536,30 +3711,42 @@ mod tests {
         );
     }
 
-    /// The comment thread with one comment at each depth in `depths`.
+    /// The comment thread with one comment at each depth in `depths`, the
+    /// `n`th by `AUTHORS[n]` with id `c{n}`, placed as `render_thread` places
+    /// them.
     fn render_comment_thread(depths: &[i16]) -> String {
         let engine = ThemeEngine::new(&[stock_templates()], None, Default::default()).unwrap();
+        let places = crate::routes::comment::thread_places(depths);
+        let mut parents: Vec<&str> = Vec::new();
         let comments: Vec<serde_json::Value> = depths
             .iter()
-            .map(|depth| {
-                serde_json::json!({
-                    "id": format!("c{depth}"),
+            .zip(places)
+            .enumerate()
+            .map(|(n, (&depth, (replies_follow, lists_closed)))| {
+                parents.truncate(usize::try_from(depth).unwrap());
+                let comment = serde_json::json!({
+                    "id": format!("c{n}"),
                     "depth": depth,
                     "created": 1_764_000_000,
-                    "author_name": "Ada",
+                    "author_name": AUTHORS[n],
                     "author_url": "",
-                    "subject": "",
+                    "subject": if n == 0 { "The roof is on" } else { "" },
                     "body_html": "<p>Hi</p>",
                     "can_edit": false,
                     "can_delete": false,
-                })
+                    "in_reply_to": parents.last(),
+                    "replies_follow": replies_follow,
+                    "lists_closed": lists_closed,
+                });
+                parents.push(AUTHORS[n]);
+                comment
             })
             .collect();
         let mut ctx = tera::Context::new();
         ctx.insert("comments", &comments);
         ctx.insert("total", &comments.len());
         ctx.insert("comment_outcome", "");
-        ctx.insert("can_reply", &false);
+        ctx.insert("can_reply", &true);
         ctx.insert("can_comment", &false);
         ctx.insert("comments_open", &true);
         ctx.insert("user_logged_in", &true);
@@ -3575,12 +3762,16 @@ mod tests {
             .expect("the comment thread renders")
     }
 
-    /// The `class` attribute of the comment with id `c{depth}`.
-    fn comment_class(html: &str, depth: i16) -> String {
-        let marker = format!("id=\"comment-c{depth}\"");
+    const AUTHORS: [&str; 10] = [
+        "Ada", "Bruno", "Chiara", "Dario", "Elena", "Fabio", "Giulia", "Hugo", "Ines", "Jonas",
+    ];
+
+    /// The `class` attribute of the comment with id `c{n}`.
+    fn comment_class(html: &str, n: usize) -> String {
+        let marker = format!("id=\"comment-c{n}\"");
         let at = html
             .find(&marker)
-            .unwrap_or_else(|| panic!("no comment at depth {depth}: {html}"));
+            .unwrap_or_else(|| panic!("no comment c{n}: {html}"));
         let open = html[..at].rfind("<article").expect("the comment's article");
         let tag = &html[open..at];
         let start = tag.find("class=\"").expect("a class attribute") + 7;
@@ -3603,9 +3794,9 @@ mod tests {
                 "depth {depth}"
             );
         }
-        for depth in [7, 9] {
+        for (n, depth) in [(7, 7), (8, 9)] {
             assert_eq!(
-                comment_class(&html, depth),
+                comment_class(&html, n),
                 format!("comment comment--depth-{depth} comment--deep"),
                 "depth {depth} is capped"
             );
@@ -3628,12 +3819,182 @@ mod tests {
         }
         let cap = ".comment--depth-6, .comment--deep { margin-inline-start: 12rem; }";
         assert!(css.contains(cap), "base.css has `{cap}`");
+        // BG27fa: below 30rem the indent stops at depth 3, and the comment
+        // says whom it answers instead.
+        let phone = "@media (max-width: 30rem) { .comment--depth-4, .comment--depth-5, \
+                     .comment--depth-6, .comment--deep { margin-inline-start: 6rem; } \
+                     .comment__in-reply-to { display: block; } }";
+        assert!(css.contains(phone), "base.css has `{phone}`");
         assert_eq!(
             css.matches(".comment--depth-").count(),
-            7,
-            "only the depth 0 colour and the six indent rules name a depth class, so nothing\
-             later overrides an indent"
+            10,
+            "only the depth 0 colour, the six indent rules and the phone cap name a depth \
+             class, so nothing later overrides an indent"
         );
+    }
+
+    /// The tags of `html` that shape a thread, as a tree: which comment each
+    /// comment's `li` sits in (`None` at the top), how many lists deep it is,
+    /// and the article's own markup.
+    fn thread_tree(html: &str) -> Vec<(String, Option<String>, usize, String)> {
+        enum Open {
+            List,
+            Item(Option<String>),
+        }
+        let mut stack: Vec<Open> = Vec::new();
+        let mut found = Vec::new();
+        for (at, _) in html.match_indices('<') {
+            let tag = &html[at + 1..];
+            let name: String = tag
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
+                .collect();
+            match name.as_str() {
+                "ol" => stack.push(Open::List),
+                "li" => stack.push(Open::Item(None)),
+                "/ol" | "/li" => {
+                    stack.pop().expect("a closing tag that matches");
+                }
+                "article" => {
+                    let id = tag["article".len()..]
+                        .split("id=\"comment-")
+                        .nth(1)
+                        .and_then(|rest| rest.split('"').next())
+                        .expect("an id")
+                        .to_string();
+                    let mut items = stack.iter().rev().filter_map(|open| match open {
+                        Open::Item(id) => Some(id),
+                        Open::List => None,
+                    });
+                    assert!(items.next().is_some(), "{id} is in a list item");
+                    let parent = items.next().cloned().flatten();
+                    let lists = stack.iter().filter(|o| matches!(o, Open::List)).count();
+                    if let Some(Open::Item(own)) = stack.last_mut() {
+                        *own = Some(id.clone());
+                    }
+                    let end = at + tag.find("</article>").expect("the article closes");
+                    found.push((id, parent, lists, html[at..end].to_string()));
+                }
+                _ => {}
+            }
+        }
+        assert!(stack.is_empty(), "every list closes: {html}");
+        found
+    }
+
+    /// BG27fa: a thread is nested lists, each reply in an `ol` inside its
+    /// parent's `li`, so a screen reader announces how deep it is. Each
+    /// comment has one heading, `h(3 + depth)` up to `h6`, holding its author,
+    /// its time and its subject; the Reply link's name says whom it answers;
+    /// from depth 4 the comment says so in text too.
+    #[test]
+    fn a_thread_is_nested_lists_with_one_heading_per_comment() {
+        let depths = [0, 1, 2, 3, 4, 5, 6, 7, 1, 0];
+        let html = render_comment_thread(&depths);
+        assert!(
+            html.contains("<ol class=\"comments__list\" role=\"list\">"),
+            "{html}"
+        );
+        let tree = thread_tree(&html);
+        let parents = [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(0),
+            None,
+        ];
+        assert_eq!(tree.len(), depths.len(), "{html}");
+        for (n, (id, parent, lists, article)) in tree.iter().enumerate() {
+            let depth = depths[n];
+            assert_eq!(id, &format!("c{n}"));
+            assert_eq!(
+                parent.as_deref(),
+                parents[n].map(|p| format!("c{p}")).as_deref(),
+                "the parent of c{n}"
+            );
+            assert_eq!(
+                *lists,
+                usize::try_from(depth).unwrap() + 1,
+                "c{n}'s list level"
+            );
+            assert!(
+                article.contains(&format!("comment--depth-{depth}")),
+                "c{n} keeps its depth class: {article}"
+            );
+
+            let level = (3 + depth).min(6);
+            assert_eq!(article.matches("<h").count(), 1, "one heading: {article}");
+            let open = format!("<h{level} class=\"comment__heading\">");
+            let start = article
+                .find(&open)
+                .unwrap_or_else(|| panic!("{open} in {article}"));
+            let heading = &article[start..article.find(&format!("</h{level}>")).unwrap()];
+            assert!(heading.contains(AUTHORS[n]), "the author: {heading}");
+            assert!(heading.contains("<time"), "the time: {heading}");
+            if n == 0 {
+                assert!(heading.contains("The roof is on"), "the subject: {heading}");
+            }
+
+            assert!(
+                article.contains(&format!(
+                    "class=\"comment__reply-link\" data-parent-id=\"c{n}\" \
+                     aria-label=\"Reply to {}\"",
+                    AUTHORS[n]
+                )),
+                "c{n}'s Reply link names its author: {article}"
+            );
+            let answers = parents[n].map(|p| format!("In reply to {}", AUTHORS[p]));
+            match answers {
+                Some(text) if depth >= 4 => {
+                    let said = article
+                        .find(&text)
+                        .unwrap_or_else(|| panic!("{text}: {article}"));
+                    let body = article.find("comment__body").unwrap();
+                    assert!(said < body, "above the body: {article}");
+                }
+                _ => assert!(!article.contains("In reply to"), "c{n}: {article}"),
+            }
+        }
+    }
+
+    /// BG27fa: the comment pages show one comment with the same one heading,
+    /// one level under the heading it sits beneath.
+    #[test]
+    fn the_single_comment_heading_holds_author_time_and_subject() {
+        let engine = ThemeEngine::new(&[stock_templates()], None, Default::default()).unwrap();
+        // A site's own comment-page.html sets no level: 2.
+        for (level, expected) in [(Some(2), "h2"), (Some(3), "h3"), (None, "h2")] {
+            let mut ctx = tera::Context::new();
+            ctx.insert(
+                "shown",
+                &serde_json::json!({
+                    "id": "c1", "author_name": "Ada", "created": 1_764_000_000,
+                    "subject": "The roof is on", "body_html": "<p>Hi</p>",
+                }),
+            );
+            ctx.insert("shown_class", "");
+            if let Some(level) = level {
+                ctx.insert("shown_heading", &level);
+            }
+            let html = engine
+                .tera()
+                .render("elements/comment-single.html", &ctx)
+                .expect("one comment renders");
+            let open = format!("<{expected} class=\"comment__heading\">");
+            let start = html
+                .find(&open)
+                .unwrap_or_else(|| panic!("{open} in {html}"));
+            let heading = &html[start..html.find(&format!("</{expected}>")).unwrap()];
+            for part in ["Ada", "<time", "The roof is on"] {
+                assert!(heading.contains(part), "{part} in {heading}");
+            }
+            assert_eq!(html.matches("<h").count(), 1, "{html}");
+        }
     }
 
     /// BG27a: rules a theme that keeps the stock `page.html` and `site-nav.js`

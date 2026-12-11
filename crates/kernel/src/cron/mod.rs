@@ -622,7 +622,7 @@ async fn run_queue_job(
     job: ClaimedJob,
     invocation_sink: Arc<AtomicU64>,
 ) -> Result<JobOutcome> {
-    // Gander's queue choke point: a job is traced like a request. It has no
+    // The telemetry queue choke point: a job is traced like a request. It has no
     // request profile: nothing would read its counts.
     let span = tracing::trace_span!(
         target: crate::telemetry::TARGET,
@@ -1193,6 +1193,8 @@ pub struct CronService {
     /// `CronService` on its own, which is today's behaviour: no plugin
     /// reaches a private or loopback address.
     http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
+    /// The operator list of plugins that may mail an address they supply.
+    mail_address_allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
     pagefind_enabled: bool,
     /// `true` in `host` tenancy mode, where the static (Pagefind) index is not
     /// built (hosted tenancy part 6): it is one bundle for the whole install,
@@ -1232,6 +1234,9 @@ pub struct CronService {
     /// `tap_cron` and `tap_queue_worker` send rather than report that SMTP is
     /// not configured.
     email: Option<Arc<crate::services::email::EmailService>>,
+    /// The text message queue, for the `message` host calls from `tap_cron` and
+    /// `tap_queue_worker`, and for retention (B318).
+    message: Option<Arc<crate::services::message::MessageService>>,
     /// Wall-clock budget for one drain pass ([`QUEUE_DRAIN_BUDGET_SECS`]).
     /// Carried here rather than read from the constant so a deployment can tune
     /// it and a test can drive it to a value it can observe.
@@ -1278,6 +1283,7 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             items: None,
             batch_executor: None,
             gather: None,
@@ -1287,6 +1293,7 @@ impl CronService {
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
+            message: None,
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
@@ -1311,6 +1318,7 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             items: None,
             batch_executor: None,
             gather: None,
@@ -1320,6 +1328,7 @@ impl CronService {
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
+            message: None,
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
@@ -1479,6 +1488,15 @@ impl CronService {
         self.http_allow = allow;
     }
 
+    /// Attach the `PLUGIN_MAIL_ADDRESS_ALLOW` list, so `tap_cron` and
+    /// `tap_queue_worker` honour the same grants a request-path call does.
+    pub(crate) fn set_mail_address_allow(
+        &mut self,
+        allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
+    ) {
+        self.mail_address_allow = allow;
+    }
+
     /// Wire in search, so cron prunes its analytics past the retention window.
     pub fn set_search_service(&mut self, search: Arc<crate::search::SearchService>) {
         self.search = Some(search);
@@ -1503,6 +1521,8 @@ impl CronService {
             runtime.system_log_retention_days,
             runtime.system_log_max_rows,
         );
+        self.tasks
+            .set_erasure_ledger_retention_days(runtime.erasure_ledger_retention_days);
         // The update check is off unless the process allows it. The client is the
         // same SSRF-hardened outbound client the plugin fetchers use: this request
         // goes to a name resolved at runtime, so it gets the same rebinding-safe
@@ -1544,6 +1564,12 @@ impl CronService {
     ) {
         self.email = email.clone();
         self.tasks.set_email_service(email);
+    }
+
+    /// Set the text message service: for the plugin `message` calls made from
+    /// `tap_cron` and `tap_queue_worker`.
+    pub fn set_message_service(&mut self, message: Arc<crate::services::message::MessageService>) {
+        self.message = Some(message);
     }
 
     /// Attach the worker that prepares account data archives.
@@ -1754,6 +1780,49 @@ impl CronService {
             _ => {}
         }
 
+        // Retention windows set on items and revisions.
+        if let Some(items) = &self.items {
+            match bounded(
+                "enforce_item_retention",
+                self.task_timeout,
+                &mut tasks_run,
+                // Boxed: the run future is large and a test thread has a small stack.
+                Box::pin(items.enforce_retention(chrono::Utc::now().timestamp())),
+            )
+            .await
+            {
+                Some(Ok(done)) if done.items + done.revisions > 0 => {
+                    info!(
+                        items = done.items,
+                        revisions = done.revisions,
+                        "retention: expired content deleted"
+                    );
+                    tasks_run.push(format!(
+                        "enforce_item_retention: {} items, {} revisions",
+                        done.items, done.revisions
+                    ));
+                }
+                Some(Err(e)) => warn!(error = %e, "failed to enforce item retention"),
+                _ => {}
+            }
+        }
+
+        // The erasure ledger keeps an id only as long as a backup might.
+        match bounded(
+            "prune_erasure_ledger",
+            self.task_timeout,
+            &mut tasks_run,
+            Box::pin(self.tasks.prune_erasure_ledger()),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                tasks_run.push(format!("prune_erasure_ledger: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to prune the erasure ledger"),
+            _ => {}
+        }
+
         // Mail retention (BG18)
         match bounded(
             "purge_mail_outbox",
@@ -1773,6 +1842,28 @@ impl CronService {
                 ));
             }
             Some(Err(e)) => warn!(error = %e, "failed to apply mail retention"),
+            _ => {}
+        }
+
+        // Text message retention (B318)
+        match bounded(
+            "purge_message_outbox",
+            self.task_timeout,
+            &mut tasks_run,
+            crate::services::message::purge(&self.pool, 1000),
+        )
+        .await
+        {
+            Some(Ok((cleared, deleted))) if cleared + deleted > 0 => {
+                info!(
+                    cleared,
+                    deleted, "message retention: bodies cleared, old messages deleted"
+                );
+                tasks_run.push(format!(
+                    "purge_message_outbox: {cleared} cleared, {deleted} deleted"
+                ));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to apply message retention"),
             _ => {}
         }
 
@@ -2927,6 +3018,7 @@ impl CronService {
         )
         .with_plugin_runtime(dispatcher.runtime().clone())
         .with_http_allow(self.http_allow.clone())
+        .with_mail_address_allow(self.mail_address_allow.clone())
         // A fresh registry per background dispatch, not a shared one: a
         // background drain is not the hot path `sign-jwt-es256` is for, and
         // `CronService` has no long-lived place to hold one of its own.
@@ -2938,6 +3030,9 @@ impl CronService {
         }
         if let Some(email) = self.email.clone() {
             services = services.with_email(email);
+        }
+        if let Some(message) = self.message.clone() {
+            services = services.with_message(message);
         }
         // The `item-api` host functions decide with this. Unbound, every
         // `save-item` and `delete-item` from `tap_cron` and `tap_queue_worker`

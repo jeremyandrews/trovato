@@ -1,0 +1,29 @@
+# Pods on kw1.pozza, load test pods and Minecraft pods over the whole run,
+# from kube-state-metrics in the cluster Prometheus (read only), queried on
+# 2026-12-11 at time 2026-12-11T00:40:00Z over the preceding 47 h
+# (2026-12-09T01:40Z on, the first pod went up at 01:51Z).
+
+count by (namespace,pod,created_by_kind) (max_over_time(kube_pod_info{node="kw1.pozza"}[47h])):
+  monitoring/alloy-pljrq DaemonSet
+  monitoring/kube-prometheus-stack-prometheus-node-exporter-q85wc DaemonSet
+  democratic-csi/zfs-iscsi-democratic-csi-node-pddgb DaemonSet
+  democratic-csi/zfs-nfs-democratic-csi-node-h74wt DaemonSet
+  trovato-bench-b5/bench (this run)
+
+count by (namespace,pod,node) (max_over_time(kube_pod_info{namespace=~"goose-.*"}[47h])): none
+count by (namespace,pod) (max_over_time(kube_pod_labels{label_role="load"}[47h])): none
+
+Pods or namespaces matching minecraft, any node:
+  minecraft-classic/minecraft-classic-88c4fb99f-pj98w on kw4.pozza
+  minecraft-classic/minecraft-classic-pack-6bbdddc596-7mc9b on kw4.pozza
+  minecraft/minecraft-geyser-df44d878f-bcnls on kw4.pozza
+  minecraft/minecraft-mcp-7d8b6cdf79-j85kh on kw4.pozza
+  minecraft/minecraft-pack-6464b77b54-trnzq on kw4.pozza
+  minecraft-pokemon/minecraft-pokemon-6d4796c579-s98zs on kw4.pozza
+
+So kw1 ran only its DaemonSets and the bench pod, no load test ran anywhere
+in the cluster, and Minecraft ran only on kw4. This establishes after the fact
+what the quiet checks were for: as run, scripts/quiet.sh read the node from the
+columns of `kubectl get pods -o wide`, which a restarted pod's RESTARTS cell
+shifts (every DaemonSet pod on kw1 had restarted), so its "non-DS pods on
+kw1: none" did not by itself establish that.

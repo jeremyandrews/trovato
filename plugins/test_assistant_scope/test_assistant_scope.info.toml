@@ -6,7 +6,7 @@ default_enabled = false
 dependencies = []
 
 [taps]
-implements = ["tap_assistant_scopes", "tap_assistant_context", "tap_assistant_tool"]
+implements = ["tap_perm", "tap_assistant_scopes", "tap_assistant_context", "tap_tools", "tap_tool"]
 weight = 0
 
 # `variables` is the widget's whole state, so a write tool has somewhere real to

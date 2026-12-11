@@ -130,6 +130,8 @@ impl GroupService {
         items: Arc<ItemService>,
         content_types: Arc<ContentTypeRegistry>,
     ) -> Self {
+        // The conversation gathers (B298d) read these two tables.
+        super::conversation::register_gather_tables();
         Self {
             pool,
             items,

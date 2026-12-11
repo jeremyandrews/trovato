@@ -13,13 +13,15 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato plugin install <name>` | Run a plugin's migrations and enable it. |
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart). |
-| `trovato config export [<dir>] [--clean]` | Export configuration to YAML. |
-| `trovato config import [<dir>] [--dry-run]` | Import configuration from YAML. |
+| `trovato config export [<dir>] [--clean] [--blog <name>]` | Export configuration to YAML; with `--blog`, one blog's own configuration only. |
+| `trovato config import [<dir>] [--dry-run] [--blog <name>]` | Import configuration from YAML; with `--blog`, into that blog and nowhere else. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
+| `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
 | `trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]` | Create a blog, seed its owner, author and moderator roles, and make the owner its member holding `owner`. |
+| `trovato blog domain add <machine_name> <hostname>` | Route a further host name to an existing blog; only `default` may take the `BASE_DOMAIN` apex. |
 | `trovato blog member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a blog holding one or more of its roles (the same answer whether or not the account exists); list the blog's members. |
 | `trovato blog role add <machine_name> <role> [--permission <p>]...` | Add a role of the blog's own, or permissions to one; a network only permission is refused. |
 | `trovato blog disable <machine_name>` / `enable <machine_name>` | Disable a blog (503 "not available" to all but its members) or enable it again, live. |
@@ -33,8 +35,9 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
-| `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates; inside the running server when there is one. |
-| `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks). |
+| `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
+| `trovato export groups [--output <file>]` | Write the site's groups (types, groups, memberships with roles, open invitations, content relationships) as import records. |
+| `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks); `--demo themes` writes the theme demo blogs instead. |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
 
 ## `trovato migrate`
@@ -225,6 +228,22 @@ domain is refused if it is `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`,
 or a reserved name. There is no admin screen for this yet; the CLI is the
 only way to create a blog today.
 
+## `trovato blog domain add`
+
+```
+trovato blog domain add <machine_name> <hostname>
+```
+
+Adds `hostname` to an existing blog as a further, non-primary domain,
+served with no restart (running servers pick it up within a poll), through `services::tenant_service::add_domain`.
+It is refused for the same names `blog create --domain` refuses, and for a
+name another blog already holds (the error names that blog). One exception:
+`default`, the network itself, may take the bare `BASE_DOMAIN`, so the
+network's front page answers there too
+([the network's own front page](deployment/hosted-tenancy.md#the-networks-own-front-page)).
+`NETWORK_HOST` is refused for every blog. The blog's address, and the
+network's (`SITE_URL`), stay as they were.
+
 ## `trovato blog member`, `role`, `disable` and `enable`
 
 ```
@@ -395,6 +414,37 @@ Comment text is not added to search. `--items 20000000`, with the default
 
 The blog plugin must be on the plugin path: the posts are its `blog` type.
 
+### Demo content
+
+```
+trovato generate --demo themes --admin-password <PASSWORD>
+```
+
+Writes the five demo blogs the theme screenshots and accessibility checks
+read, under the same rules: an empty database only, nothing written when the
+same demo is already there. Run it from a checkout: the text and photos are
+read from `assets/demo/` (`themes.toml`, the photos, and `SOURCES.md` saying
+where each photo came from). Each blog answers at `<name>.demo.test`, so point
+those names at the server (a hosts file entry, or Chromium's
+`--host-resolver-rules`) and set `TENANT_RESOLUTION_METHOD=host`:
+
+- `sailing.demo.test`, a sailing log: places, conditions, positions, wide
+  photos, a post with no photo and one in Greek;
+- `family.demo.test`, a family journal: two authors with avatars, 32 long
+  posts over three years, an Italian post, a comment thread six deep;
+- `kernel.demo.test`, kernel news: code, a `diff` block, mail quoted three
+  levels deep and a 40 comment thread;
+- `photos.demo.test`, photography: 24 photo posts, eight each wide, tall and
+  square;
+- `magazine.demo.test`, a magazine: three authors, four categories and one
+  sticky lead.
+
+The posts are `demo_post` items, a type only the demo creates, holding the
+fields themes read (`field_image`, `field_place`, `field_conditions` at most
+60 characters, `field_position` as a validated `latitude, longitude`). Every
+author and `demo_admin`, a network administrator, sign in with the given
+password.
+
 ## `trovato item delete`
 
 ```
@@ -490,6 +540,48 @@ as the administrator, like every other command on this page
 
 Log lines from `trovato stage` go to stderr, so stdout is only the output
 above.
+
+## `trovato config export` and `import` with `--blog`
+
+```
+trovato config export [<dir>] [--clean] --blog <machine_name>
+trovato config import [<dir>] [--dry-run] --blog <machine_name>
+```
+
+In `host` mode, `--blog` runs the whole command in the named blog, as a
+request on the blog's own host runs: an import writes every row to that
+blog (its own item types, gathers, text formats, categories, tags, aliases,
+menu links, tiles, files, items, translations, its own settings, and the
+rows of a plugin config table that has `tenant_id`), and an export writes
+that blog's own rows only, never another blog's, nor a network item type,
+format or gather the blog merely inherits. A name no blog has, and the
+network's own site's (`default`, whose config the commands without the
+flag handle), are refused before anything is written. An import into a
+blog runs no plugin migrations and resolves no `env:` value.
+
+- A file the blog cannot hold is skipped, with one warning naming it and
+  why, and counted as `skipped` in the summary: a `plugin_status` file (a
+  blog's plugins are enabled with `trovato blog plugin enable`), a `role`
+  (a blog's own roles are made with `trovato blog role add`), a `language`,
+  `stage`, `lens`, `search_field_config` or `vote_kind` file (the
+  network's), a `variable` that is not one of a blog's own settings, and
+  the rows of a plugin table with no `tenant_id`. An `env:` value is never
+  resolved for a blog.
+- A file the network holds exactly as the file says (a built in text
+  format, say) is what every blog inherits: skipped with a warning, so a
+  whole single site export loads.
+- Any other file whose id another blog or the network already holds (an
+  item, an alias, a gather's `query_id`, a network item type's name), a
+  menu link under another blog's link, and a tile whose machine name is
+  taken elsewhere fail the import, naming the file, and nothing at all is
+  written.
+- An entity stored exactly as its file says is left alone and counted as
+  `unchanged`, so importing a blog's own export, or the same directory a
+  second time, reports no change.
+- Without `--blog` both commands are as they always were.
+
+The order to move a site onto a blog is in
+[`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md#loading-a-site-into-a-blog).
 
 ## `trovato import`
 

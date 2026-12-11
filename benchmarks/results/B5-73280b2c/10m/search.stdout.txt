@@ -1,0 +1,7 @@
+search run 1: median NaN ms, p99 NaN ms, 50 errors
+search run 2: median NaN ms, p99 NaN ms, 50 errors
+search run 3: median 57424.51 ms, p99 57424.51 ms, 49 errors
+| page | median ms | p99 ms | runs (median / p99) | errors |
+|---|---|---|---|---|
+| search | NaN | NaN | NaN / NaN, NaN / NaN, 57424.51 / 57424.51 | 149 |
+no request succeeded in a run of search: no report written

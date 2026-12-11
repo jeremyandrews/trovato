@@ -291,7 +291,7 @@ fn the_engine_flag_forces_server_results_and_pager_keeps_it() {
         for _ in 0..3 {
             item(app, &term, Uuid::nil(), 1, LIVE_STAGE_ID).await;
         }
-        let (status, html) = get(app, &format!("/search?q={term}&engine=server&limit=2"), "").await;
+        let (status, html) = get(app, &format!("/search?q={term}&limit=2&engine=server"), "").await;
         assert_eq!(status, StatusCode::OK);
         assert_server_mode(&html);
         assert!(html.contains(&format!("{term} ")), "server results");

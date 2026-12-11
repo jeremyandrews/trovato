@@ -826,7 +826,7 @@ async fn add_user_submit(
             membership_committed(&state, user.id, &changed).await;
             admin_form::submitted(&state, &current_user, &form_state, &posted).await;
             tracing::info!(name = %values.name, "user created");
-            if values.notify {
+            if values.notify && !state.account_mail_unavailable() {
                 // After the answer, as every kernel mail is: the request does
                 // not wait on the mail server.
                 // In the blog's front end theme, as before: a spawned task
@@ -1113,6 +1113,7 @@ async fn edit_user_submit(
         language: None,
         data: None,
         display_name: Some(values.display_name.clone()),
+        data_retention_days: None,
     };
 
     let user_ctx = admin_user_context(&state, &current_user).await;
@@ -1300,6 +1301,17 @@ fn user_delete_form(user_id: uuid::Uuid, cancel: String) -> crate::form::Form {
     crate::form::Form::new(USER_DELETE_FORM_ID)
         .action(format!("/admin/people/{user_id}/delete"))
         .element(
+            "release_anonymous",
+            FormElement::checkbox()
+                .title("Keep this person's posts and comments on the site, without their name")
+                .description(
+                    "Leave this unticked to delete them with the account. Content whose type \
+                     does not allow release is deleted either way.",
+                )
+                .default_value(false)
+                .weight(0),
+        )
+        .element(
             "op",
             FormElement::submit("Delete")
                 .attribute("class", "button--danger")
@@ -1342,6 +1354,10 @@ async fn delete_user_form(
     let Ok(counts) = crate::services::user_erasure::preview(state.db(), user_id).await else {
         return render_server_error("Could not count the content affected by deletion.");
     };
+    let Ok(release) = state.users().release_preview(user_id).await else {
+        return render_server_error("Could not count the content that could be released.");
+    };
+    context.insert("release", &release);
     context.insert("impact", &counts);
     context.insert("account", &serde_json::json!({ "name": target_user.name }));
     context.insert("form", &form_html);
@@ -1396,11 +1412,18 @@ async fn delete_user(
     let user_ctx = admin_user_context(&state, &current_user).await;
     // Every session of the deleted account ends inside `delete`, as it does
     // for a self-service deletion (`routes::user_delete`).
-    match state
-        .users()
-        .delete(user_id, &user_ctx, state.session_registry())
-        .await
-    {
+    let deleted = if posted.get("release_anonymous").is_some() {
+        state
+            .users()
+            .delete_releasing(user_id, &user_ctx, state.session_registry())
+            .await
+    } else {
+        state
+            .users()
+            .delete(user_id, &user_ctx, state.session_registry())
+            .await
+    };
+    match deleted {
         Ok(true) => {
             admin_form::submitted(&state, &current_user, &form_state, &posted).await;
             tracing::info!(user_id = %user_id, "user deleted");
@@ -1712,6 +1735,7 @@ pub async fn cancel_account(
                     acting,
                     state.session_registry(),
                     method == CancelMethod::Reassign,
+                    false,
                 )
                 .await?;
         }
@@ -2314,7 +2338,7 @@ struct GridPermission {
 /// This is also the exact set the save is allowed to revoke, which is why both
 /// sides go through one function. A permission missing from here is one the
 /// screen cannot show, cannot grant, and must not take away.
-fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
+async fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
     let mut rows: Vec<GridPermission> = KERNEL_PERMISSIONS
         .iter()
         .map(|name| GridPermission {
@@ -2334,6 +2358,37 @@ fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
                 name: permission,
                 provider: "Text formats".to_string(),
                 description: format!("Use the {} text format.", format.name),
+            });
+        }
+    }
+
+    // `use <workflow> transition <id>` for every transition of every stored
+    // moderation workflow (B301): the same dynamic-permission pattern as the
+    // text formats above.
+    match state.items().list_moderation_workflows().await {
+        Ok(workflows) => {
+            for derived in crate::content::moderation::derived_permissions(&workflows) {
+                if !rows.iter().any(|r| r.name == derived.name) {
+                    rows.push(GridPermission {
+                        name: derived.name,
+                        provider: "Moderation workflows".to_string(),
+                        description: derived.description,
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read the moderation workflows for the permission grid");
+        }
+    }
+
+    // `vote <kind>` and `view <kind> results` for each vote kind (B294a).
+    for (name, description) in crate::votes::kinds::permissions() {
+        if !rows.iter().any(|r| r.name == name) {
+            rows.push(GridPermission {
+                name,
+                provider: "Votes".to_string(),
+                description,
             });
         }
     }
@@ -2382,7 +2437,7 @@ async fn permissions_matrix(State(state): State<AppState>, session: Session) -> 
     // hidden permission names join this form through their `form`
     // attribute, so the form holds only the button, and declares the grid's
     // inputs so a plugin's validate and submit taps see what was posted.
-    let grid = grid_permissions(&state);
+    let grid = grid_permissions(&state).await;
     let mut form = crate::form::Form::new(PERMISSIONS_FORM_ID)
         .action("/admin/people/permissions")
         .element("op", FormElement::submit("Save permissions").weight(10));
@@ -2488,6 +2543,7 @@ async fn save_permissions(
     // it is neither granted nor revoked on any role: the grid is the
     // `plan_role_membership` rule applied one box at a time.
     let known: std::collections::HashSet<String> = grid_permissions(&state)
+        .await
         .into_iter()
         .map(|p| p.name)
         .collect();

@@ -92,6 +92,7 @@ returns `-14` for a language the site does not have, or the item's own, and
 | -63 | `ERR_ITEM_WRITE_DEPTH` | A write made from inside item write taps nested 4 deep | A tap that writes items should not depend on a chain of other plugins' taps writing in turn |
 | -64 | `ERR_ITEM_SERVICE_UNAVAILABLE` | The dispatch path carries no item service, so nothing was decided or written; the server log names the plugin and the call | A kernel wiring fault or a test harness that never bound one, not a plugin error: report it |
 | -65 | `ERR_ITEM_INVALID_FIELDS` | `save-item` was refused by the field value check every item write runs: a field holds more values than its `cardinality` allows, or a `CategoryReference` field holds something that is not a tag of its category. Nothing was written | Send no more values than the field's cardinality, and only tag ids of the field's category, as a list |
+| -67 | `ERR_ITEM_SEARCH_IDS_TOO_MANY` | `search-items` was given more than 10,000 `item_ids` to restrict the search to. Nothing was searched; the list is refused, never truncated | Search in slices, or restrict by something the search itself can narrow (`types`) |
 
 ## Text Format Errors
 
@@ -169,6 +170,20 @@ Returned by the `trovato:kernel/group-api` host functions (B298c).
 | -113 | `ERR_GROUP_CONFLICT` | The join policy or the membership's state does not allow it: a closed group, a request already waiting, an invitation that expired, nothing to answer | Re read the membership and offer the action that fits |
 | -114 | `ERR_GROUP_LIMIT` | The group is at its `max_members` | Tell the user the group is full |
 
+## Message Errors
+
+Returned by `host::message_send` (`trovato:kernel/message`, B318). A refusal
+means nothing was queued.
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -130 | `ERR_MESSAGE_NOT_CONFIGURED` | No message provider is configured (`SLOT_MESSAGE_SEND` is `builtin`) | Tell the operator; do not retry |
+| -131 | `ERR_MESSAGE_INVALID_RECIPIENT` | The recipient does not normalise to E.164 (a leading `+` or `00`, then 7 to 15 digits) | Ask for the number with its country code |
+| -132 | `ERR_MESSAGE_INVALID_BODY` | The body is empty, or over 1600 characters | Shorten it |
+| -133 | `ERR_MESSAGE_DAILY_LIMIT` | The site's daily cap (`MESSAGE_DAILY_LIMIT`, default 200) is reached | Stop sending until tomorrow, or ask the operator to raise it |
+| -134 | `ERR_MESSAGE_RECIPIENT_LIMIT` | The recipient's hourly cap (`MESSAGE_RECIPIENT_HOURLY_LIMIT`, default 5) is reached | Wait; do not retry in a loop |
+| -135 | `ERR_MESSAGE_QUEUE_FAILED` | The message could not be stored | Retry later |
+
 ## Document Conversion Errors
 
 Returned by `host::convert_file` (`trovato:kernel/doc-convert` `convert-file`, B297c). The WIT contract names each by a short code.
@@ -198,10 +213,11 @@ the other two by B179).
 | -76 | `ERR_USER_NAME_INVALID` | `find-user-by-name`'s name was empty or longer than 255 characters | Pass a name within that range |
 | -77 | `ERR_USER_NAME_PREFIX_INVALID` | `find-users-by-name-prefix`'s prefix was empty or longer than 255 characters | Pass a prefix within that range |
 
-## Mail to Member Errors
+## Mail to Member and Address Errors
 
 Returned by `host::mail_send_to_user` (`trovato:kernel/mail` `send-to-user`,
-added by B73), besides the `ERR_MAIL_*` codes `mail_send_to_site_contacts`
+added by B73) and `host::mail_send_to_address` (`send-to-address`, added by
+B483), besides the `ERR_MAIL_*` codes `mail_send_to_site_contacts`
 returns for a malformed message (-52), no SMTP host (-50), a failed delivery
 (-54) and a spent bucket (-55).
 
@@ -210,6 +226,8 @@ returns for a malformed message (-52), no SMTP host (-50), a failed delivery
 | -56 | `ERR_MAIL_USERS_DENIED` | The plugin does not declare `mail_users = true` under `[capabilities]` | Declare it, if the plugin needs to mail members |
 | -57 | `ERR_MAIL_RECIPIENT_UNAVAILABLE` | No such user, the user is blocked, or the user has no address (one code for all three) | Do not retry |
 | -58 | `ERR_MAIL_OPTED_OUT` | The member unsubscribed from this plugin's mail | Do not retry; the member can resubscribe from their account page |
+| -59 | `ERR_MAIL_ADDRESS_DENIED` | `send-to-address` without both grants: the `mail_addresses = true` capability and the operator's `PLUGIN_MAIL_ADDRESS_ALLOW` (one code for both) | Declare the capability and ask the operator to name the plugin |
+| -66 | `ERR_MAIL_ADDRESS_INVALID` | The address is not exactly one plain mailbox (display name, list, control character, over 254 bytes, or not an address) | Fix the address; do not retry unchanged |
 
 ## Queue API Errors
 

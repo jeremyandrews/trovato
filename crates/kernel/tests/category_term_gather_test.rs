@@ -122,6 +122,7 @@ fn context() -> QueryContext {
         language: None,
         current_item_id: None,
         current_item_fields: None,
+        page_at: None,
     }
 }
 

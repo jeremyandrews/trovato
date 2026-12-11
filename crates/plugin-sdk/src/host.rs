@@ -121,6 +121,9 @@ unsafe extern "C" {
 
     #[link_name = "send-to-user"]
     fn __mail_send_to_user(req_ptr: i32, req_len: i32) -> i32;
+
+    #[link_name = "send-to-address"]
+    fn __mail_send_to_address(req_ptr: i32, req_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -233,6 +236,20 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/message")]
+unsafe extern "C" {
+    #[link_name = "message-send"]
+    fn __message_send(
+        to_ptr: i32,
+        to_len: i32,
+        body_ptr: i32,
+        body_len: i32,
+        out_ptr: i32,
+        out_max_len: i32,
+    ) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/group-api")]
 unsafe extern "C" {
     #[link_name = "is-member"]
@@ -328,6 +345,9 @@ unsafe extern "C" {
 
     #[link_name = "query-items"]
     fn __item_query(query_ptr: i32, query_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+
+    #[link_name = "search-items"]
+    fn __item_search(query_ptr: i32, query_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -461,6 +481,36 @@ pub fn save_item(item: &serde_json::Value) -> Result<Option<crate::types::Item>,
 pub fn delete_item(id: &str) -> Result<(), i32> {
     let result = unsafe { __item_delete(id.as_ptr() as i32, id.len() as i32) };
     if result < 0 { Err(result) } else { Ok(()) }
+}
+
+/// Search the site as the user the plugin is acting for (B257), with the
+/// access checks the `/search` page applies: no result is returned that the
+/// user could not see there, and `total` counts after those checks.
+///
+/// `request` is a JSON object: `query` (required, the text a visitor would
+/// type), `types` (content type names; unknown ones are ignored), `item_ids`
+/// (only these items, for example one group's; at most 10,000, more is
+/// [`ERR_ITEM_SEARCH_IDS_TOO_MANY`](crate::host_errors::ERR_ITEM_SEARCH_IDS_TOO_MANY),
+/// never truncated), `sort` (`relevance` by default, `newest`, `oldest`,
+/// `title`), `offset` and `limit` (default 10, at most 50).
+///
+/// # Errors
+///
+/// A host error code; see [`crate::host_errors`], "Item API". A user without
+/// `search content` and `access content` is
+/// [`ERR_ITEM_ACCESS_DENIED`](crate::host_errors::ERR_ITEM_ACCESS_DENIED).
+#[cfg(target_arch = "wasm32")]
+pub fn search_items(request: &serde_json::Value) -> Result<crate::types::SearchHits, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    item_call(|out, max| unsafe {
+        __item_search(json.as_ptr() as i32, json.len() as i32, out, max)
+    })
+}
+
+/// Search (stub for native testing, always no results).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn search_items(_request: &serde_json::Value) -> Result<crate::types::SearchHits, i32> {
+    Ok(crate::types::SearchHits::default())
 }
 
 /// List items the user the plugin is acting for may view.
@@ -1010,6 +1060,57 @@ pub fn mail_send_to_user(user_id: &str, subject: &str, body: &str) -> Result<(),
     .map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)
 }
 
+/// The address mail request as it crosses the boundary.
+#[derive(serde::Serialize)]
+struct AddressMailRequestWire<'a> {
+    address: &'a str,
+    subject: &'a str,
+    body: &'a str,
+}
+
+/// Send a plain text message to one email address the plugin supplies.
+///
+/// Needs `mail` in `host_interfaces`, `mail_addresses = true` under
+/// `[capabilities]` **and** the operator naming the plugin in
+/// `PLUGIN_MAIL_ADDRESS_ALLOW`. The kernel adds a footer saying why the reader
+/// got the message. No attachments. Bounded per plugin and per recipient.
+///
+/// # Errors
+///
+/// [`ERR_MAIL_ADDRESS_DENIED`](crate::host_errors::ERR_MAIL_ADDRESS_DENIED)
+/// without both grants,
+/// [`ERR_MAIL_ADDRESS_INVALID`](crate::host_errors::ERR_MAIL_ADDRESS_INVALID)
+/// when the address is not exactly one plain mailbox,
+/// [`ERR_MAIL_RATE_LIMITED`](crate::host_errors::ERR_MAIL_RATE_LIMITED) past
+/// either bucket, and the codes `mail_send_to_site_contacts` returns for a
+/// malformed message, no SMTP host, or a failed delivery.
+#[cfg(target_arch = "wasm32")]
+pub fn mail_send_to_address(address: &str, subject: &str, body: &str) -> Result<(), i32> {
+    let request_json = serde_json::to_string(&AddressMailRequestWire {
+        address,
+        subject,
+        body,
+    })
+    .map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let result =
+        unsafe { __mail_send_to_address(request_json.as_ptr() as i32, request_json.len() as i32) };
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+/// Send to an address (stub for native testing, always succeeds).
+///
+/// Still builds the request, so a plugin's own tests exercise the encoding.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn mail_send_to_address(address: &str, subject: &str, body: &str) -> Result<(), i32> {
+    serde_json::to_string(&AddressMailRequestWire {
+        address,
+        subject,
+        body,
+    })
+    .map(|_| ())
+    .map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)
+}
+
 /// Base64-encode bytes with the standard alphabet and padding (RFC 4648 §4).
 ///
 /// Hand-written rather than pulled in as a dependency: the SDK is compiled into
@@ -1513,6 +1614,37 @@ pub fn geocode(
     _request: &crate::types::GeocodeRequest,
 ) -> Result<crate::types::GeocodeResponse, i32> {
     Ok(crate::types::GeocodeResponse::Unavailable)
+}
+
+/// Queue a text message to one recipient (B318). Needs `message` in
+/// `[capabilities] host_interfaces`.
+///
+/// `to` must normalise to E.164 (a leading `+` or `00`, then 7 to 15 digits)
+/// and `body` is plain text of at most 1600 characters. Success returns the
+/// message id: the message is queued, sent by the site's `message.send`
+/// provider with retries; it does not mean delivered. Refusals, each with its
+/// own code, mean nothing was queued: `ERR_MESSAGE_NOT_CONFIGURED`,
+/// `ERR_MESSAGE_INVALID_RECIPIENT`, `ERR_MESSAGE_INVALID_BODY`,
+/// `ERR_MESSAGE_DAILY_LIMIT` and `ERR_MESSAGE_RECIPIENT_LIMIT`. SMS costs real
+/// money: do not retry a refusal in a loop.
+#[cfg(target_arch = "wasm32")]
+pub fn message_send(to: &str, body: &str) -> Result<String, i32> {
+    let mut buf = vec![0u8; 256];
+    let result = unsafe {
+        __message_send(
+            to.as_ptr() as i32,
+            to.len() as i32,
+            body.as_ptr() as i32,
+            body.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
 }
 
 /// Whether the acting user is an active member of the group (B298c). Needs
@@ -2123,6 +2255,15 @@ pub fn timer_get(_name: &str) -> Result<Option<crate::types::TimerInfo>, i32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn filter_text(_text: &str, _format: &str) -> Result<String, i32> {
     Err(crate::host_errors::ERR_TEXT_FORMAT_UNKNOWN)
+}
+
+/// Queue a text message (stub for native testing).
+///
+/// There is no kernel to send through, so this answers
+/// `ERR_MESSAGE_NOT_CONFIGURED` rather than pretend a message was queued.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn message_send(_to: &str, _body: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_MESSAGE_NOT_CONFIGURED)
 }
 
 /// Execute a DML statement (stub for native testing, always returns 0).

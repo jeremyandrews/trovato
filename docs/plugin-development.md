@@ -566,9 +566,9 @@ fn tap_cron(_input: serde_json::Value) -> Result<(), String> {
 
 ### Tap and route size limit
 
-A tap or a plugin-served route (`tap_api`) may send and receive up to
+A tap or a plugin-served route (`tap_page`) may send and receive up to
 **8 MiB** each way — the input the kernel hands it and the JSON (or, for
-`tap_api`, the body) it returns. Both directions share one ceiling,
+`tap_page`, the body) it returns. Both directions share one ceiling,
 `trovato_sdk::abi::PLUGIN_IO_MAX_BYTES`. Send or return more than that and the
 kernel refuses the call with a documented error rather than truncating it
 silently.
@@ -577,7 +577,7 @@ silently.
 field the kernel's old 64 KB cap already refused to render — and well inside
 the 64 MiB a plugin may use in total for its own code, data and working set in
 one call, so a call that uses the whole ceiling still leaves room to run.
-There is nothing to opt into: every tap and `tap_api` route gets the same
+There is nothing to opt into: every tap and `tap_page` route gets the same
 limit, and a plugin built against the current SDK gets it automatically (see
 `crates/plugin-sdk/src/abi.rs` for plugins built before this limit existed,
 which keep working at the old 64 KB ceiling until rebuilt).
@@ -624,7 +624,7 @@ See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
 | `tap_form_alter` | the form as JSON | the form as JSON | Change a form before it is rendered |
 | `tap_form_validate` | `{form_id, values}` | `{}` or `{"errors": [...]}` | Refuse a submission, on a field or the whole form |
 | `tap_form_submit` | `{form_id, values, item_id}` | ignored | Notification after a successful save, once |
-| `tap_form_ajax` | `{trigger, form_id, values}` | `{"commands": [...]}` or `{}` | Answer an AJAX trigger the kernel does not handle itself |
+| `tap_form_ajax` | `{trigger, form_id, item_id, values}` (`item_id` is the item an item form edits, which the user may edit, else `null`) | `{"commands": [...]}` or `{}` | Answer an AJAX trigger the kernel does not handle itself |
 
 Every content and profile form goes through these taps: `item_add_{type}` and
 `item_edit_{type}` (both on `/item/...` and on `/admin/content/...`), and
@@ -749,6 +749,7 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 | Link | `FieldType::Link` | A hyperlink: `{"uri": "<url>", "title": "<text>", "new_tab": true}`, `title` omitted when empty and `new_tab` omitted when false. `uri` is an absolute `http`/`https` URL or a local path (`/item/<uuid>` included); anything else (`javascript:`, `data:`, `mailto:`, a protocol-relative `//host`) is refused. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | List | `FieldType::List` | One choice from a fixed set, stored as the chosen key (a JSON string). The allowed keys and labels live in `FieldDefinition::settings.allowed_values` (`FieldDefinition::allowed_values`); a written value must be one of the keys. Single or multiple is the field's ordinary `cardinality`. An exposed gather filter on a `List` field renders a select of **Any** plus its allowed values (labels shown, keys submitted) with no widget of its own, and a multiple `List` field filters with `jsonb_array_contains` rather than `equals`. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Telephone | `FieldType::Telephone` | A telephone number: `{"value": "<as entered>", "e164": "+<digits>"}`, `e164` filled in on write when the number has a recognisable country prefix (a leading `+` or `00`), omitted otherwise. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+| Date and time | `FieldType::DateTime` | A wall clock time in an IANA zone: `{"value": "2026-12-01T22:00", "zone": "America/New_York", "utc": "2026-12-02T03:00:00Z"}`. A writer sends `value` and `zone`; the kernel computes `utc` on every write and ignores one it is sent. A missing or unknown zone, an unparseable time and a time inside a spring forward gap are refused, naming the field; a time inside a fall back overlap is the earlier instant. Single valued. The field's `settings.default_zone` names the zone its form selects first. Gather sorts and compares by `utc`. Not indexed by search. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Plugin kind | `FieldType::Plugin { kind }` | A kind of field a plugin declares with `tap_field_kinds`: one JSON object of named parts. See [Field kinds a plugin declares](#field-kinds-a-plugin-declares). Added in the next release. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 
 ### Field kinds a plugin declares
@@ -913,6 +914,49 @@ FieldDefinition::new("field_stream_url", FieldType::Text { max_length: None })
         visible_when:
           field: field_online
           equals: "1"
+```
+
+#### Rules across fields
+
+A rule that names several fields of a type is anchored on one of them with
+`FieldDefinition::rule(Rule)`, stored in that field's `settings.rules`; the
+kernel lifts it into the type's rules (`item_type.settings.rules`, where a
+site's own rules live) and judges it on every write path, with the same
+field, code and message as a field constraint. `"title"` names the item
+title in any rule.
+
+| Rule | Code | Meaning |
+|------|------|---------|
+| `Rule::AtLeastOne(vec!["title".into(), "body".into()])` | `at_least_one` | at least one named field is not empty |
+| `Rule::Compare(CompareRule { left, op: CompareOp::Lt, right })` | `compare` | `lt`, `le`, `gt`, `ge`, `eq`, `ne` between two numbers, two dates (compared by date) or two text fields; skipped while either is empty |
+| `Rule::RequiredWhen(RequiredWhenRule { field, when: RuleCondition::equals("topic", "other") })` | `required_when` | `field` is required while the condition holds; `RuleCondition::not_empty("company")` holds for any value |
+
+A type whose rule names a field it does not have, compares fields of
+different kinds, or requires a field that has a `visible_when` is refused when
+it is registered, with the plugin named in the log. On an update a rule is
+judged only when the save changes a field it names. A type whose
+`at_least_one` rule names the title lets the form leave the title empty. A
+field a rule names cannot be deleted from the type until the rule is changed.
+
+```rust
+use trovato_sdk::types::{CompareOp, CompareRule, Rule};
+
+FieldDefinition::new("cfp_closes", FieldType::Date)
+    .label("CFP closes")
+    .rule(Rule::Compare(CompareRule {
+        left: "cfp_closes".into(),
+        op: CompareOp::Lt,
+        right: "event_ends".into(),
+    }))
+```
+
+```yaml
+    - field_name: cfp_closes
+      field_type: Date
+      label: CFP closes
+      settings:
+        rules:
+          - compare: { left: cfp_closes, op: lt, right: event_ends }
 ```
 
 ### Working with Items
@@ -1286,6 +1330,14 @@ host::delete_item(&id)?;
 
 // Load what the user may view, in full, on the request's stage.
 let pages = host::query_items(&json!({ "type": "page", "limit": 20 }))?;
+
+// Search the site as the acting user, with the access rules of `/search`.
+// `item_ids` restricts to your own grouping (at most 10,000, else
+// ERR_ITEM_SEARCH_IDS_TOO_MANY); `limit` is at most 50; `excerpt` is HTML.
+let hits = host::search_items(&json!({
+    "query": "memcache", "types": ["blog"], "item_ids": group_item_ids,
+    "sort": "newest", "offset": 0, "limit": 10
+}))?;                                                            // hits.items, hits.total
 
 // Translations: read many items' at once, write one language at a time.
 let translations = host::list_translations(&[&id_a, &id_b])?;   // ≤ 100 ids
@@ -1873,7 +1925,7 @@ is dropped (logged, not fatal) rather than sending the viewer somewhere else or
 shadowing an existing screen.
 
 For the admin page itself to pick up the kernel's chrome, serve it from a
-`tap_api` route under `/admin` and answer with `ApiResponse::themed(title,
+`tap_page` route under `/admin` and answer with `ApiResponse::themed(title,
 body)`, the same way any themed plugin page does. Gate the route on the same
 permission the link declares:
 
@@ -1881,14 +1933,14 @@ permission the link declares:
 #[plugin_tap]
 fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("GET", "/admin/groups", "groups_admin")
+        MenuRoute::route("GET", "/admin/groups", "groups_admin")
             .title("Groups")
             .permission("administer groups"),
     ]
 }
 
 #[plugin_tap]
-fn tap_api(request: ApiRequest) -> ApiResponse {
+fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "groups_admin" => ApiResponse::themed("Groups", "<p>…manage groups here…</p>"),
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
@@ -1901,7 +1953,7 @@ calls it:
 
 ```toml
 [taps]
-implements = ["tap_perm", "tap_menu", "tap_api", "tap_admin_nav"]
+implements = ["tap_perm", "tap_menu", "tap_page", "tap_admin_nav"]
 ```
 
 A page is an admin page when its path starts with `/admin`
@@ -1911,25 +1963,29 @@ plugin, gets the sidebar; a plugin page elsewhere does not.
 
 ---
 
-### Serving a Request Directly (`tap_api`), and Accepting a File
+### Serving a Request Directly (`tap_page`), and Accepting a File
 
-A `MenuRoute` with `handler_type = "api"` and a `callback` is not a page the
-theme renders — it is a request the kernel dispatches straight to your
-plugin's `tap_api`, with the method, path, query, params, body and caller
-already resolved:
+A `MenuRoute` with `handler_type = "route"` and a `callback` is a **page for a
+browser** (HTML, a form post, a redirect, a download): the kernel dispatches the
+request straight to your plugin's `tap_page`, with the method, path, query,
+params, body and caller already resolved. It is not how a plugin exposes an
+operation to a machine: that is a tool, declared in `tap_tools` (see
+[Exposing an operation as a tool](#exposing-an-operation-as-a-tool)). A route
+declared with `handler_type = "api"` is dropped at startup, with the reason
+shown on `/admin/plugins`.
 
 ```rust
 #[plugin_tap]
 fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("POST", "/my-plugin/upload", "upload_logo")
+        MenuRoute::route("POST", "/my-plugin/upload", "upload_logo")
             .title("Upload a logo")
             .permission("create my_article content"),
     ]
 }
 
 #[plugin_tap]
-fn tap_api(request: ApiRequest) -> ApiResponse {
+fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "upload_logo" => upload_logo(&request),
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
@@ -1984,7 +2040,7 @@ storage by accepting an upload nobody attaches.
 
 ### Serving a Form
 
-A `tap_api` page that takes input should not write its own `<form>`. Put the
+A `tap_page` page that takes input should not write its own `<form>`. Put the
 form in `ApiResponse::form` and the kernel builds, draws and checks it, the
 same way it does its own forms: `FormService::build` mints the token, runs
 `tap_form_alter` and saves the form's state for this visitor, the site's form
@@ -2069,7 +2125,7 @@ so a plugin built before them is unchanged.
 
 ### Showing a Status Message
 
-A `tap_api` answer can carry status messages for the visitor: "Subscribed.",
+A `tap_page` answer can carry status messages for the visitor: "Subscribed.",
 "Nothing was sent: the list is closed." The kernel shows them once, in the
 theme's `messages` block, where its own "Saved." messages go, on the next page
 it renders for that visitor. A themed answer is that page; an unthemed one (a
@@ -2101,9 +2157,9 @@ plugin built before it is unchanged.
 A route names the request headers it needs, and receives those and no others:
 
 ```rust
-MenuRoute::api("POST", "/shop/webhook", "webhook")
+MenuRoute::route("POST", "/shop/webhook", "webhook")
     .request_headers(["Stripe-Signature"]),
-MenuRoute::api("GET", "/shop/catalogue", "catalogue")
+MenuRoute::route("GET", "/shop/catalogue", "catalogue")
     .request_headers(["Accept-Language"]),
 ```
 
@@ -2168,7 +2224,7 @@ unchanged.
 
 Anything a visitor or an editor typed goes through `render::escape_html`
 (also `trovato_sdk::escape_html`) before it lands in HTML your plugin writes
-itself: the kernel does not sanitize a `tap_api` body or a view tap's string.
+itself: the kernel does not sanitize a `tap_page` body or a view tap's string.
 It replaces `&`, `<`, `>`, `"` and `'`. Added in 0.106.0 (B83b); before it
 each plugin carried its own copy.
 
@@ -2438,26 +2494,194 @@ pub fn tap_slot_mail_transport(request: MailTransportRequest) -> MailTransportRe
 how to add a slot are in [design/slots.md](design/slots.md); how an operator
 chooses the mail provider is in [deployment/mail-slot.md](deployment/mail-slot.md).
 
+The second slot is `message.send`, for text messages (SMS or a chat gateway):
+
+```toml
+# my_sms.info.toml
+[taps]
+implements = ["tap_slot_message_send"]
+
+[slots]
+provides = ["message.send"]
+
+[capabilities]
+host_interfaces = ["http", "logging", "variables"]   # never "db", "mail" or "message"
+```
+
+```rust
+#[plugin_tap]
+pub fn tap_slot_message_send(request: MessageSendRequest) -> MessageSendResponse {
+    // request.to is E.164, request.body is plain text of at most 1600
+    // characters, request.message_id is stable across retries (deduplicate on
+    // it if the vendor can), request.sender is the operator's sender id.
+    MessageSendResponse::Accepted { reference: None, message: None }
+}
+```
+
+The failure rule is mail's. `plugins/trovato_message_twilio` is the worked
+example; [deployment/message-slot.md](deployment/message-slot.md) is how an
+operator chooses it.
+
+### Sending a text message from a plugin
+
+A plugin that declares the `message` host interface can queue one text message:
+
+```rust
+let id = host::message_send("+14155550100", "Your table is ready")?; // the message id
+```
+
+The kernel normalises the recipient to E.164, refuses a body that is empty or
+over 1600 characters, and enforces the site's daily cap and the recipient's
+hourly cap (`MESSAGE_DAILY_LIMIT`, `MESSAGE_RECIPIENT_HOURLY_LIMIT`). Success
+means queued: the message worker sends it through the site's provider with
+retries, and delivery is not reported back. A refusal is one of
+`ERR_MESSAGE_NOT_CONFIGURED` (no provider), `ERR_MESSAGE_INVALID_RECIPIENT`,
+`ERR_MESSAGE_INVALID_BODY`, `ERR_MESSAGE_DAILY_LIMIT` or
+`ERR_MESSAGE_RECIPIENT_LIMIT` ([plugin-error-codes.md](plugin-error-codes.md));
+nothing is queued, and a retry loop on a refusal only fills the log. A provider
+plugin must not declare `message`. A recipient over 256 bytes or a body over 6400 bytes is refused before it is read, and the id buffer must hold 24 bytes (`msg-` and up to 19 digits) and lie inside the plugin's memory, checked before anything is queued. The number and the body go to the vendor the
+operator chose.
+
+---
+
+## Exposing an operation as a tool
+
+A plugin exposes an operation to machines in exactly one way: it declares a
+**tool** in the kernel's registry and answers it in one tap. Every tool reaches
+the JSON API (`GET /api/v1/tools`, `POST /api/v1/tools/{name}`), MCP and the AI
+Assistant through the same invoker, with the same input validation, permission
+check, write policy and audit as a kernel tool. Read
+[design/tools.md](design/tools.md) for the whole model.
+
+Two taps, both listed in `[taps] implements`:
+
+```toml
+[taps]
+implements = ["tap_perm", "tap_tools", "tap_tool"]
+```
+
+`tap_tools` runs once at startup, without services, and returns the
+declarations:
+
+```rust
+#[plugin_tap]
+pub fn tap_tools() -> Vec<ToolDeclaration> {
+    vec![
+        ToolDeclaration::read(
+            "shop_list_orders",              // <plugin>_<action>
+            "List orders",
+            "List the caller's orders, newest first.",
+            "view own orders",               // a permission from your tap_perm, or a kernel one
+        )
+        .output_schema(serde_json::json!({
+            "type": "object",
+            "properties": {"orders": {"type": "array"}},
+            "required": ["orders"]
+        })),
+        ToolDeclaration::write(
+            "shop_cancel_order",
+            "Cancel an order",
+            "Cancel one of the caller's orders.",
+            "cancel own orders",
+        )
+        .input_schema(serde_json::json!({
+            "type": "object",
+            "properties": {"order": {"type": "string", "minLength": 1}},
+            "required": ["order"]
+        })),
+    ]
+}
+```
+
+A declaration is dropped, with its reason listed on `/admin/plugins` and the
+site still booting, when the name is not `<plugin>_<action>` (`[a-z][a-z0-9_]*`,
+at most 64 characters, starting with your plugin's own name and an underscore),
+when it clashes with a kernel tool or another plugin's, when a schema is not a
+JSON Schema object that compiles, when the permission is neither a kernel
+permission nor one you declare in `tap_perm`, or when a `write` or `destructive`
+tool does not declare that it answers `describe`.
+
+`tap_tool` answers one call. Only the invoker dispatches it, with services and
+the **caller's real permissions**, after it validated the input against your
+schema and checked the permission:
+
+```rust
+#[plugin_tap]
+pub fn tap_tool(request: ToolRequest) -> ToolResponse {
+    match request.tool.as_str() {
+        "shop_list_orders" => ToolResponse::output(serde_json::json!({"orders": orders_of(&request.user_id)})),
+        "shop_cancel_order" => {
+            let order = request.input["order"].as_str().unwrap_or_default();
+            match request.mode {
+                // Describe changes NOTHING. The summary is what a person reads
+                // before deciding to apply the change.
+                ToolMode::Describe => ToolResponse::described(format!("Cancel order {order}")),
+                ToolMode::Execute => match cancel(order, &request.user_id) {
+                    Ok(()) => ToolResponse::output(serde_json::json!({"cancelled": order})),
+                    Err(_) => ToolResponse::not_found("no such order"),
+                },
+            }
+        }
+        other => ToolResponse::not_found(format!("no such tool: {other}")),
+    }
+}
+```
+
+The request is `{tool, input, mode, user_id, channel, proposal_id}` and the
+answer `{ok, output, summary, error}`. A failure carries a kind: `not_found`,
+`invalid_input`, `forbidden` or `conflict` reach the caller as that error;
+anything else is an internal error whose message goes to the log.
+
+**The write policy is the kernel's, not yours.** A `write` or `destructive`
+call runs only for a person in a browser session or a token holding the `apply`
+grant; from MCP, the Assistant or any AI channel it is stored as a proposal a
+person applies at `/admin/proposals`. Your tool never sees that decision: it
+answers `describe` when the kernel stores the proposal, and `execute` when a
+person applies it, as that person. Because a describe must change nothing, each
+plugin proves it in a test with the SDK's contract helper:
+
+```rust
+#[test]
+fn the_write_tools_describe_without_changing_anything() {
+    assert_tools_describe_without_changing_anything(
+        &__inner_tap_tools(),
+        __inner_tap_tool,
+        |declaration| serde_json::json!({"order": "o-1"}), // a valid input
+        || snapshot_of_what_the_tools_change(),            // compared before and after
+    );
+}
+```
+
+Enabling or disabling a plugin adds or removes its tools from the registry
+without a restart for a plugin the running server loaded at startup; the
+registry's change counter (`PluginTools::change_count`) is what MCP turns into
+`notifications/tools/list_changed`.
+
+Replacing a JSON route: a route that served JSON (`ApiResponse::json`) becomes
+a tool; a route that served a page (`ApiResponse::themed`, a form, a redirect)
+stays a route, served by `tap_page`. The old path of a JSON route may stay only
+as a thin adapter declared through the registry.
+
 ---
 
 ## Letting an assistant configure your plugin
 
 A person can configure your plugin by talking to it. You declare what is
-configurable, describe the thing being configured, and answer the model's tool
-calls; the kernel runs the conversation, and **every change the model wants to
-make becomes a proposal a person has to apply**.
+configurable and describe the thing being configured; the model's actions are
+**tools** (see above), and **every change the model wants to make becomes a
+proposal a person has to apply**.
 
 That last part is the whole design. A write tool is never executed because a
-model asked for it. The kernel calls it in `Describe` mode to find out what it
-would do, records a proposal, and only calls it in `Execute` mode when somebody
-clicks Apply on a card they have read. Your write tool has to honour that: in
-`Describe` mode it must change nothing.
+model asked for it. The invoker calls it in `describe` mode to find out what it
+would do, records a proposal, and only calls it in `execute` mode when somebody
+clicks Apply on a card they have read. Risk on the card comes from the tool's
+effect: a `destructive` tool is high risk.
 
-Three taps, all optional, all declared in your manifest:
+Two Assistant taps, both optional, plus the tools your scope names:
 
 ```toml
 [taps]
-implements = ["tap_assistant_scopes", "tap_assistant_context", "tap_assistant_tool"]
+implements = ["tap_perm", "tap_assistant_scopes", "tap_assistant_context", "tap_tools", "tap_tool"]
 
 [capabilities]
 # `user-api` so a tool can check the caller's permission at the moment of the
@@ -2472,7 +2696,8 @@ from `implements` is silently dead. The whole example below is
 ### 1. Declare what can be configured
 
 `tap_assistant_scopes` runs once at startup, without services. Return a scope per
-configurable thing:
+configurable thing. A scope's `tools` are **names of registered tools**, the
+kernel's own or any plugin's:
 
 ```rust
 #[plugin_tap]
@@ -2487,19 +2712,10 @@ pub fn tap_assistant_scopes() -> Vec<AssistantScope> {
         .description("Configure a test widget")
         .prompt("You configure a test widget.")
         .suggestions(["What colour is the widget?", "Make it teal"])
-        .tool(AssistantTool::read("read_widget", "Read the widget's current colour."))
-        .tool(
-            AssistantTool::write(
-                "set_widget_color",
-                "Set the widget's colour.",
-                AssistantRisk::Normal,
-            )
-            .parameters(serde_json::json!({
-                "type": "object",
-                "required": ["color"],
-                "properties": {"color": {"type": "string"}}
-            })),
-        ),
+        .tools([
+            "test_assistant_scope_read_widget",
+            "test_assistant_scope_set_widget_color",
+        ]),
     ]
 }
 ```
@@ -2511,9 +2727,10 @@ you. `String` takes any opaque string of at most 128 bytes. `None` is a site-wid
 scope with no id.
 
 The registry validates each scope and **drops an invalid one with a warning
-rather than failing startup**: names must match `[a-z0-9_]+`, a scope name must
-be unique across every plugin, `parameters` must be a JSON Schema object with
-`"type": "object"`, and there are caps (32 tools, 6 suggestions, an 8 KiB
+rather than failing startup**: the scope name must match `[a-z0-9_]+` and be
+unique across every plugin, every tool must be registered (so a scope naming a
+tool nobody declared, or one whose plugin dropped it, is dropped with the tool's
+name in the reason), and there are caps (32 tools, 6 suggestions, an 8 KiB
 prompt). Dropped scopes are listed at `/admin/system/ai-assistant`, so check
 there first if a scope does not appear.
 
@@ -2544,54 +2761,16 @@ again to the site's configured cap, at a line boundary, and appends
 
 ### 3. Answer tool calls
 
-`tap_assistant_tool` runs with services and the caller's real permissions. It is
-called for a read tool as soon as the model asks, and for a write tool twice:
-once to describe, once to apply.
+Declare the tools in `tap_tools` and answer them in `tap_tool`, as above. The
+Assistant adds nothing to them: it calls them through the invoker on channel
+`assistant`, a read runs when the model asks, and a write becomes a proposal.
+`plugins/test_assistant_scope` shows a read, a write whose `describe` changes
+nothing, and a read that fails on purpose, because a tool saying no has to reach
+the model as a result rather than ending the turn.
 
-```rust
-#[plugin_tap]
-pub fn tap_assistant_tool(call: AssistantToolCall) -> AssistantToolResult {
-    // The kernel checked the scope's permission before opening the
-    // conversation. Check again here, because this is where the change happens.
-    if !host::current_user_has_permission(PERM) {
-        return AssistantToolResult::failed("You do not have permission to configure the widget.");
-    }
-
-    match call.tool.as_str() {
-        "read_widget" => AssistantToolResult::data(
-            serde_json::json!({"color": current_color()}).to_string(),
-        ),
-        "set_widget_color" => {
-            let color = call.arguments["color"].as_str().unwrap_or_default();
-            match call.mode {
-                // Describe changes NOTHING. The summary is the proposal card.
-                AssistantToolMode::Describe => AssistantToolResult::ok(
-                    format!("Would set the widget colour to {color}."),
-                    format!("Set widget color to {color}"),
-                ),
-                AssistantToolMode::Execute => {
-                    host::variables_set("color", color).ok();
-                    AssistantToolResult::ok(
-                        format!("The widget colour is now {color}."),
-                        format!("Widget color is now {color}"),
-                    )
-                }
-            }
-        }
-        other => AssistantToolResult::failed(format!("no such tool: {other}")),
-    }
-}
-```
-
-`content` is what the model reads; `summary` is the one sentence a person reads
-in the transcript, and a `Describe` **must** set it. The kernel truncates
-`content` to the site's cap and appends `[result truncated]`.
-
-A tool the scope did not declare is never dispatched. Arguments are checked
-against your schema for required keys and declared scalar types before you see
-them; anything deeper is yours to validate. A trap, a timeout or an unreadable
-result becomes `ok: false` with a generic message to the model and the detail in
-the log, so one broken tool does not end a conversation.
+A tool the scope did not name is never invoked. The invoker validates the whole
+input against your schema before you see it, and a refusal reaches the model as
+the tool's result, so one broken tool does not end a conversation.
 
 ### Writing a good scope
 
@@ -2925,8 +3104,18 @@ the one `target` kept, and such a link gets `rel="noopener noreferrer"`.
 
 The kernel's accessibility checks apply to plugin components too: an `image`
 field without alt text that is not marked decorative is refused on save, and
-the component renders as an accessibility error rather than as an unlabelled
-image. A page whose headings skip a level is logged as a warning.
+a stored one is not drawn rather than drawn as an unlabelled image. A page
+whose headings skip a level is logged as a warning.
+
+A component that cannot be drawn, because its template fails (a variable it
+does not guard with `default`, a filter given the wrong type), its template is
+missing, or it fails the accessibility checks, hides only itself: the rest of
+the page renders. A visitor sees nothing in its place; someone with `use page
+builder` sees `<div class="pb-render-error" role="note">` saying the
+component, by its `label`, could not be shown, in the canvas and on the page
+(`templates/pb/render-error.html`); a component with zones shows none of its
+children then, on either. The failure is logged with the component type and
+the item.
 
 ### Stylesheets
 
@@ -2934,8 +3123,10 @@ image. A page whose headings skip a level is logged as a warning.
 kernel serves an enabled plugin's `static/` at `/static/plugins/<plugin>/`,
 and a page links each stylesheet in its `<head>` once, and only if a component
 that declares it is on the page. The standard components' styles,
-`/static/css/page-builder.css`, are linked the same way. The editor loads a
-component's stylesheets into the canvas too, so the preview matches the page.
+`/static/css/page-builder.css`, are linked the same way. The editor's canvas
+is a frame that links the site's own sheets (those the stock `base.html`
+links for the item's page) and the stylesheets of the components on the
+canvas, in page order, so the canvas matches the page.
 
 Write the CSS against your own classes, and set colours on the component's
 own elements: the theme colours headings and paragraphs, and a heading on a
@@ -2944,13 +3135,17 @@ as specific (`.promo-cards .promo-cards__title`).
 
 ### In the editor
 
-The editor needs no change for a new component. Each field type has its
-editor control (a textarea for `rich_text` with a server-rendered preview, a
-media library picker with an alt text box and a decorative checkbox for
-`image`, a search box for `reference`, a sortable list for `list`), and the
-canvas shows a plugin component by asking the kernel to render it
-(`POST /api/v1/page-builder/preview`) with the same template, sanitizer and
-checks as the page, so what the editor shows is what the page will show.
+The editor needs no change for a new component, and a component needs no
+React code. Each field type has its editor control (a textarea for
+`rich_text` with a server-rendered preview, a media library picker with an alt
+text box and a decorative checkbox for `image`, a search box for `reference`,
+a sortable list for `list`). The canvas draws every component, the standard
+set's and yours alike, by asking the kernel to render it
+(`POST /api/v1/page-builder/preview`, batched) with the same template,
+sanitizer and checks as the page, in a frame styled by the site's own
+stylesheets, so what the editor shows is what the page will show. A component
+with zones gets the editor's drop zones where its template draws each zone's
+children. See [page-builder.md](page-builder.md#the-canvas).
 
 ### A complete example
 

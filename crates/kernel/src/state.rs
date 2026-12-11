@@ -2,6 +2,7 @@
 
 use crate::redis_conn::BoundedRedis;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
@@ -124,6 +125,10 @@ struct AppStateInner {
 
     /// Assistant scope registry, built once at boot from `tap_assistant_scopes`.
     assistant_scopes: Arc<AssistantRegistry>,
+
+    /// The tools plugins declared from `tap_tools`, live while their plugin is
+    /// enabled (B419e).
+    plugin_tools: Arc<crate::tools::PluginTools>,
     /// Permissions plugins declared through `tap_perm`, collected once at boot.
     plugin_permissions: Arc<crate::plugin::permission_registry::PluginPermissionRegistry>,
 
@@ -259,6 +264,12 @@ struct AppStateInner {
     /// [`services::webauthn::build_webauthn`].
     webauthn: Option<Arc<webauthn_rs::Webauthn>>,
 
+    /// Encryption at rest for small secrets (B350), built from
+    /// `ENCRYPTION_KEY`. `None` when that is unset, which disables every
+    /// feature that needs it (TOTP enrolment is the first) rather than
+    /// storing a secret unencrypted.
+    secret_box: Option<Arc<crate::secret_box::SecretBox>>,
+
     /// The per-user session index backing multi-device session management
     /// (FR-7b / D-36). Extends tower-sessions; does not fork it.
     session_registry: Arc<services::session_registry::SessionRegistry>,
@@ -275,6 +286,13 @@ struct AppStateInner {
     // --- Optional services (available when configured) ---
     /// Email delivery service (available when SMTP_HOST is configured).
     email: Option<Arc<services::email::EmailService>>,
+
+    /// Text message queue and the providers chosen for `message.send` (B318).
+    message: Arc<services::message::MessageService>,
+    /// What is wrong with the startup settings (`crate::site_problems`).
+    site_problems: crate::site_problems::SiteProblems,
+    /// When account mail last logged that it was withheld (Unix seconds).
+    mail_warned_at: std::sync::atomic::AtomicI64,
 
     /// What the email service above was built from, without the secrets, for
     /// the site settings page to show.
@@ -509,6 +527,7 @@ impl AppState {
         // installed on this deployment yet. One warning per start, naming
         // every such entry, so an operator sees a typo rather than silently
         // wondering why the plugin never reaches its destination.
+        let plugin_mail_allow = Arc::new(config.plugin_mail_address_allow.clone());
         let allow_unknown_plugins = config
             .plugin_http_private_allow
             .unknown_plugins(|name| discovered.contains_key(name));
@@ -761,7 +780,8 @@ impl AppState {
             crate::host::http::build_outbound_client(),
         )
         .with_plugin_runtime(plugin_runtime.clone())
-        .with_http_allow(plugin_http_allow.clone());
+        .with_http_allow(plugin_http_allow.clone())
+        .with_mail_address_allow(plugin_mail_allow.clone());
         let email = services::mail_slot::build_transport(
             &config.slots,
             smtp,
@@ -777,6 +797,14 @@ impl AppState {
                 config.mail.clone(),
             ))
         });
+
+        // The text message queue (B318): the providers the operator chose for
+        // `message.send`, none by default, which refuses every send.
+        let message = Arc::new(services::message::MessageService::new(
+            db.clone(),
+            services::message::build_transport(&config.slots, &tap_dispatcher, &slot_services),
+            config.message.clone(),
+        ));
 
         // The geocoding service (`geo.geocode` slot, `SLOT_GEO_GEOCODE`). The
         // providers are the operator's choice, each with the minimum interval
@@ -835,7 +863,9 @@ impl AppState {
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
             let tap_install_email = email.clone();
+            let tap_install_message = message.clone();
             let tap_install_http_allow = plugin_http_allow.clone();
+            let tap_install_mail_allow = plugin_mail_allow.clone();
             tokio::spawn(async move {
                 let http = crate::host::http::build_outbound_client();
                 // The sender drops only when `AppState::new` failed before
@@ -876,10 +906,12 @@ impl AppState {
                     )
                     .with_plugin_runtime(tap_install_dispatcher.runtime().clone())
                     .with_rate_limiter(tap_install_limiter.clone())
-                    .with_http_allow(tap_install_http_allow.clone());
+                    .with_http_allow(tap_install_http_allow.clone())
+                    .with_mail_address_allow(tap_install_mail_allow.clone());
                     if let Some(ref email) = tap_install_email {
                         install_services = install_services.with_email(email.clone());
                     }
+                    install_services = install_services.with_message(tap_install_message.clone());
                     install_services.set_item_service(&items);
                     install_services.set_gather_service(&gather);
                     let install_state =
@@ -997,6 +1029,39 @@ impl AppState {
             Arc::new(registry)
         };
 
+        // Tools plugins declare (B419e), collected the same way: a declaration
+        // is a constant, so it is gathered once here and checked against the
+        // kernel's tools and the permissions that exist. Dispatched without
+        // services. A bad declaration is dropped with a reason, never a failed
+        // boot.
+        let plugin_tools = {
+            let tools_state = RequestState::without_services(UserContext::anonymous());
+            let results = tap_dispatcher
+                .dispatch("tap_tools", "{}", tools_state)
+                .await;
+            let declared: std::collections::HashSet<(String, String)> = plugin_permissions
+                .permissions()
+                .iter()
+                .map(|p| (p.plugin.clone(), p.name.clone()))
+                .collect();
+            let tools = crate::tools::PluginTools::from_tap_results_checked(
+                results
+                    .into_iter()
+                    .map(|r| (r.plugin_name, r.output))
+                    .collect(),
+                &|plugin, permission| {
+                    crate::models::role::KERNEL_PERMISSIONS.contains(&permission)
+                        || declared.contains(&(plugin.to_string(), permission.to_string()))
+                },
+            );
+            // Only the enabled plugins are loaded, so every one that answered is
+            // enabled; keep the live set equal to the enabled set from here on.
+            if !tools.names().is_empty() {
+                info!(count = tools.names().len(), "registered plugin tools");
+            }
+            Arc::new(tools)
+        };
+
         // Assistant scopes, collected the same way and for the same reason: a
         // scope names a route the kernel has to serve and a permission it has to
         // check, so it must be known before the first request. Dispatched
@@ -1012,6 +1077,9 @@ impl AppState {
                     .into_iter()
                     .map(|r| (r.plugin_name, r.output))
                     .collect(),
+                &|name| {
+                    crate::tools::registry().get(name).is_some() || plugin_tools.get(name).is_some()
+                },
             );
             if !registry.is_empty() {
                 info!(count = registry.len(), "registered assistant scopes");
@@ -1296,6 +1364,7 @@ impl AppState {
         // cron and queue-worker paths get it from `CronService` below.
         .with_rate_limiter(rate_limiter.clone())
         .with_http_allow(plugin_http_allow.clone())
+        .with_mail_address_allow(plugin_mail_allow.clone())
         // One registry for the whole process, so its parsed-key cache (B273)
         // is shared across every request-path plugin call.
         .with_crypto_keys(Arc::new(services::crypto_keys::CryptoKeyRegistry::new(
@@ -1304,6 +1373,7 @@ impl AppState {
         if let Some(ref email) = email {
             tap_services = tap_services.with_email(email.clone());
         }
+        tap_services = tap_services.with_message(message.clone());
         let tap_services = tap_services;
 
         // Create item service (needs tap_services for presave/insert/update taps;
@@ -1342,6 +1412,7 @@ impl AppState {
         // lines above sees this binding, and neither side keeps the other
         // alive.
         tap_services.set_item_service(&items);
+        tap_services.set_search_service(&search);
 
         // And the gather service, for the `query` host interface, by the same
         // shared, weak cell.
@@ -1388,6 +1459,7 @@ impl AppState {
         // `tap_queue_worker` dispatch honor the same per-plugin grants a
         // request-path call does.
         cron.set_http_allow(plugin_http_allow.clone());
+        cron.set_mail_address_allow(plugin_mail_allow.clone());
 
         // Create batch service
         let batch = Arc::new(BatchService::new(redis.clone()));
@@ -1512,6 +1584,10 @@ impl AppState {
             }
         };
 
+        let secret_box = config
+            .encryption_key
+            .map(|key| Arc::new(crate::secret_box::SecretBox::new(*key.as_bytes())));
+
         // The per-user session index. Its TTL matches the session's own
         // inactivity expiry so the registry and the sessions it describes
         // cannot disagree about what is still alive.
@@ -1614,6 +1690,7 @@ impl AppState {
             audit.clone(),
         );
         cron.set_email_service(email.clone());
+        cron.set_message_service(message.clone());
         cron.set_archive_worker(services::data_export::ArchiveWorker {
             pool: db.clone(),
             storage: files.storage().clone(),
@@ -1728,6 +1805,7 @@ impl AppState {
                 plugin_permissions,
                 plugin_admin_nav,
                 assistant_scopes,
+                plugin_tools,
                 content_types,
                 field_kinds,
                 record_types,
@@ -1762,10 +1840,18 @@ impl AppState {
                 menu_links,
                 security_audit,
                 webauthn,
+                secret_box,
                 session_registry,
                 recovery_flows,
                 recovery_providers,
+                mail_warned_at: std::sync::atomic::AtomicI64::new(0),
+                site_problems: crate::site_problems::detect(
+                    &config.site_url,
+                    email.is_some(),
+                    &config.smtp_from_email,
+                ),
                 email,
+                message: message.clone(),
                 smtp_summary: config.smtp_summary(),
                 slots: config.slots.clone(),
                 geo,
@@ -1825,6 +1911,31 @@ impl AppState {
             tenant_domains
                 .clone()
                 .spawn_refresh(state.db().clone(), TENANT_DOMAIN_REFRESH);
+            // Which catalogue plugins each blog runs (hosted tenancy part 10).
+            // Without it a blog would run every plugin, the ones it disabled
+            // included, so a failed read stops the start.
+            crate::plugin::blog_plugins::reload(state.db())
+                .await
+                .context("failed to load per blog plugin enabling")?;
+            // A bump reloads at once; this bounds how long a missed one
+            // lasts, and ends with the state.
+            let weak = Arc::downgrade(&state.inner);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(TENANT_DOMAIN_REFRESH);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let db = inner.db.clone();
+                    drop(inner);
+                    if let Err(e) = crate::plugin::blog_plugins::reload(&db).await {
+                        warn!(error = %e, "periodic reload of per blog plugin enabling failed");
+                    }
+                }
+            });
         }
 
         // The themes in use (`theme::registry`), read once here.
@@ -1833,6 +1944,12 @@ impl AppState {
         // The stored text formats, which every render reads synchronously.
         if let Err(e) = crate::content::text_format::reload(state.db()).await {
             warn!(error = %e, "failed to load text formats; using the built-in definitions");
+        }
+
+        // The vote kinds (`votes::kinds`), which the vote routes and the gather
+        // registry read synchronously.
+        if let Err(e) = crate::votes::kinds::reload(state.db()).await {
+            warn!(error = %e, "failed to load vote kinds; no kind accepts votes");
         }
 
         // The stored lens configurations (`display::store`), which every item
@@ -1946,6 +2063,12 @@ impl AppState {
                     return false;
                 }
             }
+            CacheKind::VoteKinds => {
+                if let Err(e) = crate::votes::kinds::reload(self.db()).await {
+                    warn!(error = %e, "failed to reload vote kinds after a bump");
+                    return false;
+                }
+            }
             CacheKind::TenantDomains => {
                 // As at startup: only host resolution reads the directory, so
                 // no other mode pays a query for a bump.
@@ -1957,6 +2080,22 @@ impl AppState {
                     warn!(error = %e, "failed to reload tenant domains after a bump");
                     return false;
                 }
+            }
+            CacheKind::BlogPlugins => {
+                // As at startup: only a blog's own host reads it, which only
+                // host resolution has.
+                if matches!(
+                    self.runtime().tenant_resolution,
+                    crate::middleware::TenantResolution::Host
+                ) && let Err(e) = crate::plugin::blog_plugins::reload(self.db()).await
+                {
+                    warn!(error = %e, "failed to reload per blog plugin enabling after a bump");
+                    return false;
+                }
+                // The cached `tap_field_access` answers came from the plugins
+                // a blog ran then. Their keys carry the snapshot's epoch, so
+                // none is read again; this frees them.
+                self.items().flush_field_access_cache();
             }
             CacheKind::GroupTypes => {
                 let rules = self.inner.items.group_rules();
@@ -2014,14 +2153,35 @@ impl AppState {
         self.inner.plugin_static_dirs.get(name)
     }
 
-    /// Check if a plugin is enabled at runtime.
+    /// Check if a plugin is enabled at runtime, in the current scope: enabled
+    /// network wide and, on a blog's own host, run by that blog
+    /// (`plugin::blog_plugins`, hosted tenancy part 10). A plugin a blog does
+    /// not run is disabled there exactly as one disabled network wide is.
     pub fn is_plugin_enabled(&self, plugin: &str) -> bool {
         self.inner.enabled_plugins.read().contains(plugin)
+            && crate::plugin::blog_plugins::active_here(plugin)
     }
 
-    /// Get a snapshot of the enabled plugin names.
+    /// Get a snapshot of the enabled plugin names, in the current scope (see
+    /// [`Self::is_plugin_enabled`]).
     pub fn enabled_plugins(&self) -> std::collections::HashSet<String> {
+        let mut enabled = self.inner.enabled_plugins.read().clone();
+        if crate::tenant_scope::blog_host_tenant().is_some() {
+            enabled.retain(|plugin| crate::plugin::blog_plugins::active_here(plugin));
+        }
+        enabled
+    }
+
+    /// The plugins enabled network wide, whatever the current scope: the
+    /// catalogue a blog is offered from.
+    pub fn network_enabled_plugins(&self) -> std::collections::HashSet<String> {
         self.inner.enabled_plugins.read().clone()
+    }
+
+    /// Whether `plugin` is enabled network wide, whatever the current scope:
+    /// [`Self::network_enabled_plugins`] for one name, copying nothing.
+    pub fn is_network_enabled(&self, plugin: &str) -> bool {
+        self.inner.enabled_plugins.read().contains(plugin)
     }
 
     /// Update the in-memory enabled state for a plugin.
@@ -2033,6 +2193,7 @@ impl AppState {
     /// When enabling `"comments"`, this also late-initializes the
     /// `CommentService` if it wasn't created at startup.
     pub fn set_plugin_enabled(&self, plugin: &str, enabled: bool) {
+        self.inner.plugin_tools.set_plugin_live(plugin, enabled);
         let mut set = self.inner.enabled_plugins.write();
         if enabled {
             set.insert(plugin.to_string());
@@ -2088,6 +2249,11 @@ impl AppState {
     /// The serialized `/api/openapi.json` document.
     pub fn openapi(&self) -> &Arc<str> {
         &self.inner.openapi
+    }
+
+    /// The tools plugins declared, live while their plugin is enabled.
+    pub fn plugin_tools(&self) -> &Arc<crate::tools::PluginTools> {
+        &self.inner.plugin_tools
     }
 
     /// Get the assistant scope registry.
@@ -2346,6 +2512,60 @@ impl AppState {
         self.inner.email.as_ref()
     }
 
+    /// The text message queue (B318).
+    pub fn message(&self) -> &Arc<services::message::MessageService> {
+        &self.inner.message
+    }
+
+    /// What is wrong with the startup settings.
+    pub fn site_problems(&self) -> &crate::site_problems::SiteProblems {
+        &self.inner.site_problems
+    }
+
+    /// The problems to show the request being handled: none unless it reached
+    /// the site at a public address.
+    pub fn visible_site_problems(&self) -> Option<&crate::site_problems::SiteProblems> {
+        (self.inner.site_problems.any() && crate::site_problems::request_public_host().is_some())
+            .then_some(&self.inner.site_problems)
+    }
+
+    /// Whether account mail must not be sent on the request being handled: it
+    /// reached the site at a public address and the settings cannot send mail
+    /// whose links open. Logs one warning when so.
+    pub fn account_mail_unavailable(&self) -> bool {
+        let Some(problems) = self.visible_site_problems() else {
+            return false;
+        };
+        // An anonymous visitor can trigger this on every attempt, so the
+        // warning is given at most once a minute.
+        let now = chrono::Utc::now().timestamp();
+        let last = self.inner.mail_warned_at.load(Ordering::Relaxed);
+        if now - last >= 60
+            && self
+                .inner
+                .mail_warned_at
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                site_url = %problems.site_url,
+                site_address_unusable = problems.site_address,
+                no_mail_transport = problems.no_mail,
+                "account mail not sent: SITE_URL is unset or loopback, or no mail transport is configured"
+            );
+        }
+        true
+    }
+
+    /// The email service for account mail (verification, reset, new account
+    /// notice): none when [`Self::account_mail_unavailable`].
+    pub fn account_mail(&self) -> Option<&Arc<services::email::EmailService>> {
+        if self.account_mail_unavailable() {
+            return None;
+        }
+        self.email()
+    }
+
     /// The operator's provider choice for every slot.
     pub fn slots(&self) -> &crate::slots::SlotChoices {
         &self.inner.slots
@@ -2376,6 +2596,12 @@ impl AppState {
     /// for this run.
     pub fn webauthn(&self) -> Option<&Arc<webauthn_rs::Webauthn>> {
         self.inner.webauthn.as_ref()
+    }
+
+    /// Encryption at rest for small secrets (B350), or `None` when
+    /// `ENCRYPTION_KEY` is unset and every feature that needs it is disabled.
+    pub fn secret_box(&self) -> Option<&Arc<crate::secret_box::SecretBox>> {
+        self.inner.secret_box.as_ref()
     }
 
     /// The per-user session index (FR-7b / D-36).
@@ -2411,18 +2637,33 @@ impl AppState {
     }
 
     /// Get the image style service (if image_styles plugin is enabled).
+    ///
+    /// `None` on a blog that does not run `trovato_image_styles` (hosted
+    /// tenancy part 10).
     pub fn image_styles(&self) -> Option<&Arc<services::image_style::ImageStyleService>> {
-        self.inner.image_styles.as_ref()
+        self.inner
+            .image_styles
+            .as_ref()
+            .filter(|_| crate::plugin::blog_plugins::active_here("trovato_image_styles"))
     }
 
-    /// Get the OAuth2 service (if oauth2 plugin is enabled).
+    /// Get the OAuth2 service (if oauth2 plugin is enabled). `None` on a blog
+    /// that does not run `trovato_oauth2` (hosted tenancy part 10), so a token
+    /// it issued elsewhere authenticates nothing there.
     pub fn oauth(&self) -> Option<&Arc<services::oauth::OAuthService>> {
-        self.inner.oauth.as_ref()
+        self.inner
+            .oauth
+            .as_ref()
+            .filter(|_| crate::plugin::blog_plugins::active_here("trovato_oauth2"))
     }
 
-    /// Get the locale service (if locale plugin is enabled).
+    /// Get the locale service (if locale plugin is enabled). `None` on a blog
+    /// that does not run `trovato_locale` (hosted tenancy part 10).
     pub fn locale(&self) -> Option<&Arc<services::locale::LocaleService>> {
-        self.inner.locale.as_ref()
+        self.inner
+            .locale
+            .as_ref()
+            .filter(|_| crate::plugin::blog_plugins::active_here("trovato_locale"))
     }
 
     /// The redirect cache, while the redirects plugin is enabled.
@@ -2604,12 +2845,34 @@ impl AppState {
             ));
         }
 
+        if let Some(state) = self.inner.message.breaker_state() {
+            circuit_breakers.push((
+                "message_send".to_string(),
+                CircuitBreakerHealth {
+                    state: state.to_string(),
+                },
+            ));
+        }
+
         HealthReport {
             db,
             redis,
             plugins,
             optional,
             circuit_breakers,
+            configuration: HealthConfiguration {
+                site_url: self.inner.site_problems.site_address.then(|| {
+                    format!(
+                        "SITE_URL is unset or loopback ({})",
+                        self.inner.site_problems.site_url
+                    )
+                }),
+                mail: self
+                    .inner
+                    .site_problems
+                    .no_mail
+                    .then(|| "no mail transport".to_string()),
+            },
         }
     }
 }
@@ -2636,6 +2899,19 @@ pub struct HealthReport {
     pub optional: Vec<(String, ServiceHealth)>,
     /// Circuit breaker states for external services.
     pub circuit_breakers: Vec<(String, CircuitBreakerHealth)>,
+    /// Settings that make the site misbehave without making it unavailable.
+    pub configuration: HealthConfiguration,
+}
+
+/// Configuration problems in a [`HealthReport`]: each entry is `null` when the
+/// setting is fine. A misconfiguration is not an outage, so these never change
+/// the probe's status word.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HealthConfiguration {
+    /// What is wrong with `SITE_URL`.
+    pub site_url: Option<String>,
+    /// What is wrong with the mail setup.
+    pub mail: Option<String>,
 }
 
 /// Circuit breaker health status.

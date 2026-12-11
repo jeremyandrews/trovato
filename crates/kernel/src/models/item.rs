@@ -138,8 +138,14 @@ pub struct ModeratedItem {
     pub author_id: Uuid,
     /// When the latest revision was saved, a Unix timestamp.
     pub changed: i64,
-    /// The latest revision's state: `draft` or `archived`.
+    /// The latest revision's state: a state id of the workflow the item's
+    /// type uses, never a published one (`Item::list_moderated` excludes
+    /// those). Look it up in that type's workflow for a label; the id alone
+    /// does not say which workflow produced it.
     pub state: String,
+    /// The id of the workflow that read `state`; `None` when the caller named
+    /// no workflows (the legacy [`Item::list_moderated`]).
+    pub workflow: Option<String>,
     /// Whether the latest revision is a draft ahead of the published one.
     pub ahead: bool,
 }
@@ -430,14 +436,21 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None, None).await
+        Self::create_with_file_refs(pool, input, None, None, None, None, None).await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
     /// the files they name) in the same transaction when `refs` is given. See
     /// [`crate::content::file_refs`]. `created` sets the authored on time;
     /// `None` is now. `group` writes a new group's counts and creator
-    /// membership in the same transaction.
+    /// membership in the same transaction. The row's side effects (its unique
+    /// claims, [`crate::content::item_write::apply_row_effects`]) are written
+    /// in it too.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::content::InvalidFieldValues`] when a unique value is another
+    /// item's, or a statement's failure; nothing is written either way.
     pub(crate) async fn create_with_file_refs(
         pool: &PgPool,
         input: CreateItem,
@@ -445,6 +458,7 @@ impl Item {
         created: Option<i64>,
         moderation_state: Option<&str>,
         group: Option<&crate::group::GroupSeed>,
+        retention_days: Option<i32>,
     ) -> Result<Self> {
         let now = chrono::Utc::now().timestamp();
         let item_id = Uuid::now_v7();
@@ -456,10 +470,11 @@ impl Item {
         // Insert item (without current_revision_id first)
         sqlx::query(
             r#"
-            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id)
+            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                     COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
-                    $12, $13, $15)
+                    $12, $13, $15,
+                    COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4)))
             "#,
         )
         .bind(item_id)
@@ -483,6 +498,8 @@ impl Item {
         .bind(LIVE_STAGE_ID)
         // The request's blog, or the default tenant outside a `host` request.
         .bind(crate::tenant_scope::write_tenant())
+        // `None` takes the author's own default, `users.data_retention_days`.
+        .bind(retention_days)
         .execute(&mut *tx)
         .await
         .context("failed to insert item")?;
@@ -490,8 +507,9 @@ impl Item {
         // Insert initial revision
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2))
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
+                    (SELECT retention_days FROM item WHERE id = $2))
             "#,
         )
         .bind(revision_id)
@@ -521,6 +539,18 @@ impl Item {
         if let Some(group) = group {
             group.write(&mut tx, item_id).await?;
         }
+        let fields = input.fields.unwrap_or_else(|| serde_json::json!({}));
+        crate::content::item_write::apply_row_effects(
+            &mut tx,
+            None,
+            Some(crate::content::item_write::ItemRow {
+                id: item_id,
+                item_type: &input.item_type,
+                fields: &fields,
+            }),
+            crate::content::item_write::WriteStage::Row,
+        )
+        .await?;
 
         tx.commit().await.context("failed to commit transaction")?;
 
@@ -537,12 +567,38 @@ impl Item {
         author_id: Uuid,
         input: UpdateItem,
     ) -> Result<Option<Self>> {
-        Self::update_with_file_refs(pool, id, author_id, input, None, None).await
+        Self::update_with_file_refs(pool, id, author_id, input, None, None, None).await
+    }
+
+    /// The item row `id`, locked `FOR UPDATE` in the caller's transaction:
+    /// every write of the item that builds on what is stored reads it here
+    /// first, so two writes of one item are serialized and the second builds
+    /// on what the first wrote. `None` when the request's blog has no such
+    /// item.
+    async fn lock_row(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Self>> {
+        sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
+             comment_mode FROM item WHERE id = $1{} FOR UPDATE",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .context("failed to lock the item row")
     }
 
     /// [`Self::update`], also rewriting the item's file references (and
     /// promoting the files they name) in the same transaction when `refs` is
-    /// given. See [`crate::content::file_refs`].
+    /// given. See [`crate::content::file_refs`]. The row's side effects (its
+    /// unique claims, [`crate::content::item_write::apply_row_effects`]) are
+    /// written in the same transaction.
+    ///
+    /// The item row is locked as the transaction's first statement and the
+    /// update is built over it, not over a copy read earlier. With `check`,
+    /// the write is judged again over the locked row's title and fields
+    /// ([`crate::content::item_checks::LockedCheck::run`]) and rolled back on
+    /// a refusal.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
         id: Uuid,
@@ -550,37 +606,53 @@ impl Item {
         input: UpdateItem,
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
+        check: Option<&crate::content::item_checks::LockedCheck>,
     ) -> Result<Option<Self>> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
 
-        // Fetch current item
-        let Some(current) = Self::find_by_id(pool, id).await? else {
+        let mut tx = pool.begin().await.context("failed to start transaction")?;
+        let Some(current) = Self::lock_row(&mut tx, id).await? else {
             return Ok(None);
         };
+        if let Some(check) = check {
+            check
+                .run(
+                    &mut tx,
+                    input.fields.as_ref(),
+                    input.title.as_deref(),
+                    &current.fields,
+                    &current.title,
+                )
+                .await?;
+        }
 
         // Each top level value the input leaves `None` keeps the stored one.
         // `fields` is replaced whole when given: the caller has already built
         // the complete map (a form save starts from the stored fields, see
         // `content::submission::build_item_fields`).
+        // What the row held, for the side effects of what it now holds: its
+        // field map only when the input replaces it.
+        let item_type = current.item_type;
+        let (fields, replaced) = match input.fields {
+            Some(fields) => (fields, Some(current.fields)),
+            None => (current.fields, None),
+        };
         let title = input.title.unwrap_or(current.title);
         let status = input.status.unwrap_or(current.status);
         let promote = input.promote.unwrap_or(current.promote);
         let sticky = input.sticky.unwrap_or(current.sticky);
-        let fields = input.fields.unwrap_or(current.fields);
         let log = input.log;
         let stage_id = input.stage_id.unwrap_or(current.stage_id);
         let item_author = input.author_id.unwrap_or(current.author_id);
         let created = input.created.unwrap_or(current.created);
 
-        // Start transaction
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
-
         // Create new revision FIRST (before updating item to point to it)
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2))
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
+                    (SELECT retention_days FROM item WHERE id = $2))
             "#,
         )
         .bind(revision_id)
@@ -634,11 +706,28 @@ impl Item {
         // narrowed to this item.
         if stage_id != current.stage_id {
             crate::stage::move_dependents(&mut tx, current.stage_id, stage_id, Some(id)).await?;
+            crate::content::item_write::move_claims(&mut tx, &[id], current.stage_id, stage_id)
+                .await?;
         }
 
         if let Some(refs) = refs {
             crate::content::file_refs::sync_item_file_references(&mut tx, id, refs).await?;
         }
+        crate::content::item_write::apply_row_effects(
+            &mut tx,
+            Some(crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: replaced.as_ref().unwrap_or(&fields),
+            }),
+            Some(crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &fields,
+            }),
+            crate::content::item_write::WriteStage::Row,
+        )
+        .await?;
 
         tx.commit().await.context("failed to commit transaction")?;
         // A menu label mirrors its target's title, and a stage move took the
@@ -663,6 +752,94 @@ impl Item {
         .await
         .context("failed to set the item's comment mode")?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Set the item's retention window: it is deleted that many days after
+    /// its `created` time. `None` clears it (kept indefinitely). Not
+    /// revisioned: revisions made later copy it, ones already made keep what
+    /// they were written with. `false` when no row matched.
+    pub async fn set_retention(pool: &PgPool, id: Uuid, days: Option<i32>) -> Result<bool> {
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE item SET retention_days = $1 WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(days)
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to set the item's retention")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Whether `id` is still past its retention window at `now`: read again
+    /// just before a delete, so an edit that cleared or extended the window
+    /// since the batch was selected keeps the item.
+    pub async fn is_expired(pool: &PgPool, id: Uuid, now: i64) -> Result<bool> {
+        let expired: Option<bool> = sqlx::query_scalar(
+            "SELECT retention_days IS NOT NULL \
+                    AND created + retention_days::bigint * 86400 <= $2 \
+             FROM item WHERE id = $1",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_optional(pool)
+        .await
+        .context("failed to recheck the item's expiry")?;
+        Ok(expired.unwrap_or(false))
+    }
+
+    /// `(id, tenant id)` of items whose retention window has passed at `now`
+    /// (a Unix timestamp), oldest expiry first, at most `limit`, leaving out
+    /// the ids in `skip` (ones this run could not delete). An item with no
+    /// `retention_days` is never listed. Reads the partial index on the expiry.
+    pub async fn expired_ids(
+        pool: &PgPool,
+        now: i64,
+        limit: i64,
+        skip: &[Uuid],
+    ) -> Result<Vec<(Uuid, Uuid)>> {
+        sqlx::query_as(
+            "SELECT id, tenant_id FROM item \
+             WHERE retention_days IS NOT NULL \
+               AND created + retention_days::bigint * 86400 <= $1 \
+               AND id <> ALL($3) \
+             ORDER BY created + retention_days::bigint * 86400, id \
+             LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .bind(skip)
+        .fetch_all(pool)
+        .await
+        .context("failed to find expired items")
+    }
+
+    /// `(item id, revision id)` of past revisions whose own retention window
+    /// has passed at `now`, at most `limit`, leaving out `skip`. A revision that is its item's
+    /// current one, or a stage's pending one, is never listed.
+    pub async fn expired_revisions(
+        pool: &PgPool,
+        now: i64,
+        limit: i64,
+        skip: &[Uuid],
+    ) -> Result<Vec<(Uuid, Uuid)>> {
+        sqlx::query_as(
+            "SELECT r.item_id, r.id FROM item_revision r \
+             JOIN item i ON i.id = r.item_id \
+             WHERE r.retention_days IS NOT NULL \
+               AND r.created + r.retention_days::bigint * 86400 <= $1 \
+               AND r.id IS DISTINCT FROM i.current_revision_id \
+               AND NOT EXISTS (SELECT 1 FROM stage_item_revision s WHERE s.revision_id = r.id) \
+               AND r.id <> ALL($3) \
+             ORDER BY r.created + r.retention_days::bigint * 86400, r.id \
+             LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .bind(skip)
+        .fetch_all(pool)
+        .await
+        .context("failed to find expired revisions")
     }
 
     /// Delete an item and all its revisions.
@@ -823,28 +1000,119 @@ impl Item {
         log: Option<&str>,
         moderation_state: &str,
     ) -> Result<Uuid> {
+        Self::insert_forward_revision_checked(
+            pool,
+            id,
+            author_id,
+            Some(title),
+            Some(fields.clone()),
+            log,
+            moderation_state,
+            None,
+        )
+        .await
+    }
+
+    /// Lock the item row `id` (`FOR UPDATE`) in the caller's transaction, as
+    /// its own statement: `false` when the request's blog has no such item.
+    ///
+    /// A revision or stage pointer the save builds on is read by the next
+    /// statement, which at `READ COMMITTED` takes its snapshot once the lock
+    /// is granted, so it sees whatever the writer that held the lock committed.
+    /// Read in the locking statement itself, it would come from the snapshot
+    /// taken before the wait: a revision writer does not change the item row,
+    /// so nothing would make PostgreSQL read it again.
+    async fn lock_item_row(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool> {
+        let locked: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT 1 FROM item WHERE id = $1{} FOR UPDATE",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .context("failed to lock the item row")?;
+        Ok(locked.is_some())
+    }
+
+    /// [`Self::insert_forward_revision`] built over the revision it continues
+    /// as read under the item's row lock: the latest revision of its Live
+    /// history (the item row when it has none). `title` and `fields` the write
+    /// leaves `None` are that revision's; with `check`, the write is judged
+    /// again over its title and fields, and nothing is written on a refusal.
+    /// Returns the revision's id.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn insert_forward_revision_checked(
+        pool: &PgPool,
+        id: Uuid,
+        author_id: Uuid,
+        title: Option<&str>,
+        fields: Option<serde_json::Value>,
+        log: Option<&str>,
+        moderation_state: &str,
+        check: Option<&crate::content::item_checks::LockedCheck>,
+    ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
-        // The revision takes its item's blog, and only an item the request's
-        // blog can see takes one: on another blog's item nothing is written.
+        let mut tx = pool
+            .begin()
+            .await
+            .context("failed to start a forward revision")?;
+        // Only an item the request's blog can see takes a revision.
+        if !Self::lock_item_row(&mut tx, id).await? {
+            anyhow::bail!("item not found: {id}");
+        }
+        let continued = if check.is_some() || title.is_none() || fields.is_none() {
+            let row: (String, serde_json::Value) = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) FROM item i \
+                 LEFT JOIN LATERAL (SELECT ir.title, ir.fields FROM ({newest}) w \
+                 JOIN item_revision ir ON ir.id = w.rid ORDER BY w.at DESC, w.ord DESC LIMIT 1) r \
+                 ON true WHERE i.id = $1",
+                newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
+            )))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .context("failed to read the revision a forward revision continues")?;
+            Some(row)
+        } else {
+            None
+        };
+        if let (Some(check), Some((locked_title, locked_fields))) = (check, &continued) {
+            check
+                .run(&mut tx, fields.as_ref(), title, locked_fields, locked_title)
+                .await?;
+        }
+        let (title, fields) = match continued {
+            Some((latest_title, latest_fields)) => (
+                title.map_or(latest_title, str::to_string),
+                fields.unwrap_or(latest_fields),
+            ),
+            None => (
+                title.unwrap_or_default().to_string(),
+                fields.unwrap_or_default(),
+            ),
+        };
         let inserted = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id) \
-             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id FROM item WHERE id = $2{}",
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
+             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
         .bind(id)
         .bind(author_id)
-        .bind(title)
-        .bind(fields)
+        .bind(&title)
+        .bind(&fields)
         .bind(chrono::Utc::now().timestamp())
         .bind(log)
         .bind(moderation_state)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .context("failed to insert a forward revision")?;
         if inserted.rows_affected() == 0 {
             anyhow::bail!("item not found: {id}");
         }
+        tx.commit()
+            .await
+            .context("failed to commit a forward revision")?;
         Ok(revision_id)
     }
 
@@ -866,22 +1134,90 @@ impl Item {
         moderation_state: Option<&str>,
         base: Option<Uuid>,
     ) -> Result<Uuid> {
+        Self::insert_stage_revision_checked(
+            pool,
+            id,
+            stage,
+            author_id,
+            Some(title),
+            status,
+            Some(fields.clone()),
+            log,
+            moderation_state,
+            base,
+            None,
+        )
+        .await
+        .map(|(revision_id, _, _)| revision_id)
+    }
+
+    /// [`Self::insert_stage_revision`] built over the version it continues as
+    /// read under the item's row lock: the stage's pending revision, or the
+    /// item as it is when the stage has none. `title` and `fields` the write
+    /// leaves `None` are that version's; with `check`, the write is judged
+    /// again over its title and fields, and nothing is written on a refusal.
+    /// The revision's unique values are claimed for the stage
+    /// ([`crate::content::item_write::apply_row_effects`]) in the same
+    /// transaction. Returns the revision's id, title and fields.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn insert_stage_revision_checked(
+        pool: &PgPool,
+        id: Uuid,
+        stage: Uuid,
+        author_id: Uuid,
+        title: Option<&str>,
+        status: i16,
+        fields: Option<serde_json::Value>,
+        log: Option<&str>,
+        moderation_state: Option<&str>,
+        base: Option<Uuid>,
+        check: Option<&crate::content::item_checks::LockedCheck>,
+    ) -> Result<(Uuid, String, serde_json::Value)> {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let mut tx = pool.begin().await.context("failed to start a stage save")?;
         // The revision takes its item's blog; another blog's item takes none.
+        if !Self::lock_item_row(&mut tx, id).await? {
+            anyhow::bail!("item not found: {id}");
+        }
+        // Always read: the version continued is also what the stage held
+        // before, whose unique claims the save may release.
+        let (item_type, pending_title, previous): (String, String, serde_json::Value) =
+            sqlx::query_as(
+                "SELECT i.type, COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) \
+                 FROM item i \
+                 LEFT JOIN stage_item_revision p ON p.item_id = i.id AND p.stage_id = $2 \
+                 LEFT JOIN item_revision r ON r.id = p.revision_id \
+                 WHERE i.id = $1",
+            )
+            .bind(id)
+            .bind(stage)
+            .fetch_one(&mut *tx)
+            .await
+            .context("failed to read the version a stage save continues")?;
+        if let Some(check) = check {
+            check
+                .run(&mut tx, fields.as_ref(), title, &previous, &pending_title)
+                .await?;
+        }
+        let title = title.map_or(pending_title, str::to_string);
+        // What the stage held, kept apart only when the save replaces it.
+        let (fields, replaced) = match fields {
+            Some(fields) => (fields, Some(previous)),
+            None => (previous, None),
+        };
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
-             log, moderation_state, tenant_id, stage_id) \
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10 FROM item WHERE id = $2{}",
+             log, moderation_state, tenant_id, stage_id, retention_days) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10, retention_days FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
         .bind(id)
         .bind(author_id)
-        .bind(title)
+        .bind(&title)
         .bind(status)
-        .bind(fields)
+        .bind(&fields)
         .bind(now)
         .bind(log)
         .bind(moderation_state)
@@ -893,8 +1229,23 @@ impl Item {
             anyhow::bail!("item not found: {id}");
         }
         Self::point_stage_at(&mut tx, stage, id, revision_id, base, author_id, now).await?;
+        crate::content::item_write::apply_row_effects(
+            &mut tx,
+            Some(crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: replaced.as_ref().unwrap_or(&fields),
+            }),
+            Some(crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &fields,
+            }),
+            crate::content::item_write::WriteStage::Pending(stage),
+        )
+        .await?;
         tx.commit().await.context("failed to commit a stage save")?;
-        Ok(revision_id)
+        Ok((revision_id, title, fields))
     }
 
     /// Point `stage` at `revision` of item `id`. The stage's first edit of the
@@ -961,19 +1312,70 @@ impl Item {
     }
 
     /// The items of moderated types whose latest revision is not published,
-    /// newest change first: the moderated content list. `state` narrows it to
-    /// one state. A revision saved before its type was moderated reads its
-    /// state from its status, as `content::moderation::state_of` does.
+    /// newest change first: the moderated content list, for a caller that only
+    /// ever deals with the shipped editorial workflow's `published` state.
+    /// `state` narrows it to one state. A revision saved before its type was
+    /// moderated reads its state from its status, as
+    /// `content::moderation::ModerationWorkflow::state_of` does.
+    ///
+    /// A thin wrapper over [`Self::list_moderated_for_workflows`], which a
+    /// caller juggling more than one workflow's published states needs.
     pub async fn list_moderated(
         pool: &PgPool,
         state: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ModeratedItem>> {
+        let only = state.map(|s| vec![s.to_string()]);
+        Self::list_moderated_for_workflows(
+            pool,
+            &[],
+            &["published".to_string()],
+            only.as_deref(),
+            None,
+            limit,
+        )
+        .await
+    }
+
+    /// [`Self::list_moderated`], excluding every state in `published_states`
+    /// rather than the literal `published`, and narrowed to `only` when given
+    /// (a single-state filter, or the dashboard's set of states a reviewer
+    /// should see): what a site with more than one moderation workflow in use
+    /// needs, since a workflow may name its published state something other
+    /// than `published`.
+    pub async fn list_moderated_for_workflows(
+        pool: &PgPool,
+        types: &[(String, crate::content::moderation::ModerationWorkflow)],
+        published_states: &[String],
+        only: Option<&[String]>,
+        workflow: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ModeratedItem>> {
+        // Each moderated type's workflow, so a stored state its workflow no
+        // longer names (or none, from before the type was moderated) is read
+        // as the write path reads it: from the revision's status.
+        let resolved = serde_json::Value::Array(
+            types
+                .iter()
+                .map(|(item_type, w)| {
+                    serde_json::json!({
+                        "type": item_type,
+                        "wf": w.id,
+                        "known": w.states.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                        "pub": w.state_of(None, 1),
+                        "def": w.state_of(None, 0),
+                    })
+                })
+                .collect(),
+        );
         sqlx::query_as::<_, ModeratedItem>(AssertSqlSafe(format!(
-            "SELECT id, item_type, title, author_id, changed, state, ahead FROM ( \
+            "SELECT id, item_type, title, author_id, changed, state, workflow, ahead FROM ( \
                  SELECT i.id, i.type AS item_type, r.title, r.author_id, r.created AS changed, \
-                        COALESCE(r.moderation_state, \
-                                 CASE WHEN r.status = 1 THEN 'published' ELSE 'draft' END) AS state, \
+                        CASE WHEN m.type IS NULL THEN COALESCE(r.moderation_state, \
+                                 CASE WHEN r.status = 1 THEN 'published' ELSE 'draft' END) \
+                             WHEN r.moderation_state = ANY(m.known) THEN r.moderation_state \
+                             WHEN r.status = 1 THEN m.pub ELSE m.def END AS state, \
+                        m.wf AS workflow, \
                         (r.id IS DISTINCT FROM i.current_revision_id) AS ahead \
                  FROM item i \
                  JOIN item_type t ON t.type = i.type AND t.settings -> 'moderation' = 'true'::jsonb{tenant} \
@@ -982,14 +1384,20 @@ impl Item {
                      FROM ({newest}) w JOIN item_revision ir ON ir.id = w.rid \
                      ORDER BY w.at DESC, w.ord DESC LIMIT 1 \
                  ) r ON true \
+                 LEFT JOIN jsonb_to_recordset($4::jsonb) \
+                     AS m(type text, wf text, known text[], pub text, def text) ON m.type = i.type \
              ) latest \
-             WHERE state <> 'published' AND ($1::text IS NULL OR state = $1) \
-             ORDER BY changed DESC, id DESC LIMIT $2",
+             WHERE NOT (state = ANY($1)) AND ($2::text[] IS NULL OR state = ANY($2)) \
+             AND ($5::text IS NULL OR workflow = $5) \
+             ORDER BY changed DESC, id DESC LIMIT $3",
             newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
             tenant = crate::tenant_scope::sql_filter("i.tenant_id")
         )))
-        .bind(state)
+        .bind(published_states)
+        .bind(only)
         .bind(limit)
+        .bind(resolved)
+        .bind(workflow)
         .fetch_all(pool)
         .await
         .context("failed to list moderated items")

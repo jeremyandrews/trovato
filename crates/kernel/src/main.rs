@@ -149,6 +149,12 @@ enum Commands {
         #[command(subcommand)]
         action: MailAction,
     },
+    /// Text messages (SMS or a chat gateway): queue one to test the
+    /// `message.send` slot.
+    Message {
+        #[command(subcommand)]
+        action: MessageAction,
+    },
     /// The resident queue runner: drain queued jobs on a short cycle of
     /// their own instead of at each cron run. The same setting as the cron
     /// report's (`/admin/reports/cron`), for scripted setups.
@@ -211,6 +217,11 @@ enum Commands {
         #[arg(long)]
         skip_upload_limits: bool,
     },
+    /// Write part of the site as import records, for `trovato import`.
+    Export {
+        #[command(subcommand)]
+        action: ExportAction,
+    },
     /// Apply pending kernel and plugin migrations, under one lock.
     ///
     /// Safe to run from several places at once: a second run waits for the
@@ -228,12 +239,22 @@ enum Commands {
         lock_timeout: u64,
     },
     /// Write a deterministic generated site of the given size into
-    /// DATABASE_URL, for performance tests and benchmarks (BG14). The same
-    /// options always write the same rows.
+    /// DATABASE_URL, for performance tests and benchmarks (BG14), or with
+    /// `--demo themes` the theme demo blogs. The same options always write
+    /// the same rows.
     Generate {
         /// Blog posts to write.
-        #[arg(long)]
-        items: u64,
+        #[arg(long, required_unless_present = "demo")]
+        items: Option<u64>,
+        /// Write a demo instead of a site of a size: `themes`, the five blogs
+        /// at `<name>.demo.test` the theme checks read, from `assets/demo/`.
+        /// The size options do not apply to it and are refused beside it.
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["items", "comments", "tags", "users", "seed", "batch", "parallel"]
+        )]
+        demo: Option<generate::demo::Demo>,
         /// Comments in total, spread over the newest posts first
         /// (default: one per post).
         #[arg(long)]
@@ -320,6 +341,11 @@ enum BlogAction {
         #[command(subcommand)]
         action: BlogRoleAction,
     },
+    /// A blog's domains.
+    Domain {
+        #[command(subcommand)]
+        action: BlogDomainAction,
+    },
     /// Disable a blog: it answers 503 "not available" to everyone but its
     /// own members, live without a restart.
     Disable {
@@ -330,6 +356,43 @@ enum BlogAction {
     Enable {
         /// The blog's machine name.
         machine_name: String,
+    },
+    /// The catalogue plugins a blog runs.
+    Plugin {
+        #[command(subcommand)]
+        action: BlogPluginAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogPluginAction {
+    /// Enable a catalogue plugin on a blog, live without a restart. Only a
+    /// `blog_choice` or `operator_assigned` plugin is switched per blog.
+    Enable {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The plugin's machine name.
+        plugin: String,
+    },
+    /// Disable a catalogue plugin on a blog, live without a restart. Its
+    /// data on the blog is kept.
+    Disable {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The plugin's machine name.
+        plugin: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogDomainAction {
+    /// Add a further domain to a blog, live without a restart. The
+    /// `BASE_DOMAIN` apex is taken only by `default`, the network itself.
+    Add {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The host name to route to the blog.
+        hostname: String,
     },
 }
 
@@ -446,6 +509,10 @@ enum ConfigAction {
         /// Remove stale .yml config files after exporting.
         #[arg(long)]
         clean: bool,
+        /// Export only this blog's own config (`host` mode), by its machine
+        /// name; nothing the blog inherits from the network is written.
+        #[arg(long)]
+        blog: Option<String>,
     },
     /// Import config from YAML files.
     Import {
@@ -455,6 +522,10 @@ enum ConfigAction {
         /// Validate files without writing to the database.
         #[arg(long)]
         dry_run: bool,
+        /// Import into this blog (`host` mode), by its machine name: every
+        /// row lands on it, and a file only the network holds is skipped.
+        #[arg(long)]
+        blog: Option<String>,
     },
 }
 
@@ -501,6 +572,21 @@ enum MailAction {
 }
 
 #[derive(Subcommand)]
+enum MessageAction {
+    /// Queue one text message. The running server's message worker sends it
+    /// through the providers chosen with `SLOT_MESSAGE_SEND`; with none chosen,
+    /// the send is refused and nothing is queued. Subject to the site's daily
+    /// cap and the recipient's hourly cap.
+    Send {
+        /// The recipient, with a country code (a leading + or 00), such as
+        /// +14155550100.
+        to: String,
+        /// The message, plain text, at most 1600 characters.
+        body: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum QueueRunnerAction {
     /// Turn the runner on. Each server starts it when it next starts, unless
     /// its runner is already running (switched off since it started).
@@ -536,6 +622,21 @@ enum LocaleAction {
         language: String,
         /// The `.po` file.
         file: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExportAction {
+    /// Write the site's groups as import records: group types, the groups,
+    /// memberships with their roles, open invitations and content
+    /// relationships (`docs/design/import.md`, "Groups").
+    ///
+    /// The file imports into a site that has the same users, content types
+    /// and content, and importing it again changes nothing.
+    Groups {
+        /// Write the records here instead of standard output.
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
     },
 }
 
@@ -614,6 +715,10 @@ enum UserAction {
         /// Username.
         username: String,
     },
+    /// Delete again every account the erasure ledger lists that exists in the
+    /// database. Run it right after restoring a backup taken before those
+    /// accounts were deleted.
+    ReplayErasures,
 }
 
 #[derive(Subcommand)]
@@ -761,6 +866,17 @@ enum PluginAction {
         /// Plugin machine name.
         name: String,
     },
+    /// Set how a catalogue plugin is offered to blogs in `host` mode, live
+    /// without a restart: `blog_choice` (each blog enables it for itself),
+    /// `required` (on for every blog, the default), `network_only` (never
+    /// on a blog) or `operator_assigned` (only on the blogs the operator
+    /// enables it for, with `trovato blog plugin enable`; no blog sees it).
+    Policy {
+        /// Plugin machine name.
+        name: String,
+        /// `blog_choice`, `required`, `network_only` or `operator_assigned`.
+        policy: String,
+    },
 }
 
 #[tokio::main]
@@ -781,7 +897,7 @@ async fn main() -> Result<()> {
     // other command logs where it always has.
     let log_to_stderr = matches!(
         cli.command,
-        Some(Commands::Stage { .. } | Commands::Ai { .. })
+        Some(Commands::Stage { .. } | Commands::Export { .. } | Commands::Ai { .. })
     );
     let log_receiver = init_tracing(log_to_stderr)?;
 
@@ -810,6 +926,7 @@ async fn main() -> Result<()> {
         Some(Commands::Cache { action }) => run_cache_command(action).await,
         Some(Commands::Locale { action }) => run_locale_command(action).await,
         Some(Commands::Mail { action }) => run_mail_command(action).await,
+        Some(Commands::Message { action }) => run_message_command(action).await,
         Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
@@ -831,11 +948,17 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Some(Commands::Export { action }) => run_export_command(action).await,
         Some(Commands::Migrate {
             status,
             dry_run,
             lock_timeout,
         }) => run_migrate_command(status, dry_run, lock_timeout).await,
+        Some(Commands::Generate {
+            demo: Some(demo),
+            admin_password,
+            ..
+        }) => run_demo_command(demo, &admin_password).await,
         Some(Commands::Generate {
             items,
             comments,
@@ -845,7 +968,10 @@ async fn main() -> Result<()> {
             batch,
             parallel,
             admin_password,
+            ..
         }) => {
+            // Present: clap requires it without `--demo`.
+            let items = items.unwrap_or_default();
             let options = generate::GenerateOptions {
                 items,
                 comments: comments.unwrap_or(items),
@@ -918,6 +1044,36 @@ async fn run_generate_command(
     );
     // Bulk rows written straight to the database: the static search index is
     // rebuilt in full by the next cron run rather than item by item.
+    trovato_kernel::cron::request_search_index_rebuild(state.db()).await;
+    println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
+    Ok(())
+}
+
+/// `trovato generate --demo`: write a demo (`generate/demo.rs`).
+async fn run_demo_command(demo: generate::demo::Demo, admin_password: &str) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let state = AppState::new(&config)
+        .await
+        .context("failed to initialize application state")?;
+    let report = generate::demo::seed(
+        &state,
+        demo,
+        std::path::Path::new("assets/demo"),
+        admin_password,
+        config.runtime.network_host.as_deref(),
+    )
+    .await?;
+    if report.already_present {
+        println!("This database already holds this demo; nothing written.");
+        return Ok(());
+    }
+    println!(
+        "Wrote {} demo posts in {:.1} s: each blog answers at <name>.{}; demo_admin and every \
+         author sign in with the given password.",
+        report.phases.iter().map(|p| p.rows).sum::<u64>(),
+        report.total_seconds(),
+        generate::demo::BASE_DOMAIN,
+    );
     trovato_kernel::cron::request_search_index_rebuild(state.db()).await;
     println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
     Ok(())
@@ -1192,6 +1348,17 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         info!(workers = mail_workers.len(), "Mail workers started");
     }
 
+    // The text message worker (B318): only when a provider is chosen for
+    // `message.send`. With none, nothing is ever queued, and rows left from an
+    // earlier choice wait for one rather than fail.
+    let message_worker = state
+        .message()
+        .has_provider()
+        .then(|| services::message::spawn_worker(state.message(), &workers_token));
+    if message_worker.is_some() {
+        info!("Message worker started");
+    }
+
     // The import worker (B458): runs `trovato import` jobs inside this
     // process, one at a time, with the plugins and templates it already
     // holds. Always spawned: idle, it waits on a Postgres NOTIFY and looks
@@ -1250,10 +1417,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // with axum's message instead of an explanation of what to do about it.
     routes::sitemap::ensure_reserved_paths_unclaimed(&plugin_menus)?;
 
-    // Every absolute URL a feed or the sitemap emits is built from SITE_URL,
-    // never from the request's Host header; say so once when it cannot be a
-    // public address.
-    routes::feed::warn_if_site_url_unusable(&state.runtime().site_url);
+    state.site_problems().log();
     warn_missing_field_indexes(&state).await;
     state.reconcile_field_indexes();
 
@@ -1346,6 +1510,12 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             trovato_kernel::middleware::negotiate_language,
+        ))
+        // The shared page cache (B313): directly outside language negotiation,
+        // inside maintenance mode, so a hit has passed every gate above.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trovato_kernel::middleware::page_cache_lookup,
         ))
         // Maintenance mode: a 503 for everyone but a holder of the bypass
         // permission. After the installation check, inside the session layer.
@@ -1552,6 +1722,14 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             warn!("A mail worker did not stop in time; its claims return when their leases expire");
             break;
         }
+    }
+
+    if let Some(worker) = message_worker
+        && tokio::time::timeout_at(deadline, worker).await.is_err()
+    {
+        warn!(
+            "The message worker did not stop in time; its claims return when their leases expire"
+        );
     }
 
     // Give background tasks a moment to finish their current iteration.
@@ -1880,6 +2058,27 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         PluginAction::Disable { name } => {
             plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
         }
+        PluginAction::Policy { name, policy } => {
+            let parsed = plugin::blog_plugins::BlogPolicy::parse(&policy).with_context(|| {
+                format!(
+                    "unknown policy {policy:?}: use blog_choice, required, network_only or \
+                     operator_assigned"
+                )
+            })?;
+            let changed = plugin::blog_plugins::set_policy(&pool, &name, parsed).await?;
+            println!(
+                "{name} is {parsed} on blogs{}.",
+                if changed { "" } else { " (it already was)" }
+            );
+            if changed {
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                );
+                purge_edge_from_cli(&config).await?;
+            }
+            return Ok(());
+        }
     }
 
     // Install and migrate may write any table a plugin's migrations touch.
@@ -1896,6 +2095,16 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     let pool = db::create_pool(&config)
         .await
         .context("failed to create database pool")?;
+
+    // Resolved before anything is written (schema preparation included), so
+    // a name that is no blog stops the command first.
+    let blog = match &action {
+        ConfigAction::Export { blog, .. } | ConfigAction::Import { blog, .. } => blog.as_deref(),
+    };
+    let scope = match blog {
+        Some(blog) => Some(config_storage::blog::scope(&pool, blog).await?),
+        None => None,
+    };
 
     prepare_schema_for_cli(&pool, &config).await?;
 
@@ -1930,28 +2139,40 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         );
     }
 
-    match action {
-        ConfigAction::Export { dir, clean } => {
-            let dir = std::path::PathBuf::from(dir);
-            let result = config_storage::yaml::export_config(&storage, &pool, &dir, clean).await?;
-            print_config_summary("Exported", &dir, &result.counts, &result.warnings);
-        }
-        ConfigAction::Import { dir, dry_run } => {
-            let dir = std::path::PathBuf::from(dir);
-            let result =
-                config_storage::yaml::import_config(&storage, &pool, &dir, dry_run).await?;
-            let verb = if dry_run { "Would import" } else { "Imported" };
-            print_config_summary(verb, &dir, &result.counts, &result.warnings);
-            if !dry_run {
-                // Any cached kind may have changed, so every kind is bumped.
-                println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
-                // Imported content, aliases and search settings bypass the item
-                // service, so the static search index is rebuilt in full.
-                trovato_kernel::cron::request_search_index_rebuild(&pool).await;
-                if result.counts.contains_key("plugin_status") {
-                    println!("{CLI_PLUGIN_RESTART_NOTE}");
-                }
+    let run = async {
+        match action {
+            ConfigAction::Export { dir, clean, .. } => {
+                let dir = std::path::PathBuf::from(dir);
+                let result =
+                    config_storage::yaml::export_config(&storage, &pool, &dir, clean).await?;
+                print_config_summary("Exported", &dir, &result);
+                Ok(None)
             }
+            ConfigAction::Import { dir, dry_run, .. } => {
+                let dir = std::path::PathBuf::from(dir);
+                let result =
+                    config_storage::yaml::import_config(&storage, &pool, &dir, dry_run).await?;
+                let verb = if dry_run { "Would import" } else { "Imported" };
+                print_config_summary(verb, &dir, &result);
+                Ok((!dry_run).then_some(result))
+            }
+        }
+    };
+    // In the blog's scope, as a request on its own host: every read and
+    // write the command makes is the blog's.
+    let imported: Result<Option<config_storage::yaml::ConfigOpResult>> = match scope {
+        Some(scope) => tenant_scope::scope(scope, run).await,
+        None => run.await,
+    };
+    if let Some(result) = imported? {
+        // Cache generations and the static search index are network wide.
+        // Any cached kind may have changed, so every kind is bumped.
+        println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
+        // Imported content, aliases and search settings bypass the item
+        // service, so the static search index is rebuilt in full.
+        trovato_kernel::cron::request_search_index_rebuild(&pool).await;
+        if result.counts.contains_key("plugin_status") {
+            println!("{CLI_PLUGIN_RESTART_NOTE}");
         }
     }
 
@@ -2104,6 +2325,26 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
             );
         }
+        UserAction::ReplayErasures => {
+            let state = AppState::new(&config)
+                .await
+                .context("failed to initialize application state")?;
+            println!("Deleting the accounts the ledger lists:");
+            // Each id prints once its deletion has committed, so a failure
+            // partway still shows what was deleted before it.
+            let count = services::user_erasure::replay_erasures(
+                &pool,
+                state.users(),
+                state.session_registry(),
+                |id| println!("  {id}"),
+            )
+            .await?;
+            if count == 0 {
+                println!("No erased account exists in this database.");
+            } else {
+                println!("Deleted {count} account(s).");
+            }
+        }
         UserAction::Roles { username } => {
             let user = models::User::find_by_name(&pool, &username)
                 .await?
@@ -2153,6 +2394,11 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
         .await
         .context("failed to create database pool")?;
     prepare_schema_for_cli(&pool, &config).await?;
+    // A role grant validates `use <format>` against the blogs' own formats,
+    // which this process has not loaded.
+    content::text_format::reload(&pool)
+        .await
+        .context("failed to load the text formats")?;
 
     match action {
         BlogAction::Create {
@@ -2239,11 +2485,59 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
             );
         }
+        BlogAction::Domain {
+            action:
+                BlogDomainAction::Add {
+                    machine_name,
+                    hostname,
+                },
+        } => {
+            let hostname = services::tenant_service::add_domain(
+                &pool,
+                &machine_name,
+                &hostname,
+                config.runtime.base_domain.as_deref(),
+                config.runtime.network_host.as_deref(),
+            )
+            .await?;
+            println!("{hostname} now serves {machine_name}.");
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
+            );
+        }
         BlogAction::Disable { machine_name } => {
             set_blog_enabled(&pool, &config, &machine_name, false).await?;
         }
         BlogAction::Enable { machine_name } => {
             set_blog_enabled(&pool, &config, &machine_name, true).await?;
+        }
+        BlogAction::Plugin { action } => {
+            let (machine_name, plugin_name, enable) = match action {
+                BlogPluginAction::Enable {
+                    machine_name,
+                    plugin,
+                } => (machine_name, plugin, true),
+                BlogPluginAction::Disable {
+                    machine_name,
+                    plugin,
+                } => (machine_name, plugin, false),
+            };
+            let changed =
+                plugin::blog_plugins::set_for_blog(&pool, &machine_name, &plugin_name, enable)
+                    .await?;
+            println!(
+                "{plugin_name} is {} on {machine_name}{}.",
+                if enable { "enabled" } else { "disabled" },
+                if changed { "" } else { " (it already was)" }
+            );
+            if changed {
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                );
+                purge_edge_from_cli(&config).await?;
+            }
         }
     }
     Ok(())
@@ -2422,7 +2716,6 @@ async fn run_import_command(
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-    let tenant = blog_tenant(state.db(), blog).await?;
     let run = async {
         if let Some(data) = &stdin_data {
             import::import_with(&state, data.as_slice(), dry_run, options).await
@@ -2437,11 +2730,8 @@ async fn run_import_command(
     // In the same scope a server's job for the same site runs in, so the
     // database ends the same whichever path ran: a blog's, or the network's
     // own site (every model write and delete scoped to it).
-    let scope = match tenant {
-        Some(tenant) => tenant_scope::Scope {
-            tenant,
-            network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
-        },
+    let scope = match blog {
+        Some(blog) => tenant_scope::of_blog(state.db(), blog).await?,
         None => tenant_scope::Scope {
             tenant: models::tenant::DEFAULT_TENANT_ID,
             network_host: true,
@@ -2457,10 +2747,7 @@ async fn blog_tenant(pool: &sqlx::PgPool, blog: Option<&str>) -> Result<Option<U
     let Some(blog) = blog else {
         return Ok(None);
     };
-    let tenant = models::tenant::Tenant::find_by_machine_name(pool, blog)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
-    Ok(Some(tenant.id))
+    Ok(Some(tenant_scope::of_blog(pool, blog).await?.tenant))
 }
 
 /// Hand the import to the running server and wait for its result: `None`
@@ -3135,6 +3422,61 @@ async fn run_mail_command(action: MailAction) -> Result<()> {
     Ok(())
 }
 
+/// Run a `trovato message` command: queue through the kernel's one send path
+/// (`services::message::MessageService`), so the CLI meets the same checks and
+/// caps a plugin does.
+async fn run_message_command(action: MessageAction) -> Result<()> {
+    use services::message::{BuiltinMessageTransport, MessageService, MessageTransport};
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        MessageAction::Send { to, body } => {
+            let providers = config.slots.providers(trovato_kernel::slots::MESSAGE_SEND);
+            // This process only queues; the server's worker sends. A stand in
+            // transport says a provider is chosen, which is all queueing asks.
+            let chosen = providers
+                .iter()
+                .any(|p| matches!(p, trovato_kernel::slots::Provider::Plugin(_)));
+            let transport = chosen.then(|| {
+                std::sync::Arc::new(BuiltinMessageTransport) as std::sync::Arc<dyn MessageTransport>
+            });
+            let service = MessageService::new(pool.clone(), transport, config.message.clone());
+            let id = service
+                .queue(models::DEFAULT_TENANT_ID, &to, &body, "cli")
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let via: Vec<String> = providers
+                .iter()
+                .map(trovato_kernel::slots::Provider::label)
+                .collect();
+            println!(
+                "Queued {} for {}. A running server sends it, using the providers this \
+                 command's SLOT_MESSAGE_SEND names ({}); the server must have the same setting.",
+                service.message_id(id),
+                to.trim(),
+                via.join(", ")
+            );
+            // The queue only checks that a provider is named; say when a named
+            // plugin is not enabled here, so the row would wait.
+            let enabled = plugin::status::get_enabled_names(&pool)
+                .await
+                .unwrap_or_default();
+            for p in providers {
+                if let trovato_kernel::slots::Provider::Plugin(name) = p
+                    && !enabled.contains(name)
+                {
+                    eprintln!(
+                        "Warning: plugin {name} is not enabled, so it cannot send this message."
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_search_command(action: SearchAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
@@ -3216,6 +3558,25 @@ async fn clear_caches(config: &Config, kinds: &[CacheKind]) -> Result<()> {
 /// [`clear_caches`] after a command's write, saying what happened in a line
 /// fit for the terminal: the write has happened either way, so a Redis that
 /// cannot be reached is reported rather than turned into a failure.
+/// Send the edge cache purge a change queued in this process now: the
+/// command ends before a server's drain would run, and the queue is this
+/// process's own. A change to which plugins a blog runs queues a purge of
+/// everything, since a cached page may carry what a plugin rendered.
+async fn purge_edge_from_cli(config: &Config) -> Result<()> {
+    let state = AppState::new(config)
+        .await
+        .context("failed to initialize application state")?;
+    if trovato_kernel::edge_cache::drain_now(&state).await
+        == trovato_kernel::edge_cache::DrainOutcome::Failed
+    {
+        eprintln!(
+            "A purge plugin could not take the edge cache purge; a CDN may serve pages \
+             from before the change until they expire."
+        );
+    }
+    Ok(())
+}
+
 async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
     match clear_caches(config, kinds).await {
         Ok(()) => {
@@ -3232,13 +3593,20 @@ async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
 fn print_config_summary(
     verb: &str,
     dir: &std::path::Path,
-    counts: &std::collections::BTreeMap<String, usize>,
-    warnings: &[String],
+    result: &config_storage::yaml::ConfigOpResult,
 ) {
+    let (counts, warnings) = (&result.counts, &result.warnings);
     let total: usize = counts.values().sum();
     println!("{verb} {total} config entities ({})", dir.display());
     for (entity_type, count) in counts {
         println!("  {entity_type}: {count}");
+    }
+    // Only an import into one blog counts these, so a plain run prints as
+    // it always has.
+    for (label, count) in [("unchanged", result.unchanged), ("skipped", result.skipped)] {
+        if count > 0 {
+            println!("  {label}: {count}");
+        }
     }
     if !warnings.is_empty() {
         println!("{} warning(s):", warnings.len());
@@ -3302,7 +3670,7 @@ fn init_tracing(to_stderr: bool) -> Result<system_log::SystemLogReceiver> {
     let filter = telemetry::log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let (log_layer, log_receiver) = system_log::SystemLogLayer::new();
 
-    // Trace export, off by default: then no layer wants a Gander span and
+    // Trace export, off by default: then no layer wants a telemetry span and
     // none is ever built (`docs/tracing.md`).
     let export = telemetry::export::ExportSettings::from_env()?;
     let provider = if export.otlp {
@@ -3458,6 +3826,34 @@ fn write_images(
     }
     Ok(())
 }
+/// `trovato export`: write records in the import format.
+async fn run_export_command(action: ExportAction) -> Result<()> {
+    use std::io::Write;
+    let config = Config::from_env().context("failed to load configuration")?;
+    match action {
+        ExportAction::Groups { output } => {
+            let pool = db::create_pool(&config).await?;
+            let records = import::export_groups(&pool).await?;
+            let mut text = String::new();
+            for record in &records {
+                text.push_str(&record.to_string());
+                text.push('\n');
+            }
+            match output {
+                Some(path) => {
+                    std::fs::write(&path, text)
+                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    eprintln!("Wrote {} records to {}.", records.len(), path.display());
+                }
+                None => std::io::stdout()
+                    .lock()
+                    .write_all(text.as_bytes())
+                    .context("cannot write to standard output")?,
+            }
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 #[allow(clippy::expect_used)] // tests assert by panicking
@@ -3496,5 +3892,45 @@ mod doc_cli_tests {
             std::fs::read(tmp.path().join("fresh.png")).expect("read"),
             b"new"
         );
+    }
+}
+
+#[cfg(test)]
+mod generate_cli_tests {
+    use clap::Parser;
+
+    use super::Cli;
+
+    /// `--demo` writes a fixed demo, so a size option beside it would be
+    /// silently ignored: each is refused instead.
+    #[test]
+    fn the_demo_refuses_every_size_option() {
+        let demo = [
+            "trovato",
+            "generate",
+            "--demo",
+            "themes",
+            "--admin-password",
+            "pw",
+        ];
+        assert!(Cli::try_parse_from(demo).is_ok(), "the demo alone");
+        for option in [
+            "--items",
+            "--comments",
+            "--tags",
+            "--users",
+            "--seed",
+            "--batch",
+            "--parallel",
+        ] {
+            let err = Cli::try_parse_from(demo.into_iter().chain([option, "1"]))
+                .err()
+                .unwrap_or_else(|| panic!("--demo with {option} was accepted"));
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{option}: {err}"
+            );
+        }
     }
 }

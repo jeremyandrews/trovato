@@ -605,6 +605,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             page: page.result.page,
             total_pages: page.result.total_pages,
             total: page.result.total,
+            total_is_lower_bound: page.result.total_is_lower_bound,
             per_page: page.result.per_page,
             links: page.links.pager.clone(),
             more_url: page.links.more_url.clone(),
@@ -877,6 +878,54 @@ fn bare(tree: &SpreadTree) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The wrapper's summary says "at least" when the total is only what
+    /// an access checked gather's scan counted before its cap, in the line
+    /// and in the template the load_more behaviour recounts it from.
+    #[test]
+    fn a_lower_bound_summary_says_at_least() {
+        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let engine =
+            crate::theme::ThemeEngine::new(&[templates], None, Default::default()).unwrap();
+        let draw = |lower_bound: bool| {
+            let mut context = tera::Context::new();
+            context.insert(
+                "display",
+                &serde_json::json!({
+                    "spread": "list",
+                    "rows_id": "rows",
+                    "row_count": 10,
+                    "empty": false,
+                    "pager": { "kind": "none" },
+                    "summary": {
+                        "from": 1001, "to": 1010, "total": 1010,
+                        "total_is_lower_bound": lower_bound,
+                    },
+                }),
+            );
+            context.insert("query", &serde_json::json!({ "query_id": "g" }));
+            context.insert("spread_html", "");
+            context.insert("exposed_filter_form", "");
+            engine
+                .tera()
+                .render("gather/spread.html", &context)
+                .unwrap()
+        };
+        let counted = draw(false);
+        assert!(
+            counted.contains(">Showing 1001 to 1010 of 1010</p>"),
+            "{counted}"
+        );
+        let bound = draw(true);
+        assert!(
+            bound.contains(">Showing 1001 to 1010 of at least 1010</p>"),
+            "{bound}"
+        );
+        assert!(
+            bound.contains("data-template=\"Showing {from} to {to} of at least {total}\""),
+            "{bound}"
+        );
+    }
 
     #[test]
     fn plain_text_reads_each_shape_of_value() {

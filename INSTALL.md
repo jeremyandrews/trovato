@@ -88,6 +88,10 @@ RUST_LOG=info,sqlx=warn
 | `COOKIE_SECURE` | `always` | Whether the session cookie is `Secure`: `always` or `never`. Leave it at `always` for any site reached over HTTPS. `never` is for a plain HTTP LAN or development site only. See "Serving over plain HTTP" below. |
 | `SLOT_MAIL_TRANSPORT` | `builtin` | Which provider sends mail: `builtin` (SMTP), `plugin:<machine name>`, or a comma separated chain such as `plugin:trovato_mail_postmark,builtin`. A named plugin must be installed, enabled and offer the `mail.transport` slot, or the server refuses to start. With a plugin chosen, `SMTP_HOST` is no longer required. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md). |
 | `SLOT_MAIL_TRANSPORT_BULK` | what `SLOT_MAIL_TRANSPORT` resolves to | The chain for bulk mail (a message with an unsubscribe address). |
+| `SLOT_MESSAGE_SEND` | `builtin` | Which provider sends text messages (SMS or a chat gateway): `builtin` refuses every send, or `plugin:<machine name>`, or a comma separated chain such as `plugin:trovato_message_twilio,plugin:other`. A named plugin must be installed, enabled and offer the `message.send` slot, or the server refuses to start. See [docs/deployment/message-slot.md](docs/deployment/message-slot.md). |
+| `MESSAGE_DAILY_LIMIT` | `200` | Text messages one site may queue per 24 hours (0 is no limit; a negative or unreadable value is the default). |
+| `MESSAGE_RECIPIENT_HOURLY_LIMIT` | `5` | Text messages to one recipient per hour (0 is no limit; a negative or unreadable value is the default). |
+| `MESSAGE_SENDER` | *(unset)* | The sender id handed to the message provider. |
 | `SLOT_GEO_GEOCODE` | `builtin` | Which provider turns an address into coordinates: `builtin` (answers "not available"), `plugin:<machine name>`, or a comma separated chain. A named plugin must be installed, enabled and offer the `geo.geocode` slot, or the server refuses to start. The address is sent to the vendor of the provider chosen. See [docs/deployment/geocoding.md](docs/deployment/geocoding.md). |
 | `GEOCODE_CACHE_DAYS` | `30` | Days a found address stays cached (1 to 3650); an address no provider knows is cached for one day. |
 | `TRUSTED_PROXIES` | *(empty: trust none)* | Reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed, as comma-separated addresses and CIDR ranges. See "Behind a reverse proxy" below. |
@@ -101,6 +105,7 @@ RUST_LOG=info,sqlx=warn
 | `TIMER_MAX_PAYLOAD_BYTES` | *(none)* | Largest JSON payload a timer may carry, overriding the throttle (default 4096, at most 65536). |
 | `JWT_SECRET` | *(none)* | Required for OAuth2 plugin (min 32 bytes) |
 | `WEBHOOK_ENCRYPTION_KEY` | *(none)* | Encrypts webhook secrets (min 32 bytes, recommended) |
+| `ENCRYPTION_KEY` | *(none)* | Optional master key for secrets encrypted at rest (TOTP, later): 32 bytes as 64 hex characters or base64, e.g. `openssl rand -hex 32`. Malformed refuses startup. Back it up; changing it makes sealed values unreadable |
 | `UPDATE_CHECK` | `1` | Whether the kernel may check for Trovato releases. Set to `0` (or `false`/`off`/`no`) for a deployment that must make no outbound requests at all. See "Update checks" below. |
 | `UPDATE_CHECK_INTERVAL_SECS` | `86400` | Minimum seconds between update checks |
 | `UPDATE_CHECK_ENDPOINT` | GitHub's latest-release API | The endpoint the check asks. Configurable so a test can point it at a local server. |
@@ -486,6 +491,7 @@ enough to write down in full, which is what the paragraph above is.
 | `trovato_scheduled_publishing` | Publish/unpublish content on a schedule |
 | `trovato_content_locking` | Pessimistic content editing locks |
 | `trovato_webhooks` | Outgoing webhook notifications |
+| `trovato_doc_ingest` | Converts uploaded documents into a Markdown field ([guide](docs/doc-ingest.md)) |
 | `trovato_image_styles` | Server-side image derivative generation |
 | `trovato_oauth2` | OAuth2 authorization server (requires `JWT_SECRET`) |
 | `trovato_locale` | Interface translation |
@@ -629,6 +635,12 @@ file store (a read-write volume for `UPLOADS_DIR`, or an S3 bucket with
 Kubernetes, migrations run as their own step; see
 [docs/deployment/upgrades.md](docs/deployment/upgrades.md).
 
+## Data retention and backups
+
+How long each kind of personal data is kept, the setting behind each, what
+deleting an account does to it, and what to do after restoring a backup are in
+[docs/deployment/data-retention.md](docs/deployment/data-retention.md).
+
 ## Behind a CDN
 
 `EDGE_CACHE_MAX_AGE` and `EDGE_CACHE_S_MAXAGE` (both unset by default, so
@@ -636,6 +648,11 @@ nothing changes on upgrade) let anonymous pages be marked
 `Cache-Control: public` for a CDN, with a tag header a purge plugin
 (`trovato_cdn_purge_http`, `trovato_cdn_purge_cloudflare`) uses to tell the
 CDN what changed. See [docs/deployment/cdn.md](docs/deployment/cdn.md).
+
+`PAGE_CACHE_TTL` (seconds, unset or `0` is off, at most `86400`) keeps rendered
+anonymous pages in Redis and serves them to every server until a write that
+changed one is recorded, or the time runs out; a write is applied within about
+a second. The same Redis holds sessions: size `maxmemory` for both.
 
 ## Configuration Export/Import
 

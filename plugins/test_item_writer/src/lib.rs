@@ -78,7 +78,10 @@ fn tap_item_update(input: Value) -> Value {
 
 /// One item-api round trip, every answer reported.
 ///
-/// Input: `{ "type": "<item type>", "title": "<title>" }`.
+/// Input: `{ "type": "<item type>", "title": "<title>" }`, and optionally
+/// `"fields"`, which the create carries, and `"keep": true`, which stops
+/// after the create and leaves the item (the unique fields suite reads the
+/// claims it made).
 #[plugin_tap]
 fn tap_queue_worker(input: Value) -> Value {
     let item_type = input.get("type").and_then(Value::as_str).unwrap_or("page");
@@ -87,12 +90,19 @@ fn tap_queue_worker(input: Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("round trip");
 
-    let created = match items::save_item(&json!({ "type": item_type, "title": title })) {
+    let mut create = json!({ "type": item_type, "title": title });
+    if let Some(fields) = input.get("fields") {
+        create["fields"] = fields.clone();
+    }
+    let created = match items::save_item(&create) {
         Ok(Some(item)) => item,
         Ok(None) => return json!({ "create": "missing" }),
         Err(code) => return json!({ "create": code }),
     };
     let id = created.id.to_string();
+    if input.get("keep").and_then(Value::as_bool) == Some(true) {
+        return json!({ "id": id, "created_title": created.title });
+    }
 
     let got = match items::get_item(&id) {
         Ok(Some(item)) => json!(item.title),

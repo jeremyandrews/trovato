@@ -435,6 +435,12 @@ pub struct RuntimeConfig {
     /// 100,000), whichever is smaller.
     pub system_log_max_rows: i64,
 
+    /// Days the erasure ledger keeps a deleted account's id
+    /// (`ERASURE_LEDGER_RETENTION_DAYS`, default 400). Set it longer than
+    /// the oldest backup you keep, or a restore of that backup cannot be
+    /// erased again by `trovato user replay-erasures`.
+    pub erasure_ledger_retention_days: i64,
+
     /// Whether the kernel may ask GitHub whether a newer release exists.
     ///
     /// `UPDATE_CHECK=0` (or `false`/`off`/`no`) turns it off for the process, which
@@ -492,6 +498,9 @@ pub struct RuntimeConfig {
     /// higher ones. An upload is held in memory, so concurrent uploads times
     /// this must fit in it.
     pub upload_max_file_size: u64,
+    /// The shared page cache (B313): `PAGE_CACHE_TTL`, off at 0. See
+    /// `crate::cache::page`.
+    pub page_cache: crate::cache::page::PageCacheConfig,
 
     /// Process-level overrides of the timer throttles (B278):
     /// `TIMER_MAX_CONCURRENT`, `TIMER_MAX_PER_PLUGIN`, `TIMER_MIN_REPEAT_SECS`
@@ -583,6 +592,12 @@ pub struct Config {
     /// address. See [`crate::plugin_http_allow`].
     pub(crate) plugin_http_private_allow: crate::plugin_http_allow::PluginHttpAllow,
 
+    /// Plugins the operator allows to mail an address they supply
+    /// (`PLUGIN_MAIL_ADDRESS_ALLOW`), the second half of the double opt in for
+    /// `mail.send-to-address`. Empty (the default) grants none. See
+    /// [`crate::plugin_mail_allow`].
+    pub plugin_mail_address_allow: crate::plugin_mail_allow::PluginMailAddressAllow,
+
     /// SMTP host for email delivery. When None, email is disabled.
     pub smtp_host: Option<String>,
 
@@ -656,6 +671,15 @@ pub struct Config {
     /// startup by `OAuthService`, so it never needs to reach a request handler.
     pub jwt_secret: Option<String>,
 
+    /// The master key for [`crate::secret_box::SecretBox`] (B350):
+    /// 32 bytes, from `ENCRYPTION_KEY` as 64 hex characters or base64. `None`
+    /// disables every feature that encrypts a secret at rest (TOTP enrolment
+    /// is the first). A value that is present but not 32 bytes either way is
+    /// a startup error, never a silently disabled feature: an operator who
+    /// set it meant to enable encryption at rest, and a typo must not look
+    /// like success.
+    pub encryption_key: Option<EncryptionKey>,
+
     /// How long graceful shutdown waits for in-flight work (default: 30s).
     pub shutdown_timeout: Duration,
 
@@ -678,6 +702,8 @@ pub struct Config {
     /// Mail outbox, worker and limit settings (BG18). See [`MailConfig`].
     pub mail: MailConfig,
 
+    /// Text message limits and sender (B318). See [`MessageConfig`].
+    pub message: MessageConfig,
     /// The operator's AI setting (`TROVATO_AI`: `on`, the default, `off`, or
     /// `off:<features>`), fixed for the life of the process. The AI services
     /// are built from it; a test steers one app's setting here rather than
@@ -728,6 +754,51 @@ pub struct MailConfig {
     /// The mail provider's webhook signing key (`MAIL_WEBHOOK_SIGNING_KEY`).
     /// Unset, the bounce webhook answers 404.
     pub webhook_signing_key: Option<WebhookKey>,
+}
+
+/// Text message limits and sender (B318, `docs/design/slots.md`).
+///
+/// A limit of 0 means no limit. Both limits are checked when a message is
+/// queued: a looping plugin costs real money for every message it sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageConfig {
+    /// Messages one blog may queue per 24 hours (`MESSAGE_DAILY_LIMIT`, 200).
+    pub daily_limit: i64,
+    /// Messages to one recipient per hour (`MESSAGE_RECIPIENT_HOURLY_LIMIT`, 5).
+    pub recipient_hourly_limit: i64,
+    /// Attempts before a message is marked failed (`MESSAGE_MAX_ATTEMPTS`, 12).
+    pub max_attempts: i32,
+    /// The sender id handed to the provider (`MESSAGE_SENDER`): a number or an
+    /// alphanumeric id the vendor has approved. Unset, the provider uses its own
+    /// configured sender.
+    pub sender: Option<String>,
+}
+
+impl Default for MessageConfig {
+    fn default() -> Self {
+        Self::from_lookup(&|_| None)
+    }
+}
+
+impl MessageConfig {
+    /// Resolve from `lookup`, with the documented defaults.
+    pub(crate) fn from_lookup(lookup: Lookup<'_>) -> Self {
+        // A negative cap is a typo, not an opt-out (zero is the documented one):
+        // it falls back to the default rather than disabling the cap.
+        let count = |name: &str, default: i64| {
+            let v = parse_or(lookup, name, default);
+            if v < 0 { default } else { v }
+        };
+        Self {
+            daily_limit: count("MESSAGE_DAILY_LIMIT", 200),
+            recipient_hourly_limit: count("MESSAGE_RECIPIENT_HOURLY_LIMIT", 5),
+            max_attempts: i32::try_from(parse_positive_or(lookup, "MESSAGE_MAX_ATTEMPTS", 12))
+                .unwrap_or(12),
+            sender: lookup("MESSAGE_SENDER")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+        }
+    }
 }
 
 /// A webhook signing key: a secret, so its `Debug` never prints it.
@@ -1017,6 +1088,14 @@ impl Config {
         )
         .map_err(|e| anyhow::anyhow!("PLUGIN_HTTP_PRIVATE_ALLOW: {e}"))?;
 
+        // The operator half of the double opt in for `mail.send-to-address`.
+        // A bad entry is a hard error for the same reason as above: a dropped
+        // entry would leave an operator believing a plugin can mail a guest.
+        let plugin_mail_address_allow = crate::plugin_mail_allow::PluginMailAddressAllow::parse(
+            &get("PLUGIN_MAIL_ADDRESS_ALLOW").unwrap_or_default(),
+        )
+        .map_err(|e| anyhow::anyhow!("PLUGIN_MAIL_ADDRESS_ALLOW: {e}"))?;
+
         let smtp_host = get("SMTP_HOST");
 
         let smtp_port = match get("SMTP_PORT") {
@@ -1075,6 +1154,7 @@ impl Config {
         )?;
 
         let jwt_secret = get("JWT_SECRET");
+        let encryption_key = parse_encryption_key(get("ENCRYPTION_KEY").as_deref())?;
 
         let shutdown_timeout = Duration::from_secs(parse_or(get, "SHUTDOWN_TIMEOUT_SECS", 30));
         // Strict: a typo must not quietly turn a single server into one that
@@ -1180,6 +1260,12 @@ impl Config {
                 "SYSTEM_LOG_MAX_ROWS",
                 crate::system_log::DEFAULT_MAX_ROWS,
             ),
+            erasure_ledger_retention_days: parse_or(
+                get,
+                "ERASURE_LEDGER_RETENTION_DAYS",
+                crate::services::user_erasure::DEFAULT_LEDGER_RETENTION_DAYS,
+            )
+            .max(1),
             site_url: site_url.clone(),
             gather_access: crate::gather::GatherAccessConfig::from_lookup(get),
             // 30 days.
@@ -1201,6 +1287,7 @@ impl Config {
                 .context("CRON_INTERVAL_SECS must be a valid non-negative integer")?,
             edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
             upload_max_file_size: upload_ceiling_from(get)?,
+            page_cache: crate::cache::page::PageCacheConfig::from_lookup(get)?,
             timer_overrides: crate::timer::TimerOverrides::from_lookup(get)?,
             serve_unmanaged_files,
         };
@@ -1218,6 +1305,7 @@ impl Config {
             cookie_same_site,
             disabled_plugins,
             plugin_http_private_allow,
+            plugin_mail_address_allow,
             smtp_host,
             smtp_port,
             smtp_username,
@@ -1233,12 +1321,14 @@ impl Config {
             themes_dirs,
             trusted_proxies,
             jwt_secret,
+            encryption_key,
             shutdown_timeout,
             migrate_on_start,
             shutdown_drain,
             health_token,
             ai_operator,
             mail: MailConfig::from_lookup(get),
+            message: MessageConfig::from_lookup(get),
             runtime,
             cache: CacheConfig::from_lookup(get),
         })
@@ -1256,6 +1346,60 @@ impl Config {
             username_set: self.smtp_username.as_deref().is_some_and(|u| !u.is_empty()),
             password_set: self.smtp_password.as_deref().is_some_and(|p| !p.is_empty()),
         }
+    }
+}
+
+/// The parsed `ENCRYPTION_KEY`: 32 raw bytes whose `Debug` never prints them,
+/// because `Config` is `Debug` and a config dump must not leak the key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EncryptionKey([u8; 32]);
+
+impl EncryptionKey {
+    /// The raw key bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for EncryptionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EncryptionKey(<redacted>)")
+    }
+}
+
+/// Parse `ENCRYPTION_KEY` (B350) into 32 raw bytes.
+///
+/// Accepts 64 hex characters or the base64 (standard or URL-safe, padded or
+/// not) encoding of 32 bytes. Unset is `Ok(None)`; set but empty is an error — encryption at rest stays
+/// off. Present but not decodable to exactly 32 bytes either way is an error
+/// naming both forms, since a malformed value that quietly disabled
+/// encryption would be the one failure mode nobody would notice at
+/// deployment time.
+fn parse_encryption_key(raw: Option<&str>) -> Result<Option<EncryptionKey>> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    let bytes = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        hex::decode(raw).ok()
+    } else {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(raw))
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(raw))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw))
+            .ok()
+    };
+    match bytes {
+        Some(bytes) if bytes.len() == 32 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Ok(Some(EncryptionKey(key)))
+        }
+        _ => anyhow::bail!(
+            "ENCRYPTION_KEY must be 32 bytes, given as 64 hex characters or the base64 \
+             encoding of 32 bytes (for example `openssl rand -hex 32`)"
+        ),
     }
 }
 
@@ -1376,6 +1520,37 @@ mod config_tests {
         let mut pairs = vec![("DATABASE_URL", "postgres://localhost/x")];
         pairs.extend_from_slice(extra);
         config_from(&pairs).expect("config resolves")
+    }
+
+    /// Text message limits (B318): the documented defaults, `0` for no limit,
+    /// and a sender with a control character is dropped.
+    #[test]
+    fn message_limits_and_sender_settings() {
+        let d = with_db(&[]).message;
+        assert_eq!(
+            (d.daily_limit, d.recipient_hourly_limit, d.max_attempts),
+            (200, 5, 12)
+        );
+        assert_eq!(d.sender, None);
+        let c = with_db(&[
+            ("MESSAGE_DAILY_LIMIT", "0"),
+            ("MESSAGE_RECIPIENT_HOURLY_LIMIT", "-3"),
+            ("MESSAGE_SENDER", " MyBlog "),
+        ])
+        .message;
+        assert_eq!(c.daily_limit, 0);
+        assert_eq!(
+            c.recipient_hourly_limit, 5,
+            "a negative limit is the default"
+        );
+        assert_eq!(
+            with_db(&[("MESSAGE_MAX_ATTEMPTS", "2147483648")])
+                .message
+                .max_attempts,
+            12
+        );
+        assert_eq!(c.sender.as_deref(), Some("MyBlog"));
+        assert_eq!(with_db(&[("MESSAGE_SENDER", "a\nb")]).message.sender, None);
     }
 
     /// `TROVATO_AI`: unset is on; a value that is set but not Unicode fails
@@ -1791,6 +1966,7 @@ mod config_tests {
         );
         assert!(config.health_token.is_none());
         assert!(config.jwt_secret.is_none());
+        assert!(config.encryption_key.is_none());
         // Unset TRUSTED_PROXIES must trust nothing (RATE-1), not everything.
         assert!(config.trusted_proxies.is_empty());
         // Unset CLIENT_IP_STORAGE keeps storing what it always did.
@@ -1982,6 +2158,37 @@ mod config_tests {
         );
     }
 
+    /// `PLUGIN_MAIL_ADDRESS_ALLOW` unset grants no plugin the right to mail an
+    /// address it supplies.
+    #[test]
+    fn plugin_mail_address_allow_defaults_empty() {
+        assert!(with_db(&[]).plugin_mail_address_allow.is_empty());
+    }
+
+    /// Named plugins are carried on the config.
+    #[test]
+    fn plugin_mail_address_allow_parses_names() {
+        let config = with_db(&[("PLUGIN_MAIL_ADDRESS_ALLOW", "booking, contact_form")]);
+        assert!(config.plugin_mail_address_allow.allows("booking"));
+        assert!(config.plugin_mail_address_allow.allows("contact_form"));
+        assert!(!config.plugin_mail_address_allow.allows("other"));
+    }
+
+    /// A malformed entry refuses startup naming the setting and the entry.
+    #[test]
+    fn plugin_mail_address_allow_malformed_entry_refuses_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("PLUGIN_MAIL_ADDRESS_ALLOW", "booking,Not A Plugin"),
+        ])
+        .expect_err("a malformed entry must fail startup");
+        let message = err.to_string();
+        assert!(
+            message.contains("PLUGIN_MAIL_ADDRESS_ALLOW"),
+            "got: {message}"
+        );
+        assert!(message.contains("Not A Plugin"), "got: {message}");
+    }
     /// `PLUGIN_HTTP_PRIVATE_ALLOW` unset keeps the allowlist empty: today's
     /// behaviour, no plugin reaches a private or loopback address (test h).
     #[test]
@@ -2079,6 +2286,58 @@ mod config_tests {
             ])
             .unwrap_or_else(|e| panic!("{good} must start up, got: {e}"));
         }
+    }
+
+    /// `ENCRYPTION_KEY` as 64 hex characters or as base64, both decoding to
+    /// the same 32 bytes.
+    #[test]
+    fn encryption_key_accepts_hex_or_base64() {
+        let hex_key = "11".repeat(32);
+        let config = with_db(&[("ENCRYPTION_KEY", &hex_key)]);
+        assert_eq!(
+            config.encryption_key.map(|k| *k.as_bytes()),
+            Some([0x11u8; 32])
+        );
+
+        let b64_key = "ERERERERERERERERERERERERERERERERERERERERERE=";
+        let config = with_db(&[("ENCRYPTION_KEY", b64_key)]);
+        assert_eq!(
+            config.encryption_key.map(|k| *k.as_bytes()),
+            Some([0x11u8; 32])
+        );
+    }
+
+    /// Present but not 32 bytes either way is a startup error, never a
+    /// silently disabled feature.
+    #[test]
+    fn a_malformed_encryption_key_is_a_startup_error() {
+        for bad in [
+            "",
+            "   ",
+            "too-short",
+            "11".repeat(31).as_str(),
+            "not valid base64 at all!!",
+        ] {
+            let err = config_from(&[
+                ("DATABASE_URL", "postgres://localhost/x"),
+                ("ENCRYPTION_KEY", bad),
+            ])
+            .expect_err("a malformed ENCRYPTION_KEY must be a startup error");
+            assert!(err.to_string().contains("ENCRYPTION_KEY"), "got: {err}");
+        }
+    }
+
+    /// A config dump never shows the key.
+    #[test]
+    fn encryption_key_is_redacted_in_debug_output() {
+        let hex_key = "ab".repeat(32);
+        let config = with_db(&[("ENCRYPTION_KEY", &hex_key)]);
+        let dump = format!("{config:?}");
+        assert!(
+            !dump.contains(&hex_key) && !dump.contains("171, 171"),
+            "key leaked"
+        );
+        assert!(dump.contains("<redacted>"));
     }
 }
 

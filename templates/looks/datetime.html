@@ -1,0 +1,2 @@
+{#- `datetime` look (docs/design/display.md, section 2): the wall clock time in the field's own zone. Context: `display.values` (prepared by the plan; each value has `text`, `value`, `zone`, `utc`), `display.settings`. -#}
+{%- for value in display.values -%}<time datetime="{{ value.utc }}" data-zone="{{ value.zone }}">{{ value.text }}</time>{%- endfor -%}

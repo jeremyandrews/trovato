@@ -94,13 +94,13 @@
                 {% set tr_key = item.id ~ "." ~ tr.language %}
                 <tr class="content-row--translation">
                     <td class="th-check"></td>
-                    <th scope="row">{% if ops.edit == "admin" %}<a id="row-{{ tr_key }}" href="/admin/content/{{ item.id }}/translate/{{ tr.language }}">{{ tr.title }}</a>{% else %}<a id="row-{{ tr_key }}" href="/{{ tr.language }}/item/{{ item.id }}">{{ tr.title }}</a>{% endif %}</th>
+                    <th scope="row">{% if ops.translate %}<a id="row-{{ tr_key }}" href="/admin/content/{{ item.id }}/translate/{{ tr.language }}">{{ tr.title }}</a>{% else %}<a id="row-{{ tr_key }}" href="/{{ tr.language }}/item/{{ item.id }}">{{ tr.title }}</a>{% endif %}</th>
                     <td>{{ item.type }}</td>
                     <td>{{ language_names[tr.language] | default(value=tr.language) }}</td>
                     <td>{% if author %}{{ author }}{% else %}{{ t(s="Unknown") }}{% endif %}</td>
                     <td>{% set state = states[item.id] %}{{ list::status(label=t(s=state.label), kind=state.kind) }}</td>
                     <td>{{ admin_time(ts=item.changed) }}</td>
-                    <td class="operations">{% if ops.edit == "admin" %}{{ list::row_action(href="/admin/content/" ~ item.id ~ "/translate/" ~ tr.language, text=t(s="Edit", ctx="row action"), id="act-edit-" ~ tr_key, row_id="row-" ~ tr_key) }}{% endif %}</td>
+                    <td class="operations">{% if ops.translate %}{{ list::row_action(href="/admin/content/" ~ item.id ~ "/translate/" ~ tr.language, text=t(s="Edit", ctx="row action"), id="act-edit-" ~ tr_key, row_id="row-" ~ tr_key) }}{% endif %}</td>
                 </tr>
                 {% endfor %}
                 {% endfor %}

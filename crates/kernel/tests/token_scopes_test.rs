@@ -308,10 +308,39 @@ fn an_expired_token_fails_on_the_next_call() {
     });
 }
 
+/// A server of this file's own that hears no other server's change: what a
+/// server that has not yet heard of another's change is.
+///
+/// The shared app's watcher clears its whole permission cache on every
+/// permissions bump in the process, and the other tests here bump one every
+/// time they make a user or a role, so a stale entry set up on it lasted only
+/// until the next poll (B575b). This server reads its cache generations from
+/// a Redis database of its own (index 9), where nothing bumps them: every
+/// write in the process bumps the generations of the process's first state,
+/// the shared app's, which is built first for that reason. Its watcher polls
+/// as usual and finds nothing to clear, so no wait or timing is involved.
+fn quiet_server() -> &'static TestApp {
+    static QUIET: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+    QUIET.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let _ = shared_app().await;
+                let mut url = url::Url::parse(&trovato_test_utils::env::redis_url())
+                    .expect("REDIS_URL is a URL");
+                url.set_path("/9");
+                TestApp::with_config(move |config| config.redis_url = url.to_string()).await
+            })
+        })
+        .join()
+        .expect("quiet server init thread panicked")
+    })
+}
+
 #[test]
 fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
     run_test(async {
-        let app = shared_app().await;
+        let app = quiet_server();
         let name = common::username("scope_role");
         app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
             .await;
@@ -335,28 +364,19 @@ fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
         // invalidating: another server removing the role leaves this one's
         // cache stale until the cross process signal arrives, and a token
         // call must not depend on that.
-        // Other tests of this target create roles in the same process, and a
-        // role write clears the whole permission cache. When that lands between
-        // the warm read and the stale one the precondition does not hold, so
-        // the role is put back and the sequence runs again.
         let record = app.state.users().find_by_id(user).await.unwrap().unwrap();
-        let mut stale_seen = false;
-        for _ in 0..20 {
-            let warm = app.state.permissions().user_access(&record).await.unwrap();
-            assert!(warm.permissions.contains("create content"));
-            Role::remove_from_user(&app.db, user, role.id)
-                .await
-                .unwrap();
-            let stale = app.state.permissions().user_access(&record).await.unwrap();
-            if stale.permissions.contains("create content") {
-                stale_seen = true;
-                break;
-            }
-            Role::assign_to_user(&app.db, user, role.id).await.unwrap();
-            app.state.permissions().invalidate_user(user);
-        }
+        let warm = app.state.permissions().user_access(&record).await.unwrap();
+        assert!(warm.permissions.contains("create content"));
+        Role::remove_from_user(&app.db, user, role.id)
+            .await
+            .unwrap();
+        // Meanwhile another test in this process changes someone else's
+        // roles, which every server hears of; give the watchers time to.
+        app.state.permissions().invalidate_user(Uuid::now_v7());
+        tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+        let stale = app.state.permissions().user_access(&record).await.unwrap();
         assert!(
-            stale_seen,
+            stale.permissions.contains("create content"),
             "the cache is stale, as on a server that has not heard of the change"
         );
         let after = catalog(&app.state, &principal).await.unwrap();
@@ -376,12 +396,12 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         let (_, narrow) = mint(app, user, TokenGrant::new(&[Scope::ContentWrite])).await;
         let (_, full) = mint(app, user, TokenGrant::new(&[Scope::Full])).await;
 
-        let (status, _) = send(app, "GET", "/api/tokens", &narrow, None).await;
+        let (status, _) = send(app, "GET", "/api/v1/tokens", &narrow, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "list");
         let (status, _) = send(
             app,
             "POST",
-            "/api/tokens",
+            "/api/v1/tokens",
             &narrow,
             Some(serde_json::json!({"name": "wide", "scopes": ["full"], "expires_in_days": 30})),
         )
@@ -390,7 +410,7 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         let (status, _) = send(
             app,
             "DELETE",
-            &format!("/api/tokens/{victim}"),
+            &format!("/api/v1/tokens/{victim}"),
             &narrow,
             None,
         )
@@ -407,12 +427,12 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
                 .is_none()
         );
 
-        let (status, body) = send(app, "GET", "/api/tokens", &full, None).await;
+        let (status, body) = send(app, "GET", "/api/v1/tokens", &full, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, body) = send(
             app,
             "POST",
-            "/api/tokens",
+            "/api/v1/tokens",
             &full,
             Some(serde_json::json!({"name": "from full", "scopes": ["content:read"], "expires_in_days": 30})),
         )
@@ -422,7 +442,7 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         let (status, body) = send(
             app,
             "POST",
-            "/api/tokens",
+            "/api/v1/tokens",
             &full,
             Some(serde_json::json!({"name": "no scopes", "scopes": [], "expires_in_days": 30})),
         )
@@ -431,7 +451,7 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         let (status, body) = send(
             app,
             "POST",
-            "/api/tokens",
+            "/api/v1/tokens",
             &full,
             Some(
                 serde_json::json!({"name": "too long", "scopes": ["full"], "expires_in_days": 400}),

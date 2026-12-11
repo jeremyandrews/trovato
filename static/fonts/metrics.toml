@@ -1,0 +1,93 @@
+# The metric matched fallback of every bundled face, as ratios (1.0 is 100%).
+# Written by `UPDATE_FONT_METRICS=1 cargo test -p trovato-kernel --lib fonts_tests`.
+
+[atkinson-hyperlegible-next.roman]
+fallback = "Arial"
+size_adjust = 1.0004
+ascent_override = 0.9836
+descent_override = 0.3159
+line_gap_override = 0.0000
+
+[atkinson-hyperlegible-next.italic]
+fallback = "Arial"
+size_adjust = 1.0008
+ascent_override = 0.9832
+descent_override = 0.3157
+line_gap_override = 0.0000
+
+[literata.roman]
+fallback = "Georgia"
+size_adjust = 1.0844
+ascent_override = 1.0854
+descent_override = 0.2840
+line_gap_override = 0.0000
+
+[literata.italic]
+fallback = "Georgia"
+size_adjust = 1.0263
+ascent_override = 1.1468
+descent_override = 0.3001
+line_gap_override = 0.0000
+
+[source-serif-4.roman]
+fallback = "Georgia"
+size_adjust = 1.0178
+ascent_override = 1.0179
+descent_override = 0.3291
+line_gap_override = 0.0000
+
+[source-serif-4.italic]
+fallback = "Georgia"
+size_adjust = 0.9387
+ascent_override = 1.1037
+descent_override = 0.3569
+line_gap_override = 0.0000
+
+[fraunces.roman]
+fallback = "Georgia"
+size_adjust = 1.1014
+ascent_override = 0.8880
+descent_override = 0.2315
+line_gap_override = 0.0000
+
+[fraunces.italic]
+fallback = "Georgia"
+size_adjust = 1.0611
+ascent_override = 0.9217
+descent_override = 0.2403
+line_gap_override = 0.0000
+
+[newsreader.roman]
+fallback = "Georgia"
+size_adjust = 1.1054
+ascent_override = 0.6943
+descent_override = 0.2103
+line_gap_override = 0.0000
+
+[newsreader.italic]
+fallback = "Georgia"
+size_adjust = 1.0586
+ascent_override = 0.7250
+descent_override = 0.2196
+line_gap_override = 0.0000
+
+[public-sans.roman]
+fallback = "Arial"
+size_adjust = 1.0551
+ascent_override = 0.9003
+descent_override = 0.2132
+line_gap_override = 0.0000
+
+[public-sans.italic]
+fallback = "Arial"
+size_adjust = 1.0215
+ascent_override = 0.9300
+descent_override = 0.2203
+line_gap_override = 0.0000
+
+[jetbrains-mono.roman]
+fallback = "Courier New"
+size_adjust = 0.9998
+ascent_override = 1.0202
+descent_override = 0.3000
+line_gap_override = 0.0000

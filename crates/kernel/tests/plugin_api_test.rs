@@ -186,9 +186,32 @@ async fn disable_plugin(app: &TestApp) {
         .ok();
 }
 
-/// **The finding, closed.** An authenticated reader POSTs to a plugin-declared
-/// route and a row lands in a plugin-owned table — the write that had nowhere
-/// to go.
+/// Call a plugin tool as the signed in person, with a CSRF token as a browser
+/// session's JSON request carries one: the status and the JSON body.
+async fn session_tool(
+    app: &TestApp,
+    cookies: &str,
+    tool: &str,
+    input: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let token = csrf_token(app, cookies).await;
+    let response = app
+        .request_with_cookies(
+            Request::post(format!("/api/v1/tools/{tool}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-CSRF-Token", &token)
+                .body(Body::from(input.to_string()))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, json_body(response).await)
+}
+
+/// **The finding, closed.** An authenticated reader calls a plugin's tool and a
+/// row lands in a plugin-owned table: the write that had nowhere to go, now
+/// through the one invoker.
 #[test]
 fn an_authenticated_caller_writes_a_plugin_owned_table() {
     common::run_test(async {
@@ -204,32 +227,26 @@ fn an_authenticated_caller_writes_a_plugin_owned_table() {
         let user = user_id_of(app, "k1apiwriter").await;
         grant_write_permission(app, user).await;
         cleanup(app, user).await;
-        let token = csrf_token(app, &cookies).await;
 
-        let response = app
-            .request_with_cookies(
-                Request::post("/tpa/note/first?source=test")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("X-CSRF-Token", &token)
-                    .body(Body::from(r#"{"text":"hello from a reader"}"#))
-                    .unwrap(),
-                &cookies,
-            )
-            .await;
-        let status = response.status();
-        let body = json_body(response).await;
+        let (status, body) = session_tool(
+            app,
+            &cookies,
+            "test_plugin_api_write_note",
+            serde_json::json!({"slug": "first", "text": "hello from a reader"}),
+        )
+        .await;
         assert_eq!(
             status,
             StatusCode::OK,
-            "the plugin route must serve the write: {body}"
+            "the tool must serve the write: {body}"
         );
 
         assert_eq!(body["written"], true);
-        // The whole request context crossed the boundary: the path parameter,
-        // the query string, and the authenticated user's id.
+        // The whole call context crossed the boundary: the input, the
+        // authenticated user's id and the surface it came by.
         assert_eq!(body["slug"], "first");
         assert_eq!(body["user_id"], user.to_string());
-        assert_eq!(body["query"]["source"], "test");
+        assert_eq!(body["channel"], "api");
 
         // And the row is really in the plugin's own table.
         let (text, method): (String, String) = sqlx::query_as(
@@ -240,36 +257,31 @@ fn an_authenticated_caller_writes_a_plugin_owned_table() {
         .await
         .expect("the plugin wrote its table");
         assert_eq!(text, "hello from a reader");
-        assert_eq!(method, "POST");
+        assert_eq!(method, "api");
 
-        // The reader reads it back through the plugin's own GET route.
-        let response = app
-            .request_with_cookies(
-                Request::get("/tpa/notes").body(Body::empty()).unwrap(),
-                &cookies,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let rows = json_body(response).await;
-        assert_eq!(rows.as_array().map(Vec::len), Some(1), "got {rows}");
+        // The reader reads it back through the plugin's own read tool.
+        let (status, listed) = session_tool(
+            app,
+            &cookies,
+            "test_plugin_api_list_notes",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let rows = &listed["notes"];
+        assert_eq!(rows.as_array().map(Vec::len), Some(1), "got {listed}");
         assert_eq!(rows[0]["slug"], "first");
 
-        // Re-POSTing the same slug updates rather than duplicating, so a
-        // retried request is safe. A CSRF token is single-use, so this needs a
-        // fresh one — which is exactly the round-trip tax the bearer exemption
-        // below removes for a token client.
-        let token = csrf_token(app, &cookies).await;
-        let response = app
-            .request_with_cookies(
-                Request::post("/tpa/note/first")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("X-CSRF-Token", &token)
-                    .body(Body::from(r#"{"text":"edited"}"#))
-                    .unwrap(),
-                &cookies,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        // Calling again with the same slug updates rather than duplicating, so
+        // a retried call is safe.
+        let (status, _) = session_tool(
+            app,
+            &cookies,
+            "test_plugin_api_write_note",
+            serde_json::json!({"slug": "first", "text": "edited"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tpa_notes WHERE user_id = $1")
             .bind(user)
             .fetch_one(&app.db)
@@ -282,8 +294,8 @@ fn an_authenticated_caller_writes_a_plugin_owned_table() {
     });
 }
 
-/// The permission on the menu entry is a real gate: an anonymous caller is
-/// refused **before** the plugin is dispatched, and writes nothing.
+/// The permission on the tool is a real gate: an anonymous caller is refused
+/// **before** the plugin is dispatched, and writes nothing.
 #[test]
 fn an_anonymous_caller_is_refused_and_writes_nothing() {
     common::run_test(async {
@@ -291,9 +303,11 @@ fn an_anonymous_caller_is_refused_and_writes_nothing() {
 
         let response = app
             .request(
-                Request::post("/tpa/note/anon-forged")
+                Request::post("/api/v1/tools/test_plugin_api_write_note")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"text":"should not land"}"#))
+                    .body(Body::from(
+                        r#"{"slug":"anon-forged","text":"should not land"}"#,
+                    ))
                     .unwrap(),
             )
             .await;
@@ -302,14 +316,12 @@ fn an_anonymous_caller_is_refused_and_writes_nothing() {
             StatusCode::UNAUTHORIZED,
             "an anonymous caller lacking the permission must be refused"
         );
-        // The AppError body every kernel route answers with, plus the `error`
-        // key plugin clients read before the shapes were unified, carrying the
-        // same string as `message` until 2.0.
+        // The AppError body every kernel route answers with (the tools surface
+        // never carried the legacy `error` key the old plugin routes added).
         let body = json_body(response).await;
         assert_eq!(body["code"], "unauthorized", "{body}");
         assert!(body["request_id"].is_string(), "{body}");
         assert!(body["message"].is_string(), "{body}");
-        assert_eq!(body["error"], body["message"], "{body}");
 
         assert_eq!(
             note_count(app, "anon-forged").await,
@@ -321,7 +333,7 @@ fn an_anonymous_caller_is_refused_and_writes_nothing() {
     });
 }
 
-/// An authenticated caller *without* the permission is refused too — the gate
+/// An authenticated caller *without* the permission is refused too: the gate
 /// is the permission, not merely being logged in.
 #[test]
 fn an_authenticated_caller_without_the_permission_is_refused() {
@@ -335,29 +347,26 @@ fn an_authenticated_caller_without_the_permission_is_refused() {
                 "k1r@test.local",
             )
             .await;
-        let token = csrf_token(app, &cookies).await;
 
-        let response = app
-            .request_with_cookies(
-                Request::post("/tpa/note/nope")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("X-CSRF-Token", &token)
-                    .body(Body::from(r#"{"text":"x"}"#))
-                    .unwrap(),
-                &cookies,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let (status, _) = session_tool(
+            app,
+            &cookies,
+            "test_plugin_api_write_note",
+            serde_json::json!({"slug": "nope", "text": "x"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
 
-        // The public GET route on the same plugin still serves them, proving
-        // the gate is per-entry rather than per-plugin.
-        let response = app
-            .request_with_cookies(
-                Request::get("/tpa/notes").body(Body::empty()).unwrap(),
-                &cookies,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        // The read tool on the same plugin still serves them, proving the gate
+        // is per tool rather than per plugin.
+        let (status, _) = session_tool(
+            app,
+            &cookies,
+            "test_plugin_api_list_notes",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
 
         disable_plugin(app).await;
     });
@@ -381,14 +390,16 @@ fn a_cookie_authenticated_write_without_a_csrf_token_is_refused() {
         grant_write_permission(app, user).await;
 
         for headers in [None, Some("not-a-real-token")] {
-            let mut request =
-                Request::post("/tpa/note/forged").header(header::CONTENT_TYPE, "application/json");
+            let mut request = Request::post("/api/v1/tools/test_plugin_api_write_note")
+                .header(header::CONTENT_TYPE, "application/json");
             if let Some(token) = headers {
                 request = request.header("X-CSRF-Token", token);
             }
             let response = app
                 .request_with_cookies(
-                    request.body(Body::from(r#"{"text":"x"}"#)).unwrap(),
+                    request
+                        .body(Body::from(r#"{"slug":"csrf-forged","text":"x"}"#))
+                        .unwrap(),
                     &cookies,
                 )
                 .await;
@@ -406,12 +417,12 @@ fn a_cookie_authenticated_write_without_a_csrf_token_is_refused() {
     });
 }
 
-/// **The CSRF/bearer posture (G-CSRF-NO-BEARER-BYPASS), decided and proven.**
+/// **The CSRF/bearer posture (G-CSRF-NO-BEARER-BYPASS) and the write policy.**
 ///
-/// A bearer-authenticated write needs no CSRF token: a browser never attaches a
-/// bearer token to a cross-site request by itself, so there is no forgery to
-/// protect against. This is what lets a token client write without a
-/// session-establishing round-trip.
+/// A bearer-authenticated call needs no CSRF token: a browser never attaches a
+/// bearer token to a cross-site request by itself. What the token may *write*
+/// is the write policy's: without the `apply` grant the call is stored as a
+/// proposal and nothing is written; with it the write runs.
 #[test]
 fn a_bearer_authenticated_write_needs_no_csrf_token() {
     common::run_test(async {
@@ -427,8 +438,8 @@ fn a_bearer_authenticated_write_needs_no_csrf_token() {
         grant_write_permission(app, user).await;
         cleanup(app, user).await;
 
-        // Mint an API token for the user, as the token admin surface does.
-        let (_token, raw) = trovato_kernel::models::api_token::ApiToken::create(
+        // Without `apply`: a proposal, and no row.
+        let (token, raw) = trovato_kernel::models::api_token::ApiToken::create(
             &app.db,
             user,
             "k1 test token",
@@ -436,20 +447,34 @@ fn a_bearer_authenticated_write_needs_no_csrf_token() {
         )
         .await
         .expect("mint api token");
-        assert!(!raw.is_empty());
+        let (status, body) = common::call_tool(
+            app,
+            &raw,
+            "test_plugin_api_write_note",
+            serde_json::json!({"slug": "from-token", "text": "from a token client"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert!(body["proposal_id"].is_string(), "{body}");
+        assert_eq!(note_count(app, "from-token").await, 0);
+        sqlx::query("DELETE FROM tool_proposal WHERE user_id = $1")
+            .bind(user)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        trovato_kernel::models::api_token::ApiToken::delete(&app.db, token.id, user)
+            .await
+            .unwrap();
 
-        // No cookies, no CSRF header — only the token.
-        let response = app
-            .request(
-                Request::post("/tpa/note/from-token")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::AUTHORIZATION, format!("Bearer {raw}"))
-                    .body(Body::from(r#"{"text":"from a token client"}"#))
-                    .unwrap(),
-            )
-            .await;
-        let status = response.status();
-        let body = json_body(response).await;
+        // With `apply`, no cookies and no CSRF header: the write runs.
+        let raw = common::tool_token(app, user).await;
+        let (status, body) = common::call_tool(
+            app,
+            &raw,
+            "test_plugin_api_write_note",
+            serde_json::json!({"slug": "from-token", "text": "from a token client"}),
+        )
+        .await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -470,10 +495,10 @@ fn a_bearer_authenticated_write_needs_no_csrf_token() {
     });
 }
 
-/// Only `handler_type = "api"` entries are routed here. A `page` entry declared
-/// by the same plugin is not served by the plugin-api router.
+/// Only `handler_type = "route"` entries are routed here. A `page` entry
+/// declared by the same plugin is not served by the plugin page router.
 #[test]
-fn a_page_menu_entry_is_not_served_as_an_api() {
+fn a_plain_page_menu_entry_is_not_dispatched_to_the_plugin() {
     common::run_test(async {
         let app = app();
         let response = app
@@ -482,7 +507,7 @@ fn a_page_menu_entry_is_not_served_as_an_api() {
         assert_ne!(
             response.status(),
             StatusCode::OK,
-            "a page entry must not be dispatched to tap_api"
+            "a page entry must not be dispatched to tap_page"
         );
         disable_plugin(app).await;
     });
@@ -903,7 +928,7 @@ const THEME_CHROME: [&str; 3] = [
     r#"class="site-branding__name""#,
 ];
 
-/// **A plugin page renders into the site theme.** `tap_api` output is served
+/// **A plugin page renders into the site theme.** `tap_page` output is served
 /// verbatim by default, so a public plugin page arrived unstyled and with no
 /// navigation, and a plugin could not reproduce either — `page.html` is the
 /// theme's, and a site may override it.
@@ -977,9 +1002,10 @@ fn a_plugin_page_that_does_not_ask_for_the_theme_is_served_raw() {
     });
 }
 
-/// A JSON endpoint is untouched by any of this: same content type, same body.
+/// A route that answers JSON is untouched by any of this: same content type,
+/// same body.
 #[test]
-fn a_json_plugin_endpoint_is_unchanged_by_the_theme_seam() {
+fn a_json_answering_plugin_route_is_unchanged_by_the_theme_seam() {
     common::run_test(async {
         let app = app();
 
@@ -993,7 +1019,9 @@ fn a_json_plugin_endpoint_is_unchanged_by_the_theme_seam() {
 
         let response = app
             .request_with_cookies(
-                Request::get("/tpa/notes").body(Body::empty()).unwrap(),
+                Request::get("/tpa/headers/none")
+                    .body(Body::empty())
+                    .unwrap(),
                 &cookies,
             )
             .await;
@@ -1060,8 +1088,8 @@ fn a_token_minted_for_one_session_does_not_verify_in_another() {
 /// `test_plugin_api` enabled, checks the plugin's `api` entries are in it and
 /// its page entry is not, and then requests every path the document lists,
 /// with the method it lists. A kernel path must reach its route: answered
-/// with the `x-api-version` header (or, for a deprecated alias, the
-/// `Deprecation` header) that only a matched route is given, and not 405. A
+/// with the `x-api-version` header that only a matched route is given, and
+/// not 405. A
 /// plugin path must answer other than 404 or 405.
 #[test]
 fn openapi_lists_plugin_routes_and_every_listed_path_is_served() {
@@ -1081,8 +1109,8 @@ fn openapi_lists_plugin_routes_and_every_listed_path_is_served() {
 
         // The plugin's api entries, under the OpenAPI spelling of their params,
         // with the method, title and permission the entry declares.
-        let write = &paths["/tpa/note/{slug}"]["post"];
-        assert_eq!(write["summary"], "Write a note", "{doc}");
+        let write = &paths["/admin/tpa/dashboard"]["get"];
+        assert_eq!(write["summary"], "TPA Dashboard", "{doc}");
         assert!(
             write["description"]
                 .as_str()
@@ -1090,13 +1118,16 @@ fn openapi_lists_plugin_routes_and_every_listed_path_is_served() {
                 .contains(PERM_WRITE),
             "the required permission is stated: {write}"
         );
-        assert!(paths["/tpa/notes"].get("get").is_some());
+        assert!(paths["/tpa/form"].get("post").is_some());
+        // What was a JSON route is a tool now: not a plugin path.
+        assert!(!paths.contains_key("/tpa/notes"), "a JSON route is a tool");
+        assert!(!paths.contains_key("/tpa/note/{slug}"));
         assert!(
             paths.get("/tpa/page").is_none(),
             "a page entry is not an api"
         );
 
-        // Every kernel route under /api/v1, the old paths as deprecated aliases.
+        // Every kernel route under /api/v1; the unversioned aliases are gone.
         for listed in ["/api/v1/items", "/api/v1/item/{id}", "/api/v1/categories"] {
             assert_eq!(
                 paths[listed]["get"]["deprecated"],
@@ -1104,7 +1135,7 @@ fn openapi_lists_plugin_routes_and_every_listed_path_is_served() {
                 "{listed}"
             );
             let alias = listed.replace("/api/v1/", "/api/");
-            assert_eq!(paths[&alias]["get"]["deprecated"], true, "{alias}");
+            assert!(!paths.contains_key(&alias), "{alias} was removed");
         }
         assert!(!paths.contains_key("/api/v1/items/{id}"), "never served");
 
@@ -1177,28 +1208,22 @@ fn openapi_lists_plugin_routes_and_every_listed_path_is_served() {
     });
 }
 
-/// POST a JSON body to `/tpa/filter` with a fresh token and read the answer.
+/// Call the plugin's filter tool with a fresh token and read the answer.
 async fn filter_through_plugin(
     app: &TestApp,
     cookies: &str,
     text: &str,
     format: &str,
 ) -> serde_json::Value {
-    let token = csrf_token(app, cookies).await;
-    let response = app
-        .request_with_cookies(
-            Request::post("/tpa/filter")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("X-CSRF-Token", &token)
-                .body(Body::from(
-                    serde_json::json!({"text": text, "format": format}).to_string(),
-                ))
-                .unwrap(),
-            cookies,
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    json_body(response).await
+    let (status, answer) = session_tool(
+        app,
+        cookies,
+        "test_plugin_api_filter_text",
+        serde_json::json!({"text": text, "format": format}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    answer
 }
 
 /// **B71 Part 5.** A plugin rendering user HTML filters it through the
@@ -1555,7 +1580,7 @@ fn a_non_multipart_post_is_unchanged_by_the_multipart_seam() {
 
         let response = app
             .request_with_cookies(
-                Request::post("/tpa/note/nonmp")
+                Request::post("/tpa/message")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("X-CSRF-Token", &token)
                     .body(Body::from(r#"{"text":"still json"}"#))
@@ -1565,7 +1590,7 @@ fn a_non_multipart_post_is_unchanged_by_the_multipart_seam() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
-        assert_eq!(body["written"], true, "{body}");
+        assert_eq!(body["ok"], true, "{body}");
 
         cleanup(app, user).await;
         disable_plugin(app).await;

@@ -514,6 +514,14 @@ pub const ERR_ITEM_SERVICE_UNAVAILABLE: i32 = -64;
 /// Added by B72 in 0.105.0.
 pub const ERR_ITEM_INVALID_FIELDS: i32 = -65;
 
+/// `search-items` was given more than 10,000 ids to restrict the search to.
+/// Nothing was searched: the list is refused, never truncated, because a
+/// silently shortened restriction would answer for a smaller set than the
+/// plugin named.
+///
+/// Added by B257.
+pub const ERR_ITEM_SEARCH_IDS_TOO_MANY: i32 = -67;
+
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)
 // =============================================================================
@@ -669,6 +677,42 @@ pub const ERR_GROUP_CONFLICT: i32 = -113;
 ///
 /// Added by B298c in 0.106.0.
 pub const ERR_GROUP_LIMIT: i32 = -114;
+
+// =============================================================================
+// Message errors (`trovato:kernel/message`, B318)
+// =============================================================================
+
+/// No message provider is configured: `SLOT_MESSAGE_SEND` is `builtin`, which
+/// refuses every send. Nothing was queued.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_NOT_CONFIGURED: i32 = -130;
+
+/// The recipient does not normalise to an E.164 number (a leading `+` or `00`
+/// and 7 to 15 digits).
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_INVALID_RECIPIENT: i32 = -131;
+
+/// The body is empty, or longer than 1600 characters.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_INVALID_BODY: i32 = -132;
+
+/// The site's daily message cap (`MESSAGE_DAILY_LIMIT`) is reached.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_DAILY_LIMIT: i32 = -133;
+
+/// The recipient's hourly cap (`MESSAGE_RECIPIENT_HOURLY_LIMIT`) is reached.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_RECIPIENT_LIMIT: i32 = -134;
+
+/// The message could not be queued (a storage failure). Nothing was queued.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_QUEUE_FAILED: i32 = -135;
 
 // =============================================================================
 // Document conversion errors (`trovato:kernel/doc-convert`)
@@ -827,6 +871,17 @@ pub const ERR_MAIL_RECIPIENT_UNAVAILABLE: i32 = -57;
 /// The user opted out of this plugin's mail with the unsubscribe link. Nothing
 /// was sent; do not retry. Added by B73.
 pub const ERR_MAIL_OPTED_OUT: i32 = -58;
+
+/// The plugin called `send-to-address` without both grants: the
+/// `mail_addresses = true` capability in its manifest and a place in the
+/// operator's `PLUGIN_MAIL_ADDRESS_ALLOW`. One code for both, so a plugin
+/// cannot probe the operator setting. Nothing was sent. Added by B483.
+pub const ERR_MAIL_ADDRESS_DENIED: i32 = -59;
+
+/// `send-to-address` was given something other than exactly one plain
+/// mailbox: a display name, a list, a control character, too long, or not an
+/// address at all. Nothing was sent. Added by B483.
+pub const ERR_MAIL_ADDRESS_INVALID: i32 = -66;
 
 // =============================================================================
 // User directory errors (`trovato:kernel/user-api` `load-users`,

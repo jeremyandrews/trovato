@@ -126,9 +126,9 @@ impl TenantDirectory {
     }
 
     /// The host `tenant`'s own absolute URLs name: its primary domain, or
-    /// its first domain when none is marked primary. `None` for a tenant
-    /// with no domain (the default tenant, a blog not loaded yet). A
-    /// reference count, no allocation.
+    /// its first domain when none is marked primary. `None` for the default
+    /// tenant, whose address is `SITE_URL` whatever domains it answers on,
+    /// and for a blog not loaded yet. A reference count, no allocation.
     pub fn address_of(&self, tenant: uuid::Uuid) -> Option<Arc<str>> {
         self.map.read().addresses.get(&tenant).cloned()
     }
@@ -174,9 +174,13 @@ impl TenantDirectory {
         let map: HashMap<String, TenantContext> = rows
             .into_iter()
             .map(|(hostname, id, name, machine_name)| {
-                addresses
-                    .entry(id)
-                    .or_insert_with(|| Arc::from(hostname.as_str()));
+                // The network's address is `SITE_URL`, whatever names the
+                // default blog also answers on (the `BASE_DOMAIN` apex).
+                if id != DEFAULT_TENANT_ID {
+                    addresses
+                        .entry(id)
+                        .or_insert_with(|| Arc::from(hostname.as_str()));
+                }
                 (
                     hostname,
                     TenantContext {
@@ -375,6 +379,11 @@ fn is_sign_in_route(path: &str) -> bool {
     )
 }
 
+/// The bare page a disabled blog answers with: a document with a language
+/// and a title (WCAG 2.2: 3.1.1 and 2.4.2), and nothing of the blog's.
+const NOT_AVAILABLE_PAGE: &str = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+<title>Not available</title></head><body><p>This blog is not available.</p></body></html>\n";
+
 /// The answer for a disabled blog: a bare `503` "not available", never a
 /// `410`, marked [`PluginBody`](crate::middleware::PluginBody) so no themed
 /// page (the blog's name, its menus) is drawn around it, and never stored by
@@ -382,8 +391,11 @@ fn is_sign_in_route(path: &str) -> bool {
 fn not_available() -> Response {
     let mut response = (
         StatusCode::SERVICE_UNAVAILABLE,
-        [(header::CACHE_CONTROL, "no-store")],
-        "not available",
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        ],
+        NOT_AVAILABLE_PAGE,
     )
         .into_response();
     response

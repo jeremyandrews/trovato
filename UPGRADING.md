@@ -140,6 +140,64 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### New optional `ENCRYPTION_KEY`
+
+**Who is affected:** a deployment that already sets `ENCRYPTION_KEY` for some
+other purpose; for everyone else nothing changes until a later release adds a
+feature that needs it (TOTP enrolment is the first). **Check before you
+upgrade:** if `ENCRYPTION_KEY` is defined in your environment, even empty, make
+it a valid value (64 hex characters or the base64 of 32 bytes) or remove it, or
+the server will not start.
+
+**What changed.** The kernel reads an optional `ENCRYPTION_KEY`: 32 random bytes
+given as 64 hex characters or as base64 (`openssl rand -hex 32`). It is the
+master key for secrets the kernel stores encrypted at rest; each use derives
+its own key from it. Unset, nothing changes and those features stay off. Set
+but empty or malformed, the server refuses to start and says so. Keep it with your
+other secrets and back it up: a value sealed under it cannot be opened without
+it, and changing it makes everything sealed so far unreadable. The upgrade also
+adds the `user_totp` and `user_recovery_codes` tables; nothing reads them yet,
+and sign in is unchanged.
+
+### The tracing target is now `trovato::telemetry`
+
+**Who is affected:** an operator whose `RUST_LOG` or `EnvFilter` directive, or
+whose log or collector rule, names the old target (the old design name).
+**Check before you upgrade:** search your configuration for that old target.
+
+**What changed.** The kernel's telemetry spans use the tracing target
+`trovato::telemetry` instead. Change `RUST_LOG=<old target>=trace` to
+`RUST_LOG=trovato::telemetry=trace`, and any collector rule that matched the
+old target the same way. A rule left on the old target matches nothing and
+fails silently. See [docs/tracing.md](docs/tracing.md).
+
+### Search takes `type` and `sort`; plugins get `search-items`
+
+`/search` and `GET /api/v1/search` now read `type` (repeat it or give a comma
+list) and `sort` (`relevance`, `newest`, `oldest`, `title`). Existing `q` and
+paging URLs behave as before. Nothing to migrate.
+
+A request that carries `type` or `sort` is answered by the server, never by the
+in browser Pagefind index (which holds neither), so the filter form is on the
+server results page; the pager keeps every parameter.
+
+- **Sites with a custom `search.html`.** The kernel template now renders a
+  filter form after the search box and builds its pager links from
+  `pager_query`. A site template that is not updated keeps working, but shows no
+  controls and its pager links drop `type` and `sort`. To offer them, render the
+  new context values: `type_options` (`name`, `label`, `checked`),
+  `sort_options` (`value`, `label`, `selected`), `filters_active`, `limit_param`
+  (the page size when it is not the default, kept as a hidden field) and
+  `pager_query` (every pair of the request except `page`; print it as
+  `/search?{{ pager_query }}&page={{ next_page }}`). Copy the form from the
+  kernel's `templates/search.html`; it is a GET form with a fieldset and
+  legend, labelled controls and no script.
+- **Plugin authors.** The new `search-items` call (`trovato_sdk::host::search_items`,
+  `item-api` interface) runs the site search as the acting user with the access
+  rules of `/search`, restricted by content type or by a list of item ids (at
+  most 10,000; more is `ERR_ITEM_SEARCH_IDS_TOO_MANY`, -67). It is additive: a
+  plugin that does not use it is unaffected.
+
 ### API tokens carry scopes; existing tokens become read only and expire within a year
 
 What changed: every API token now has a grant, a set of scopes (`content:read`, `content:write`, `full`), an optional tool allowlist, an `apply` bit and an expiry of at most one year. A token reaches only what its user's permissions and its scopes both allow, and a token without `full` is never an administrator and is refused account management (`/api/tokens`, `/user/...`), every `/admin` page and `/oauth/authorize`; an allowlist holds at most 32 exact names or `<owner>_*` patterns. A token that is revoked, expired or whose owner is blocked is refused on its next request, and the MCP server no longer caches permissions for a session.
@@ -321,6 +379,54 @@ refused before this release). To use it: enable the provider plugin, set
 `SLOT_GEO_GEOCODE`, restart. A chosen plugin that is missing, disabled or does
 not offer the slot stops the server at startup, naming it.
 
+### A new plugin, `trovato_doc_ingest`, and the `administer doc ingest` permission
+
+What changed: the plugin converts a document attached to an item (DOCX, ODT, PDF with a text layer) into Markdown in a long text field of the same item. It is off by default and its migration adds two tables of its own, `doc_ingest_mapping` and `doc_ingest_status`; no kernel table changes.
+
+Who is affected: only a site that enables it. Enabling it registers the permission `administer doc ingest`, held by no role until you grant it (administrators hold it already). The admin page is at `/admin/config/content/doc-ingest`. See [Document ingest](docs/doc-ingest.md).
+
+How to find out: nothing to check first. Rolling back to the previous release leaves the two tables unused.
+
+### Shared page cache (B313): nothing changes until `PAGE_CACHE_TTL` is set
+
+**Who is affected:** only a deployment that sets `PAGE_CACHE_TTL`.
+
+**What changed.** The kernel can keep the HTML of an anonymous page it already
+judges safe to share (the B303 rule) in Redis and serve it to every server
+until a recorded write or the time to live ends it. It is off, and costs a
+branch per request, until `PAGE_CACHE_TTL` is set above 0 (seconds, at most
+86400). See the "Page cache" section of `docs/deployment/cdn.md` for what is
+cached, the one second staleness bound, and sizing Redis.
+
+**How to find out.** `grep PAGE_CACHE_TTL` your environment; unset is off.
+
+### Votes: new tables, nothing to do
+
+Votes add four tables (`vote_kind`, `vote`, `vote_aggregate`,
+`vote_reaction_count`), four functions (`vote_recompute`, `vote_purge_target`,
+`vote_purge_user_votes`, `vote_purge_user`) and three delete triggers (on `item`,
+`comment` and `users`) that remove a deleted target's or user's votes. The
+migration only adds; the previous release ignores all of it, so a rollback needs
+nothing. No site has a vote kind until one is imported, so nothing changes for
+anyone who does nothing. A plugin may now export `tap_vote`. See
+[docs/votes.md](docs/votes.md).
+
+### Unique fields: a new table and a trigger, nothing to do
+
+A field definition may now say `"constraints": {"unique": true}` (on `Text`,
+`Email`, `Integer`, `Link`, `Telephone` and `Date`; a `Text` field may say
+`{"case_insensitive": true}`), and no two items of the type on one blog may
+then hold one value. The migration adds the `item_unique` table and a trigger
+on `item_type` and `blog_item_type`; the previous release never reads the
+table. No field is unique until one is set, and while none is, a rollback
+needs nothing. Once one is, the previous release writes items without
+claiming their values: before rolling back, turn `unique` off on every field
+(which deletes its claims), and turn it on again after upgrading once more,
+when the backfill allows it on a field with values (until then, only on a
+field with none). Until the backfill lands, `unique` is refused on a
+field that already holds values: a config import, or a plugin declaration,
+that turns it on for such a field fails with a message saying so. See
+[docs/design/Design-Content-Model.md](docs/design/Design-Content-Model.md#unique-fields).
 
 ## v0.106.0 — 2026-12-06
 
@@ -387,6 +493,14 @@ about such an item (an input over the 8 MiB limit, a trap) counts as its
 that point. After the upgrade, a page that showed a draft through a plugin and
 now answers 404 is one.
 
+### The unused Gather relationship handler is removed (internal)
+
+**Who is affected:** nobody. `RelationshipHandler`, `RelationshipContext`,
+`JoinSpec` and the registry methods that held them were a Rust extension point
+that no kernel code ever called and a WASM plugin cannot implement. A plugin
+manifest that declares a Gather relationship still parses and still gets the
+"unknown handler" warning it always got. Nothing to do.
+
 ### No write grants to a visitor with no session (behavior change)
 
 **Behavior change.** **Who is affected:** a site whose plugin answers
@@ -438,6 +552,27 @@ Who is affected: only a site that chooses a plugin for the slot. Once it does,
 the server refuses to start if that plugin is not installed, not enabled, does not
 offer the slot or does not implement its tap, and the plugin cannot be disabled
 until the setting is changed. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md)
+and [docs/design/slots.md](docs/design/slots.md).
+
+### Text messages: the `message.send` slot
+
+Nothing changes unless `SLOT_MESSAGE_SEND` is set: with it unset or `builtin`, no
+message is queued or sent, no message worker starts, and every send (the new
+`trovato message send` command, or a plugin's `message-send`) is refused with "no
+message provider configured".
+
+What is new, all additive: one new tap, `tap_slot_message_send`, which the kernel
+calls only on a plugin the operator chose; a new host interface, `message`, a
+plugin must declare; six new error codes (-120 to -125); a new table,
+`message_outbox`, that the previous release neither reads nor writes (so a
+rollback is safe); the settings `MESSAGE_DAILY_LIMIT` (200), `MESSAGE_RECIPIENT_HOURLY_LIMIT`
+(5), `MESSAGE_SENDER` and `MESSAGE_MAX_ATTEMPTS`; and the `trovato_message_twilio`
+plugin, disabled by default.
+
+Who is affected: only a site that chooses a plugin for the slot, under the rules of
+the mail slot (the server refuses to start if the plugin is missing or does not fit,
+and it cannot be disabled until the setting is changed). The recipient's number and
+the message go to the vendor chosen. See [docs/deployment/message-slot.md](docs/deployment/message-slot.md)
 and [docs/design/slots.md](docs/design/slots.md).
 
 ### MCP and API token writes now return a proposal a person applies
@@ -872,6 +1007,38 @@ answers `inherit` and behaves exactly as it did. After upgrading, grant
 `set item comment status` to any role other than an administrator that should
 be able to use the new control.
 
+### Moderation states and transitions are site configuration (B301)
+
+**Who is affected:** nobody who keeps the three states Draft, Published and
+Archived. A site that wants another state or transition.
+
+**What changed.** The states and transitions a moderated content type's items
+move through used to be three compiled-in constants and a database check
+constraint; they are now one site configuration variable,
+`moderation.workflows`, parsed into a typed workflow a type names in its
+settings (`moderation_workflow`, defaulting to the shipped `editorial`
+workflow). The migration drops the check constraint and seeds the variable
+with exactly the old three states and five transitions under their old
+permission names (`use editorial transition publish`, and so on), so an
+existing site's roles, items and revisions are unaffected: nothing to do.
+One behaviour change: a save that asks for a stage move together with a draft
+over a published item used to be accepted with the move silently dropped; it is
+now refused with a message to save the move separately.
+
+See [docs/design/moderation-workflows.md](docs/design/moderation-workflows.md).
+
+To add a workflow, write a `variable.moderation_workflows.yml` naming
+`moderation.workflows` with the existing workflows plus the new one (`config
+export` gives you the existing ones), and a content type's YAML names it in
+`settings.moderation_workflow`; `config import` validates both. A
+transition's permission is derived the same way a stored text format's `use
+<format>` permission is, so it shows up on the permission grid and in a role
+file's accepted permissions as soon as the workflow is imported.
+
+**How to find out.** Nothing to grep for on a site that only uses
+`editorial`; `config export` on a site that already has a custom
+`moderation.workflows` value shows what it has.
+
 ### Search needs `access content` and counts only what it shows
 
 **Who is affected:** visitors holding `search content` without
@@ -1277,6 +1444,32 @@ item or in a private group's item.
 **What to do.** Before upgrading, check which roles hold these two permissions
 on the permissions page. Revoke them from any role that should not read the
 files on content it cannot otherwise see.
+
+### `style-src` no longer allows `'unsafe-inline'` (BL-68)
+
+**Who is affected:** a theme or a plugin whose templates, or whose JavaScript,
+render a `style="..."` attribute or a `<style>` element.
+
+**What changed.** The default Content-Security-Policy's `style-src` directive
+dropped `'unsafe-inline'`, the same way `script-src` already carried none. A
+browser enforcing the policy now ignores any `style` attribute and any
+`<style>` element wherever it appears — a stock template, a theme's template,
+or markup a plugin's JavaScript inserts — rather than running it. Nothing
+refuses to load and nothing errors: the element or attribute that carried the
+style renders without it, visually degraded, exactly as an inline script
+already degrades under `script-src` (BL-08). The stock templates, the stock
+JavaScript, and the installer, fallback-error and group pages that render outside the
+theme engine carry no `style=` of their own any more, their declarations
+having moved to the stylesheet for their area, a `data-*` attribute plus a
+stylesheet rule, or a CSSOM assignment (`el.style.foo = ...`, which this
+directive does not touch) from a script file.
+
+**How to find out.** `grep -rn 'style=' plugins/*/templates plugins/*/static/js`
+(or the equivalent for an out-of-tree theme) finds every attribute that would
+now be ignored; `grep -rln '<style' plugins/*/templates` finds a `<style>`
+element the same way. Run the site with `CSP_REPORT_ONLY=true` and watch the
+browser console, or a configured `CSP_REPORT_URI`, for a `style-src` violation
+naming the file to fix.
 
 ## v0.105.0 — 2026-11-25
 
@@ -2580,3 +2773,88 @@ they are today. A site that sets it must move its existing `uploads` and
 `static/pagefind` directories under `$DATA_DIR` first (as `uploads` and
 `pagefind`), or set `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` to the old places.
 See [read only root](docs/deployment/read-only-root.md).
+
+## The unversioned `/api/...` paths are gone, and the stage routes call tools
+
+**Who this affects:** any client that still calls a kernel JSON route at its
+old unversioned path (`/api/items`, `/api/item/{id}`, `/api/comment/{id}`,
+`/api/category`, `/api/tag`, `/api/tokens`, `/api/batch`, `/api/search`,
+`/api/query/{id}`, `/api/block-editor/...`, `/api/ai/assist`,
+`/api/openapi.json` and the rest of the deprecated aliases), and any client of
+the stage routes under `/api/v1/stages`.
+
+**What changed:**
+
+- Every deprecated alias answered `Deprecation: true` since the `/api/v1`
+  prefix arrived. They now answer 404. Use the same path under `/api/v1`.
+- `GET /api/v1/stages`, `GET /api/v1/stages/{id}/review`,
+  `POST /api/v1/stages/{id}/publish` and `POST /api/v1/stages/{id}/discard` are
+  adapters over the tools `stage_list`, `stage_review`, `stage_publish` and
+  `stage_discard`. The paths are unchanged; the answers differ:
+  - the list is `{data, total, page, per_page}`, not a bare array;
+  - a stale publish is `409` with `{error: "conflict", message, detail}`, the
+    fresh review under `detail` (it was `{error: "stale_review", message,
+    review}`);
+  - a refused request (a bad entity key) is `422` with the field error shape
+    (it was `400`);
+  - `preview` in a discard body must be `true` or `false`; any other value is
+    `400` and nothing is discarded;
+  - `discard` with `preview: true` answers the tool's description
+    (`{summary, details}`), not the bare preview;
+  - a publish or discard by an API token that does not hold the `apply` grant
+    is stored as a proposal and answers `202`; a browser session and a token
+    with `apply` still run it directly.
+- `/api/v1/openapi.json` now takes the request and response schemas of a route
+  that is an adapter from the tool registry (`x-tool`, `x-effect`).
+
+**To find out before upgrading** whether a client is affected, look in the web
+server's access log for `/api/` paths that do not start with `/api/v1/`; the
+responses to them already carry the `Deprecation` header.
+
+## A plugin exposes an operation as a tool, and `tap_api` is gone
+
+**Who this affects:** every plugin that implements `tap_api` or
+`tap_assistant_tool`, uses `MenuRoute::api`, or builds an `AssistantTool`, and
+every client of a plugin's JSON route. A site that runs only the plugins in this
+repository needs nothing: they are migrated.
+
+**What changed, and the replacement for each:**
+
+- The tap `tap_api` is removed from the SDK, the WIT and the dispatcher. A
+  page for a browser (HTML, a form, a redirect, a download) is a plugin page
+  route: declare it with `MenuRoute::route(method, path, callback)` (what
+  `MenuRoute::api` was, with `handler_type = "route"`) and answer it in the new
+  tap `tap_page`, whose input and output are the unchanged `ApiRequest` and
+  `ApiResponse`. List `tap_page` in `[taps] implements` instead of `tap_api`.
+- A route that served JSON is a tool. Declare it in the new tap `tap_tools`
+  (`ToolDeclaration`) and answer it in the new tap `tap_tool` (`ToolRequest`,
+  `ToolResponse`). It is then on `GET /api/v1/tools`, `POST /api/v1/tools/{name}`,
+  MCP and the AI Assistant, through one invoker. Its old path is gone; the
+  tool name is `<plugin>_<action>`.
+- A menu entry with `handler_type = "api"` is dropped at startup, with the
+  reason shown on `/admin/plugins` (the site still boots). Use
+  `handler_type = "route"` for a page, a tool for JSON.
+- `tap_assistant_tool` is removed, with the types `AssistantTool`,
+  `AssistantToolKind`, `AssistantToolMode`, `AssistantToolCall`,
+  `AssistantToolResult` and `AssistantRisk`, and `RegisteredScope::tool` and
+  `write_tool_count`. `AssistantScope::tools` is now a list of registered tool
+  names (`AssistantScope::tool(name)` and `tools([...])` take names); a scope
+  naming an unknown tool is dropped at boot with a reason. Declare each tool in
+  `tap_tools`, with its effect (`read`, `write` or `destructive`) in place of
+  the old kind and risk: a write becomes a proposal on the Assistant as before,
+  and a `destructive` tool is high risk on the card.
+- `AssistantRegistry::from_tap_results` and `register` take a second argument,
+  the check that a tool name is registered, for a plugin workspace that
+  validates its own scopes.
+- Over the JSON API a plugin's write is now a tool call: a person in a browser
+  session or a token holding the `apply` grant runs it directly; any other
+  caller gets a proposal (`202`). The legacy `error` key the old plugin routes
+  added to their error bodies is not on the tools surface.
+- The plugin API version is unchanged (`0.107`, not yet released); a plugin
+  built for `0.107` before this change must be rebuilt.
+
+**To find out before upgrading** whether a plugin is affected, search its source
+for `tap_api`, `tap_assistant_tool`, `MenuRoute::api` and `AssistantTool`, and
+its `.info.toml` for `tap_api` or `tap_assistant_tool` in `implements`. A
+plugin whose manifest still lists a removed tap fails to load with an unknown
+tap error.

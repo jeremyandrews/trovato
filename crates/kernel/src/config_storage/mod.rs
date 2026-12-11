@@ -33,6 +33,7 @@
 //! let categories = storage.list("category", None).await?;
 //! ```
 
+pub mod blog;
 mod direct;
 pub mod plugin_config;
 pub mod yaml;
@@ -71,6 +72,8 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
 ///   `trovato_captcha` reads through `host::variables_get`.
 /// - `plugin.trovato_mail_postmark.server_token`: the Postmark server token
 ///   `trovato_mail_postmark` sends with each message (B315).
+/// - `plugin.trovato_message_twilio.auth_token`: the Twilio auth token
+///   `trovato_message_twilio` sends with each message (B318).
 /// - `plugin.trovato_cdn_purge_http.secret`: the bearer token
 ///   `trovato_cdn_purge_http` sends with a purge (B303).
 /// - `plugin.trovato_cdn_purge_cloudflare.api_token`: the Cloudflare API
@@ -81,6 +84,7 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
 pub const SECRET_VARIABLE_KEYS: &[&str] = &[
     "plugin.trovato_captcha.turnstile_secret_key",
     "plugin.trovato_mail_postmark.server_token",
+    "plugin.trovato_message_twilio.auth_token",
     "plugin.trovato_cdn_purge_http.secret",
     "plugin.trovato_cdn_purge_cloudflare.api_token",
     "smtp_password",
@@ -139,6 +143,11 @@ pub struct ConfigItem {
     /// Unix timestamp when changed (default: current time).
     #[serde(default)]
     pub changed: i64,
+
+    /// The item's own comment setting, `open`, `closed` or `hidden`. Absent
+    /// follows its type on insert and keeps what the item has on re-import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_mode: Option<String>,
 }
 
 /// One language's translation of a content item, as a config file.
@@ -346,6 +355,10 @@ pub enum ConfigEntity {
     #[serde(rename = "lens")]
     Lens(ConfigLens),
 
+    /// A vote kind, `vote_kind.<name>` (`votes::kinds`).
+    #[serde(rename = "vote_kind")]
+    VoteKind(crate::votes::VoteKind),
+
     /// Whether a plugin is enabled.
     #[serde(rename = "plugin_status")]
     PluginStatus(ConfigPluginStatus),
@@ -376,6 +389,7 @@ impl ConfigEntity {
             Self::TextFormat(_) => "text_format",
             Self::File(_) => "file",
             Self::Lens(_) => "lens",
+            Self::VoteKind(_) => "vote_kind",
             Self::PluginStatus(_) => "plugin_status",
             Self::PluginRow(r) => &r.table,
         }
@@ -403,6 +417,7 @@ impl ConfigEntity {
             Self::TextFormat(f) => f.format.clone(),
             Self::File(f) => f.id.to_string(),
             Self::Lens(l) => format!("{}.{}", l.item_type, l.lens),
+            Self::VoteKind(k) => k.name.clone(),
             Self::PluginStatus(p) => p.name.clone(),
             Self::PluginRow(r) => r.id.clone(),
         }
@@ -694,6 +709,9 @@ pub mod entity_types {
 
     /// Lens configurations, `lens.<item_type>.<lens>` (B478c).
     pub const LENS: &str = "lens";
+
+    /// Vote kinds, `vote_kind.<name>` (B294a).
+    pub const VOTE_KIND: &str = "vote_kind";
 
     /// Menu link definitions.
     pub const MENU_LINK: &str = "menu_link";

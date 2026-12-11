@@ -252,26 +252,18 @@ fn operation_to_response(op: BatchOperation) -> BatchStatusResponse {
 pub fn api() -> super::api::ApiRoutes {
     use super::api::doc;
     super::api::ApiRoutes::new("batch")
-        .post(
-            "/batch",
-            create_batch,
-            doc("Start a batch operation").alias(),
-        )
+        .post("/batch", create_batch, doc("Start a batch operation"))
         .get(
             "/batch/{id}",
             get_batch,
-            doc("A batch operation's progress").alias(),
+            doc("A batch operation's progress"),
         )
         .post(
             "/batch/{id}/cancel",
             cancel_batch,
-            doc("Cancel a batch operation").alias(),
+            doc("Cancel a batch operation"),
         )
-        .delete(
-            "/batch/{id}",
-            delete_batch,
-            doc("Delete a batch operation").alias(),
-        )
+        .delete("/batch/{id}", delete_batch, doc("Delete a batch operation"))
 }
 
 #[cfg(test)]

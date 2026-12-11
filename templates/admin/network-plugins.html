@@ -1,0 +1,41 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+{#- The catalogue plugins' blog policies (routes::admin_network), on a hosted
+    network's own host only. Context: plugins (name, policy, reach, blogs),
+    policy_form. -#}
+
+{% block page_title %}{{ t(s="Plugins per blog") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="How each plugin enabled on the network is offered to blogs, and the blogs it runs on. A change applies at once, with no restart.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<p><a href="/admin/network/blogs">{{ t(s="Back to blogs") }}</a></p>
+{% if plugins %}
+<div class="table-scroll" role="region" aria-labelledby="policies-caption" tabindex="0">
+    <table class="table">
+        <caption id="policies-caption">{{ t(s="Plugins enabled on the network") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Plugin") }}</th>
+                <th scope="col">{{ t(s="Policy") }}</th>
+                <th scope="col">{{ t(s="Runs on") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for plugin in plugins %}
+            <tr>
+                <th scope="row"><code>{{ plugin.name }}</code></th>
+                <td>{{ t(s=plugin.policy) }}</td>
+                <td>{% if plugin.reach == "every" %}{{ t(s="Every blog") }}{% elif plugin.reach == "none" %}{{ t(s="No blog") }}{% elif plugin.blogs %}{{ plugin.blogs | join(sep=", ") }}{% else %}{{ t(s="No blog yet") }}{% endif %}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+<section class="admin-card" aria-labelledby="policies-heading">
+    <h2 id="policies-heading">{{ t(s="Policies") }}</h2>
+    {{ policy_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</section>
+{% else %}
+{{ list::empty(message=t(s="No plugin is enabled on the network.")) }}
+{% endif %}
+{% endblock content %}

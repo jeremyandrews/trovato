@@ -267,10 +267,21 @@ pub(crate) async fn do_invoke(
     // Inbound payload cap — reject before any dispatch work.
     check_payload_size(payload.len())?;
 
-    // Target must be installed + enabled (present in the runtime).
-    let Some(plugin) = runtime.get_plugin(target) else {
+    // Target must be installed + enabled (present in the runtime) and, on a
+    // blog's own host, run by the blog (hosted tenancy part 10): a plugin
+    // the blog does not run is not found, as an absent one.
+    let Some(plugin) = runtime
+        .get_plugin(target)
+        .filter(|_| crate::plugin::blog_plugins::active_here(target))
+    else {
         return Err(format!("{ERR_TARGET_NOT_FOUND}: {target}"));
     };
+
+    // The tool taps belong to the invoker: no manifest can publish them to
+    // another plugin, whatever `public_functions` lists.
+    if matches!(function, "tap_tool" | "tap_tools") {
+        return Err(format!("{ERR_PERMISSION_DENIED}: {target}::{function}"));
+    }
 
     // Callee consent gate (Model C): None ⇒ deny; function must be published.
     if !function_is_public(plugin.info.capabilities.as_ref(), function) {
@@ -344,7 +355,10 @@ pub(crate) async fn do_invoke(
 /// runtime) **and** exposing ≥1 public function (design §3.5 — invocability-aware,
 /// not a plain installed-check).
 pub(crate) fn plugin_is_invocable(runtime: &PluginRuntime, name: &str) -> bool {
-    match runtime.get_plugin(name) {
+    match runtime
+        .get_plugin(name)
+        .filter(|_| crate::plugin::blog_plugins::active_here(name))
+    {
         Some(plugin) => plugin
             .info
             .capabilities
@@ -623,6 +637,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, format!("{ERR_PERMISSION_DENIED}: inv_perm::secret"));
+    }
+
+    #[tokio::test]
+    async fn the_tool_taps_are_never_callable_by_another_plugin() {
+        let runtime = runtime_with_fixture("inv_tool", ECHO_WAT, Some(&["tap_tool", "tap_tools"]));
+        for function in ["tap_tool", "tap_tools"] {
+            let err = do_invoke(&runtime, &anon_state(), "inv_tool", function, "{}")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                format!("{ERR_PERMISSION_DENIED}: inv_tool::{function}")
+            );
+        }
     }
 
     #[tokio::test]

@@ -18,6 +18,8 @@ pub mod block_types;
 pub mod body_field;
 pub mod comment_settings;
 pub mod compound;
+pub mod constraints;
+pub mod datetime;
 pub(crate) mod field_kind_taps;
 pub mod field_kinds;
 pub mod field_value;
@@ -25,7 +27,9 @@ pub mod field_values;
 pub(crate) mod file_refs;
 mod filter;
 mod form;
+pub mod item_checks;
 pub(crate) mod item_service;
+pub mod item_write;
 pub mod moderation;
 pub mod owned_vocabulary;
 pub mod page_builder;
@@ -35,9 +39,11 @@ pub mod preview;
 mod record_type;
 pub mod reentry;
 pub mod revision_compare;
+pub mod rules;
 pub mod submission;
 pub mod text_format;
 mod type_registry;
+pub mod unique;
 pub mod view_counter;
 
 pub use block_render::render_blocks;
@@ -52,10 +58,10 @@ pub use form::{
 };
 pub use item_service::{
     ACCESS_CONTENT, ADMINISTER_CONTENT, DELETE_REVISIONS, FileAccess, ItemRevisions, ItemService,
-    ItemTranslation, PUBLISH_CONTENT, PUBLISH_STAGES, PageBuilderInvalid, RevisionAccess,
-    RevisionDeleted, RevisionSelection, RowFile, SET_ITEM_COMMENT_STATUS, TRANSLATE_CONTENT,
-    TranslationRefused, USE_STAGES, VIEW_OWN_UNPUBLISHED, VIEW_REVISIONS, WriteDenied,
-    decode_view_output,
+    ItemTranslation, MAX_RETENTION_DAYS, PUBLISH_CONTENT, PUBLISH_STAGES, PageBuilderInvalid,
+    RetentionOutcome, RevisionAccess, RevisionDeleted, RevisionSelection, RowFile,
+    SET_ITEM_COMMENT_STATUS, SET_ITEM_RETENTION, TRANSLATE_CONTENT, TranslationRefused, USE_STAGES,
+    VIEW_OWN_UNPUBLISHED, VIEW_REVISIONS, WriteDenied, decode_view_output,
 };
 pub use page_meta::PageMeta;
 pub use record_type::{

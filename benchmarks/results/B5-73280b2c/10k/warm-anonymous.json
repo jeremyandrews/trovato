@@ -1,0 +1,97 @@
+{
+  "label": "10k",
+  "requests": 2000,
+  "concurrency": 8,
+  "cold": false,
+  "signed_in": false,
+  "pages": {
+    "category": {
+      "path": "/blog/tag/topic-1",
+      "median_ms": 30.148214,
+      "p99_ms": 89.445755,
+      "runs": [
+        {
+          "median_ms": 33.41146,
+          "p99_ms": 151.030475,
+          "errors": 0
+        },
+        {
+          "median_ms": 25.233463,
+          "p99_ms": 57.363763999999996,
+          "errors": 0
+        },
+        {
+          "median_ms": 30.148214,
+          "p99_ms": 89.445755,
+          "errors": 0
+        }
+      ]
+    },
+    "feed": {
+      "path": "/blog/feed.xml",
+      "median_ms": 58.775019,
+      "p99_ms": 166.00387,
+      "runs": [
+        {
+          "median_ms": 58.775019,
+          "p99_ms": 421.077708,
+          "errors": 0
+        },
+        {
+          "median_ms": 62.122783,
+          "p99_ms": 166.00387,
+          "errors": 0
+        },
+        {
+          "median_ms": 51.980533,
+          "p99_ms": 107.578378,
+          "errors": 0
+        }
+      ]
+    },
+    "front": {
+      "path": "/",
+      "median_ms": 50.968811,
+      "p99_ms": 142.174336,
+      "runs": [
+        {
+          "median_ms": 50.968811,
+          "p99_ms": 102.54851099999999,
+          "errors": 0
+        },
+        {
+          "median_ms": 52.400853,
+          "p99_ms": 142.174336,
+          "errors": 0
+        },
+        {
+          "median_ms": 49.994789999999995,
+          "p99_ms": 207.041378,
+          "errors": 0
+        }
+      ]
+    },
+    "item": {
+      "path": "/item/a591c6c4-50e5-480f-1005-e982d8a76703",
+      "median_ms": 17.451112000000002,
+      "p99_ms": 57.823930000000004,
+      "runs": [
+        {
+          "median_ms": 18.156427,
+          "p99_ms": 57.823930000000004,
+          "errors": 0
+        },
+        {
+          "median_ms": 17.451112000000002,
+          "p99_ms": 79.784881,
+          "errors": 0
+        },
+        {
+          "median_ms": 14.865730000000001,
+          "p99_ms": 26.783448,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

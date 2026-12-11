@@ -14,5 +14,5 @@
 {%- if element.required or element.multiple %}{% set empty = "" %}{% elif element.placeholder %}{% set empty = t(s=element.placeholder) %}{% else %}{% set empty = t(s="- Select -") %}{% endif -%}
 {#- Option labels are English words from Rust to translate, unless the element says they are site data (`data_options`). -#}
 {%- if element.data_options is defined and element.data_options %}{% set translate = false %}{% else %}{% set translate = true %}{% endif -%}
-{{ f::select(name=field_name, id=name, label=label, options=element.options, value=dv, values=vals, multiple=element.multiple | default(value=false), empty=empty, translate_options=translate, hint=hint, required=element.required, disabled=element.disabled, errors=errs, attrs=attrs) }}
+{{ f::select(name=field_name, id=name, label=label, options=element.options, value=dv, values=vals, multiple=element.multiple | default(value=false), empty=empty, translate_options=translate, hint=hint, required=element.required, disabled=element.disabled, errors=errs, attrs=attrs, groups=element.option_groups | default(value=[])) }}
 {%- if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}

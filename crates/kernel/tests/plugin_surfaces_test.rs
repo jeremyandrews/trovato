@@ -62,14 +62,21 @@ fn the_plugin_contract_exposes_a_mail_interface() {
     );
 
     // And it is the *narrow* shape, which is the whole design: the caller does
-    // not name a recipient.
+    // not name a recipient, except through `send-to-address` (B483), which is
+    // opt in twice and says so in the contract.
     assert!(
         wit.contains("send-to-site-contacts"),
         "the mail interface sends to the site's own address"
     );
     assert!(
-        !wit.contains("send-to-address") && !wit.contains("send-mail:"),
-        "a caller-supplied recipient would make this a relay"
+        !wit.contains("send-mail:"),
+        "a free standing caller-supplied recipient would make this a relay"
+    );
+    assert!(
+        wit.contains("send-to-address")
+            && wit.contains("mail_addresses = true")
+            && wit.contains("PLUGIN_MAIL_ADDRESS_ALLOW"),
+        "the caller-supplied recipient is gated by the capability and the operator, and the contract says so"
     );
 }
 
@@ -115,7 +122,7 @@ fn a_plugin_served_post_accepts_a_csrf_token_from_a_form_field() {
 ///
 /// Accepting the field is useless on its own — this is the half the original
 /// write-up missed. A plugin serving a GET form has no other way to obtain a
-/// valid token, because `tap_api` is one call with no callback into the kernel.
+/// valid token, because `tap_page` is one call with no callback into the kernel.
 #[test]
 fn a_plugin_receives_a_csrf_token_to_render() {
     let types = read("crates/plugin-sdk/src/types.rs");

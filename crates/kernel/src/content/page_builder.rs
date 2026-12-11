@@ -18,6 +18,13 @@
 //! defaults filled in, into [`RenderedPage::root`]: what page, region and
 //! tile templates receive as `page_root` ([`page_root_values`]).
 //!
+//! A component that cannot be drawn (its template errors or is missing, or
+//! it fails the accessibility checks) hides only itself: the rest of the
+//! page, its zone siblings included, renders. A viewer who may compose
+//! layouts sees a placeholder in its place, `pb/render-error.html`, naming
+//! the component; anyone else sees nothing there. The failure is logged once,
+//! with the component type (the caller's span carries the item id).
+//!
 //! Security: each component is sanitized individually via Ammonia before
 //! assembly, and the allowlist carries no `style` attribute: a component
 //! expresses a variant as a declared class, never as inline CSS. The page
@@ -34,7 +41,7 @@ pub fn may_edit_layout(user: &crate::tap::UserContext) -> bool {
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +65,22 @@ static MD_HEADING_RE: LazyLock<Regex> =
 /// The standard components' stylesheet, linked whenever a page builder
 /// component renders.
 pub const STANDARD_STYLESHEET: &str = "/static/css/page-builder.css";
+
+tokio::task_local! {
+    /// The item whose page builder field is being drawn, set around the draw
+    /// by the item's display, so the log line of a component that cannot be
+    /// drawn names it.
+    pub static RENDERING_ITEM: Option<uuid::Uuid>;
+}
+
+/// The item [`RENDERING_ITEM`] names, if a draw is under way for one.
+fn rendering_item() -> Option<uuid::Uuid> {
+    RENDERING_ITEM.try_with(|id| *id).ok().flatten()
+}
+
+/// The template drawn in place of a component that could not be drawn, for a
+/// viewer who may compose layouts.
+pub const RENDER_ERROR_TEMPLATE: &str = "pb/render-error.html";
 
 /// Maximum zone depth to prevent infinite recursion from malformed JSON.
 const MAX_RECURSION_DEPTH: usize = MAX_ZONE_DEPTH;
@@ -361,6 +384,11 @@ fn image_without_alt(
 /// stylesheets the rendered components declared. The caller wraps the HTML in
 /// the page-level Tera template and links the stylesheets in its head.
 ///
+/// A component that cannot be drawn is left out, the rest of the page
+/// rendered; `may_edit` (the viewer may compose layouts, see
+/// [`may_edit_layout`]) puts the `pb/render-error.html` placeholder in its
+/// place. Only a page nested beyond the zone depth limit is an error.
+///
 /// After rendering, validates heading hierarchy across the full page
 /// and logs warnings for skipped heading levels.
 pub fn render_puck_page(
@@ -368,11 +396,41 @@ pub fn render_puck_page(
     tera: &tera::Tera,
     registry: &ComponentRegistry,
     references: &ResolvedReferences,
+    may_edit: bool,
+) -> Result<RenderedPage> {
+    render_page(page, tera, registry, references, may_edit, false)
+}
+
+/// [`render_puck_page`] for the editor's canvas: each top level component's
+/// zones are drawn as one empty `<div class="pb-zone-slot
+/// pb-zone-slot--{zone}">` each, where the zone's children would be, for
+/// the editor to mount its own drop zone in; the children themselves are
+/// previewed one by one. Everything else is drawn as the page draws it.
+pub fn render_puck_preview(
+    page: &PuckPage,
+    tera: &tera::Tera,
+    registry: &ComponentRegistry,
+    references: &ResolvedReferences,
+    may_edit: bool,
+) -> Result<RenderedPage> {
+    render_page(page, tera, registry, references, may_edit, true)
+}
+
+/// [`render_puck_page`], with zone slots for the canvas when `zone_slots`.
+fn render_page(
+    page: &PuckPage,
+    tera: &tera::Tera,
+    registry: &ComponentRegistry,
+    references: &ResolvedReferences,
+    may_edit: bool,
+    zone_slots: bool,
 ) -> Result<RenderedPage> {
     let renderer = Renderer {
         tera,
         registry,
         references,
+        may_edit,
+        zone_slots,
     };
     let root = page_root_values(page.root.as_ref(), registry, references);
     let mut stylesheets = vec![STANDARD_STYLESHEET.to_string()];
@@ -511,6 +569,12 @@ struct Renderer<'a> {
     tera: &'a tera::Tera,
     registry: &'a ComponentRegistry,
     references: &'a ResolvedReferences,
+    /// The viewer may compose layouts: a component that cannot be drawn
+    /// shows the placeholder rather than nothing.
+    may_edit: bool,
+    /// Draw a top level component's zones as empty slots for the editor's
+    /// canvas ([`render_puck_preview`]).
+    zone_slots: bool,
 }
 
 impl Renderer<'_> {
@@ -542,10 +606,11 @@ impl Renderer<'_> {
         if self.tera.get_template(&def.template).is_err() {
             tracing::warn!(
                 component_type = %component.component_type,
+                item_id = ?rendering_item(),
                 template = %def.template,
                 "page builder component template not found, skipping"
             );
-            return Ok(String::new());
+            return Ok(self.placeholder(def));
         }
 
         // Accessibility validation
@@ -553,10 +618,11 @@ impl Renderer<'_> {
             Err(fatal) => {
                 tracing::error!(
                     component_type = %component.component_type,
+                    item_id = ?rendering_item(),
                     error = %fatal,
                     "accessibility validation failed, skipping component"
                 );
-                return Ok(format!("<!-- a11y error: {fatal} -->"));
+                return Ok(self.placeholder(def));
             }
             Ok(warnings) => {
                 for w in &warnings {
@@ -580,12 +646,29 @@ impl Renderer<'_> {
         }
         context.insert("variant_classes", &variant_classes(def, &component.props));
 
-        // Recursively render zone children BEFORE rendering parent
+        // The sheets linked before the children's: a parent that cannot be
+        // drawn takes its children's sheets off with it.
+        let sheets_before = stylesheets.len();
+
+        // Recursively render zone children BEFORE rendering parent. A child
+        // that cannot be drawn is its own placeholder; only the depth limit
+        // fails the page.
         if !component.zones.is_empty() {
             let mut rendered_zones: HashMap<String, Vec<String>> = HashMap::new();
 
             // Collect all zones by iterating the actual keys
             for (zone_key, children) in &component.zones {
+                if self.zone_slots && depth == 0 {
+                    if is_zone_slot_name(zone_key) {
+                        rendered_zones.insert(
+                            zone_key.clone(),
+                            vec![format!(
+                                r#"<div class="pb-zone-slot pb-zone-slot--{zone_key}"></div>"#
+                            )],
+                        );
+                    }
+                    continue;
+                }
                 let zone_html: Vec<String> = children
                     .iter()
                     .map(|child| self.render_component(child, depth + 1, stylesheets))
@@ -597,9 +680,20 @@ impl Renderer<'_> {
         }
 
         // Render template
-        let html = self.tera.render(&def.template, &context).with_context(|| {
-            format!("failed to render component '{}'", component.component_type)
-        })?;
+        let html = match self.tera.render(&def.template, &context) {
+            Ok(html) => html,
+            Err(e) => {
+                tracing::error!(
+                    component_type = %component.component_type,
+                    item_id = ?rendering_item(),
+                    template = %def.template,
+                    error = %format!("{:#}", anyhow::Error::from(e)),
+                    "page builder component failed to render, skipping"
+                );
+                stylesheets.truncate(sheets_before);
+                return Ok(self.placeholder(def));
+            }
+        };
 
         for sheet in &def.stylesheets {
             if !stylesheets.contains(sheet) {
@@ -613,6 +707,38 @@ impl Renderer<'_> {
             &html,
         ))
     }
+
+    /// What a component that could not be drawn renders to: nothing for a
+    /// viewer who may not compose layouts, and for one who may, the
+    /// `pb/render-error.html` note naming it (the same words built here,
+    /// translated alike, if even that template cannot be drawn).
+    fn placeholder(&self, def: &ComponentDefinition) -> String {
+        if !self.may_edit {
+            return String::new();
+        }
+        let mut context = tera::Context::new();
+        context.insert("label", &def.label);
+        self.tera
+            .render(RENDER_ERROR_TEMPLATE, &context)
+            .unwrap_or_else(|_| {
+                format!(
+                    r#"<div class="pb-render-error" role="note">{}</div>"#,
+                    crate::i18n::html(
+                        "The {label} component could not be shown.",
+                        &[("label", &def.label)]
+                    )
+                )
+            })
+    }
+}
+
+/// Whether `zone` may name a canvas zone slot's class: letters, digits, `-`
+/// and `_`, as every declared zone name is.
+fn is_zone_slot_name(zone: &str) -> bool {
+    !zone.is_empty()
+        && zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The template's view of `props`: each declared field, normalized to its
@@ -786,6 +912,7 @@ mod tests {
             tera,
             &ComponentRegistry::new(),
             &ResolvedReferences::default(),
+            false,
         )
         .unwrap()
         .html
@@ -997,6 +1124,7 @@ mod tests {
             &tera,
             &ComponentRegistry::new(),
             &ResolvedReferences::default(),
+            false,
         );
         assert!(result.is_err());
     }
@@ -1015,9 +1143,21 @@ mod tests {
         }))
         .unwrap();
 
+        // Blocked: nothing for a visitor, the placeholder for an editor.
         let html = render(&page, &tera);
-        assert!(html.contains("a11y error"), "should block: {html}");
-        assert!(!html.contains("pb-feature"));
+        assert_eq!(html.trim(), "", "should block: {html}");
+        let editor = render_puck_page(
+            &page,
+            &tera,
+            &ComponentRegistry::new(),
+            &ResolvedReferences::default(),
+            true,
+        )
+        .unwrap()
+        .html;
+        assert!(editor.contains("pb-render-error"), "should block: {editor}");
+        assert!(editor.contains("Content Feature"), "names it: {editor}");
+        assert!(!editor.contains("pb-feature"));
     }
 
     #[test]
@@ -1150,6 +1290,7 @@ mod tests {
             engine().tera(),
             &registry,
             &ResolvedReferences::default(),
+            false,
         )
         .unwrap();
         assert_eq!(rendered.html, fixture("standard-page-pre-registry.html"));
@@ -1170,6 +1311,7 @@ mod tests {
             engine().tera(),
             &registry,
             &ResolvedReferences::default(),
+            false,
         )
         .unwrap();
         assert_eq!(rendered.html, fixture("standard-page-pre-registry.html"));
@@ -1397,6 +1539,7 @@ type = "list"
             &tiles_tera(),
             &registry,
             &ResolvedReferences::default(),
+            false,
         )
         .unwrap();
         let html = rendered.html;
@@ -1422,6 +1565,9 @@ type = "list"
         );
     }
 
+    /// A declared image without alt text keeps its component off the page:
+    /// a visitor sees nothing there, an editor the placeholder naming it, and
+    /// neither the image.
     #[test]
     fn a_declared_image_without_alt_is_not_rendered() {
         let registry = tiles_registry();
@@ -1429,16 +1575,243 @@ type = "list"
             { "type": "Tiles", "props": { "hero": { "src": "/files/h.png", "alt": "" } } }
         ] }))
         .unwrap();
-        let html = render_puck_page(
+        let reason = validate_accessibility("Tiles", &page.content[0].props, registry.get("Tiles"))
+            .unwrap_err();
+        assert!(reason.contains("field 'hero'"), "{reason}");
+        let draw = |may_edit| {
+            render_puck_page(
+                &page,
+                &tiles_tera(),
+                &registry,
+                &ResolvedReferences::default(),
+                may_edit,
+            )
+            .unwrap()
+            .html
+        };
+        let visitor = draw(false);
+        assert_eq!(visitor.trim(), "", "{visitor}");
+        let editor = draw(true);
+        assert!(
+            editor.contains(
+                r#"<div class="pb-render-error" role="note">The Tiles component could not be shown.</div>"#
+            ),
+            "{editor}"
+        );
+        assert!(!editor.contains("/files/h.png"), "{editor}");
+    }
+
+    const BROKEN: &str = r#"
+type = "Broken"
+label = "Broken banner"
+category = "marketing"
+[[fields]]
+name = "title"
+type = "text"
+"#;
+
+    /// The standard set and `Broken`, whose template fails at render.
+    fn broken_registry() -> ComponentRegistry {
+        let dir = std::env::temp_dir().join(format!("trovato-pb-broken-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("components")).unwrap();
+        std::fs::write(dir.join("components/broken.component.toml"), BROKEN).unwrap();
+        let registry = ComponentRegistry::load(&[
+            crate::content::page_builder_components::PluginComponentSource {
+                name: "site".into(),
+                dir: dir.clone(),
+            },
+        ])
+        .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+        registry
+    }
+
+    fn broken_tera() -> tera::Tera {
+        let mut tera = engine().tera().clone();
+        // Parses, and fails when drawn: the variable does not exist.
+        tera.add_raw_template(
+            "pb/broken.html",
+            r#"<div class="broken">{{ no_such_value.inner }}</div>"#,
+        )
+        .unwrap();
+        tera
+    }
+
+    /// B538: a component whose template fails hides only itself, at the top
+    /// level and inside a zone: the components around it render, a visitor
+    /// sees nothing in its place, an editor the placeholder naming it.
+    /// A parent that cannot be drawn takes off the sheets its children
+    /// linked: the page links nothing for components it does not show.
+    #[test]
+    fn a_failing_parent_links_none_of_its_childrens_sheets() {
+        let dir = std::env::temp_dir().join(format!("trovato-pb-styled-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("components")).unwrap();
+        std::fs::create_dir_all(dir.join("static")).unwrap();
+        std::fs::write(dir.join("static/styled.css"), ".styled {}").unwrap();
+        std::fs::write(dir.join("components/broken.component.toml"), BROKEN).unwrap();
+        std::fs::write(
+            dir.join("components/styled.component.toml"),
+            "type = \"Styled\"\nlabel = \"Styled\"\ncategory = \"content\"\nstylesheets = [\"styled.css\"]\n",
+        )
+        .unwrap();
+        let registry = ComponentRegistry::load(&[
+            crate::content::page_builder_components::PluginComponentSource {
+                name: "site".into(),
+                dir: dir.clone(),
+            },
+        ])
+        .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+        let mut tera = broken_tera();
+        let template = registry.get("Styled").unwrap().template.clone();
+        tera.add_raw_template(&template, r#"<p class="styled">Styled child</p>"#)
+            .unwrap();
+        let draw = |content: serde_json::Value| {
+            let page: PuckPage = serde_json::from_value(json!({ "content": content })).unwrap();
+            render_puck_page(
+                &page,
+                &tera,
+                &registry,
+                &ResolvedReferences::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let alone = draw(json!([{ "type": "Styled", "props": {} }]));
+        assert!(alone.html.contains("Styled child"), "{}", alone.html);
+        let sheet = alone
+            .stylesheets
+            .iter()
+            .find(|s| s.ends_with("styled.css"))
+            .expect("the child links its sheet when shown")
+            .clone();
+        let nested = draw(json!([{ "type": "Broken", "props": {}, "zones": {
+            "content": [{ "type": "Styled", "props": {} }]
+        } }]));
+        assert!(nested.html.contains("pb-render-error"), "{}", nested.html);
+        assert!(!nested.html.contains("Styled child"), "{}", nested.html);
+        assert!(
+            !nested.stylesheets.contains(&sheet),
+            "{:?}",
+            nested.stylesheets
+        );
+    }
+
+    /// When even the note's template cannot be drawn, the note built in its
+    /// place is translated as the template's words are.
+    #[test]
+    fn the_fallback_note_is_translated() {
+        let registry = broken_registry();
+        let mut tera = broken_tera();
+        tera.add_raw_template(RENDER_ERROR_TEMPLATE, "{{ no_such_value.inner }}")
+            .unwrap();
+        let page: PuckPage =
+            serde_json::from_value(json!({ "content": [ { "type": "Broken", "props": {} } ] }))
+                .unwrap();
+        let html = crate::i18n::scope(crate::i18n::PSEUDO_ACCENTED, || {
+            render_puck_page(
+                &page,
+                &tera,
+                &registry,
+                &ResolvedReferences::default(),
+                true,
+            )
+            .unwrap()
+            .html
+        });
+        assert!(
+            html.starts_with(r#"<div class="pb-render-error" role="note">["#),
+            "{html}"
+        );
+        assert!(html.contains("Broken banner"), "{html}");
+        assert!(!html.contains("could not be shown"), "{html}");
+    }
+
+    #[test]
+    fn a_component_that_fails_to_render_hides_only_itself() {
+        let registry = broken_registry();
+        let tera = broken_tera();
+        let page: PuckPage = serde_json::from_value(json!({ "content": [
+            { "type": "TextBlock", "props": { "content": "First block" } },
+            { "type": "Broken", "props": { "title": "never shown" } },
+            { "type": "Columns", "props": { "layout": "1/2+1/2" }, "zones": {
+                "zone-0": [
+                    { "type": "TextBlock", "props": { "content": "Nested before" } },
+                    { "type": "Broken", "props": { "title": "never shown" } },
+                    { "type": "TextBlock", "props": { "content": "Nested after" } }
+                ]
+            } }
+        ] }))
+        .unwrap();
+        let draw = |may_edit| {
+            render_puck_page(
+                &page,
+                &tera,
+                &registry,
+                &ResolvedReferences::default(),
+                may_edit,
+            )
+            .expect("one failing component does not fail the page")
+            .html
+        };
+        let placeholder = r#"<div class="pb-render-error" role="note">The Broken banner component could not be shown.</div>"#;
+
+        let visitor = draw(false);
+        for shown in ["First block", "pb-columns", "Nested before", "Nested after"] {
+            assert!(visitor.contains(shown), "{shown} missing: {visitor}");
+        }
+        assert!(!visitor.contains("pb-render-error"), "{visitor}");
+        assert!(!visitor.contains("broken"), "{visitor}");
+
+        let editor = draw(true);
+        for shown in ["First block", "pb-columns", "Nested before", "Nested after"] {
+            assert!(editor.contains(shown), "{shown} missing: {editor}");
+        }
+        assert_eq!(editor.matches(placeholder).count(), 2, "{editor}");
+        let nested = editor.find("Nested before").unwrap();
+        let nested_placeholder = editor.rfind(placeholder).unwrap();
+        assert!(
+            nested < nested_placeholder
+                && nested_placeholder < editor.find("Nested after").unwrap(),
+            "the nested placeholder stands where its component was: {editor}"
+        );
+        assert!(
+            editor.find("First block").unwrap() < editor.find(placeholder).unwrap(),
+            "{editor}"
+        );
+    }
+
+    /// The canvas preview draws a component's zones as empty slots, one per
+    /// zone it holds, and nothing of their children.
+    #[test]
+    fn the_canvas_preview_draws_zones_as_slots() {
+        let page: PuckPage = serde_json::from_value(json!({ "content": [
+            { "type": "Columns", "props": { "layout": "1/2+1/2" }, "zones": {
+                "zone-0": [ { "type": "TextBlock", "props": { "content": "Child" } } ],
+                "zone-1": [],
+                "bad zone\"": []
+            } }
+        ] }))
+        .unwrap();
+        let html = render_puck_preview(
             &page,
-            &tiles_tera(),
-            &registry,
+            &engine().tera().clone(),
+            &ComponentRegistry::new(),
             &ResolvedReferences::default(),
+            true,
         )
         .unwrap()
         .html;
-        assert!(html.contains("a11y error"), "{html}");
-        assert!(html.contains("field 'hero'"), "{html}");
+        assert!(
+            html.contains(r#"<div class="pb-zone-slot pb-zone-slot--zone-0"></div>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<div class="pb-zone-slot pb-zone-slot--zone-1"></div>"#),
+            "{html}"
+        );
+        assert!(!html.contains("Child"), "{html}");
+        assert!(!html.contains("bad"), "{html}");
     }
 
     #[test]
@@ -1514,7 +1887,7 @@ limit = 3
             };
             resolved.insert(key, value);
         }
-        let html = render_puck_page(&page, &tera, &registry, &resolved)
+        let html = render_puck_page(&page, &tera, &registry, &resolved, false)
             .unwrap()
             .html;
         assert!(html.contains(">A blog post</a>"), "{html}");

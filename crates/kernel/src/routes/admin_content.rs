@@ -27,6 +27,7 @@ pub const ACCESS_CONTENT_OVERVIEW: &str = "access content overview";
 /// What lets a viewer see and edit every item: the content list shows such a
 /// viewer every row, and anyone else only the rows they may open.
 pub const EDIT_ANY_CONTENT: &str = "edit any content";
+const ADMIN_PAGES: &str = "access administration pages";
 
 /// The content list's bulk form: the action select, the target stage and
 /// Apply. The row checkboxes join it through their `form` attribute.
@@ -175,6 +176,7 @@ async fn list_content(
         tracing::warn!(error = %e, "failed to read the stage's versions for the content list");
     }
     let editor = viewer.can(EDIT_ANY_CONTENT);
+    let admitted = editor || viewer.can(ADMIN_PAGES);
     let deleter = viewer.can("delete any content");
     let mut shown = Vec::with_capacity(items.len());
     let mut operations: std::collections::HashMap<String, serde_json::Value> =
@@ -183,18 +185,20 @@ async fn list_content(
         if !editor && !allowed(&state, &item, "view", &viewer).await {
             continue;
         }
-        // Which edit form the row links to: the admin one, the item page's, or none.
+        // The admin form where the viewer is admitted to it, else the item
+        // page's. `edit any content` is offered without a decision per row, as
+        // before; the form asks it when opened.
         let edit = if editor {
             Some("admin")
-        } else if allowed(&state, &item, "edit", &viewer).await {
-            Some("item")
         } else {
-            None
+            allowed(&state, &item, "edit", &viewer)
+                .await
+                .then_some(if admitted { "admin" } else { "item" })
         };
         let delete = deleter || allowed(&state, &item, "delete", &viewer).await;
         operations.insert(
             item.id.to_string(),
-            serde_json::json!({ "edit": edit, "delete": delete }),
+            serde_json::json!({ "edit": edit, "translate": editor, "delete": delete }),
         );
         shown.push(item);
     }
@@ -384,10 +388,10 @@ async fn list_content(
 }
 
 /// The moderated content list: every item of a moderated type whose latest
-/// revision is a Draft or Archived, newest change first.
+/// revision is not published, newest change first.
 ///
-/// GET /admin/content/moderated, `?state=draft` or `?state=archived` to narrow
-/// it. For a holder of `view latest version` or `edit any content`.
+/// GET /admin/content/moderated, `?state=<id>` to narrow it to one state. For
+/// a holder of `view latest version` or `edit any content`.
 async fn list_moderated(
     State(state): State<AppState>,
     session: Session,
@@ -402,12 +406,77 @@ async fn list_moderated(
             Ok(_) => render_forbidden("You may not see the moderated content list."),
         };
     }
+
+    // The workflows in use decide the filter's options and which states are
+    // published (excluded from the unfiltered list). More than one workflow
+    // in use labels each option "Workflow: State", so two workflows sharing a
+    // state's meaning (the import rule in `moderation::problems`) are not
+    // offered as if they were the same choice.
+    let type_workflows = match state.items().moderation_type_workflows().await {
+        Ok(pairs) => pairs,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the moderation workflows");
+            return render_server_error("Failed to load moderated content.");
+        }
+    };
+    let mut workflows: Vec<crate::content::moderation::ModerationWorkflow> = Vec::new();
+    for (_, w) in &type_workflows {
+        if !workflows.iter().any(|seen| seen.id == w.id) {
+            workflows.push(w.clone());
+        }
+    }
+    // No moderated type yet: offer the built in states, as the list always did.
+    if workflows.is_empty() {
+        workflows.push(crate::content::moderation::builtin_editorial());
+    }
+    workflows.sort_by(|a, b| a.id.cmp(&b.id));
+    let multiple_workflows = workflows.len() > 1;
+    let mut published_states: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut filter_options: Vec<(String, String)> = Vec::new();
+    let mut seen_states = std::collections::HashSet::new();
+    for workflow in &workflows {
+        for s in &workflow.states {
+            if s.published {
+                published_states.insert(s.id.clone());
+            } else {
+                // With several workflows in use the option names its
+                // workflow too, so two workflows sharing a state id are
+                // two options, each narrowing to its own items.
+                let (value, label) = if multiple_workflows {
+                    (
+                        format!("{}:{}", workflow.id, s.id),
+                        format!("{}: {}", workflow.label, s.label),
+                    )
+                } else {
+                    (s.id.clone(), s.label.clone())
+                };
+                seen_states.insert(value.clone());
+                filter_options.push((value, label));
+            }
+        }
+    }
+    let published_states: Vec<String> = published_states.into_iter().collect();
     let state_filter = params
         .get("state")
-        .and_then(|s| moderation::state(s))
-        .filter(|s| *s != moderation::PUBLISHED);
+        .filter(|s| seen_states.contains(s.as_str()))
+        .cloned();
+    let (only_workflow, only_state) = match state_filter.as_deref().and_then(|s| s.split_once(':'))
+    {
+        Some((w, s)) => (Some(w.to_string()), Some(s.to_string())),
+        None => (None, state_filter.clone()),
+    };
 
-    let rows = match crate::models::Item::list_moderated(state.db(), state_filter, 200).await {
+    let rows = match crate::models::Item::list_moderated_for_workflows(
+        state.db(),
+        &type_workflows,
+        &published_states,
+        only_state.as_ref().map(std::slice::from_ref),
+        only_workflow.as_deref(),
+        200,
+    )
+    .await
+    {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %e, "failed to list moderated content");
@@ -447,10 +516,23 @@ async fn list_moderated(
         .into_iter()
         .map(|ct| (ct.machine_name, ct.label))
         .collect();
+    // The workflow of each distinct item type among the rows, for the
+    // state's label: a row's `state` is a bare id, not tied to a workflow.
+    let workflow_of_type: std::collections::HashMap<
+        &str,
+        &crate::content::moderation::ModerationWorkflow,
+    > = type_workflows
+        .iter()
+        .map(|(t, w)| (t.as_str(), w))
+        .collect();
     let listed: Vec<serde_json::Value> = rows
         .iter()
         .filter(|r| visible.contains(&r.id))
         .map(|r| {
+            let state_label = workflow_of_type
+                .get(r.item_type.as_str())
+                .map(|w| w.label(&r.state))
+                .unwrap_or_else(|| r.state.clone());
             serde_json::json!({
                 "id": r.id,
                 "title": r.title,
@@ -458,28 +540,25 @@ async fn list_moderated(
                 "author": authors.get(&r.author_id).cloned().unwrap_or_else(|| {
                     crate::models::user::ANONYMOUS_DISPLAY_NAME.to_string()
                 }),
-                "state": moderation::label(&r.state),
+                "state": state_label,
                 "ahead": r.ahead,
                 "changed": r.changed,
             })
         })
         .collect();
 
-    // The filter: one select, its empty choice every state but Published.
+    // The filter: one select, its empty choice every non-published state.
     let filter = crate::form::Form::new(MODERATED_FILTER_FORM_ID)
         .method("get")
         .action("/admin/content/moderated")
         .attribute("class", "filter-form")
         .element(
             "state",
-            FormElement::select(vec![
-                ("draft".to_string(), "Draft".to_string()),
-                ("archived".to_string(), "Archived".to_string()),
-            ])
-            .title("Moderation state")
-            .placeholder("- Any not published -")
-            .default_value(state_filter.unwrap_or(""))
-            .weight(0),
+            FormElement::select(filter_options)
+                .title("Moderation state")
+                .placeholder("- Any not published -")
+                .default_value(state_filter.unwrap_or_default())
+                .weight(0),
         )
         .element(
             "op",
@@ -852,10 +931,12 @@ async fn add_content_submit(
 
     match state
         .items()
-        .create_moderated(
+        .create_retained(
             input,
             publishing.created,
             requested_moderation_state(&posted),
+            // An empty box takes the author's own default.
+            publishing.retention.flatten(),
             &user_ctx,
         )
         .await
@@ -971,13 +1052,92 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
                 .0
                 .iter()
                 .map(|v| {
-                    crate::form::ValidationError::field(
-                        v.element.as_deref().unwrap_or(&v.field),
-                        v.message.clone(),
-                    )
+                    // A rule about the item rather than one field shows above
+                    // the form.
+                    if crate::content::constraints::is_form_level(v.code) {
+                        crate::form::ValidationError::form(v.message.clone())
+                    } else {
+                        crate::form::ValidationError::field(
+                            v.element.as_deref().unwrap_or(&v.field),
+                            v.message.clone(),
+                        )
+                    }
                 })
                 .collect()
         })
+}
+
+/// Who may edit item `id`, and the item as the route shows it: the admin
+/// section's `access administration pages`, or `edit any content`, which always
+/// opened this form, admits a user to ask, and the item's own edit decision answers, on the stage's version, before any of the body is
+/// read. A user who may neither edit nor view it gets a 404, so a 403 never
+/// confirms an item they cannot see. `writing` picks the stage a save builds on
+/// rather than the one the form shows; the stage is returned.
+async fn edit_gate(
+    state: &AppState,
+    session: &Session,
+    item_id: uuid::Uuid,
+    writing: bool,
+) -> Result<
+    (
+        crate::tap::UserContext,
+        crate::models::Item,
+        Option<uuid::Uuid>,
+    ),
+    Response,
+> {
+    let user = require_any_permission(state, session, &[ADMIN_PAGES, EDIT_ANY_CONTENT]).await?;
+    let user_ctx = admin_user_context(state, &user).await;
+    let stage = if writing {
+        // A stage that cannot be read fails the save rather than sending it to Live.
+        match super::helpers::write_stage(state, &user_ctx, session).await {
+            Ok(stage) => stage,
+            Err(e) => {
+                if let Some(refused) = e.downcast_ref::<super::helpers::StageWriteRefused>() {
+                    return Err(super::helpers::error_page(
+                        axum::http::StatusCode::CONFLICT,
+                        refused.0,
+                    ));
+                }
+                tracing::error!(error = %e, item_id = %item_id, "the stage of a save could not be read");
+                return Err(render_server_error(
+                    "The stage you are working in could not be read.",
+                ));
+            }
+        }
+    } else {
+        super::helpers::viewer_stage(state, &user_ctx, session).await
+    };
+    let item = match state.items().load_in_stage(item_id, stage).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return Err(render_not_found()),
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %item_id, "failed to load the item to edit");
+            return Err(render_server_error("The item could not be read."));
+        }
+    };
+    // A check that fails is a server error, not a refusal.
+    let decide = |op: &'static str| {
+        let (item, user_ctx) = (&item, &user_ctx);
+        async move {
+            state
+                .items()
+                .check_access(item, op, user_ctx)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, item_id = %item_id, op, "access check failed");
+                    render_server_error("The item's access could not be checked.")
+                })
+        }
+    };
+    if !decide("edit").await? {
+        return Err(if decide("view").await? {
+            render_forbidden("You may not edit this item.")
+        } else {
+            render_not_found()
+        });
+    }
+    Ok((user_ctx, item, stage))
 }
 
 /// Show edit content form.
@@ -988,41 +1148,14 @@ async fn edit_content_form(
     session: Session,
     Path(item_id): Path<uuid::Uuid>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "edit any content").await {
-        Ok(user) => user,
-        Err(redirect) => return redirect,
-    };
-
-    // In a stage the form shows the stage's version of the item (B441).
-    let viewer = admin_user_context(&state, &user).await;
-    let stage = super::helpers::viewer_stage(&state, &viewer, &session).await;
-    let Some(item) = state
-        .items()
-        .load_in_stage(item_id, stage)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return render_not_found();
+    let (user_ctx, item, _) = match edit_gate(&state, &session, item_id, false).await {
+        Ok(gate) => gate,
+        Err(refusal) => return refusal,
     };
 
     let Some(content_type) = state.content_types().get(&item.item_type) else {
         return render_server_error("Content type not found.");
     };
-
-    let user_ctx = admin_user_context(&state, &user).await;
-
-    // `edit any content` admits a user to the screen; whether they may edit
-    // this item is the access seam's decision, a plugin's Deny included. Asked
-    // before anything of the item is rendered, and answered as the submit is.
-    match state.items().check_access(&item, "edit", &user_ctx).await {
-        Ok(true) => {}
-        Ok(false) => return render_forbidden("You may not edit this item."),
-        Err(e) => {
-            tracing::error!(error = %e, item_id = %item_id, "edit access check failed");
-            return render_server_error("Could not check access to this item.");
-        }
-    }
 
     render_content_form(
         &state,
@@ -1074,34 +1207,9 @@ async fn edit_content_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "edit any content").await {
-        Ok(user) => user,
-        Err(redirect) => return redirect,
-    };
-    let user_ctx = admin_user_context(&state, &user).await;
-
-    // A save in a stage is a revision of the item pending in that stage
-    // (B441), built over the stage's version of it, as on the item's own
-    // edit form. A stage that cannot be read fails the save rather than
-    // sending it to Live.
-    let stage = match super::helpers::write_stage(&state, &user_ctx, &session).await {
-        Ok(stage) => stage,
-        Err(e) => {
-            if let Some(refused) = e.downcast_ref::<super::helpers::StageWriteRefused>() {
-                return super::helpers::error_page(axum::http::StatusCode::CONFLICT, refused.0);
-            }
-            tracing::error!(error = %e, item_id = %item_id, "the stage of a save could not be read");
-            return render_server_error("The stage you are working in could not be read.");
-        }
-    };
-    // The stage's version of the item; the overlay keeps the row's own stage.
-    let item = match state.items().load_in_stage(item_id, stage).await {
-        Ok(Some(item)) => item,
-        Ok(None) => return render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, item_id = %item_id, "failed to load the item to save");
-            return render_server_error("The item could not be read; nothing was saved.");
-        }
+    let (user_ctx, item, stage) = match edit_gate(&state, &session, item_id, true).await {
+        Ok(gate) => gate,
+        Err(refusal) => return refusal,
     };
     let row_stage = item.stage_id;
 
@@ -1207,6 +1315,47 @@ async fn edit_content_submit(
     }
 
     let moves = input.stage_id.is_some_and(|to| to != row_stage);
+    // On the item row, so a stage's own edit of a Live item leaves it. Set
+    // before the save, so the new revision carries it.
+    // The window is on the item row, not in a stage: a different one posted
+    // from a stage is refused rather than dropped.
+    let off_live = stage.is_some_and(|s| s != crate::models::stage::LIVE_STAGE_ID);
+    if off_live
+        && let Some(days) = publishing.retention
+        && days != item.retention_days
+    {
+        return render_content_form(
+            &state,
+            &session,
+            &user_ctx,
+            &content_type,
+            Some(&item),
+            Some(&posted),
+            &[crate::form::ValidationError::field(
+                super::item_form::RETENTION_FIELD,
+                "The retention window can only be changed on the live site, not in a stage.",
+            )],
+        )
+        .await;
+    }
+    if let Some(days) = publishing.retention
+        && stage.is_none_or(|s| s == crate::models::stage::LIVE_STAGE_ID)
+        && let Err(e) = state.items().set_retention(item_id, days, &user_ctx).await
+    {
+        return render_content_form(
+            &state,
+            &session,
+            &user_ctx,
+            &content_type,
+            Some(&item),
+            Some(&posted),
+            &[crate::form::ValidationError::field(
+                super::item_form::RETENTION_FIELD,
+                e.to_string(),
+            )],
+        )
+        .await;
+    }
     match state
         .items()
         .update_moderated_in(

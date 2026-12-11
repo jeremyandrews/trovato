@@ -44,13 +44,16 @@ pub mod pagination;
 pub mod permissions;
 pub mod plugin;
 pub(crate) mod plugin_http_allow;
+pub mod plugin_mail_allow;
 pub mod recovery;
 pub mod redis_conn;
 pub mod routes;
 pub mod search;
+pub mod secret_box;
 pub mod services;
 pub mod session;
 pub mod settings_schema;
+pub mod site_problems;
 pub mod slots;
 pub mod stage;
 pub mod state;
@@ -62,6 +65,12 @@ pub mod theme;
 pub mod timer;
 pub mod tools;
 pub mod update_status;
+pub mod votes;
+
+#[cfg(test)]
+mod style_src_guard_tests;
+#[cfg(test)]
+mod style_src_scan;
 
 // Re-export key types for testing
 pub use config::Config;

@@ -414,6 +414,15 @@ pub struct PluginCapabilities {
     #[serde(default)]
     pub mail_users: bool,
 
+    /// Whether this plugin may call `mail.send-to-address`: mail one address
+    /// the plugin supplies, such as a booking guest's. Defaults to `false`.
+    ///
+    /// Half of a double opt in: the operator must also name the plugin in
+    /// `PLUGIN_MAIL_ADDRESS_ALLOW`. Without both the call is refused
+    /// ([`trovato_sdk::host_errors::ERR_MAIL_ADDRESS_DENIED`]).
+    #[serde(default)]
+    pub mail_addresses: bool,
+
     /// Maximum total bytes a single streaming HTTP fetch (`http-open` /
     /// `http-read`, P11e / D-50) may transfer over the wire, in bytes.
     ///
@@ -516,9 +525,10 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_form_ajax",
     // Routing & permissions
     "tap_menu",
-    // Serves one HTTP request for a `handler_type = "api"` menu entry
-    // (G-NO-PLUGIN-HTTP; added in KERNEL_API_VERSION (0,99)).
-    "tap_api",
+    // Serves one HTTP request for a `handler_type = "route"` menu entry: a page
+    // for a browser (G-NO-PLUGIN-HTTP; added in KERNEL_API_VERSION (0,99) as
+    // `tap_page`; B419e removed its JSON twin: a JSON operation is a tool).
+    "tap_page",
     "tap_perm",
     // Admin sidebar links and dashboard cards (BL-162).
     "tap_admin_nav",
@@ -553,6 +563,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     // Provider slot taps (B315): `tap_slot_` plus the slot id with dots as
     // underscores. Called only on a plugin the operator chose for the slot.
     "tap_slot_mail_transport",
+    "tap_slot_message_send",
     "tap_slot_geo_geocode",
     // AI governance
     "tap_ai_request",
@@ -565,7 +576,11 @@ pub const KNOWN_TAPS: &[&str] = &[
     // and answers the model's tool calls.
     "tap_assistant_scopes",
     "tap_assistant_context",
-    "tap_assistant_tool",
+    // Tools (B419e): a plugin declares the operations it exposes to machines
+    // from `tap_tools` and answers them in `tap_tool`, called only by the
+    // kernel's invoker.
+    "tap_tools",
+    "tap_tool",
     // NOTE: tap_csp_alter removed pre-1.0 (PF-4.1) — zero dispatch + an
     // inferred signature; re-add post-1.0 from a real CSP call site.
     // Comments
@@ -581,6 +596,8 @@ pub const KNOWN_TAPS: &[&str] = &[
     // Groups (B298a): an item or a user joined, left, or changed state or
     // individual roles in a group. A notification.
     "tap_group_relationship",
+    // A vote was cast, changed or retracted (B294a). A notification.
+    "tap_vote",
 ];
 
 /// Host interface names a plugin may declare under `[capabilities].host_interfaces`.
@@ -617,6 +634,8 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "geo",
     // Membership as the acting user (added by B298c).
     "group-api",
+    // Queue a text message (added by B318, after 0.106.0).
+    "message",
     // Convert a stored document to Markdown (added by B297c).
     "doc-convert",
 ];

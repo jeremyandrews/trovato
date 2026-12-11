@@ -1,0 +1,998 @@
+{
+  "goose_version": "0.19.2",
+  "test": "loadtest",
+  "started": "2026-12-11T00:29:48Z",
+  "ended": "2026-12-11T00:32:13Z",
+  "ended_by": "completed",
+  "in_progress": false,
+  "raw_metrics": {
+    "hash": 0,
+    "history": [
+      {
+        "action": "Increasing",
+        "timestamp": "2026-12-11T00:29:48.951793122Z",
+        "users": 0
+      },
+      {
+        "action": "Maintaining",
+        "timestamp": "2026-12-11T00:29:49.959870464Z",
+        "users": 8
+      },
+      {
+        "action": "Decreasing",
+        "timestamp": "2026-12-11T00:31:50.344376561Z",
+        "users": 8
+      },
+      {
+        "action": "Finished",
+        "timestamp": "2026-12-11T00:32:13.295302770Z",
+        "users": 0
+      }
+    ],
+    "duration": 120,
+    "maximum_users": 8,
+    "total_users": 8,
+    "requests": {
+      "GET admin_content": {
+        "path": "admin_content",
+        "method": "Get",
+        "raw_data": {
+          "minimum_time": 25180,
+          "maximum_time": 75099,
+          "total_time": 1050334,
+          "counter": 24,
+          "times_us": {
+            "25165824": 1,
+            "25690112": 1,
+            "27525120": 1,
+            "30146560": 1,
+            "30932992": 1,
+            "31195136": 1,
+            "31981568": 1,
+            "32243712": 1,
+            "34078720": 2,
+            "34603008": 2,
+            "35127296": 1,
+            "35651584": 1,
+            "36700160": 1,
+            "44564480": 1,
+            "53477376": 1,
+            "54001664": 1,
+            "57147392": 1,
+            "60293120": 1,
+            "72351744": 1,
+            "73400320": 1,
+            "74448896": 2
+          },
+          "minimum_time_us": 25180025,
+          "maximum_time_us": 75099075,
+          "total_time_us": 1050334630
+        },
+        "coordinated_omission_data": null,
+        "status_code_counts": {
+          "200": 24
+        },
+        "status_code_timings": {
+          "200": {
+            "count": 24,
+            "total_time_us": 1050334630,
+            "min_time_us": 25180025,
+            "max_time_us": 75099075
+          }
+        },
+        "success_count": 24,
+        "fail_count": 0,
+        "load_test_hash": 0,
+        "custom_method": ""
+      },
+      "POST save": {
+        "path": "save",
+        "method": "Post",
+        "raw_data": {
+          "minimum_time": 267,
+          "maximum_time": 1030,
+          "total_time": 9430,
+          "counter": 16,
+          "times_us": {
+            "266240": 1,
+            "368640": 1,
+            "372736": 1,
+            "393216": 1,
+            "450560": 1,
+            "458752": 1,
+            "475136": 1,
+            "520192": 1,
+            "589824": 1,
+            "655360": 1,
+            "663552": 1,
+            "671744": 1,
+            "712704": 1,
+            "786432": 1,
+            "966656": 1,
+            "1024000": 1
+          },
+          "minimum_time_us": 267506,
+          "maximum_time_us": 1030398,
+          "total_time_us": 9430705
+        },
+        "coordinated_omission_data": null,
+        "status_code_counts": {
+          "200": 16
+        },
+        "status_code_timings": {
+          "200": {
+            "count": 16,
+            "total_time_us": 9430705,
+            "min_time_us": 267506,
+            "max_time_us": 1030398
+          }
+        },
+        "success_count": 16,
+        "fail_count": 0,
+        "load_test_hash": 0,
+        "custom_method": ""
+      },
+      "GET login_form": {
+        "path": "login_form",
+        "method": "Get",
+        "raw_data": {
+          "minimum_time": 15,
+          "maximum_time": 1254,
+          "total_time": 3741,
+          "counter": 8,
+          "times_us": {
+            "15744": 1,
+            "73728": 1,
+            "237568": 1,
+            "372736": 1,
+            "446464": 1,
+            "581632": 1,
+            "745472": 1,
+            "1245184": 1
+          },
+          "minimum_time_us": 15768,
+          "maximum_time_us": 1254349,
+          "total_time_us": 3741832
+        },
+        "coordinated_omission_data": null,
+        "status_code_counts": {
+          "200": 8
+        },
+        "status_code_timings": {
+          "200": {
+            "count": 8,
+            "total_time_us": 3741832,
+            "min_time_us": 15768,
+            "max_time_us": 1254349
+          }
+        },
+        "success_count": 8,
+        "fail_count": 0,
+        "load_test_hash": 0,
+        "custom_method": ""
+      },
+      "GET edit_form": {
+        "path": "edit_form",
+        "method": "Get",
+        "raw_data": {
+          "minimum_time": 117,
+          "maximum_time": 5151,
+          "total_time": 11465,
+          "counter": 16,
+          "times_us": {
+            "116736": 1,
+            "117760": 1,
+            "120832": 1,
+            "129024": 1,
+            "130048": 1,
+            "153600": 1,
+            "178176": 1,
+            "190464": 2,
+            "206848": 1,
+            "229376": 1,
+            "231424": 1,
+            "319488": 1,
+            "1900544": 1,
+            "2064384": 1,
+            "5111808": 1
+          },
+          "minimum_time_us": 117601,
+          "maximum_time_us": 5151154,
+          "total_time_us": 11465422
+        },
+        "coordinated_omission_data": null,
+        "status_code_counts": {
+          "200": 16
+        },
+        "status_code_timings": {
+          "200": {
+            "count": 16,
+            "total_time_us": 11465422,
+            "min_time_us": 117601,
+            "max_time_us": 5151154
+          }
+        },
+        "success_count": 16,
+        "fail_count": 0,
+        "load_test_hash": 0,
+        "custom_method": ""
+      },
+      "POST login": {
+        "path": "login",
+        "method": "Post",
+        "raw_data": {
+          "minimum_time": 1608,
+          "maximum_time": 2434,
+          "total_time": 14602,
+          "counter": 8,
+          "times_us": {
+            "1605632": 1,
+            "1638400": 2,
+            "1720320": 1,
+            "1769472": 1,
+            "1851392": 1,
+            "1884160": 1,
+            "2424832": 1
+          },
+          "minimum_time_us": 1608402,
+          "maximum_time_us": 2434682,
+          "total_time_us": 14602463
+        },
+        "coordinated_omission_data": null,
+        "status_code_counts": {
+          "200": 8
+        },
+        "status_code_timings": {
+          "200": {
+            "count": 8,
+            "total_time_us": 14602463,
+            "min_time_us": 1608402,
+            "max_time_us": 2434682
+          }
+        },
+        "success_count": 8,
+        "fail_count": 0,
+        "load_test_hash": 0,
+        "custom_method": ""
+      }
+    },
+    "transactions": [
+      [
+        {
+          "scenario_index": 0,
+          "scenario_name": "anonymous",
+          "transaction_index": 0,
+          "transaction_name": {
+            "TransactionOnly": ""
+          },
+          "min_time": 0,
+          "max_time": 0,
+          "total_time": 0,
+          "counter": 0,
+          "times_us": {},
+          "min_time_us": 0,
+          "max_time_us": 0,
+          "total_time_us": 0,
+          "success_count": 0,
+          "fail_count": 0
+        },
+        {
+          "scenario_index": 0,
+          "scenario_name": "anonymous",
+          "transaction_index": 1,
+          "transaction_name": {
+            "TransactionOnly": ""
+          },
+          "min_time": 0,
+          "max_time": 0,
+          "total_time": 0,
+          "counter": 0,
+          "times_us": {},
+          "min_time_us": 0,
+          "max_time_us": 0,
+          "total_time_us": 0,
+          "success_count": 0,
+          "fail_count": 0
+        },
+        {
+          "scenario_index": 0,
+          "scenario_name": "anonymous",
+          "transaction_index": 2,
+          "transaction_name": {
+            "TransactionOnly": ""
+          },
+          "min_time": 0,
+          "max_time": 0,
+          "total_time": 0,
+          "counter": 0,
+          "times_us": {},
+          "min_time_us": 0,
+          "max_time_us": 0,
+          "total_time_us": 0,
+          "success_count": 0,
+          "fail_count": 0
+        },
+        {
+          "scenario_index": 0,
+          "scenario_name": "anonymous",
+          "transaction_index": 3,
+          "transaction_name": {
+            "TransactionOnly": ""
+          },
+          "min_time": 0,
+          "max_time": 0,
+          "total_time": 0,
+          "counter": 0,
+          "times_us": {},
+          "min_time_us": 0,
+          "max_time_us": 0,
+          "total_time_us": 0,
+          "success_count": 0,
+          "fail_count": 0
+        },
+        {
+          "scenario_index": 0,
+          "scenario_name": "anonymous",
+          "transaction_index": 4,
+          "transaction_name": {
+            "TransactionOnly": ""
+          },
+          "min_time": 0,
+          "max_time": 0,
+          "total_time": 0,
+          "counter": 0,
+          "times_us": {},
+          "min_time_us": 0,
+          "max_time_us": 0,
+          "total_time_us": 0,
+          "success_count": 0,
+          "fail_count": 0
+        }
+      ],
+      [
+        {
+          "scenario_index": 1,
+          "scenario_name": "search",
+          "transaction_index": 0,
+          "transaction_name": {
+            "TransactionOnly": ""
+          },
+          "min_time": 0,
+          "max_time": 0,
+          "total_time": 0,
+          "counter": 0,
+          "times_us": {},
+          "min_time_us": 0,
+          "max_time_us": 0,
+          "total_time_us": 0,
+          "success_count": 0,
+          "fail_count": 0
+        }
+      ],
+      [
+        {
+          "scenario_index": 2,
+          "scenario_name": "editor",
+          "transaction_index": 0,
+          "transaction_name": {
+            "TransactionOnly": ""
+          },
+          "min_time": 32157,
+          "max_time": 77555,
+          "total_time": 459753,
+          "counter": 8,
+          "times_us": {
+            "31981568": 1,
+            "36175872": 2,
+            "46661632": 1,
+            "75497472": 1,
+            "76546048": 3
+          },
+          "min_time_us": 32157936,
+          "max_time_us": 77555770,
+          "total_time_us": 459753640,
+          "success_count": 8,
+          "fail_count": 0
+        },
+        {
+          "scenario_index": 2,
+          "scenario_name": "editor",
+          "transaction_index": 1,
+          "transaction_name": {
+            "TransactionOnly": ""
+          },
+          "min_time": 25593,
+          "max_time": 61184,
+          "total_time": 631110,
+          "counter": 16,
+          "times_us": {
+            "25427968": 1,
+            "28311552": 2,
+            "31719424": 1,
+            "31981568": 1,
+            "32768000": 1,
+            "33030144": 1,
+            "35127296": 1,
+            "36175872": 1,
+            "37224448": 1,
+            "37748736": 1,
+            "41418752": 1,
+            "54525952": 1,
+            "55050240": 1,
+            "57671680": 1,
+            "60817408": 1
+          },
+          "min_time_us": 25593195,
+          "max_time_us": 61184532,
+          "total_time_us": 631110741,
+          "success_count": 16,
+          "fail_count": 0
+        },
+        {
+          "scenario_index": 2,
+          "scenario_name": "editor",
+          "transaction_index": 2,
+          "transaction_name": {
+            "TransactionOnly": ""
+          },
+          "min_time": 0,
+          "max_time": 0,
+          "total_time": 0,
+          "counter": 8,
+          "times_us": {
+            "2": 1,
+            "4": 1,
+            "6": 1,
+            "7": 2,
+            "8": 1,
+            "9": 1,
+            "22": 1
+          },
+          "min_time_us": 2,
+          "max_time_us": 22,
+          "total_time_us": 65,
+          "success_count": 8,
+          "fail_count": 0
+        }
+      ]
+    ],
+    "scenarios": [
+      {
+        "index": 0,
+        "name": "anonymous",
+        "users": [],
+        "min_time": 0,
+        "max_time": 0,
+        "total_time": 0,
+        "counter": 0,
+        "times_us": {},
+        "min_time_us": 0,
+        "max_time_us": 0,
+        "total_time_us": 0
+      },
+      {
+        "index": 1,
+        "name": "search",
+        "users": [],
+        "min_time": 0,
+        "max_time": 0,
+        "total_time": 0,
+        "counter": 0,
+        "times_us": {},
+        "min_time_us": 0,
+        "max_time_us": 0,
+        "total_time_us": 0
+      },
+      {
+        "index": 2,
+        "name": "editor",
+        "users": [
+          7,
+          2,
+          0,
+          1,
+          5,
+          4,
+          6,
+          3
+        ],
+        "min_time": 28476,
+        "max_time": 41601,
+        "total_time": 277570,
+        "counter": 8,
+        "times_us": {
+          "28311552": 2,
+          "31719424": 1,
+          "35127296": 1,
+          "36175872": 1,
+          "37224448": 1,
+          "37748736": 1,
+          "41418752": 1
+        },
+        "min_time_us": 28476447,
+        "max_time_us": 41601552,
+        "total_time_us": 277570082
+      }
+    ],
+    "errors": {},
+    "hosts": [
+      "http://127.0.0.1:3000/"
+    ],
+    "coordinated_omission_metrics": null,
+    "final_metrics": true,
+    "display_status_codes": true,
+    "display_metrics": true
+  },
+  "raw_request_metrics": [
+    {
+      "method": "GET",
+      "name": "admin_content",
+      "number_of_requests": 24,
+      "number_of_failures": 0,
+      "response_time_average": 43763.94291666667,
+      "response_time_minimum": 25180,
+      "response_time_minimum_us": 25180025,
+      "response_time_maximum": 75099,
+      "response_time_maximum_us": 75099075,
+      "requests_per_second": 0.2,
+      "failures_per_second": 0.0
+    },
+    {
+      "method": "GET",
+      "name": "edit_form",
+      "number_of_requests": 16,
+      "number_of_failures": 0,
+      "response_time_average": 716.588875,
+      "response_time_minimum": 117,
+      "response_time_minimum_us": 117601,
+      "response_time_maximum": 5151,
+      "response_time_maximum_us": 5151154,
+      "requests_per_second": 0.13333334,
+      "failures_per_second": 0.0
+    },
+    {
+      "method": "GET",
+      "name": "login_form",
+      "number_of_requests": 8,
+      "number_of_failures": 0,
+      "response_time_average": 467.729,
+      "response_time_minimum": 15,
+      "response_time_minimum_us": 15768,
+      "response_time_maximum": 1254,
+      "response_time_maximum_us": 1254349,
+      "requests_per_second": 0.06666667,
+      "failures_per_second": 0.0
+    },
+    {
+      "method": "POST",
+      "name": "login",
+      "number_of_requests": 8,
+      "number_of_failures": 0,
+      "response_time_average": 1825.307875,
+      "response_time_minimum": 1608,
+      "response_time_minimum_us": 1608402,
+      "response_time_maximum": 2434,
+      "response_time_maximum_us": 2434682,
+      "requests_per_second": 0.06666667,
+      "failures_per_second": 0.0
+    },
+    {
+      "method": "POST",
+      "name": "save",
+      "number_of_requests": 16,
+      "number_of_failures": 0,
+      "response_time_average": 589.4190625,
+      "response_time_minimum": 267,
+      "response_time_minimum_us": 267506,
+      "response_time_maximum": 1030,
+      "response_time_maximum_us": 1030398,
+      "requests_per_second": 0.13333334,
+      "failures_per_second": 0.0
+    },
+    {
+      "method": "",
+      "name": "Aggregated",
+      "number_of_requests": 72,
+      "number_of_failures": 0,
+      "response_time_average": 15132.986833333334,
+      "response_time_minimum": 15,
+      "response_time_minimum_us": 15768,
+      "response_time_maximum": 75099,
+      "response_time_maximum_us": 75099075,
+      "requests_per_second": 0.6,
+      "failures_per_second": 0.0
+    }
+  ],
+  "raw_response_metrics": [
+    {
+      "method": "GET",
+      "name": "admin_content",
+      "percentile_50": 34865,
+      "percentile_50_us": 34865152,
+      "percentile_60": 35913,
+      "percentile_60_us": 35913728,
+      "percentile_70": 53739,
+      "percentile_70_us": 53739520,
+      "percentile_80": 57409,
+      "percentile_80_us": 57409536,
+      "percentile_90": 73924,
+      "percentile_90_us": 73924608,
+      "percentile_95": 74973,
+      "percentile_95_us": 74973184,
+      "percentile_99": 75099,
+      "percentile_99_us": 75099075,
+      "percentile_100": 75099,
+      "percentile_100_us": 75099075
+    },
+    {
+      "method": "GET",
+      "name": "edit_form",
+      "percentile_50": 191,
+      "percentile_50_us": 191488,
+      "percentile_60": 207,
+      "percentile_60_us": 207872,
+      "percentile_70": 230,
+      "percentile_70_us": 230400,
+      "percentile_80": 321,
+      "percentile_80_us": 321536,
+      "percentile_90": 1908,
+      "percentile_90_us": 1908736,
+      "percentile_95": 2072,
+      "percentile_95_us": 2072576,
+      "percentile_99": 5151,
+      "percentile_99_us": 5151154,
+      "percentile_100": 5151,
+      "percentile_100_us": 5151154
+    },
+    {
+      "method": "GET",
+      "name": "login_form",
+      "percentile_50": 374,
+      "percentile_50_us": 374784,
+      "percentile_60": 448,
+      "percentile_60_us": 448512,
+      "percentile_70": 585,
+      "percentile_70_us": 585728,
+      "percentile_80": 585,
+      "percentile_80_us": 585728,
+      "percentile_90": 749,
+      "percentile_90_us": 749568,
+      "percentile_95": 1254,
+      "percentile_95_us": 1254349,
+      "percentile_99": 1254,
+      "percentile_99_us": 1254349,
+      "percentile_100": 1254,
+      "percentile_100_us": 1254349
+    },
+    {
+      "method": "POST",
+      "name": "login",
+      "percentile_50": 1728,
+      "percentile_50_us": 1728512,
+      "percentile_60": 1777,
+      "percentile_60_us": 1777664,
+      "percentile_70": 1859,
+      "percentile_70_us": 1859584,
+      "percentile_80": 1859,
+      "percentile_80_us": 1859584,
+      "percentile_90": 1892,
+      "percentile_90_us": 1892352,
+      "percentile_95": 2434,
+      "percentile_95_us": 2434682,
+      "percentile_99": 2434,
+      "percentile_99_us": 2434682,
+      "percentile_100": 2434,
+      "percentile_100_us": 2434682
+    },
+    {
+      "method": "POST",
+      "name": "save",
+      "percentile_50": 522,
+      "percentile_50_us": 522240,
+      "percentile_60": 659,
+      "percentile_60_us": 659456,
+      "percentile_70": 667,
+      "percentile_70_us": 667648,
+      "percentile_80": 716,
+      "percentile_80_us": 716800,
+      "percentile_90": 790,
+      "percentile_90_us": 790528,
+      "percentile_95": 970,
+      "percentile_95_us": 970752,
+      "percentile_99": 1030,
+      "percentile_99_us": 1030398,
+      "percentile_100": 1030,
+      "percentile_100_us": 1030398
+    },
+    {
+      "method": "",
+      "name": "Aggregated",
+      "percentile_50": 1028,
+      "percentile_50_us": 1028096,
+      "percentile_60": 1859,
+      "percentile_60_us": 1859584,
+      "percentile_70": 25821,
+      "percentile_70_us": 25821184,
+      "percentile_80": 34340,
+      "percentile_80_us": 34340864,
+      "percentile_90": 53739,
+      "percentile_90_us": 53739520,
+      "percentile_95": 60555,
+      "percentile_95_us": 60555264,
+      "percentile_99": 74973,
+      "percentile_99_us": 74973184,
+      "percentile_100": 75099,
+      "percentile_100_us": 75099075
+    }
+  ],
+  "co_request_metrics": null,
+  "co_response_metrics": null,
+  "scenario_metrics": [
+    {
+      "name": "anonymous",
+      "users": 0,
+      "count": 0,
+      "response_time_average": 0.0,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "count_per_second": 0.0,
+      "iterations": 0.0
+    },
+    {
+      "name": "search",
+      "users": 0,
+      "count": 0,
+      "response_time_average": 0.0,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "count_per_second": 0.0,
+      "iterations": 0.0
+    },
+    {
+      "name": "editor",
+      "users": 8,
+      "count": 8,
+      "response_time_average": 34696.26025,
+      "response_time_minimum": 28476,
+      "response_time_minimum_us": 28476447,
+      "response_time_maximum": 41601,
+      "response_time_maximum_us": 41601552,
+      "count_per_second": 0.06666667,
+      "iterations": 1.0
+    },
+    {
+      "name": "Aggregated",
+      "users": 8,
+      "count": 8,
+      "response_time_average": 34696.26025,
+      "response_time_minimum": 28476,
+      "response_time_minimum_us": 28476447,
+      "response_time_maximum": 41601,
+      "response_time_maximum_us": 41601552,
+      "count_per_second": 0.06666667,
+      "iterations": 1.0
+    }
+  ],
+  "transaction_metrics": [
+    {
+      "is_scenario": true,
+      "transaction": "",
+      "name": "anonymous",
+      "number_of_requests": 0,
+      "number_of_failures": 0,
+      "response_time_average": null,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "requests_per_second": null,
+      "failures_per_second": null
+    },
+    {
+      "is_scenario": false,
+      "transaction": "0.0",
+      "name": "",
+      "number_of_requests": 0,
+      "number_of_failures": 0,
+      "response_time_average": 0.0,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "requests_per_second": 0.0,
+      "failures_per_second": 0.0
+    },
+    {
+      "is_scenario": false,
+      "transaction": "0.1",
+      "name": "",
+      "number_of_requests": 0,
+      "number_of_failures": 0,
+      "response_time_average": 0.0,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "requests_per_second": 0.0,
+      "failures_per_second": 0.0
+    },
+    {
+      "is_scenario": false,
+      "transaction": "0.2",
+      "name": "",
+      "number_of_requests": 0,
+      "number_of_failures": 0,
+      "response_time_average": 0.0,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "requests_per_second": 0.0,
+      "failures_per_second": 0.0
+    },
+    {
+      "is_scenario": false,
+      "transaction": "0.3",
+      "name": "",
+      "number_of_requests": 0,
+      "number_of_failures": 0,
+      "response_time_average": 0.0,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "requests_per_second": 0.0,
+      "failures_per_second": 0.0
+    },
+    {
+      "is_scenario": false,
+      "transaction": "0.4",
+      "name": "",
+      "number_of_requests": 0,
+      "number_of_failures": 0,
+      "response_time_average": 0.0,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "requests_per_second": 0.0,
+      "failures_per_second": 0.0
+    },
+    {
+      "is_scenario": true,
+      "transaction": "",
+      "name": "search",
+      "number_of_requests": 0,
+      "number_of_failures": 0,
+      "response_time_average": null,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "requests_per_second": null,
+      "failures_per_second": null
+    },
+    {
+      "is_scenario": false,
+      "transaction": "1.0",
+      "name": "",
+      "number_of_requests": 0,
+      "number_of_failures": 0,
+      "response_time_average": 0.0,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "requests_per_second": 0.0,
+      "failures_per_second": 0.0
+    },
+    {
+      "is_scenario": true,
+      "transaction": "",
+      "name": "editor",
+      "number_of_requests": 0,
+      "number_of_failures": 0,
+      "response_time_average": null,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 0,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 0,
+      "requests_per_second": null,
+      "failures_per_second": null
+    },
+    {
+      "is_scenario": false,
+      "transaction": "2.0",
+      "name": "",
+      "number_of_requests": 8,
+      "number_of_failures": 0,
+      "response_time_average": 57469.205,
+      "response_time_minimum": 32157,
+      "response_time_minimum_us": 32157936,
+      "response_time_maximum": 77555,
+      "response_time_maximum_us": 77555770,
+      "requests_per_second": 0.06666667,
+      "failures_per_second": 0.0
+    },
+    {
+      "is_scenario": false,
+      "transaction": "2.1",
+      "name": "",
+      "number_of_requests": 16,
+      "number_of_failures": 0,
+      "response_time_average": 39444.4213125,
+      "response_time_minimum": 25593,
+      "response_time_minimum_us": 25593195,
+      "response_time_maximum": 61184,
+      "response_time_maximum_us": 61184532,
+      "requests_per_second": 0.13333334,
+      "failures_per_second": 0.0
+    },
+    {
+      "is_scenario": false,
+      "transaction": "2.2",
+      "name": "",
+      "number_of_requests": 8,
+      "number_of_failures": 0,
+      "response_time_average": 0.008125,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 2,
+      "response_time_maximum": 0,
+      "response_time_maximum_us": 22,
+      "requests_per_second": 0.06666667,
+      "failures_per_second": 0.0
+    },
+    {
+      "is_scenario": false,
+      "transaction": "",
+      "name": "Aggregated",
+      "number_of_requests": 32,
+      "number_of_failures": 0,
+      "response_time_average": 34089.5139375,
+      "response_time_minimum": 0,
+      "response_time_minimum_us": 2,
+      "response_time_maximum": 77555,
+      "response_time_maximum_us": 77555770,
+      "requests_per_second": 0.26666668,
+      "failures_per_second": 0.0
+    }
+  ],
+  "status_code_metrics": [
+    {
+      "method": "GET",
+      "name": "admin_content",
+      "status_codes": "24 [200]"
+    },
+    {
+      "method": "GET",
+      "name": "edit_form",
+      "status_codes": "16 [200]"
+    },
+    {
+      "method": "GET",
+      "name": "login_form",
+      "status_codes": "8 [200]"
+    },
+    {
+      "method": "POST",
+      "name": "login",
+      "status_codes": "8 [200]"
+    },
+    {
+      "method": "POST",
+      "name": "save",
+      "status_codes": "16 [200]"
+    },
+    {
+      "method": "",
+      "name": "Aggregated",
+      "status_codes": "72 [200]"
+    }
+  ],
+  "errors": null,
+  "coordinated_omission_metrics": null
+}

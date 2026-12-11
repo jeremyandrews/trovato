@@ -7,6 +7,15 @@ stored and how a save moves through them. The shape follows one choice: keep
 every custom field in one column so that loading an item never joins a table
 per field.
 
+> **Target model.** This page describes the code as it is. Comments, category
+> tags, form submissions and user profiles are moving into the item model with
+> fields and generic field validation, as designed in
+> [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
+> the comment and category sections below describe the current code, and that
+> document describes the target. Field constraints (part 1 of its plan), rules
+> across fields (part 2) and unique fields (part 4a) are in the field
+> validation section.
+
 ---
 
 ## Items and the content type system
@@ -87,7 +96,7 @@ The `fields` object is keyed by field name. A field's `FieldType` decides the
 stored shape, and the one place that knows each shape is
 `content::field_value`. The kinds are `Text`, `TextLong`, `Integer`, `Float`,
 `Boolean`, `RecordReference`, `CategoryReference`, `File`, `Date`, `Email`,
-`Link`, `List`, `Telephone`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
+`Link`, `List`, `Telephone`, `DateTime`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
 `FieldType` is `#[non_exhaustive]`, so a new kind is an addition.
 
 | Kind | Stored as |
@@ -99,6 +108,7 @@ stored shape, and the one place that knows each shape is
 | `CategoryReference(category)` | A JSON array of tag UUID strings, whatever the field's cardinality. |
 | `Link` | `{"uri": "...", "title": "...", "new_tab": true}`, the last two left out when empty. |
 | `Telephone` | `{"value": "as entered", "e164": "+..."}`, `e164` left out when no country prefix is recognisable. |
+| `DateTime` | `{"value": "2026-12-01T22:00", "zone": "America/New_York", "utc": "2026-12-02T03:00:00Z"}`: a wall clock time (`YYYY-MM-DDTHH:MM[:SS]`), an IANA zone and the UTC instant. A writer sends `value` and `zone`; the kernel computes `utc` on every write and ignores one it is sent. A zone the database does not know, a missing zone and a local time inside a spring forward gap are refused; a time that happens twice (a fall back overlap) is the earlier instant. Gather sorts and compares by `utc`; search does not index it. |
 | `Compound`, `Blocks` | A JSON array of `{type, weight, data}` sections. |
 | `PageBuilder` | A component tree: `{"root": {...}, "content": [...]}`. |
 
@@ -109,27 +119,177 @@ last saved it.
 
 ### Field validation
 
-Validation runs in Rust in the kernel, not in a plugin. It has three layers.
+Validation runs in Rust in the kernel, not in a plugin. One function judges
+an item's field values on every write,
+`content::item_checks::check_item` (`crates/kernel/src/content/item_checks.rs`).
+It runs, in order:
 
-1. **Shape.** `check_json` and `check_value_shape` judge each value against
-   its field type: a number for `Integer`, a permitted text format for
-   `TextLong`, a valid address for `Link`, an allowed key for `List`, digits
-   and separators for `Telephone`.
-2. **Counts and references.** `check_field_values`
-   (`crates/kernel/src/content/field_values.rs`) checks the number of values
-   against the field's `cardinality`, and checks that every value of a
-   `CategoryReference` names a tag of that field's category. One query answers
-   the tag lookup for the whole set.
-3. **Files and pages.** File references are checked and recorded in the same
-   transaction as the save, and page builder content is validated against its
-   component registry.
+1. **Plugin kinds.** Each plugin field kind's `tap_field_validate`, which may
+   refuse a value or normalise the ones it accepts.
+2. **Constraints.** `content::constraints::check`
+   (`crates/kernel/src/content/constraints.rs`), the only place a field's
+   declared constraints are judged (below).
+3. **Shape, counts and references.** `check_field_values`
+   (`crates/kernel/src/content/field_values.rs`) checks each value's shape
+   (`check_value_shape`: a valid address for `Link`, an allowed key for
+   `List`, digits and separators for `Telephone`), the number of values
+   against the field's `cardinality`, and that every value of a
+   `CategoryReference` names a tag of that field's category. One query
+   answers the tag lookup for the whole set.
+4. **Rules across fields.** `content::rules::check`
+   (`crates/kernel/src/content/rules.rs`): the type's rules and the title's
+   constraints (below), on the title and fields the write stores.
 
-Every write path reaches the same checks: the admin forms, the item JSON API,
-plugin `save-item`, config import and `trovato import`. They judge writes
-only. A field that a write leaves as it was is not judged again, so an item
-saved before a field's cardinality was lowered stays editable. The refusal
-is `InvalidFieldValues`, which the item API answers with 422 and plugin
-`save-item` answers with `ERR_ITEM_INVALID_FIELDS`.
+File references are checked and recorded in the same transaction as the save,
+and page builder content is validated against its component registry. The
+JSON shape check (`check_json`: a number for `Integer`, a permitted text
+format for `TextLong`) and the form parser run before the service, on the
+JSON API and the forms.
+
+**Constraints.** A field's constraints are stored in its definition's
+`settings.constraints`, a JSON object, so a definition written as a struct
+literal keeps compiling and a stored type needs no migration. `required` is
+the definition's own `required` flag, and a `Text` field's `max_length` in its
+type is the default `max_length`.
+
+| Constraint | Field types | Meaning |
+|---|---|---|
+| `required` | every field type | a value is present and not empty (an empty string, an empty array, or a `TextLong` whose `value` is blank is empty) |
+| `min_length`, `max_length` | `Text`, `TextLong` (the text, not the markup), `Email`, `Link` (the URI), `Telephone` | Unicode scalar count, after trimming |
+| `min`, `max` | `Integer`, `Float`, `Date` (an ISO date or date time, compared as dates; the bounds are `YYYY-MM-DD`) | inclusive bounds |
+| `pattern` | `Text`, `Email`, `Telephone`, `Link` | a `regex` crate expression, anchored to the whole value, at most 1 KB; compiled expressions, and the refusal of one that does not compile, are kept in a bounded process-wide cache |
+| `allowed_values` | `Text`, `Integer` | the value is one of a list; a `List` field keeps its own `settings.allowed_values` |
+
+A field holding several values has each judged; an empty value is judged by
+`required` alone. A definition whose constraints cannot be used (an unknown
+key, a constraint on a type it does not apply to, a pattern over 1 KB or that
+does not compile, a minimum above its maximum) is refused when it is saved,
+by `field_definition_problem`, the one gate the admin field form, a plugin's
+type declaration and config import share. One stored before that gate existed
+is judged without the unusable constraint, with a warning.
+
+**Rules across fields.** A type's rules are stored on the type, in
+`item_type.settings.rules`, a list of `trovato_sdk::types::Rule`:
+
+| Rule | Shape | Code | Meaning |
+|---|---|---|---|
+| at least one | `{"at_least_one": ["title", "body"]}` | `at_least_one` | at least one named field is not empty |
+| comparison | `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}` | `compare` | `lt`, `le`, `gt`, `ge`, `eq`, `ne` between two fields of one comparable kind: numbers (`Integer`, `Float`), dates (`Date`, `DateTime`, compared by date) or text (`Text`, the title, by Unicode code point of the trimmed values); skipped while either is empty |
+| required when | `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}`, or `"when": {"field": "company", "not_empty": true}` | `required_when` | `field` is required while the condition holds; `equals` compares the value as the form posts it |
+
+`title` names the item title in every rule, and
+`settings.title_constraints` gives it `required`, `min_length`, `max_length`
+(at most 255, its column's size) and `pattern`, judged as a field's are. A
+plugin anchors a rule on one of its fields (`FieldDefinition::rule`, stored in
+the field's `settings.rules`); the type registry lifts those into the type's
+rules (`ContentTypeRegistry::rules_of`), so a rule is judged the same wherever
+it was declared. A type save refuses a rule naming a field the type does not
+have, a `compare` across kinds or on a field of no comparable kind, a
+`required_when` on a field with a `visible_when` (a form would demand a field
+it can hide) and an unusable title constraint (`rules::type_problems`): the
+registry's create, replace, update and field edit, a plugin's declaration
+(refused at boot, logged with the plugin) and config import. Deleting a field
+a rule names is refused until the rule is changed. A type whose
+`at_least_one` rule names the title, or whose title constraints are set, lets
+the item form, the JSON API and `trovato import` leave the title empty; the
+rules decide.
+
+**What is judged.** Every write path reaches `check_item`: `ItemService`
+create and update (the admin and item forms, the item JSON API, MCP, plugin
+`save-item`), `trovato import` (`ItemService::check_imported_fields`) and
+config import of items (the pure part, `check_write`, with the categories of
+the set it imports). On a create every field is judged. On an update a field
+the write leaves as it was is not judged again, so an item saved before a
+field became required or got a shorter `max_length` stays editable while the
+edit leaves that field alone. A rule is judged when the write changes any
+field it names, and the title's constraints when it changes the title; a save
+that changes only the title is judged against the rules too.
+
+**Under the row lock.** An update is judged twice. The first judgement, before
+the write transaction, runs everything above and gives a form its answer. The
+write transaction then locks the item row (`SELECT ... FOR UPDATE`, its first
+statement), builds the save over what it reads there (the item row for a Live
+save, the revision a draft or a stage save continues), and runs the kernel's
+pure checks again with those values as the stored ones, rolling back on a
+refusal (`LockedCheck::run`). The rules run there on the save merged over
+the locked row, so two concurrent saves, one clearing `title` and one clearing
+`body`, cannot both pass "at least one of title, body": the second sees the
+first's result. The copy the update started from can come from
+the in-process item cache and be stale; the locked row cannot. Plugin
+`tap_field_validate` runs only in the first judgement, because a plugin call
+must not hold a pooled connection.
+
+**One refusal.** A refusal is `InvalidFieldValues`, a list of
+`FieldValueError { field, code, message }`, with `code` one of `required`,
+`min_length`, `max_length`, `min`, `max`, `pattern`, `allowed_values`,
+`at_least_one`, `compare`, `required_when`, `cardinality`, `shape` or `unique`
+(below). Each message is built by one function per code from the field
+labels. A rule's refusal names its first field (`title` for the title). The
+admin form shows each message beside its field, and an `at_least_one` or
+`compare` refusal above the form; the item API answers 422 with a detail per
+refusal carrying its code, MCP answers an invalid input naming each field
+(`/fields/<name>`, or `/title`) with its code and message, plugin `save-item`
+answers `ERR_ITEM_INVALID_FIELDS`, and `trovato
+import` and config import report the record with the messages.
+
+### Unique fields
+
+A field is unique when its definition's `settings.constraints.unique` is
+`true` (or, for a `Text` field, `{"case_insensitive": true}`). Six kinds take
+it: `Text`, `Email`, `Integer`, `Link`, `Telephone` and `Date`; the type save
+refuses it on any other (`content::unique::setting_problem`, through
+`field_definition_problem`). A unique field never holds the same value twice
+within one type on one blog, and the database decides it, for every writer.
+
+**Claims.** `item_unique` holds one row per value of a unique field, keyed
+`(tenant_id, item_type, field, value_key)`, with the item that holds it
+(`ON DELETE CASCADE`) and the stage the claim was made in (`NULL` for Live,
+not part of the key). `value_key` (`content::unique`) is the normalized value:
+trimmed and in Unicode NFC, lower cased for `Email` and for a
+`case_insensitive` `Text`, the whole number of an `Integer`, the date of a
+`Date`, the URI of a `Link`, the E.164 form of a `Telephone`'s entered text
+(the text itself when it has none), and in NFC again after lower casing; stored as `v:` and that value when it is at most 256 bytes,
+otherwise `h:` and its SHA-256 hex, so the two never meet. Each value of a
+multi value field is a claim; a value repeated within one item is one.
+
+**`apply_row_effects`.** The claims are written by
+`content::item_write::apply_row_effects(tx, old, new, stage)`,
+the one function for an item row's side effects, called in the write's own
+transaction by every writer: `ItemService` creates, updates and stage saves
+(through `Item::create_with_file_refs`, `Item::update_with_file_refs` and
+`Item::insert_stage_revision_checked`), `trovato import`, config import of
+items, `trovato generate` (and its `--demo` posts), a stage publish and a
+stage discard. It inserts the
+keys the write adds with `INSERT ... ON CONFLICT DO NOTHING RETURNING`; a key
+another item holds is the `unique` refusal of its field, and the transaction
+rolls back, so two concurrent creates of one value give one item and one
+refusal. A key that was held when the insert ran but is free when its holder
+is read is claimed again. A write that leaves the type and fields as they
+were runs no statement for it; any other takes the type's shared unique lock
+and reads the type's definitions (two statements), so it judges against the
+definitions as they are, not as the writer read them before its transaction.
+The caller holds the item's row lock, so two writes of one item's claims never
+interleave. A type change claims, in the new type, what the row and each open
+stage revision of the item hold. Later parts add their effects
+(aggregate deltas, tag parent edges, item references) to the same function.
+
+**Stages.** An item holds the keys of its row's values and of each open stage
+revision of it. A write releases a key only when none of those still holds
+it, so a Live edit never drops a stage revision's claim. A new item made in a
+stage claims its values when it is saved. A publish makes the stage's claims
+Live's and releases the keys the published values dropped; it cannot fail on
+uniqueness, because the stage's values were claimed when they were saved. A
+discard releases what only the discarded revision held.
+
+**Turning it on and off.** Until the backfill that claims existing values
+lands (BG11p4b), `unique` can be turned on, or its rule changed (its
+`case_insensitive`, or the field's kind), only for a field that holds no
+value on any item of the type (or any stage revision of one); a trigger on
+`item_type` and `blog_item_type` refuses it otherwise, whatever writes the
+definition (the admin, a plugin's declaration, a config import). It takes the
+type's unique lock exclusively first, so an item write that read the
+definitions before the change waits or is waited for. Turning it off, or
+removing the field, deletes the field's claims in the same statement.
 
 ### Saving an item
 
@@ -142,9 +302,13 @@ for item writes. A create or update runs in this order:
 2. Fire `tap_item_presave` with the title, fields and status. Each plugin may
    return changed fields, which are merged into the input.
 3. Check the page builder content, owned category references, field values
-   and file references, after presave so that what is stored is what passed.
+   (`check_item`, above) and file references, after presave so that what is
+   stored is what passed.
 4. Write the `item` row and a new `item_revision` row in one transaction, and
-   point `current_revision_id` at the new revision.
+   point `current_revision_id` at the new revision. An update locks the item
+   row first and judges its field values again against it. The row's side
+   effects (`apply_row_effects`: the unique claims) are written in the same
+   transaction.
 5. Write the URL alias, purge the CDN tags for the item, and fire
    `tap_item_insert` or `tap_item_update`. These are notifications: a
    handler's answer is not read and a failure is logged.

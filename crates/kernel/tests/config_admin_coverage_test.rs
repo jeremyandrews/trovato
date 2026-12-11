@@ -96,6 +96,11 @@ const COVERAGE: &[(&str, Coverage)] = &[
         "lens",
         ImportOnly("A lens configuration has no admin screen yet"),
     ),
+    // Its screen is B294b's; until then the config set is how it is edited.
+    (
+        "vote_kind",
+        ImportOnly("A vote kind has no admin screen yet"),
+    ),
 ];
 
 async fn admin_cookies(app: &TestApp) -> String {

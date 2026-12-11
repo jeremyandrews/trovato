@@ -26,6 +26,36 @@ with it unset, nothing is queued and the pages that would send mail say so.
 Connections are pooled and reused. A command that gets no answer for 30
 seconds fails and is retried later.
 
+## When the site is misconfigured
+
+Two settings are read at startup and make a public site misbehave without
+stopping it: `SITE_URL` unset or naming a loopback host (it defaults to
+`http://localhost:$PORT`), and no mail transport (no `SMTP_HOST`, and no
+provider chosen with `SLOT_MAIL_TRANSPORT`). A third, `SMTP_FROM_EMAIL` on a
+`localhost` domain, is only a warning row on the status report.
+
+When a request reaches the site at a name other than `localhost`, a
+`*.localhost` name or a loopback or unspecified IP address:
+
+- administrators who hold `administer site` see a banner on every admin page,
+  naming the setting and the fix;
+- visitors see a short notice above the registration and password reset forms,
+  and above a plugin's form when the plugin declares the `mail` host interface;
+- account mail (registration verification, password reset, email change
+  verification, the new account notice) is not sent while `SITE_URL` is
+  loopback, since its links could not open; the password reset page then says
+  the site cannot send email instead of that a link was sent, and the same
+  words for every address, so it still reveals nothing about which accounts
+  exist.
+
+A developer at `http://localhost:3000` sees none of this. `/admin/reports/status`
+lists "Site address" and "Outgoing email" whatever host asked, and the operator
+`/health` body carries them under `services.configuration`; neither changes the
+probe's status. The settings are read once, so the banner and notices clear when
+the setting is fixed and the server restarted. In `host` tenant mode the check
+is on the network's `SITE_URL` and mail transport, since account mail on every
+blog uses them; the banner shows on every blog's admin pages and says the
+server's operator sets it.
 ## Workers
 
 | Setting | Default | Meaning |
@@ -100,7 +130,37 @@ when its one minute hold ends, so within about two. These are network settings, 
 network's operator rather than on any one blog's admin pages.
 
 The request rate limit buckets (`mail`, `mail_users`, `mail_recipient`,
-`reset_mail`, `recovery`) still apply before a message is queued.
+`reset_mail`, `recovery`, and for plugins that mail addresses `mail_addresses` and
+`mail_address`) still apply before a message is queued.
+
+### Letting a plugin mail an address it supplies
+
+A booking plugin that confirms to the guest, or a form plugin that thanks its
+submitter, needs to mail an address that belongs to no account. That is
+`mail.send-to-address`, and it takes two grants, so that installing a plugin
+never makes the site a relay:
+
+1. The plugin's manifest declares `mail_addresses = true` under
+   `[capabilities]`.
+2. You name the plugin in the server setting, a comma separated list of plugin
+   machine names. It is empty by default, and an empty entry or one that is not a machine
+   name stops the server at startup:
+
+```
+PLUGIN_MAIL_ADDRESS_ALLOW=booking,contact_form
+```
+
+Granting it lets that plugin mail any address, within two buckets: 200
+messages an hour per plugin (`mail_addresses`) and 5 an hour per plugin and
+recipient (`mail_address`). Change them like any bucket, with
+`TROVATO_RATE_LIMIT_MAIL_ADDRESSES` and `TROVATO_RATE_LIMIT_MAIL_ADDRESS`.
+A plugin missing either grant gets one refusal code, so it cannot probe your
+setting. The message is plain text, goes through the outbox from the site's
+`from` address, and ends with a footer naming the site and saying the reader
+may ignore it. It is transactional, so it carries no unsubscribe link, and a
+hard bounce still suppresses the address. Logs name the plugin and the first 12
+hex characters of a hash of the address, never the address. If the counters
+(Redis) cannot be read, the call is refused rather than sent unbounded.
 
 ## Bounces and complaints
 

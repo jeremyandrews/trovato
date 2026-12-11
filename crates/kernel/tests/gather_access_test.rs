@@ -131,7 +131,7 @@ async fn make_conference(
                 status: Some(status),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({ "field_city": { "value": "Barga" } })),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02", "field_city": { "value": "Barga" } })),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("3.4 gather access test".to_string()),
@@ -245,25 +245,40 @@ fn gather_backfills_past_invisible_for_authenticated_viewer() {
     });
 }
 
-/// AC-5/AC-6 — the hard scan cap terminates the backfill and sets the
-/// `access_capped` signal. With more invisible candidates than the geometric
-/// backfill scans for a one-item page, an under-filled page is returned as
-/// correct behaviour (not an error) carrying `access_capped = true`.
+/// AC-5/AC-6 — the hard scan cap terminates the read and sets the
+/// `access_capped` signal. With more invisible candidates than one request
+/// counts (`max_scan`, 1000), an under-filled page is returned as correct
+/// behaviour (not an error) carrying `access_capped = true`, and its total is
+/// labelled a lower bound.
+///
+/// Until B399 130 drafts were enough: the backfill loop gave up after 126
+/// rows. The paging planner now sees every candidate the counting scan read,
+/// so with 130 it knows the viewer can see none and says so, uncapped; the
+/// cap is reached only past `max_scan` candidates.
 #[test]
 fn gather_access_capped_signal_when_starved() {
     run_test(async {
         let app = shared_app().await;
         app.ensure_conference_type().await;
 
-        // Bulk-insert 130 unpublished conferences under a unique title marker —
-        // more than the default backfill scans (2+4+8+16+32+64 = 126 over 6
-        // rounds) for a page_size of 1.
+        // Bulk-insert 1010 unpublished conferences under a unique title
+        // marker: more than one request counts (the default `max_scan`, 1000).
         let marker = format!("GACC-cap-{}", Uuid::now_v7().simple());
+        {
+            let pool = app.db.clone();
+            let marker = marker.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE title LIKE $1 || '%'")
+                    .bind(&marker)
+                    .execute(&pool)
+                    .await;
+            });
+        }
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, stage_id) \
              SELECT gen_random_uuid(), 'conference', $1 || ' ' || gs::text, \
                     '00000000-0000-0000-0000-000000000000', 0, 0, 0, $2 \
-             FROM generate_series(1, 130) AS gs",
+             FROM generate_series(1, 1010) AS gs",
         )
         .bind(&marker)
         .bind(LIVE_STAGE_ID)
@@ -272,14 +287,18 @@ fn gather_access_capped_signal_when_starved() {
         .expect("bulk insert drafts");
 
         // Authenticated viewer with no unpublished-granting permission: no SQL
-        // predicate applies, so all 130 drafts are scanned candidates that the
-        // post-fetch pass denies — the loop hits its round/scan cap.
+        // predicate applies, so all 1010 drafts are candidates that the
+        // access pass denies, and the scan stops at its cap.
         let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
         let result = gather_conferences(app, Some(viewer), Some(&marker), 1).await;
         assert!(result.items.is_empty(), "viewer can see none of the drafts");
         assert!(
             result.access_capped,
             "under-filled page beyond the scan cap must signal access_capped"
+        );
+        assert!(
+            result.total_is_lower_bound,
+            "a count stopped at the scan cap is a lower bound"
         );
     });
 }
@@ -335,7 +354,7 @@ async fn conference_by_real_author(app: &TestApp, marker: &str) -> (Uuid, String
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: None,
+                fields: Some(common::with_conference_dates(serde_json::json!({}))),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("gather ad hoc lockdown test".to_string()),
@@ -406,7 +425,7 @@ async fn post_adhoc(
     });
     let response = app
         .request_with_cookies(
-            Request::post("/api/gather/query")
+            Request::post("/api/v1/gather/query")
                 .header("content-type", "application/json")
                 .header("x-forwarded-for", test_ip_for(bucket))
                 .body(Body::from(body.to_string()))
@@ -585,7 +604,7 @@ fn named_gather_seeded_by_sql_cannot_read_users() {
 
         let response = app
             .request(
-                Request::get(format!("/api/query/{query_id}/execute"))
+                Request::get(format!("/api/v1/query/{query_id}/execute"))
                     .header("x-forwarded-for", test_ip_for(&query_id))
                     .body(Body::empty())
                     .unwrap(),
@@ -882,7 +901,7 @@ fn whole_fields_projection_drops_denied_fields() {
 
         let response = app
             .request(
-                Request::get(format!("/api/query/{query_id}/execute"))
+                Request::get(format!("/api/v1/query/{query_id}/execute"))
                     .header("x-forwarded-for", test_ip_for(&query_id))
                     .body(Body::empty())
                     .unwrap(),

@@ -1,15 +1,16 @@
-//! Sending Gander spans to an OpenTelemetry backend over OTLP.
+//! Sending telemetry spans to an OpenTelemetry backend over OTLP.
 //!
-//! Off unless `TRACING_EXPORT=otlp`. Off, nothing here is installed: no layer
-//! is interested in the `gander` target, so every Gander span stays disabled
-//! and costs one atomic load. On, the spans go through
+//! Off unless `TRACING_EXPORT=otlp`. Off, nothing here is installed: unless a
+//! `RUST_LOG` directive names the `trovato::telemetry` target, no layer is
+//! interested in it, so every telemetry span stays disabled and costs one
+//! atomic load. On, the spans go through
 //! `tracing-opentelemetry` and a batch processor (its own thread, so a request
 //! never waits on the exporter) to the OTLP/HTTP endpoint the standard
 //! `OTEL_EXPORTER_OTLP_ENDPOINT` names. See "5. Export" in
 //! `docs/design/tracing-and-performance-tests.md` and the operator guide,
 //! `docs/tracing.md`.
 //!
-//! Database statements are the one exception to "a Gander span is a
+//! Database statements are the one exception to "a telemetry span is a
 //! `tracing` span": sqlx reports a statement only when it has finished, so
 //! [`db_query`] starts the OTel span after the fact, at `now - elapsed`, under
 //! the request's current span.
@@ -135,7 +136,7 @@ pub fn provider(
 }
 
 /// Make `provider` the one export goes through, and return the layer that
-/// feeds it: Gander spans only (the `gander` target), with none of the
+/// feeds it: telemetry spans only (the `trovato::telemetry` target), with none of the
 /// source location, thread or level attributes `tracing-opentelemetry` adds
 /// by default, so what is exported is exactly the allowlist in the design.
 ///
@@ -178,7 +179,7 @@ pub fn shutdown(limit: Duration) {
 /// outside any request has no trace to join), and in a request sampling left
 /// out, so such a statement is never normalised at all.
 ///
-/// The exporting layer makes each Gander span's OTel context the thread's
+/// The exporting layer makes each telemetry span's OTel context the thread's
 /// current one while the span is entered (`tracing-opentelemetry`'s context
 /// activation), and no other span touches it, so the current context is that
 /// innermost exported span, even when the registry's current span is one only

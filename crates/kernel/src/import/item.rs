@@ -16,6 +16,7 @@ use super::{
     require_order, require_user,
 };
 use crate::content::file_refs::{self, FileReferences};
+use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
 use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -63,10 +64,20 @@ async fn revision_exists(run: &mut Run<'_>, id: Uuid) -> Result<bool> {
     Ok(found.is_some())
 }
 
-/// Check a title as the item forms do.
-fn check_title(title: &str) -> Result<()> {
+/// Check a title as the item forms do. A blank title is left to the type's
+/// rules when they judge one (an `at_least_one` naming the title, or title
+/// constraints), so an import refuses and allows what `ItemService` does.
+async fn check_title(run: &Run<'_>, item_type: &str, title: &str) -> Result<()> {
     if title.trim().is_empty() {
-        anyhow::bail!("title is required");
+        let judged = run
+            .state
+            .content_types()
+            .rules_of(item_type)
+            .await
+            .is_ok_and(|rules| rules.judges_empty_title());
+        if !judged {
+            anyhow::bail!("title is required");
+        }
     }
     if title.len() > crate::content::MAX_TITLE_LENGTH {
         anyhow::bail!(
@@ -80,12 +91,14 @@ fn check_title(title: &str) -> Result<()> {
 /// Check `fields` against `item_type` as the forms, the JSON API and
 /// `ItemService` check a write by an administrator, and return the file
 /// references they hold, after putting `fields` in its canonical shape.
-/// `previous` is the stored fields on a change.
+/// `previous` is the stored fields on a change, and `titles` the title
+/// written and the stored one, for the type's rules and title constraints.
 async fn check_fields(
     run: &Run<'_>,
     item_type: &str,
     fields: &mut Value,
     previous: Option<&Value>,
+    titles: crate::content::item_checks::Titles<'_>,
 ) -> Result<FileReferences> {
     // From the database when the registry's copy has expired: an import runs
     // longer than the registry's time to live, and the cache alone answered
@@ -112,7 +125,7 @@ async fn check_fields(
     }
     run.state
         .items()
-        .check_imported_fields(item_type, fields, previous)
+        .check_imported_fields(item_type, fields, previous, titles)
         .await
 }
 
@@ -120,7 +133,7 @@ async fn check_fields(
 /// find it as the record says and leave it.
 pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
-    check_title(&r.title)?;
+    check_title(run, &r.item_type, &r.title).await?;
     require_order(r.created, r.changed)?;
     let status = r.status.unwrap_or(1);
     require_flag(status, "status")?;
@@ -157,14 +170,16 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     // `check_fields` also puts the values in their canonical shape (a
     // Telephone's `e164`), as every other write path does, so the comparison
     // with the stored item below sees what would be written.
+    let same_type = stored.as_ref().filter(|_| type_change.is_none());
     let refs = check_fields(
         run,
         &r.item_type,
         &mut fields,
-        stored
-            .as_ref()
-            .filter(|_| type_change.is_none())
-            .map(|s| &s.fields),
+        same_type.map(|s| &s.fields),
+        crate::content::item_checks::Titles {
+            input: &r.title,
+            stored: same_type.map(|s| s.title.as_str()),
+        },
     )
     .await?;
 
@@ -288,12 +303,26 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         .execute(&mut *run.tx)
         .await
         .context("failed to insert the item")?;
+        // A group starts with counts of its own, as `GroupService` gives it.
+        sqlx::query(
+            "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
+             SELECT $1, 0, 0, $2 WHERE EXISTS (SELECT 1 FROM group_type WHERE machine_name = $3) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(r.id)
+        .bind(r.created)
+        .bind(&r.item_type)
+        .execute(&mut *run.tx)
+        .await
+        .context("failed to start the group's counts")?;
     }
 
     let log_default;
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         tenant_id, retention_days) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+                 (SELECT retention_days FROM item WHERE id = $2))",
     )
     .bind(revision_id)
     .bind(r.id)
@@ -345,6 +374,24 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     .context("failed to update the item")?;
 
     file_refs::sync_item_file_references(&mut run.tx, r.id, &refs).await?;
+    // The row's side effects (its unique claims): a value another item
+    // holds refuses the record, and the import rolls back. A type change
+    // releases what the old type's fields claimed.
+    apply_row_effects(
+        &mut run.tx,
+        stored.as_ref().map(|s| ItemRow {
+            id: s.id,
+            item_type: &s.item_type,
+            fields: &s.fields,
+        }),
+        Some(ItemRow {
+            id: r.id,
+            item_type: &r.item_type,
+            fields: &fields,
+        }),
+        WriteStage::Row,
+    )
+    .await?;
 
     Ok(if stored.is_none() {
         Outcome::Created
@@ -359,6 +406,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
 /// set to it, its base the item's current revision on the stage's first
 /// change. The item row and its file references are Live's and stay as they
 /// are. Unchanged when the stage's pending revision already says the same.
+/// The revision's unique values are claimed for the stage.
 async fn import_pending_revision(
     run: &mut Run<'_>,
     r: &ItemRecord,
@@ -398,8 +446,8 @@ async fn import_pending_revision(
     };
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         tenant_id, stage_id) \
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9 FROM item WHERE id = $2",
+         tenant_id, stage_id, retention_days) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9, retention_days FROM item WHERE id = $2",
     )
     .bind(revision_id)
     .bind(stored.id)
@@ -421,6 +469,21 @@ async fn import_pending_revision(
         stored.current_revision_id,
         revision_author,
         r.changed,
+    )
+    .await?;
+    apply_row_effects(
+        &mut run.tx,
+        Some(ItemRow {
+            id: stored.id,
+            item_type: &stored.item_type,
+            fields: &current.2,
+        }),
+        Some(ItemRow {
+            id: stored.id,
+            item_type: &stored.item_type,
+            fields,
+        }),
+        WriteStage::Pending(stage),
     )
     .await?;
     Ok(Outcome::Updated)
@@ -458,7 +521,6 @@ struct StoredRevision {
 /// and never rewritten.
 pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
-    check_title(&r.title)?;
     let status = r.status.unwrap_or(1);
     require_flag(status, "status")?;
     let mut fields = r
@@ -504,6 +566,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
             r.item_id
         );
     };
+    check_title(run, &item.item_type, &r.title).await?;
     let current: Option<i64> =
         sqlx::query_scalar("SELECT created FROM item_revision WHERE id = $1")
             .bind(item.current_revision_id)
@@ -521,7 +584,17 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     require_user(run, r.author_id, "author_id").await?;
     // A past revision's file references are not the item's: only the
     // current revision's are recorded, as a form save records them.
-    check_fields(run, &item.item_type, &mut fields, None).await?;
+    check_fields(
+        run,
+        &item.item_type,
+        &mut fields,
+        None,
+        crate::content::item_checks::Titles {
+            input: &r.title,
+            stored: None,
+        },
+    )
+    .await?;
 
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \

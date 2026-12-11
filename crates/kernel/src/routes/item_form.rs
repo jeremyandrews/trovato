@@ -74,7 +74,8 @@ pub(crate) async fn build(
         .with_owner_hint(translate(state, "Choose the owner first", &language))
         .with_field_modes(modes)
         .with_layout_access(user)
-        .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none());
+        .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none())
+        .with_title_optional(type_rules(state, type_name).await.title_optional());
     // A failure to read the limits leaves the size off the widget; the server
     // still enforces the limit on the upload.
     // Only a form with a file field has anywhere to show it.
@@ -90,12 +91,18 @@ pub(crate) async fn build(
     let mut extra = extra;
     if let Some(moderation) = &moderation {
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;
-        extra.push(moderation_element(user, &text, moderation.state));
+        extra.push(moderation_element(
+            user,
+            &text,
+            &moderation.workflow,
+            &moderation.state,
+        ));
     }
     extra.push(url_alias_element(state, item).await);
     extra.extend(publishing_element(state, user, type_name, item).await);
     extra.extend(menu_element(state, user, item).await);
     extra.extend(comment_override_element(state, user, type_name, item).await);
+    extra.extend(retention_element(user, item));
     let mode = preview_mode(state, type_name).await;
     if mode != PreviewMode::Disabled {
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;
@@ -353,13 +360,16 @@ fn record_reference_placeholders(
 
 /// What the item form needs of content moderation, on a moderated type.
 pub(crate) struct ModerationContext {
-    /// The state the item is in: Draft for a new item.
-    pub state: &'static str,
+    /// The state the item is in: the workflow's default state for a new item.
+    pub state: String,
     /// The item as an editor works on it ([`ItemService::load_for_moderation`]);
     /// `None` for a new item.
     ///
     /// [`ItemService::load_for_moderation`]: crate::content::ItemService::load_for_moderation
     pub working: Option<Item>,
+    /// The workflow the type uses, for the state select's labels and
+    /// reachable targets.
+    pub workflow: crate::content::moderation::ModerationWorkflow,
 }
 
 /// The moderation context of the form for `item` (or a new item) of
@@ -372,31 +382,35 @@ pub(crate) async fn moderation_context(
     item: Option<&Item>,
 ) -> Option<ModerationContext> {
     match item {
-        None => state
-            .items()
-            .is_moderated(type_name)
-            .await
-            .then_some(ModerationContext {
-                state: crate::content::moderation::DRAFT,
+        None => {
+            let workflow = state.items().moderation_workflow(type_name).await?;
+            let default_state = workflow.default_state.clone();
+            Some(ModerationContext {
+                state: default_state,
                 working: None,
-            }),
-        Some(item) => match state
-            .items()
-            .load_for_moderation(
-                item,
-                super::helpers::viewer_stage(state, user, session).await,
-            )
-            .await
-        {
-            Ok(found) => found.map(|(state, working)| ModerationContext {
-                state,
+                workflow,
+            })
+        }
+        Some(item) => {
+            let viewer_stage = super::helpers::viewer_stage(state, user, session).await;
+            let found = match state
+                .items()
+                .load_for_moderation_with_workflow(item, viewer_stage)
+                .await
+            {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::warn!(error = %e, item_id = %item.id, "loading the latest revision failed");
+                    return None;
+                }
+            };
+            let (state_id, working, workflow) = found?;
+            Some(ModerationContext {
+                state: state_id,
                 working: Some(working),
-            }),
-            Err(e) => {
-                tracing::warn!(error = %e, item_id = %item.id, "loading the latest revision failed");
-                None
-            }
-        },
+                workflow,
+            })
+        }
     }
 }
 
@@ -406,12 +420,11 @@ pub(crate) async fn moderation_context(
 fn moderation_element(
     user: &UserContext,
     text: &super::admin_nav::AdminText,
-    current: &'static str,
+    workflow: &crate::content::moderation::ModerationWorkflow,
+    current: &str,
 ) -> (String, FormElement) {
-    use crate::content::moderation;
-
-    let targets = moderation::targets(current, user);
-    let current_label = moderation::label(current);
+    let targets = workflow.targets(current, user);
+    let current_label = workflow.label(current);
     let mut fieldset = FormElement::fieldset()
         .title("Moderation state")
         .weight(crate::content::STATUS_WEIGHT)
@@ -421,7 +434,7 @@ fn moderation_element(
             FormElement::markup(format!(
                 r#"<p class="moderation-current">{} <strong>{}</strong></p>"#,
                 text.html("Current state:", &[]),
-                text.html(current_label, &[])
+                text.html(&current_label, &[])
             ))
             .weight(0),
         );
@@ -437,9 +450,11 @@ fn moderation_element(
     } else {
         let options: Vec<(String, String)> = targets
             .iter()
-            .map(|s| ((*s).to_string(), moderation::label(s).to_string()))
+            .map(|s| (s.clone(), workflow.label(s)))
             .collect();
-        let default = moderation::default_target(current, user).unwrap_or(current);
+        let default = workflow
+            .default_target(current, user)
+            .unwrap_or_else(|| current.to_string());
         let mut select = FormElement::select(options)
             .title("Change to")
             .default_value(default)
@@ -491,6 +506,21 @@ pub(crate) async fn stage_element(
     vec![("_stage".to_string(), select)]
 }
 
+/// The rules across fields and title constraints of `type_name`
+/// ([`crate::content::rules::TypeRules`]); none when the type cannot be read.
+pub(crate) async fn type_rules(
+    state: &AppState,
+    type_name: &str,
+) -> std::sync::Arc<crate::content::rules::TypeRules> {
+    match state.content_types().rules_of(type_name).await {
+        Ok(rules) => rules,
+        Err(e) => {
+            tracing::warn!(error = %e, type_name, "reading the type's rules failed");
+            Default::default()
+        }
+    }
+}
+
 /// Check a submission: CSRF, the form state, the title, the submission builder
 /// and `tap_form_validate`. On success, the form state and the field map to
 /// save.
@@ -504,6 +534,11 @@ pub(crate) async fn process(
 ) -> Result<(FormState, Map<String, Value>), ProcessError> {
     let build_id = posted.get("_form_build_id").unwrap_or("").to_string();
     let formats = permitted_text_formats(user);
+    // An empty title the type's rules or title constraints judge is left to
+    // that judgement, which every write path runs.
+    let title_judged = type_rules(state, &content_type.machine_name)
+        .await
+        .judges_empty_title();
     // A save builds on what the form showed: on a moderated type, the latest
     // revision.
     let working = match item {
@@ -542,7 +577,7 @@ pub(crate) async fn process(
                 {
                     errors.push(ValidationError::form("Preview this item before saving it."));
                 }
-                if posted.get("title").is_none_or(|t| t.trim().is_empty()) {
+                if !title_judged && posted.get("title").is_none_or(|t| t.trim().is_empty()) {
                     errors.push(ValidationError::field("title", "Title is required."));
                 }
                 let built = build_item_fields_with_kinds(
@@ -981,6 +1016,8 @@ pub(crate) struct Publishing {
     pub sticky: Option<i16>,
     pub author_id: Option<Uuid>,
     pub created: Option<i64>,
+    /// The retention window: the outer `None` when the field was not offered.
+    pub retention: Option<Option<i32>>,
 }
 
 /// Read the publishing options from a submission, checking that a named
@@ -992,6 +1029,11 @@ pub(crate) async fn requested_publishing(
 ) -> Result<Publishing, Vec<ValidationError>> {
     let mut out = Publishing::default();
     let mut errors = Vec::new();
+
+    match requested_retention(posted) {
+        Ok(retention) => out.retention = retention,
+        Err(found) => errors.extend(found),
+    }
 
     if posted.contains(PROMOTION_RENDERED) {
         out.promote = Some(i16::from(posted.contains("promote")));
@@ -1107,6 +1149,90 @@ pub(crate) fn requested_comment_mode(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
+}
+
+/// The form field that holds an item's retention window in days.
+pub(crate) const RETENTION_FIELD: &str = "retention_days";
+/// Posted beside the retention field when the form rendered it, so a form that
+/// never offered it is read as "leave it" and an empty box as "keep".
+pub(crate) const RETENTION_RENDERED: &str = "_retention_rendered";
+
+/// The item's retention window (B385b): delete this item that many days after
+/// it was created. Offered only to a holder of `set item retention`; nothing
+/// for anyone else, so there is nothing to post and [`requested_retention`]
+/// reads it as "leave it". The service decides the value again
+/// ([`ItemService::gate_retention`]).
+///
+/// [`ItemService::gate_retention`]: crate::content::ItemService::gate_retention
+pub(crate) fn retention_element(
+    user: &UserContext,
+    item: Option<&Item>,
+) -> Vec<(String, FormElement)> {
+    use crate::content::{MAX_RETENTION_DAYS, SET_ITEM_RETENTION};
+
+    if !user.can(SET_ITEM_RETENTION) {
+        return Vec::new();
+    }
+    let current = item
+        .and_then(|i| i.retention_days)
+        .map(|d| d.to_string())
+        .unwrap_or_default();
+    let fieldset = FormElement::fieldset()
+        .title("Retention")
+        .weight(crate::content::STATUS_WEIGHT + 7)
+        .attribute("id", "item-retention")
+        .child(
+            RETENTION_FIELD,
+            FormElement::input("number")
+                .title("Delete after (days)")
+                .attribute("min", "1")
+                .attribute("max", MAX_RETENTION_DAYS.to_string())
+                .attribute("step", "1")
+                .default_value(current)
+                .description(
+                    "Delete this item this many days after it was created. \
+                     Leave empty to keep it. If you set a default on your account page, \
+                     an empty box on a new item takes that default.",
+                )
+                .weight(0),
+        )
+        .child(
+            RETENTION_RENDERED,
+            FormElement::hidden().default_value("1").weight(1),
+        );
+    vec![("retention".to_string(), fieldset)]
+}
+
+/// Read a retention window from text: empty is "none", otherwise a whole
+/// number of days from 1 to [`MAX_RETENTION_DAYS`].
+///
+/// [`MAX_RETENTION_DAYS`]: crate::content::MAX_RETENTION_DAYS
+pub(crate) fn parse_retention_days(value: &str) -> Result<Option<i32>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    match value.parse::<i32>() {
+        Ok(days) if (1..=crate::content::MAX_RETENTION_DAYS).contains(&days) => Ok(Some(days)),
+        _ => Err(format!(
+            "Retention must be a whole number of days from 1 to {}.",
+            crate::content::MAX_RETENTION_DAYS
+        )),
+    }
+}
+
+/// The retention window a submission asked for: the outer `None` when the
+/// field was not offered (leave it), `Some(None)` for an empty box (keep, or
+/// the author's default on a new item), `Some(Some(days))` for a window.
+pub(crate) fn requested_retention(
+    posted: &PostedForm,
+) -> Result<Option<Option<i32>>, Vec<ValidationError>> {
+    if !posted.contains(RETENTION_RENDERED) {
+        return Ok(None);
+    }
+    parse_retention_days(posted.get(RETENTION_FIELD).unwrap_or_default())
+        .map(Some)
+        .map_err(|message| vec![ValidationError::field(RETENTION_FIELD, message)])
 }
 
 /// A `datetime-local` value (with or without seconds), read as UTC.

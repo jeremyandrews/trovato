@@ -25,18 +25,14 @@ independent review of those findings is welcome; the brief written for one is
 [docs/security/REVIEW-BRIEF.md](docs/security/REVIEW-BRIEF.md). It does not
 block 1.0.
 
-### Content-Security-Policy still allows inline styles
+### Inline scripts and event handlers still block under the policy
 
-`style-src` keeps `'unsafe-inline'`
-(`crates/kernel/src/middleware/security_headers.rs`) because the base template
-and the admin screens carry inline `style=` attributes, 305 of them across 44
-templates. Extracting the styles allows the directive to be tightened.
-
-`script-src` does not carry `'unsafe-inline'`, but not because nothing needs it:
-four templates still depend on inline `<script>` blocks (account recovery,
-sessions, passkeys and the admin recovery settings) and five more on inline `on*=`
-handlers, and the enforcing policy blocks every one of them. Those have to move to
-`static/js/` as well. See BL-08 in [docs/BACKLOG.md](docs/BACKLOG.md).
+`style-src` no longer carries `'unsafe-inline'` (BL-68, closed). `script-src`
+never did, but not because nothing needs it: four templates still depend on
+inline `<script>` blocks (account recovery, sessions, passkeys and the admin
+recovery settings) and five more on inline `on*=` handlers, and the enforcing
+policy blocks every one of them. Those have to move to `static/js/`. See BL-08
+in [docs/BACKLOG.md](docs/BACKLOG.md).
 
 ### Dependency advisories are fixed, not suppressed
 
@@ -80,7 +76,7 @@ interface strings and the content translations. This page used to say that
 `trovato_locale` handles the first at `/admin/config/locale` by importing `.po`
 files. It does not, in either half. The plugin is 47 lines: it implements `tap_menu`
 and `tap_perm` only, declares no host interfaces, and registers its two menu entries
-with a `callback` and no `tap_api` behind it, so both paths are a startup warning and
+with a `callback` and no `tap_page` behind it, so both paths are a startup warning and
 a 404. And `LocaleService::import_translations`
 (`crates/kernel/src/services/locale.rs:74`) has no caller anywhere in the tree: no
 route, no CLI command, no config entity, so no `.po` file can be imported by any
@@ -130,11 +126,20 @@ a site sets the fields, groups and layout an item type is shown with, through
 configuration is drawn through its generated default, every field in the type's
 field order, which is what every item page did before lenses, in that order.
 
+### Vote kinds are configuration import only, for now
+
+A vote kind has no admin screen yet: `vote_kind.{name}.yml` is how a site defines
+what users may cast (stars, up or down, or a reaction set), which item and comment
+types accept it and who sees the voters, through `trovato config import`. The
+screen comes with the vote widgets (B294b). The kind's two permissions, `vote {name}`
+and `view {name} results`, are on the permissions grid as soon as it is imported
+([docs/votes.md](docs/votes.md)).
+
 ### What is configuration import only, in full
 
-**Sixteen of the eighteen kernel config entity types have an admin screen** (files have
+**Sixteen of the nineteen kernel config entity types have an admin screen** (files have
 the media screen at `/admin/content/files`, plugin status `/admin/plugins`); `language`
-is import-only by the decision above, and `lens` until its screen exists (below).
+is import-only by the decision above, and `lens` and `vote_kind` until their screens exist (above).
 A plugin's config tables (`[config] tables` in its manifest) are entity types too,
 managed on that plugin's own screens. That leaves the
 `variable` type, which is a key/value store rather than one thing, and so is
@@ -219,7 +224,7 @@ which carries the reasoning.
 
 `tap_theme` and `tap_preprocess_item` are in the WIT and nothing dispatches them.
 Each needs a decision first, and neither is what a plugin-served page uses to reach
-the theme — that is the `theme` field on the `tap_api` response, added at 0.101 and
+the theme — that is the `theme` field on the `tap_page` response, added at 0.101 and
 used by `plugins/trovato_contact`.
 
 `tap_theme` is `() -> string` and nothing consumes what it would return. A tap that

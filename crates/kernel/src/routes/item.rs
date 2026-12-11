@@ -199,9 +199,26 @@ pub struct ItemSubmission {
     /// in JSON. `None` leaves it; `ItemService::set_comment_mode` normalizes
     /// the rest.
     pub comment_mode: Option<String>,
+    /// The retention window asked for (B385b), as sent: `retention_days` on a
+    /// form and in JSON (a number, or `null` for none). `None` when it was not
+    /// sent, which leaves it. Read through `ItemSubmission::retention`.
+    pub retention_days: Option<String>,
 }
 
 impl ItemSubmission {
+    /// The retention window this submission asks for: the outer `None` when
+    /// it said nothing, `Some(None)` for none, `Some(Some(days))` for a
+    /// window. A value that is not a window is a 400. Whether this user may
+    /// set it is `ItemService`'s decision.
+    fn retention(&self) -> Result<Option<Option<i32>>, AppError> {
+        match self.retention_days.as_deref() {
+            None => Ok(None),
+            Some(value) => super::item_form::parse_retention_days(value)
+                .map(Some)
+                .map_err(AppError::bad_request),
+        }
+    }
+
     /// The stage this submission asks for: `None` when it asked for none (or
     /// sent an empty value, the selector's "stay"), a 400 when the value is not
     /// a stage id. Whether the item may go there is `ItemService`'s decision.
@@ -238,6 +255,9 @@ impl ItemSubmission {
             stage: get("_stage"),
             moderation_state: get("moderation_state").filter(|s| !s.is_empty()),
             comment_mode: super::item_form::requested_comment_mode(&form),
+            retention_days: form
+                .contains(super::item_form::RETENTION_RENDERED)
+                .then(|| get(super::item_form::RETENTION_FIELD).unwrap_or_default()),
             posted: Some(form),
         }
     }
@@ -268,6 +288,11 @@ impl ItemSubmission {
                 .get("comment_mode")
                 .and_then(|v| v.as_str())
                 .map(String::from),
+            retention_days: body.get("retention_days").map(|v| match v {
+                serde_json::Value::Null => String::new(),
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }),
             posted: None,
         }
     }
@@ -316,8 +341,9 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>() {
         return page_builder_invalid(invalid);
     }
-    // A value the field value check refused (cardinality, a tag outside the
-    // field's category) is the client's to fix: 422, naming each one.
+    // A value the one field check refused (a constraint, cardinality, a tag
+    // outside the field's category) is the client's to fix: 422, naming each
+    // one with its own code.
     if let Some(invalid) = e.downcast_ref::<crate::content::InvalidFieldValues>() {
         return AppError::validation(
             invalid
@@ -326,7 +352,7 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
                 .map(|v| {
                     AppError::field_error(
                         v.path.clone().unwrap_or_else(|| v.field.clone()),
-                        "invalid_value",
+                        v.code,
                         v.message.clone(),
                     )
                 })
@@ -409,9 +435,7 @@ pub fn api() -> super::api::ApiRoutes {
         .get(
             "/content-types",
             list_content_types,
-            doc("List content type machine names")
-                .paged(100, 100)
-                .alias(),
+            doc("List content type machine names").paged(100, 100),
         )
         .get(
             "/items",
@@ -421,22 +445,18 @@ pub fn api() -> super::api::ApiRoutes {
                 .query("status", "Status filter: 1 published, 0 unpublished")
                 .query("author_id", "Author UUID filter")
                 .query("include", "`author` to embed each item's author")
-                .paged(20, 100)
-                .alias(),
+                .paged(20, 100),
         )
         .get(
             "/items/{type}",
             list_items_by_type,
-            doc("List the items of one content type")
-                .paged(20, 100)
-                .alias(),
+            doc("List the items of one content type").paged(20, 100),
         )
         .get(
             "/item/{id}",
             get_item_api,
             doc("Get a single content item by ID")
-                .query("include", "`author` to embed the item's author")
-                .alias(),
+                .query("include", "`author` to embed the item's author"),
         )
 }
 
@@ -1560,13 +1580,24 @@ async fn create_item(
     let stage_id = request.requested_stage()?;
 
     // A create needs a title; on the JSON path this was previously enforced by
-    // serde's required field, so the error is kept a 400 either way.
-    let title = request
+    // serde's required field, so the error is kept a 400 either way. A type
+    // whose rules or title constraints judge an empty title leave it to that
+    // judgement, which every write path runs and answers with a 422.
+    let title = match request
         .title
         .as_deref()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| AppError::bad_request("Title is required"))?;
+    {
+        Some(title) => title,
+        None if super::item_form::type_rules(&state, &item_type)
+            .await
+            .judges_empty_title() =>
+        {
+            String::new()
+        }
+        None => return Err(AppError::bad_request("Title is required")),
+    };
     check_title_length(&title)?;
 
     let publishing = form_publishing(&state, &request).await?;
@@ -1583,12 +1614,15 @@ async fn create_item(
         log: request.log.clone(),
     };
 
+    // An empty box takes the author's own default, as no field does.
+    let retention = request.retention()?.flatten();
     let item = state
         .items()
-        .create_moderated(
+        .create_retained(
             input,
             publishing.created,
             request.moderation_state.as_deref(),
+            retention,
             &user,
         )
         .await
@@ -1956,6 +1990,27 @@ async fn update_item(
     // Naming the stage the item is already on is no move (the service clears
     // it), so it does not make a stage save a Live one here either.
     let moves = input.stage_id.is_some_and(|to| to != row_stage);
+    // The window is on the item row, so a stage's own edit of a Live item
+    // leaves it. Set before the save, so its new revision carries it.
+    let requested_retention = request.retention()?;
+    if let Some(days) = requested_retention
+        && stage.is_some_and(|s| s != crate::models::stage::LIVE_STAGE_ID)
+        && let Ok(Some(stored)) = state.items().load(id).await
+        && stored.retention_days != days
+    {
+        return Err(AppError::bad_request(
+            "The retention window can only be changed on the live site, not in a stage.",
+        ));
+    }
+    if let Some(days) = requested_retention
+        && stage.is_none_or(|s| s == crate::models::stage::LIVE_STAGE_ID)
+    {
+        state
+            .items()
+            .set_retention(id, days, &user)
+            .await
+            .map_err(|e| write_error(e, "set item retention"))?;
+    }
     match state
         .items()
         .update_moderated_in(id, input, request.moderation_state.as_deref(), stage, &user)
@@ -2331,11 +2386,13 @@ fn same_second_places(revisions: &[crate::models::ItemRevision]) -> Vec<(usize, 
     places
 }
 
-/// A revision as the revision templates show it.
+/// A revision as the revision templates show it. `workflow` is the item's
+/// type's moderation workflow, `None` on a type that is not moderated.
 fn revision_summary(
     revision: &crate::models::ItemRevision,
     authors: &std::collections::HashMap<Uuid, String>,
     current: Option<Uuid>,
+    workflow: Option<&crate::content::moderation::ModerationWorkflow>,
 ) -> serde_json::Value {
     serde_json::json!({
         "id": revision.id,
@@ -2348,10 +2405,9 @@ fn revision_summary(
         "author": authors.get(&revision.author_id),
         "is_current": Some(revision.id) == current,
         // The moderation state, on a revision of a moderated type.
-        "state": revision
-            .moderation_state
-            .as_deref()
-            .map(crate::content::moderation::label),
+        "state": workflow.and_then(|w| {
+            revision.moderation_state.as_deref().map(|s| w.label(s))
+        }),
     })
 }
 
@@ -2372,9 +2428,10 @@ async fn list_revisions(
         };
 
     let authors = revision_authors(&state, &revisions).await;
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
     let mut rev_data: Vec<serde_json::Value> = revisions
         .iter()
-        .map(|rev| revision_summary(rev, &authors, item.current_revision_id))
+        .map(|rev| revision_summary(rev, &authors, item.current_revision_id, workflow.as_ref()))
         .collect();
     for (row, (n, of)) in rev_data.iter_mut().zip(same_second_places(&revisions)) {
         if of > 1 {
@@ -2499,6 +2556,7 @@ async fn preview_revision(
     .await;
     let fields_html = tree.lens.html();
     let authors = revision_authors(&state, &revisions).await;
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
 
     let mut context = tera::Context::new();
     context.insert("path", &format!("/item/{id}/revisions/{rev_id}"));
@@ -2506,7 +2564,12 @@ async fn preview_revision(
     context.insert("item_title", &item.title);
     context.insert(
         "revision",
-        &revision_summary(revision, &authors, item.current_revision_id),
+        &revision_summary(
+            revision,
+            &authors,
+            item.current_revision_id,
+            workflow.as_ref(),
+        ),
     );
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("fields_html", &fields_html);
@@ -2604,11 +2667,14 @@ async fn latest_version(
     .await;
     let fields_html = tree.lens.html();
     let authors = revision_authors(&state, std::slice::from_ref(&revision)).await;
-    let latest_state = crate::content::moderation::label(crate::content::moderation::state_of(
-        revision.moderation_state.as_deref(),
-        revision.status,
-    ))
-    .to_lowercase();
+    let workflow = items.moderation_workflow(&item.item_type).await;
+    let latest_state = workflow
+        .as_ref()
+        .map(|w| {
+            w.label(&w.state_of(revision.moderation_state.as_deref(), revision.status))
+                .to_lowercase()
+        })
+        .unwrap_or_default();
 
     let mut context = tera::Context::new();
     context.insert("path", &format!("/item/{id}/latest"));
@@ -2616,7 +2682,12 @@ async fn latest_version(
     context.insert("item_title", &item.title);
     context.insert(
         "revision",
-        &revision_summary(&revision, &authors, item.current_revision_id),
+        &revision_summary(
+            &revision,
+            &authors,
+            item.current_revision_id,
+            workflow.as_ref(),
+        ),
     );
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("latest_state", &latest_state);
@@ -2687,6 +2758,7 @@ async fn compare_revisions(
         &content_type_fields,
     );
     let authors = revision_authors(&state, &revisions).await;
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
 
     let mut context = tera::Context::new();
     context.insert("path", &format!("/item/{id}/revisions/compare"));
@@ -2694,11 +2766,11 @@ async fn compare_revisions(
     context.insert("item_title", &item.title);
     context.insert(
         "from",
-        &revision_summary(from, &authors, item.current_revision_id),
+        &revision_summary(from, &authors, item.current_revision_id, workflow.as_ref()),
     );
     context.insert(
         "to",
-        &revision_summary(to, &authors, item.current_revision_id),
+        &revision_summary(to, &authors, item.current_revision_id, workflow.as_ref()),
     );
     context.insert("comparison", &comparison);
 
@@ -2828,7 +2900,13 @@ async fn confirm_delete_revision(
     };
 
     let authors = revision_authors(&state, &revisions).await;
-    let summary = revision_summary(revision, &authors, item.current_revision_id);
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let summary = revision_summary(
+        revision,
+        &authors,
+        item.current_revision_id,
+        workflow.as_ref(),
+    );
     let path = format!("/item/{id}/revisions/{rev_id}/delete");
     // The buttons are markup in the pipeline form: its action is outside
     // `/admin`, so the form renders with the site's form templates, whose

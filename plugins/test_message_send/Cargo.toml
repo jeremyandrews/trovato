@@ -1,0 +1,17 @@
+[package]
+name = "test_message_send"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "B318 test fixture: a plugin that queues a text message through the message host interface"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }

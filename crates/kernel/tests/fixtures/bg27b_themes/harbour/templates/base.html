@@ -1,5 +1,9 @@
 <!DOCTYPE html>
-<html lang="{{ active_language | default(value='en') }}" dir="{{ text_direction | default(value='ltr') }}">
+{#- A theme that replaces base.html links the blog's own sheet and, with a
+    palette, carries the colour scheme as the kernel's base.html does
+    (docs/design/themes.md, "Light and dark (part (d))"). -#}
+{% set site = site_stylesheets() -%}
+<html lang="{{ active_language | default(value='en') }}" dir="{{ text_direction | default(value='ltr') }}"{% if site.scheme %} data-scheme-default="{{ site.scheme }}"{% endif %}>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -55,6 +59,9 @@
     <link rel="stylesheet" href="/static/css/theme.css">
     {# The Lakeside theme's own stylesheet, served from its static/ directory. #}
     <link rel="stylesheet" href="/static/themes/harbour/css/harbour.css">
+    {# SAFE: the blog's own sheet, `/_theme/` and a 64 character hex hash built by the kernel; raw so the `/` stay `/`. #}
+    {% if site.blog %}<link rel="stylesheet" href="{{ site.blog | safe }}">{% endif %}
+    {% if site.scheme %}<script src="/static/js/scheme.js?v={{ asset_version() }}"></script>{% endif %}
     {# The stylesheets the page builder components on this page declared: the
        standard set's, then each plugin component's, each once. #}
     {% if page_stylesheets is defined %}{% for href in page_stylesheets %}
@@ -91,6 +98,14 @@
 
     <footer class="footer">
         {% block footer %}{% endblock %}
+        {% if site.scheme %}
+        <fieldset class="scheme-choice" hidden>
+            <legend>{{ t(s="Colour scheme") }}</legend>
+            <label><input type="radio" name="trovato-scheme" value="light"> {{ t(s="Light") }}</label>
+            <label><input type="radio" name="trovato-scheme" value="dark"> {{ t(s="Dark") }}</label>
+            <label><input type="radio" name="trovato-scheme" value="device"> {{ t(s="Device") }}</label>
+        </fieldset>
+        {% endif %}
     </footer>
 
     {% endblock %}

@@ -297,6 +297,11 @@ pub struct RequestServices {
     /// production dispatch paths attach the one built from `Config` via
     /// [`RequestServices::with_http_allow`].
     pub(crate) http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
+    /// The operator allowlist (`PLUGIN_MAIL_ADDRESS_ALLOW`) naming the plugins
+    /// that may call `mail.send-to-address`. Defaults to empty (no plugin may);
+    /// production dispatch paths attach the one built from `Config` via
+    /// [`RequestServices::with_mail_address_allow`].
+    pub(crate) mail_address_allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
     /// Plugin runtime handle, enabling plugin-to-plugin invocation (FR-4a) from
     /// host functions. `None` in serviceless/test contexts; populated via
     /// [`RequestServices::with_plugin_runtime`] on production dispatch paths. When
@@ -322,6 +327,14 @@ pub struct RequestServices {
     /// reports it rather than pretending to send.
     pub email: Option<Arc<crate::services::email::EmailService>>,
 
+    /// Text message queue, for the `message` host interface (B318).
+    ///
+    /// The same `MessageService` the kernel's own sends use, so a plugin meets the
+    /// same provider check and the same daily and per recipient caps. `None` in
+    /// serviceless and test contexts, where the host function reports
+    /// `ERR_NO_SERVICES` rather than pretending to queue.
+    pub message: Option<Arc<crate::services::message::MessageService>>,
+
     /// The item service, for the access decision the `item-api` host functions
     /// make — and for nothing else.
     ///
@@ -346,6 +359,11 @@ pub struct RequestServices {
     /// `Weak` and late-bound for the reason [`Self::item_service`] is: the
     /// gather service holds the item service, which holds a `RequestServices`.
     pub(crate) gather_service: Arc<std::sync::OnceLock<std::sync::Weak<GatherService>>>,
+
+    /// The search service, for the `search-items` host call (B257): weak and
+    /// late-bound like [`Self::item_service`].
+    pub(crate) search_service:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::search::SearchService>>>,
 
     /// The group service, for the `group-api` host interface (B298c). `Weak` and
     /// late-bound for the reason [`Self::item_service`] is.
@@ -397,12 +415,15 @@ impl RequestServices {
             ai_budgets,
             http,
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
+            message: None,
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            search_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
             doc_convert_service: Arc::new(std::sync::OnceLock::new()),
@@ -425,12 +446,15 @@ impl RequestServices {
             ai_budgets,
             http,
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
+            message: None,
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            search_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
             doc_convert_service: Arc::new(std::sync::OnceLock::new()),
@@ -473,6 +497,13 @@ impl RequestServices {
         self
     }
 
+    /// Attach the site's message service, enabling the `message` host interface.
+    #[must_use]
+    pub fn with_message(mut self, message: Arc<crate::services::message::MessageService>) -> Self {
+        self.message = Some(message);
+        self
+    }
+
     /// Attach the site's rate limiter, arming the per-plugin `mail` bucket.
     ///
     /// Builder-style, applied on the `AppState` template and on every background
@@ -495,6 +526,16 @@ impl RequestServices {
     /// Same contract as [`Self::set_item_service`]: once, first wins, weak.
     pub fn set_gather_service(&self, gather: &Arc<GatherService>) {
         let _ = self.gather_service.set(Arc::downgrade(gather));
+    }
+
+    /// Late-bind the search service the `search-items` host call runs with.
+    pub fn set_search_service(&self, search: &Arc<crate::search::SearchService>) {
+        let _ = self.search_service.set(Arc::downgrade(search));
+    }
+
+    /// The search service, `None` in a context that never wired one.
+    pub fn search_service(&self) -> Option<Arc<crate::search::SearchService>> {
+        self.search_service.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// Late-bind the group service the `group-api` host interface runs with.
@@ -569,6 +610,18 @@ impl RequestServices {
         self
     }
 
+    /// Attach the site's `PLUGIN_MAIL_ADDRESS_ALLOW` list. Builder-style,
+    /// applied everywhere [`Self::with_http_allow`] is. Without it no plugin
+    /// may call `mail.send-to-address`.
+    #[must_use]
+    pub(crate) fn with_mail_address_allow(
+        mut self,
+        allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
+    ) -> Self {
+        self.mail_address_allow = allow;
+        self
+    }
+
     /// Attach the registry of operator-held signing keys, enabling
     /// `crypto-api`'s `sign-jwt-es256` (B273).
     ///
@@ -603,12 +656,14 @@ impl std::fmt::Debug for RequestServices {
             )
             .field("http", &"reqwest::Client")
             .field("http_allow", &"PluginHttpAllowRuntime")
+            .field("mail_address_allow", &self.mail_address_allow)
             .field(
                 "plugin_runtime",
                 &self.plugin_runtime.as_ref().map(|_| "PluginRuntime"),
             )
             .field("field_access_cache", &"Cache<(Option<Uuid>, String), bool>")
             .field("email", &self.email.as_ref().map(|_| "EmailService"))
+            .field("message", &self.message.as_ref().map(|_| "MessageService"))
             .field(
                 "crypto_keys",
                 &self.crypto_keys.as_ref().map(|_| "CryptoKeyRegistry"),

@@ -307,7 +307,7 @@ async fn gather_titles(
     cookies: &str,
     stage: Option<Uuid>,
 ) -> Vec<(String, String)> {
-    let mut path = format!("/api/query/{query_id}/execute");
+    let mut path = format!("/api/v1/query/{query_id}/execute");
     if let Some(stage) = stage {
         path.push_str(&format!("?stage={stage}"));
     }
@@ -564,7 +564,7 @@ fn search_never_finds_a_pending_revision() {
             .unwrap();
         switch(app, &cookies, Some(s)).await;
         for who in ["", cookies.as_str()] {
-            let (status, body) = get(app, &format!("/api/search?q={word}"), who).await;
+            let (status, body) = get(app, &format!("/api/v1/search?q={word}"), who).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert!(!body.contains(&item.id.to_string()), "{body}");
         }

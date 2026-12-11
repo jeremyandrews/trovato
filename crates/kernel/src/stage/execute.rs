@@ -667,6 +667,8 @@ async fn execute_batch(
             .await
             .context("failed to move staged items to the target stage")?;
             debug!(rows = %moved.rows_affected(), "moved items");
+            // Their unique claims, made in the stage, are the target's now.
+            crate::content::item_write::move_claims(tx, &ids, source, target).await?;
             counts.items_published += ids.len() as i64;
         }
         PublishStep::PublishRevision { .. } => {
@@ -761,6 +763,13 @@ async fn execute_batch(
 /// where it was made. There is no other path that makes an existing revision
 /// current (a moderation draft is published by a new revision), so this is
 /// the one.
+///
+/// Each item's row side effects follow
+/// ([`crate::content::item_write::apply_row_effects`], with the row as it
+/// was, read first): the stage's unique claims become Live's, and a value
+/// the published revision dropped is released unless another stage's
+/// revision of the item still holds it. A publish never fails on uniqueness:
+/// the stage claimed its values when it saved them.
 async fn publish_revisions(
     tx: &mut Transaction<'_, Postgres>,
     source: Uuid,
@@ -775,6 +784,18 @@ async fn publish_revisions(
             _ => None,
         })
         .unzip();
+    // The rows as they are, for the side effects of what they become. Already
+    // locked `FOR SHARE` by the snapshot; the update below takes them.
+    let before: HashMap<Uuid, serde_json::Value> = sqlx::query_as::<_, (Uuid, serde_json::Value)>(
+        "SELECT id, fields FROM item WHERE id = ANY($1) AND stage_id = $2",
+    )
+    .bind(&items)
+    .bind(target)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to read the items the revisions replace")?
+    .into_iter()
+    .collect();
     let rows = sqlx::query(
         "UPDATE item i SET current_revision_id = r.id, title = r.title, status = r.status, \
          fields = r.fields, changed = $1 \
@@ -831,6 +852,30 @@ async fn publish_revisions(
         .execute(&mut **tx)
         .await
         .context("failed to drop the published pending revisions")?;
+    // After the pointers go: what the stage alone held, and Live no longer
+    // does, is released.
+    for row in &rows {
+        let id: Uuid = row.get("id");
+        let item_type: String = row.get("type");
+        let fields: serde_json::Value = row.get("fields");
+        crate::content::item_write::apply_row_effects(
+            tx,
+            before
+                .get(&id)
+                .map(|old| crate::content::item_write::ItemRow {
+                    id,
+                    item_type: &item_type,
+                    fields: old,
+                }),
+            Some(crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &fields,
+            }),
+            crate::content::item_write::WriteStage::Row,
+        )
+        .await?;
+    }
     debug!(rows = %rows.len(), "published pending revisions");
     Ok(())
 }

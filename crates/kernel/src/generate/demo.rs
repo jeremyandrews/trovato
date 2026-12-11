@@ -1,0 +1,530 @@
+//! `trovato generate --demo themes`: the five demo blogs every theme's
+//! screenshots and accessibility checks read (`docs/design/themes.md`, "Demo
+//! content (part (f))").
+//!
+//! The words are `assets/demo/themes.toml`; the photos sit beside it, with
+//! where each came from in `SOURCES.md`. Every account, file, post and comment
+//! id, and each blog's tenant id, is derived from its name in that file and
+//! every date is written there, so the same file always writes the same rows.
+//! The blogs are made by `create_blog_with_id`, the path `trovato blog create`
+//! takes, with those ids.
+//!
+//! The posts are `demo_post` items, a network type only this command creates:
+//! the blog type's body and tags, plus the fields themes read when a type has
+//! them (`field_image`, `field_place`, `field_conditions`, `field_position`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use trovato_sdk::types::{FieldDefinition, FieldType};
+use uuid::Uuid;
+
+use crate::display::lens::{self, LabelPosition, LensField};
+use crate::file::service::{FileStatus, MetadataChoice, StoreFile};
+use crate::state::AppState;
+
+/// The demos `--demo` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Demo {
+    /// Five blogs for the themes: a sailing log, a family journal, kernel
+    /// news, photography and a magazine.
+    Themes,
+}
+
+/// The item type of every demo post.
+pub const ITEM_TYPE: &str = "demo_post";
+
+/// Every demo blog's host is `<machine name>.demo.test`.
+pub const BASE_DOMAIN: &str = "demo.test";
+
+/// A position: decimal latitude, a comma, decimal longitude, each in range.
+const POSITION_PATTERN: &str =
+    r"-?(90(\.0+)?|[1-8]?[0-9](\.[0-9]+)?), ?-?(180(\.0+)?|(1[0-7][0-9]|[1-9]?[0-9])(\.[0-9]+)?)";
+
+/// The demo's people, blogs and posts, as `themes.toml` writes them.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Content {
+    person: Vec<Person>,
+    /// Alt text by photo file name.
+    alt: BTreeMap<String, String>,
+    blog: Vec<Blog>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Person {
+    name: String,
+    display_name: String,
+    avatar: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Blog {
+    machine_name: String,
+    name: String,
+    /// The first owns the blog; the rest are its authors.
+    authors: Vec<String>,
+    #[serde(default)]
+    categories: Vec<String>,
+    post: Vec<Post>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Post {
+    title: String,
+    author: String,
+    /// `YYYY-MM-DD HH:MM`, UTC.
+    date: String,
+    #[serde(default = "english")]
+    language: String,
+    body: String,
+    image: Option<String>,
+    place: Option<String>,
+    conditions: Option<String>,
+    position: Option<String>,
+    category: Option<String>,
+    #[serde(default)]
+    sticky: bool,
+    #[serde(default)]
+    comment: Vec<Comment>,
+}
+
+/// A comment, in thread order: a reply follows the comment it answers, one
+/// level deeper.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Comment {
+    by: String,
+    #[serde(default)]
+    depth: i16,
+    subject: Option<String>,
+    text: String,
+}
+
+fn english() -> String {
+    "en".to_string()
+}
+
+/// The id of the demo row `key` names.
+fn id(key: &str) -> Uuid {
+    let digest = Sha256::digest(format!("demo:themes:{key}"));
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
+}
+
+/// The tenant id of the demo blog `machine_name`, the same on every run.
+pub fn tenant_id(machine_name: &str) -> Uuid {
+    id(&format!("tenant:{machine_name}"))
+}
+
+fn timestamp(date: &str) -> Result<i64> {
+    Ok(
+        chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M")
+            .with_context(|| format!("{date:?} is not YYYY-MM-DD HH:MM"))?
+            .and_utc()
+            .timestamp(),
+    )
+}
+
+/// The fields of `demo_post`.
+pub fn fields() -> Vec<FieldDefinition> {
+    let text = |name: &str, label: &str, max: usize, constraints: serde_json::Value| {
+        let mut field = FieldDefinition::new(
+            name,
+            FieldType::Text {
+                max_length: Some(max),
+            },
+        )
+        .label(label);
+        field.settings = serde_json::json!({ "constraints": constraints });
+        field
+    };
+    vec![
+        FieldDefinition::new("field_body", FieldType::TextLong)
+            .required()
+            .label("Body"),
+        FieldDefinition::new("field_image", FieldType::File).label("Image"),
+        text("field_place", "Place", 120, serde_json::json!({})),
+        text("field_conditions", "Conditions", 60, serde_json::json!({})),
+        text(
+            "field_position",
+            "Position",
+            40,
+            serde_json::json!({ "pattern": POSITION_PATTERN }),
+        ),
+        FieldDefinition::new("field_tags", FieldType::CategoryReference("tags".into()))
+            .cardinality(-1)
+            .label("Category"),
+    ]
+}
+
+/// Seed `demo` from the files in `assets` into `state`'s database. Every
+/// account's password is `password`; `demo_admin` administers the network.
+pub async fn seed(
+    state: &AppState,
+    demo: Demo,
+    assets: &Path,
+    password: &str,
+    network_host: Option<&str>,
+) -> Result<super::GenerateReport> {
+    let pool = state.db();
+    if password.chars().count() < 12 {
+        bail!("--admin-password must be at least 12 characters");
+    }
+    let wanted = serde_json::json!({ "demo": demo });
+    if super::already_generated(pool, &wanted).await? {
+        return Ok(super::GenerateReport {
+            already_present: true,
+            ..super::GenerateReport::default()
+        });
+    }
+    let path = assets.join("themes.toml");
+    let content: Content = toml::from_str(
+        &std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {} (run from a checkout)", path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", path.display()))?;
+    let definitions = fields();
+    let mut report = super::GenerateReport::default();
+    let started = std::time::Instant::now();
+
+    let hash = crate::models::user::hash_password(password)?;
+    let mut tx = pool.begin().await?;
+    let people = content
+        .person
+        .iter()
+        .map(|p| (p.name.as_str(), p.display_name.as_str(), false));
+    for (name, display_name, admin) in people.chain([("demo_admin", "Demo administrator", true)]) {
+        sqlx::query(
+            "INSERT INTO users (id, name, display_name, pass, mail, is_admin, status, created, \
+             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', $5, 1, to_timestamp(1672531200), NOW())",
+        )
+        .bind(id(&format!("user:{name}")))
+        .bind(name)
+        .bind(display_name)
+        .bind(&hash)
+        .bind(admin)
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("writing the account {name}"))?;
+    }
+    let created = crate::services::user::account_created_event(Uuid::nil(), None, "generate", true);
+    // The database was empty, so these are exactly the accounts written above.
+    crate::audit::record_for_each_account(
+        &mut tx,
+        &created,
+        "SELECT id FROM users WHERE NOT is_admin \
+         AND id <> '00000000-0000-0000-0000-000000000000' ORDER BY 1",
+    )
+    .await?;
+    crate::audit::record_for_each_account(
+        &mut tx,
+        &created.detail("admin", true),
+        "SELECT id FROM users WHERE is_admin",
+    )
+    .await?;
+    for (code, label) in [("it", "Italiano"), ("el", "Ελληνικά")] {
+        sqlx::query(
+            "INSERT INTO language (id, label, weight, is_default, direction) \
+             VALUES ($1, $2, 1, false, 'ltr') ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(code)
+        .bind(label)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    crate::models::ItemType::create(
+        pool,
+        crate::models::CreateItemType {
+            type_name: ITEM_TYPE.to_string(),
+            label: "Demo post".to_string(),
+            description: Some("A post of the theme demo blogs".to_string()),
+            has_title: Some(true),
+            title_label: None,
+            plugin: "core".to_string(),
+            settings: Some(serde_json::json!({ "fields": definitions })),
+        },
+    )
+    .await?;
+    save_lenses(pool, &definitions).await?;
+
+    let mut posts = 0u64;
+    for blog in &content.blog {
+        let owner = blog
+            .authors
+            .first()
+            .with_context(|| format!("{} names no author", blog.machine_name))?;
+        let owner = id(&format!("user:{owner}"));
+        let tenant = crate::services::tenant_service::create_blog_with_id(
+            pool,
+            Some(tenant_id(&blog.machine_name)),
+            &blog.name,
+            &blog.machine_name,
+            owner,
+            Some(BASE_DOMAIN),
+            network_host,
+            None,
+        )
+        .await
+        .with_context(|| format!("creating the blog {}", blog.machine_name))?
+        .tenant
+        .id;
+        for author in blog.authors.iter().skip(1) {
+            crate::services::blog_roles::add_member(pool, &blog.machine_name, author, &["author"])
+                .await?;
+        }
+        crate::models::SiteConfig::set_for_tenant(
+            pool,
+            "site_name",
+            serde_json::json!(blog.name),
+            tenant,
+        )
+        .await?;
+
+        let mut photos: HashMap<&str, Uuid> = HashMap::new();
+        let avatars = content
+            .person
+            .iter()
+            .filter(|p| blog.authors.contains(&p.name))
+            .filter_map(|p| p.avatar.as_deref().map(|a| (p, a)));
+        for (person, avatar) in avatars {
+            let file = store(state, &content, assets, blog, tenant, &person.name, avatar).await?;
+            sqlx::query("UPDATE users SET data = data || jsonb_build_object('avatar', $2::text) WHERE id = $1")
+                .bind(id(&format!("user:{}", person.name)))
+                .bind(file.to_string())
+                .execute(pool)
+                .await?;
+        }
+        let mut tags = HashMap::new();
+        for (n, label) in blog.categories.iter().enumerate() {
+            let tag = id(&format!("tag:{}:{label}", blog.machine_name));
+            sqlx::query(
+                "INSERT INTO category_tag (id, category_id, label, weight, created, changed, slug, \
+                 tenant_id) VALUES ($1, 'tags', $2, $3, 0, 0, $4, $5)",
+            )
+            .bind(tag)
+            .bind(label)
+            .bind(i32::try_from(n)?)
+            .bind(format!(
+                "{}-{}",
+                blog.machine_name,
+                label.to_lowercase().replace(' ', "-")
+            ))
+            .bind(tenant)
+            .execute(pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                 VALUES ($1, NULL, $2)",
+            )
+            .bind(tag)
+            .bind(tenant)
+            .execute(pool)
+            .await?;
+            tags.insert(label.as_str(), tag);
+        }
+
+        for post in &blog.post {
+            let key = format!("{}:{}", blog.machine_name, post.title);
+            let mut fields = serde_json::json!({
+                "field_body": { "value": post.body.trim(), "format": "filtered_html" },
+            });
+            if let Some(image) = &post.image {
+                let file = match photos.get(image.as_str()) {
+                    Some(file) => *file,
+                    None => {
+                        let file =
+                            store(state, &content, assets, blog, tenant, &post.author, image)
+                                .await?;
+                        photos.insert(image, file);
+                        file
+                    }
+                };
+                fields["field_image"] = serde_json::json!(file.to_string());
+            }
+            for (name, value) in [
+                ("field_place", &post.place),
+                ("field_conditions", &post.conditions),
+                ("field_position", &post.position),
+            ] {
+                if let Some(value) = value {
+                    fields[name] = serde_json::json!(value);
+                }
+            }
+            if let Some(category) = &post.category {
+                let tag = tags
+                    .get(category.as_str())
+                    .with_context(|| format!("{key}: no category {category:?}"))?;
+                fields["field_tags"] = serde_json::json!([tag.to_string()]);
+            }
+            let refused: Vec<String> = definitions
+                .iter()
+                .flat_map(|d| crate::content::constraints::check(d, None, &fields))
+                .map(|e| e.message)
+                .collect();
+            if !refused.is_empty() {
+                bail!("{key}: {}", refused.join("; "));
+            }
+            let item = id(&format!("item:{key}"));
+            let created = timestamp(&post.date)?;
+            let author = id(&format!("user:{}", post.author));
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                "WITH rev AS ( \
+                   INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
+                                              created, log, tenant_id) \
+                   VALUES ($2, $1, $3, $4, 1, $5, $6, 'demo', $8) \
+                 ) \
+                 INSERT INTO item (id, current_revision_id, type, title, author_id, status, \
+                                   created, changed, promote, sticky, fields, comment_count, \
+                                   language, item_group_id, tenant_id) \
+                 VALUES ($1, $2, $9, $4, $3, 1, $6, $6, 1, $7, $5, 0, $10, $1, $8)",
+            )
+            .bind(item)
+            .bind(id(&format!("revision:{key}")))
+            .bind(author)
+            .bind(&post.title)
+            .bind(&fields)
+            .bind(created)
+            .bind(i16::from(post.sticky))
+            .bind(tenant)
+            .bind(ITEM_TYPE)
+            .bind(&post.language)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("writing {key}"))?;
+            crate::content::file_refs::sync_item_file_references_for(
+                &mut tx, item, ITEM_TYPE, &fields,
+            )
+            .await?;
+            // The row's side effects, as every item write runs them.
+            crate::content::item_write::apply_row_effects(
+                &mut tx,
+                None,
+                Some(crate::content::item_write::ItemRow {
+                    id: item,
+                    item_type: ITEM_TYPE,
+                    fields: &fields,
+                }),
+                crate::content::item_write::WriteStage::Row,
+            )
+            .await
+            .with_context(|| format!("claiming the unique values of {key}"))?;
+            let mut parents: Vec<Uuid> = Vec::new();
+            for (n, comment) in post.comment.iter().enumerate() {
+                let depth = usize::try_from(comment.depth)?;
+                if depth > parents.len() {
+                    bail!("{key}: comment {n} is deeper than the one before it allows");
+                }
+                parents.truncate(depth);
+                let comment_id = id(&format!("comment:{key}:{n}"));
+                // Each a quarter of an hour after the one before, from an
+                // hour after the post.
+                let at = created + 3600 + 900 * i64::try_from(n)?;
+                sqlx::query(
+                    "INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, \
+                     body_format, status, created, changed, depth, tenant_id) \
+                     VALUES ($1, $2, $3, $4, $5, $6, 'filtered_html', 1, $7, $7, $8, $9)",
+                )
+                .bind(comment_id)
+                .bind(item)
+                .bind(parents.last())
+                .bind(id(&format!("user:{}", comment.by)))
+                .bind(&comment.subject)
+                .bind(format!("<p>{}</p>", comment.text.trim()))
+                .bind(at)
+                .bind(comment.depth)
+                .bind(tenant)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("writing comment {n} of {key}"))?;
+                parents.push(comment_id);
+            }
+            tx.commit().await?;
+            posts += 1;
+        }
+    }
+    for (key, value) in [
+        ("installed", serde_json::json!(true)),
+        (super::MARKER, wanted),
+    ] {
+        crate::models::SiteConfig::set(pool, key, value).await?;
+    }
+    report.phases.push(super::PhaseReport {
+        name: "demo blogs",
+        rows: posts,
+        seconds: started.elapsed().as_secs_f64(),
+    });
+    Ok(report)
+}
+
+/// Store the photo `file` on `blog` as `owner`'s, with its alt text.
+async fn store(
+    state: &AppState,
+    content: &Content,
+    assets: &Path,
+    blog: &Blog,
+    tenant: Uuid,
+    owner: &str,
+    file: &str,
+) -> Result<Uuid> {
+    let data = std::fs::read(assets.join(file))
+        .with_context(|| format!("reading {}", assets.join(file).display()))?;
+    let alt = content
+        .alt
+        .get(file)
+        .with_context(|| format!("{file} has no alt text in themes.toml"))?;
+    let stored = state
+        .files()
+        .store_within_ceiling(StoreFile {
+            id: id(&format!("file:{}:{file}", blog.machine_name)),
+            owner_id: id(&format!("user:{owner}")),
+            filename: file,
+            mime_type: "image/jpeg",
+            data: &data,
+            status: FileStatus::Permanent,
+            alt_text: Some(alt),
+            tenant_id: Some(tenant),
+            metadata: MetadataChoice::SiteDefault,
+        })
+        .await
+        .with_context(|| format!("storing {file}"))?;
+    Ok(stored.id)
+}
+
+/// Draw the image on the post page and in the front page teaser: the
+/// generated lenses draw a File field as a link.
+async fn save_lenses(pool: &sqlx::PgPool, definitions: &[FieldDefinition]) -> Result<()> {
+    let image = || {
+        let mut entry = LensField::new(
+            "field_image",
+            Some("image"),
+            serde_json::Map::new(),
+            LabelPosition::Hidden,
+        );
+        entry.values.first = Some(1);
+        entry
+    };
+    for name in [lens::FULL, lens::SUMMARY] {
+        let mut config = lens::ResolvedLens::generated(name, definitions).config;
+        config.fields.retain(|f| f.field != "field_image");
+        let at = usize::from(name == lens::SUMMARY);
+        config.fields.insert(at, image());
+        if let Err(errors) =
+            crate::display::store::save(pool, ITEM_TYPE, name, &config, definitions).await?
+        {
+            bail!("the {name} lens of {ITEM_TYPE}: {errors:?}");
+        }
+    }
+    Ok(())
+}

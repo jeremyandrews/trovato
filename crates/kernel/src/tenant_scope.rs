@@ -83,6 +83,32 @@ pub async fn for_job<F: Future>(tenant: Option<Uuid>, future: F) -> F::Output {
     }
 }
 
+/// The scope a command run with `--blog <machine_name>` runs in: the blog's,
+/// as a request on its own host, or the network host's when the name is the
+/// network's own site. A name no blog has is an error naming it.
+pub async fn of_blog(pool: &sqlx::PgPool, machine_name: &str) -> anyhow::Result<Scope> {
+    let tenant = crate::models::tenant::Tenant::find_by_machine_name(pool, machine_name)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{machine_name}'"))?;
+    Ok(Scope {
+        tenant: tenant.id,
+        network_host: tenant.id == DEFAULT_TENANT_ID,
+    })
+}
+
+/// Run `f` as the network host sees things, when inside a blog's scope;
+/// as it is outside one.
+pub fn as_network<R>(f: impl FnOnce() -> R) -> R {
+    if current().is_none() {
+        return f();
+    }
+    let network = Scope {
+        tenant: DEFAULT_TENANT_ID,
+        network_host: true,
+    };
+    SCOPE.sync_scope(network, f)
+}
+
 /// Whether a row stored for `row_tenant` is visible in the current scope.
 pub fn admits(row_tenant: Uuid) -> bool {
     tenant().is_none_or(|tenant| tenant == row_tenant)
@@ -157,7 +183,9 @@ pub const PER_BLOG_TABLES: &[&str] = &[
 /// group tables (hosted tenancy part 7): a group type (`NULL` for the
 /// network's) and a relationship name their blog, and the counts and
 /// individual roles hang off a blog's group; a plugin reaches groups through
-/// the `group-api` host interface, which answers per blog.
+/// the `group-api` host interface, which answers per blog. The unique field
+/// claims (`item_unique`, BG11p4) are keyed by their blog and written only by
+/// the kernel's item writes.
 pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "plugin_queue",
     "config_revision",
@@ -171,6 +199,27 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "group_relationship",
     "group_stats",
     "group_membership_role",
+    "blog_item_type",
+    "blog_text_format",
+    "item_unique",
+];
+
+/// Plugin owned tables that hold one blog's content and name it in
+/// `tenant_id` (hosted tenancy part 10): each row is about an item and takes
+/// the item's blog, stored by a trigger whatever writes it, so the owning
+/// plugin's own SQL stores each row on the right blog without naming one.
+/// The plugins read and write them by item id, an item the request already
+/// reached on its blog, so unlike [`PER_BLOG_TABLES`] they stay open to
+/// their plugin on a blog host: refusing them would stop a book's outline
+/// or a document's conversion status from saving there. Filtering plugin
+/// SQL over them by blog waits for the host to scope plugin storage itself.
+/// (`redirect`, the other plugin table that holds blog content, is in
+/// [`PER_BLOG_TABLES`] since part 3.)
+pub const PLUGIN_BLOG_TABLES: &[&str] = &[
+    "book_page",
+    "item_translation",
+    "editing_lock",
+    "doc_ingest_status",
 ];
 
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a

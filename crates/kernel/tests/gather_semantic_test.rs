@@ -216,6 +216,8 @@ fn item_create_and_update_run_index_best_effort() {
                     promote: Some(0),
                     sticky: Some(0),
                     fields: Some(serde_json::json!({
+                        "field_start_date": "2026-05-01",
+                        "field_end_date": "2026-05-02",
                         "field_description": { "value": "A conference about vectors." }
                     })),
                     stage_id: Some(LIVE_STAGE_ID),
@@ -241,6 +243,8 @@ fn item_create_and_update_run_index_best_effort() {
                     promote: Some(0),
                     sticky: Some(0),
                     fields: Some(serde_json::json!({
+                        "field_start_date": "2026-05-01",
+                        "field_end_date": "2026-05-02",
                         "field_description": { "value": "Updated description." }
                     })),
                     log: Some("PF-4 test update".to_string()),
@@ -387,7 +391,7 @@ fn semantic_relevance_order_default_and_sort_override() {
                         status: Some(1),
                         promote: Some(0),
                         sticky: Some(0),
-                        fields: Some(serde_json::json!({})),
+                        fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
                         stage_id: Some(LIVE_STAGE_ID),
                         language: Some("en".to_string()),
                         log: None,

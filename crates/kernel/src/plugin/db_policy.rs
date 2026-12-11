@@ -179,11 +179,20 @@ const PROTECTED_TABLES: &[&str] = &[
     // Queued imports (B458): a row here is an import the server runs as the
     // operator, with the migration power of choosing ids and dates.
     "import_job",
+    // Queued text messages (B318): a row is a billable send the caps never
+    // counted, and holds other plugins' recipients and bodies. A plugin
+    // reaches the queue through the `message` host interface.
+    "message_outbox",
     "oauth_client",
     "password_reset_tokens",
     "plugin_migration",
     "plugin_permission",
     "plugin_status",
+    // Which plugins each blog runs, and how each is offered to blogs (hosted
+    // tenancy part 10): the operator's and the blog owner's to change, never
+    // a plugin's.
+    "plugin_blog_policy",
+    "plugin_tenant",
     "recovery_codes",
     "recovery_email_challenges",
     "role_permissions",
@@ -200,10 +209,28 @@ const PROTECTED_TABLES: &[&str] = &[
     // Who holds which role on which blog (hosted tenancy part 8): a write
     // here is a grant.
     "user_tenant_role",
+    "user_recovery_codes",
+    "user_totp",
     "users",
     "webauthn_credentials",
     "webhook",
 ];
+
+/// Protected tables that one named plugin owns and may reach through the
+/// structured `db` calls (never raw SQL): `(plugin, table)`.
+///
+/// The floor keeps every other plugin away from a table that holds secrets.
+/// The webhooks plugin must read its own endpoint rows to sign a delivery, so
+/// it alone is let through to `webhook`.
+const OWNER_EXEMPT: &[(&str, &str)] = &[("trovato_webhooks", "webhook")];
+
+/// Is `table` one that `plugin` owns despite the floor?
+fn owner_exempt(plugin: &str, table: &str) -> bool {
+    let bare = bare_table_name(table);
+    OWNER_EXEMPT
+        .iter()
+        .any(|(p, t)| *p == plugin && bare.eq_ignore_ascii_case(t))
+}
 
 /// Is this table off limits to every plugin?
 ///
@@ -289,7 +316,7 @@ impl DbPolicy {
         // table it owns or testing the fence, and both are worth a line in the
         // log at load time rather than a denial per call.
         tables.retain(|table| {
-            if is_protected_table(table) {
+            if is_protected_table(table) && !owner_exempt(&info.name, table) {
                 warn!(
                     plugin = %info.name,
                     table = %table,
@@ -312,7 +339,7 @@ impl DbPolicy {
         // The floor comes first and does not consult the allowlist: the
         // allowlist is built from what the plugin declared, so asking it about
         // a protected table would be asking the plugin.
-        if is_protected_table(table) {
+        if is_protected_table(table) && !owner_exempt(&self.plugin, table) {
             return Err(format!(
                 "{TABLE_PROTECTED}: {table} (plugin {})",
                 self.plugin
@@ -443,6 +470,7 @@ mod tests {
                 item_background: false,
                 user_directory: false,
                 mail_users: false,
+                mail_addresses: false,
                 http_max_transfer: None,
                 public_functions: vec![],
             }),
@@ -485,6 +513,16 @@ mod tests {
                 "{table} must be refused even when declared"
             );
         }
+    }
+
+    /// Only the webhooks plugin reaches its own `webhook` table; any other
+    /// plugin is refused it even when it declares it.
+    #[test]
+    fn the_webhooks_plugin_alone_reaches_the_webhook_table() {
+        let owner = DbPolicy::from_parts("trovato_webhooks", ["webhook".to_string()], false);
+        assert!(owner.check_table("webhook").is_ok());
+        let other = DbPolicy::from_parts("greedy", ["webhook".to_string()], false);
+        assert!(other.check_table("webhook").is_err());
     }
 
     /// Quoting, case and a schema qualifier are spellings of one table, so the
@@ -581,6 +619,7 @@ mod tests {
                 item_background: false,
                 user_directory: false,
                 mail_users: false,
+                mail_addresses: false,
                 http_max_transfer: None,
                 public_functions: vec![],
             }),

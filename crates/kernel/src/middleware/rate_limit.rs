@@ -177,6 +177,16 @@ pub struct RateLimitConfig {
     /// person's inbox while staying inside its total.
     pub mail_recipient: (u32, Duration),
 
+    /// Mail a plugin sends to addresses it supplies through
+    /// `mail.send-to-address`, per plugin. Checked inside the host function on
+    /// every path.
+    pub mail_addresses: (u32, Duration),
+
+    /// Mail one plugin sends to one address, keyed by plugin and a hash of the
+    /// address, so a plugin in a loop cannot fill one stranger's inbox while
+    /// staying inside its total.
+    pub mail_address: (u32, Duration),
+
     /// Bounce and complaint reports from the mail provider, per client IP
     /// (`POST /mail/webhook/...`). A provider posts one request per event, so a
     /// burst of bounces would pass the `forms` bucket in seconds.
@@ -241,7 +251,7 @@ pub fn role_config_key(bucket: &str, role: &str) -> String {
 /// The one list: [`RateLimitConfig::bucket`] and its private `bucket_mut` twin
 /// resolve each of these to a field, and `every_bucket_resolves_to_a_field` fails
 /// if a name here has no field behind it.
-pub const BUCKETS: [&str; 24] = [
+pub const BUCKETS: [&str; 26] = [
     "login",
     "forms",
     "api",
@@ -265,6 +275,8 @@ pub const BUCKETS: [&str; 24] = [
     "reset_mail",
     "mail_users",
     "mail_recipient",
+    "mail_addresses",
+    "mail_address",
     "mail_webhook",
 ];
 
@@ -313,6 +325,8 @@ impl Default for RateLimitConfig {
             reset_mail: (3, Duration::from_secs(3600)),   // 3 per hour, per address
             mail_users: (1000, Duration::from_secs(3600)), // 1000 per hour, per plugin
             mail_recipient: (10, Duration::from_secs(3600)), // 10 per hour, per plugin and member
+            mail_addresses: (200, Duration::from_secs(3600)), // 200 per hour, per plugin
+            mail_address: (5, Duration::from_secs(3600)), // 5 per hour, per plugin and address
             mail_webhook: (600, Duration::from_secs(60)), // 600 per minute
             by_role: BTreeMap::new(),
         }
@@ -346,6 +360,8 @@ impl RateLimitConfig {
             "reset_mail" => self.reset_mail,
             "mail_users" => self.mail_users,
             "mail_recipient" => self.mail_recipient,
+            "mail_addresses" => self.mail_addresses,
+            "mail_address" => self.mail_address,
             "mail_webhook" => self.mail_webhook,
             _ => return None,
         })
@@ -377,6 +393,8 @@ impl RateLimitConfig {
             "reset_mail" => &mut self.reset_mail,
             "mail_users" => &mut self.mail_users,
             "mail_recipient" => &mut self.mail_recipient,
+            "mail_addresses" => &mut self.mail_addresses,
+            "mail_address" => &mut self.mail_address,
             "mail_webhook" => &mut self.mail_webhook,
             _ => return None,
         })
@@ -602,6 +620,23 @@ impl RateLimiter {
     pub async fn check(&self, category: &str, identifier: &str) -> Result<(), u64> {
         let (limit, _) = self.get_limit(category);
         self.check_at(category, identifier, limit).await
+    }
+
+    /// Like [`RateLimiter::check`], but a counter that cannot be read refuses
+    /// instead of allowing: for a bucket that is the only bound on something
+    /// that cannot be undone (mail to an address a plugin supplies).
+    pub async fn check_closed(&self, category: &str, identifier: &str) -> Result<(), u64> {
+        let (limit, window) = self.get_limit(category);
+        let key = format!("rate:{category}:{identifier}");
+        let window_secs = window.as_secs();
+        match self.increment(&key, window_secs).await {
+            Ok(count) if count <= limit as i64 => Ok(()),
+            Ok(_) => Err(window_secs),
+            Err(e) => {
+                warn!(error = %e, "rate limit check failed, refusing request");
+                Err(window_secs)
+            }
+        }
     }
 
     /// Check a request against the count [`RateLimitConfig::count_for`] gives
@@ -836,10 +871,11 @@ fn is_upload(path: &str) -> bool {
     path.starts_with("/file/upload") || path.trim_end_matches('/') == "/api/v1/block-editor/upload"
 }
 
-/// The `/api/v1` path a deprecated unversioned `/api/...` alias stands for,
+/// The `/api/v1` path an unversioned `/api/...` path (an alias removed in B419d, still
+/// bucketed with its route so a probe of an old path costs what the new one does) stands for,
 /// or `None` for any other path (a `/api/v1` path included).
 fn versioned_api_path(path: &str) -> Option<String> {
-    let rest = path.strip_prefix(crate::routes::api::LEGACY_PREFIX)?;
+    let rest = path.strip_prefix("/api")?;
     if !rest.starts_with('/') || rest == "/v1" || rest.starts_with("/v1/") {
         return None;
     }
@@ -976,7 +1012,9 @@ pub async fn check_rate_limit(
 
     match checked {
         Ok(()) => next.run(request).await,
-        Err(retry_after) => rate_limit_response(retry_after),
+        Err(retry_after) => {
+            crate::routes::api_search::rate_limited_response(request, retry_after).await
+        }
     }
 }
 
@@ -1041,7 +1079,7 @@ pub async fn check_authenticated_rate_limit(
             .check_as(category, &user_key, RateLimitCaller::User(&roles))
             .await
         {
-            return rate_limit_response(retry_after);
+            return crate::routes::api_search::rate_limited_response(request, retry_after).await;
         }
     }
 

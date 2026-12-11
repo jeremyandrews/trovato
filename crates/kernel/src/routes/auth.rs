@@ -954,6 +954,7 @@ async fn render_register_form(
             Err(refusal) => return refusal,
         }
     }
+    super::helpers::add_site_mail_notice(state, &mut context);
     super::helpers::inject_site_context_for(
         state,
         session,
@@ -1241,7 +1242,7 @@ async fn do_register(
     // Registration is an anonymous action — no authenticated user context.
     let user_ctx = crate::tap::UserContext::anonymous();
 
-    let email = state.email();
+    let email = state.account_mail();
     let mail_settings = if let Some(email_service) = email {
         let site_name = SiteConfig::site_name(state.db()).await.unwrap_or_default();
         let notify_admin = SiteConfig::get(state.db(), "notify_admin_on_register")
@@ -1353,7 +1354,7 @@ async fn do_register(
     tx.commit().await?;
     if let Some(email_service) = email {
         email_service.wake();
-    } else {
+    } else if state.email().is_none() {
         tracing::warn!(user_id=%user.id,"SMTP not configured; verification email not sent");
     }
     let committed_user = approval.as_ref().map_or(&user, |update| &update.user);
@@ -1732,6 +1733,7 @@ struct ProfileFormRequest {
     mail: String,
     display_name: String,
     timezone: String,
+    data_retention_days: String,
     current_password: String,
 }
 
@@ -1744,6 +1746,7 @@ impl ProfileFormRequest {
             mail: get("mail"),
             display_name: get("display_name"),
             timezone: get("timezone"),
+            data_retention_days: get("data_retention_days"),
             current_password: get("current_password"),
         }
     }
@@ -1807,6 +1810,21 @@ fn build_profile_form(values: &serde_json::Value, mail_required: bool) -> crate:
                 .title("Timezone")
                 .placeholder("e.g., America/New_York")
                 .default_value(text("timezone"))
+                .weight(3),
+        )
+        .element(
+            "data_retention_days",
+            FormElement::input("number")
+                .title("Delete what I post after (days)")
+                .description(
+                    "Optional. New items you create are deleted this many days after you \
+                     create them. Leave empty to keep them. Changing it does not change \
+                     items you have already posted.",
+                )
+                .attribute("min", "1")
+                .attribute("max", crate::content::MAX_RETENTION_DAYS.to_string())
+                .attribute("step", "1")
+                .default_value(text("data_retention_days"))
                 .weight(3),
         )
         .element(
@@ -1892,6 +1910,7 @@ pub(crate) async fn render_profile(
         "mail": user.mail,
         "display_name": user.display_name,
         "timezone": user.timezone,
+        "data_retention_days": user.data_retention_days.map(|d| d.to_string()),
     });
     let user_ctx = super::helpers::user_context_for(state, user).await;
     let render =
@@ -2026,7 +2045,12 @@ async fn profile_update(
         "mail": mail,
         "display_name": display_name,
         "timezone": timezone,
+        "data_retention_days": form.data_retention_days.trim(),
     });
+    let retention = super::item_form::parse_retention_days(&form.data_retention_days);
+    if let Err(msg) = &retention {
+        errors.push(msg.clone());
+    }
 
     if let Err(msg) = validate_username(name) {
         errors.push(msg.to_string());
@@ -2131,6 +2155,10 @@ async fn profile_update(
         } else {
             None
         },
+        // Only the member's own default, not what they already posted.
+        data_retention_days: retention
+            .ok()
+            .filter(|days| *days != user.data_retention_days),
         ..Default::default()
     };
 
@@ -2185,7 +2213,7 @@ async fn profile_update(
 
                 // Queue the confirmation; the worker mints the token when it
                 // sends, so it is never stored in the clear (BG18).
-                if let Some(email_service) = state.email() {
+                if let Some(email_service) = state.account_mail() {
                     let site_name = SiteConfig::site_name(state.db()).await.unwrap_or_default();
                     let verify_url = format!(
                         "{}/user/verify-email/{}",
@@ -2217,7 +2245,10 @@ async fn profile_update(
                 }
             }
 
-            let success_msg = if email_changing {
+            let success_msg = if email_changing && state.visible_site_problems().is_some() {
+                "Profile updated, but the verification email could not be sent, so your email address is unchanged. \
+                 Please let the site's owner know."
+            } else if email_changing {
                 "Profile updated. A verification email has been sent to your new address. \
                  Your email will be updated after you confirm the change."
             } else {

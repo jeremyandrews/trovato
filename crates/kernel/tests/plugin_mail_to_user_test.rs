@@ -37,6 +37,11 @@ static CAPABLE: OnceLock<Fixture> = OnceLock::new();
 static WITHOUT_CAPABILITY: OnceLock<Fixture> = OnceLock::new();
 
 /// Serializes the tests that spend or reset the shared mail buckets.
+/// Held while a fixture app is built, which reads the plugin's status from the
+/// database: the last test, which leaves the plugin disabled, takes it too, so it
+/// cannot disable the plugin between a build's install and its load.
+static BUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 static BUCKET_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -59,6 +64,7 @@ fn build(extra_dir: Option<std::path::PathBuf>) -> Fixture {
     let handle = common::shared_runtime_handle();
     std::thread::spawn(move || {
         handle.block_on(async move {
+            let _building = BUILD_LOCK.lock().await;
             install_fixture().await;
             let sink = SmtpSink::start().await;
             let port = sink.port;
@@ -134,18 +140,9 @@ async fn mail_user(
 
 /// Call the fixture's mail route with `query` as built by the caller.
 async fn mail_user_query(app: &TestApp, query: &str) -> (serde_json::Value, String) {
-    let path = format!("/test-members/mail-user?{query}");
-    let response = app
-        .request(
-            Request::get(path)
-                .header("x-forwarded-for", common::test_ip_for(BUCKET))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let text = text_body(response).await;
-    let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let (status, json) = common::call_tool_as_member(app, "test_members_mail_user", query).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let text = json.to_string();
     deliver_queued(app).await;
     (json, text)
 }
@@ -692,6 +689,7 @@ fn deleting_the_user_deletes_their_rows() {
 fn zz_leaves_the_fixture_plugin_disabled() {
     common::run_test(async {
         let app = &capable().app;
+        let _building = BUILD_LOCK.lock().await;
         sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
             .bind(PLUGIN)
             .execute(&app.db)

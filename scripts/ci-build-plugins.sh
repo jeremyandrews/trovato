@@ -63,6 +63,7 @@ PLUGINS=(
   trovato_content_locking
   trovato_audit_log
   trovato_spam
+  trovato_webhooks
   trovato_series
   test_plugin_api
   test_assistant_scope
@@ -82,7 +83,10 @@ PLUGINS=(
   test_geo_caller
   test_geo_provider
   test_doc_convert
+  trovato_doc_ingest
   test_mail_slot_faulty
+  trovato_message_twilio
+  test_message_send
   trovato_categories
   trovato_comments
   trovato_config_translation

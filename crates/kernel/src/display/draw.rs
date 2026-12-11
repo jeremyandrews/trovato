@@ -82,6 +82,7 @@ const INLINE_LOOKS: &[&str] = &[
     "date_custom",
     "date_relative",
     "date_iso",
+    "datetime",
     "date_range",
     "contact_plain",
     "list_key",

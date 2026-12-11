@@ -43,6 +43,8 @@ async fn make_item(app: &common::TestApp, admin: &UserContext, title: &str, stat
                 promote: Some(0),
                 sticky: Some(0),
                 fields: Some(serde_json::json!({
+                    "field_start_date": "2026-05-01",
+                    "field_end_date": "2026-05-02",
                     "field_body": { "value": format!("{title} body detail") }
                 })),
                 stage_id: Some(LIVE_STAGE_ID),
@@ -193,6 +195,8 @@ fn search_snippet_escapes_html_in_source() {
                     promote: Some(0),
                     sticky: Some(0),
                     fields: Some(serde_json::json!({
+                        "field_start_date": "2026-05-01",
+                        "field_end_date": "2026-05-02",
                         "field_body": {
                             "value": format!(
                                 "{term} session <img src=x onerror=alert(1)> with further \
@@ -415,6 +419,8 @@ fn the_chat_rag_context_drops_items_the_viewer_may_not_see() {
                     promote: Some(0),
                     sticky: Some(0),
                     fields: Some(serde_json::json!({
+                        "field_start_date": "2026-05-01",
+                        "field_end_date": "2026-05-02",
                         "field_body": { "value": format!("{tag} draft body detail") }
                     })),
                     stage_id: Some(LIVE_STAGE_ID),

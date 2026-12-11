@@ -55,10 +55,14 @@
             row.className = 'form-item form-item--inline';
             row.style.cssText = 'display: flex; gap: 1rem; align-items: center; margin-bottom: 0.5rem;';
             row.innerHTML =
-                '<select name="op_' + idx + '" style="flex: 1;"><option value="">' + i18n.select_operation + '</option>' + optionsHtml + '</select>' +
-                '<input type="text" name="model_' + idx + '" value="" placeholder="' + i18n.model_id_placeholder + '" style="flex: 2;">' +
+                '<select name="op_' + idx + '"><option value="">' + i18n.select_operation + '</option>' + optionsHtml + '</select>' +
+                '<input type="text" name="model_' + idx + '" value="" placeholder="' + i18n.model_id_placeholder + '">' +
                 '<button type="button" class="button button--small button--danger js-remove-row" title="' + i18n.remove_title + '">&times;</button>';
             container.appendChild(row);
+            // CSSOM, not a style attribute in the markup (style-src blocks that):
+            // the same 1:2 flex shares the rows rendered by the template had.
+            row.querySelector('select').style.flex = '1';
+            row.querySelector('input[type="text"]').style.flex = '2';
         });
 
         container.addEventListener('click', function(e) {

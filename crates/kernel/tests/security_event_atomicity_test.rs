@@ -315,7 +315,7 @@ fn an_api_token_whose_event_fails_is_not_issued() {
         refuse_events_from(app, &agent).await;
         let response = app
             .request_with_cookies(
-                Request::post("/api/tokens")
+                Request::post("/api/v1/tokens")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::USER_AGENT, &agent)
                     .header("x-csrf-token", csrf)

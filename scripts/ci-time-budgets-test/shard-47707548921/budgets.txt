@@ -1,0 +1,68 @@
+# The time budgets of CI's Test shards, read by scripts/ci-time-budgets.sh.
+# docs/testing-ci.md, "Keeping tests short", says what each gate checks and
+# how to fix one that is red. One `<name> <value>` per line; `#` starts a
+# comment. Every number was measured on the `test-timings-shard-N` artifacts
+# (and the integration steps' times) of the warm CI runs after B396:
+# 46754833195, 46771296832, 46787663273 and 46798116419 on the B396 pull
+# request, 46807541210, 46813037994, 46817579068, 46826052853 and 46902163328
+# on main, and 46822022197, 46884146442, 46896557247, 46901298694 and
+# 46902336599 on other pull requests (2026-12-01 and 02).
+
+# One integration target, in seconds: its tests' own times (libtest's
+# `--report-time`) over both passes, added together. That counts what was
+# added to a target even when it runs beside the target's other tests and
+# costs the shard little wall time; the shard and suite budgets below count
+# the wall time. Four tests run at once and a test is charged its lock
+# waits, so this is larger than the target's time: field_index_test is 435 s
+# of test time in 126 s. The slowest target not on the allowlist measured
+# 130.4 s (redis_stuck_test, 46847984841; it ranges 120 to 130 s) and the
+# next 101.7 s. To let one target take longer, do not raise this: add a
+# `@target` line to .config/slow-tests.txt with its measured time and the
+# reason.
+target 150
+
+# One Test shard's own work, in seconds: the first integration pass
+# (building and linking its test binaries, then running them) plus the
+# second, as scripts/ci-test-shard.sh timed them. Not the job's wall clock,
+# which adds the runner, the cache restore and the unit step. `shard` is the
+# budget of every shard without its own `shard<N>` line. The warm shards 1
+# to 3 above measured 566 to 997 s. 1200 s leaves the setup and the unit
+# step (up to five minutes) ten minutes before the 30 minute cancel. Raise a
+# budget only with the job's `timeout-minutes` and the budget table in
+# docs/testing-ci.md, and say why here.
+shard 1200
+
+# Shard 4 runs no unit step, so its first pass also builds the kernel
+# library and the test fixture, which shards 1 to 3 build in their unit
+# step (the `@shard4` line of .config/ci-test-weights.txt): 318 to 520 s of
+# building against 176 to 341 s on the others. Warm, it measured 717 to
+# 1090 s above, and about 1145 s in B425's own run 46920724243 (1175 s with
+# that run's three 20 s throwaway tests). The B396 "before" runs 46713247133
+# and 46720291922 measured 1469 and 1392 s on it, and it finished last in
+# 27 minutes both times.
+shard4 1300
+
+# How far the suite total may rise over the baseline below before a pull
+# request fails, in percent.
+suite_tolerance 5
+
+# How far a target's measured time may be from its weight in
+# .config/ci-test-weights.txt, as a factor either way. A target measured
+# within `@default` seconds (10 s there) of its weight is not checked,
+# whatever the factor: 12 s against a weight of 2 passes, since the
+# partition cannot place a few seconds better. Four runs before B396 failed
+# without that on 5 s targets that measured 10 to 12 s.
+drift 2
+
+# The suite total baseline, in seconds: every shard's two integration passes
+# added together, as `shard` above counts them. The LAST `suite` line is the
+# baseline; each is `suite <seconds> | <date and run>: <one line reason>`.
+# A pull request that measures more than suite_tolerance over it fails until
+# it adds a line here with the new total and why the time is worth it; one
+# that measures less may add a lower line. Runner speed alone moves the total
+# by about ten percent (2817 to 3679 s over the runs above), so the first
+# baseline is the slowest of them rounded up, not their median.
+suite 3700 | 2026-12-02, runs above: the slowest warm total, 3679 s (46884146442), rounded up
+suite 4170 | 2026-12-04, 47393319841 (4169, 4150 and 3943 s over three attempts): main itself measures 4063 and 4080 s since B298c and B444 (47371698468, 47389026601); the category term gather tests add about 5 s
+index_min 5
+shard_wall 1500

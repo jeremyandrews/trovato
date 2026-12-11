@@ -3,6 +3,10 @@
     <label class="form-item__label{% if element.required %} form-item__label--required{% endif %}">{{ element.title }}</label>
     {% endif %}
     <input type="hidden" id="{{ name }}" name="{{ name }}" value="{{ element.default_value | default(value='') }}"{% if element.disabled %} disabled{% endif %}>
-    <div data-page-builder data-page-builder-input="{{ name }}" data-components-url="/api/v1/page-builder/components"></div>
+    {#- The canvas links the sheets the item's public page links before its
+        components' own (canvas_stylesheets(), the list base.html links); the
+        preview answers add each component's. Autoescaped JSON, decoded by the
+        browser when the editor reads the attribute. -#}
+    <div data-page-builder data-page-builder-input="{{ name }}" data-components-url="/api/v1/page-builder/components" data-canvas-stylesheets="{{ canvas_stylesheets() | json_encode }}"></div>
     {% if field_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>{% endif %}
 </div>

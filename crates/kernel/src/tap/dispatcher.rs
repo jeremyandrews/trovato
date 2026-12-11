@@ -126,7 +126,7 @@ impl TapDispatcher {
         }
 
         let mut outcomes = Vec::with_capacity(handlers.len());
-        for handler in handlers {
+        for handler in handlers.iter() {
             let input = input_for(&handler.plugin.info);
             let output = match self
                 .invoke_handler(tap_name, &input, handler, state.clone())
@@ -391,7 +391,7 @@ pub(crate) async fn instantiate_and_call_export(
     epoch_deadline: u64,
     wallclock_ceiling: Duration,
 ) -> std::result::Result<String, ExportCallError> {
-    // Gander's plugin choke point: every tap and every plugin-to-plugin call
+    // The telemetry plugin choke point: every tap and every plugin-to-plugin call
     // is one span and one count here, and feeds `tap_duration_seconds`.
     let span = tracing::trace_span!(
         target: crate::telemetry::TARGET,
@@ -441,6 +441,7 @@ async fn call_export_in_store(
     .with_item_background(plugin.item_background())
     .with_user_directory(plugin.user_directory())
     .with_mail_users(plugin.mail_users())
+    .with_mail_addresses(plugin.mail_addresses())
     .with_http_max_transfer(plugin.http_max_transfer());
     let mut store = Store::new(engine, plugin_state);
 

@@ -211,7 +211,7 @@ fn a_comment_with_a_subject_is_stored_rendered_above_the_body_and_searchable() {
             app,
             &cookies,
             &token,
-            &format!("/api/item/{item_id}/comments"),
+            &format!("/api/v1/item/{item_id}/comments"),
             serde_json::json!({
                 "subject": subject,
                 "body": format!("A remark about {body_word}"),
@@ -290,7 +290,7 @@ fn a_comment_posted_with_no_subject_renders_with_nothing_extra() {
             app,
             &cookies,
             &token,
-            &format!("/api/item/{item_id}/comments"),
+            &format!("/api/v1/item/{item_id}/comments"),
             serde_json::json!({ "body": format!("Plain remark {tag}") }),
         )
         .await;
@@ -304,7 +304,7 @@ fn a_comment_posted_with_no_subject_renders_with_nothing_extra() {
         assert!(page.contains(&format!("Plain remark {tag}")));
         assert!(
             !page.contains("comment__subject"),
-            "a comment with no subject must not render a subject heading at all, page was:\n{page}"
+            "a comment with no subject must not render a subject at all, page was:\n{page}"
         );
     });
 }
@@ -325,7 +325,7 @@ fn a_whitespace_only_subject_is_stored_as_no_subject() {
             app,
             &cookies,
             &token,
-            &format!("/api/item/{item_id}/comments"),
+            &format!("/api/v1/item/{item_id}/comments"),
             serde_json::json!({ "subject": "   ", "body": format!("Remark {tag}") }),
         )
         .await;
@@ -362,7 +362,7 @@ fn a_subject_over_the_length_limit_is_refused() {
             app,
             &cookies,
             &token,
-            &format!("/api/item/{item_id}/comments"),
+            &format!("/api/v1/item/{item_id}/comments"),
             serde_json::json!({ "subject": too_long, "body": "Body text" }),
         )
         .await;

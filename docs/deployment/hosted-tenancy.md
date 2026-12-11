@@ -161,7 +161,7 @@ What each cache, Redis key family, plugin storage call and job is:
 | Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
 Still shared between blogs until later parts land: plugin timers, the cron
-cycle itself, imports and the CLI (which write to the default blog); and
+cycle itself; and
 the admin screen
 for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
@@ -169,6 +169,35 @@ resolution itself refuses an unrecognised host cleanly.
 
 A single-site install needs none of this: leave `TENANT_RESOLUTION_METHOD`
 unset and everything below is inert.
+
+## Loading a site into a blog
+
+A site's config directory (the output of `trovato config export`) and its
+content (an import file, `docs/design/import.md`) load into one blog, in
+this order:
+
+```sh
+trovato blog create myblog --owner alice --domain myblog.example.com
+trovato blog plugin enable myblog trovato_categories   # each plugin the site uses
+trovato config import ./site/config --blog myblog --dry-run
+trovato config import ./site/config --blog myblog
+trovato import ./site/content.ndjson --blog myblog
+```
+
+The blog's plugins come first because a config directory does not enable
+them: its `plugin_status` files are skipped under `--blog`, each with a
+warning. So are its roles, languages, stages, lenses, search field
+configurations and vote kinds, which are the network's, and any variable
+that is not one of a blog's own settings, and any row the network holds
+exactly as the file says (a built in text format, say), which the blog
+inherits already. Any other file whose id another blog or the network
+holds stops the import with nothing written; loading one directory into
+two blogs as two copies is not built yet.
+
+`trovato config export ./out --blog myblog` writes that blog's own
+configuration only, and importing it into the same blog again reports every
+entity `unchanged`. Neither command, with or without `--blog`, changes
+anything for a single site install.
 
 ## Settings
 
@@ -303,9 +332,8 @@ trovato blog member list jibnotes
 
 A role held on one blog grants nothing on another, and a blog's own role is
 invisible to every other blog. No blog role ever holds a network only
-permission: the network's item types (and group types, whose saving
-creates an item type, until item types are per blog), gathers and text
-formats, plugins,
+permission: the network's item types, gathers and text formats (a blog
+owner administers the blog's own, below), plugins,
 access rules, stages, themes and templates, the network's account list, or
 an unfiltered text format. Such a permission is refused when given to a blog
 role and ignored if a row grants it anyway. The network's administrators
@@ -315,6 +343,92 @@ role-add`) keep everything on every blog.
 `member add` answers the same whether or not an account of that name or
 address exists, and a blog's member list shows its own members only. Group
 types inside a blog map to its roles by name ([groups](../groups.md)).
+
+## A blog's own item types and text formats
+
+Every blog inherits the network's item types and text formats. A blog may
+also own types and formats of its own, which only that blog sees and uses:
+
+- The `owner` role holds `administer blog item types`, `administer blog
+  gathers` and `administer blog text formats`. With them the owner uses
+  `/admin/structure/types`, `/admin/gather` and `/admin/config/formats` on
+  the blog's host to add and edit the blog's own definitions. A network
+  type, gather or format shows as not found there and is never edited from a
+  blog: it is changed on the network host with `administer site` (formats:
+  `administer text formats`).
+- Two blogs may each own a type of one machine name with different fields.
+  A blog's type never takes a name the network already uses, and the network
+  cannot later create one a blog already owns (the install refuses it with a
+  name clash; rename the blog's type first).
+- A blog's text format can filter to the tags it lists or escape all HTML,
+  never leave HTML unfiltered; that kind (`full_html`) is the network's. A
+  blog role may hold `use <format>` for the blog's own format, which the
+  network operator grants with `trovato blog role add <blog> <role>
+  --permission "use <format>"`.
+- Deleting a blog deletes its own types, formats and gathers with it. A type
+  with items cannot be deleted while they exist, on a blog as on a single site.
+- Existing blogs' owners get the three permissions when the release migrates.
+  A single site install is unchanged.
+
+Not yet per blog: two blogs owning a gather with one machine name, the display
+lens settings of a type, the static search index job (it reads the network's
+types), and an import record for types.
+
+## Plugins per blog
+
+The plugins installed on the install are the network's catalogue. Only the
+operator installs, upgrades and removes plugin code and enables or disables a
+plugin for the whole install (`trovato plugin install|enable|disable`, the
+network's `/admin/plugins`); no blog role reaches any of that. Each catalogue
+plugin then has a policy that says how blogs get it:
+
+```sh
+trovato plugin policy trovato_book blog_choice
+trovato plugin policy trovato_audit_log network_only
+trovato plugin policy jibnotes_site operator_assigned
+trovato plugin policy trovato_comments required
+```
+
+- `required` (the default, and what every plugin is after the upgrade): on for
+  every blog, and no blog can switch it off. Every blog runs exactly what it
+  ran before until the operator changes a policy.
+- `blog_choice`: off on a blog until the blog enables it. The blog's `owner`
+  role holds `administer blog plugins`, which switches it on that blog only
+  (the blog's plugin screen arrives with the admin screens).
+- `network_only`: runs on the network host, the CLI and network wide jobs,
+  never on a blog's own host, and no blog is offered it.
+- `operator_assigned`: runs only on the blogs the operator enables it for,
+  for one site's own plugin (a project's website, say). No blog's own roles
+  see it, enable it or disable it, not even on a blog it runs on. A blog that
+  enabled the plugin itself while it was `blog_choice` loses it when the
+  operator makes it `operator_assigned`, until the operator enables it there.
+
+The operator switches a `blog_choice` or `operator_assigned` plugin on one
+blog with:
+
+```sh
+trovato blog plugin enable jibnotes trovato_book
+trovato blog plugin disable jibnotes trovato_book
+```
+
+A change reaches every server within a poll, with no restart, and queues a
+purge of every page the edge cache holds (pages carry no blog tag). From the
+CLI the purge goes out before the command ends. On a blog that
+does not run a plugin, the plugin is absent: its routes answer the not found
+page, it adds nothing to forms, menus or gathers, none of its taps, cron work
+for the blog or queued jobs from the blog run, and it stores nothing there.
+Disabling a plugin on a blog keeps what it stored there; enabling it again
+finds it. A plugin's migrations still run once per install, since the code is
+shared.
+
+A plugin's own table that holds one blog's content (`book_page`,
+`item_translation`, `editing_lock`, `doc_ingest_status`) names its blog in
+`tenant_id`, taken from the item each row is about, whatever writes the row.
+The owning plugin reads and writes those rows by item, so it works on a
+blog's own host as it did before. Plugin cache entries, variables and jobs
+were already per blog. Plugin timers stay network wide.
+
+Plugin code a blog uploads itself is not supported before 1.0.
 
 ## Disabling a blog
 
@@ -331,3 +445,66 @@ content as before; a member whose account is blocked is refused like
 anyone else. Its feeds, sitemap, search and API answer `503` too. The
 change reaches every server within a poll, with no restart. Enabling the
 blog restores everything.
+
+## The network's own front page
+
+A network has two names a visitor may type: `NETWORK_HOST` (for example
+`trovato.site`), where network administration stays, and the bare
+`BASE_DOMAIN` (`trovato.blog`), under which every blog lives. Both can serve
+the same front page, saying what the network is and which sites it hosts.
+The kernel names neither host; the settings do.
+
+DNS: point both `trovato.site` and `trovato.blog` (and `*.trovato.blog`) at
+the proxy. Certificates: the wildcard `*.trovato.blog` does not cover
+`trovato.blog` itself, so request one DNS-01 certificate naming both
+`trovato.blog` and `*.trovato.blog`; `trovato.site` has its own.
+`/_tenant/domain-allowed` answers `404` for the apex, as for any name under
+`BASE_DOMAIN`, so on-demand issuance never covers it.
+
+Then, in this order:
+
+```sh
+trovato config import deploy/network-site/config
+trovato blog domain add default trovato.blog
+```
+
+The first loads a starting page from the repository: one Basic Page item,
+its alias `/hosting`, and `site_front_page` set to that alias, so `/` on the
+network serves it. Before importing, check the contact address in
+`deploy/network-site/config/item.0193a5a0-0b44-7000-8000-000000000001.yml`
+(`hosting@trovato.site`, in the "Request an invite" link and the last line):
+it is the one value meant to be changed. Running
+the import again writes the same rows, so it changes nothing; it also puts
+back any edit made since in the item editor, so after the first import edit
+the page there, not the file.
+
+The second routes `trovato.blog` to the default blog, the network itself,
+with no restart: running servers pick it up within a poll (250&nbsp;ms). Only the default blog may take the `BASE_DOMAIN`
+apex; `NETWORK_HOST` is refused for every blog, and a name another blog
+already holds is refused naming that blog. The network's links and canonical
+addresses stay on `SITE_URL` on both names, and signing in on `trovato.blog`
+is a separate session from `trovato.site`. `trovato.blog` is not the network
+host: network administration, the audit log and network wide gathers answer
+on `trovato.site` only, so keep the front page an ordinary item, as shipped.
+
+`site_front_page` is the network's setting, and every blog's `/` tries it
+first. The alias `/hosting` belongs to the network, so on a blog it misses
+and `/` answers the blog's own listing, after one lookup and a `404` render
+(logged once as "front page answered 404"). A blog that gives one of its own
+items the alias `/hosting` would show that item at its `/`.
+
+To feature a hosted site, once its owner has opted in, edit the page
+(Content, then "Sites built with Trovato") and replace the line "None yet:
+the first sites are moving in now." in the `featured-sites` list with one
+line per site, each in the same markup: its name linked to its full address
+and one line saying what it is:
+
+```html
+<li><a href="https://jibnotes.trovato.blog">Jib notes</a>: notes on sailing small boats.</li>
+```
+
+The "Want a site here?" section (`id="get-a-site"`) has one link, "Request
+an invite", mailing `hosting@trovato.site`. It is the single place a later
+invite request form at `/invite`, and after 1.0 signup, takes over: change
+that link and nothing else. The body is Full HTML, because Filtered HTML
+removes the ids the list and that section carry.

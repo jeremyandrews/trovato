@@ -143,6 +143,31 @@ async fn do_query_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_query_raw(sql))?;
+    run_query(pool, sql, params).await
+}
+
+/// A structured `select`: the kernel built the statement from validated
+/// identifiers and `enforce_table` already judged the table against the
+/// plugin's own allowlist, so the raw SQL guard (which refuses a protected
+/// table whoever asks) is not asked again. That is what lets a plugin read a
+/// protected table it owns (see `OWNER_EXEMPT`).
+async fn do_query_structured(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+) -> std::result::Result<String, i32> {
+    if has_semicolons(sql) {
+        return Err(host_errors::ERR_DDL_REJECTED);
+    }
+    run_query(pool, sql, params).await
+}
+
+/// Run a read statement the caller has already judged.
+async fn run_query(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+) -> std::result::Result<String, i32> {
     refuse_raw_per_blog_on_blog_host(sql)?;
 
     // Read only from the transaction's first statement. The parser above is the
@@ -268,6 +293,27 @@ async fn do_execute_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_execute_raw(sql))?;
+    run_execute(pool, sql, params).await
+}
+
+/// The structured write counterpart of `do_query_structured`.
+async fn do_execute_structured(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+) -> std::result::Result<u64, i32> {
+    if has_semicolons(sql) {
+        return Err(host_errors::ERR_DDL_REJECTED);
+    }
+    run_execute(pool, sql, params).await
+}
+
+/// Run a write statement the caller has already judged.
+async fn run_execute(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+) -> std::result::Result<u64, i32> {
     refuse_raw_per_blog_on_blog_host(sql)?;
 
     let mut conn = pool.acquire().await.map_err(|e| {
@@ -456,7 +502,7 @@ async fn do_select(
         params.push(serde_json::json!(limit));
     }
 
-    do_query_raw(pool, &sql, &params).await
+    do_query_structured(pool, &sql, &params).await
 }
 
 /// One statement a structured call builds: SQL over placeholders, the values
@@ -567,7 +613,7 @@ async fn do_update(
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
     let stmt = update_stmt(policy, table, data_json, "{}", where_json)?;
-    do_execute_raw(pool, &stmt.sql, &stmt.params).await
+    do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
 
 /// One condition of an array `where`: `{"field", "op", "value"}`.
@@ -682,7 +728,7 @@ async fn do_delete(
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
     let stmt = delete_stmt(policy, table, where_json)?;
-    do_execute_raw(pool, &stmt.sql, &stmt.params).await
+    do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
 
 /// `upsert`'s conflict spec: the unique columns, and the columns a conflict
@@ -1042,7 +1088,7 @@ async fn do_insert_many(
         columns.join(", "),
         tuples.join(", ")
     );
-    do_execute_raw(pool, &sql, &params).await
+    do_execute_structured(pool, &sql, &params).await
 }
 
 /// Structured SELECT query format.
@@ -1959,6 +2005,31 @@ mod tests {
                 refuse_raw_per_blog_on_blog_host(&format!("SELECT * FROM {table}")),
                 Ok(())
             );
+        }
+    }
+
+    /// A plugin's blog content table (hosted tenancy part 10) stays open to
+    /// its plugin on a blog host, read and written by item id: a book's
+    /// outline and a document's status save there, as they did before the
+    /// table named its blog. A statement that also names a per blog table
+    /// is still refused.
+    #[tokio::test]
+    async fn a_plugin_blog_content_table_stays_open_on_a_blog_host() {
+        for table in crate::tenant_scope::PLUGIN_BLOG_TABLES {
+            let write = format!("INSERT INTO {table} (item_id) VALUES ($1::uuid)");
+            let read = format!("SELECT * FROM {table} WHERE item_id = $1::uuid");
+            let joined = format!("SELECT t.* FROM {table} t JOIN item i ON i.id = t.item_id");
+            let (write, read, joined) = crate::tenant_scope::scope(on_blog(), async {
+                (
+                    refuse_raw_per_blog_on_blog_host(&write),
+                    refuse_raw_per_blog_on_blog_host(&read),
+                    refuse_raw_per_blog_on_blog_host(&joined),
+                )
+            })
+            .await;
+            assert_eq!(write, Ok(()), "{table}");
+            assert_eq!(read, Ok(()), "{table}");
+            assert_eq!(joined, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
         }
     }
 

@@ -142,7 +142,12 @@ impl FormService {
             form.associated_inputs.clone(),
         );
 
-        for handler in self.dispatcher.registry().get_handlers("tap_form_alter") {
+        for handler in self
+            .dispatcher
+            .registry()
+            .get_handlers("tap_form_alter")
+            .iter()
+        {
             let plugin = handler.plugin.info.name.clone();
             let input = serde_json::to_string(&form)?;
             let Some(result) = self
@@ -403,6 +408,9 @@ impl FormService {
         let input = serde_json::json!({
             "trigger": trigger,
             "form_id": form_state.form_id,
+            // The item the form edits, which the kernel has checked the user may
+            // edit; `null` on a form that is not an item form.
+            "item_id": form_state.item_id,
             "values": values,
         });
         let mut response = AjaxResponse::new();

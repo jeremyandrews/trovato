@@ -6,7 +6,7 @@ dependencies = []
 default_enabled = false
 
 [taps]
-implements = ["tap_menu", "tap_perm", "tap_api"]
+implements = ["tap_menu", "tap_perm", "tap_page"]
 weight = 0
 
 [capabilities]

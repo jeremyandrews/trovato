@@ -12,7 +12,9 @@ use super::category_service::CategoryService;
 use super::extension::GatherExtensionRegistry;
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
+use super::paging;
 use super::query_builder::GatherQueryBuilder;
+use super::ranked;
 use super::types::{
     AggregateFunction, ContextualValue, FilterOperator, FilterValue, GatherQuery, GatherResult,
     MAX_GROUP_DEPTH, QueryContext, QueryDefinition, QueryDisplay, QueryFilter,
@@ -26,7 +28,7 @@ use crate::metrics::{CacheName, Metrics};
 use crate::models::UrlAlias;
 use crate::services::ai_provider::AiProviderService;
 use crate::services::user::UserService;
-use crate::services::vector_store::{PgVectorStore, VectorStore};
+use crate::services::vector_store::PgVectorStore;
 use crate::tap::UserContext;
 use anyhow::{Context, Result};
 use moka::sync::Cache;
@@ -79,6 +81,19 @@ const OUTBOUND_ALIAS_CAPACITY: u64 = 500;
 // access pass — compose over. No hard cosine-distance cutoff is applied
 // (thresholds are model-specific and easy to misconfigure, PF-4 sub-decision 2).
 
+/// What an access checked page tells its pager beyond its rows
+/// (`gather/paging.rs`).
+struct AccessPaging {
+    /// Whether the total is only a lower bound.
+    total_is_lower_bound: bool,
+    /// The page a "next" link asks for, if any.
+    next: Option<u32>,
+    /// The `page_at` of a "next" link that asks for this page again.
+    retry_at: Option<String>,
+    /// `page_at` tokens for the pages around this one.
+    page_at: std::collections::BTreeMap<u32, String>,
+}
+
 /// Service for executing Gather queries.
 pub struct GatherService {
     pool: PgPool,
@@ -127,18 +142,8 @@ pub struct GatherService {
     /// of process-wide `LazyLock` statics reading the environment on first use;
     /// now an input, so two services in one process can differ.
     access: GatherAccessConfig,
-    /// Optional embedding provider used to resolve `SemanticSimilarity`
-    /// filters. `None` in builds without an AI provider wired (e.g. tests).
-    ai_providers: Option<Arc<AiProviderService>>,
-    /// Optional pgvector store backing semantic search.
-    ///
-    /// Typed as the concrete `PgVectorStore` rather than `Arc<dyn VectorStore>`
-    /// because the [`VectorStore`] trait uses `async fn` in trait and is **not**
-    /// object-safe (see its `async_fn_in_trait` allow). The trait is still the
-    /// swap seam — only its methods are called here — and the D-OPEN
-    /// `tap_vector_store` backend-registration path will pick a dyn-compatible
-    /// shape when it lands.
-    vector_store: Option<Arc<PgVectorStore>>,
+    /// The ranked candidate providers a filter may name (`gather/ranked.rs`).
+    ranked_providers: ranked::RankedProviders,
     /// The shared item-access seam (Story 3.4), late-bound because `ItemService`
     /// is constructed after `GatherService` in `AppState`. Set once via
     /// [`Self::set_item_service`]. When unset (a narrow test harness that wires
@@ -397,8 +402,11 @@ impl GatherService {
             max_page_size: config.max_page_size,
             reload_interval: config.ttl,
             access: config.access,
-            ai_providers,
-            vector_store,
+            ranked_providers: ranked::RankedProviders::kernel(
+                ai_providers,
+                vector_store,
+                config.access.semantic_search_max,
+            ),
             item_access: OnceLock::new(),
             writes: tokio::sync::Mutex::new(()),
             site_page_size: parking_lot::RwLock::new(None),
@@ -450,7 +458,17 @@ impl GatherService {
     /// [`served_here`], and a blog's own gather only on that blog (and
     /// outside a `host` scope, where nothing is filtered).
     fn serves(&self, query: &GatherQuery) -> bool {
-        served_here(query) && self.owner_admits(&query.query_id)
+        served_here(query)
+            && self.owner_admits(&query.query_id)
+            // A gather a plugin seeded is absent on a blog that does not run
+            // the plugin (hosted tenancy part 10).
+            && crate::plugin::blog_plugins::active_here(&query.plugin)
+    }
+
+    /// Whether `query_id` is `blog`'s own gather (not a shared one, not another
+    /// blog's).
+    pub fn owned_by(&self, query_id: &str, blog: Uuid) -> bool {
+        self.owners.read().get(query_id) == Some(&blog)
     }
 
     /// Whether the current scope sees `query_id`'s owner: always for a
@@ -669,14 +687,15 @@ impl GatherService {
         let stored = sqlx::query_scalar::<_, Option<Uuid>>(
             r#"
             INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid)
             ON CONFLICT (query_id) DO UPDATE SET
                 label = EXCLUDED.label,
                 description = EXCLUDED.description,
                 definition = EXCLUDED.definition,
                 display = EXCLUDED.display,
                 changed = EXCLUDED.changed
-            WHERE $10 OR gather_query.tenant_id IS NULL OR gather_query.tenant_id = $9
+            WHERE $10 OR gather_query.tenant_id = $9
+                OR (gather_query.tenant_id IS NULL AND $9 IS NULL)
             RETURNING tenant_id
             "#,
         )
@@ -1572,7 +1591,7 @@ impl GatherService {
         context: &QueryContext,
         scope: &RunScope<'_>,
     ) -> Result<GatherResult> {
-        // Gander's gather choke point: every `execute*` lands here.
+        // The telemetry gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
         crate::edge_cache::tags::record_items();
         let span = tracing::trace_span!(
@@ -1649,6 +1668,22 @@ impl GatherService {
                 capped = max_page,
                 "items_per_page exceeds maximum, capping"
             );
+        }
+
+        // A filter naming a ranked candidate provider nobody registered can
+        // match nothing. Say so before any work: an administrator gets the
+        // error naming the plugin to enable, anyone else no rows and no total
+        // (an aggregate gather would otherwise still return its one row).
+        let provider_errors = Self::ranked_provider_errors(definition);
+        if !provider_errors.is_empty() {
+            if viewer.is_admin() || viewer.has_permission("administer site") {
+                anyhow::bail!("{}", provider_errors.join("; "));
+            }
+            tracing::error!(
+                errors = %provider_errors.join("; "),
+                "gather names an unregistered ranked provider"
+            );
+            return Ok(GatherResult::empty(page, requested.min(max_page)));
         }
 
         // Apply exposed filters
@@ -1739,7 +1774,9 @@ impl GatherService {
         // pgvector search, and rewrite to an `id IN (...)` candidate set. Runs
         // last so the rewritten predicate composes with every other resolved
         // filter, sort, and the pager.
-        let final_definition = self.resolve_semantic_filters(final_definition).await?;
+        let final_definition = self
+            .resolve_ranked_filters(final_definition, &viewer)
+            .await?;
 
         // Split includes from definition to avoid cloning the full tree
         // just for the query builder (which only uses filters/sorts/fields).
@@ -1851,11 +1888,21 @@ impl GatherService {
 
         // Execute count and main queries with a statement timeout for safety.
         // Use a transaction so SET LOCAL applies correctly and resets on commit/rollback.
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("failed to begin transaction")?;
+        //
+        // An access checked page is placed by a counting scan and then read by
+        // windows over the same candidate positions (B399), so both read one
+        // snapshot: under READ COMMITTED a row committed between them shifts
+        // every later position, and a window would miss the page's last rows.
+        let access_checked =
+            record_ctx.is_none() && self.item_access.get().is_some() && !plain_rows;
+        let mut tx = if access_checked {
+            self.pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .await
+        } else {
+            self.pool.begin().await
+        }
+        .context("failed to begin transaction")?;
 
         // Set the statement timeout within this transaction: 10 seconds for a
         // site's gather, the raw path's 5 for a plugin's.
@@ -1872,7 +1919,7 @@ impl GatherService {
         // an exact SQL predicate, so its SQL count is already that; so is an
         // unwired harness's, which enforces nothing, and so is a plugin's own
         // table's, which has no viewer semantics.
-        let sql_total = if record_ctx.is_some() || self.item_access.get().is_none() || plain_rows {
+        let sql_total = if !access_checked {
             let count_sql = builder.build_count();
             let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
                 .fetch_one(&mut *tx)
@@ -1885,12 +1932,13 @@ impl GatherService {
 
         // Item-access + over-fetch/backfill (Story 3.4, §4 / D-26) then
         // field-level filtering across the page.
-        let (mut rows, access_capped, visible_total) = if plain_rows {
+        let (mut rows, access_capped, visible_total, access_paging) = if plain_rows {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
             (
                 Self::fetch_window(&builder, page, per_page, &mut tx).await?,
                 false,
+                None,
                 None,
             )
         } else if let Some(rc) = &record_ctx {
@@ -1901,9 +1949,13 @@ impl GatherService {
             let (rows, capped) = self
                 .fetch_record_page(&builder, &viewer, page, per_page, &mut tx, rc)
                 .await?;
-            (rows, capped, None)
+            (rows, capped, None, None)
         } else {
-            self.fetch_access_filtered(
+            // Boxed: the access pass holds the planner, its windows and the
+            // checks' futures, and inline it pushes a debug build's test
+            // threads, which nest a whole request in one future, past their
+            // stack.
+            Box::pin(self.fetch_access_filtered(
                 &builder,
                 &viewer,
                 page,
@@ -1913,7 +1965,8 @@ impl GatherService {
                 &field_map,
                 &whole_fields_keys,
                 &output_keys,
-            )
+                context.page_at.as_deref(),
+            ))
             .await?
         };
 
@@ -1949,7 +2002,17 @@ impl GatherService {
         }
 
         let total = visible_total.or(sql_total).unwrap_or(0);
-        Ok(GatherResult::new(rows, total, page, per_page).with_access_capped(access_capped))
+        let mut result =
+            GatherResult::new(rows, total, page, per_page).with_access_capped(access_capped);
+        if let Some(paging) = access_paging {
+            result = result.with_access_paging(
+                paging.total_is_lower_bound,
+                paging.next,
+                paging.retry_at,
+                paging.page_at,
+            );
+        }
+        Ok(result)
     }
 
     /// Give each row a `url`: its URL alias when it has one, `/item/{id}`
@@ -2360,27 +2423,46 @@ impl GatherService {
         field_map: &[(String, String)],
         whole_fields_keys: &[String],
         output_keys: &[String],
-    ) -> Result<(Vec<serde_json::Value>, bool, Option<u64>)> {
+        page_at: Option<&str>,
+    ) -> Result<(
+        Vec<serde_json::Value>,
+        bool,
+        Option<u64>,
+        Option<AccessPaging>,
+    )> {
         let Some(items) = self.item_access.get() else {
             // Unwired test harness: no enforcement, single window.
             return Ok((
                 Self::fetch_window(builder, page, per_page, tx).await?,
                 false,
                 None,
+                None,
             ));
         };
 
-        let page_size = per_page.max(1) as usize;
-        let max_scan = u64::from(self.access.max_scan);
-
-        // What the viewer can see, counted: the candidates' access columns in
-        // rank order, one query up to the scan cap, each decided by the same
-        // `check_access` the page uses. `total` and the pager are this count, so
-        // they never include a row the viewer cannot see; past the cap they
-        // count what was scanned. Page N starts at the raw position of the
-        // visible row that opens it, so pages neither overlap nor skip; a page
-        // the count does not reach starts where the raw offset would have.
+        // Every paging decision (where the page starts, each window's size,
+        // which rows it keeps, the total and the capped signal) is the
+        // planner's (`gather/paging.rs`); SQL only fetches what it names.
         //
+        // A pager link past page 1 carries an anchor (`page_at`): how many
+        // visible rows lie up to a guard row the viewer sees, bound to this
+        // query and viewer by a fingerprint. Where the guard now stands is
+        // looked up here, and the viewer must still see it; a page counts on
+        // from there, so a reader reaches pages past the first `max_scan`
+        // candidates while no request decides more than `max_scan` of them.
+        // Hashed only for a request that reads or writes a token.
+        let make_fingerprint = || paging::query_fingerprint(&builder.build_window(0, 1), viewer.id);
+        let incoming_fingerprint = page_at.map(|_| make_fingerprint());
+        let anchor = page_at
+            .zip(incoming_fingerprint.as_deref())
+            .and_then(|(t, fp)| paging::PageAnchor::from_token(t, fp));
+        let request = match anchor {
+            Some(anchor) => paging::PageRequest::anchored(page, anchor),
+            None => paging::PageRequest::page(page),
+        };
+        let mut planner = paging::PagePlanner::new(&request, per_page, self.access);
+        let page_size = per_page.max(1) as usize;
+
         // The scan names the five columns it reads rather than turning each
         // whole row into JSON: `to_jsonb` of the row would decompress every
         // candidate's field document, up to `max_scan` of them a request.
@@ -2388,139 +2470,81 @@ impl GatherService {
         // When a plugin declared item fields it decides access from (B411),
         // the scan also reads those keys, and only for the declared types,
         // from the column the builder projects them in.
-        let scan_sql = builder.build_window(0, max_scan);
         let access_fields = if builder.projects_access_fields() {
             format!(", '{c}', to_jsonb(t.{c})", c = access::ACCESS_FIELDS_COLUMN)
         } else {
             String::new()
         };
-        let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
+        let access_object = format!(
+            "jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
              'author_id', to_jsonb(t.author_id), 'stage_id', to_jsonb(t.stage_id), \
-             'status', to_jsonb(t.status){access_fields}) FROM ({scan_sql}) t"
-        )))
-        .fetch_all(&mut **tx)
-        .await
-        .context("failed to execute access count query")?;
-        // When group rules can apply, one batch check: the group facts for
-        // every candidate come from one query on this transaction (B298a),
-        // not one per row. Otherwise each candidate is checked as it is
-        // read, holding one reconstructed row at a time, as before groups.
-        let group_aware = items.groups_may_apply(viewer).await;
-        let mut visible_positions: Vec<u64> = Vec::new();
-        if group_aware {
-            let candidate_items: Vec<Option<crate::models::Item>> = candidates
-                .iter()
-                .map(access::access_item_from_row)
-                .collect();
-            let groups = items
-                .group_prefetch(tx, &candidate_items, "view", viewer)
-                .await;
-            for (position, item) in candidate_items.iter().enumerate() {
-                if let Some(item) = item
-                    && items
-                        .check_access_prefetched(item, "view", viewer, &groups)
-                        .await
-                        .unwrap_or(false)
-                {
-                    visible_positions.push(position as u64);
-                }
-            }
+             'status', to_jsonb(t.status){access_fields})"
+        );
+
+        if let Some(guard) = planner.guard_lookup() {
+            let found = Box::pin(Self::locate_guard(
+                builder,
+                items,
+                viewer,
+                tx,
+                &access_object,
+                guard,
+            ))
+            .await?;
+            planner.confirm_guard(found);
+        }
+
+        // What the viewer can see, counted: the candidates' access columns in
+        // rank order, one query up to the scan cap, each decided by the same
+        // `check_access` the page uses.
+        let scan = planner.count_scan();
+        let (scanned_candidates, group_aware) = Box::pin(Self::scan_candidates(
+            builder,
+            items,
+            viewer,
+            tx,
+            &access_object,
+            scan,
+        ))
+        .await?;
+        planner.record_count_scan(scanned_candidates);
+
+        let (mut visible, visible_ids) = Box::pin(Self::read_windows(
+            builder,
+            items,
+            viewer,
+            tx,
+            &mut planner,
+            page_size,
+            group_aware,
+        ))
+        .await?;
+
+        let outcome = planner.outcome();
+        let access_capped = outcome.capped;
+        let visible_total = outcome.total;
+        let retry = outcome
+            .next
+            .as_ref()
+            .filter(|next| next.page == page)
+            .and_then(|next| next.anchor);
+        let fingerprint = if retry.is_some() || !outcome.anchors.is_empty() {
+            incoming_fingerprint.unwrap_or_else(make_fingerprint)
         } else {
-            for (position, row) in candidates.iter().enumerate() {
-                if let Some(item) = access::access_item_from_row(row)
-                    && items
-                        .check_access(&item, "view", viewer)
-                        .await
-                        .unwrap_or(false)
-                {
-                    visible_positions.push(position as u64);
-                }
-            }
-        }
-        let visible_total = visible_positions.len() as u64;
-        let first_visible = (page.saturating_sub(1) as usize) * page_size;
-        let base_offset = visible_positions
-            .get(first_visible)
-            .copied()
-            .unwrap_or((page.saturating_sub(1) as u64) * per_page as u64);
-        let max_rounds = self.access.max_backfill_rounds;
-        let mut window = u64::from(per_page.max(1)) * u64::from(self.access.fetch_factor);
-
-        let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
-        // The item id of each visible row, whether or not the projection keeps
-        // an `id` column: the field decisions need the item's group context.
-        let mut visible_ids: Vec<Uuid> = Vec::with_capacity(page_size);
-        let mut scanned: u64 = 0;
-        let mut round: u32 = 0;
-        let mut exhausted = false;
-
-        while visible.len() < page_size && scanned < max_scan && round < max_rounds {
-            round += 1;
-            // Clamp so the cumulative scan never exceeds the hard cap.
-            let this_window = window.min(max_scan - scanned);
-            let main_sql = builder.build_window(base_offset + scanned, this_window);
-            let mut batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT row_to_json(t) FROM ({main_sql}) t"
-            )))
-            .fetch_all(&mut **tx)
-            .await
-            .context("failed to execute main query window")?;
-            // Rebuilt before the internal columns are stripped: the declared
-            // access fields ride in one of them.
-            let batch_items: Vec<Option<crate::models::Item>> =
-                batch.iter().map(access::access_item_from_row).collect();
-            strip_copy_column(&mut batch);
-            let got = batch.len() as u64;
-            scanned += got;
-
-            // A row we cannot reconstruct cannot be access-checked → drop
-            // (deny). The authoritative check_access catches plugin denies,
-            // the authenticated role tier the SQL predicate omits, and group
-            // rules again, as defence in depth.
-            if group_aware {
-                let groups = items.group_prefetch(tx, &batch_items, "view", viewer).await;
-                for (row, item) in batch.into_iter().zip(&batch_items) {
-                    if visible.len() >= page_size {
-                        break;
-                    }
-                    if let Some(item) = item
-                        && items
-                            .check_access_prefetched(item, "view", viewer, &groups)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        visible.push(row);
-                        visible_ids.push(item.id);
-                    }
-                }
-            } else {
-                for (row, item) in batch.into_iter().zip(&batch_items) {
-                    if visible.len() >= page_size {
-                        break;
-                    }
-                    if let Some(item) = item
-                        && items
-                            .check_access(item, "view", viewer)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        visible.push(row);
-                        visible_ids.push(item.id);
-                    }
-                }
-            }
-
-            if got < this_window {
-                exhausted = true;
-                break;
-            }
-            window = window.saturating_mul(2);
-        }
-
-        // Capped iff the page never filled and we stopped on the scan/round cap
-        // rather than exhausting the candidate source.
-        let access_capped = visible.len() < page_size && !exhausted;
+            String::new()
+        };
+        let retry_at = retry.map(|a| a.to_token(&fingerprint));
+        let page_at_tokens: std::collections::BTreeMap<u32, String> = outcome
+            .anchors
+            .iter()
+            .map(|(page, anchor)| (*page, anchor.to_token(&fingerprint)))
+            .collect();
+        let access_paging = AccessPaging {
+            total_is_lower_bound: outcome.total_is_lower_bound,
+            next: outcome.next.as_ref().map(|next| next.page),
+            retry_at,
+            page_at: page_at_tokens,
+        };
 
         self.apply_field_filtering(
             tx,
@@ -2535,7 +2559,181 @@ impl GatherService {
         )
         .await;
 
-        Ok((visible, access_capped, Some(visible_total)))
+        Ok((
+            visible,
+            access_capped,
+            Some(visible_total),
+            Some(access_paging),
+        ))
+    }
+
+    /// Where an anchor's guard row stands among the candidates now, and
+    /// whether `viewer` still sees it (B399); `None` when it is no longer a
+    /// candidate. Its own function so the access pass's poll frame stays
+    /// small: a debug build's test threads nest whole requests in one stack.
+    async fn locate_guard(
+        builder: &GatherQueryBuilder,
+        items: &ItemService,
+        viewer: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        access_object: &str,
+        guard: Uuid,
+    ) -> Result<Option<(u64, bool)>> {
+        // Its position among all the candidates, in rank order, and its
+        // access columns, so the viewer's sight of it is checked again.
+        let all_sql = builder.build_window(0, i64::MAX as u64);
+        let row: Option<(i64, serde_json::Value)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT t._page_position, {access_object} FROM \
+             (SELECT s.*, row_number() OVER () - 1 AS _page_position FROM ({all_sql}) s) t \
+             WHERE t.id = $1 LIMIT 1"
+        )))
+        .bind(guard)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("failed to execute page anchor lookup")?;
+        Ok(match row {
+            Some((position, columns)) => {
+                let visible = match access::access_item_from_row(&columns) {
+                    Some(item) => items
+                        .check_access(&item, "view", viewer)
+                        .await
+                        .unwrap_or(false),
+                    None => false,
+                };
+                u64::try_from(position).ok().map(|p| (p, visible))
+            }
+            None => None,
+        })
+    }
+
+    /// The counting scan (B399): the access columns of the candidates in
+    /// `scan`, in rank order, each decided by `check_access`; and whether
+    /// group rules can apply to `viewer`, which the windows reuse.
+    async fn scan_candidates(
+        builder: &GatherQueryBuilder,
+        items: &ItemService,
+        viewer: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        access_object: &str,
+        scan: paging::Window,
+    ) -> Result<(Vec<paging::Candidate>, bool)> {
+        let scan_sql = builder.build_window(scan.offset, scan.limit);
+        let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT {access_object} FROM ({scan_sql}) t"
+        )))
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to execute access count query")?;
+        // When group rules can apply, one batch check: the group facts for
+        // every candidate come from one query on this transaction (B298a),
+        // not one per row. Otherwise each candidate is checked as it is
+        // read, holding one reconstructed row at a time, as before groups.
+        let group_aware = items.groups_may_apply(viewer).await;
+        let mut scanned_candidates: Vec<paging::Candidate> = Vec::with_capacity(candidates.len());
+        if group_aware {
+            let candidate_items: Vec<Option<crate::models::Item>> = candidates
+                .iter()
+                .map(access::access_item_from_row)
+                .collect();
+            let groups = items
+                .group_prefetch(tx, &candidate_items, "view", viewer)
+                .await;
+            for item in &candidate_items {
+                let visible = match item {
+                    Some(item) => items
+                        .check_access_prefetched(item, "view", viewer, &groups)
+                        .await
+                        .unwrap_or(false),
+                    None => false,
+                };
+                scanned_candidates.push(paging::Candidate {
+                    id: item.as_ref().map(|i| i.id).unwrap_or_default(),
+                    visible,
+                });
+            }
+        } else {
+            for row in &candidates {
+                let item = access::access_item_from_row(row);
+                let visible = match &item {
+                    Some(item) => items
+                        .check_access(item, "view", viewer)
+                        .await
+                        .unwrap_or(false),
+                    None => false,
+                };
+                scanned_candidates.push(paging::Candidate {
+                    id: item.map(|i| i.id).unwrap_or_default(),
+                    visible,
+                });
+            }
+        }
+        Ok((scanned_candidates, group_aware))
+    }
+
+    /// Read the windows `planner` names and offer it each row (B399),
+    /// returning the rows the page keeps and their item ids.
+    async fn read_windows(
+        builder: &GatherQueryBuilder,
+        items: &ItemService,
+        viewer: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        planner: &mut paging::PagePlanner,
+        page_size: usize,
+        group_aware: bool,
+    ) -> Result<(Vec<serde_json::Value>, Vec<Uuid>)> {
+        let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
+        // The item id of each visible row, whether or not the projection keeps
+        // an `id` column: the field decisions need the item's group context.
+        let mut visible_ids: Vec<Uuid> = Vec::with_capacity(page_size);
+
+        while let Some(window) = planner.next_window() {
+            let main_sql = builder.build_window(window.offset, window.limit);
+            let mut batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT row_to_json(t) FROM ({main_sql}) t"
+            )))
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to execute main query window")?;
+            // Rebuilt before the internal columns are stripped: the declared
+            // access fields ride in one of them.
+            let batch_items: Vec<Option<crate::models::Item>> =
+                batch.iter().map(access::access_item_from_row).collect();
+            strip_copy_column(&mut batch);
+            let got = batch.len() as u64;
+
+            // A row we cannot reconstruct cannot be access-checked → drop
+            // (deny). The authoritative check_access catches plugin denies,
+            // the authenticated role tier the SQL predicate omits, and group
+            // rules again, as defence in depth.
+            let groups = if group_aware {
+                Some(items.group_prefetch(tx, &batch_items, "view", viewer).await)
+            } else {
+                None
+            };
+            for (row, item) in batch.into_iter().zip(&batch_items) {
+                if planner.page_full() {
+                    break;
+                }
+                let allowed = match (item, &groups) {
+                    (Some(item), Some(groups)) => items
+                        .check_access_prefetched(item, "view", viewer, groups)
+                        .await
+                        .unwrap_or(false),
+                    (Some(item), None) => items
+                        .check_access(item, "view", viewer)
+                        .await
+                        .unwrap_or(false),
+                    (None, _) => false,
+                };
+                let kept = planner.offer(item.as_ref().map_or(Uuid::nil(), |i| i.id), allowed);
+                if kept && let Some(item) = item {
+                    visible.push(row);
+                    visible_ids.push(item.id);
+                }
+            }
+            planner.end_window(window.limit, got);
+        }
+        Ok((visible, visible_ids))
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
@@ -3045,6 +3243,9 @@ impl GatherService {
     /// must place no constraint. See [`Self::resolve_exposed_filters`].
     fn exposed_filter_is_unanswered(filter: &QueryFilter) -> bool {
         filter.exposed
+            // A filter naming an unregistered provider is never dropped as
+            // match-all: it must reach `resolve_ranked_filters` and fail there.
+            && !ranked::provider_name(filter).is_some_and(|name| !ranked::is_registered(name))
             && !matches!(
                 filter.operator,
                 FilterOperator::IsNull | FilterOperator::IsNotNull
@@ -3108,75 +3309,59 @@ impl GatherService {
         Ok(definition)
     }
 
-    /// Resolve `SemanticSimilarity` filters into a concrete `id IN (...)`
+    /// Resolve ranked candidate filters into a concrete `id IN (...)`
     /// predicate the query builder can express.
     ///
-    /// For each semantic filter: embed its text value via the configured
-    /// embedding provider, run a pgvector `similarity_search`, and rewrite the
-    /// filter to `id In [matched item ids]` (the ranked candidate set). The
-    /// rest of the gather definition then composes over those candidates.
+    /// Each ranked filter (`semantic_similarity`, or `ranked` naming a
+    /// provider) goes to its provider, which returns item ids best first; the
+    /// filter becomes `id In [ids]` and the rest of the gather composes over
+    /// those candidates. Item access applies to the rows afterwards, as for any
+    /// gather, so a provider can narrow a result and never widen it.
     ///
-    /// The ranked id order is also recorded on `QueryDefinition.relevance_order`
-    /// so the query builder can return results most-similar-first when the
-    /// gather defines no explicit `sorts`. An explicit gather sort overrides it
-    /// (see [`QueryDefinition::relevance_order`] and `add_sorts`).
+    /// The first ranked filter that produces ids sets
+    /// `QueryDefinition.relevance_order`, so an unsorted gather returns rows
+    /// best first. An explicit gather sort overrides it (see
+    /// [`QueryDefinition::relevance_order`] and `add_sorts`).
     ///
-    /// Degradation — any of: no AI/vector wiring, pgvector unavailable, no
-    /// embedding provider configured, empty query text, an embedding failure,
-    /// or zero matches — leaves the `SemanticSimilarity` filter *in place*. The
-    /// query builder's `SemanticSimilarity` arm then yields `FALSE` (no-match),
-    /// its documented safety-net role. This path never errors the surrounding
-    /// gather.
-    async fn resolve_semantic_filters(
+    /// A provider that finds nothing, or cannot run, leaves the filter in
+    /// place, which the query builder turns into no match. An empty `In` list
+    /// would instead drop the filter and widen the result.
+    ///
+    /// A filter naming a provider that is not registered fails the gather for
+    /// an administrator, with a message naming the plugin to enable, and lists
+    /// no rows for anyone else. Neither sees an unfiltered list.
+    async fn resolve_ranked_filters(
         &self,
         mut definition: QueryDefinition,
+        viewer: &UserContext,
     ) -> Result<QueryDefinition> {
-        // Fast path: nothing to embed if no semantic filters are present.
+        // Fast path: nothing to resolve if no ranked filters are present.
         if !definition
             .filters
             .iter()
-            .any(|f| f.operator == FilterOperator::SemanticSimilarity)
+            .any(|f| ranked::provider_name(f).is_some())
         {
             return Ok(definition);
         }
 
         let mut resolved_filters = Vec::with_capacity(definition.filters.len());
-        // The ranked candidate order from the first semantic filter that
-        // produces matches becomes the gather's relevance order. With a single
-        // semantic filter (the common case) this is unambiguous; if a gather
-        // ever combines two, the first one's ranking wins rather than an
-        // arbitrary interleave. Carried to the query builder so unsorted
-        // semantic gathers return most-similar-first.
         let mut relevance_order: Option<Vec<Uuid>> = None;
         let definition_network_wide = definition.network_wide;
         for filter in definition.filters {
-            if filter.operator != FilterOperator::SemanticSimilarity {
+            let Some(name) = ranked::provider_name(&filter) else {
                 resolved_filters.push(filter);
                 continue;
-            }
-
-            if let Some(ai) = &self.ai_providers
-                && ai
-                    .ai_allowed(crate::services::ai_switch::AiFeature::Search)
-                    .await
-                    .is_err()
-            {
-                let mut keyword = filter;
-                if keyword
-                    .value
-                    .as_string()
-                    .is_some_and(|text| text.chars().any(char::is_alphanumeric))
-                {
-                    keyword.operator = FilterOperator::FullTextSearch;
+            };
+            let Some(provider) = self.ranked_providers.get(name) else {
+                if viewer.is_admin() || viewer.has_permission("administer site") {
+                    anyhow::bail!("{}", ranked::unregistered_message(&filter.field, name));
                 }
-                resolved_filters.push(keyword);
+                tracing::error!(provider = %name, "gather names an unregistered ranked provider");
+                resolved_filters.push(filter);
                 continue;
-            }
-            match self
-                .semantic_candidate_ids(&filter, definition_network_wide)
-                .await
-            {
-                Some(ids) if !ids.is_empty() => {
+            };
+            match provider.candidates(&filter, definition_network_wide).await {
+                ranked::Candidates::Ranked(ids) if !ids.is_empty() => {
                     if relevance_order.is_none() {
                         relevance_order = Some(ids.clone());
                     }
@@ -3190,10 +3375,9 @@ impl GatherService {
                         widget: Default::default(),
                     });
                 }
-                // No candidates (degradation or zero matches): keep the
-                // semantic filter so the builder produces FALSE (no-match).
-                // An empty `In` list would instead *drop* the filter and widen
-                // the result set — exactly the wrong outcome.
+                ranked::Candidates::Replace(replacement) => resolved_filters.push(*replacement),
+                // No candidates: keep the ranked filter so the builder
+                // produces FALSE (no match).
                 _ => resolved_filters.push(filter),
             }
         }
@@ -3203,76 +3387,13 @@ impl GatherService {
         Ok(definition)
     }
 
-    /// What the usage log records a semantic filter's query embedding as.
-    const SEMANTIC_SEARCH_USAGE_SOURCE: &'static str =
-        crate::services::ai_provider::KernelAiSource::SemanticFilter
-            .entry()
-            .0;
-
-    /// Embed a semantic filter's query text and return the ranked candidate
-    /// item ids from pgvector, or `None` on any degradation path.
-    ///
-    /// `Some(vec)` (possibly empty) means the search ran; `None` means the
-    /// search could not run (no wiring, unavailable, no provider, empty text,
-    /// or an error) and the caller must fall back to no-match.
-    ///
-    /// The candidates are the request's blog's items in a `host` scope, and
-    /// every blog's for a `network_wide` gather on the network host (hosted
-    /// tenancy part 6), the rows the gather itself may show.
-    async fn semantic_candidate_ids(
-        &self,
-        filter: &QueryFilter,
-        network_wide: bool,
-    ) -> Option<Vec<Uuid>> {
-        let (Some(ai), Some(store)) = (&self.ai_providers, &self.vector_store) else {
-            return None;
-        };
-
-        // pgvector unavailable → graceful no-match (preserves prior behavior).
-        if !store.is_available().await {
-            return None;
-        }
-
-        let query_text = filter.value.as_string()?;
-        let query_text = query_text.trim();
-        if query_text.is_empty() {
-            return None;
-        }
-
-        let caller = crate::services::ai_provider::AiCaller::kernel(
-            Self::SEMANTIC_SEARCH_USAGE_SOURCE,
-            false,
-        );
-        let embedding = match ai.embed(query_text, &caller).await {
-            Ok(Some(result)) => result,
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::warn!(error = %e, "semantic filter embedding failed; returning no-match");
-                return None;
-            }
-        };
-
-        // Over-fetch the candidate pool (Story 3.4 / D-26): access filtering runs
-        // after this cap, so a restricted viewer needs a deeper pool than the
-        // historical top-100 to avoid starvation. Bounded by `semantic_search_max`.
-        let tenant = crate::tenant_scope::current()
-            .filter(|scope| !(network_wide && scope.network_host))
-            .map(|scope| scope.tenant);
-        match store
-            .similarity_search_for(
-                &embedding.vector,
-                &embedding.model,
-                self.access.semantic_search_max,
-                tenant,
-            )
-            .await
-        {
-            Ok(results) => Some(results.into_iter().map(|r| r.item_id).collect()),
-            Err(e) => {
-                tracing::warn!(error = %e, "semantic similarity_search failed; returning no-match");
-                None
-            }
-        }
+    /// The messages for every filter of `definition` that names a ranked
+    /// candidate provider the kernel does not register, each naming the plugin
+    /// to enable. The save paths (the admin editor, a config import) refuse a
+    /// definition with any; a run answers it through
+    /// `resolve_ranked_filters`.
+    pub fn ranked_provider_errors(definition: &QueryDefinition) -> Vec<String> {
+        ranked::unregistered_provider_errors(definition)
     }
 
     /// Resolve custom filter extensions by calling each handler's resolve phase.
@@ -3601,7 +3722,7 @@ impl GatherService {
         // tenancy part 5): the same rule as `register_query`'s update.
         let result = sqlx::query(
             "DELETE FROM gather_query WHERE query_id = $1 \
-             AND ($3 OR tenant_id IS NULL OR tenant_id = $2)",
+             AND ($3 OR tenant_id = $2::uuid OR (tenant_id IS NULL AND $2::uuid IS NULL))",
         )
         .bind(query_id)
         .bind(crate::tenant_scope::job_tenant())
@@ -3609,7 +3730,9 @@ impl GatherService {
         .execute(&self.pool)
         .await
         .context("failed to delete query")?;
-        if result.rows_affected() == 0 && !self.owner_admits(query_id) {
+        if result.rows_affected() == 0
+            && (!self.owner_admits(query_id) || crate::tenant_scope::blog_host_tenant().is_some())
+        {
             return Ok(false);
         }
 
@@ -4032,6 +4155,11 @@ impl GatherService {
             if filter.operator == FilterOperator::SemanticSimilarity {
                 errors.push(format!(
                     "Filter '{}' in a filter group cannot be semantic_similarity",
+                    filter.field
+                ));
+            } else if ranked::provider_name(filter).is_some() {
+                errors.push(format!(
+                    "Filter '{}' in a filter group cannot be a ranked candidate filter",
                     filter.field
                 ));
             }

@@ -101,6 +101,8 @@ pub struct FormBuilder {
     /// What the person the form is for may upload, shown on a file field
     /// (`with_upload_limit`). `None` shows no size.
     upload_limit: Option<crate::file::UploadLimitSummary>,
+    /// Whether the title may be left empty (`with_title_optional`).
+    title_optional: bool,
 }
 
 /// Weight of the title element: first.
@@ -128,7 +130,16 @@ impl FormBuilder {
             layout_allowed: false,
             field_kinds: Default::default(),
             upload_limit: None,
+            title_optional: false,
         }
+    }
+
+    /// Leave the title element optional: the type's `at_least_one` rule
+    /// naming the title decides whether it is needed
+    /// ([`crate::content::rules::TypeRules::title_optional`]).
+    pub fn with_title_optional(mut self, optional: bool) -> Self {
+        self.title_optional = optional;
+        self
     }
 
     /// Tell a file field what the person the form is for may upload, so it
@@ -264,8 +275,10 @@ impl FormBuilder {
             .unwrap_or_else(|| "Title".to_string());
         let mut title = FormElement::textfield()
             .title(title_label)
-            .required()
             .weight(TITLE_WEIGHT);
+        if !self.title_optional {
+            title = title.required();
+        }
         if let Some(item) = item {
             title = title.default_value(item.title.clone());
         }
@@ -372,6 +385,9 @@ impl FormBuilder {
             let mut elements = vec![(name.clone(), widget)];
             if matches!(field.field_type, FieldType::TextLong) {
                 elements.push((format!("{name}_format"), self.format_select(value, mode)));
+            }
+            if matches!(field.field_type, FieldType::DateTime) {
+                elements.push((format!("{name}_zone"), self.zone_select(field, value, mode)));
             }
             if matches!(field.field_type, FieldType::Link) {
                 let mut title = FormElement::textfield()
@@ -604,6 +620,32 @@ impl FormBuilder {
             .collect()
     }
 
+    /// The time zone select beside a `DateTime` field's picker: every IANA
+    /// zone grouped by region, on the stored zone, else the field's default
+    /// zone, else UTC.
+    fn zone_select(
+        &self,
+        field: &FieldDefinition,
+        value: Option<&serde_json::Value>,
+        mode: FieldMode,
+    ) -> FormElement {
+        let zone = field_value::form_datetime_zone(value)
+            .unwrap_or_else(|| crate::content::datetime::default_zone(&field.settings));
+        let groups = crate::content::datetime::zone_option_groups();
+        let mut select = FormElement::select(Vec::new())
+            .title(format!("{} time zone", field.label))
+            .option_groups(groups)
+            .data_options()
+            .default_value(zone);
+        if field.required {
+            select = select.required();
+        }
+        if mode == FieldMode::ReadOnly {
+            select = select.disabled();
+        }
+        select
+    }
+
     /// The single value widget for `field`.
     ///
     /// `mode` is never [`FieldMode::Hidden`] here — the callers skip those
@@ -635,6 +677,15 @@ impl FormBuilder {
                 FormElement::checkbox().default_value(field_value::form_checked(value))
             }
             FieldType::Date => FormElement::input("date").default_value(text),
+            FieldType::DateTime => {
+                // A stored time with seconds needs a one second step, or the
+                // browser refuses the value it was given when it is saved again.
+                let mut e = FormElement::input("datetime-local");
+                if text.len() > 16 {
+                    e = e.attribute("step", "1");
+                }
+                e.default_value(text)
+            }
             FieldType::Email => FormElement::input("email").default_value(text),
             // Not `type="url"`: that input type refuses a local path like
             // `/item/<uuid>`, which a Link must accept.

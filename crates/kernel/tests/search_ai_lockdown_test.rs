@@ -208,7 +208,7 @@ async fn make_conference(app: &'static TestApp, title: &str, published: bool, bo
                 status: Some(i16::from(published)),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({ "field_body": { "value": body } })),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02", "field_body": { "value": body } })),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("B282 lockdown test".to_string()),
@@ -297,21 +297,26 @@ fn anon_with_access() -> UserContext {
 // (a) The old free-text shape is refused outright.
 // =============================================================================
 
-/// A `context` or `excerpts` field is no longer silently accepted: the strict
-/// request shape (`deny_unknown_fields`) refuses it with 400, rather than
-/// quietly building a prompt from it as `main` does.
+/// An `excerpts` field is refused with 400 by the strict request shape
+/// (`deny_unknown_fields`). `context`, the canonical Scolta bundle's field, is
+/// accepted but never reaches the prompt, and with no result it names nothing
+/// to summarize, so the provider is not called.
 #[test]
 fn summarize_refuses_the_old_free_text_shape() {
     run_test(async {
         let app = shared_app().await;
-        let _stub = ready(app).await;
+        let stub = ready(app).await;
         let (status, body) = post_json(
             app,
             "/api/v1/search/summarize",
             serde_json::json!({"query": "rust", "context": "anything the browser likes"}),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            stub.captured_bodies().is_empty(),
+            "browser text must not be prompted"
+        );
 
         let (status, body) = post_json(
             app,

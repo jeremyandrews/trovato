@@ -15,6 +15,25 @@
 # --no-report`, so each of its shards links only its own share of the
 # instrumented test binaries.
 #
+# Two more modes (B219), for CI's Test job, which compiles once and runs on
+# shards that compile nothing:
+#
+#   PREBUILD=<manifest> ./scripts/ci-test-shard.sh
+#       Builds every target a shard could be given, whatever the shard
+#       count: the kernel's bundleable targets as ONE bundle,
+#       `ci_shard_bundle_all`, and the rest as their own binaries, in one
+#       cargo invocation, and writes <manifest>, which names each binary
+#       (below, "THE PREBUILT MANIFEST"). Runs nothing; needs no SHARD.
+#   PREBUILT=<manifest> SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-test-shard.sh
+#       Runs the shard's targets from the binaries <manifest> names, exactly
+#       as a shard runs them from its own build (the same partition, one
+#       process per target, `--exact` names from the bundle), and builds
+#       nothing. A target of the shard that the manifest does not name fails
+#       the shard.
+#
+# Unset, both, the script builds the shard's own binaries and runs them, as
+# it always did; a local run needs neither.
+#
 # Deliberately free of bash-4isms (no mapfile, no associative arrays) so it runs
 # on a developer machine, including macOS's bash 3.2. A CI script nobody can
 # execute locally is a script that only gets debugged by pushing.
@@ -28,17 +47,29 @@ set -euo pipefail
 PASS_TIME_FILE="${PASS_TIME_FILE:-}"
 # shellcheck disable=SC2034 # read by the trap below
 PASS_START=$(date +%s)
-# BUNDLE_SRC, once set below, is the generated bundle source, removed on
-# exit so it is never left behind as a target of a local `cargo test`.
+# BUNDLE_SRC, once set below, is the generated bundle sources, one a line,
+# removed on exit so none is left behind as a target of a local `cargo test`.
 BUNDLE_SRC=""
 finish() {
   if [ -n "$PASS_TIME_FILE" ]; then echo $(( $(date +%s) - PASS_START )) > "$PASS_TIME_FILE"; fi
-  if [ -n "$BUNDLE_SRC" ]; then rm -f "$BUNDLE_SRC"; fi
+  printf '%s\n' "$BUNDLE_SRC" | while read -r f; do [ -z "$f" ] || rm -f "$f"; done
 }
 trap finish EXIT
 
-SHARD="${SHARD:?SHARD must be set}"
-TOTAL_SHARDS="${TOTAL_SHARDS:?TOTAL_SHARDS must be set}"
+PREBUILD="${PREBUILD:-}"
+PREBUILT="${PREBUILT:-}"
+if [ -n "$PREBUILD" ] && [ -n "$PREBUILT" ]; then
+  echo "::error::PREBUILD builds the binaries and PREBUILT runs them; set one"
+  exit 1
+fi
+if [ -n "$PREBUILD" ]; then
+  # Every target, not one shard's: `all` names the bundle and its directory.
+  SHARD=all
+  TOTAL_SHARDS=1
+else
+  SHARD="${SHARD:?SHARD must be set}"
+  TOTAL_SHARDS="${TOTAL_SHARDS:?TOTAL_SHARDS must be set}"
+fi
 
 # The target list is enumerated from `cargo metadata` rather than hard-coded,
 # and partitioned over the whole enumerated list (see the partition below).
@@ -53,9 +84,10 @@ TOTAL_SHARDS="${TOTAL_SHARDS:?TOTAL_SHARDS must be set}"
 #
 # One target is left out by name: `cluster_test`, which needs the two node
 # harness and runs in the `cluster` job; here it would only skip itself. So
-# is the kernel's `ci_shard_bundle_<shard>`, the file this script writes for
-# itself (below), when another shard's run in the same checkout has one in
-# place or a run that was killed left it behind. The name is the kernel's
+# is the kernel's `ci_shard_bundle_<shard>` (or `ci_shard_bundle_all`, the
+# PREBUILD bundle), the file this script writes for itself (below), when
+# another shard's run in the same checkout has one in place or a run that
+# was killed left it behind. The name is the kernel's
 # alone: a target of that name in another package would be selected by the
 # same `--test` flag, so it is refused.
 #
@@ -72,10 +104,10 @@ ALL=$(
              | .targets[] | select(.kind[] == "test")
              | "\($p) \(.name)"' \
     | grep -v -e ' cluster_test$' \
-    | grep -v -E '^trovato-kernel ci_shard_bundle(_[0-9]+)?$' \
+    | grep -v -E '^trovato-kernel ci_shard_bundle(_[0-9]+|_all(_[0-9]+)?)?$' \
     | sort
 )
-RESERVED=$(printf '%s\n' "$ALL" | grep -E ' ci_shard_bundle(_[0-9]+)?$' || true)
+RESERVED=$(printf '%s\n' "$ALL" | grep -E ' ci_shard_bundle(_[0-9]+|_all(_[0-9]+)?)?$' || true)
 if [ -n "$RESERVED" ]; then
   echo "::error::$(printf '%s' "$RESERVED" | tr '\n' ' ')- the target name ci_shard_bundle is taken by the kernel's generated bundle (scripts/ci-test-shard.sh); rename the target"
   exit 1
@@ -155,12 +187,46 @@ PLAN=$(printf '%s\n' "$ALL" | awk -v n="$TOTAL_SHARDS" -v wf="$WEIGHTS" '
 
 printf '%s\n' "$PLAN" | awk '$1 == "@load" {print "  planned load, shard " $2 ": " $3 " s"}'
 
-MINE=$(printf '%s\n' "$PLAN" | awk -v s="$SHARD" '$1 == s {print $2, $3}')
+if [ -n "$PREBUILD" ]; then
+  # Every target the partition places, whichever shard it places it on.
+  if [ -n "${ONLY:-}" ] || [ -n "${PLAN_FILE:-}" ]; then
+    echo "::error::PREBUILD builds every target; ONLY and PLAN_FILE select a shard's"
+    exit 1
+  fi
+  MINE=$(printf '%s\n' "$PLAN" | awk '$1 ~ /^[0-9]+$/ {print $2, $3}')
+else
+  MINE=$(printf '%s\n' "$PLAN" | awk -v s="$SHARD" '$1 == s {print $2, $3}')
+fi
 
 COUNT=$(printf '%s\n' "$MINE" | grep -c . || true)
 if [ "$COUNT" -eq 0 ]; then
   echo "::error::shard $SHARD selected no targets out of $TOTAL"
   exit 1
+fi
+
+# ONLY, when set, is a space separated list of target names: the shard runs
+# those of its targets and no others, with the partition unchanged, so each
+# still shares its database with what came before it in its own shard only
+# as far as the list allows. scripts/ci-flake-hunt.sh sets it for --filter;
+# CI never does. A list that names none of this shard's targets fails.
+if [ -n "${ONLY:-}" ]; then
+  MINE=$(printf '%s\n' "$MINE" | ONLY="$ONLY" awk '
+    BEGIN { n = split(ENVIRON["ONLY"], o, " "); for (i = 1; i <= n; i++) want[o[i]] = 1 }
+    $2 in want')
+  COUNT=$(printf '%s\n' "$MINE" | grep -c . || true)
+  if [ "$COUNT" -eq 0 ]; then
+    echo "::error::shard $SHARD has none of the targets named in ONLY ($ONLY)"
+    exit 1
+  fi
+fi
+
+# PLAN_FILE, when set, gets this shard's `<package> <target>` lines and the
+# script stops there: scripts/test-all.sh runs every shard of the partition at
+# once on one machine, and asks this script which targets are whose so it does
+# not keep a second copy of the partition. CI never sets it.
+if [ -n "${PLAN_FILE:-}" ]; then
+  printf '%s\n' "$MINE" > "$PLAN_FILE"
+  exit 0
 fi
 echo "shard $SHARD runs $COUNT of $TOTAL target(s):"
 printf '%s\n' "$MINE" | sed 's/^/  /'
@@ -266,6 +332,12 @@ CARGO_TEST="${CARGO_TEST:-cargo test}"
 if [ -z "${BUNDLE:-}" ]; then
   if [ "$CARGO_TEST" = "cargo test" ]; then BUNDLE=1; else BUNDLE=0; fi
 fi
+# The prebuilt binaries are the bundle and `cargo test`'s own, so the two
+# modes that use them take neither BUNDLE=0 nor another CARGO_TEST.
+if { [ -n "$PREBUILD" ] || [ -n "$PREBUILT" ]; } && { [ "$BUNDLE" != 1 ] || [ "$CARGO_TEST" != "cargo test" ]; }; then
+  echo "::error::PREBUILD and PREBUILT use the bundle and cargo test: unset BUNDLE and CARGO_TEST"
+  exit 1
+fi
 BUNDLE_NAME="ci_shard_bundle_$SHARD"
 # Where the kernel package is; its tests' own checks (scripts/ci-scripts-test.sh)
 # point it elsewhere.
@@ -289,18 +361,45 @@ fi
 
 STASH_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/ci-bundle/$SHARD"
 mkdir -p "$STASH_DIR"
-if [ -n "$BUNDLED" ]; then
-  {
-    echo "//! Generated by scripts/ci-test-shard.sh for one CI shard, and removed"
-    echo "//! when it exits: this shard's kernel targets compiled as one binary."
-    echo "//! Never committed (.gitignore); see the script for why."
-    printf '%s\n' "$SPLIT" | awk '$1 == "B" { printf "\n#[path = \"%s\"]\nmod %s;\n", $3, $2 }'
-  } > "$STASH_DIR/next.rs"
-  if ! cmp -s "$STASH_DIR/next.rs" "$STASH_DIR/$BUNDLE_NAME.rs"; then
-    mv "$STASH_DIR/next.rs" "$STASH_DIR/$BUNDLE_NAME.rs"
-  fi
-  BUNDLE_SRC="$KERNEL_DIR/tests/$BUNDLE_NAME.rs"
-  cp -p "$STASH_DIR/$BUNDLE_NAME.rs" "$BUNDLE_SRC"
+
+# BUNDLE_PARTS, PREBUILD only: how many bundles the kernel's targets are
+# split into, round robin in name order, as ci_shard_bundle_all_1 to _N (one,
+# the default, is ci_shard_bundle_all). rustc checks one crate on one core,
+# so one bundle of every target is minutes of a single core while the
+# others idle; a few parts compile side by side. A fixed number, not the
+# shard count: the build must not depend on how the tests are shared out.
+PARTS="${BUNDLE_PARTS:-1}"
+case "$PARTS" in '' | *[!0-9]* | 0) echo "::error::BUNDLE_PARTS must be a number from 1: '$PARTS'"; exit 1 ;; esac
+if [ "$PARTS" != 1 ] && [ -z "$PREBUILD" ]; then
+  echo "::error::BUNDLE_PARTS splits the PREBUILD bundle only"
+  exit 1
+fi
+# PARTOF: `<target> <bundle name>` for every bundled target of this run.
+if [ "$PARTS" = 1 ]; then
+  PARTOF=$(printf '%s\n' "$BUNDLED" | awk -v b="$BUNDLE_NAME" 'NF { print $1, b }')
+else
+  PARTOF=$(printf '%s\n' "$BUNDLED" | awk -v b="$BUNDLE_NAME" -v n="$PARTS" 'NF { print $1, b "_" (k++ % n) + 1 }')
+fi
+BUNDLES=$(printf '%s\n' "$PARTOF" | awk 'NF { print $2 }' | sort -u)
+
+if [ -n "$BUNDLED" ] && [ -z "$PREBUILT" ]; then
+  for b in $BUNDLES; do
+    {
+      echo "//! Generated by scripts/ci-test-shard.sh for one CI shard (or, as"
+      echo "//! ci_shard_bundle_all, for every shard), and removed when it exits:"
+      echo "//! the shard's kernel targets compiled as one binary."
+      echo "//! Never committed (.gitignore); see the script for why."
+      printf '%s\n' "$SPLIT" | PARTOF="$PARTOF" awk -v b="$b" '
+        BEGIN { n = split(ENVIRON["PARTOF"], r, "\n"); for (i = 1; i <= n; i++) { split(r[i], f, " "); part[f[1]] = f[2] } }
+        $1 == "B" && part[$2] == b { printf "\n#[path = \"%s\"]\nmod %s;\n", $3, $2 }'
+    } > "$STASH_DIR/next.rs"
+    if ! cmp -s "$STASH_DIR/next.rs" "$STASH_DIR/$b.rs"; then
+      mv "$STASH_DIR/next.rs" "$STASH_DIR/$b.rs"
+    fi
+    BUNDLE_SRC="$BUNDLE_SRC
+$KERNEL_DIR/tests/$b.rs"
+    cp -p "$STASH_DIR/$b.rs" "$KERNEL_DIR/tests/$b.rs"
+  done
 fi
 
 if [ "$BUNDLE" != 1 ]; then
@@ -319,26 +418,95 @@ fi
 
 REST_FLAGS=$(printf '%s\n' "$REST" | awk 'NF {printf " --test %s", $2}')
 BUILD_FLAGS="$REST_FLAGS"
-if [ -n "$BUNDLED" ]; then BUILD_FLAGS="$BUILD_FLAGS --test $BUNDLE_NAME"; fi
+for b in $BUNDLES; do BUILD_FLAGS="$BUILD_FLAGS --test $b"; done
 
 # Built first, every binary of the shard in one cargo invocation (above for
 # why one), so the time each target reports is its tests' alone. cargo's
 # own messages go to the log as they always did; the JSON on stdout names
-# the bundle's executable.
-echo "::group::cargo test --no-run --workspace$BUILD_FLAGS"
-# shellcheck disable=SC2086 # BUILD_FLAGS is a built-up argument list
-if ! cargo test --no-run --workspace $BUILD_FLAGS --message-format json-render-diagnostics > "$STASH_DIR/artifacts.json"; then
-  echo "::error::building shard $SHARD's test binaries failed (above)"
+# the bundle's executable. With PREBUILT, nothing is built: the manifest
+# names the binaries.
+if [ -z "$PREBUILT" ]; then
+  echo "::group::cargo test --no-run --workspace$BUILD_FLAGS"
+  # shellcheck disable=SC2086 # BUILD_FLAGS is a built-up argument list
+  if ! cargo test --no-run --workspace $BUILD_FLAGS --message-format json-render-diagnostics > "$STASH_DIR/artifacts.json"; then
+    echo "::error::building shard $SHARD's test binaries failed (above)"
+    exit 1
+  fi
+  echo "::endgroup::"
+fi
+
+# executable <target name>: the test executable cargo built for it.
+executable() {
+  jq -r --arg n "$1" 'select(.reason? == "compiler-artifact" and .target.name == $n and .executable != null) | .executable' "$STASH_DIR/artifacts.json" 2>/dev/null | tail -1
+}
+
+# THE PREBUILT MANIFEST, written by PREBUILD and read by PREBUILT: one line
+# per binary or bundled target, every path absolute, as cargo gave it.
+#
+#   bundle <executable>                          a bundle (BUNDLE_PARTS)
+#   module <target> <executable>                 a kernel target, and the
+#                                                bundle that holds it
+#   test <package> <target> <executable> <dir>   a target outside the bundle,
+#                                                and its package directory
+#   bin <executable>                             a binary the tests start
+#                                                (CARGO_BIN_EXE_<name>)
+#
+# Every target the build was given is named, so a shard given a target the
+# build did not have fails rather than running none of its tests.
+#
+# The paths are the build's own, compiled into the binaries too (a test's
+# CARGO_MANIFEST_DIR and CARGO_BIN_EXE_<name>, and the fixture finds the
+# target directory from its own executable's path), so the binaries run
+# where they were built: CI's runners check out every job at the same path.
+# The packing and unpacking is the workflow's (.github/workflows/ci.yml,
+# Build tests); this script only names what to pack.
+if [ -n "$PREBUILD" ]; then
+  {
+    for b in $BUNDLES; do
+      exe=$(executable "$b")
+      [ -n "$exe" ] || { echo "::error::cargo built no $b binary" >&2; exit 1; }
+      echo "bundle $exe"
+      printf '%s\n' "$PARTOF" | awk -v b="$b" -v e="$exe" '$2 == b { print "module", $1, e }'
+    done
+    printf '%s\n' "$REST" | while read -r pkg t; do
+      [ -n "$t" ] || continue
+      line=$(jq -r --arg n "$t" 'select(.reason? == "compiler-artifact" and .target.name == $n and (.target.kind | index("test")) and .executable != null) | "\(.executable) \(.manifest_path)"' "$STASH_DIR/artifacts.json" | tail -1)
+      [ -n "$line" ] || { echo "::error::cargo built no binary for $pkg's $t" >&2; exit 1; }
+      # shellcheck disable=SC2086 # two fields, split on purpose
+      set -- $line
+      echo "test $pkg $t $1 $(dirname "$2")"
+    done
+    jq -r 'select(.reason? == "compiler-artifact" and (.target.kind | index("bin")) and .executable != null) | "bin \(.executable)"' "$STASH_DIR/artifacts.json" | sort -u
+  } > "$PREBUILD.next"
+  if [ "$(grep -c '^module ' "$PREBUILD.next" || true)" -ne "$(printf '%s\n' "$BUNDLED" | grep -c . || true)" ] \
+    || [ "$(grep -c '^test ' "$PREBUILD.next" || true)" -ne "$(printf '%s\n' "$REST" | grep -c . || true)" ]; then
+    echo "::error::the manifest does not name every target (above)"
+    exit 1
+  fi
+  mv "$PREBUILD.next" "$PREBUILD"
+  echo "wrote $PREBUILD: $(grep -c '^module ' "$PREBUILD" || true) kernel target(s) in $(grep -c '^bundle ' "$PREBUILD" || true) bundle(s), $(grep -c '^test ' "$PREBUILD" || true) other target(s), $(grep -c '^bin ' "$PREBUILD" || true) binary(ies)"
+  df -h /
+  exit 0
+fi
+
+# prebuilt <kind> [<target>]: a manifest line's fields after the kind, for
+# PREBUILT; for a `module` or `test` line, the one for that target.
+prebuilt() {
+  awk -v k="$1" -v t="${2:-}" '
+    $1 == k && (t == "" || (k == "module" && $2 == t) || (k == "test" && $3 == t)) { $1 = ""; sub(/^ /, ""); print; exit }' "$PREBUILT"
+}
+if [ -n "$PREBUILT" ] && [ ! -r "$PREBUILT" ]; then
+  echo "::error::cannot read the prebuilt manifest $PREBUILT"
   exit 1
 fi
-echo "::endgroup::"
 
-# run_bundled <target>: one target's tests from the bundle, in a process of
-# their own, labelled as the target's (see THE BUNDLE above). The process
-# gets what cargo gives a test process that these tests read: the package
-# directory as its working directory, CARGO_MANIFEST_DIR and CARGO.
+# run_bundled <target>: one target's tests from the bundle that holds it, in
+# a process of their own, labelled as the target's (see THE BUNDLE above).
+# The process gets what cargo gives a test process that these tests read:
+# the package directory as its working directory, CARGO_MANIFEST_DIR and
+# CARGO.
 run_bundled() {
-  local t=$1 names
+  local t=$1 names bin
   echo "     Running tests/$t.rs (ci_shard_bundle::$t)"
   # Every bundled target has a names file (below), empty when it has no
   # tests; a missing or unreadable one is a failure, not a target of none.
@@ -351,40 +519,60 @@ run_bundled() {
     printf '\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n'
     return 0
   fi
+  bin=$(cat "$STASH_DIR/owner/$t")
   # shellcheck disable=SC2086 # one argument per test name
   (cd "$KERNEL_DIR" && env RUSTC_BOOTSTRAP=1 CARGO_MANIFEST_DIR="$KERNEL_DIR" CARGO="$(command -v cargo)" \
-    "$BUNDLE_BIN" --exact $names -Z unstable-options --report-time 2>&1) \
+    "$bin" --exact $names -Z unstable-options --report-time 2>&1) \
     | sed "s/^test $t::/test /"
 }
 
 if [ -n "$BUNDLED" ]; then
-  BUNDLE_BIN=$(jq -r --arg n "$BUNDLE_NAME" 'select(.reason? == "compiler-artifact" and .target.name == $n and .executable != null) | .executable' "$STASH_DIR/artifacts.json" 2>/dev/null | tail -1)
-  if [ -z "$BUNDLE_BIN" ] || [ ! -x "$BUNDLE_BIN" ]; then
-    echo "::error::cargo built no $BUNDLE_NAME binary"
-    exit 1
+  # owner/<target>: the bundle that holds it. Built here, the one bundle;
+  # prebuilt, the manifest's `module` line, which every bundled target of
+  # the shard must have.
+  rm -rf "$STASH_DIR/names" "$STASH_DIR/owner"
+  mkdir "$STASH_DIR/names" "$STASH_DIR/owner"
+  if [ -n "$PREBUILT" ]; then
+    for t in $BUNDLED; do
+      bin=$(prebuilt module "$t" | awk '{ print $2 }')
+      if [ -z "$bin" ]; then
+        echo "::error::the prebuilt manifest $PREBUILT has no bundle holding $t"
+        exit 1
+      fi
+      printf '%s\n' "$bin" > "$STASH_DIR/owner/$t"
+    done
+  else
+    bin=$(executable "$BUNDLE_NAME")
+    for t in $BUNDLED; do printf '%s\n' "$bin" > "$STASH_DIR/owner/$t"; done
   fi
-  # The bundle's tests, listed once and split by target into names/<target>,
-  # one file for every bundled target (empty for a target with no tests).
-  # A listing that fails or names no test at all fails the shard: an empty
-  # list would otherwise read as targets with nothing to run.
-  if ! "$BUNDLE_BIN" --list --format terse > "$STASH_DIR/list.txt"; then
-    echo "::error::listing the tests of $BUNDLE_NAME failed"
-    exit 1
-  fi
-  rm -rf "$STASH_DIR/names"
-  mkdir "$STASH_DIR/names"
+  # The tests of each bundle the shard runs from, listed once and split by
+  # target into names/<target>, one file for every bundled target (empty for
+  # a target with no tests). A listing that fails or names no test at all
+  # fails the shard: an empty list would otherwise read as targets with
+  # nothing to run.
   for t in $BUNDLED; do : > "$STASH_DIR/names/$t"; done
-  awk -v d="$STASH_DIR/names" '
-    / test$/ && index($0, "::") {
-      sub(/: test$/, ""); m = substr($0, 1, index($0, "::") - 1)
-      # One file open at a time: BSD awk limits how many a program holds.
-      if (m != last) { if (last != "") close(d "/" last); last = m }
-      print >> (d "/" m); n++
+  cat "$STASH_DIR"/owner/* | sort -u > "$STASH_DIR/bins"
+  while read -r bin; do
+    if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+      echo "::error::no bundle binary $bin${PREBUILT:+ (from $PREBUILT)}"
+      exit 1
+    fi
+    if ! "$bin" --list --format terse > "$STASH_DIR/list.txt"; then
+      echo "::error::listing the tests of $(basename "$bin") failed"
+      exit 1
+    fi
+    awk -v d="$STASH_DIR/names" '
+      / test$/ && index($0, "::") {
+        sub(/: test$/, ""); m = substr($0, 1, index($0, "::") - 1)
+        # One file open at a time: BSD awk limits how many a program holds.
+        if (m != last) { if (last != "") close(d "/" last); last = m }
+        print >> (d "/" m); n++
+      }
+      END { exit n == 0 }' "$STASH_DIR/list.txt" || {
+      echo "::error::$(basename "$bin") lists no tests"
+      exit 1
     }
-    END { exit n == 0 }' "$STASH_DIR/list.txt" || {
-    echo "::error::$BUNDLE_NAME lists no tests"
-    exit 1
-  }
+  done < "$STASH_DIR/bins"
 fi
 
 echo "::group::run this shard's targets"
@@ -396,7 +584,26 @@ echo "::group::run this shard's targets"
 RESULT=0
 {
   failed=0
-  if [ -n "$REST_FLAGS" ]; then
+  if [ -n "$REST_FLAGS" ] && [ -n "$PREBUILT" ]; then
+    # Each from the binary the manifest names, as `cargo test` runs it: in
+    # its package directory, with CARGO_MANIFEST_DIR and CARGO, and the
+    # line `cargo test` prints before it, which the timings read.
+    while read -r pkg t; do
+      [ -n "$t" ] || continue
+      # shellcheck disable=SC2046 # the manifest's fields, split on purpose
+      set -- $(prebuilt test "$t")
+      if [ "$#" -ne 4 ] || [ "$1" != "$pkg" ] || [ ! -x "$3" ]; then
+        echo "::error::the prebuilt manifest $PREBUILT has no binary for $pkg's $t"
+        failed=1
+        continue
+      fi
+      echo "     Running tests/$t.rs ($3)"
+      (cd "$4" && env RUSTC_BOOTSTRAP=1 CARGO_MANIFEST_DIR="$4" CARGO="$(command -v cargo)" \
+        "$3" -Z unstable-options --report-time 2>&1) || failed=1
+    done <<EOF
+$REST
+EOF
+  elif [ -n "$REST_FLAGS" ]; then
     # shellcheck disable=SC2086
     cargo test --no-fail-fast --workspace $REST_FLAGS -- -Z unstable-options --report-time 2>&1 || failed=1
   fi

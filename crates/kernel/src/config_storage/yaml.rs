@@ -83,6 +83,7 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     // After ITEM_TYPE: a lens configuration is checked against its type's
     // fields when it is saved.
     entity_types::LENS,
+    entity_types::VOTE_KIND,
     entity_types::CATEGORY,
     entity_types::TAG,
     entity_types::SEARCH_FIELD_CONFIG,
@@ -175,6 +176,11 @@ struct VarYaml {
 pub struct ConfigOpResult {
     pub counts: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
+    /// Files an import into one blog skipped, each named in a warning.
+    pub skipped: usize,
+    /// Entities an import into one blog found already stored as the file
+    /// says, so left alone.
+    pub unchanged: usize,
 }
 
 impl ConfigOpResult {
@@ -361,6 +367,7 @@ fn serialize_entity(entity: &ConfigEntity, warnings: &mut Vec<String>) -> Option
         ConfigEntity::MenuLink(m) => serde_yml::to_string(m),
         ConfigEntity::TextFormat(f) => serde_yml::to_string(f),
         ConfigEntity::Lens(l) => serde_yml::to_string(l),
+        ConfigEntity::VoteKind(k) => serde_yml::to_string(k),
         // The bytes are written beside it by `export_config`; `data` is never
         // serialized.
         ConfigEntity::File(f) => serde_yml::to_string(f),
@@ -514,12 +521,25 @@ pub async fn export_config(
     // rows warns once.
     let mut undeclared: HashSet<(String, String)> = HashSet::new();
 
+    // An export of one blog (`--blog`) writes that blog's own rows alone.
+    let blog = crate::tenant_scope::blog_host_tenant();
     for entity_type in &order {
         let entity_type = entity_type.as_str();
-        let entities = storage
+        let mut entities = storage
             .list(entity_type, None)
             .await
             .with_context(|| format!("failed to list {entity_type} entities"))?;
+        if let Some(blog) = blog {
+            entities = blog_rows(
+                storage,
+                pool,
+                blog,
+                entity_type,
+                entities,
+                &mut result.warnings,
+            )
+            .await?;
+        }
 
         let mut count = 0usize;
 
@@ -832,8 +852,13 @@ pub async fn import_config_with_env(
         &mut result.warnings,
         &mut failures,
         storage.upload_ceiling(),
+        &mut result.skipped,
     )
     .await?;
+    let blog = crate::tenant_scope::blog_host_tenant();
+    if let Some(blog) = blog {
+        narrow_to_blog(storage, pool, blog, &mut parsed, &mut result, &mut failures).await?;
+    }
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
     debug!(
         files = parsed_total,
@@ -846,7 +871,11 @@ pub async fn import_config_with_env(
     validate_references(storage, pool, &mut parsed, &mut failures).await;
     validate_gather_feeds(storage, &parsed, &mut failures).await;
     validate_record_gather_fields(storage, &parsed, &mut failures);
+    validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
+    // An `env:` value is the operator's, never resolved into a blog's row.
+    let no_env = |_: &str| None;
+    let env: &SecretLookup = if blog.is_some() { &no_env } else { env };
     resolve_secrets(storage, pool, &mut parsed, env, &mut failures).await;
 
     if !failures.is_empty() {
@@ -855,6 +884,10 @@ pub async fn import_config_with_env(
             imported: BTreeMap::new(),
         }
         .into());
+    }
+
+    if blog.is_some() {
+        drop_unchanged(storage, pool, &mut parsed, &mut result).await?;
     }
 
     if dry_run {
@@ -881,8 +914,10 @@ pub async fn import_config_with_env(
     for entity_type in order {
         // Once the plugins are enabled or disabled as the set says, bring the
         // enabled ones' tables up to date, as the server would at boot, so
-        // their rows have somewhere to go.
+        // their rows have somewhere to go. Not from one blog's import, which
+        // enables nothing and changes no network schema.
         if entity_type != entity_types::PLUGIN_STATUS
+            && blog.is_none()
             && !migrated
             && let Some(plugins) = storage.plugins()
         {
@@ -996,6 +1031,296 @@ pub async fn import_config_with_env(
     Ok(result)
 }
 
+/// Keep, of an import into `blog`, what a blog holds: a variable no blog
+/// holds, or a row of a plugin table that names no blog, is skipped with a
+/// warning naming it; a plugin row takes the blog, and is known by the key it
+/// is written under (its body's, whatever its file is named); and a file
+/// whose id another blog or the network holds fails, so nothing at all is
+/// written. (Network only types never got this far: see
+/// [`read_and_validate_files_within`].)
+async fn narrow_to_blog(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    blog: Uuid,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    result: &mut ConfigOpResult,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    for (entity_type, entities) in parsed.iter_mut() {
+        let shape = if storage
+            .plugins()
+            .is_some_and(|p| p.owner(entity_type).is_some())
+        {
+            plugin_config::table_shape(pool, entity_type).await?
+        } else {
+            None
+        };
+        let type_reason = shape
+            .as_ref()
+            .filter(|shape| !shape.columns.iter().any(|c| c == "tenant_id"))
+            .map(|_| "this plugin table names no blog, so its rows are the network's");
+        let mut kept = Vec::new();
+        for mut pe in std::mem::take(entities) {
+            let reason = type_reason.or(match &pe.entity {
+                ConfigEntity::Variable { key, .. } => super::blog::variable_not_per_blog(key),
+                _ => None,
+            });
+            if let Some(reason) = reason {
+                result
+                    .warnings
+                    .push(format!("skipped {}: {reason}", pe.filename));
+                result.skipped += 1;
+                continue;
+            }
+            if let (ConfigEntity::PluginRow(row), Some(shape)) = (&mut pe.entity, &shape) {
+                row.row
+                    .insert("tenant_id".to_string(), blog.to_string().into());
+                row.id = plugin_config::row_id(shape, &row.row);
+            }
+            kept.push(pe);
+        }
+        if !kept.is_empty() {
+            let keys: Vec<String> = kept.iter().map(|pe| pe.entity.id()).collect();
+            let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
+            let keys: HashSet<String> = keys.into_iter().collect();
+            let refuse = |pe: &ParsedEntity, why: String| ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!("{why}, and an import into a blog never writes there"),
+            };
+            let mut admitted = Vec::new();
+            for pe in kept {
+                let id = pe.entity.id();
+                if held.other_blog.contains(&id)
+                    || (held.network.contains(&id)
+                        && !same_as_stored(storage, pool, entity_type, &pe).await?)
+                {
+                    failures.push(refuse(
+                        &pe,
+                        format!("{entity_type} '{id}' is stored on another blog or the network"),
+                    ));
+                } else if held.network.contains(&id) {
+                    // What every blog inherits, as the file says it (a built
+                    // in text format, a `stages` tag): the blog has it.
+                    result.warnings.push(format!(
+                        "skipped {}: the network holds it as the file says, and the blog \
+                         inherits it",
+                        pe.filename
+                    ));
+                    result.skipped += 1;
+                    continue;
+                }
+                admitted.push(pe);
+            }
+            kept = admitted;
+            for pe in &kept {
+                if let ConfigEntity::TextFormat(format) = &pe.entity
+                    && let Err(e) = text_format_problem(format)
+                {
+                    failures.push(ConfigImportFailure {
+                        filename: pe.filename.clone(),
+                        error: format!("{e:#}"),
+                    });
+                }
+            }
+
+            // A row named from outside the set is one of the blog's own: a
+            // menu link's parent, and a tile's machine name, unique across
+            // every blog.
+            if entity_type == entity_types::MENU_LINK {
+                let parents: Vec<String> = kept
+                    .iter()
+                    .filter_map(|pe| menu_link_of(pe)?.parent_id.map(|p| p.to_string()))
+                    .collect();
+                let held = super::blog::holders(storage, pool, entity_type, blog, &parents).await?;
+                for pe in &kept {
+                    if let Some(parent) = menu_link_of(pe).and_then(|l| l.parent_id)
+                        && !keys.contains(&parent.to_string())
+                        && (held.network.contains(&parent.to_string())
+                            || held.other_blog.contains(&parent.to_string()))
+                    {
+                        failures.push(refuse(
+                            pe,
+                            format!(
+                                "its parent menu link {parent} is another blog's or the network's"
+                            ),
+                        ));
+                    }
+                }
+            }
+            if entity_type == entity_types::TILE {
+                let names: Vec<String> = kept
+                    .iter()
+                    .filter_map(|pe| match &pe.entity {
+                        ConfigEntity::Tile(t) => Some(t.machine_name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let taken = super::blog::tile_names_held_elsewhere(pool, blog, &names).await?;
+                for pe in &kept {
+                    if let ConfigEntity::Tile(t) = &pe.entity
+                        && taken.contains(&t.machine_name)
+                    {
+                        failures.push(refuse(
+                            pe,
+                            format!(
+                                "tile machine name '{}' is held by another blog or the network",
+                                t.machine_name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        *entities = kept;
+    }
+    Ok(())
+}
+
+/// The admin form's rules for a text format, as the current scope applies
+/// them. A built-in format's filter is checked against what it ships with.
+fn text_format_problem(format: &crate::content::text_format::TextFormat) -> Result<()> {
+    let shipped = crate::content::text_format::built_in()
+        .into_iter()
+        .find(|f| f.format == format.format);
+    let problems = crate::content::text_format::validate(format, shipped.as_ref());
+    if let Some((_, message)) = problems.first() {
+        anyhow::bail!("invalid text format {}: {message}", format.format);
+    }
+    Ok(())
+}
+
+/// Leave out of an import into one blog every entity already stored as its
+/// file says, so that importing a blog's own export reports no change.
+async fn drop_unchanged(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    result: &mut ConfigOpResult,
+) -> Result<()> {
+    for (entity_type, entities) in parsed.iter_mut() {
+        let mut kept = Vec::new();
+        for pe in std::mem::take(entities) {
+            if same_as_stored(storage, pool, entity_type, &pe).await? {
+                result.unchanged += 1;
+            } else {
+                kept.push(pe);
+            }
+        }
+        *entities = kept;
+    }
+    Ok(())
+}
+
+/// Whether `pe` is stored, as the current scope sees it, exactly as its file
+/// says. Compared as an export writes them, which leaves out what the store
+/// keeps for itself (a gather's timestamps).
+async fn same_as_stored(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    entity_type: &str,
+    pe: &ParsedEntity,
+) -> Result<bool> {
+    let Some(stored) = storage.load(entity_type, &pe.entity.id()).await? else {
+        return Ok(false);
+    };
+    let written = entity_yaml(&stored);
+    Ok(written.is_some()
+        && written == entity_yaml(&pe.entity)
+        && same_bytes(&stored, &pe.entity)
+        && same_parents(pool, pe).await?)
+}
+
+/// An entity as its export file holds it (a tag without its parents, which
+/// [`same_parents`] compares).
+fn entity_yaml(entity: &ConfigEntity) -> Option<String> {
+    let mut ignored = Vec::new();
+    match entity {
+        ConfigEntity::Tag(tag) => serialize_tag_entity(tag, Vec::new(), &mut ignored),
+        // Where an export put the bytes (two files of one name take two
+        // paths) is not stored; the bytes are compared by `same_bytes`.
+        ConfigEntity::File(file) => serialize_entity(
+            &ConfigEntity::File(super::ConfigFile {
+                path: String::new(),
+                ..file.clone()
+            }),
+            &mut ignored,
+        ),
+        other => serialize_entity(other, &mut ignored),
+    }
+}
+
+/// Whether a file's stored bytes are the set's.
+fn same_bytes(stored: &ConfigEntity, incoming: &ConfigEntity) -> bool {
+    match (stored, incoming) {
+        (ConfigEntity::File(a), ConfigEntity::File(b)) => a.data == b.data,
+        _ => true,
+    }
+}
+
+/// Whether a tag's stored parents are the ones its file names (a file naming
+/// none leaves them as they are).
+async fn same_parents(pool: &PgPool, pe: &ParsedEntity) -> Result<bool> {
+    let ConfigEntity::Tag(tag) = &pe.entity else {
+        return Ok(true);
+    };
+    if pe.tag_parents.is_empty() {
+        return Ok(true);
+    }
+    let mut stored: Vec<Uuid> = Tag::get_parents(pool, tag.id)
+        .await?
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    let mut declared = pe.tag_parents.clone();
+    stored.sort();
+    declared.sort();
+    Ok(stored == declared)
+}
+
+/// Of `entities`, the ones an export of `blog` writes: its own rows, never a
+/// network only type, nor a row the blog only inherits from the network.
+async fn blog_rows(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    blog: Uuid,
+    entity_type: &str,
+    entities: Vec<ConfigEntity>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ConfigEntity>> {
+    let plugin_table = storage
+        .plugins()
+        .is_some_and(|p| p.owner(entity_type).is_some());
+    if super::blog::network_only(entity_type).is_some()
+        || (plugin_table && !super::blog::plugin_table_is_per_blog(pool, entity_type).await?)
+    {
+        return Ok(Vec::new());
+    }
+    // A blog's variables are read from its own settings already.
+    if entity_type == entity_types::VARIABLE {
+        return Ok(entities
+            .into_iter()
+            .filter(|entity| {
+                let ConfigEntity::Variable { key, .. } = entity else {
+                    return true;
+                };
+                let reason = super::blog::variable_not_per_blog(key);
+                if let Some(reason) = reason
+                    && !RUNTIME_STATE_KEYS.contains(&key.as_str())
+                {
+                    warnings.push(format!("not exported: variable '{key}': {reason}"));
+                }
+                reason.is_none()
+            })
+            .collect());
+    }
+    let keys: Vec<String> = entities.iter().map(ConfigEntity::id).collect();
+    let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
+    Ok(entities
+        .into_iter()
+        .filter(|entity| held.own.contains(&entity.id()))
+        .collect())
+}
+
 /// Refuse a gather in the set whose feed path, or derived Atom path, another
 /// gather's feed already declares or derives: the check the admin form runs
 /// ([`crate::gather::GatherService::validate_feed_paths`]), against the
@@ -1042,6 +1367,26 @@ async fn validate_gather_feeds(
         ) {
             failures.push(ConfigImportFailure {
                 filename: (*filename).to_string(),
+                error,
+            });
+        }
+    }
+}
+
+/// Refuse, before anything is written, a gather whose filter names a ranked
+/// candidate provider the kernel does not register, so a dry run reports it
+/// and a real import never applies part of the set.
+fn validate_gather_providers(
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::GATHER_QUERY).into_iter().flatten() {
+        let Some(query) = pe.entity.as_gather_query() else {
+            continue;
+        };
+        for error in crate::gather::GatherService::ranked_provider_errors(&query.definition) {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
                 error,
             });
         }
@@ -1195,6 +1540,7 @@ async fn validate_references(
     validate_menu_link_parents(storage, parsed, failures).await;
     validate_role_permissions(pool, parsed, failures).await;
     validate_workflow(pool, parsed, failures).await;
+    validate_moderation_workflows(pool, parsed, failures).await;
     let none = crate::content::field_kinds::FieldKinds::default();
     // A kind counts when its plugin is enabled once the set is imported.
     let incoming: Vec<super::ConfigPluginStatus> = parsed
@@ -1214,12 +1560,37 @@ async fn validate_references(
         Err(_) => storage.field_kinds().unwrap_or(&none).clone(),
     };
     validate_item_type_fields(parsed, &kinds, failures);
+    validate_item_comment_modes(parsed, failures);
     validate_item_field_values(pool, parsed, &kinds, failures).await;
 }
 
+/// Refuse an imported item whose `comment_mode` is not one the item form
+/// offers, rather than store it as "inherit" and leave comments as the type
+/// has them.
+fn validate_item_comment_modes(
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::ITEM).into_iter().flatten() {
+        if let ConfigEntity::Item(item) = &pe.entity
+            && let Some(mode) = &item.comment_mode
+            && !["inherit", "open", "closed", "hidden"].contains(&mode.as_str())
+        {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!(
+                    "comment_mode '{mode}' is not one of inherit, open, closed or hidden"
+                ),
+            });
+        }
+    }
+}
+
 /// Refuse an imported item type whose field definitions the kernel cannot
-/// hold ([`crate::content::field_values::field_definition_problem`]), as the
-/// admin field form and a plugin's declaration are refused.
+/// hold ([`crate::content::field_values::field_definition_problem`]), or whose
+/// rules across fields and title constraints it cannot
+/// ([`crate::content::rules::type_problem`]), as the admin forms, the type
+/// registry and a plugin's declaration refuse them.
 fn validate_item_type_fields(
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
     kinds: &crate::content::field_kinds::FieldKinds,
@@ -1259,22 +1630,31 @@ fn validate_item_type_fields(
                 });
             }
         }
+        if let Some(problem) =
+            crate::content::rules::type_problem(&definitions, &item_type.settings)
+        {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: problem,
+            });
+        }
     }
 }
 
 /// Put every imported item's field values in their canonical shape
 /// ([`crate::content::field_value::canonicalize_field_values`]: a
 /// Telephone's `e164`, a Link without its empty members), as every other
-/// write path does, then run them through the field value check the item
-/// service runs on every write
-/// ([`crate::content::field_values::check_field_values`]): cardinality, and
-/// that a `CategoryReference` field holds tags of its category. Before the
-/// first write, so a refused value imports nothing, and what is written is
-/// what passed.
+/// write path does, then run them through the judgement every item write
+/// gets ([`crate::content::item_checks::check_write`]): constraints, shape,
+/// cardinality, and that a `CategoryReference` field holds tags of its
+/// category. Before the first write, so a refused value imports nothing, and
+/// what is written is what passed. An item the database already holds is
+/// judged as an update: a value it keeps as stored is not judged again.
 ///
 /// A type and a tag count when they are in the set or already in the
 /// database; the set wins, as it is what the import is about to write. One
-/// query for the types the set does not carry and one for the tags.
+/// query for the types the set does not carry, one for the tags and one for
+/// the stored items.
 async fn validate_item_field_values(
     pool: &PgPool,
     parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
@@ -1311,13 +1691,30 @@ async fn validate_item_field_values(
             .filter_map(|d| serde_json::from_value(d.clone()).ok())
             .collect()
     };
-    let mut definitions: HashMap<String, Vec<FieldDefinition>> = parsed
-        .get(entity_types::ITEM_TYPE)
-        .into_iter()
-        .flatten()
-        .filter_map(|pe| pe.entity.as_item_type())
-        .map(|t| (t.type_name.clone(), parse_fields(t.settings.get("fields"))))
-        .collect();
+    // Each type's field definitions, and its rules across fields and title
+    // constraints.
+    let type_checks = |name: &str,
+                       settings: &serde_json::Value,
+                       title_label: Option<&str>|
+     -> (Vec<FieldDefinition>, crate::content::rules::TypeRules) {
+        let defs = parse_fields(settings.get("fields"));
+        let rules =
+            crate::content::rules::TypeRules::from_settings(name, settings, &defs, title_label);
+        (defs, rules)
+    };
+    let mut definitions: HashMap<String, (Vec<FieldDefinition>, crate::content::rules::TypeRules)> =
+        parsed
+            .get(entity_types::ITEM_TYPE)
+            .into_iter()
+            .flatten()
+            .filter_map(|pe| pe.entity.as_item_type())
+            .map(|t| {
+                (
+                    t.type_name.clone(),
+                    type_checks(&t.type_name, &t.settings, t.title_label.as_deref()),
+                )
+            })
+            .collect();
     let missing: Vec<String> = item_types
         .into_iter()
         .filter(|t| !definitions.contains_key(t))
@@ -1325,17 +1722,22 @@ async fn validate_item_field_values(
         .into_iter()
         .collect();
     if !missing.is_empty() {
-        match sqlx::query_as::<_, (String, Option<serde_json::Value>)>(
-            "SELECT type, settings -> 'fields' FROM item_type WHERE type = ANY($1)",
+        match sqlx::query_as::<_, (String, serde_json::Value, Option<String>)>(
+            "SELECT type, COALESCE(settings, '{}'::jsonb), title_label FROM item_type \
+             WHERE type = ANY($1) \
+             UNION ALL SELECT type, COALESCE(settings, '{}'::jsonb), title_label \
+             FROM blog_item_type WHERE tenant_id = $2 AND type = ANY($1)",
         )
         .bind(&missing)
+        // Under `--blog`, the blog's own types too (`NULL` matches none).
+        .bind(crate::tenant_scope::blog_host_tenant())
         .fetch_all(pool)
         .await
         {
-            Ok(rows) => definitions.extend(
-                rows.into_iter()
-                    .map(|(name, fields)| (name, parse_fields(fields.as_ref()))),
-            ),
+            Ok(rows) => definitions.extend(rows.into_iter().map(|(name, settings, label)| {
+                let checks = type_checks(&name, &settings, label.as_deref());
+                (name, checks)
+            })),
             Err(e) => {
                 failures.push(ConfigImportFailure {
                     filename: first_filename,
@@ -1348,7 +1750,7 @@ async fn validate_item_field_values(
 
     for pe in parsed.get_mut(entity_types::ITEM).into_iter().flatten() {
         if let ConfigEntity::Item(item) = &mut pe.entity
-            && let Some(defs) = definitions.get(&item.item_type)
+            && let Some((defs, _)) = definitions.get(&item.item_type)
         {
             crate::content::field_value::canonicalize_field_values(
                 &mut item.fields,
@@ -1381,7 +1783,7 @@ async fn validate_item_field_values(
         .flat_map(|(_, item)| {
             definitions
                 .get(&item.item_type)
-                .map(|defs| field_values::category_tag_ids(&item.fields, defs, None))
+                .map(|(defs, _)| field_values::category_tag_ids(&item.fields, defs, None))
                 .unwrap_or_default()
         })
         .filter(|id| !categories.contains_key(id))
@@ -1405,11 +1807,50 @@ async fn validate_item_field_values(
         }
     }
 
+    // An item the target already holds is an update: a value it keeps as
+    // stored is not judged again, as on every other write path.
+    let ids: Vec<Uuid> = items.iter().map(|(_, item)| item.id).collect();
+    let stored: HashMap<Uuid, (String, serde_json::Value)> =
+        match sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
+            "SELECT id, title, fields FROM item WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|(id, title, fields)| (id, (title, fields)))
+                .collect(),
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: items[0].0.filename.clone(),
+                    error: format!("failed to read the stored items the set updates: {e:#}"),
+                });
+                return;
+            }
+        };
+
     for (pe, item) in items {
-        let Some(defs) = definitions.get(&item.item_type) else {
+        let Some((defs, type_rules)) = definitions.get(&item.item_type) else {
             continue;
         };
-        let errors = field_values::check_field_values(&item.fields, defs, None, &categories, kinds);
+        let stored = stored.get(&item.id);
+        // The one judgement every item write runs: constraints, then shape,
+        // cardinality and categories, then the type's rules and title
+        // constraints.
+        let errors = crate::content::item_checks::check_write(
+            defs,
+            type_rules,
+            Some(&item.fields),
+            stored.map(|(_, fields)| fields),
+            crate::content::item_checks::Titles {
+                input: &item.title,
+                stored: stored.map(|(title, _)| title.as_str()),
+            },
+            &categories,
+            kinds,
+        );
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),
@@ -1769,7 +2210,53 @@ async fn known_permissions(pool: &PgPool) -> std::result::Result<HashSet<String>
         .await
         .map_err(|e| format!("failed to read the text formats: {e:#}"))?;
     known.extend(formats.iter().filter_map(|f| f.permission()));
+    // `vote <kind>` and `view <kind> results` for every stored vote kind.
+    let kinds = crate::votes::kinds::list(pool)
+        .await
+        .map_err(|e| format!("failed to read the vote kinds: {e:#}"))?;
+    known.extend(
+        kinds
+            .iter()
+            .flat_map(|k| [k.vote_permission(), k.results_permission()]),
+    );
+    // `use <workflow> transition <id>` for every transition of every stored
+    // moderation workflow (B301), the same dynamic-permission pattern.
+    let stored_workflows_value =
+        crate::models::SiteConfig::get(pool, crate::content::moderation::WORKFLOWS_KEY)
+            .await
+            .map_err(|e| format!("failed to read the moderation workflows: {e:#}"))?;
+    let stored_workflows = crate::content::moderation::all_stored(stored_workflows_value.as_ref());
+    known.extend(
+        crate::content::moderation::derived_permissions(&stored_workflows)
+            .into_iter()
+            .map(|p| p.name),
+    );
     Ok(known)
+}
+
+/// The permissions an incoming `moderation.workflows` variable in this
+/// import grants, added to `known` so a role file and a new workflow can
+/// arrive in the same import ([`known_permissions`] only sees what is
+/// already stored).
+fn extend_with_incoming_moderation_permissions(
+    known: &mut HashSet<String>,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+) {
+    let Some(vars) = parsed.get(entity_types::VARIABLE) else {
+        return;
+    };
+    for pe in vars {
+        if let ConfigEntity::Variable { key, value } = &pe.entity
+            && key == crate::content::moderation::WORKFLOWS_KEY
+            && let Ok(workflows) = crate::content::moderation::parse_workflows(value)
+        {
+            known.extend(
+                crate::content::moderation::derived_permissions(&workflows)
+                    .into_iter()
+                    .map(|p| p.name),
+            );
+        }
+    }
 }
 
 /// Reject a `workflow.editorial` variable the kernel could not use as written.
@@ -1833,6 +2320,193 @@ async fn validate_workflow(
     }
 }
 
+/// Reject a `moderation.workflows` variable `config import` is about to
+/// store (B301).
+///
+/// [`crate::content::moderation::problems`] catches everything the value says
+/// about itself: an unknown state, a workflow with no published state, and so
+/// on. This adds what needs the database and the rest of the import set:
+///
+/// - a content type, stored or arriving in this same import, naming a
+///   moderation workflow that is in neither the incoming value nor already
+///   stored;
+/// - a workflow change that drops a state some stored `item_revision` of a
+///   type using that workflow still holds, since nothing in this run rewrites
+///   stored revisions (`UPGRADING.md`): one count query per removed state,
+///   scoped to the types that use the workflow.
+async fn validate_moderation_workflows(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let incoming = parsed.get(entity_types::VARIABLE).and_then(|vars| {
+        vars.iter().find_map(|pe| match &pe.entity {
+            ConfigEntity::Variable { key, value }
+                if key == crate::content::moderation::WORKFLOWS_KEY =>
+            {
+                Some((pe, value.clone()))
+            }
+            _ => None,
+        })
+    });
+
+    if let Some((pe, value)) = &incoming {
+        for error in crate::content::moderation::problems(value) {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error,
+            });
+        }
+    }
+
+    // A batch with neither a workflow replacement nor a content type cannot
+    // change any assignment: skip the reads.
+    if incoming.is_none()
+        && parsed
+            .get(entity_types::ITEM_TYPE)
+            .is_none_or(Vec::is_empty)
+    {
+        return;
+    }
+
+    let stored_value =
+        match crate::models::SiteConfig::get(pool, crate::content::moderation::WORKFLOWS_KEY).await
+        {
+            Ok(value) => value,
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: "(moderation workflows)".to_string(),
+                    error: format!("failed to read the stored moderation workflows: {e:#}"),
+                });
+                return;
+            }
+        };
+
+    // The workflows this import set can actually supply: the incoming value
+    // if there is one, else what is already stored.
+    let effective: HashMap<String, crate::content::moderation::ModerationWorkflow> =
+        match &incoming {
+            Some((_, value)) => crate::content::moderation::all_stored(Some(value)),
+            None => crate::content::moderation::all_stored(stored_value.as_ref()),
+        }
+        .into_iter()
+        .map(|w| (w.id.clone(), w))
+        .collect();
+
+    // Every moderated type, stored or incoming, and the workflow id it names.
+    let mut type_workflow: HashMap<String, String> = HashMap::new();
+    match ItemType::list(pool).await {
+        Ok(rows) => {
+            for row in rows {
+                if crate::content::moderation::is_moderated(&row.settings) {
+                    type_workflow.insert(
+                        row.type_name,
+                        crate::content::moderation::workflow_of(&row.settings),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            failures.push(ConfigImportFailure {
+                filename: "(moderation workflows)".to_string(),
+                error: format!("failed to read the content types: {e:#}"),
+            });
+            return;
+        }
+    }
+    if let Some(types) = parsed.get(entity_types::ITEM_TYPE) {
+        for pe in types {
+            if let ConfigEntity::ItemType(t) = &pe.entity {
+                if crate::content::moderation::is_moderated(&t.settings) {
+                    type_workflow.insert(
+                        t.type_name.clone(),
+                        crate::content::moderation::workflow_of(&t.settings),
+                    );
+                } else {
+                    // The incoming type replaces the stored one: it no
+                    // longer depends on any workflow.
+                    type_workflow.remove(&t.type_name);
+                }
+            }
+        }
+    }
+
+    for (type_name, workflow_id) in &type_workflow {
+        if !effective.contains_key(workflow_id) {
+            failures.push(ConfigImportFailure {
+                filename: format!("item_type.{type_name}"),
+                error: format!(
+                    "content type '{type_name}' names the moderation workflow '{workflow_id}', \
+                     which is neither stored nor in this import"
+                ),
+            });
+        }
+    }
+
+    // A state an incoming workflow drops that a stored revision still holds,
+    // for one of the types that use it.
+    let Some((pe, _)) = &incoming else { return };
+    let stored: HashMap<String, crate::content::moderation::ModerationWorkflow> =
+        crate::content::moderation::all_stored(stored_value.as_ref())
+            .into_iter()
+            .map(|w| (w.id.clone(), w))
+            .collect();
+    for (id, new_workflow) in &effective {
+        let Some(old_workflow) = stored.get(id) else {
+            continue;
+        };
+        let new_states: HashSet<&str> = new_workflow.states.iter().map(|s| s.id.as_str()).collect();
+        let removed: Vec<&str> = old_workflow
+            .states
+            .iter()
+            .map(|s| s.id.as_str())
+            .filter(|s| !new_states.contains(s))
+            .collect();
+        if removed.is_empty() {
+            continue;
+        }
+        let types_using: Vec<String> = type_workflow
+            .iter()
+            .filter(|(_, w)| *w == id)
+            .map(|(t, _)| t.clone())
+            .collect();
+        if types_using.is_empty() {
+            continue;
+        }
+        for state in removed {
+            let count: i64 = match sqlx::query_scalar(
+                "SELECT COUNT(*) FROM item_revision r JOIN item i ON i.id = r.item_id \
+                 WHERE r.moderation_state = $1 AND i.type = ANY($2)",
+            )
+            .bind(state)
+            .bind(&types_using)
+            .fetch_one(pool)
+            .await
+            {
+                Ok(count) => count,
+                Err(e) => {
+                    failures.push(ConfigImportFailure {
+                        filename: pe.filename.clone(),
+                        error: format!(
+                            "failed to check stored revisions in state '{state}': {e:#}"
+                        ),
+                    });
+                    continue;
+                }
+            };
+            if count > 0 {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!(
+                        "workflow '{id}' drops state '{state}', which {count} stored revision(s) \
+                         of a type using it still hold"
+                    ),
+                });
+            }
+        }
+    }
+}
+
 /// Reject a role file that names a permission the kernel cannot account for.
 ///
 /// A permission is a bare string in `role_permissions`, so a typo is not a
@@ -1883,6 +2557,16 @@ async fn validate_role_permissions(
         }
     };
 
+    // And for every vote kind.
+    if let Some(kinds) = parsed.get(entity_types::VOTE_KIND) {
+        for pe in kinds {
+            if let ConfigEntity::VoteKind(kind) = &pe.entity {
+                known.insert(kind.vote_permission());
+                known.insert(kind.results_permission());
+            }
+        }
+    }
+
     // And for every text format the same set creates.
     if let Some(formats) = parsed.get(entity_types::TEXT_FORMAT) {
         for pe in formats {
@@ -1891,6 +2575,8 @@ async fn validate_role_permissions(
             }
         }
     }
+    // And for a `moderation.workflows` variable this same import carries.
+    extend_with_incoming_moderation_permissions(&mut known, parsed);
 
     for pe in roles {
         let Some(permissions) = pe.role_permissions.as_ref() else {
@@ -2104,6 +2790,7 @@ async fn read_and_validate_files(
         warnings,
         failures,
         DEFAULT_UPLOAD_MAX_FILE_SIZE,
+        &mut 0,
     )
     .await
 }
@@ -2116,6 +2803,7 @@ async fn read_and_validate_files_within(
     warnings: &mut Vec<String>,
     failures: &mut Vec<ConfigImportFailure>,
     upload_ceiling: u64,
+    skipped: &mut usize,
 ) -> Result<BTreeMap<String, Vec<ParsedEntity>>> {
     let mut grouped: BTreeMap<String, Vec<ParsedEntity>> = BTreeMap::new();
 
@@ -2173,6 +2861,15 @@ async fn read_and_validate_files_within(
         };
         let entity_type = entity_type.to_string();
         let filename_id = filename_id.to_string();
+        // Into one blog, a network only type is skipped unread: no file of
+        // it, well formed or not, stops the blog's own files.
+        if crate::tenant_scope::blog_host_tenant().is_some()
+            && let Some(reason) = super::blog::network_only(&entity_type)
+        {
+            warnings.push(format!("skipped {filename}: {reason}"));
+            *skipped += 1;
+            continue;
+        }
 
         let content = match tokio::fs::read_to_string(&path).await {
             Ok(c) => c,
@@ -2490,6 +3187,11 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             }
             Ok(ParsedFile::plain(ConfigEntity::Lens(lens)))
         }
+        entity_types::VOTE_KIND => {
+            let kind: crate::votes::VoteKind =
+                serde_yml::from_str(content).context("invalid vote_kind YAML")?;
+            Ok(ParsedFile::plain(ConfigEntity::VoteKind(kind)))
+        }
         entity_types::MENU_LINK => {
             let link: MenuLink = serde_yml::from_str(content).context("invalid menu_link YAML")?;
             Ok(ParsedFile::plain(ConfigEntity::MenuLink(link)))
@@ -2498,15 +3200,10 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             let format: crate::content::text_format::TextFormat =
                 serde_yml::from_str(content).context("invalid text_format YAML")?;
             // The admin form's rules, so an import cannot store a format the
-            // form would refuse. A built-in format's filter is checked against
-            // what it ships with.
-            let shipped = crate::content::text_format::built_in()
-                .into_iter()
-                .find(|f| f.format == format.format);
-            let problems = crate::content::text_format::validate(&format, shipped.as_ref());
-            if let Some((_, message)) = problems.first() {
-                anyhow::bail!("invalid text format {}: {message}", format.format);
-            }
+            // form would refuse. A blog's own rules are checked once the set is narrowed to what
+            // the blog holds (`narrow_to_blog`), so a network format the blog
+            // inherits as the file says passes here.
+            crate::tenant_scope::as_network(|| text_format_problem(&format))?;
             Ok(ParsedFile::plain(ConfigEntity::TextFormat(format)))
         }
         entity_types::FILE => {
@@ -2982,6 +3679,7 @@ mod tests {
             entity_types::MENU_LINK,
             entity_types::TEXT_FORMAT,
             entity_types::LENS,
+            entity_types::VOTE_KIND,
         ]
         .into_iter()
         .collect();

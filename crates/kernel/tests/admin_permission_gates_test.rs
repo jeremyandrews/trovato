@@ -426,7 +426,10 @@ async fn selectable_item(app: &TestApp, marker: &str, status: i16) -> Uuid {
                 status: Some(status),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({})),
+                fields: Some(serde_json::json!({
+                    "field_start_date": "2026-05-01",
+                    "field_end_date": "2026-05-02"
+                })),
                 stage_id: None,
                 language: Some("en".to_string()),
                 log: Some("bulk selection test".to_string()),

@@ -23,7 +23,10 @@
         {% endif %}
         {% for option in element.options %}
         <option value="{{ option.0 }}"{% if element.default_value is defined and element.default_value == option.0 %} selected{% endif %}>{% if element.data_options is defined and element.data_options %}{{ option.1 }}{% else %}{{ t(s=option.1) }}{% endif %}</option>
-        {% endfor %}
+        {% endfor %}{% if element.option_groups %}{% for group in element.option_groups %}
+        <optgroup label="{{ group.0 }}">{% for option in group.1 %}
+            <option value="{{ option.0 }}"{% if element.default_value is defined and element.default_value == option.0 %} selected{% endif %}>{{ option.1 }}</option>{% endfor %}
+        </optgroup>{% endfor %}{% endif %}
     </select>
 
     {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}

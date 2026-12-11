@@ -162,9 +162,9 @@ impl FontId {
         FontId::SystemSerif,
     ];
 
-    /// The face's facts. The sizes are provisional upper estimates of the
-    /// upstream WOFF2 files: part (e) ships the files, measures them and
-    /// replaces these numbers with the measured ones.
+    /// The face's facts. The sizes are those of the files in
+    /// `static/fonts/<id>/` in KB of 1000 bytes, rounded up; a test holds
+    /// them to the files.
     pub fn face(self) -> FontFace {
         let web = |roman_kb, italic_kb| FontFace {
             web: true,
@@ -173,15 +173,15 @@ impl FontId {
             italic_kb,
         };
         match self {
-            FontId::AtkinsonHyperlegibleNext => web(38, 40),
-            FontId::Literata => web(98, 104),
-            FontId::SourceSerif4 => web(72, 64),
-            FontId::Fraunces => web(84, 92),
-            FontId::Newsreader => web(88, 90),
-            FontId::PublicSans => web(46, 48),
+            FontId::AtkinsonHyperlegibleNext => web(49, 53),
+            FontId::Literata => web(98, 99),
+            FontId::SourceSerif4 => web(77, 60),
+            FontId::Fraunces => web(29, 36),
+            FontId::Newsreader => web(53, 56),
+            FontId::PublicSans => web(34, 36),
             FontId::JetbrainsMono => FontFace {
                 monospace: true,
-                ..web(54, 0)
+                ..web(93, 0)
             },
             FontId::SystemSans | FontId::SystemSerif => FontFace {
                 web: false,
@@ -243,13 +243,7 @@ impl<'de> Deserialize<'de> for TextSize {
     }
 }
 
-/// A palette a theme offers. Its light and dark token sets are part (d)'s;
-/// here only its id and name are read, and every other key is left for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Palette {
-    pub id: String,
-    pub name: String,
-}
+pub use super::palette::Palette;
 
 /// `[options]` in `theme.toml`: which structural options the theme offers,
 /// with which values, and which fonts. An option left out is not offered.
@@ -319,6 +313,14 @@ pub struct ThemeSchema {
     /// Its breakpoints, gap scale and colour tokens, which display settings
     /// are checked against (`theme::tokens`).
     pub tokens: super::tokens::ThemeTokens,
+}
+
+impl ThemeSchema {
+    /// The palette `settings` chose; `None` for a theme without palettes.
+    pub fn palette(&self, settings: &ThemeSettings) -> Option<&Palette> {
+        let id = settings.palette.as_deref()?;
+        self.palettes.iter().find(|p| p.id == id)
+    }
 }
 
 impl Default for ThemeSchema {
@@ -419,7 +421,7 @@ pub const FIELDS: &[&str] = &[
 ];
 
 /// `#rrggbb`, lowercased.
-fn parse_accent(value: &str) -> Option<String> {
+pub(crate) fn parse_accent(value: &str) -> Option<String> {
     let hex = value.strip_prefix('#')?;
     (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| format!("#{}", hex.to_ascii_lowercase()))
@@ -1050,16 +1052,7 @@ mod tests {
                 post_list: Some(PostList::Log),
                 ..Default::default()
             },
-            palettes: vec![
-                Palette {
-                    id: "bonaccia".into(),
-                    name: "Bonaccia".into(),
-                },
-                Palette {
-                    id: "burrasca".into(),
-                    name: "Burrasca".into(),
-                },
-            ],
+            palettes: crate::theme::palette::tests::fixtures()[..2].to_vec(),
             font_budget_kb: Some(250),
             font_budget_reason: "Literata roman and italic".into(),
             font_code: None,
@@ -1151,7 +1144,7 @@ mod tests {
 
     #[test]
     fn a_font_pair_over_the_budget_or_over_two_web_families_is_refused() {
-        // At the default budget, 120 KB: Literata roman and italic are 202.
+        // At the default budget, 120 KB: Literata roman and italic are 197.
         let mut schema = bolina();
         schema.font_budget_kb = DEFAULT_FONT_BUDGET_KB;
         let e = ThemeSettings::validate(
@@ -1193,7 +1186,7 @@ mod tests {
         );
         assert_eq!(
             font_kb(FontId::Literata, FontId::Literata, None),
-            98 + 104,
+            98 + 99,
             "a roman two roles share counts once"
         );
     }
@@ -1332,6 +1325,7 @@ mod tests {
             palettes: vec![Palette {
                 id: "masthead".into(),
                 name: "Masthead".into(),
+                ..crate::theme::palette::tests::fixtures().remove(2)
             }],
             ..Default::default()
         };
@@ -1387,6 +1381,7 @@ mod tests {
             palettes: vec![Palette {
                 id: "bonaccia".into(),
                 name: "Again".into(),
+                ..crate::theme::palette::tests::fixtures().remove(2)
             }],
             ..Default::default()
         };

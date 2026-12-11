@@ -145,6 +145,16 @@ async fn fetch(app: &TestApp, path: &str) -> String {
     String::from_utf8(body.to_vec()).expect("utf-8 body")
 }
 
+/// Every item chunk of the sitemap, joined: `/sitemap.xml` is an index of them.
+async fn fetch_sitemap(app: &TestApp) -> String {
+    let index = fetch(app, "/sitemap.xml").await;
+    let mut all = String::new();
+    for path in common::sitemap_chunk_paths(&index) {
+        all.push_str(&fetch(app, &path).await);
+    }
+    all
+}
+
 /// The defect, at the layer it lives: the served document's `<loc>` values were
 /// paths, which the sitemap protocol does not accept.
 #[test]
@@ -154,7 +164,7 @@ fn every_loc_the_route_serves_is_absolute() {
         let slug = format!("sitemap-absolute-{}", Uuid::now_v7().simple());
         let (_id, alias) = create_aliased_item(app, &slug).await;
 
-        let xml = fetch(app, "/sitemap.xml").await;
+        let xml = fetch_sitemap(app).await;
         let base = app.state.runtime().site_url.trim_end_matches('/');
 
         assert!(
@@ -189,7 +199,7 @@ fn a_translated_item_is_listed_at_every_address_with_alternates() {
         let (id, alias) = create_aliased_item(app, &slug).await;
         translate(app, id, "it").await;
 
-        let xml = fetch(app, "/sitemap.xml").await;
+        let xml = fetch_sitemap(app).await;
         let base = app.state.runtime().site_url.trim_end_matches('/');
 
         assert!(
@@ -228,7 +238,7 @@ fn an_untranslated_item_gets_one_entry() {
         let slug = format!("sitemap-single-{}", Uuid::now_v7().simple());
         let (_id, alias) = create_aliased_item(app, &slug).await;
 
-        let xml = fetch(app, "/sitemap.xml").await;
+        let xml = fetch_sitemap(app).await;
         let base = app.state.runtime().site_url.trim_end_matches('/');
 
         let entries = xml.matches(&format!("<loc>{base}{alias}</loc>")).count();
