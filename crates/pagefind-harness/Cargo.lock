@@ -7047,6 +7047,7 @@ dependencies = [
  "trovato-doc-convert",
  "trovato-sdk",
  "trovato-search-index",
+ "unicode-normalization",
  "url",
  "urlencoding",
  "uuid",

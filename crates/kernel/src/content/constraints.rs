@@ -11,6 +11,11 @@
 //! | `min`, `max` | `Integer`, `Float`, `Date` (compared as dates) | inclusive bounds |
 //! | `pattern` | `Text`, `Email`, `Telephone`, `Link` | a `regex` expression, anchored, at most 1 KB |
 //! | `allowed_values` | `Text`, `Integer` | the value is one of a list |
+//! | `unique` | `Text`, `Email`, `Integer`, `Link`, `Telephone`, `Date` | no other item of the type on the blog holds the value ([`crate::content::unique`]) |
+//!
+//! `unique` is not judged here: the database judges it when the claims are
+//! written ([`crate::content::item_write::apply_row_effects`]); its setting is
+//! checked with the rest ([`crate::content::unique::setting_problem`]).
 //!
 //! `required` is the definition's own `required` flag, and a `Text` field's
 //! `max_length` in its type is the default `max_length`. A `List` field keeps
@@ -63,13 +68,14 @@ pub const SHAPE: &str = "shape";
 pub const MAX_PATTERN_BYTES: usize = 1024;
 
 /// The keys `settings.constraints` may hold.
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "min_length",
     "max_length",
     "min",
     "max",
     "pattern",
     "allowed_values",
+    "unique",
 ];
 
 /// The message for a missing required value: the submission builder's own
@@ -295,6 +301,13 @@ fn read(field: &FieldDefinition) -> (Constraints<'_>, Vec<String>) {
             "min" | "max" => takes_bounds(t),
             "pattern" => takes_pattern(t),
             "allowed_values" => takes_allowed_values(t),
+            // Judged by its own rule, which covers the field types it takes.
+            "unique" => {
+                if let Some(problem) = crate::content::unique::setting_problem(t, value) {
+                    problems.push(problem);
+                }
+                continue;
+            }
             _ => {
                 problems.push(format!("'{key}' is not a constraint"));
                 continue;
@@ -416,7 +429,7 @@ fn text_of<'v>(field_type: &FieldType, value: &'v Value) -> Option<Cow<'v, str>>
 
 /// The whole number one value (or one allowed value) of an `Integer` field
 /// holds: a number without a fraction, or one written as text.
-fn integer_of(value: &Value) -> Option<i64> {
+pub(crate) fn integer_of(value: &Value) -> Option<i64> {
     let inner = value.get("value").unwrap_or(value);
     match inner {
         Value::Number(n) => n.as_i64(),
@@ -438,7 +451,7 @@ fn number_of(value: &Value) -> Option<f64> {
 
 /// The date one value of a `Date` field holds: an ISO date or date time, or
 /// unix seconds.
-fn date_of(value: &Value) -> Option<NaiveDate> {
+pub(crate) fn date_of(value: &Value) -> Option<NaiveDate> {
     let inner = value.get("value").unwrap_or(value);
     match inner {
         Value::String(s) => date_of_text(s),
@@ -869,7 +882,13 @@ mod tests {
             field(FieldType::TextLong, json!({ "allowed_values": ["a"] })),
             text(json!({ "min": 1 })),
             text(json!({ "max_length": -1 })),
-            text(json!({ "unique": true })),
+            text(json!({ "distinct": true })),
+            field(FieldType::TextLong, json!({ "unique": true })),
+            field(
+                FieldType::Email,
+                json!({ "unique": { "case_insensitive": true } }),
+            ),
+            text(json!({ "unique": "yes" })),
             text(json!("max_length")),
         ];
         for f in &cases {
@@ -962,7 +981,11 @@ mod tests {
 
     #[test]
     fn an_unknown_key_is_refused_even_when_null_and_integer_lists_hold_integers() {
-        assert!(definition_problem(&text(json!({ "unique": null }))).is_some());
+        assert!(definition_problem(&text(json!({ "distinct": null }))).is_some());
+        assert!(definition_problem(&text(json!({ "unique": true }))).is_none());
+        assert!(
+            definition_problem(&text(json!({ "unique": { "case_insensitive": true } }))).is_none()
+        );
         assert!(definition_problem(&text(json!({ "max_length": null }))).is_none());
         let words = field(
             FieldType::Integer,

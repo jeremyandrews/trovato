@@ -407,6 +407,19 @@ pub async fn seed(
                 &mut tx, item, ITEM_TYPE, &fields,
             )
             .await?;
+            // The row's side effects, as every item write runs them.
+            crate::content::item_write::apply_row_effects(
+                &mut tx,
+                None,
+                Some(crate::content::item_write::ItemRow {
+                    id: item,
+                    item_type: ITEM_TYPE,
+                    fields: &fields,
+                }),
+                crate::content::item_write::WriteStage::Row,
+            )
+            .await
+            .with_context(|| format!("claiming the unique values of {key}"))?;
             let mut parents: Vec<Uuid> = Vec::new();
             for (n, comment) in post.comment.iter().enumerate() {
                 let depth = usize::try_from(comment.depth)?;
