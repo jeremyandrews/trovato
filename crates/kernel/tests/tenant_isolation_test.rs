@@ -10258,7 +10258,11 @@ fn metric(app: &TestApp, prefix: &str) -> f64 {
 
 /// An anonymous GET of `path` on `host`: its status and the statements it
 /// ran, as the timing layer left them on the response.
-async fn anonymous_get_profiled(app: &TestApp, host: &str, path: &str) -> (StatusCode, Vec<String>) {
+async fn anonymous_get_profiled(
+    app: &TestApp,
+    host: &str,
+    path: &str,
+) -> (StatusCode, Vec<String>) {
     let response = app
         .request(
             Request::get(path)
@@ -10287,7 +10291,11 @@ async fn anonymous_get(app: &TestApp, host: &str, path: &str) -> StatusCode {
 /// the caches, then `times` more. Each warm request must run the same
 /// statements; returns them.
 async fn warm_statements(app: &TestApp, host: &str, path: &str, times: usize) -> Vec<String> {
-    assert_eq!(anonymous_get(app, host, path).await, StatusCode::OK, "{host}{path}");
+    assert_eq!(
+        anonymous_get(app, host, path).await,
+        StatusCode::OK,
+        "{host}{path}"
+    );
     let mut seen: Option<Vec<String>> = None;
     for _ in 0..times {
         let (status, statements) = anonymous_get_profiled(app, host, path).await;
@@ -10313,10 +10321,78 @@ fn resident_kib() -> u64 {
         .unwrap_or(0)
 }
 
+/// Two reads of each post in `items` (on `hosts`, a fixed stride apart)
+/// with a write before every tenth read, each in the post's own blog
+/// (`scopes`): the writes made and the item cache's hits and misses.
+async fn mixed_load(
+    app: &TestApp,
+    hosts: &[String],
+    items: &[Uuid],
+    scopes: &[Option<Uuid>],
+) -> (usize, f64, f64) {
+    let hits = || metric(app, "cache_hits_total{cache=\"item\"}");
+    let misses = || metric(app, "cache_misses_total{cache=\"item\"}");
+    let (hits_before, misses_before) = (hits(), misses());
+    let count = items.len();
+    let mut writes = 0;
+    for step in 0..(2 * count) {
+        // A fixed stride visits every post, in an order unlike the seed's.
+        let n = (step * 389) % count;
+        if step % 10 == 0 {
+            let context = admin_context();
+            let write = app.state.items().update(
+                items[n],
+                trovato_kernel::models::UpdateItem {
+                    title: Some(format!("bg4j scale post {n}, written {step}")),
+                    status: None,
+                    promote: None,
+                    sticky: None,
+                    fields: None,
+                    log: None,
+                    stage_id: None,
+                    author_id: None,
+                    created: None,
+                },
+                &context,
+            );
+            match scopes[n] {
+                Some(blog) => tenant_scope::scope(scope_of(blog), write).await,
+                None => write.await,
+            }
+            .expect("a write");
+            writes += 1;
+        }
+        assert_eq!(
+            anonymous_get(app, &hosts[n], &format!("/item/{}", items[n])).await,
+            StatusCode::OK
+        );
+    }
+    (writes, hits() - hits_before, misses() - misses_before)
+}
+
+/// A blog's request on a network of 1,000 blogs runs the statements a single
+/// site's runs: none added by host mode, none added per blog.
 #[test]
 fn a_thousand_blogs_cost_no_statement_per_request() {
     count_statements();
-    run_test(async {
+    run_test(scale_run(false));
+}
+
+/// The design doc's measured figures (hosted tenancy part 11): the item
+/// cache's hit rate with writes spread over 1,000 blogs, against a single
+/// site under the same load, and the memory each blog costs. A benchmark,
+/// run by hand as `scripts/bench.sh` is (it takes minutes and prints what it
+/// measured); it asserts what the test above does.
+#[test]
+#[ignore = "a benchmark: cargo test --test tenant_isolation_test -- --ignored --nocapture"]
+fn measure_a_thousand_blogs() {
+    count_statements();
+    run_test(scale_run(true));
+}
+
+/// The statement comparison, and with `full` the measurements.
+async fn scale_run(full: bool) {
+    {
         let host = scale_app(true);
         let single = scale_app(false);
         let (admin, _) = admin_on(host, SCALE_NETWORK_HOST).await;
@@ -10339,13 +10415,8 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
             });
         }
         let single_host = "localhost";
-        let single_item_page = warm_statements(
-            single,
-            single_host,
-            &format!("/item/{single_item}"),
-            20,
-        )
-        .await;
+        let single_item_page =
+            warm_statements(single, single_host, &format!("/item/{single_item}"), 20).await;
         let single_front = warm_statements(single, single_host, "/", 20).await;
 
         // One blog first, then 999 more: the count must not move with the
@@ -10408,31 +10479,65 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
         wait_for_route(host, &hosts[SCALE_BLOGS - 1], ids[SCALE_BLOGS - 1]).await;
         let memory_routed = resident_kib();
 
-        let mut items = Vec::with_capacity(SCALE_BLOGS);
+        // A post on every blog when measuring, else on the first and last.
+        let mut items = vec![Uuid::nil(); SCALE_BLOGS];
         for (n, id) in ids.iter().enumerate() {
-            items.push(
-                item_on(host, *id, &format!("bg4j scale post {n}"), admin, json!({}))
+            if full || n == 0 || n == SCALE_BLOGS - 1 {
+                items[n] = item_on(host, *id, &format!("bg4j scale post {n}"), admin, json!({}))
                     .await
-                    .expect("a post on each blog"),
-            );
+                    .expect("a post on each blog");
+            }
         }
 
-        let blog_item_page = warm_statements(
-            host,
-            &hosts[0],
-            &format!("/item/{}", items[0]),
-            20,
-        )
-        .await;
+        let blog_item_page =
+            warm_statements(host, &hosts[0], &format!("/item/{}", items[0]), 20).await;
         let blog_front = warm_statements(host, &hosts[0], "/", 20).await;
         let last = SCALE_BLOGS - 1;
-        let last_item_page = warm_statements(
-            host,
-            &hosts[last],
-            &format!("/item/{}", items[last]),
-            20,
-        )
-        .await;
+        let last_item_page =
+            warm_statements(host, &hosts[last], &format!("/item/{}", items[last]), 20).await;
+
+        println!(
+            "BG4j scale: statements per warm anonymous request: item page {} single site, \
+             {} on the first of {SCALE_BLOGS} blogs, {} on the last; front page {} single \
+             site, {} on a blog",
+            single_item_page.len(),
+            blog_item_page.len(),
+            last_item_page.len(),
+            single_front.len(),
+            blog_front.len()
+        );
+        // The same statements, but for the blog's own filter in each: one
+        // for one, each reading the table the single site's reads.
+        let table = |sql: &str| {
+            sql.split(" from ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or(sql)
+                .to_string()
+        };
+        let same = blog_item_page.len() == single_item_page.len()
+            && blog_item_page
+                .iter()
+                .zip(&single_item_page)
+                .all(|(blog, single)| blog.contains(&format!(" from {} ", table(single))));
+        assert!(
+            same,
+            "a blog's item page runs the statements a single site's runs: \
+             {blog_item_page:#?} against {single_item_page:#?}"
+        );
+        assert_eq!(
+            last_item_page.len(),
+            blog_item_page.len(),
+            "the statements do not grow with the number of blogs"
+        );
+        assert!(
+            blog_front.len() <= single_front.len(),
+            "a blog's front page runs no more statements than a single site's: \
+             {blog_front:#?} against {single_front:#?}"
+        );
+        if !full {
+            return;
+        }
 
         // Every blog read once (its working set warmed), then a mixed load:
         // one write in ten, spread over the blogs, each write on its own
@@ -10457,58 +10562,53 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
         }
         let (hits_reads, misses_reads) = (hits(host) - hits_before, misses(host) - misses_before);
         let read_hit_rate = hits_reads / (hits_reads + misses_reads).max(1.0);
-        let (hits_before, misses_before) = (hits(host), misses(host));
-        let mut writes = 0;
-        for step in 0..(2 * SCALE_BLOGS) {
-            // A fixed stride visits every blog, in an order unlike the seed's.
-            let n = (step * 389) % SCALE_BLOGS;
-            if step % 10 == 0 {
-                tenant_scope::scope(scope_of(ids[n]), async {
-                    host.state
-                        .items()
-                        .update(
-                            items[n],
-                            trovato_kernel::models::UpdateItem {
-                                title: Some(format!("bg4j scale post {n}, written {step}")),
-                                status: None,
-                                promote: None,
-                                sticky: None,
-                                fields: None,
-                                log: None,
-                                stage_id: None,
-                                author_id: None,
-                                created: None,
-                            },
-                            &admin_context(),
-                        )
-                        .await
-                        .expect("a write on the blog")
-                })
-                .await;
-                writes += 1;
-            }
+        let blog_scopes: Vec<Option<Uuid>> = ids.iter().copied().map(Some).collect();
+        let (writes, hits_mixed, misses_mixed) =
+            mixed_load(host, &hosts, &items, &blog_scopes).await;
+        let hit_rate = hits_mixed / (hits_mixed + misses_mixed).max(1.0);
+
+        // The same load on a single site of as many posts, for comparison.
+        let mut single_items = Vec::with_capacity(SCALE_BLOGS);
+        for n in 0..SCALE_BLOGS {
+            let id = create_item(single, &format!("bg4j scale single post {n}"), admin).await;
+            let db = single.db.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM item_revision WHERE item_id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await;
+            });
+            single_items.push(id);
+        }
+        let single_hosts = vec![single_host.to_string(); SCALE_BLOGS];
+        for (n, id) in single_items.iter().enumerate() {
             assert_eq!(
-                anonymous_get(host, &hosts[n], &format!("/item/{}", items[n])).await,
+                anonymous_get(single, &single_hosts[n], &format!("/item/{id}")).await,
                 StatusCode::OK
             );
         }
-        let (hits_mixed, misses_mixed) = (hits(host) - hits_before, misses(host) - misses_before);
-        let hit_rate = hits_mixed / (hits_mixed + misses_mixed).max(1.0);
+        let (_, single_hits, single_misses) = mixed_load(
+            single,
+            &single_hosts,
+            &single_items,
+            &vec![None; SCALE_BLOGS],
+        )
+        .await;
+        let single_hit_rate = single_hits / (single_hits + single_misses).max(1.0);
 
-        println!(
-            "BG4j scale: statements per warm anonymous request: item page {} single site, \
-             {} on the first of {SCALE_BLOGS} blogs, {} on the last; front page {} single \
-             site, {} on a blog",
-            single_item_page.len(),
-            blog_item_page.len(),
-            last_item_page.len(),
-            single_front.len(),
-            blog_front.len()
-        );
         println!(
             "BG4j scale: item cache hit rate over {SCALE_BLOGS} reads alone, one a blog: \
              {:.1}% ({hits_reads} hits, {misses_reads} misses)",
             read_hit_rate * 100.0
+        );
+        println!(
+            "BG4j scale: item cache hit rate under the same load on a single site of \
+             {SCALE_BLOGS} posts: {:.1}% ({single_hits} hits, {single_misses} misses)",
+            single_hit_rate * 100.0
         );
         println!(
             "BG4j scale: item cache hit rate over {} reads with {writes} writes spread over \
@@ -10523,22 +10623,7 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
             memory_routed.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
             memory_warm.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
         );
-
-        assert_eq!(
-            blog_item_page, single_item_page,
-            "a blog's item page runs the statements a single site's runs"
-        );
-        assert_eq!(
-            last_item_page.len(),
-            blog_item_page.len(),
-            "the statements do not grow with the number of blogs"
-        );
-        assert!(
-            blog_front.len() <= single_front.len(),
-            "a blog's front page runs no more statements than a single site's: \
-             {blog_front:#?} against {single_front:#?}"
-        );
-    });
+    }
 }
 
 /// The writes of [`blog_owner_rows`], made by blog A's own owner on A's
