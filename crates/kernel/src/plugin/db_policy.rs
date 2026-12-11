@@ -267,6 +267,11 @@ pub struct DbPolicy {
 }
 
 impl DbPolicy {
+    /// The plugin this policy belongs to.
+    pub fn plugin_name(&self) -> &str {
+        &self.plugin
+    }
+
     /// Construct a policy from explicit parts (derivation and tests).
     pub(crate) fn from_parts(
         plugin: impl Into<String>,

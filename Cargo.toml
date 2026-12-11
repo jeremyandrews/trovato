@@ -40,6 +40,7 @@ members = [
     "plugins/trovato_message_twilio",
     "plugins/test_message_send",
     "plugins/trovato_geo_nominatim",
+    "plugins/trovato_semantic",
     "plugins/trovato_doc_ingest",
     "plugins/test_geo_caller",
     "plugins/test_doc_convert",

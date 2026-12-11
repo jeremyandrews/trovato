@@ -731,7 +731,8 @@ fn search_off_saves_pending_items_and_semantic_queries_find_keyword_matches() {
     use trovato_kernel::models::{CreateItem, stage::LIVE_STAGE_ID};
     use trovato_kernel::services::embed_index;
     run_test(async {
-        let app = shared_app().await;
+        // The keyword fallback is the semantic provider's, so its plugin is on.
+        let app = common::semantic::app();
         common::hold_until_cleanup(SERIAL.lock().await);
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;

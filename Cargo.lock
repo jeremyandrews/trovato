@@ -7685,6 +7685,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato_semantic"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "trovato_seo"
 version = "0.107.0"
 dependencies = [
