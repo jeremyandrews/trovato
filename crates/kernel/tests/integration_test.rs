@@ -3616,7 +3616,11 @@ async fn create_batch_authed(
                 .header("content-type", "application/json")
                 .header("X-CSRF-Token", &csrf)
                 .body(Body::from(
-                    json!({ "operation_type": operation_type, "params": {} }).to_string(),
+                    json!({
+                        "operation_type": operation_type,
+                        "params": { "item_ids": [uuid::Uuid::now_v7()] }
+                    })
+                    .to_string(),
                 ))
                 .unwrap(),
             &cookies,
@@ -3648,8 +3652,8 @@ fn e2e_batch_create_operation() {
                     .header("X-CSRF-Token", &csrf)
                     .body(Body::from(
                         json!({
-                            "operation_type": "test_operation",
-                            "params": {"key": "value"}
+                            "operation_type": "publish",
+                            "params": { "item_ids": [uuid::Uuid::now_v7()] }
                         })
                         .to_string(),
                     ))
@@ -3670,8 +3674,8 @@ fn e2e_batch_create_operation() {
             "Response should contain operation ID"
         );
         assert_eq!(
-            body["status"], "pending",
-            "Initial status should be pending"
+            body["status"], "complete",
+            "A selection that fits in the request has run when the batch is created"
         );
     });
 }
@@ -3740,7 +3744,7 @@ fn e2e_batch_get_operation() {
             .create_and_login_admin("batch_get", "password123", "batch_get@test.com")
             .await;
 
-        let (cookies, batch_id) = create_batch_authed(app, &cookies, "test_get").await;
+        let (cookies, batch_id) = create_batch_authed(app, &cookies, "publish").await;
 
         // Get the operation status (owner read).
         let response = app
@@ -3756,11 +3760,11 @@ fn e2e_batch_get_operation() {
 
         let body = response_json(response).await;
         assert_eq!(body["id"], batch_id);
-        assert_eq!(body["operation_type"], "test_get");
-        assert_eq!(body["status"], "pending");
-        assert_eq!(body["progress"]["total"], 0);
-        assert_eq!(body["progress"]["processed"], 0);
-        assert_eq!(body["progress"]["percentage"], 0);
+        assert_eq!(body["operation_type"], "publish");
+        assert_eq!(body["status"], "complete");
+        assert_eq!(body["progress"]["total"], 1);
+        assert_eq!(body["progress"]["processed"], 1);
+        assert_eq!(body["progress"]["percentage"], 100);
     });
 }
 
@@ -3776,7 +3780,7 @@ fn e2e_batch_ownership_isolation() {
             .await;
         // Owner is admin so create succeeds; the *other* user is a plain user
         // so admin-bypass does not mask the ownership check.
-        let (owner_cookies, batch_id) = create_batch_authed(app, &owner_cookies, "owned_op").await;
+        let (owner_cookies, batch_id) = create_batch_authed(app, &owner_cookies, "publish").await;
 
         let other_cookies = app
             .create_and_login_user("batch_other", "password123", "batch_other@test.com")
@@ -3844,7 +3848,22 @@ fn e2e_batch_cancel_operation() {
             .create_and_login_admin("batch_cancel", "password123", "batch_cancel@test.com")
             .await;
 
-        let (cookies, batch_id) = create_batch_authed(app, &cookies, "test_cancel").await;
+        // A batch still waiting to run: one that ran in the request is past
+        // cancelling.
+        let owner = common::user_id_of(app, "batch_cancel").await;
+        let pending = app
+            .state
+            .batch()
+            .create(
+                trovato_kernel::batch::CreateBatch {
+                    operation_type: "publish".to_string(),
+                    params: json!({ "item_ids": [uuid::Uuid::now_v7()] }),
+                },
+                owner,
+            )
+            .await
+            .unwrap();
+        let batch_id = pending.id.to_string();
 
         // Cancel the operation (owner + fresh CSRF).
         let (cookies, csrf) = fetch_csrf_token(app, &cookies, "/").await;
@@ -3873,7 +3892,7 @@ fn e2e_batch_delete_operation() {
             .create_and_login_admin("batch_delete", "password123", "batch_delete@test.com")
             .await;
 
-        let (cookies, batch_id) = create_batch_authed(app, &cookies, "test_delete").await;
+        let (cookies, batch_id) = create_batch_authed(app, &cookies, "publish").await;
 
         // Delete the operation (owner + fresh CSRF).
         let (cookies, csrf) = fetch_csrf_token(app, &cookies, "/").await;

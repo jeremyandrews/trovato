@@ -133,7 +133,7 @@ TEXT`. No backfill; existing rows have no sender and are delivered as before.
 ## 4. Batch execution and bulk actions
 
 **Decision.** One registry of bulk actions, `BulkActionRegistry`, built at startup
-and held in `AppState`. It holds the three kernel actions (`publish`, `unpublish`,
+and held in `AppState`. It holds the kernel actions (`publish`, `unpublish`,
 `delete`, with today's permissions from `routes/admin_content.rs:839-843`) and every
 action an enabled plugin declares in its manifest:
 
@@ -157,7 +157,7 @@ declaring plugin (`dispatch_to_plugin`) with one chunk:
 `edit` at execution time; the tap's `RequestState` carries the submitting user, so
 any `item-api` call it makes is judged as that user.
 
-**One executor.** Submitting (the content list form, or `POST /api/batch`) checks
+**One executor.** Submitting (the content list form, or `POST /api/v1/batch`) checks
 the action's permissions, creates the `BatchService` record (`operation_type` =
 action name, `params.item_ids`), and enqueues a kernel job through
 `enqueue_kernel_job` (`host/queue.rs:63`) under a reserved name, `__kernel_batch`,
@@ -175,7 +175,28 @@ actions load the chunk with one set query, decide `edit` per item through
 ("N item(s) published. M item(s) failed."). The executor never uses the background
 principal's authority; it always acts as the re-resolved submitting user.
 
-**`/api/batch`** accepts only registered action names and refuses anything else
+**`/api/v1/batch`** accepts only registered action names and refuses anything else
 with 400, so it no longer records intentions nothing will run. `/admin/content`
-redirects to itself with the batch id, and the page polls `GET /api/batch/{id}`
+redirects to itself with the batch id, and the page polls `GET /api/v1/batch/{id}`
 (a script file, not inline, for the CSP) to show progress and the final message.
+
+**As built (B81b).** Reality changed what is described above in several ways. The kernel actions are
+eight, not three: promote, demote, sticky, unsticky (which also need `publish
+content` or `administer content`) and the move to a stage landed after this was
+written, and each is one more `BulkActionRegistry::kernel_actions` entry, its
+permissions a list of sets of which the user must hold one of each. The
+registry is `batch/actions.rs` and the executor `batch/executor.rs`; the
+`__kernel_batch` drain arm is `CronService::drain_batch_jobs`, claimed as the
+embed arm is, and it pushes the row's claim lease out after every chunk so a
+batch longer than the lease is never claimed twice. A selection of 100 or fewer
+runs in the request through the same `BatchExecutor::step` and is never queued.
+The executor reads a batch's next chunk from its own `progress.processed` and
+keeps its running counts in `result` (`succeeded`, `failed`, `chunks`), so a
+batch picked up again after a crash goes on where it stopped; `chunks` is
+additive to the result described above. The re-resolved permissions come from
+`PermissionService::user_context_fresh`, which reads the database and not the
+cache, because a role taken away must stop a run whatever the cache's TTL.
+`/admin/content` always redirects with the batch id, so the redirect carries no
+flash for a bulk action: the page shows the batch's sentence itself (as a flash
+rendered on each visit to that URL while the batch record lives), and for a running one a
+bar that `static/js/bulk-progress.js` moves, reloading when the run ends.
