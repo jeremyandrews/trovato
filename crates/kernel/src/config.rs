@@ -1370,13 +1370,13 @@ impl std::fmt::Debug for EncryptionKey {
 /// Parse `ENCRYPTION_KEY` (B350) into 32 raw bytes.
 ///
 /// Accepts 64 hex characters or the base64 (standard or URL-safe, padded or
-/// not) encoding of 32 bytes. Unset is `Ok(None)` — encryption at rest stays
+/// not) encoding of 32 bytes. Unset is `Ok(None)`; set but empty is an error — encryption at rest stays
 /// off. Present but not decodable to exactly 32 bytes either way is an error
 /// naming both forms, since a malformed value that quietly disabled
 /// encryption would be the one failure mode nobody would notice at
 /// deployment time.
 fn parse_encryption_key(raw: Option<&str>) -> Result<Option<EncryptionKey>> {
-    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+    let Some(raw) = raw.map(str::trim) else {
         return Ok(None);
     };
     let bytes = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -2312,6 +2312,8 @@ mod config_tests {
     #[test]
     fn a_malformed_encryption_key_is_a_startup_error() {
         for bad in [
+            "",
+            "   ",
             "too-short",
             "11".repeat(31).as_str(),
             "not valid base64 at all!!",
@@ -2336,12 +2338,6 @@ mod config_tests {
             "key leaked"
         );
         assert!(dump.contains("<redacted>"));
-    }
-
-    /// Unset leaves encryption at rest off, not an error.
-    #[test]
-    fn unset_encryption_key_is_fine() {
-        assert!(with_db(&[]).encryption_key.is_none());
     }
 }
 

@@ -132,21 +132,28 @@ pub fn checked_step(totp: &Totp, code: &str, last_used_step: i64) -> Option<i64>
 /// show once, paired with the HMAC-SHA256 to store instead of it.
 pub fn generate_recovery_codes(secret_box: &SecretBox, user_id: Uuid) -> Vec<(String, Vec<u8>)> {
     let mut rng = rand::thread_rng();
-    (0..RECOVERY_CODE_COUNT)
-        .map(|_| {
-            let code: String = (0..RECOVERY_CODE_LEN)
-                .map(|_| BASE32_ALPHABET[rng.gen_range(0..32)] as char)
-                .collect();
-            let hash = hash_recovery_code(secret_box, user_id, &code);
-            (code, hash)
-        })
-        .collect()
+    let mut codes: Vec<(String, Vec<u8>)> = Vec::with_capacity(RECOVERY_CODE_COUNT);
+    // A repeated draw is discarded: two equal codes would be two spendable rows
+    // for one displayed value.
+    while codes.len() < RECOVERY_CODE_COUNT {
+        let code: String = (0..RECOVERY_CODE_LEN)
+            .map(|_| BASE32_ALPHABET[rng.gen_range(0..32)] as char)
+            .collect();
+        if codes.iter().any(|(c, _)| *c == code) {
+            continue;
+        }
+        let hash = hash_recovery_code(secret_box, user_id, &code);
+        codes.push((code, hash));
+    }
+    codes
 }
 
 /// Format a recovery code in groups for display, e.g. `ABCDE-FGHIJ`.
 pub fn format_recovery_code(code: &str) -> String {
-    let half = code.len() / 2;
-    format!("{}-{}", &code[..half], &code[half..])
+    let half = code.chars().count() / 2;
+    let first: String = code.chars().take(half).collect();
+    let rest: String = code.chars().skip(half).collect();
+    format!("{first}-{rest}")
 }
 
 /// Normalize a recovery code as a user might type it back (stray spaces,
@@ -176,8 +183,33 @@ pub fn recovery_code_matches(
     code: &str,
     hash: &[u8],
 ) -> bool {
+    first_recovery_match(secret_box, user_id, code, std::iter::once(hash)).is_some()
+}
+
+/// The longest submitted recovery code worth hashing, counting the display
+/// dash and stray spaces. Anything longer cannot be a code.
+const RECOVERY_INPUT_MAX: usize = 64;
+
+/// The position of the first of `hashes` that matches `code` for `user_id`.
+/// The submitted code is bounded and hashed once, then compared in constant
+/// time against every hash, so the work does not multiply by the batch size.
+pub fn first_recovery_match<'a>(
+    secret_box: &SecretBox,
+    user_id: Uuid,
+    code: &str,
+    hashes: impl IntoIterator<Item = &'a [u8]>,
+) -> Option<usize> {
+    if code.len() > RECOVERY_INPUT_MAX {
+        return None;
+    }
     let expected = hash_recovery_code(secret_box, user_id, code);
-    expected.ct_eq(hash).into()
+    let mut found = None;
+    for (i, hash) in hashes.into_iter().enumerate() {
+        if bool::from(expected.as_slice().ct_eq(hash)) && found.is_none() {
+            found = Some(i);
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -223,7 +255,17 @@ mod tests {
     #[test]
     fn checked_step_rejects_a_wrong_code() {
         let totp = build_totp(None, "Trovato", "alice").unwrap();
-        assert_eq!(checked_step(&totp, "000000", 0), None);
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        // A code that differs from every step the check accepts.
+        let accepted: Vec<String> = [now - 30, now, now + 30]
+            .iter()
+            .map(|t| totp.generate(*t).to_string())
+            .collect();
+        let wrong = (0..1_000_000u32)
+            .map(|n| format!("{n:06}"))
+            .find(|c| !accepted.contains(c))
+            .unwrap();
+        assert_eq!(checked_step(&totp, &wrong, 0), None);
     }
 
     #[test]
@@ -249,6 +291,33 @@ mod tests {
         let (code, hash) = &generate_recovery_codes(&sb, Uuid::new_v4())[0];
         let other_user = Uuid::new_v4();
         assert!(!recovery_code_matches(&sb, other_user, code, hash));
+    }
+
+    #[test]
+    fn formatting_never_panics_on_multibyte_input() {
+        assert_eq!(format_recovery_code("é"), "-é");
+        assert_eq!(format_recovery_code("éa"), "é-a");
+    }
+
+    #[test]
+    fn one_hash_pass_finds_the_matching_row_and_bounds_input() {
+        let sb = secret_box();
+        let user_id = Uuid::new_v4();
+        let codes = generate_recovery_codes(&sb, user_id);
+        let hashes: Vec<&[u8]> = codes.iter().map(|(_, h)| h.as_slice()).collect();
+        assert_eq!(
+            first_recovery_match(&sb, user_id, &codes[3].0, hashes.iter().copied()),
+            Some(3)
+        );
+        assert_eq!(
+            first_recovery_match(&sb, user_id, "ZZZZZZZZZZ", hashes.iter().copied()),
+            None
+        );
+        let long = "A".repeat(RECOVERY_INPUT_MAX + 1);
+        assert_eq!(
+            first_recovery_match(&sb, user_id, &long, hashes.iter().copied()),
+            None
+        );
     }
 
     #[test]

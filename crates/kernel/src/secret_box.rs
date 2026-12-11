@@ -9,10 +9,10 @@
 //! supplies associated data (typically the owning row's id) bound into the
 //! ciphertext: a sealed value moved to a different row fails to open.
 //!
-//! The nonce is 96 bits, drawn fresh from the OS RNG for every call, and
-//! stored alongside the ciphertext rather than derived or reused — the
-//! standard AES-GCM construction, where nonce reuse under the same key breaks
-//! confidentiality.
+//! The nonce is 96 bits, drawn fresh from the thread-local CSPRNG (seeded
+//! from the OS) for every call, and stored alongside the ciphertext rather
+//! than derived or reused. This is the standard AES-GCM construction, where
+//! nonce reuse under the same key breaks confidentiality.
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};

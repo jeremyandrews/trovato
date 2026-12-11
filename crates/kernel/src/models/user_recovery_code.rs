@@ -36,24 +36,20 @@ impl std::fmt::Debug for UserRecoveryCode {
 
 impl UserRecoveryCode {
     /// Replace every recovery code for `user_id` with `hashes`, as part of
-    /// confirming an enrolment. Deletes first: a re-confirmation (setup run
-    /// again, then confirmed again) must not leave the previous batch usable
-    /// alongside the new one.
-    ///
-    /// Takes a concrete `&mut PgConnection` (rather than a generic
-    /// `PgExecutor`, as the single-statement model methods do) because it
-    /// runs two statements and needs to reborrow the connection for the
-    /// second; a transaction's `&mut *tx` derefs to exactly this.
-    pub async fn replace_all(
-        conn: &mut sqlx::PgConnection,
-        user_id: Uuid,
-        hashes: &[Vec<u8>],
-    ) -> Result<()> {
+    /// confirming an enrolment, in one transaction: a failed insert keeps the
+    /// old batch, and the user row is locked first so two overlapping
+    /// replacements run one after the other and leave exactly one batch.
+    pub async fn replace_all(pool: &PgPool, user_id: Uuid, hashes: &[Vec<u8>]) -> Result<()> {
         let ids: Vec<Uuid> = (0..hashes.len()).map(|_| Uuid::new_v4()).collect();
         let user_ids = vec![user_id; hashes.len()];
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM user_recovery_codes WHERE user_id = $1")
             .bind(user_id)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await?;
         sqlx::query(
             "INSERT INTO user_recovery_codes (id, user_id, code_hash)
@@ -62,17 +58,22 @@ impl UserRecoveryCode {
         .bind(&ids)
         .bind(&user_ids)
         .bind(hashes)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    /// Every unused code for `user_id`, for the caller to compare against
-    /// (constant time, in [`crate::services::totp::recovery_code_matches`])
-    /// rather than matching the hash in SQL.
+    /// Every unused code for `user_id` that belongs to a confirmed factor, for
+    /// the caller to compare against
+    /// ([`crate::services::totp::first_recovery_match`]) rather than matching
+    /// the hash in SQL. Empty when the account has no confirmed factor.
     pub async fn find_unused(pool: &PgPool, user_id: Uuid) -> Result<Vec<Self>> {
         Ok(sqlx::query_as(
-            "SELECT * FROM user_recovery_codes WHERE user_id = $1 AND used_at IS NULL",
+            "SELECT c.* FROM user_recovery_codes c
+             WHERE c.user_id = $1 AND c.used_at IS NULL
+               AND EXISTS (SELECT 1 FROM user_totp t
+                           WHERE t.user_id = c.user_id AND t.confirmed_at IS NOT NULL)",
         )
         .bind(user_id)
         .fetch_all(pool)
@@ -90,12 +91,16 @@ impl UserRecoveryCode {
         Ok(count)
     }
 
-    /// Spend code `id`, provided it is still unused. `false` means another
+    /// Spend code `id`, provided it is still unused and its account still has a
+    /// confirmed factor. `false` means another
     /// request already spent it first.
     pub async fn mark_used(pool: &PgPool, id: Uuid) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE user_recovery_codes SET used_at = NOW()
-             WHERE id = $1 AND used_at IS NULL",
+             WHERE id = $1 AND used_at IS NULL
+               AND EXISTS (SELECT 1 FROM user_totp t
+                           WHERE t.user_id = user_recovery_codes.user_id
+                             AND t.confirmed_at IS NOT NULL)",
         )
         .bind(id)
         .execute(pool)
