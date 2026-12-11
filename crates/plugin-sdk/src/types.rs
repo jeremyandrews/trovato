@@ -617,6 +617,105 @@ pub struct VisibleWhen {
     pub equals: String,
 }
 
+/// A rule across the fields of one item type, stored in the type's
+/// `settings.rules` or anchored on a field's `settings.rules` through
+/// [`FieldDefinition::rule`], which the kernel lifts into the type's rules.
+///
+/// A rule names fields by machine name; `"title"` names the item title. The
+/// kernel judges every rule on every write path, and on an update only a rule
+/// naming a field the write changes, so an item saved before a rule existed
+/// stays editable.
+///
+/// Serialized as one of
+/// `{"at_least_one": ["title", "body"]}`,
+/// `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}`,
+/// `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rule {
+    /// At least one of the named fields is not empty (code `at_least_one`).
+    AtLeastOne(Vec<String>),
+    /// Two fields of one comparable kind stand in an order (code `compare`);
+    /// skipped while either is empty.
+    Compare(CompareRule),
+    /// A field is required while a condition on another holds (code
+    /// `required_when`).
+    RequiredWhen(RequiredWhenRule),
+}
+
+/// The fields and order of a [`Rule::Compare`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompareRule {
+    /// The field on the left of `op`.
+    pub left: String,
+    /// How `left` must stand against `right`.
+    pub op: CompareOp,
+    /// The field on the right of `op`.
+    pub right: String,
+}
+
+/// The order a [`CompareRule`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareOp {
+    /// Less than.
+    Lt,
+    /// Less than or equal.
+    Le,
+    /// Greater than.
+    Gt,
+    /// Greater than or equal.
+    Ge,
+    /// Equal.
+    Eq,
+    /// Not equal.
+    Ne,
+}
+
+/// The field and condition of a [`Rule::RequiredWhen`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequiredWhenRule {
+    /// The field that is required while `when` holds.
+    pub field: String,
+    /// The condition on another field.
+    pub when: RuleCondition,
+}
+
+/// A condition on one field's value: it `equals` a value (compared as the
+/// form posts it, as [`VisibleWhen`] is), or it is `not_empty`. Exactly one
+/// of the two is given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCondition {
+    /// The field the condition reads.
+    pub field: String,
+    /// The value that makes the condition hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equals: Option<String>,
+    /// Whether any value makes the condition hold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_empty: bool,
+}
+
+impl RuleCondition {
+    /// The condition that `field` has the value `equals`.
+    pub fn equals(field: &str, equals: &str) -> Self {
+        Self {
+            field: field.into(),
+            equals: Some(equals.into()),
+            not_empty: false,
+        }
+    }
+
+    /// The condition that `field` has any value.
+    pub fn not_empty(field: &str) -> Self {
+        Self {
+            field: field.into(),
+            equals: None,
+            not_empty: true,
+        }
+    }
+}
+
 fn default_cardinality() -> i32 {
     1
 }
@@ -671,6 +770,25 @@ impl FieldDefinition {
 
     pub fn cardinality(mut self, n: i32) -> Self {
         self.cardinality = n;
+        self
+    }
+
+    /// Anchor a rule of the content type on this field, stored in
+    /// `settings.rules`; the kernel lifts it into the type's rules. The rule
+    /// may name any field of the type, `"title"` for the item title.
+    pub fn rule(mut self, rule: Rule) -> Self {
+        if !self.settings.is_object() {
+            self.settings = serde_json::Value::Object(Default::default());
+        }
+        if let Some(settings) = self.settings.as_object_mut() {
+            let rule = serde_json::to_value(&rule).unwrap_or(serde_json::Value::Null);
+            match settings.get_mut("rules") {
+                Some(serde_json::Value::Array(rules)) => rules.push(rule),
+                _ => {
+                    settings.insert("rules".into(), serde_json::Value::Array(vec![rule]));
+                }
+            }
+        }
         self
     }
 
@@ -3547,6 +3665,66 @@ impl JwtHeader {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_serialize_in_the_shapes_the_kernel_stores() {
+        let shapes = [
+            (
+                Rule::AtLeastOne(vec!["title".into(), "body".into()]),
+                serde_json::json!({ "at_least_one": ["title", "body"] }),
+            ),
+            (
+                Rule::Compare(CompareRule {
+                    left: "cfp_closes".into(),
+                    op: CompareOp::Lt,
+                    right: "event_ends".into(),
+                }),
+                serde_json::json!({ "compare": { "left": "cfp_closes", "op": "lt", "right": "event_ends" } }),
+            ),
+            (
+                Rule::RequiredWhen(RequiredWhenRule {
+                    field: "other_detail".into(),
+                    when: RuleCondition::equals("topic", "other"),
+                }),
+                serde_json::json!({ "required_when": { "field": "other_detail",
+                    "when": { "field": "topic", "equals": "other" } } }),
+            ),
+            (
+                Rule::RequiredWhen(RequiredWhenRule {
+                    field: "vat".into(),
+                    when: RuleCondition::not_empty("company"),
+                }),
+                serde_json::json!({ "required_when": { "field": "vat",
+                    "when": { "field": "company", "not_empty": true } } }),
+            ),
+        ];
+        for (rule, json) in shapes {
+            assert_eq!(serde_json::to_value(&rule).unwrap(), json);
+            assert_eq!(serde_json::from_value::<Rule>(json).unwrap(), rule);
+        }
+    }
+
+    #[test]
+    fn rule_anchors_rules_on_the_fields_settings() {
+        let field = FieldDefinition::new("summary", FieldType::TextLong)
+            .visible_when("kind", "long")
+            .rule(Rule::AtLeastOne(vec!["summary".into(), "body".into()]))
+            .rule(Rule::RequiredWhen(RequiredWhenRule {
+                field: "summary".into(),
+                when: RuleCondition::not_empty("teaser"),
+            }));
+        assert_eq!(
+            field.settings["rules"],
+            serde_json::json!([
+                { "at_least_one": ["summary", "body"] },
+                { "required_when": { "field": "summary", "when": { "field": "teaser", "not_empty": true } } }
+            ])
+        );
+        assert!(
+            field.visible_when_condition().is_some(),
+            "other settings stay"
+        );
+    }
 
     #[test]
     fn a_request_without_headers_serializes_as_before() {

@@ -916,6 +916,49 @@ FieldDefinition::new("field_stream_url", FieldType::Text { max_length: None })
           equals: "1"
 ```
 
+#### Rules across fields
+
+A rule that names several fields of a type is anchored on one of them with
+`FieldDefinition::rule(Rule)`, stored in that field's `settings.rules`; the
+kernel lifts it into the type's rules (`item_type.settings.rules`, where a
+site's own rules live) and judges it on every write path, with the same
+field, code and message as a field constraint. `"title"` names the item
+title in any rule.
+
+| Rule | Code | Meaning |
+|------|------|---------|
+| `Rule::AtLeastOne(vec!["title".into(), "body".into()])` | `at_least_one` | at least one named field is not empty |
+| `Rule::Compare(CompareRule { left, op: CompareOp::Lt, right })` | `compare` | `lt`, `le`, `gt`, `ge`, `eq`, `ne` between two numbers, two dates (compared by date) or two text fields; skipped while either is empty |
+| `Rule::RequiredWhen(RequiredWhenRule { field, when: RuleCondition::equals("topic", "other") })` | `required_when` | `field` is required while the condition holds; `RuleCondition::not_empty("company")` holds for any value |
+
+A type whose rule names a field it does not have, compares fields of
+different kinds, or requires a field that has a `visible_when` is refused when
+it is registered, with the plugin named in the log. On an update a rule is
+judged only when the save changes a field it names. A type whose
+`at_least_one` rule names the title lets the form leave the title empty. A
+field a rule names cannot be deleted from the type until the rule is changed.
+
+```rust
+use trovato_sdk::types::{CompareOp, CompareRule, Rule};
+
+FieldDefinition::new("cfp_closes", FieldType::Date)
+    .label("CFP closes")
+    .rule(Rule::Compare(CompareRule {
+        left: "cfp_closes".into(),
+        op: CompareOp::Lt,
+        right: "event_ends".into(),
+    }))
+```
+
+```yaml
+    - field_name: cfp_closes
+      field_type: Date
+      label: CFP closes
+      settings:
+        rules:
+          - compare: { left: cfp_closes, op: lt, right: event_ends }
+```
+
 ### Working with Items
 
 ```rust
