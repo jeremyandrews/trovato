@@ -54,8 +54,7 @@ BEGIN
 END
 $$;
 
-DROP TRIGGER IF EXISTS item_reference_published ON item;
-CREATE TRIGGER item_reference_published
+CREATE OR REPLACE TRIGGER item_reference_published
     AFTER UPDATE OF status ON item
     FOR EACH ROW
     WHEN (OLD.status IS DISTINCT FROM NEW.status)
