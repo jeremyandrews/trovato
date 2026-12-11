@@ -992,6 +992,18 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
             email_field["settings"]["constraints"]["unique"],
             json!(true)
         );
+        // Saved again as it is, with a value claimed, it is no change: a
+        // config import of the same set, or a plugin declaring it on boot.
+        app.config_storage()
+            .save(&trovato_kernel::config_storage::ConfigEntity::ItemType(
+                exported.clone(),
+            ))
+            .await
+            .expect("an unchanged type saves again");
+        assert_eq!(
+            keys(app, &empty, "field_email").await,
+            vec![format!("v:{value}")]
+        );
 
         // Off: the claims go, and the value saves twice.
         import_type_with_unique(app, &empty, "field_email", None)

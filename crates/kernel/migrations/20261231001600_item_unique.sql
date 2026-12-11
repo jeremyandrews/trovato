@@ -42,6 +42,8 @@ CREATE OR REPLACE FUNCTION item_unique_definition_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
     blog UUID;
+    old_settings JSONB;
+    old_type TEXT;
     new_unique TEXT[];
     old_unique TEXT[] := ARRAY[]::TEXT[];
     turned_on TEXT;
@@ -49,23 +51,34 @@ BEGIN
     IF TG_TABLE_NAME = 'blog_item_type' THEN
         blog := NEW.tenant_id;
     END IF;
+    -- What the row held. An upsert (`INSERT ... ON CONFLICT DO UPDATE`, as a
+    -- config import and a plugin's declaration write a type) fires this for
+    -- the insert first, with no OLD: the stored row is the one it replaces.
+    IF TG_OP = 'UPDATE' THEN
+        old_settings := OLD.settings;
+        old_type := OLD.type;
+    ELSIF blog IS NULL THEN
+        SELECT t.settings, t.type INTO old_settings, old_type
+        FROM item_type t WHERE t.type = NEW.type;
+    ELSE
+        SELECT t.settings, t.type INTO old_settings, old_type
+        FROM blog_item_type t WHERE t.tenant_id = blog AND t.type = NEW.type;
+    END IF;
     SELECT COALESCE(array_agg(f ->> 'field_name'), ARRAY[]::TEXT[]) INTO new_unique
     FROM jsonb_array_elements(
         CASE WHEN jsonb_typeof(NEW.settings -> 'fields') = 'array'
              THEN NEW.settings -> 'fields' ELSE '[]'::jsonb END) AS f
     WHERE COALESCE(f -> 'settings' -> 'constraints' -> 'unique', 'false'::jsonb)
           NOT IN ('false'::jsonb, 'null'::jsonb);
-    IF TG_OP = 'UPDATE' THEN
-        SELECT COALESCE(array_agg(f ->> 'field_name'), ARRAY[]::TEXT[]) INTO old_unique
-        FROM jsonb_array_elements(
-            CASE WHEN jsonb_typeof(OLD.settings -> 'fields') = 'array'
-                 THEN OLD.settings -> 'fields' ELSE '[]'::jsonb END) AS f
-        WHERE COALESCE(f -> 'settings' -> 'constraints' -> 'unique', 'false'::jsonb)
-              NOT IN ('false'::jsonb, 'null'::jsonb);
-    END IF;
+    SELECT COALESCE(array_agg(f ->> 'field_name'), ARRAY[]::TEXT[]) INTO old_unique
+    FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(old_settings -> 'fields') = 'array'
+             THEN old_settings -> 'fields' ELSE '[]'::jsonb END) AS f
+    WHERE COALESCE(f -> 'settings' -> 'constraints' -> 'unique', 'false'::jsonb)
+          NOT IN ('false'::jsonb, 'null'::jsonb);
 
     FOREACH turned_on IN ARRAY new_unique LOOP
-        CONTINUE WHEN turned_on = ANY(old_unique) AND OLD.type = NEW.type;
+        CONTINUE WHEN turned_on = ANY(old_unique) AND old_type = NEW.type;
         IF EXISTS (
             SELECT 1 FROM item i
             WHERE i.type = NEW.type AND (blog IS NULL OR i.tenant_id = blog)
@@ -86,6 +99,8 @@ BEGIN
         END IF;
     END LOOP;
 
+    -- On the insert half of an upsert the update half follows and does this
+    -- with the same rows; a plain insert of a new type has nothing to delete.
     IF TG_OP = 'UPDATE' THEN
         DELETE FROM item_unique u
         WHERE u.item_type = OLD.type
