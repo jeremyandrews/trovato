@@ -42,12 +42,6 @@ on:
         description: Flake hunt runs per shard (0 for none)
         default: "5"
         required: false
-      # For remeasuring the Test job at another shard count
-      # (docs/testing-ci.md, "Compile once"); empty keeps TEST_SHARDS below.
-      test_shards:
-        description: Test shards (empty for the default)
-        default: ""
-        required: false
   # Nightly, the flake hunt on `main`, and nothing else: every other job
   # skips a scheduled run.
   schedule:
@@ -65,11 +59,6 @@ env:
   # the target/ size that exhausts the runner disk during linking — see the Test
   # and Coverage jobs' free-disk-space steps. Turn them off everywhere.
   CARGO_INCREMENTAL: 0
-  # How many shards the Test job runs, the one place it is set (B219): Build
-  # tests turns it into the Test job's matrix and count, which the
-  # partition, the job names and the Test time budgets job read. Chosen by
-  # measurement; the Test job's comment and docs/testing-ci.md say how.
-  TEST_SHARDS: ${{ inputs.test_shards || '6' }}
 
 jobs:
   fmt:
@@ -191,11 +180,12 @@ jobs:
   # ten minutes of each shard's 17 to 27. Now:
   #
   #   Build tests  builds the WASM plugins and every integration target once,
-  #                the kernel's as one bundle of all of them
+  #                the kernel's ~400 as four bundles whatever the shard count
   #                (scripts/ci-test-shard.sh, PREBUILD), and hands them to the
   #                shards as one artifact.
-  #   Test         the shards, `needs: build-tests`: they unpack it and run
-  #                their share of the targets (PREBUILT), building nothing.
+  #   Test         the shards: they start with everything else, set up,
+  #                wait for the artifact, unpack it and run their share of
+  #                the targets (PREBUILT), building nothing.
   #   Unit tests   the library and binary unit tests under nextest, and Doc
   #   Doc tests    tests, each in its own job beside the build, since the job
   #                that compiles them runs them in a minute or two: an archive
@@ -203,11 +193,10 @@ jobs:
   #                path for nothing. Doc tests compile when they run (stable
   #                rustc cannot keep them), so they cannot be prebuilt at all.
   #
-  # THE SHARD COUNT is `TEST_SHARDS` at the top of this file, the one place
-  # it is set: Build tests turns it into the Test job's matrix and count, and
-  # the partition, the job names and Test time budgets all read those. It was
-  # chosen by measurement (docs/testing-ci.md, "Compile once"): with no
-  # building in a shard, a shard costs its setup (about two minutes) and its
+  # THE SHARD COUNT is the Test job's matrix, the one place it is set: the
+  # partition, the job names and Test time budgets read it as
+  # `strategy.job-total`. It was chosen by measurement (docs/testing-ci.md,
+  # "Compile once"): with no building in a shard, a shard costs its setup (about two minutes) and its
   # share of the tests, so more shards shorten the path until the setup
   # dominates. A GitHub-hosted larger runner is not an option — it needs an
   # organization-owned repo, and `ci-larger-runner` is closed as REJECTED,
@@ -215,12 +204,15 @@ jobs:
   #
   # DISK. One runner linking every test binary exhausted the disk once
   # ("No space left on device", and `ld` dying with a Bus error, which is the
-  # same event); that is why the shards existed in the first place. Build
-  # tests links far less than that did: the kernel's ~400 targets are ONE
-  # bundle binary, not ~400 binaries of ~170 MB, and only ten other targets
-  # link their own. It still reclaims the preinstalled toolchains in the
-  # background, as the shards did, and prints the free space at the end.
-  # A shard compiles nothing and needs no reclaim.
+  # same event), on runners with ~14 GB free; that is why the shards existed
+  # in the first place. Build tests links far less than that did: the
+  # kernel's ~400 targets are four bundle binaries, not ~400 binaries of
+  # ~170 MB, and only ten other targets link their own; the build adds about
+  # 6 GB to target/. The runners B219 measured on have a 145 GB volume with
+  # 87 GB free, so it fits with no reclaim at all. Build tests still starts
+  # the reclaim in the background and waits for it only on a runner with
+  # under 40 GB free, and prints the free space at the end (96 GB on B219's
+  # runs). A shard compiles nothing; it unpacks 6 GB.
   #
   # WALL CLOCK. The slowest job sets how long a pull request waits.
   # docs/testing-ci.md has the budget, where each job's minutes go, and how to
@@ -232,10 +224,6 @@ jobs:
     # BUDGET: expected time plus half, to catch a hang. Expected 12 minutes
     # warm (B219); a cold dependency cache adds about six.
     timeout-minutes: 25
-    outputs:
-      count: ${{ steps.shards.outputs.count }}
-      shards: ${{ steps.shards.outputs.shards }}
-      cache-hit: ${{ steps.cache.outputs.cache-hit || 'false' }}
     env:
       # The same as the shards had when they built, so the build, and the
       # cache key rust-cache hashes from the CARGO_ and RUST variables, are
@@ -249,16 +237,6 @@ jobs:
       # the full debug info.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      # The Test job's matrix, from the one shard count.
-      - name: The shard count
-        id: shards
-        run: |
-          n="$TEST_SHARDS"
-          case "$n" in '' | *[!0-9]* | 0) echo "::error::TEST_SHARDS must be a number of shards from 1: '$n'"; exit 1 ;; esac
-          echo "count=$n" >> "$GITHUB_OUTPUT"
-          echo "shards=[$(seq -s , 1 "$n")]" >> "$GITHUB_OUTPUT"
-          echo "the Test job runs $n shards"
-
       - uses: actions/checkout@v5
 
       # Reclaim the ~25-30 GB of preinstalled toolchains we never use, in the
@@ -314,8 +292,14 @@ jobs:
       - name: Build WASM plugins
         run: ./scripts/ci-build-plugins.sh
 
-      - name: Wait for the disk space
+      # Only on a runner short of space. The runners B219 measured on had a
+      # 145 GB volume with 87 GB free before any reclaim, and the build took
+      # 6 GB of it, so waiting there cost 32 s of the critical path for
+      # nothing; a runner of the old ~14 GB free waits as the shards did.
+      - name: Wait for the disk space, if short of it
         run: |
+          free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          if [ "$free" -ge 40 ]; then echo "${free} GB free: not waiting for the reclaim"; exit 0; fi
           until [ -f "$RUNNER_TEMP/disk-reclaimed" ]; do sleep 2; done
           cat "$RUNNER_TEMP/disk-reclaim.log"
           df -h /
@@ -351,8 +335,12 @@ jobs:
         run: |
           set -euo pipefail
           m=target/ci-prebuilt/manifest.txt
+          # Whether the build restored rust-cache's exact key, for the shard
+          # budgets' cache-hit.txt (see the Test job).
+          echo "${{ steps.cache.outputs.cache-hit || 'false' }}" > target/ci-prebuilt/cache-hit.txt
           {
             echo "$m"
+            echo target/ci-prebuilt/cache-hit.txt
             awk '$1 == "bundle" || $1 == "bin" { print $2 } $1 == "test" { print $4 }' "$m" | sed "s|^$PWD/||"
             ls plugins/*/*.wasm plugins/ritrovo_importer/BUILT_FROM
           } > "$RUNNER_TEMP/prebuilt-files"
@@ -367,6 +355,9 @@ jobs:
           path: ${{ runner.temp }}/prebuilt-tests.tar.zst
           # Already compressed.
           compression-level: 0
+          # A re-run of this job replaces the first attempt's, built from the
+          # same commit.
+          overwrite: true
           if-no-files-found: error
           retention-days: 1
 
@@ -550,21 +541,36 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # Not `needs: build-tests`, on purpose. A job that needs another joins the
+  # runner queue when that one finishes, eight minutes in, behind every job
+  # of every run that started meanwhile: on B219's first run the six shards
+  # waited 1.7 to 9 minutes for runners after the build was done. Started
+  # with the rest of the workflow, a shard does its own setup and then
+  # waits for the build's artifact ("Wait for Build tests"), and fails at
+  # once if Build tests fails.
   test:
     if: github.event_name != 'schedule'
-    needs: build-tests
-    name: Test (shard ${{ matrix.shard }}/${{ needs.build-tests.outputs.count }})
+    name: Test (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
-    # Expected 12 minutes at six shards (B219): about two of setup and
-    # unpacking, the rest the two integration passes. Before B219 each shard
-    # built its own binaries and took 17 to 27.
-    timeout-minutes: 20
+    # Expected 19 minutes at six shards (B219): about two of setup, the
+    # rest of Build tests' eight waiting for its artifact, then the two
+    # integration passes. Before B219 each shard built its own binaries and
+    # took 17 to 27.
+    timeout-minutes: 30
+    outputs:
+      # The shard count, for the Test time budgets job.
+      count: ${{ steps.count.outputs.count }}
     strategy:
       # One shard's failure should not hide another's.
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.build-tests.outputs.shards) }}
+        # THE SHARD COUNT, the one place it is set (B219): the partition
+        # (TOTAL_SHARDS below), the job names and the Test time budgets job
+        # all read it as `strategy.job-total`. Chosen by measurement
+        # (docs/testing-ci.md, "Compile once"); to try another count, change
+        # this list and nothing else.
+        shard: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
         image: postgres:16
@@ -592,8 +598,12 @@ jobs:
       DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
       REDIS_URL: redis://127.0.0.1:6379
       RUST_LOG: warn
-      TOTAL_SHARDS: ${{ needs.build-tests.outputs.count }}
+      TOTAL_SHARDS: ${{ strategy.job-total }}
     steps:
+      - name: The shard count
+        id: count
+        run: echo "count=$TOTAL_SHARDS" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v5
 
       # No cache and no wasm target: nothing is compiled here. The toolchain
@@ -617,6 +627,55 @@ jobs:
       # sqlx-cli back for that step alone and say why; do not restore a blanket
       # migrate.
 
+      # The search index gates (crates/kernel/tests/search_index_gates_test.rs)
+      # compare the native index with a build by the pinned Pagefind CLI (gate
+      # 2) and query both through the stock pagefind.js in Node (gate 3). A
+      # contributor without the CLI or Node sees them skip;
+      # TROVATO_REQUIRE_PAGEFIND_CLI makes a skip a failure here. The CLI is a
+      # test tool only: the kernel builds the index itself and the image has
+      # no `pagefind` binary.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install the pinned Pagefind CLI for the index gates
+        run: |
+          curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP" pagefind
+          "$RUNNER_TEMP/pagefind" --version
+          echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
+          echo "TROVATO_REQUIRE_PAGEFIND_CLI=1" >> "$GITHUB_ENV"
+
+      # The S3 file storage tests (BG16) run against a throwaway MinIO with
+      # random credentials made by the script; they fail, not skip, under CI
+      # when it is missing.
+      - name: Start MinIO for the S3 storage tests
+        run: ./scripts/ci-start-minio.sh
+
+      # Polls this run's artifacts for Build tests' (in the background of
+      # every shard's setup above, Build tests has been building), and stops
+      # with Build tests' own conclusion if it ends without one. One call a
+      # poll, and the job list every fourth: six shards for eight minutes stay
+      # far inside the token's API limit.
+      - name: Wait for Build tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          start=$(date +%s); n=0
+          until [ "$(gh api "$api/artifacts?name=prebuilt-tests" --jq .total_count)" -gt 0 ]; do
+            n=$((n + 1))
+            if [ $((n % 4)) = 0 ]; then
+              c=$(gh api "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "Build tests") | .conclusion // ""')
+              if [ -n "$c" ] && [ "$c" != success ]; then
+                echo "::error::Build tests ended $c, so there are no tests to run"
+                exit 1
+              fi
+            fi
+            sleep 10
+          done
+          echo "waited $(( $(date +%s) - start )) s for Build tests"
+
       # What Build tests built: the test binaries, the binaries they start
       # and the plugins, unpacked where they were built (the paths are
       # compiled into them). `target/tmp` is CARGO_TARGET_TMPDIR, which
@@ -638,36 +697,6 @@ jobs:
       # steps after the second pass still run when a guard between fails. Any
       # failed step still fails the job.
       #
-      # The search index gates (crates/kernel/tests/search_index_gates_test.rs)
-      # compare the native index with a build by the pinned Pagefind CLI (gate
-      # 2) and query both through the stock pagefind.js in Node (gate 3). A
-      # contributor without the CLI or Node sees them skip;
-      # TROVATO_REQUIRE_PAGEFIND_CLI makes a skip a failure here. The CLI is a
-      # test tool only: the kernel builds the index itself and the image has
-      # no `pagefind` binary.
-      - uses: actions/setup-node@v5
-        id: node
-        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
-        with:
-          node-version: 22
-      - name: Install the pinned Pagefind CLI for the index gates
-        id: pagefind
-        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
-        run: |
-          curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
-            | tar xz -C "$RUNNER_TEMP" pagefind
-          "$RUNNER_TEMP/pagefind" --version
-          echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
-          echo "TROVATO_REQUIRE_PAGEFIND_CLI=1" >> "$GITHUB_ENV"
-
-      # The S3 file storage tests (BG16) run against a throwaway MinIO with
-      # random credentials made by the script; they fail, not skip, under CI
-      # when it is missing.
-      - name: Start MinIO for the S3 storage tests
-        id: minio
-        if: ${{ !cancelled() && steps.pagefind.outcome == 'success' }}
-        run: ./scripts/ci-start-minio.sh
-
       # Integration tests, split across the shards. The enumeration and the
       # partition live in `scripts/ci-test-shard.sh` — a script rather than
       # inline YAML because it is run twice, and because a CI script nobody
@@ -677,9 +706,9 @@ jobs:
       # The database is NOT migrated beforehand (see the note above): this
       # first pass starts from the bare database the Postgres service created,
       # so the harness's own migration is exercised on every run.
-      - name: Run integration tests (shard ${{ matrix.shard }}/${{ needs.build-tests.outputs.count }})
+      - name: Run integration tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         id: pass1
-        if: ${{ !cancelled() && steps.minio.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
         env:
           SHARD: ${{ matrix.shard }}
           PREBUILT: target/ci-prebuilt/manifest.txt
@@ -749,7 +778,7 @@ jobs:
       # have been. A nightly finds the regression after it is merged, by which
       # time the branch that caused it has moved on — and at three minutes a
       # shard, off the critical path, there is nothing to buy by waiting.
-      - name: Re-run integration tests on the same database (shard ${{ matrix.shard }}/${{ needs.build-tests.outputs.count }})
+      - name: Re-run integration tests on the same database (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         id: pass2
         if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
         env:
@@ -897,13 +926,13 @@ jobs:
       # The per shard budget: this shard's two integration passes against
       # `shard` in .config/ci-budgets.txt, with its ten most expensive
       # targets. Since B219 a pass builds nothing, so the budget is its
-      # tests and the script's setup. The cache result written here, into the
+      # tests and the script's setup. The cache result copied here, into the
       # timings the artifact keeps, is Build tests' (a shard has no cache);
       # the gate reports rather than fails a shard over budget without one.
       - name: Shard time budget
         if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
         run: |
-          echo "${{ needs.build-tests.outputs.cache-hit }}" > target/ci-timings/cache-hit.txt
+          cp target/ci-prebuilt/cache-hit.txt target/ci-timings/cache-hit.txt
           ./scripts/ci-time-budgets.sh shard target/ci-timings ${{ matrix.shard }}
 
       # The measured times, kept so the partition in .config/ci-test-weights.txt
@@ -926,7 +955,7 @@ jobs:
   # job summary shows each shard and the suite against their budgets.
   test-budgets:
     name: Test time budgets
-    needs: [build-tests, test]
+    needs: test
     # Not only after green shards: a shard that failed its own budget has
     # uploaded complete timings, and the summary is most worth reading then.
     # The gates below need every shard's timings, so they wait for green.
@@ -939,7 +968,7 @@ jobs:
         shell: bash
     env:
       REPORT_ONLY: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && '1' || '' }}
-      SHARDS: ${{ needs.build-tests.outputs.count }}
+      SHARDS: ${{ needs.test.outputs.count }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -947,7 +976,7 @@ jobs:
           pattern: test-timings-shard-*
           path: timings
       # Every shard's timings in shard order, shard 1 first, as the gates
-      # read them: one for each of the TEST_SHARDS shards, whether or not
+      # read them: one for each of the Test job's shards, whether or not
       # its artifact arrived (a missing one fails the gate that reads it).
       - name: The shards' timings
         run: echo "DIRS=$(seq -f 'timings/test-timings-shard-%g' 1 "${SHARDS:-0}" | tr '\n' ' ')" >> "$GITHUB_ENV"
@@ -980,7 +1009,7 @@ jobs:
   # (`continue-on-error`). The table is the job summary and the
   # `flake-hunt-shard-N` artifact. docs/testing-ci.md, "The flake hunt".
   #
-  # Its own four shards, not TEST_SHARDS (B219): each builds its own share,
+  # Its own four shards, not the Test job's count (B219): each builds its own share,
   # as a Test shard did before B219, and runs it many times, so the count
   # sets how long a hunt takes, not a pull request; and a schedule runs no
   # Build tests job to hand it binaries. The partition is the Test job's
