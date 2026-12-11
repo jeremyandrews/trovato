@@ -565,9 +565,14 @@ before anything is read or written; the network's own site's name
   network's), a `variable` that is not one of a blog's own settings, and
   the rows of a plugin table with no `tenant_id`. An `env:` value is never
   resolved for a blog.
-- A file whose id another blog or the network already holds (an item, an
-  alias, a gather's `query_id`, a network item type's name) fails the
-  import, naming the file, and nothing at all is written.
+- A file the network holds exactly as the file says (a built in text
+  format, say) is what every blog inherits: skipped with a warning, so a
+  whole single site export loads.
+- Any other file whose id another blog or the network already holds (an
+  item, an alias, a gather's `query_id`, a network item type's name), a
+  menu link under another blog's link, and a tile whose machine name is
+  taken elsewhere fail the import, naming the file, and nothing at all is
+  written.
 - An entity stored exactly as its file says is left alone and counted as
   `unchanged`, so importing a blog's own export, or the same directory a
   second time, reports no change.

@@ -1098,6 +1098,16 @@ async fn narrow_to_blog(
                 admitted.push(pe);
             }
             kept = admitted;
+            for pe in &kept {
+                if let ConfigEntity::TextFormat(format) = &pe.entity
+                    && let Err(e) = text_format_problem(format)
+                {
+                    failures.push(ConfigImportFailure {
+                        filename: pe.filename.clone(),
+                        error: format!("{e:#}"),
+                    });
+                }
+            }
 
             // A row named from outside the set is one of the blog's own: a
             // menu link's parent, and a tile's machine name, unique across
@@ -1148,6 +1158,19 @@ async fn narrow_to_blog(
             }
         }
         *entities = kept;
+    }
+    Ok(())
+}
+
+/// The admin form's rules for a text format, as the current scope applies
+/// them. A built-in format's filter is checked against what it ships with.
+fn text_format_problem(format: &crate::content::text_format::TextFormat) -> Result<()> {
+    let shipped = crate::content::text_format::built_in()
+        .into_iter()
+        .find(|f| f.format == format.format);
+    let problems = crate::content::text_format::validate(format, shipped.as_ref());
+    if let Some((_, message)) = problems.first() {
+        anyhow::bail!("invalid text format {}: {message}", format.format);
     }
     Ok(())
 }
@@ -3143,15 +3166,10 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             let format: crate::content::text_format::TextFormat =
                 serde_yml::from_str(content).context("invalid text_format YAML")?;
             // The admin form's rules, so an import cannot store a format the
-            // form would refuse. A built-in format's filter is checked against
-            // what it ships with.
-            let shipped = crate::content::text_format::built_in()
-                .into_iter()
-                .find(|f| f.format == format.format);
-            let problems = crate::content::text_format::validate(&format, shipped.as_ref());
-            if let Some((_, message)) = problems.first() {
-                anyhow::bail!("invalid text format {}: {message}", format.format);
-            }
+            // form would refuse. A blog's own rules are checked once the set is narrowed to what
+            // the blog holds (`narrow_to_blog`), so a network format the blog
+            // inherits as the file says passes here.
+            crate::tenant_scope::as_network(|| text_format_problem(&format))?;
             Ok(ParsedFile::plain(ConfigEntity::TextFormat(format)))
         }
         entity_types::FILE => {

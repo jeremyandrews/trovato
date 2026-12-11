@@ -1573,20 +1573,34 @@ The class is decided once, in `config_storage::blog`. Under `--blog`:
   reason, counted as `skipped`; nothing is written for them anywhere. `env:`
   values are never resolved for a blog (the secret variables are network
   only).
-- **Refused.** A file whose id or key is stored on another blog or on the
-  network (for item types and formats, which are keyed per blog, only a
-  network row of the name counts) fails validation, so the import writes
+- **Inherited.** A file whose id the network holds, stored exactly as the
+  file says (a built in text format, a `stages` tag, a gather a plugin
+  seeded), is what every blog inherits already: skipped with a warning and
+  counted as `skipped`. So a whole single site export loads into a blog,
+  writing only what is the site's own.
+- **Refused.** Any other file whose id or key is stored on another blog or
+  on the network (for item types and formats, which are keyed per blog,
+  only a network row of the name counts), a menu link whose parent is not
+  the blog's, and a tile whose machine name (unique across every blog)
+  another blog or the network holds, fail validation, so the import writes
   nothing, exits nonzero and names every such file: the rule the content
-  importer's `refuse_other_site` applies.
+  importer's `refuse_other_site` applies. A text format's blog rules (never
+  unfiltered) are checked after this narrowing.
 - **Unchanged.** An entity stored exactly as its file says is not written
   and is counted as `unchanged`, so importing a blog's own export reports
   no change.
+- Validation reads a blog's own item types too, so an item of one is
+  checked against its fields.
 - **Export** lists each type and keeps the rows stored on the blog: a
   network type, format or gather the blog only inherits is not exported,
   nor is a network only type, nor a variable that is not a blog's own
   setting (warned).
 - The cache bump and the search index rebuild after an import stay whole:
   the cache generations and the static index are network wide.
+
+`--blog` naming the network's own site runs as the command without the
+flag. Plugin migrations a network enabled plugin has pending are still run
+by an import, as without the flag (and as a server's boot runs them).
 
 **Left for later (BG43b).** Loading one config directory into two blogs as
 two copies, with ids remapped; until then the second import is refused on

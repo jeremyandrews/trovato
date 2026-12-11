@@ -96,6 +96,19 @@ pub async fn of_blog(pool: &sqlx::PgPool, machine_name: &str) -> anyhow::Result<
     })
 }
 
+/// Run `f` as the network host sees things, when inside a blog's scope;
+/// as it is outside one.
+pub fn as_network<R>(f: impl FnOnce() -> R) -> R {
+    if current().is_none() {
+        return f();
+    }
+    let network = Scope {
+        tenant: DEFAULT_TENANT_ID,
+        network_host: true,
+    };
+    SCOPE.sync_scope(network, f)
+}
+
 /// Whether a row stored for `row_tenant` is visible in the current scope.
 pub fn admits(row_tenant: Uuid) -> bool {
     tenant().is_none_or(|tenant| tenant == row_tenant)
