@@ -4,10 +4,10 @@
 //!
 //! The words are `assets/demo/themes.toml`; the photos sit beside it, with
 //! where each came from in `SOURCES.md`. Every account, file, post and comment
-//! id is derived from its name in that file and every date is written there,
-//! so the same file always writes the same rows. The blogs themselves are
-//! made by `create_blog`, the path `trovato blog create` takes, and get its
-//! ids.
+//! id, and each blog's tenant id, is derived from its name in that file and
+//! every date is written there, so the same file always writes the same rows.
+//! The blogs are made by `create_blog_with_id`, the path `trovato blog create`
+//! takes, with those ids.
 //!
 //! The posts are `demo_post` items, a network type only this command creates:
 //! the blog type's body and tags, plus the fields themes read when a type has
@@ -118,6 +118,11 @@ fn id(key: &str) -> Uuid {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     Uuid::from_bytes(bytes)
+}
+
+/// The tenant id of the demo blog `machine_name`, the same on every run.
+pub fn tenant_id(machine_name: &str) -> Uuid {
+    id(&format!("tenant:{machine_name}"))
 }
 
 fn timestamp(date: &str) -> Result<i64> {
@@ -260,8 +265,9 @@ pub async fn seed(
             .first()
             .with_context(|| format!("{} names no author", blog.machine_name))?;
         let owner = id(&format!("user:{owner}"));
-        let tenant = crate::services::tenant_service::create_blog(
+        let tenant = crate::services::tenant_service::create_blog_with_id(
             pool,
+            Some(tenant_id(&blog.machine_name)),
             &blog.name,
             &blog.machine_name,
             owner,
@@ -317,10 +323,14 @@ pub async fn seed(
             .bind(tenant)
             .execute(pool)
             .await?;
-            sqlx::query("INSERT INTO category_tag_hierarchy (tag_id, parent_id) VALUES ($1, NULL)")
-                .bind(tag)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                 VALUES ($1, NULL, $2)",
+            )
+            .bind(tag)
+            .bind(tenant)
+            .execute(pool)
+            .await?;
             tags.insert(label.as_str(), tag);
         }
 

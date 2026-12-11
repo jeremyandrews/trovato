@@ -435,11 +435,17 @@ async fn already_generated(pool: &PgPool, wanted: &serde_json::Value) -> Result<
             "this database already holds a generated site ({existing}); generate into an empty one"
         );
     }
-    // The anonymous user is the one row a migrated database starts with.
+    // A migrated database starts with the anonymous user, the default blog
+    // and the Live stage tag, and nothing else any of these tables hold.
     let has_content: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM item) OR EXISTS (SELECT 1 FROM comment) \
-         OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000')",
+         OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000') \
+         OR EXISTS (SELECT 1 FROM category_tag WHERE id <> $1) \
+         OR EXISTS (SELECT 1 FROM file_managed) \
+         OR EXISTS (SELECT 1 FROM tenant WHERE id <> $2)",
     )
+    .bind(crate::models::stage::LIVE_STAGE_ID)
+    .bind(crate::models::DEFAULT_TENANT_ID)
     .fetch_one(pool)
     .await?;
     if has_content {

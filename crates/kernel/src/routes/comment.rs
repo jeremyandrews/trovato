@@ -1303,30 +1303,29 @@ pub(crate) async fn render_thread(
     let (page, pages, window) = page_window(thread.len(), settings.per_page, requested_page);
     let shown = &thread[window];
 
-    // Author names, one cached lookup per distinct author on this page, and
-    // per author of a comment a reply from depth 4 answers ("In reply to").
+    // Author names, one cached lookup per distinct author on this page.
     // An author's name links to their account page when this viewer may read
     // it (B156): an active account, and `access user profiles`.
     let may_read_profiles = viewer.is_admin()
         || viewer.has_permission(super::user_profile::ACCESS_USER_PROFILES)
         || viewer.has_permission("administer users");
     let depth_of = |comment: &Comment| if settings.threaded { comment.depth } else { 0 };
-    let authors: std::collections::HashMap<Uuid, Uuid> =
-        thread.iter().map(|c| (c.id, c.author_id)).collect();
+    // What a reply from depth 4 answers, for "In reply to": the author of
+    // the comment it answers when that comment is on this page (`Some(Some)`),
+    // and `Some(None)` when it is on an earlier page, whose author would cost
+    // a lookup this page does not otherwise make. Only this page's comments
+    // are indexed, never the whole thread.
+    let on_page: std::collections::HashMap<Uuid, Uuid> =
+        shown.iter().map(|c| (c.id, c.author_id)).collect();
     let answered = |comment: &Comment| {
         comment
             .parent_id
             .filter(|_| depth_of(comment) >= 4)
-            .and_then(|parent| authors.get(&parent).copied())
+            .map(|parent| on_page.get(&parent).copied())
     };
     let mut names: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
     let mut linked: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    let wanted: Vec<Uuid> = shown
-        .iter()
-        .flat_map(|comment| [Some(comment.author_id), answered(comment)])
-        .flatten()
-        .collect();
-    for author in wanted {
+    for author in shown.iter().map(|comment| comment.author_id) {
         if !names.contains_key(&author)
             && let Ok(Some(user)) = state.users().find_by_id(author).await
         {
@@ -1359,7 +1358,8 @@ pub(crate) async fn render_thread(
                 "tombstone": comment.tombstone,
                 "can_edit": crate::services::comment::permission_allows(comment, "edit", viewer),
                 "can_delete": crate::services::comment::permission_allows(comment, "delete", viewer),
-                "in_reply_to": answered(comment).and_then(|author| names.get(&author)),
+                "in_reply_to": answered(comment).flatten().and_then(|author| names.get(&author)),
+                "in_reply_to_earlier_page": answered(comment).is_some_and(|author| author.is_none()),
                 "replies_follow": replies_follow,
                 "lists_closed": lists_closed,
             })
@@ -1436,9 +1436,16 @@ pub(crate) fn thread_places(depths: &[i16]) -> Vec<(bool, usize)> {
                 (true, 0)
             }
             next => {
-                let kept = next.map_or(0, |&next| open.iter().take_while(|&&d| d < next).count());
-                let closed = open.len() - kept;
-                open.truncate(kept);
+                // `open` rises from its start, so the lists that close are its
+                // deepest end: each depth is pushed and popped once.
+                let mut closed = 0;
+                while open
+                    .last()
+                    .is_some_and(|&d| next.is_none_or(|&next| d >= next))
+                {
+                    open.pop();
+                    closed += 1;
+                }
                 (false, closed)
             }
         })

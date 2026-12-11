@@ -179,6 +179,31 @@ fn the_demo_writes_five_blogs_once() {
             (3, 4, 1),
             "{magazine:?}"
         );
+        let misplaced: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM category_tag t JOIN category_tag_hierarchy h ON h.tag_id = t.id \
+             WHERE t.category_id = 'tags' AND h.tenant_id <> t.tenant_id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            misplaced, 0,
+            "each tag's hierarchy row is in the tag's blog"
+        );
+
+        for machine in ["sailing", "family", "kernel", "photos", "magazine"] {
+            let tenant: uuid::Uuid =
+                sqlx::query_scalar("SELECT tenant_id FROM tenant_domain WHERE hostname = $1")
+                    .bind(format!("{machine}.demo.test"))
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                tenant,
+                demo::tenant_id(machine),
+                "{machine}: the same tenant id on every run"
+            );
+        }
 
         let across: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT count(*) FILTER (WHERE NOT fields ? 'field_image'), \
@@ -206,25 +231,32 @@ fn the_demo_writes_five_blogs_once() {
     });
 }
 
-/// A database holding anything the demo did not write is refused before a
-/// row is written.
+/// A database holding anything the demo did not write, a user or only a
+/// category tag, is refused before a row is written.
 #[test]
 fn the_demo_refuses_a_database_it_did_not_write() {
     run_test(async {
-        let (_db, _uploads, app) = app("demorefuse").await;
-        sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, status) \
-             VALUES (gen_random_uuid(), 'someone', 'x', 'someone@example.invalid', 1)",
-        )
-        .execute(&app.db)
-        .await
-        .unwrap();
-        let before = rows(&app.db).await;
-        let assets = common::project_root().join("assets/demo");
-        let err = demo::seed(&app.state, Demo::Themes, &assets, PASSWORD, None)
-            .await
-            .expect_err("a database with a user in it was not refused");
-        assert!(err.to_string().contains("did not write"), "{err}");
-        assert_eq!(rows(&app.db).await, before);
+        for (label, write) in [
+            (
+                "demorefuse",
+                "INSERT INTO users (id, name, pass, mail, status) \
+                 VALUES (gen_random_uuid(), 'someone', 'x', 'someone@example.invalid', 1)",
+            ),
+            (
+                "demorefusetag",
+                "INSERT INTO category_tag (id, category_id, label, weight, created, changed) \
+                 VALUES (gen_random_uuid(), 'tags', 'Harbour', 0, 0, 0)",
+            ),
+        ] {
+            let (_db, _uploads, app) = app(label).await;
+            sqlx::query(write).execute(&app.db).await.unwrap();
+            let before = rows(&app.db).await;
+            let assets = common::project_root().join("assets/demo");
+            let err = demo::seed(&app.state, Demo::Themes, &assets, PASSWORD, None)
+                .await
+                .expect_err("a database the demo did not write was not refused");
+            assert!(err.to_string().contains("did not write"), "{label}: {err}");
+            assert_eq!(rows(&app.db).await, before, "{label}");
+        }
     });
 }

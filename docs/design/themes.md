@@ -1957,10 +1957,14 @@ kernel stores no image width or height for a file, and no user avatar.
   `elements/comment-single.html` (the comment pages) has the same heading at
   `shown_heading`: 2 for the comment a page is about, 3 for a preview.
 - **"In reply to <name>"** is in the markup from depth 4 (`in_reply_to`, the
-  parent's author, looked up through the same cached user lookup as the
-  authors and only for those comments), above the body, hidden by `base.css`
-  except below 30rem, where the indent now stops at depth 3 (6rem), and on
-  `comment--deep` (depth 7 on). Wide screens indent as part (a) drew them.
+  parent's author, whose name the page already looked up because the parent
+  is on the same page), above the body. A reply whose parent is on an earlier
+  page says "In reply to a comment on an earlier page"
+  (`in_reply_to_earlier_page`) instead: naming that author would be one more
+  user lookup per page, and the page makes none beyond its own authors. Both
+  are hidden by `base.css` except below 30rem, where the indent now stops at
+  depth 3 (6rem), and on `comment--deep` (depth 7 on). Wide screens indent
+  as part (a) drew them.
 - **`base.css`** also gained `pre { max-width: 100%; overflow-x: auto; }`:
   stock had no rule for code blocks, so the kernel news post scrolled the page
   sideways at 320 pixels.
@@ -1969,10 +1973,11 @@ kernel stores no image width or height for a file, and no user avatar.
   the 40 CC0 photos beside it (`assets/demo/SOURCES.md`). It shares
   `generate`'s rule (`already_generated`): the same marker in `site_config`
   makes a second run a no op, and any other non empty database is refused.
-  Accounts, files, posts and comments take ids from their names in the file
-  (SHA-256), dates are written there; the five blogs are made by
-  `create_blog` with `demo.test` as the base domain, so their tenant ids are
-  random. Posts are `demo_post`, a network type only the seed creates, with
+  Accounts, blogs, files, posts and comments take ids from their names in
+  the file (SHA-256), dates are written there; the five blogs are made by
+  `create_blog_with_id`, the `create_blog` path with the id given, and
+  `demo.test` as the base domain. Posts are `demo_post`, a network type only
+  the seed creates, with
   `field_body`, `field_image`, `field_place`, `field_conditions` (60
   characters), `field_position` (`latitude, longitude`, checked by a
   `pattern` constraint, which the seed runs on every post) and `field_tags`.

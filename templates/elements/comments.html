@@ -40,9 +40,12 @@
                 <time class="comment__date" datetime="{{ comment.created }}">{{ comment.created | format_date(time=true) }}</time>
                 {% if comment.subject %}<span class="comment__subject">{{ comment.subject }}</span>{% endif %}
             </h{{ level }}>
-            {# Shown by base.css where the indent no longer shows the parent. #}
+            {# Shown by base.css where the indent no longer shows the parent: its
+               author when it is on this page, else where it is. #}
             {% if comment.depth >= 4 and comment.in_reply_to %}
             <p class="comment__in-reply-to">{{ t(s="In reply to {name}", name=comment.in_reply_to) }}</p>
+            {% elif comment.depth >= 4 and comment.in_reply_to_earlier_page %}
+            <p class="comment__in-reply-to">{{ t(s="In reply to a comment on an earlier page") }}</p>
             {% endif %}
             {% if comment.tombstone %}
             <p class="comment__body">{{ t(s="Comment deleted") }}</p>

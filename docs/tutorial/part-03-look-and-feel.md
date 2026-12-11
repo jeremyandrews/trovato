@@ -117,7 +117,7 @@ a site overrides it like any other template. It is given:
 
 | Variable | What it holds |
 | :- | :- |
-| `comments` | This page of the thread, in order. Each has `id`, `depth` (0 when the type's thread is flat), `created`, `author_name`, `author_url` (the author's account page, or null when this viewer may not read it), `subject` (plain text, may be null), `body_html` (already filtered by the comment's text format; print it with `safe`), `can_edit`, `can_delete`, `in_reply_to` (from depth 4, the name of the author it answers, or null) and, for nesting replies as lists, `replies_follow` (its replies follow, so its `<li>` stays open around their `<ol>`) and `lists_closed` (how many reply lists end after it) |
+| `comments` | This page of the thread, in order. Each has `id`, `depth` (0 when the type's thread is flat), `created`, `author_name`, `author_url` (the author's account page, or null when this viewer may not read it), `subject` (plain text, may be null), `body_html` (already filtered by the comment's text format; print it with `safe`), `can_edit`, `can_delete`, `in_reply_to` (from depth 4, the name of the author it answers when that comment is on the same page, or null), `in_reply_to_earlier_page` (from depth 4, true when the comment it answers is on an earlier page) and, for nesting replies as lists, `replies_follow` (its replies follow, so its `<li>` stays open around their `<ol>`) and `lists_closed` (how many reply lists end after it) |
 | `total` | How many comments the whole thread holds |
 | `item_id` | The item's id |
 | `comments_open` | Whether the item takes new comments |

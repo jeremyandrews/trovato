@@ -242,7 +242,12 @@ enum Commands {
         items: Option<u64>,
         /// Write a demo instead of a site of a size: `themes`, the five blogs
         /// at `<name>.demo.test` the theme checks read, from `assets/demo/`.
-        #[arg(long, value_enum, conflicts_with_all = ["items", "comments"])]
+        /// The size options do not apply to it and are refused beside it.
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["items", "comments", "tags", "users", "seed", "batch", "parallel"]
+        )]
         demo: Option<generate::demo::Demo>,
         /// Comments in total, spread over the newest posts first
         /// (default: one per post).
@@ -3737,5 +3742,45 @@ mod doc_cli_tests {
             std::fs::read(tmp.path().join("fresh.png")).expect("read"),
             b"new"
         );
+    }
+}
+
+#[cfg(test)]
+mod generate_cli_tests {
+    use clap::Parser;
+
+    use super::Cli;
+
+    /// `--demo` writes a fixed demo, so a size option beside it would be
+    /// silently ignored: each is refused instead.
+    #[test]
+    fn the_demo_refuses_every_size_option() {
+        let demo = [
+            "trovato",
+            "generate",
+            "--demo",
+            "themes",
+            "--admin-password",
+            "pw",
+        ];
+        assert!(Cli::try_parse_from(demo).is_ok(), "the demo alone");
+        for option in [
+            "--items",
+            "--comments",
+            "--tags",
+            "--users",
+            "--seed",
+            "--batch",
+            "--parallel",
+        ] {
+            let err = Cli::try_parse_from(demo.into_iter().chain([option, "1"]))
+                .err()
+                .unwrap_or_else(|| panic!("--demo with {option} was accepted"));
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{option}: {err}"
+            );
+        }
     }
 }
