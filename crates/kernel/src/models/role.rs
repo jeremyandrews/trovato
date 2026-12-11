@@ -460,18 +460,25 @@ impl Role {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Get all permissions for this role.
+    /// Get all permissions for this role, sorted by name.
+    ///
+    /// Sorted here rather than by the statement, whose text the performance
+    /// fixtures pin: without an order the rows came in whatever order the
+    /// plan read them, the order written under a sequential scan and the
+    /// key's under an index scan, so two reads of the same rows could differ
+    /// (and a config export of the role with them).
     pub async fn get_permissions<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         role_id: Uuid,
     ) -> Result<Vec<String>> {
-        let permissions = sqlx::query_scalar::<_, String>(
+        let mut permissions = sqlx::query_scalar::<_, String>(
             "SELECT permission FROM role_permissions WHERE role_id = $1",
         )
         .bind(role_id)
         .fetch_all(pool)
         .await
         .context("failed to get role permissions")?;
+        permissions.sort_unstable();
 
         Ok(permissions)
     }
