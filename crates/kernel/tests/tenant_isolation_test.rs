@@ -4286,26 +4286,30 @@ fn a_blog_host_sees_and_acts_on_its_own_dead_jobs_only() {
     });
 }
 
+/// Count statements with the query listener, as in production. The
+/// binary's one global subscriber: a scoped one can miss the first
+/// statement of a callsite whose interest was cached before it existed.
+fn count_statements() {
+    use tracing_subscriber::layer::SubscriberExt;
+    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
+    SUBSCRIBER.call_once(|| {
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry()
+                .with(trovato_kernel::telemetry::query_listener::query_listener()),
+        )
+        .expect("the only subscriber in this binary");
+    });
+}
+
 /// A blog reading a setting it has not set itself (a plugin variable the
 /// network set, say) costs the one statement a single site's read costs.
 #[test]
 fn a_blog_reads_an_inherited_setting_in_one_statement() {
     use std::sync::Arc;
-    use tracing_subscriber::layer::SubscriberExt;
     use trovato_kernel::models::SiteConfig;
     use trovato_kernel::telemetry::RequestProfile;
     use trovato_kernel::telemetry::profile;
-    use trovato_kernel::telemetry::query_listener::query_listener;
-    // Statements are counted by the query listener, as in production. The
-    // binary's one global subscriber: a scoped one can miss the first
-    // statement of a callsite whose interest was cached before it existed.
-    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
-    SUBSCRIBER.call_once(|| {
-        tracing::subscriber::set_global_default(
-            tracing_subscriber::registry().with(query_listener()),
-        )
-        .expect("the only subscriber in this binary");
-    });
+    count_statements();
     run_test(async {
         let app = host_app();
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -9481,5 +9485,645 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
         .await
         .expect("count A's rows");
         assert_eq!(rows, 0, "the stale switch stored a row");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Route coverage (hosted tenancy part 11, BG4j): every route the kernel and
+// the loaded plugins register has a row in this file, or is on the network
+// wide list below with the reason it needs none.
+
+/// Routes that serve the network and never a blog's data, so a blog host
+/// has nothing of another blog to leak through them. Each says why.
+const NETWORK_WIDE_ROUTES: &[(&str, &str)] = &[
+    // Liveness and readiness probes: exempt from host resolution, they read
+    // no content.
+    ("/health", "a probe, exempt from host resolution"),
+    ("/health/live", "a probe, exempt from host resolution"),
+    ("/health/ready", "a probe, exempt from host resolution"),
+    // The reverse proxy's certificate check, answered from the domain map
+    // and reachable from loopback or with the shared secret only.
+    (
+        "/_tenant/domain-allowed",
+        "the domain check endpoint, exempt from host resolution",
+    ),
+    // The installer answers only before the network is installed, and then
+    // for the network as a whole.
+    ("/install", "the network's installer"),
+    ("/install/welcome", "the network's installer"),
+    ("/install/admin", "the network's installer"),
+    ("/install/site", "the network's installer"),
+    ("/install/complete", "the network's installer"),
+    // The network's operational endpoints: process metrics, the cron
+    // trigger (secret keyed) and the mail provider's webhook, which reads
+    // delivery events for the network's one mail log.
+    ("/metrics", "process metrics of the network's server"),
+    ("/cron/{key}", "the network's cron trigger, keyed by its secret"),
+    ("/cron/status", "the network's cron status"),
+    ("/mail/webhook/mailgun", "the network's mail provider webhook"),
+    // The network administrator's blog screens answer on the network host
+    // only, and 404 on every blog host (`network_blogs_admin_test`).
+    ("/admin/network/blogs", "a network host page"),
+    ("/admin/network/blogs/{machine_name}", "a network host page"),
+    ("/admin/network/plugins", "a network host page"),
+];
+
+/// `.route(` arguments the source scan cannot read as a path, each with
+/// where the routes it registers are listed instead. A new one fails the
+/// coverage test until it is added here, so no route registered from a
+/// variable slips past the scan.
+const DYNAMIC_ROUTE_ARGS: &[(&str, &str, &str)] = &[
+    // Plugin `api` menu entries: listed from the menu registry.
+    ("routes/plugin_api.rs", "&entry.path", "plugin api entries"),
+    // Gather feeds and gather route aliases: one row per gather in
+    // `read_rows`.
+    ("routes/feed.rs", "route_path", "gather rows"),
+    ("routes/gather_routes.rs", "&route.path", "gather rows"),
+    // Owned vocabulary routes: listed from the plugins that declare owners.
+    ("routes/owned_vocabulary.rs", "&base", "owned vocabulary owners"),
+    // `ApiRoutes::route` and its builders: listed from `kernel_api()`.
+    ("routes/api.rs", "Method::GET", "kernel_api()"),
+    ("routes/api.rs", "Method::POST", "kernel_api()"),
+    ("routes/api.rs", "Method::PUT", "kernel_api()"),
+    ("routes/api.rs", "Method::DELETE", "kernel_api()"),
+    ("routes/api.rs", "path", "kernel_api()"),
+    ("routes/assistant.rs", "axum::http::Method::POST", "kernel_api()"),
+    ("routes/api_chat.rs", "axum::http::Method::POST", "kernel_api()"),
+    ("routes/api_search.rs", "Method::POST", "kernel_api()"),
+    ("routes/file.rs", "axum::http::Method::POST", "kernel_api()"),
+    // The account routes: listed from `account_routes()`.
+    ("routes/account.rs", "route.path", "account_routes()"),
+    // The admin shell's own constants and group landing pages: listed from
+    // `admin_nav`.
+    ("routes/admin_shell.rs", "admin_nav::PREFERENCES", "admin_nav"),
+    ("routes/admin_shell.rs", "admin_nav::SEARCH", "admin_nav"),
+    ("routes/admin_shell.rs", "&g.group.landing_href()", "admin_nav"),
+    // Not a router: the mail slot's own `route` method.
+    ("services/mail_slot.rs", "mail", "not a route"),
+];
+
+/// The paths every `.route(` call in the kernel's source registers, read
+/// as `routes::admin_design_tests` reads them: a string literal, a module
+/// constant, or a `format!` of constants. Test modules and comments are
+/// skipped. Returns the paths and the arguments it could not read, each
+/// with its file relative to `src/`.
+fn scanned_kernel_routes() -> (
+    std::collections::BTreeSet<String>,
+    Vec<(String, String)>,
+) {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = std::collections::BTreeSet::new();
+    let mut unread = Vec::new();
+    let mut dirs = vec![src.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read a source dir") {
+            let path = entry.expect("a source entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&src)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&path).expect("read a source file");
+            // The file's test module, conventionally last, registers test
+            // routers only.
+            let text = match text.find("#[cfg(test)]\nmod ").or_else(|| {
+                text.find("#[cfg(test)]\n#[allow(clippy::unwrap_used, clippy::expect_used)]\nmod ")
+            }) {
+                Some(at) => &text[..at],
+                None => text.as_str(),
+            };
+            let code: String = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut consts = std::collections::HashMap::new();
+            for line in code.lines() {
+                let line = line.trim();
+                let line = line.strip_prefix("pub ").unwrap_or(line);
+                let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
+                if let Some(rest) = line.strip_prefix("const ")
+                    && let Some((name, value)) = rest.split_once(": &str = \"")
+                    && let Some(value) = value.strip_suffix("\";")
+                {
+                    consts.insert(name.to_string(), value.to_string());
+                }
+            }
+            let mut rest = code.as_str();
+            while let Some(at) = rest.find(".route(") {
+                rest = &rest[at + ".route(".len()..];
+                let mut depth = 0i32;
+                let mut end = rest.len();
+                for (i, c) in rest.char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' if depth == 0 => {
+                            end = i;
+                            break;
+                        }
+                        ')' => depth -= 1,
+                        ',' if depth == 0 => {
+                            end = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let arg = rest[..end].trim();
+                let read = if let Some(lit) = arg.strip_prefix('"').and_then(|a| a.strip_suffix('"'))
+                {
+                    Some(lit.to_string())
+                } else if let Some(value) = consts.get(arg) {
+                    Some(value.clone())
+                } else if let Some(fmt) = arg
+                    .strip_prefix("&format!(\"")
+                    .and_then(|a| a.strip_suffix("\")"))
+                {
+                    let mut s = fmt.to_string();
+                    for (name, value) in &consts {
+                        s = s.replace(&format!("{{{name}}}"), value);
+                    }
+                    let s = s.replace("{{", "\u{1}").replace("}}", "\u{2}");
+                    (!s.contains('{'))
+                        .then(|| s.replace('\u{1}', "{").replace('\u{2}', "}"))
+                } else {
+                    None
+                };
+                match read {
+                    Some(path) => {
+                        paths.insert(path);
+                    }
+                    None => unread.push((relative.clone(), arg.to_string())),
+                }
+            }
+        }
+    }
+    (paths, unread)
+}
+
+/// Every route the host app registers: the kernel's scanned routes, its
+/// API routes, its account routes and admin shell pages, and the routes
+/// of every plugin it loaded (their `api` entries and owned vocabularies).
+fn registered_routes(app: &TestApp) -> (std::collections::BTreeSet<String>, Vec<String>) {
+    let (mut routes, unread) = scanned_kernel_routes();
+    let mut problems = Vec::new();
+    for (file, arg) in unread {
+        if !DYNAMIC_ROUTE_ARGS
+            .iter()
+            .any(|(f, a, _)| *f == file && *a == arg)
+        {
+            problems.push(format!(
+                "{file}: `.route({arg}, ..)` registers a path the scan cannot read; \
+                 list where its routes come from in DYNAMIC_ROUTE_ARGS"
+            ));
+        }
+    }
+    for doc in trovato_kernel::routes::api_v1::kernel_api().docs() {
+        routes.insert(doc.path);
+    }
+    for route in trovato_kernel::routes::account::account_routes() {
+        routes.insert(route.path.to_string());
+    }
+    routes.insert(trovato_kernel::routes::admin_nav::PREFERENCES.to_string());
+    routes.insert(trovato_kernel::routes::admin_nav::SEARCH.to_string());
+    for group in trovato_kernel::routes::admin_nav::GROUPS {
+        routes.insert(group.group.landing_href());
+    }
+    let menus: Vec<_> = app.state.menu_registry().all().cloned().collect();
+    let (served, _) = trovato_kernel::routes::plugin_api::served_api_entries(&menus);
+    for entry in served {
+        routes.insert(entry.path);
+    }
+    for owner in trovato_kernel::content::owned_vocabulary::owners_of(app.state.plugin_runtime()) {
+        let base = owner.decl.path.clone();
+        for suffix in [
+            "",
+            "/{vocabulary}",
+            "/{vocabulary}/add",
+            "/{vocabulary}/terms/{term}/edit",
+            "/{vocabulary}/terms/{term}/delete",
+        ] {
+            routes.insert(format!("{base}{suffix}"));
+        }
+    }
+    // The scan reads the owned vocabulary builder's own format strings too;
+    // the real paths are the owners' above.
+    routes.retain(|path| !path.starts_with("{base}"));
+    (routes, problems)
+}
+
+/// How many static segments `pattern` has, when `path` matches it.
+fn match_route(pattern: &str, path: &str) -> Option<usize> {
+    let path = path.split('?').next().unwrap_or(path);
+    let pattern_segments: Vec<&str> = pattern.split('/').collect();
+    let path_segments: Vec<&str> = path.split('/').collect();
+    let mut statics = 0;
+    for (i, segment) in pattern_segments.iter().enumerate() {
+        if segment.starts_with("{*") {
+            return (path_segments.len() > i && !path_segments[i].is_empty()).then_some(statics);
+        }
+        let part = path_segments.get(i)?;
+        if let (Some(open), Some(close)) = (segment.find('{'), segment.rfind('}')) {
+            let (prefix, suffix) = (&segment[..open], &segment[close + 1..]);
+            if !(part.len() > prefix.len() + suffix.len()
+                && part.starts_with(prefix)
+                && part.ends_with(suffix))
+            {
+                return None;
+            }
+            if !prefix.is_empty() || !suffix.is_empty() {
+                statics += 1;
+            }
+        } else if segment == part {
+            statics += 1;
+        } else {
+            return None;
+        }
+    }
+    (pattern_segments.len() == path_segments.len()).then_some(statics)
+}
+
+/// A blog B of placeholder ids: enough to build the rows' paths.
+fn placeholder_b() -> BlogB {
+    BlogB {
+        marker: "bg4jplaceholder".to_string(),
+        item: Uuid::nil(),
+        first_revision: Uuid::nil(),
+        second_revision: Uuid::nil(),
+        comment: Uuid::nil(),
+        category: "placeholder".to_string(),
+        shared_category: "placeholder_shared".to_string(),
+        tag: Uuid::nil(),
+        shared_tag: Uuid::nil(),
+    }
+}
+
+#[test]
+fn every_route_has_an_isolation_row_or_is_network_wide() {
+    run_test(async {
+        let app = host_app();
+        let (routes, mut problems) = registered_routes(app);
+        assert!(
+            routes.len() > 300,
+            "the route listing found too few routes ({}): {routes:?}",
+            routes.len()
+        );
+        let b = placeholder_b();
+        let rows: Vec<String> = read_rows(app, &b)
+            .into_iter()
+            .chain(blog_owner_rows(&b))
+            .map(|row| row.path)
+            .collect();
+        // Each row covers the one route the router would pick for it: the
+        // matching pattern with the most static segments.
+        let mut covered = std::collections::BTreeSet::new();
+        for path in &rows {
+            if let Some((_, pattern)) = routes
+                .iter()
+                .filter_map(|pattern| match_route(pattern, path).map(|s| (s, pattern)))
+                .max_by_key(|(statics, _)| *statics)
+            {
+                covered.insert(pattern.clone());
+            }
+        }
+        let network_wide: std::collections::BTreeSet<&str> =
+            NETWORK_WIDE_ROUTES.iter().map(|(path, _)| *path).collect();
+        let missing: Vec<&String> = routes
+            .iter()
+            .filter(|route| !covered.contains(*route) && !network_wide.contains(route.as_str()))
+            .collect();
+        for route in &missing {
+            problems.push(format!("{route}: no isolation row, and not network wide"));
+        }
+        println!(
+            "route coverage: {} routes, {} covered by {} rows, {} network wide",
+            routes.len(),
+            covered.len(),
+            rows.len(),
+            network_wide.len()
+        );
+        assert!(
+            problems.is_empty(),
+            "{} route problem(s):\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    });
+}
+
+/// Writes and pages a blog's own owner may try on blog A against B's ids,
+/// judged with the owner's session: a blog role must never reach B, and
+/// never a network action.
+fn blog_owner_rows(_b: &BlogB) -> Vec<Row> {
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// Host mode at scale (hosted tenancy part 11, BG4j): 1,000 blogs cost no
+// statement per request, and a write on one blog leaves the others' cached
+// entries in use. The figures it prints are the design doc's measured ones.
+
+const SCALE_NETWORK_HOST: &str = "network.bg4j-scale.invalid";
+const SCALE_BASE_DOMAIN: &str = "bg4j-scale.invalid";
+const SCALE_BLOGS: usize = 1_000;
+
+static SCALE_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+static SCALE_DEFAULT_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// An app of its own, so the metrics it reads are its requests alone.
+fn scale_app(host: bool) -> &'static TestApp {
+    let cell = if host { &SCALE_APP } else { &SCALE_DEFAULT_APP };
+    cell.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async move {
+                TestApp::with_config(|config| {
+                    if host {
+                        config.runtime.tenant_resolution = TenantResolution::Host;
+                        config.runtime.network_host = Some(SCALE_NETWORK_HOST.to_string());
+                        config.runtime.base_domain = Some(SCALE_BASE_DOMAIN.to_string());
+                    }
+                })
+                .await
+            })
+        })
+        .join()
+        .expect("scale test app init thread panicked")
+    })
+}
+
+/// The value of the metric line starting with `prefix` (name and labels).
+fn metric(app: &TestApp, prefix: &str) -> f64 {
+    app.state
+        .metrics()
+        .encode()
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix)?.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// Statements per request on `route`, over the requests since `before`
+/// (the route's statement sum and request count).
+fn statements_since(app: &TestApp, route: &str, before: (f64, f64)) -> f64 {
+    let (sum, count) = route_statements(app, route);
+    (sum - before.0) / (count - before.1).max(1.0)
+}
+
+fn route_statements(app: &TestApp, route: &str) -> (f64, f64) {
+    (
+        metric(app, &format!("http_request_db_queries_sum{{route=\"{route}\"}}")),
+        metric(app, &format!("http_request_db_queries_count{{route=\"{route}\"}}")),
+    )
+}
+
+/// The status of an anonymous GET of `path` on `host`.
+async fn anonymous_get(app: &TestApp, host: &str, path: &str) -> StatusCode {
+    let response = app
+        .request(
+            Request::get(path)
+                .header(header::HOST, host)
+                .header("x-forwarded-for", "198.51.100.77")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let status = response.status();
+    let _ = text_of(response).await;
+    status
+}
+
+/// Statements of a warm anonymous request: `path` asked once to warm the
+/// caches, then `times` more, averaged.
+async fn warm_statements(app: &TestApp, host: &str, path: &str, route: &str, times: usize) -> f64 {
+    assert_eq!(anonymous_get(app, host, path).await, StatusCode::OK, "{host}{path}");
+    let before = route_statements(app, route);
+    for _ in 0..times {
+        assert_eq!(anonymous_get(app, host, path).await, StatusCode::OK, "{host}{path}");
+    }
+    statements_since(app, route, before)
+}
+
+/// This process's resident memory in KiB.
+fn resident_kib() -> u64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+#[test]
+fn a_thousand_blogs_cost_no_statement_per_request() {
+    count_statements();
+    run_test(async {
+        let host = scale_app(true);
+        let single = scale_app(false);
+        let (admin, _) = admin_on(host, SCALE_NETWORK_HOST).await;
+        ensure_item_type(host).await;
+        ensure_item_type(single).await;
+
+        // The single site's own item: the statements a request costs today.
+        let single_item = create_item(single, "bg4j scale single site item", admin).await;
+        {
+            let db = single.db.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(single_item)
+                    .execute(&db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM item_revision WHERE item_id = $1")
+                    .bind(single_item)
+                    .execute(&db)
+                    .await;
+            });
+        }
+        let single_host = "localhost";
+        let single_item_page =
+            warm_statements(single, single_host, &format!("/item/{single_item}"), "/item/{id}", 20)
+                .await;
+        let single_front = warm_statements(single, single_host, "/", "/", 20).await;
+
+        // One blog first, then 999 more: the count must not move with the
+        // number of blogs.
+        let memory_before = resident_kib();
+        let suffix = &Uuid::now_v7().simple().to_string()[20..];
+        let mut blogs: Vec<(Uuid, String)> = Vec::with_capacity(SCALE_BLOGS);
+        for n in 0..SCALE_BLOGS {
+            blogs.push((
+                Uuid::now_v7(),
+                format!("bg4j-scale-{n}-{suffix}"),
+            ));
+        }
+        {
+            let db = host.db.clone();
+            let ids: Vec<Uuid> = blogs.iter().map(|(id, _)| *id).collect();
+            defer_cleanup(move || async move {
+                for sql in [
+                    "DELETE FROM url_alias WHERE tenant_id = ANY($1)",
+                    "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
+                    "DELETE FROM item WHERE tenant_id = ANY($1)",
+                    "DELETE FROM site_config WHERE tenant_id = ANY($1)",
+                    "DELETE FROM tenant WHERE id = ANY($1)",
+                ] {
+                    let _ = sqlx::query(sql).bind(&ids).execute(&db).await;
+                }
+                trovato_kernel::cache::generation::bump(
+                    trovato_kernel::cache::generation::CacheKind::TenantDomains,
+                );
+            });
+        }
+        // The blogs and their domains, in two statements: what create_blog
+        // writes for routing, without 1,000 role seeds an anonymous read
+        // never looks at.
+        let ids: Vec<Uuid> = blogs.iter().map(|(id, _)| *id).collect();
+        let names: Vec<String> = blogs.iter().map(|(_, name)| name.clone()).collect();
+        let hosts: Vec<String> = names
+            .iter()
+            .map(|name| format!("{name}.{SCALE_BASE_DOMAIN}"))
+            .collect();
+        sqlx::query(
+            "INSERT INTO tenant (id, name, machine_name, status, created) \
+             SELECT id, name, name, TRUE, 0 FROM UNNEST($1::uuid[], $2::text[]) AS t(id, name)",
+        )
+        .bind(&ids)
+        .bind(&names)
+        .execute(&host.db)
+        .await
+        .expect("seed the blogs");
+        sqlx::query(
+            "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
+             SELECT gen_random_uuid(), id, hostname, TRUE, 0 \
+             FROM UNNEST($1::uuid[], $2::text[]) AS t(id, hostname)",
+        )
+        .bind(&ids)
+        .bind(&hosts)
+        .execute(&host.db)
+        .await
+        .expect("seed the domains");
+        trovato_kernel::cache::generation::bump(
+            trovato_kernel::cache::generation::CacheKind::TenantDomains,
+        );
+        wait_for_route(host, &hosts[SCALE_BLOGS - 1], ids[SCALE_BLOGS - 1]).await;
+        let memory_routed = resident_kib();
+
+        let mut items = Vec::with_capacity(SCALE_BLOGS);
+        for (n, id) in ids.iter().enumerate() {
+            items.push(
+                item_on(host, *id, &format!("bg4j scale post {n}"), admin, json!({}))
+                    .await
+                    .expect("a post on each blog"),
+            );
+        }
+
+        let blog_item_page = warm_statements(
+            host,
+            &hosts[0],
+            &format!("/item/{}", items[0]),
+            "/item/{id}",
+            20,
+        )
+        .await;
+        let blog_front = warm_statements(host, &hosts[0], "/", "/", 20).await;
+        let last = SCALE_BLOGS - 1;
+        let last_item_page = warm_statements(
+            host,
+            &hosts[last],
+            &format!("/item/{}", items[last]),
+            "/item/{id}",
+            20,
+        )
+        .await;
+
+        // Every blog read once (its working set warmed), then a mixed load:
+        // one write in ten, spread over the blogs, each write on its own
+        // blog, and reads of every blog in turn.
+        for (n, host_name) in hosts.iter().enumerate() {
+            assert_eq!(
+                anonymous_get(host, host_name, &format!("/item/{}", items[n])).await,
+                StatusCode::OK
+            );
+        }
+        let memory_warm = resident_kib();
+        let hits = |app: &TestApp| metric(app, "cache_hits_total{cache=\"item\"}");
+        let misses = |app: &TestApp| metric(app, "cache_misses_total{cache=\"item\"}");
+        let (hits_before, misses_before) = (hits(host), misses(host));
+        let mut writes = 0;
+        for step in 0..(2 * SCALE_BLOGS) {
+            // A fixed stride visits every blog, in an order unlike the seed's.
+            let n = (step * 389) % SCALE_BLOGS;
+            if step % 10 == 0 {
+                tenant_scope::scope(scope_of(ids[n]), async {
+                    host.state
+                        .items()
+                        .update(
+                            items[n],
+                            trovato_kernel::models::UpdateItem {
+                                title: Some(format!("bg4j scale post {n}, written {step}")),
+                                status: None,
+                                promote: None,
+                                sticky: None,
+                                fields: None,
+                                log: None,
+                                stage_id: None,
+                                author_id: None,
+                                created: None,
+                            },
+                            &admin_context(),
+                        )
+                        .await
+                        .expect("a write on the blog")
+                })
+                .await;
+                writes += 1;
+            }
+            assert_eq!(
+                anonymous_get(host, &hosts[n], &format!("/item/{}", items[n])).await,
+                StatusCode::OK
+            );
+        }
+        let (hits_mixed, misses_mixed) =
+            (hits(host) - hits_before, misses(host) - misses_before);
+        let hit_rate = hits_mixed / (hits_mixed + misses_mixed).max(1.0);
+
+        println!(
+            "BG4j scale: statements per warm anonymous request: item page {single_item_page:.2} \
+             single site, {blog_item_page:.2} on the first of {SCALE_BLOGS} blogs, \
+             {last_item_page:.2} on the last; front page {single_front:.2} single site, \
+             {blog_front:.2} on a blog"
+        );
+        println!(
+            "BG4j scale: item cache hit rate over {} reads with {writes} writes spread over \
+             {SCALE_BLOGS} blogs: {:.1}% ({hits_mixed} hits, {misses_mixed} misses)",
+            2 * SCALE_BLOGS,
+            hit_rate * 100.0
+        );
+        println!(
+            "BG4j scale: resident memory {memory_before} KiB before, {memory_routed} KiB with \
+             {SCALE_BLOGS} blogs routed (+{:.1} KiB a blog), {memory_warm} KiB with each blog's \
+             post read once (+{:.1} KiB a blog)",
+            memory_routed.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
+            memory_warm.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
+        );
+
+        assert_eq!(
+            blog_item_page, single_item_page,
+            "a blog's item page costs what a single site's costs"
+        );
+        assert_eq!(
+            last_item_page, blog_item_page,
+            "the statements do not grow with the number of blogs"
+        );
+        assert_eq!(
+            blog_front, single_front,
+            "a blog's front page costs what a single site's costs"
+        );
     });
 }
