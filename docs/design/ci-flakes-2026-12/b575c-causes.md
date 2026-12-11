@@ -78,19 +78,31 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3006 filtered ou
 ## The fix
 
 `crate::test_log::capture_logs(level, f)` captures through one subscriber
-installed as the process default, once, the first time any test captures.
-Its outer layer answers every callsite with `Interest::sometimes()`, so once
-it is installed no callsite can be cached as never (`Interest::and` of
-`sometimes` with anything is `sometimes`, and with a global dispatcher always
-live, `has_just_one` can only hold when it is the only one). One window is
-left at installation: a thread that began registering a callsite before the
-global subscriber existed can store its `never` after the installing rebuild.
-So `capture_logs` calls `tracing::callsite::rebuild_interest_cache()` after
-installing, at the start of every capture, which recomputes every callsite
-with the global subscriber live. The integration tests remove the same cause
-the same way, with a global `NoSubscriber`
-(`kernel-test-common`'s `scoped_subscribers_see_every_callsite`); the unit
-tests need a global subscriber that also captures, so they cannot share it. It then decides per event, on the
+installed as the process default before `main` runs, by a constructor (the
+`ctor` crate, a dev dependency of the kernel only). Its outer layer answers
+every callsite with `Interest::sometimes()`, so no callsite can be cached as
+never (`Interest::and` of `sometimes` with anything is `sometimes`, and with
+a global dispatcher always live, `has_just_one` can only hold when it is the
+only one, when the thread asked falls back to it).
+
+It is installed before `main`, not by the first capture, because a lazy
+installation leaves a window: `DefaultCallsite::register` computes a new
+callsite's interest without holding the dispatcher registry's lock and
+stores it afterwards, so a thread that began registering a callsite before
+the installation can compute `never` and store it after the installation's
+rebuild of every callsite. Calling `tracing::callsite::rebuild_interest_cache()`
+at the start of every capture (as 7bcf08c4 did) only narrows that window,
+since the stale store can still land after the rebuild, and rescans every
+callsite in the process on every capture. Before `main` no test thread
+exists, so no registration can have begun; the rebuild is gone.
+`test_log::tests::the_capture_is_installed_before_any_test_runs` runs alone
+in a child process, never captures, and asserts a process wide subscriber is
+already set; with the lazy installation it fails.
+
+The integration tests remove the same cause the same way, with a global
+`NoSubscriber` (`kernel-test-common`'s `scoped_subscribers_see_every_callsite`);
+the unit tests need a global subscriber that also captures, so they cannot
+share it. It then decides per event, on the
 emitting thread, whether that thread is inside `capture_logs` and at what
 level; a `fmt` layer writes the event into that thread's buffer. A thread
 that is not capturing gets nothing written and other tests' scoped

@@ -13,7 +13,8 @@ capturing test's event was dropped. Production installs one global
 subscriber at start, so the server never loses a line this way.
 
 Tests now capture through `test_log::capture_logs`, one subscriber installed
-process wide once, which answers every callsite with "sometimes" and decides
+process wide before `main` (so before any test thread can reach a callsite),
+which answers every callsite with "sometimes" and decides
 per event whether the emitting thread is capturing. The two comment tests,
 `an_unknown_decision_from_a_newer_plugin_counts_as_allow` and
 `queue_worker_logs_kernel_diagnostics_at_error_level` use it with their
