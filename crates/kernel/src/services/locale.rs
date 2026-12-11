@@ -119,19 +119,31 @@ impl LocaleService {
         context: &str,
         language: &str,
     ) -> Option<String> {
-        let found = self.lookup(source, context, language);
-        self.metrics.cache_lookup(CacheName::Locale, found)
+        self.count_lookup(self.lookup(source, context, language), language)
     }
 
     /// Translate a source string.
     ///
     /// Falls back to the source string if no translation is found.
     pub fn translate(&self, source: &str, context: &str, language: &str) -> String {
-        let found = self.lookup(source, context, language);
-        self.metrics
-            .cache_lookup(CacheName::Locale, found)
+        self.count_lookup(self.lookup(source, context, language), language)
             // Return source as fallback
             .unwrap_or_else(|| source.to_string())
+    }
+
+    /// Count a lookup and pass its answer through.
+    ///
+    /// The cache holds every stored string of each loaded language, so for a
+    /// loaded language "there is no translation" is an answer the cache gives,
+    /// not a lookup it failed: the site's own language, in which no string is
+    /// translated, asks it a couple of hundred times a page. That counts as a
+    /// hit. Only a language not loaded yet cannot be answered, a miss.
+    fn count_lookup(&self, found: Option<String>, language: &str) -> Option<String> {
+        if found.is_none() && self.languages.lock().contains(language) {
+            self.metrics.count_cache(CacheName::Locale, true);
+            return None;
+        }
+        self.metrics.cache_lookup(CacheName::Locale, found)
     }
 
     /// The translation of `source` in `context`, or without a context.
@@ -267,5 +279,56 @@ mod tests {
         let cache = DashMap::new();
         cache.insert("fr\0\0Save".to_string(), "Enregistrer".to_string());
         assert_eq!(translate(&cache, "Save", "form", "fr"), "Enregistrer");
+    }
+
+    /// A service with nothing loaded, over a pool that never connects.
+    fn service() -> (LocaleService, Arc<Metrics>) {
+        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("the url parses; no connection is made");
+        let metrics = Arc::new(Metrics::new());
+        (LocaleService::new(pool, metrics.clone()), metrics)
+    }
+
+    /// The `locale` series' hits and misses, as the metrics page shows them.
+    fn locale_counts(metrics: &Metrics) -> (u64, u64) {
+        let output = metrics.encode();
+        let read = |name: &str| {
+            let prefix = format!("{name}{{cache=\"locale\"}} ");
+            output
+                .lines()
+                .find_map(|l| l.strip_prefix(&prefix))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or_else(|| panic!("no {name} for locale in {output}"))
+        };
+        (read("cache_hits_total"), read("cache_misses_total"))
+    }
+
+    /// The cache holds every string of a loaded language, so a string it has
+    /// no translation for is answered (there is none), not missed: a site in
+    /// English asks this hundreds of times a page.
+    #[tokio::test]
+    async fn no_translation_in_a_loaded_language_is_a_hit() {
+        let (service, metrics) = service();
+        service.languages.lock().insert("en".to_string());
+
+        assert_eq!(service.translate("Search", "", "en"), "Search");
+        assert_eq!(service.lookup_translation("Search", "form", "en"), None);
+        assert_eq!(locale_counts(&metrics), (2, 0));
+    }
+
+    /// A language nothing loaded cannot answer, which is a miss; a string it
+    /// does hold is a hit.
+    #[tokio::test]
+    async fn a_language_not_loaded_misses_and_a_translation_hits() {
+        let (service, metrics) = service();
+        assert_eq!(service.translate("Search", "", "fr"), "Search");
+        assert_eq!(locale_counts(&metrics), (0, 1));
+
+        service.languages.lock().insert("fr".to_string());
+        service
+            .cache
+            .insert(cache_key("fr", "", "Search"), "Chercher".to_string());
+        assert_eq!(service.translate("Search", "", "fr"), "Chercher");
+        assert_eq!(locale_counts(&metrics), (1, 1));
     }
 }
