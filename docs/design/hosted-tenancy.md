@@ -1560,8 +1560,11 @@ unassigns each catalogue plugin a blog runs only when assigned, and sets
 each catalogue plugin's policy, seeing the blogs it runs on. Every change
 goes through the services the CLI calls, so it applies at once on every
 server. Every form is a kernel form, with its token checked, its errors
-listed at the top and tied to their fields. The member form answers the same
-for an account that exists and one that does not, as `add_member` does. No
+listed at the top and tied to their fields. The member form answers with
+the same status, page and message for an account that exists and one that
+does not, as `add_member` does, though the member list it returns to then
+shows the account that was added: the screen is for `administer site`, which
+may know the accounts, and does not set out to hide them. No
 navigation entry was added: a sidebar entry shown in one mode only would
 change the navigation every other test reads.
 

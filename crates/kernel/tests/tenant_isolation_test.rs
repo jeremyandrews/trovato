@@ -9683,8 +9683,8 @@ const NETWORK_WIDE_ROUTES: &[(&str, &str)] = &[
     ("/install/site", "the network's installer"),
     ("/install/complete", "the network's installer"),
     // The network's operational endpoints: process metrics, the cron
-    // trigger (secret keyed) and the mail provider's webhook, which reads
-    // delivery events for the network's one mail log.
+    // trigger (secret keyed) and the mail provider's webhook (signature
+    // keyed), whose answer carries nothing of any blog's mail.
     ("/metrics", "process metrics of the network's server"),
     (
         "/cron/{key}",
