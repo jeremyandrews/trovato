@@ -261,7 +261,6 @@ pub enum SecurityEventKind {
     /// A TOTP factor (and its recovery codes) was removed.
     TotpRemoved,
 
-
     // ── Files (B321a) ───────────────────────────────────────────────────────
     /// A file was refused before it was stored. `details` holds the file's
     /// `filename`, `sha256` and `size`, the `reason` (`infected`, `scan_error`,
