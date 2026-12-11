@@ -10071,10 +10071,10 @@ async fn every_plugin_route_source() -> (
                  build it there, or list it in UNBUILT_PLUGINS with why it serves none"
             );
             // It cannot be loaded, so its source is read instead: a menu
-            // entry is a route only when built with an `api` constructor
-            // (`MenuRoute::api`, `MenuDefinition::api`) or given a handler
-            // type by hand, and an owned vocabulary is
-            // declared in its manifest.
+            // entry is a route only when built with a route constructor
+            // (`MenuRoute::route`, or the older `api` ones) or given a
+            // handler type by hand, a plugin page is a `tap_page` export,
+            // and an owned vocabulary is declared in its manifest.
             assert!(
                 !info.contains("[[vocabulary_owners]]"),
                 "{name} is not built but declares an owned vocabulary, whose routes no row covers"
@@ -10090,7 +10090,10 @@ async fn every_plugin_route_source() -> (
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     let code = std::fs::read_to_string(&path).expect("a plugin source file");
                     assert!(
-                        !code.contains("::api(") && !code.contains("handler_type"),
+                        !code.contains("::api(")
+                            && !code.contains("::route(")
+                            && !code.contains("handler_type")
+                            && !code.contains("tap_page"),
                         "{}: {name} is not built but declares an api route, which no row \
                          covers: build it in ci-build-plugins.sh",
                         path.display()
