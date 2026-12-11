@@ -435,6 +435,10 @@ async fn list_moderated(
             workflows.push(w.clone());
         }
     }
+    // No moderated type yet: offer the built in states, as the list always did.
+    if workflows.is_empty() {
+        workflows.push(crate::content::moderation::builtin_editorial());
+    }
     workflows.sort_by(|a, b| a.id.cmp(&b.id));
     let multiple_workflows = workflows.len() > 1;
     let mut published_states: std::collections::BTreeSet<String> =
