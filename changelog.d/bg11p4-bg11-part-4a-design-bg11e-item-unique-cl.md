@@ -1,0 +1,1 @@
+A field can be marked unique (`"constraints": {"unique": true}` on `Text`, `Email`, `Integer`, `Link`, `Telephone` or `Date`), and no two items of its type on one blog then hold the same value, decided by the database through the new `item_unique` claims table for every writer, stages included.
