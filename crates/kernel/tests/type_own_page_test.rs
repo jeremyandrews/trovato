@@ -178,11 +178,19 @@ fn sitemap_leaves_out_a_type_with_no_standalone_page() {
         let hidden_id = published_item(app, &hidden_type, "Sitemap Hidden", "x").await;
         let shown_id = published_item(app, &shown_type, "Sitemap Shown", "x").await;
 
-        let response = app
-            .request(Request::get("/sitemap.xml").body(Body::empty()).unwrap())
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let xml = body_string(response).await;
+        let index = body_string(
+            app.request(Request::get("/sitemap.xml").body(Body::empty()).unwrap())
+                .await,
+        )
+        .await;
+        let mut xml = String::new();
+        for path in common::sitemap_chunk_paths(&index) {
+            let response = app
+                .request(Request::get(path).body(Body::empty()).unwrap())
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            xml.push_str(&body_string(response).await);
+        }
         assert!(
             !xml.contains(&hidden_id.to_string()),
             "a no-page item is not in the sitemap: {xml}"

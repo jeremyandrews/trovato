@@ -1495,7 +1495,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // outside it, inside `negotiate_language`.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::record_not_found,
+            trovato_kernel::middleware::record_not_found,
         ))
         // Who is acting and from where, for the audit rows the write services
         // record. Inside the session and API token layers, which it reads.
