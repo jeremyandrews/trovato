@@ -140,6 +140,25 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### New optional `ENCRYPTION_KEY`
+
+**Who is affected:** a deployment that already sets `ENCRYPTION_KEY` for some
+other purpose; for everyone else nothing changes until a later release adds a
+feature that needs it (TOTP enrolment is the first). **Check before you
+upgrade:** if `ENCRYPTION_KEY` is defined in your environment, even empty, make
+it a valid value (64 hex characters or the base64 of 32 bytes) or remove it, or
+the server will not start.
+
+**What changed.** The kernel reads an optional `ENCRYPTION_KEY`: 32 random bytes
+given as 64 hex characters or as base64 (`openssl rand -hex 32`). It is the
+master key for secrets the kernel stores encrypted at rest; each use derives
+its own key from it. Unset, nothing changes and those features stay off. Set
+but empty or malformed, the server refuses to start and says so. Keep it with your
+other secrets and back it up: a value sealed under it cannot be opened without
+it, and changing it makes everything sealed so far unreadable. The upgrade also
+adds the `user_totp` and `user_recovery_codes` tables; nothing reads them yet,
+and sign in is unchanged.
+
 ### The tracing target is now `trovato::telemetry`
 
 **Who is affected:** an operator whose `RUST_LOG` or `EnvFilter` directive, or

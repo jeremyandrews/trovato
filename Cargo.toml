@@ -266,6 +266,13 @@ lettre = { version = "0.11", default-features = false, features = ["tokio1-rustl
 # Word and line diffs for the revision compare page. Default features (`std`,
 # `text`) pull in no other crate.
 similar = "3.2"
+# TOTP (RFC 6238) for second-factor enrolment (B350). Default features off;
+# `otpauth` builds the `otpauth://` URL the QR code encodes, `gen_secret`
+# generates the random secret.
+totp-rs = { version = "6", default-features = false, features = ["otpauth", "gen_secret"] }
+# QR code rendering as inline SVG for the TOTP setup page (B350). No
+# dependencies of its own, so it cannot pull in a second `image` version.
+qrcodegen = "1"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

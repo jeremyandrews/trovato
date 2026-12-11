@@ -105,6 +105,7 @@ RUST_LOG=info,sqlx=warn
 | `TIMER_MAX_PAYLOAD_BYTES` | *(none)* | Largest JSON payload a timer may carry, overriding the throttle (default 4096, at most 65536). |
 | `JWT_SECRET` | *(none)* | Required for OAuth2 plugin (min 32 bytes) |
 | `WEBHOOK_ENCRYPTION_KEY` | *(none)* | Encrypts webhook secrets (min 32 bytes, recommended) |
+| `ENCRYPTION_KEY` | *(none)* | Optional master key for secrets encrypted at rest (TOTP, later): 32 bytes as 64 hex characters or base64, e.g. `openssl rand -hex 32`. Malformed refuses startup. Back it up; changing it makes sealed values unreadable |
 | `UPDATE_CHECK` | `1` | Whether the kernel may check for Trovato releases. Set to `0` (or `false`/`off`/`no`) for a deployment that must make no outbound requests at all. See "Update checks" below. |
 | `UPDATE_CHECK_INTERVAL_SECS` | `86400` | Minimum seconds between update checks |
 | `UPDATE_CHECK_ENDPOINT` | GitHub's latest-release API | The endpoint the check asks. Configurable so a test can point it at a local server. |

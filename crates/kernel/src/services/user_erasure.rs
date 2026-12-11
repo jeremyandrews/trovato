@@ -257,6 +257,16 @@ pub const REGISTRY: &[Entry] = &[
         action: Action::Cascade,
         reason: "The account owns this row through its foreign key.",
     },
+    Entry {
+        column: "user_totp.user_id",
+        action: Action::Cascade,
+        reason: "The account owns this row through its foreign key.",
+    },
+    Entry {
+        column: "user_recovery_codes.user_id",
+        action: Action::Cascade,
+        reason: "The account owns this row through its foreign key.",
+    },
 ];
 
 /// Compute the plugin audit identifier with the site's private tracing key.
