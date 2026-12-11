@@ -21,8 +21,8 @@ pub struct MenuDefinition {
     /// Required permission to access (empty = public)
     #[serde(default)]
     pub permission: String,
-    /// Handler name dispatched to the owning plugin's `tap_api` when
-    /// `handler_type` is `"api"` (**G-NO-PLUGIN-HTTP**, K1 fix 1).
+    /// Handler name dispatched to the owning plugin's `tap_page` when
+    /// `handler_type` is `"route"` (**G-NO-PLUGIN-HTTP**, K1 fix 1).
     ///
     /// The SDK's `MenuDefinition` has carried this field with a builder since
     /// before the freeze; the kernel's did not, so it was **dropped on
@@ -91,7 +91,24 @@ pub struct MenuRegistry {
     children: HashMap<String, Vec<String>>,
     /// Route patterns for matching (path -> menu path)
     routes: Vec<(String, String)>,
+    /// Entries refused, with the reason, shown on the plugins admin page.
+    rejections: Vec<MenuRejection>,
 }
+
+/// A menu entry the registry refused, and why.
+#[derive(Debug, Clone)]
+pub struct MenuRejection {
+    /// The plugin that declared it.
+    pub plugin: String,
+    /// Its path.
+    pub path: String,
+    /// Why it was refused.
+    pub reason: String,
+}
+
+/// The `handler_type` of a plugin entry that served JSON, which a plugin may no
+/// longer declare: a JSON operation is a tool (`tap_tools`, B419e).
+pub const REFUSED_JSON_HANDLER_TYPE: &str = "api";
 
 impl MenuRegistry {
     /// Create an empty menu registry.
@@ -101,7 +118,13 @@ impl MenuRegistry {
             menus: HashMap::new(),
             children: HashMap::new(),
             routes: Vec::new(),
+            rejections: Vec::new(),
         }
+    }
+
+    /// Entries the registry refused.
+    pub fn rejections(&self) -> &[MenuRejection] {
+        &self.rejections
     }
 
     /// Create a menu registry from JSON arrays returned by tap_menu.
@@ -139,6 +162,19 @@ impl MenuRegistry {
     /// all asking a `GET` question, so a `POST` entry must not displace the
     /// page it submits to.
     pub fn register(&mut self, menu: MenuDefinition) {
+        if menu.handler_type == REFUSED_JSON_HANDLER_TYPE {
+            warn!(
+                plugin = %menu.plugin,
+                path = %menu.path,
+                "dropping a plugin route with handler_type \"api\": a JSON operation is a tool"
+            );
+            self.rejections.push(MenuRejection {
+                plugin: menu.plugin.clone(),
+                path: menu.path.clone(),
+                reason: "handler_type \"api\" is no longer served: declare the operation as a tool in tap_tools, and serve a page for a browser with handler_type \"route\"".to_string(),
+            });
+            return;
+        }
         let path = menu.path.clone();
 
         // Track parent-child relationships, once per path however many methods
@@ -476,9 +512,9 @@ mod tests {
     fn one_path_can_be_registered_for_two_methods() {
         let json = r#"[
             {"path": "/contact", "title": "Contact", "method": "GET",
-             "handler_type": "api", "callback": "show"},
+             "handler_type": "route", "callback": "show"},
             {"path": "/contact", "title": "Contact", "method": "POST",
-             "handler_type": "api", "callback": "submit"}
+             "handler_type": "route", "callback": "submit"}
         ]"#;
 
         let registry =
@@ -505,9 +541,9 @@ mod tests {
     fn a_post_declared_first_does_not_displace_the_get() {
         let json = r#"[
             {"path": "/contact", "title": "Contact", "method": "POST",
-             "handler_type": "api", "callback": "submit"},
+             "handler_type": "route", "callback": "submit"},
             {"path": "/contact", "title": "Contact", "method": "GET",
-             "handler_type": "api", "callback": "show"}
+             "handler_type": "route", "callback": "show"}
         ]"#;
 
         let registry =
@@ -525,8 +561,8 @@ mod tests {
     #[test]
     fn a_repeated_method_on_one_path_is_still_last_wins_per_path() {
         let json = r#"[
-            {"path": "/x", "title": "First", "handler_type": "api", "callback": "first"},
-            {"path": "/x", "title": "Second", "handler_type": "api", "callback": "second"}
+            {"path": "/x", "title": "First", "handler_type": "route", "callback": "first"},
+            {"path": "/x", "title": "Second", "handler_type": "route", "callback": "second"}
         ]"#;
 
         let registry = MenuRegistry::from_tap_results(vec![("x".to_string(), json.to_string())]);
@@ -546,9 +582,9 @@ mod tests {
         let json = r#"[
             {"path": "/parent", "title": "Parent"},
             {"path": "/parent/form", "title": "Form", "parent": "/parent", "method": "GET",
-             "handler_type": "api", "callback": "show"},
+             "handler_type": "route", "callback": "show"},
             {"path": "/parent/form", "title": "Form", "parent": "/parent", "method": "POST",
-             "handler_type": "api", "callback": "submit"}
+             "handler_type": "route", "callback": "submit"}
         ]"#;
 
         let registry = MenuRegistry::from_tap_results(vec![("p".to_string(), json.to_string())]);
@@ -605,7 +641,7 @@ mod tests {
             {"path": "/stories", "title": "Stories", "permission": "access content", "weight": 0},
             {"path": "/admin/argus/feeds", "title": "Argus feeds", "permission": "argus:administer", "weight": 5},
             {"path": "/stories/:id", "title": "Story", "parent": "/stories"},
-            {"path": "/argus/story/:id/react", "title": "React", "permission": "argus:react", "visible": false, "handler_type": "api", "method": "POST"}
+            {"path": "/argus/story/:id/react", "title": "React", "permission": "argus:react", "visible": false, "handler_type": "route", "method": "POST"}
         ]"#;
         MenuRegistry::from_tap_results(vec![("argus".to_string(), json.to_string())])
     }

@@ -1,12 +1,12 @@
 # Admin route inventory
 
-Every `/admin` route the kernel registers, each in exactly one group: the group the registry in `crates/kernel/src/routes/admin_nav.rs` places it in, which is the group its sidebar entry, breadcrumb and `<title>` show. The Dashboard row holds the shell's own pages (the Dashboard, your preferences, admin search), which sit above the seven groups.
+Every `/admin` route the kernel registers, each in exactly one group: the group the registry in `crates/kernel/src/routes/admin_nav.rs` places it in, which is the group its sidebar entry, breadcrumb and `<title>` show. The Dashboard row holds the shell's own pages (the Dashboard, your preferences, admin search), which sit above the seven groups, and a hosted network's own blog screens (`/admin/network/...`), which exist only on its network host and so join no group.
 
 `the_inventory_lists_every_admin_route_once_in_the_group_the_registry_gives_it` (in `crates/kernel/src/routes/admin_design_tests.rs`) reads the route modules and this table and fails when a route is missing, listed twice, listed in a group the registry does not give it, or no longer exists. Add a route, add its row.
 
 Columns: the path as registered; its methods; its group; the handler and where it is; the template it renders (or what it returns); the gate it checks before anything else. Every gate below is the route's own and is unchanged by B199: the sidebar, landing pages, dashboard and search only show a link, they never admit anyone.
 
-- Dashboard: 8 routes
+- Dashboard: 20 routes
 - Content: 23 routes
 - Structure: 44 routes
 - Appearance: 3 routes
@@ -28,6 +28,17 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/extend` | GET | Dashboard | `group_index` (crates/kernel/src/routes/admin_shell.rs) | 308 to `/admin/extend/overview` | none: the landing page checks its own gate |
 | `/admin/reports` | GET | Dashboard | `group_index` (crates/kernel/src/routes/admin_shell.rs) | 308 to `/admin/reports/overview` | none: the landing page checks its own gate |
 | `/admin/structure` | GET | Dashboard | `group_index` (crates/kernel/src/routes/admin_shell.rs) | 308 to `/admin/structure/overview` | none: the landing page checks its own gate |
+| `/admin/network/blogs` | GET,POST | Dashboard | `GET: list_blogs \| POST: create_blog` (crates/kernel/src/routes/admin_network.rs) | GET: admin/network-blogs.html \| POST: redirect (re-renders admin/network-blogs.html on error) | network host in `host` mode, else 404; require_permission("administer site"); CSRF on POST |
+| `/admin/network/blogs/{blog}` | GET | Dashboard | `show_blog` (crates/kernel/src/routes/admin_network.rs) | admin/network-blog.html | network host in `host` mode, else 404; require_permission("administer site") |
+| `/admin/network/blogs/{blog}/domains` | POST | Dashboard | `add_domain` (crates/kernel/src/routes/admin_network.rs) | redirect (re-renders admin/network-blog.html on error) | network host in `host` mode, else 404; require_permission("administer site"); CSRF |
+| `/admin/network/blogs/{blog}/domains/primary` | POST | Dashboard | `set_primary_domain` (crates/kernel/src/routes/admin_network.rs) | redirect | network host in `host` mode, else 404; require_permission("administer site"); CSRF |
+| `/admin/network/blogs/{blog}/domains/remove` | POST | Dashboard | `remove_domain` (crates/kernel/src/routes/admin_network.rs) | redirect | network host in `host` mode, else 404; require_permission("administer site"); CSRF |
+| `/admin/network/blogs/{blog}/members` | POST | Dashboard | `add_member` (crates/kernel/src/routes/admin_network.rs) | redirect (re-renders admin/network-blog.html on error) | network host in `host` mode, else 404; require_permission("administer site"); CSRF |
+| `/admin/network/blogs/{blog}/members/remove` | POST | Dashboard | `remove_member` (crates/kernel/src/routes/admin_network.rs) | redirect | network host in `host` mode, else 404; require_permission("administer site"); CSRF |
+| `/admin/network/blogs/{blog}/plugins/assign` | POST | Dashboard | `assign_plugin` (crates/kernel/src/routes/admin_network.rs) | redirect | network host in `host` mode, else 404; require_permission("administer site"); CSRF |
+| `/admin/network/blogs/{blog}/plugins/unassign` | POST | Dashboard | `unassign_plugin` (crates/kernel/src/routes/admin_network.rs) | redirect | network host in `host` mode, else 404; require_permission("administer site"); CSRF |
+| `/admin/network/blogs/{blog}/status` | POST | Dashboard | `set_status` (crates/kernel/src/routes/admin_network.rs) | redirect | network host in `host` mode, else 404; require_permission("administer site"); CSRF |
+| `/admin/network/plugins` | GET,POST | Dashboard | `GET: list_plugins \| POST: save_policies` (crates/kernel/src/routes/admin_network.rs) | GET: admin/network-plugins.html \| POST: redirect (re-renders admin/network-plugins.html on error) | network host in `host` mode, else 404; require_permission("administer site"); CSRF on POST |
 | `/admin/content` | GET | Content | `list_content` (crates/kernel/src/routes/admin_content.rs:26) | admin/content-list.html | require_permission("edit any content") |
 | `/admin/content/{id}/delete` | POST | Content | `delete_content` (crates/kernel/src/routes/admin_content.rs:880) | redirect | require_permission("delete any content") |
 | `/admin/content/{id}/edit` | GET,POST | Content | `GET: edit_content_form \| POST: edit_content_submit` (GET: crates/kernel/src/routes/admin_content.rs:589 \| POST: crates/kernel/src/routes/admin_content.rs:664) | GET: admin/content-form.html \| POST: redirect (re-renders admin/content-form.html on error) | require_permission("edit any content") |
@@ -195,20 +206,20 @@ Columns: the path as registered; its methods; its group; the handler and where i
 
 ## Paths plugins declare
 
-Plugins name admin pages two ways. A `tap_api` route (the plugin serves the page itself through `crates/kernel/src/routes/plugin_api.rs`, gated by the plugin being enabled and then the menu permission) and a `tap_menu` / `tap_admin_nav` entry, which only places a link. The group is the one the registry gives the plugin's declared section: a section naming a group joins it, "System" joins Configuration, anything else joins Extend. "Not routed" means the plugin declares a link to a page no route serves yet; the registry offers it only if the plugin's `tap_admin_nav` declares it, and that check is the plugin's, as it was before.
+Plugins name admin pages two ways. A `tap_page` route (the plugin serves the page itself through `crates/kernel/src/routes/plugin_api.rs`, gated by the plugin being enabled and then the menu permission) and a `tap_menu` / `tap_admin_nav` entry, which only places a link. The group is the one the registry gives the plugin's declared section: a section naming a group joins it, "System" joins Configuration, anything else joins Extend. "Not routed" means the plugin declares a link to a page no route serves yet; the registry offers it only if the plugin's `tap_admin_nav` declares it, and that check is the plugin's, as it was before.
 
 | Path | Methods | Group | Handler | Served by | Gate | Plugin |
 |---|---|---|---|---|---|---|
-| `/admin/structure/books` | GET | Structure | book_list (plugin tap_api) (plugins/trovato_book/src/lib.rs:96) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
-| `/admin/structure/books/{book}` | GET | Structure | book_tree (plugin tap_api) (plugins/trovato_book/src/lib.rs:101) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
-| `/admin/structure/books/create` | POST | Structure | book_create (plugin tap_api) (plugins/trovato_book/src/lib.rs:104) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
-| `/admin/structure/books/{book}/place` | POST | Structure | book_place (plugin tap_api) (plugins/trovato_book/src/lib.rs:107) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
-| `/admin/structure/books/{book}/remove` | POST | Structure | book_remove (plugin tap_api) (plugins/trovato_book/src/lib.rs:110) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
-| `/admin/structure/group-types` | GET | Structure | types (plugin tap_api) (plugins/trovato_groups/src/lib.rs:105) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
-| `/admin/structure/group-types/add` | POST | Structure | type_add (plugin tap_api) (plugins/trovato_groups/src/lib.rs:113) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
-| `/admin/structure/group-types/{type}` | GET, POST | Structure | type_edit, type_save (plugin tap_api) (plugins/trovato_groups/src/lib.rs:119) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
-| `/admin/structure/group-types/{type}/roles` | GET, POST | Structure | roles, roles_save (plugin tap_api) (plugins/trovato_groups/src/lib.rs:131) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
-| `/admin/tpa/dashboard` | GET | Extend | show_admin_dashboard (plugin tap_api) (plugins/test_plugin_api/src/lib.rs:83) | plugin themed response (api route) | menu permission "write test notes" | test_plugin_api (test fixture) |
+| `/admin/structure/books` | GET | Structure | book_list (plugin tap_page) (plugins/trovato_book/src/lib.rs:96) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
+| `/admin/structure/books/{book}` | GET | Structure | book_tree (plugin tap_page) (plugins/trovato_book/src/lib.rs:101) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
+| `/admin/structure/books/create` | POST | Structure | book_create (plugin tap_page) (plugins/trovato_book/src/lib.rs:104) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
+| `/admin/structure/books/{book}/place` | POST | Structure | book_place (plugin tap_page) (plugins/trovato_book/src/lib.rs:107) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
+| `/admin/structure/books/{book}/remove` | POST | Structure | book_remove (plugin tap_page) (plugins/trovato_book/src/lib.rs:110) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
+| `/admin/structure/group-types` | GET | Structure | types (plugin tap_page) (plugins/trovato_groups/src/lib.rs:105) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
+| `/admin/structure/group-types/add` | POST | Structure | type_add (plugin tap_page) (plugins/trovato_groups/src/lib.rs:113) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
+| `/admin/structure/group-types/{type}` | GET, POST | Structure | type_edit, type_save (plugin tap_page) (plugins/trovato_groups/src/lib.rs:119) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
+| `/admin/structure/group-types/{type}/roles` | GET, POST | Structure | roles, roles_save (plugin tap_page) (plugins/trovato_groups/src/lib.rs:131) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
+| `/admin/tpa/dashboard` | GET | Extend | show_admin_dashboard (plugin tap_page) (plugins/test_plugin_api/src/lib.rs:83) | plugin themed response (api route) | menu permission "write test notes" | test_plugin_api (test fixture) |
 | `/admin/config/ai` | nav only | Configuration | - (plugins/trovato_ai/src/lib.rs:115) | NOT ROUTED (404) | (none declared) | trovato_ai |
 | `/admin/reports/audit` | nav only | Reports | - (plugins/trovato_audit_log/src/lib.rs:18) | served by kernel admin_audit::audit_report | view audit log | trovato_audit_log |
 | `/admin/categories` | nav only | Structure | - (plugins/trovato_categories/src/lib.rs:21) | NOT ROUTED (kernel uses /admin/structure/categories) | administer categories | trovato_categories |

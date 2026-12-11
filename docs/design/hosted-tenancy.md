@@ -1,7 +1,8 @@
 # Hosted Tenancy: One Install, Many Blogs by Host Name
 
-**Status:** Design, parts 1 to 8, part 9 (BG4l) and part 10 (BG4m) landed (see "What this run built" and the
-"What part N built" sections at the end).
+**Status:** Built: every part landed, the last (BG4j) with the admin screen,
+the route coverage test, the screenshots and the benchmark. See "What was
+built" at the end, and the "What part N built" sections before it.
 **Read against:** `origin/main` at `0833f5e`, re-verified fact by fact (see
 "Problem statement recheck" below) and re-confirmed still current at
 `44458dcd` by this run; informed by [bottega-needs.md](bottega-needs.md)
@@ -262,6 +263,18 @@ blog A's generation bump, or Redis key, never touches blog B's entries:
   average keys-per-blog) are Verification 4 numbers, not design numbers —
   this run did not reach a working build to measure them (see "What this run
   built").
+
+  **Measured in part 11 (BG4j).** The prediction held only in the sense it
+  was made: tenant-qualified keys cost a blog nothing a single site does not
+  pay. A read-only pass over 1,000 blogs' posts hits the item cache every
+  time (100%). With one write in ten reads spread over the blogs, the hit
+  rate falls to about 1% (0.2% to 1.1% over five runs), and a single site
+  of 1,000 posts under the same load falls the same way (0.1% to 0.6%):
+  every write's whole-kind bump empties every blog's entries, as this
+  section chose. On a network the writes of every blog add up, so a busy
+  network keeps less in cache than any one of its blogs would alone; that
+  is the measured case for per-tenant generations, left as backlog (see
+  "What was built").
 - Redis-backed state (sessions, rate limit buckets): sessions are
   user-scoped, not blog-scoped, by the "WebAuthn and login" decision below,
   so they need no tenant key. Rate limit buckets stay per-IP/per-user,
@@ -750,7 +763,7 @@ is on `main`; the others follow it in order, each standing alone behind
 8. Blog roles, group role mapping to them, per blog `bypass group access`
    and disabling a blog (landed, BG4i; see "What part 8 built").
 9. The admin screen, the route coverage test, screenshots and the benchmark
-   (BG4j).
+   (landed, BG4j, titled part 11; see "What part 11 built").
 10. Per blog item types, gather definitions and text formats (BG4l).
 11. Per blog plugin enabling (landed, BG4m, titled part 10 because it
     landed before BG4j; see "What part 10 built").
@@ -1524,6 +1537,160 @@ previous release during the rollout has an owner role without `administer
 blog plugins`. The edge cache purge on a change is network wide, since pages
 carry no blog tag. The snapshot is read again in full every minute on every
 server.
+
+## What part 11 built (BG4j)
+
+Titled part 11 because it landed after parts 9 and 10. Re-verified against
+`main` first: every service the screen needed existed except three, which
+were added beside the others (removing a blog's domain and making one
+primary in `services::tenant_service`, and `blog_plugins::blogs_running`,
+read from the snapshot), and `tenant_service::create_blog` now names the
+field a refusal is about, so the screen can show it beside that field.
+
+**The admin screen.** `routes::admin_network`, at `/admin/network/blogs`,
+`/admin/network/blogs/{blog}` and `/admin/network/plugins`, for a holder of
+`administer site` on the network host in `host` mode. On a blog's host and
+on a single site every route is the site's not found page, for everyone, so
+the screen cannot be told from a path nothing serves; the dashboard links to
+it on the network host only. A network administrator lists the blogs,
+creates one (machine name, display name, owner by exact username or email,
+an optional custom domain), adds and removes a blog's domains and makes one
+primary, adds members by exact username or email with one or more of the
+blog's roles and removes them, disables and enables the blog, assigns and
+unassigns each catalogue plugin a blog runs only when assigned, and sets
+each catalogue plugin's policy, seeing the blogs it runs on. Every change
+goes through the services the CLI calls, so it applies at once on every
+server. Every form is a kernel form, with its token checked, its errors
+listed at the top and tied to their fields. The member form answers with
+the same status, page and message for an account that exists and one that
+does not, as `add_member` does, though the member list it returns to then
+shows the account that was added: the screen is for `administer site`, which
+may know the accounts, and does not set out to hide them. No
+navigation entry was added: a sidebar entry shown in one mode only would
+change the navigation every other test reads.
+
+**Route coverage.** `tenant_isolation_test`'s
+`every_route_has_an_isolation_row_or_is_network_wide` lists every route the
+test app could register, as a method and a path, and fails, naming each,
+for any route no row in the file reaches with that method and that is not
+on its commented network wide list (the probes, the domain check endpoint,
+the installer, metrics, the cron trigger and the mail webhook). The
+kernel's routes are read from every `.route(` call in its source (the path a
+string, a module constant or a `format!` of constants, the methods those
+its method router chains) and from the account tables; a `.route(` whose
+path the scan cannot read fails the test until it is listed with where its
+routes come from instead: the API routes from `kernel_api()`, the admin
+shell from `admin_nav`, plugin routes from the routed menu entries and owned
+vocabularies of every plugin `ci-build-plugins.sh` builds, each loaded on a
+runtime of its own whether this app enables it or not, gather routes and
+feeds (with their arguments) from the gathers. It found 280 of 344 paths
+with no row, then, keyed by method, 130 more routes (the form handlers
+behind pages that had a `GET` row, and the routes of plugins the app does
+not enable). Each now has one in `ROUTE_ROWS`: a read asked by the network
+administrator on blog A with blog B's ids in the path, a write by A's own
+owner, as its form posts it with the session's token (refused for every
+network page and action). The kernel forms that act on B's comment or
+category by id are also posted by the network administrator with the form
+A renders for its own (token and build id), so only the blog filter stands
+between the handler and B: each answers `404`, B is unchanged, and the
+same form approves A's own comment. None leaked; none was changed. On the way, two things blog hosts did differently from a single
+site were fixed: a blog's pages showed the network's site name and slogan,
+never the blog's own (`SiteConfig::all_shown_here`, still one statement),
+and an item type lookup on a blog's host ran two statements where a single
+site runs one (`ItemType::find_visible`, now one).
+
+**Measured.** On an Apple silicon Mac Studio, one
+PostgreSQL 16 and one Redis 7 in containers, a site from `trovato generate
+--items 20000` (20,000 posts, 20,000 comments, 1,000 members), release
+builds of `main` (`28788bbb`) and the branch served from the same directory
+against the same database, `scripts/bench.sh --pages "item feed" --runs 3`
+(2,000 anonymous requests from 8 workers per run, each row the
+aggregate of its three runs), in the order listed: one `main` round, three
+branch rounds, one more `main` round:
+
+| build | round | item median ms | item p99 ms | feed median ms | feed p99 ms |
+|---|---|---|---|---|---|
+| `main` | 1 | 9.93 | 12.23 | 17.62 | 27.47 |
+| branch | 1 | 9.86 | 11.69 | 16.99 | 26.33 |
+| branch | 2 | 9.92 | 11.55 | 17.04 | 25.98 |
+| branch | 3 | 10.67 | 12.77 | 17.51 | 26.63 |
+| `main` | 2 | 9.77 | 11.65 | 17.96 | 27.76 |
+
+The branch's first two rounds match `main`'s (9.86 and 9.92 ms against 9.77
+and 9.93 ms on the item page; the feed a little faster). Its third was 0.74
+ms slower on the item page than `main`'s slower round, but 0.75 ms slower
+than its own first two too: the branch's rounds spread 0.81 ms among
+themselves, and no branch round differs from a `main` round by more than
+0.90 ms. With two `main` rounds and three branch rounds this finds no
+difference between the builds beyond the variation of one build, and cannot
+rule out one smaller than about 0.9 ms on the item page. (Two earlier `main` rounds, served
+from a separate checkout's `templates/` and `static/`, measured 11.1 and 20.1
+ms; served from one directory the builds agree, so that gap was the
+directory, not the code.)
+
+In `host` mode, with 1,000 blogs routed (`a_thousand_blogs_cost_no_statement_per_request`,
+which runs in CI): a warm anonymous item page runs 11 statements on a single
+site, 11 on the first of the 1,000 blogs and 11 on the last, each the same
+statement but for the blog's filter; a blog's front page runs 9 to the single
+site's 10 (no network gather fills it). Host mode adds no statement per
+request and none per blog. The benchmark beside it,
+`measure_a_thousand_blogs` (`cargo test --test tenant_isolation_test --
+--ignored --nocapture`, minutes, run by hand), gave the hit rates under
+"Cache invalidation per blog" and the memory: the process grew 0.7 to 0.9
+KiB a blog for routing (the domain directory), and 14.6 to 24.5 KiB a blog
+once each blog's one post had been read (cached item, its rendering and
+permissions), over five runs. These are the test process's resident size:
+the first sample is taken once the test's own lists of the blogs exist,
+but the server and the test share one process, so the figures are rough.
+
+**Screenshots** (`docs/images/bg4/`), taken with headless Chromium and
+`docs/tutorial/images/screenshot.mjs`, which now takes `--base` and a base
+per shot, against a release build in `host` mode with `localhost` as the
+network host and base domain and the theme demo blogs (`trovato generate
+--demo themes`) moved to `a.localhost`, `b.localhost` and `c.localhost`:
+the blog list, the create form refusing a bad machine name and an unknown
+owner, a blog's domains and members, each blog's front page, a post and a
+full page, the disable action and the disabled blog's `503`. axe-core
+found no serious or critical violation on any once two stock theme colors
+were darkened to meet AA (comment dates and the comment sign in link) and the
+disabled blog's bare page gained a language and a title.
+
+## What was built
+
+One line per part, in the order they landed:
+
+- BG4c, part 1: `host` resolution by the request's host name, the
+  `tenant_domain` table and its service and CLI, per blog settings, the
+  network host and the certificate check endpoint.
+- BG4d, part 2: items, revisions, comments, categories and gathers scoped
+  by blog, and the isolation suite.
+- BG4e, part 3: aliases, redirects, files, menu links and tiles scoped by
+  blog.
+- BG4f, part 4: in process and Redis caches, plugin cache keys and
+  variables, queue and cron jobs scoped by blog.
+- BG4g, part 5: each blog's own address, feeds, sitemap and canonical
+  links, and the routers rebuilt while the server runs.
+- BG4h, part 6: search and its tables scoped by blog.
+- BG4k, part 7: groups per blog.
+- BG4i, part 8: blog roles, membership, group roles mapped to them, and
+  disabling a blog.
+- BG4l, part 9: per blog item types, gather definitions and text formats.
+- BG4m, part 10: per blog plugin enabling and the catalogue policies.
+- BG4j, part 11: the network administrator's admin screen, the route
+  coverage test, the screenshots and the benchmark.
+
+What remains, as backlog:
+
+- Blog owners adding their own custom domains, with DNS proof of control.
+- Plugin code uploaded by a blog (today the operator installs every
+  plugin; a blog only enables what the catalogue offers it).
+- Per tenant cache generations: the benchmark above shows a write on any
+  blog empties every blog's cached entries of its kind, so on a busy
+  network the cache holds less than it would for any one blog alone.
+- The blog's own plugin screen, which calls `offered_to` and
+  `set_by_member` (part 10 built the services; nothing renders them yet),
+  and a navigation entry for the network screens.
+- Everything each part lists under its own "Left for later".
 
 ## What BG43a built: config import and export into one blog
 

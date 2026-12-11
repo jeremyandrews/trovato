@@ -4,18 +4,21 @@
 //!
 //! - the manifest declares the `club` owner type and its route,
 //!   `/club/{owner}/categories`;
-//! - `POST /tov/clubs/:slug` creates a club and its first vocabulary through
-//!   `vocabulary::create-owned`;
-//! - `GET /tov/clubs/:slug/vocabularies` lists them through `list-owned`;
+//! - the tool `test_owned_vocabulary_create_club` creates a club and its first
+//!   vocabulary through `vocabulary::create-owned`;
+//! - the tool `test_owned_vocabulary_list_vocabularies` lists them through
+//!   `list-owned`;
 //! - `tap_vocabulary_owner_access` resolves a club slug to its id and grants
 //!   the club's managers (`tov_manager`).
 
 use trovato_sdk::host;
 use trovato_sdk::prelude::*;
 use trovato_sdk::types::{
-    ApiRequest, ApiResponse, MenuRoute, OwnedVocabularyRequest, VocabularyOwnerAccess,
-    VocabularyOwnerAccessRequest,
+    OwnedVocabularyRequest, VocabularyOwnerAccess, VocabularyOwnerAccessRequest,
 };
+
+const CREATE_CLUB: &str = "test_owned_vocabulary_create_club";
+const LIST_VOCABULARIES: &str = "test_owned_vocabulary_list_vocabularies";
 
 /// May create clubs through the fixture's API.
 const PERM_CREATE: &str = "create test clubs";
@@ -31,23 +34,48 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
 }
 
 #[plugin_tap]
-pub fn tap_menu() -> Vec<MenuRoute> {
+pub fn tap_tools() -> Vec<ToolDeclaration> {
     vec![
-        MenuRoute::api("POST", "/tov/clubs/:slug", "create_club")
-            .title("Create a club")
-            .permission(PERM_CREATE),
-        MenuRoute::api("GET", "/tov/clubs/:slug/vocabularies", "list_vocabularies")
-            .title("A club's vocabularies")
-            .permission(PERM_CREATE),
+        ToolDeclaration::write(
+            CREATE_CLUB,
+            "Create a club",
+            "Create a club and one vocabulary it owns.",
+            PERM_CREATE,
+        )
+        .idempotent(true)
+        .input_schema(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "slug": {"type": "string", "minLength": 1},
+                "id": {"type": "string"},
+                "vocabulary": {"type": "string"},
+                "label": {"type": "string"},
+                "owner_type": {"type": "string"}
+            },
+            "required": ["slug"]
+        }))
+        .output_schema(serde_json::json!({"type": "object"})),
+        ToolDeclaration::read(
+            LIST_VOCABULARIES,
+            "A club's vocabularies",
+            "List the vocabularies a club owns.",
+            PERM_CREATE,
+        )
+        .input_schema(serde_json::json!({
+            "type": "object",
+            "properties": {"slug": {"type": "string", "minLength": 1}},
+            "required": ["slug"]
+        }))
+        .output_schema(serde_json::json!({"type": ["object", "array"]})),
     ]
 }
 
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
-    match request.callback.as_str() {
-        "create_club" => create_club(&request),
-        "list_vocabularies" => list_vocabularies(&request),
-        other => ApiResponse::error(404, &format!("no such callback: {other}")),
+pub fn tap_tool(request: ToolRequest) -> ToolResponse {
+    match request.tool.as_str() {
+        CREATE_CLUB => create_club(&request),
+        LIST_VOCABULARIES => list_vocabularies(&request),
+        other => ToolResponse::not_found(format!("no such tool: {other}")),
     }
 }
 
@@ -103,53 +131,76 @@ fn manages(club_id: &str, user_id: &str) -> bool {
     .is_some()
 }
 
-/// `POST /tov/clubs/:slug` with `{"id", "vocabulary", "label", "owner_type"?}`:
-/// the club and one vocabulary it owns. `owner_type` overrides `club`, so a
-/// test can ask for an owner type the plugin does not declare.
-fn create_club(request: &ApiRequest) -> ApiResponse {
-    let Some(slug) = request.params.get("slug") else {
-        return ApiResponse::error(400, "missing slug");
-    };
-    let body: serde_json::Value = match request.json() {
-        Ok(v) => v,
-        Err(e) => return ApiResponse::error(400, &format!("body is not JSON: {e}")),
-    };
+/// `{slug, id, vocabulary, label, owner_type?}`: the club and one vocabulary it
+/// owns. `owner_type` overrides `club`, so a test can ask for an owner type the
+/// plugin does not declare.
+fn create_club(request: &ToolRequest) -> ToolResponse {
+    let body = &request.input;
     let field = |name: &str| body.get(name).and_then(|v| v.as_str()).unwrap_or_default();
-    let (club_id, vocabulary, label) = (field("id"), field("vocabulary"), field("label"));
+    let (slug, club_id, vocabulary, label) = (
+        field("slug"),
+        field("id"),
+        field("vocabulary"),
+        field("label"),
+    );
     let owner_type = body
         .get("owner_type")
         .and_then(|v| v.as_str())
         .unwrap_or("club");
+    if request.mode == ToolMode::Describe {
+        return ToolResponse::described(format!(
+            "Would create the club {slug} and its vocabulary {vocabulary}."
+        ));
+    }
 
-    if let Err(code) = host::execute_raw(
+    let inserted = match host::execute_raw(
         "INSERT INTO tov_club (slug, id, name) VALUES ($1, $2, $1) ON CONFLICT (slug) DO NOTHING",
         &[serde_json::json!(slug), serde_json::json!(club_id)],
     ) {
-        return ApiResponse::error(500, &format!("club write failed with code {code}"));
-    }
+        Ok(rows) => rows,
+        Err(code) => {
+            return ToolResponse::failed("internal", format!("club write failed with code {code}"));
+        }
+    };
 
-    let request = OwnedVocabularyRequest::new(owner_type, club_id, vocabulary, label)
+    let vocabulary_request = OwnedVocabularyRequest::new(owner_type, club_id, vocabulary, label)
         .description("Created by the test fixture")
         .hierarchy(1);
-    match host::create_owned_vocabulary(&request) {
-        Ok(created) => ApiResponse::json(&created)
-            .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
+    match host::create_owned_vocabulary(&vocabulary_request) {
+        Ok(created) => match serde_json::to_value(&created) {
+            Ok(value) => ToolResponse::output(value),
+            Err(_) => ToolResponse::failed("internal", "serialize failed"),
+        },
+        // A refusal is a failed call, not an answer: take back the club this
+        // call made, and say the host's code.
         Err(code) => {
-            ApiResponse::with_status(422, serde_json::json!({ "error_code": code }).to_string())
+            if inserted > 0 {
+                let _ = host::execute_raw(
+                    "DELETE FROM tov_club WHERE slug = $1 AND id = $2",
+                    &[serde_json::json!(slug), serde_json::json!(club_id)],
+                );
+            }
+            let kind = if code == trovato_sdk::host_errors::ERR_VOCABULARY_EXISTS {
+                "conflict"
+            } else {
+                "invalid_input"
+            };
+            ToolResponse::failed(kind, format!("vocabulary refused, code {code}"))
         }
     }
 }
 
-/// `GET /tov/clubs/:slug/vocabularies`: the club's vocabularies.
-fn list_vocabularies(request: &ApiRequest) -> ApiResponse {
-    let Some(club_id) = request.params.get("slug").and_then(|s| club_id_of(s)) else {
-        return ApiResponse::error(404, "no such club");
+/// The club's vocabularies.
+fn list_vocabularies(request: &ToolRequest) -> ToolResponse {
+    let Some(club_id) = request.input["slug"].as_str().and_then(club_id_of) else {
+        return ToolResponse::not_found("no such club");
     };
     match host::list_owned_vocabularies("club", &club_id) {
-        Ok(list) => {
-            ApiResponse::json(&list).unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
-        }
-        Err(code) => ApiResponse::error(500, &format!("list failed with code {code}")),
+        Ok(list) => match serde_json::to_value(&list) {
+            Ok(value) => ToolResponse::output(value),
+            Err(_) => ToolResponse::failed("internal", "serialize failed"),
+        },
+        Err(code) => ToolResponse::failed("internal", format!("list failed with code {code}")),
     }
 }
 
@@ -159,14 +210,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_menu_declares_two_api_routes() {
-        let routes = __inner_tap_menu();
-        assert_eq!(routes.len(), 2);
+    fn every_tool_is_named_for_the_plugin() {
+        for declaration in __inner_tap_tools() {
+            assert!(declaration.name.starts_with("test_owned_vocabulary_"));
+        }
     }
 
     #[test]
-    fn a_missing_slug_is_a_400() {
-        let request = ApiRequest::new("create_club", "POST", "/tov/clubs/", "u", true);
-        assert_eq!(create_club(&request).status, 400);
+    fn the_write_tool_describes_without_changing_anything() {
+        assert_tools_describe_without_changing_anything(
+            &__inner_tap_tools(),
+            __inner_tap_tool,
+            |_| serde_json::json!({"slug": "s", "id": "i", "vocabulary": "v", "label": "l"}),
+            String::new,
+        );
     }
 }

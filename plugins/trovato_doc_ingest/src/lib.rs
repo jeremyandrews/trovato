@@ -65,7 +65,7 @@ pub fn tap_admin_nav() -> Vec<AdminNavDefinition> {
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     let admin = |method: &str, path: &str, callback: &str, title: &str| {
-        MenuRoute::api(method, path, callback)
+        MenuRoute::route(method, path, callback)
             .title(title)
             .permission(PERM_ADMINISTER)
     };
@@ -101,9 +101,9 @@ pub fn tap_queue_info() -> Value {
     json!([{ "name": QUEUE, "concurrency": 1 }])
 }
 
-/// Serve the admin routes.
+/// Serve the admin pages.
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "admin" => admin_page(&request, None),
         "add" => add_mapping(&request),

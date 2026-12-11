@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 /// Site configuration record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -499,7 +500,42 @@ impl SiteConfig {
 
         Ok(configs.into_iter().map(|c| (c.key, c.value)).collect())
     }
+
+    /// [`Self::all`] as the current request's pages show it: on a blog's own
+    /// host, the blog's own [`BLOG_SHOWN_KEYS`] over the network's settings,
+    /// read in the one statement a single site's read costs (hosted tenancy
+    /// part 11). Everywhere else, [`Self::all`]. No other key of the blog's
+    /// is read, so a blog row can never change a network setting such as
+    /// the AI switch.
+    pub async fn all_shown_here(
+        pool: &PgPool,
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
+        let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+            return Self::all(pool).await;
+        };
+        let rows = sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
+            "SELECT tenant_id, key, value FROM site_config \
+             WHERE tenant_id = $1 OR (tenant_id = $2 AND key = ANY($3))",
+        )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .bind(blog)
+        .bind(BLOG_SHOWN_KEYS)
+        .fetch_all(pool)
+        .await
+        .context("failed to get the site configs shown here")?;
+        let (own, network): (Vec<_>, Vec<_>) =
+            rows.into_iter().partition(|(tenant, _, _)| *tenant == blog);
+        Ok(network
+            .into_iter()
+            .chain(own)
+            .map(|(_, key, value)| (key, value))
+            .collect())
+    }
 }
+
+/// The settings a blog's own pages show from the blog's own row when it has
+/// one ([`SiteConfig::all_shown_here`]): its name and slogan.
+pub const BLOG_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan"];
 
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.

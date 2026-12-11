@@ -136,6 +136,24 @@ impl Snapshot {
         }
     }
 
+    /// The blogs whose stored rows make `plugin` run under its policy, by id.
+    fn blogs_running(&self, plugin: &str) -> Vec<Uuid> {
+        if matches!(
+            self.policy(plugin),
+            BlogPolicy::Required | BlogPolicy::NetworkOnly
+        ) {
+            return Vec::new();
+        }
+        let mut blogs: Vec<Uuid> = self
+            .enabled
+            .keys()
+            .copied()
+            .filter(|blog| self.active_on(*blog, plugin))
+            .collect();
+        blogs.sort();
+        blogs
+    }
+
     fn insert(&mut self, blog: Uuid, plugin: String, by_operator: bool) {
         self.enabled
             .entry(blog)
@@ -293,6 +311,17 @@ pub fn policy_of(plugin: &str) -> BlogPolicy {
     snapshot().policy(plugin)
 }
 
+/// The blogs `plugin` runs on because of a per blog row, by id, as held in
+/// memory: for a [`BlogPolicy::BlogChoice`] plugin the blogs that enabled it
+/// (or the operator enabled it on), for a [`BlogPolicy::OperatorAssigned`]
+/// one the blogs the operator enabled it on. Empty for a
+/// [`BlogPolicy::Required`] plugin, which runs on every blog without a row,
+/// and for a [`BlogPolicy::NetworkOnly`] one, which runs on none. What the
+/// network admin's plugin screen lists.
+pub fn blogs_running(plugin: &str) -> Vec<Uuid> {
+    snapshot().blogs_running(plugin)
+}
+
 /// One catalogue plugin as a blog's own roles see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offered {
@@ -411,6 +440,84 @@ pub async fn set_policy(pool: &PgPool, plugin: &str, policy: BlogPolicy) -> Resu
         .context("failed to store the plugin's blog policy")?;
     let changed = before != policy;
     apply_change(pool, changed).await;
+    Ok(changed)
+}
+
+/// Why [`set_policies`] stored nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PoliciesRefusal {
+    /// These plugins' policies are no longer the ones the caller read: each
+    /// was changed by someone else since.
+    #[error("changed since they were read: {}", .0.join(", "))]
+    Stale(Vec<String>),
+}
+
+/// One policy change for [`set_policies`]: the plugin, the policy the caller
+/// read, and the one to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyChange {
+    /// The catalogue plugin.
+    pub plugin: String,
+    /// Its policy as the caller last read it.
+    pub was: BlogPolicy,
+    /// The policy to store.
+    pub policy: BlogPolicy,
+}
+
+/// Store several policy changes at once, all or none: in one transaction,
+/// each plugin's row locked, and only when every plugin's stored policy is
+/// still the one the caller read (`was`). Otherwise nothing is stored and the
+/// error is a [`PoliciesRefusal::Stale`] naming the plugins changed since,
+/// so a form opened before another administrator's save cannot undo it.
+/// The snapshot is reloaded and the edge cache purged once, after the commit.
+/// Returns how many policies changed.
+pub async fn set_policies(pool: &PgPool, changes: &[PolicyChange]) -> Result<usize> {
+    for change in changes {
+        require_installed(pool, &change.plugin).await?;
+    }
+    let mut tx = pool.begin().await?;
+    let mut stale = Vec::new();
+    let mut changed = 0;
+    for change in changes {
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT policy FROM plugin_blog_policy WHERE plugin = $1 FOR UPDATE",
+        )
+        .bind(&change.plugin)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to read the plugin's blog policy")?;
+        let stored = stored
+            .as_deref()
+            .and_then(BlogPolicy::parse)
+            .unwrap_or(BlogPolicy::Required);
+        if stored != change.was {
+            stale.push(change.plugin.clone());
+            continue;
+        }
+        if stored == change.policy {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO plugin_blog_policy (plugin, policy, updated_at) VALUES ($1, $2, $3) \
+             ON CONFLICT (plugin) DO UPDATE SET policy = EXCLUDED.policy, \
+             updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&change.plugin)
+        .bind(change.policy.as_str())
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&mut *tx)
+        .await
+        .context("failed to store the plugin's blog policy")?;
+        changed += 1;
+    }
+    if !stale.is_empty() {
+        tx.rollback().await.ok();
+        return Err(PoliciesRefusal::Stale(stale).into());
+    }
+    tx.commit()
+        .await
+        .context("failed to store the plugins' blog policies")?;
+    apply_change(pool, changed > 0).await;
     Ok(changed)
 }
 
@@ -552,6 +659,32 @@ mod tests {
             snapshot.insert(*blog, (*plugin).to_string(), true);
         }
         snapshot
+    }
+
+    #[test]
+    fn the_blogs_a_plugin_runs_on_follow_its_policy_and_who_enabled_it() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut snapshot = snapshot_with(
+            &[
+                ("chosen", BlogPolicy::BlogChoice),
+                ("assigned", BlogPolicy::OperatorAssigned),
+                ("only", BlogPolicy::NetworkOnly),
+            ],
+            &[(a, "chosen"), (a, "assigned"), (a, "only"), (a, "fixed")],
+        );
+        // A row the blog stored counts for its choice, never for an operator
+        // assigned plugin.
+        snapshot.insert(b, "chosen".to_string(), false);
+        snapshot.insert(b, "assigned".to_string(), false);
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(snapshot.blogs_running("chosen"), both);
+        assert_eq!(snapshot.blogs_running("assigned"), vec![a]);
+        assert!(snapshot.blogs_running("only").is_empty());
+        assert!(
+            snapshot.blogs_running("fixed").is_empty(),
+            "required runs everywhere, with or without a row"
+        );
     }
 
     #[test]

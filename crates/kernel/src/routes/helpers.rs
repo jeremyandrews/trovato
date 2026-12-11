@@ -337,8 +337,9 @@ pub async fn inject_site_context_for(
     context: &mut tera::Context,
     path: &str,
 ) {
-    // Load site name and slogan in a single query
-    let all_config = SiteConfig::all(state.db()).await;
+    // Load site name and slogan in a single query: on a blog's own host,
+    // the blog's own name and slogan.
+    let all_config = SiteConfig::all_shown_here(state.db()).await;
     if let Err(e) = &all_config {
         tracing::warn!(error = %e, "could not read the site settings");
     }

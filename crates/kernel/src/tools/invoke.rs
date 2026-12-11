@@ -95,13 +95,89 @@ pub async fn invoke_in(
 
 /// Where a call comes from: a caller's own request, or a person applying a
 /// stored proposal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Origin {
     /// A caller's own request: the write policy decides.
     Call,
     /// A person applying proposal `id` from the review page: the write
     /// policy decides as for any call, and the audit row carries the id.
     Apply(uuid::Uuid),
+    /// An Assistant conversation's call: a write is stored as a proposal
+    /// that belongs to the conversation (id, scope, scope id).
+    Conversation(uuid::Uuid, String, Option<String>),
+}
+
+/// Run tool `name` for an Assistant conversation: the same invoker, with
+/// channel `assistant`, and a write becomes a proposal that belongs to the
+/// conversation and its scope.
+///
+/// # Errors
+///
+/// A [`ToolError`].
+pub async fn invoke_for_conversation(
+    state: &AppState,
+    principal: &Principal,
+    conversation: (uuid::Uuid, String, Option<String>),
+    name: &str,
+    input: Value,
+) -> Result<Invoked, ToolError> {
+    invoke_in_origin(
+        registry(),
+        state,
+        principal,
+        Channel::Assistant,
+        name,
+        input,
+        Mode::Execute,
+        Origin::Conversation(conversation.0, conversation.1, conversation.2),
+    )
+    .await
+}
+
+/// A tool found for one call: the kernel's, or a live plugin's.
+#[derive(Clone)]
+pub(super) enum Found<'r> {
+    /// One of the kernel's own, in the static registry.
+    Kernel(&'r Tool),
+    /// A plugin's, shared out of the live set.
+    Plugin(Arc<Tool>),
+}
+
+impl std::ops::Deref for Found<'_> {
+    type Target = Tool;
+    fn deref(&self) -> &Tool {
+        match self {
+            Self::Kernel(tool) => tool,
+            Self::Plugin(tool) => tool,
+        }
+    }
+}
+
+/// The tool called `name`: the registry's first (a plugin cannot take a kernel
+/// name), then a live plugin tool.
+pub(super) fn find<'r>(registry: &'r Registry, state: &AppState, name: &str) -> Option<Found<'r>> {
+    match registry.get(name) {
+        Some(tool) => Some(Found::Kernel(tool)),
+        None => state.plugin_tools().get(name).map(Found::Plugin),
+    }
+}
+
+/// The descriptor of the tool called `name` when it is registered: the
+/// kernel's, or a live plugin's. No access check: for a surface that offers a
+/// fixed set of tools (an Assistant scope) and checks access when it calls.
+pub fn descriptor_of(state: &AppState, name: &str) -> Option<ToolDescriptor> {
+    find(registry(), state, name).map(|tool| tool.descriptor())
+}
+
+/// The descriptor of the tool called `name`, also when it is a plugin's that is
+/// now disabled. For redaction of stored input only: never for a call.
+pub fn declared_descriptor_of(state: &AppState, name: &str) -> Option<ToolDescriptor> {
+    descriptor_of(state, name).or_else(|| {
+        state
+            .plugin_tools()
+            .get_declared(name)
+            .map(|tool| tool.descriptor())
+    })
 }
 
 /// [`invoke`] for the proposals module.
@@ -148,9 +224,11 @@ async fn invoke_in_origin(
     );
     let recorded = span.clone();
     let started = Instant::now();
-    let result = run(registry, state, principal, channel, name, &input, mode)
-        .instrument(span)
-        .await;
+    let result = run(
+        registry, state, principal, channel, name, &input, mode, &origin,
+    )
+    .instrument(span)
+    .await;
     let outcome = match &result {
         Ok(_) => "ok",
         Err((_, error)) => error.kind(),
@@ -158,14 +236,14 @@ async fn invoke_in_origin(
     recorded.record("outcome", outcome);
 
     let tool_seen = match &result {
-        Ok((tool, _)) => Some(*tool),
-        Err((tool, _)) => *tool,
+        Ok((tool, _)) => Some(tool.clone()),
+        Err((tool, _)) => tool.clone(),
     };
     let preview = matches!(&result, Ok((_, Invoked::Description(_))));
     let outcome = if preview { "preview" } else { outcome };
-    let proposal_id = match (&result, origin) {
+    let proposal_id = match (&result, &origin) {
         (Ok((_, Invoked::Proposal(receipt))), _) => Some(receipt.proposal_id),
-        (_, Origin::Apply(id)) => Some(id),
+        (_, Origin::Apply(id)) => Some(*id),
         _ => None,
     };
     let outcome = if matches!(&result, Ok((_, Invoked::Proposal(_)))) {
@@ -174,12 +252,12 @@ async fn invoke_in_origin(
         outcome
     };
     let result = result.map(|(_, invoked)| invoked).map_err(|(_, e)| e);
-    let tool = tool_seen;
+    let tool = tool_seen.as_ref();
     let denied = result.as_ref().err().is_some_and(ToolError::is_denial);
     // A read by a person at a browser is not recorded; a refusal always is.
     let interactive = principal.credential == super::principal::Credential::Session
         && matches!(channel, Channel::Api | Channel::Form);
-    let skip = tool.is_some_and(|t| t.effect() == Effect::Read) && interactive && !denied;
+    let skip = tool.as_ref().is_some_and(|t| t.effect() == Effect::Read) && interactive && !denied;
     // A stored proposal wrote its own row (`proposals::create`), which the
     // Assistant shares.
     let skip = skip || matches!(&result, Ok(Invoked::Proposal(_)));
@@ -208,7 +286,7 @@ async fn invoke_in_origin(
     result
 }
 
-type Failed<'r> = (Option<&'r Tool>, ToolError);
+type Failed<'r> = (Option<Found<'r>>, ToolError);
 
 async fn run<'r>(
     registry: &'r Registry,
@@ -218,23 +296,24 @@ async fn run<'r>(
     name: &str,
     input: &Value,
     mode: Mode,
-) -> Result<(&'r Tool, Invoked), Failed<'r>> {
+    origin: &Origin,
+) -> Result<(Found<'r>, Invoked), Failed<'r>> {
     // 1. Find the tool.
-    let Some(tool) = registry.get(name) else {
+    let Some(tool) = find(registry, state, name) else {
         return Err((None, ToolError::not_found(format!("unknown tool: {name}"))));
     };
-    let fail = |tool: &'r Tool, error: ToolError| -> Failed<'r> { (Some(tool), error) };
+    let fail = |tool: &Found<'r>, error: ToolError| -> Failed<'r> { (Some(tool.clone()), error) };
 
     // 2. Validate the input against the whole schema.
-    if let Err(error) = validate_input(tool, input) {
-        return Err(fail(tool, error));
+    if let Err(error) = validate_input(&tool, input) {
+        return Err(fail(&tool, error));
     }
 
     // 3. Resolve the principal: the account, its permissions and the
     // credential's grant, now, intersected by `effective_rights`.
     let (user, grant) = match rights(state, principal).await {
         Ok(rights) => rights,
-        Err(error) => return Err(fail(tool, error)),
+        Err(error) => return Err(fail(&tool, error)),
     };
 
     // 4. Check the permission.
@@ -244,24 +323,24 @@ async fn run<'r>(
         } else {
             ToolError::Unauthenticated
         };
-        return Err(fail(tool, error));
+        return Err(fail(&tool, error));
     }
 
     // 5. Check the credential grant.
-    if let Err(error) = credential_grant(tool, grant.as_ref()) {
-        return Err(fail(tool, error));
+    if let Err(error) = credential_grant(&tool, grant.as_ref()) {
+        return Err(fail(&tool, error));
     }
 
     // 6. Apply the rate limit for the principal and the effect.
-    if let Err(error) = rate_limit(state, tool, principal).await {
-        return Err(fail(tool, error));
+    if let Err(error) = rate_limit(state, &tool, principal).await {
+        return Err(fail(&tool, error));
     }
 
     // 7. Apply the AI token budget when the channel is an AI one.
     if channel.is_ai()
         && let Err(error) = ai_budget(state, principal).await
     {
-        return Err(fail(tool, error));
+        return Err(fail(&tool, error));
     }
 
     // 8. Apply the write policy: a read runs; a write or destructive call runs
@@ -277,11 +356,23 @@ async fn run<'r>(
         user: Arc::new(user),
         principal: principal.clone(),
         channel,
+        proposal_id: match origin {
+            Origin::Apply(id) => Some(*id),
+            Origin::Conversation(..) | Origin::Call => proposes.then(uuid::Uuid::now_v7),
+        },
     };
 
     // 9. Run the handler, or store the proposal.
     if proposes {
-        return propose(tool, ctx, input).await.map_err(|e| fail(tool, e));
+        let conversation = match origin {
+            Origin::Conversation(id, scope, scope_id) => {
+                Some((*id, scope.clone(), scope_id.clone()))
+            }
+            _ => None,
+        };
+        return propose(tool.clone(), ctx, input, conversation)
+            .await
+            .map_err(|e| fail(&tool, e));
     }
     match mode {
         Mode::Describe => {
@@ -295,13 +386,13 @@ async fn run<'r>(
             }
             match tool.call_describe(ctx, input.clone()).await {
                 Ok(description) => Ok((tool, Invoked::Description(description))),
-                Err(error) => Err(fail(tool, error)),
+                Err(error) => Err(fail(&tool, error)),
             }
         }
         Mode::Execute => {
             let output = match tool.call_execute(ctx, input.clone()).await {
                 Ok(output) => output,
-                Err(error) => return Err(fail(tool, error)),
+                Err(error) => return Err(fail(&tool, error)),
             };
             // 10. In debug builds and tests, hold the output to its schema.
             #[cfg(debug_assertions)]
@@ -314,7 +405,7 @@ async fn run<'r>(
                     error = %e,
                     "tool output does not satisfy its output schema"
                 );
-                return Err(fail(tool, ToolError::Internal));
+                return Err(fail(&tool, ToolError::Internal));
             }
             Ok((tool, Invoked::Output(output)))
         }
@@ -443,18 +534,20 @@ fn credential_grant(tool: &Tool, grant: Option<&TokenGrant>) -> Result<(), ToolE
 
 /// Store the call as a proposal: say what it would do, change nothing.
 async fn propose<'r>(
-    tool: &'r Tool,
+    tool: Found<'r>,
     ctx: ToolContext,
     input: &Value,
-) -> Result<(&'r Tool, Invoked), ToolError> {
+    conversation: Option<(uuid::Uuid, String, Option<String>)>,
+) -> Result<(Found<'r>, Invoked), ToolError> {
     let state = ctx.state.clone();
     let principal = ctx.principal.clone();
     let channel = ctx.channel;
+    let id = ctx.proposal_id.unwrap_or_else(uuid::Uuid::now_v7);
     let description = tool.call_describe(ctx, input.clone()).await?;
     let receipt = proposals::create(
         state.db(),
         proposals::NewProposal {
-            id: uuid::Uuid::now_v7(),
+            id,
             tool: tool.name(),
             input,
             audit_input: audit::redact(tool.input_schema_ref(), input),
@@ -463,7 +556,7 @@ async fn propose<'r>(
             summary: &description.summary,
             details: description.details,
             effect: tool.effect(),
-            conversation: None,
+            conversation,
         },
     )
     .await
@@ -546,12 +639,16 @@ pub async fn catalog_in(
     principal: &Principal,
 ) -> Result<Vec<ToolDescriptor>, ToolError> {
     let (user, grant) = rights(state, principal).await?;
-    Ok(registry
+    let plugin_tools = state.plugin_tools().tools();
+    let mut listed: Vec<ToolDescriptor> = registry
         .iter()
+        .chain(plugin_tools.iter().map(|tool| tool.as_ref()))
         .filter(|tool| user.can(tool.permission()))
         .filter(|tool| credential_grant(tool, grant.as_ref()).is_ok())
         .map(Tool::descriptor)
-        .collect())
+        .collect();
+    listed.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(listed)
 }
 
 /// One tool as `principal` may see it: `NotFound` when it does not exist or
@@ -566,9 +663,9 @@ pub async fn describe_tool(
     name: &str,
 ) -> Result<ToolDescriptor, ToolError> {
     let hidden = || ToolError::not_found(format!("unknown tool: {name}"));
-    let tool = registry().get(name).ok_or_else(hidden)?;
+    let tool = find(registry(), state, name).ok_or_else(hidden)?;
     let (user, grant) = rights(state, principal).await?;
-    if user.can(tool.permission()) && credential_grant(tool, grant.as_ref()).is_ok() {
+    if user.can(tool.permission()) && credential_grant(&tool, grant.as_ref()).is_ok() {
         Ok(tool.descriptor())
     } else {
         Err(hidden())

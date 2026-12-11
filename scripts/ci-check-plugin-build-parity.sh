@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 #
-# Fails when CI's Test and Coverage jobs could build different WASM plugins.
+# Fails when CI's test jobs could build different WASM plugins: Build tests
+# (which builds them for the Test shards, since B219), Unit tests and
+# Coverage.
 #
-# Both jobs must build the plugins the tests load by calling
-# scripts/ci-build-plugins.sh, which holds the one list of them. Coverage runs
-# only on pushes to main, so a pull request never shows it: when B218 added two
-# plugins to the Test job's hand-written list and not to Coverage's, Coverage
-# failed on every push to main and no pull request was red (B235). This check
-# runs on pull requests, costs a second, and builds nothing.
+# Each must build the plugins the tests load by calling
+# scripts/ci-build-plugins.sh, which holds the one list of them. Coverage ran
+# only on pushes to main when B218 added two plugins to the Test job's
+# hand-written list and not to Coverage's, so Coverage failed on every push to
+# main and no pull request was red (B235). Coverage runs on pull requests now
+# too, but a job that builds a different set fails only where it runs, and a
+# job's `if:` can change again. This check costs a second and builds nothing.
 #
 # It fails when:
-#   - the Test or the Coverage job does not run ./scripts/ci-build-plugins.sh
-#     in a step without a step-level `if:` (Coverage runs only on pushes to
-#     main, so a condition can skip the build exactly where it is needed);
-#   - the Test or the Coverage job mentions wasm32-wasip1 anywhere else but the
-#     toolchain's `targets:` line, so neither can build or copy a plugin of its
+#   - one of those jobs does not run ./scripts/ci-build-plugins.sh
+#     in a step without a step-level `if:` (a condition can skip the build
+#     exactly where it is needed, as on the pushes to main Coverage once
+#     alone ran on);
+#   - one of those jobs mentions wasm32-wasip1 anywhere else but the
+#     toolchain's `targets:` line, so none can build or copy a plugin of its
 #     own, however the names are spelled;
 #   - any job in the workflow names plugins by hand on a wasm32-wasip1 build
 #     (`cargo build -p <name>` or `--package <name>` ... `--target
@@ -46,7 +50,7 @@ job_body() {
     on { print }' "$WORKFLOW"
 }
 
-for job in test coverage; do
+for job in build-tests unit-tests coverage; do
   body=$(job_body "$job")
   if [ -z "$body" ]; then
     fail "no job '$job' in $WORKFLOW"
@@ -54,8 +58,8 @@ for job in test coverage; do
   fi
   # The steps (each from `      - ` to the next) that call the script, and
   # whether each carries a step-level `if:`. A conditional call is no call:
-  # Coverage runs only on pushes to main, so a step skipped there would leave
-  # it with no plugins while this check passed.
+  # a step skipped where the job runs would leave it with no plugins while
+  # this check passed.
   calls=$(awk -v re="^[[:space:]]+(- )?(run:[[:space:]]*)?${SCRIPT_RE}[[:space:]]*$" '
     function flush() { if (calls_it) print (cond ? "conditional" : "unconditional"); calls_it = 0; cond = 0 }
     /^      - / { flush() }
