@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::Value;
+use trovato_sdk::types::FieldDefinition;
 use uuid::Uuid;
 
 use super::record::{ItemRecord, RevisionRecord};
@@ -16,6 +17,7 @@ use super::{
     require_order, require_user,
 };
 use crate::content::file_refs::{self, FileReferences};
+use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
 use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -79,14 +81,15 @@ fn check_title(title: &str) -> Result<()> {
 
 /// Check `fields` against `item_type` as the forms, the JSON API and
 /// `ItemService` check a write by an administrator, and return the file
-/// references they hold, after putting `fields` in its canonical shape.
-/// `previous` is the stored fields on a change.
+/// references they hold and the type's field definitions the check read,
+/// after putting `fields` in its canonical shape. `previous` is the stored
+/// fields on a change.
 async fn check_fields(
     run: &Run<'_>,
     item_type: &str,
     fields: &mut Value,
     previous: Option<&Value>,
-) -> Result<FileReferences> {
+) -> Result<(FileReferences, Vec<FieldDefinition>)> {
     // From the database when the registry's copy has expired: an import runs
     // longer than the registry's time to live, and the cache alone answered
     // "does not exist" for a stored type from the moment its entry expired
@@ -157,7 +160,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     // `check_fields` also puts the values in their canonical shape (a
     // Telephone's `e164`), as every other write path does, so the comparison
     // with the stored item below sees what would be written.
-    let refs = check_fields(
+    let (refs, definitions) = check_fields(
         run,
         &r.item_type,
         &mut fields,
@@ -193,8 +196,17 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
                 r.id
             );
         }
-        return import_pending_revision(run, &r, stored, stage, status, &fields, revision_author)
-            .await;
+        return import_pending_revision(
+            run,
+            &r,
+            stored,
+            stage,
+            status,
+            &fields,
+            revision_author,
+            &definitions,
+        )
+        .await;
     }
 
     if let Some(stored) = &stored
@@ -357,6 +369,25 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     .context("failed to update the item")?;
 
     file_refs::sync_item_file_references(&mut run.tx, r.id, &refs).await?;
+    // The row's side effects (its unique claims): a value another item
+    // holds refuses the record, and the import rolls back. A type change
+    // releases what the old type's fields claimed.
+    apply_row_effects(
+        &mut run.tx,
+        stored.as_ref().map(|s| ItemRow {
+            id: s.id,
+            item_type: &s.item_type,
+            fields: &s.fields,
+        }),
+        Some(ItemRow {
+            id: r.id,
+            item_type: &r.item_type,
+            fields: &fields,
+        }),
+        WriteStage::Row,
+        Some(&definitions),
+    )
+    .await?;
 
     Ok(if stored.is_none() {
         Outcome::Created
@@ -371,6 +402,9 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
 /// set to it, its base the item's current revision on the stage's first
 /// change. The item row and its file references are Live's and stay as they
 /// are. Unchanged when the stage's pending revision already says the same.
+/// The revision's unique values are claimed for the stage; `definitions` are
+/// the type's, as the check read them.
+#[allow(clippy::too_many_arguments)] // Each is one thing the revision is written from; a struct would only rename them.
 async fn import_pending_revision(
     run: &mut Run<'_>,
     r: &ItemRecord,
@@ -379,6 +413,7 @@ async fn import_pending_revision(
     status: i16,
     fields: &Value,
     revision_author: Uuid,
+    definitions: &[FieldDefinition],
 ) -> Result<Outcome> {
     let pending: Option<(String, i16, Value)> = sqlx::query_as(
         "SELECT rv.title, rv.status, rv.fields FROM stage_item_revision p \
@@ -433,6 +468,22 @@ async fn import_pending_revision(
         stored.current_revision_id,
         revision_author,
         r.changed,
+    )
+    .await?;
+    apply_row_effects(
+        &mut run.tx,
+        Some(ItemRow {
+            id: stored.id,
+            item_type: &stored.item_type,
+            fields: &current.2,
+        }),
+        Some(ItemRow {
+            id: stored.id,
+            item_type: &stored.item_type,
+            fields,
+        }),
+        WriteStage::Pending(stage),
+        Some(definitions),
     )
     .await?;
     Ok(Outcome::Updated)

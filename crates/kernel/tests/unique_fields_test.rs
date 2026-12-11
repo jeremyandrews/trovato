@@ -133,7 +133,11 @@ fn refusals(error: &anyhow::Error) -> Vec<(String, &'static str)> {
     let invalid = error
         .downcast_ref::<InvalidFieldValues>()
         .unwrap_or_else(|| panic!("not a field refusal: {error:#}"));
-    invalid.0.iter().map(|e| (e.field.clone(), e.code)).collect()
+    invalid
+        .0
+        .iter()
+        .map(|e| (e.field.clone(), e.code))
+        .collect()
 }
 
 fn unique_on(field: &str) -> Vec<(String, &'static str)> {
@@ -331,7 +335,11 @@ fn an_update_to_a_taken_value_is_refused_and_deleting_the_owner_frees_it() {
         let refused = app
             .state
             .items()
-            .update(other.id, set_fields(json!({ "field_email": taken })), &admin())
+            .update(
+                other.id,
+                set_fields(json!({ "field_email": taken })),
+                &admin(),
+            )
             .await
             .expect_err("a taken value is refused");
         assert_eq!(refusals(&refused), unique_on("field_email"));
@@ -346,7 +354,11 @@ fn an_update_to_a_taken_value_is_refused_and_deleting_the_owner_frees_it() {
         let moved = email("moved", &marker);
         app.state
             .items()
-            .update(other.id, set_fields(json!({ "field_email": moved })), &admin())
+            .update(
+                other.id,
+                set_fields(json!({ "field_email": moved })),
+                &admin(),
+            )
             .await
             .expect("a free value saves")
             .expect("the item");
@@ -360,16 +372,19 @@ fn an_update_to_a_taken_value_is_refused_and_deleting_the_owner_frees_it() {
             .expect("the released value saves on another item");
 
         assert!(app.state.items().delete(owner.id, &admin()).await.unwrap());
-        let owned: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM item_unique WHERE item_id = $1")
-                .bind(owner.id)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let owned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item_unique WHERE item_id = $1")
+            .bind(owner.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
         assert_eq!(owned, 0, "the deleted item's claims went with it");
         app.state
             .items()
-            .update(other.id, set_fields(json!({ "field_email": taken })), &admin())
+            .update(
+                other.id,
+                set_fields(json!({ "field_email": taken })),
+                &admin(),
+            )
             .await
             .expect("the deleted item's value is free")
             .expect("the item");
@@ -442,14 +457,18 @@ fn email_is_case_insensitive_and_text_is_case_sensitive_unless_asked() {
         let marker = suffix();
 
         let lower = email("mixed", &marker);
-        create(app, &t, json!({ "field_email": lower })).await.unwrap();
+        create(app, &t, json!({ "field_email": lower }))
+            .await
+            .unwrap();
         let refused = create(app, &t, json!({ "field_email": lower.to_uppercase() }))
             .await
             .expect_err("an email differing only in case");
         assert_eq!(refusals(&refused), unique_on("field_email"));
 
         let code = format!("Code-{marker}");
-        create(app, &t, json!({ "field_code": code })).await.unwrap();
+        create(app, &t, json!({ "field_code": code }))
+            .await
+            .unwrap();
         create(app, &t, json!({ "field_code": code.to_lowercase() }))
             .await
             .expect("a case sensitive text in another case saves");
@@ -459,7 +478,9 @@ fn email_is_case_insensitive_and_text_is_case_sensitive_unless_asked() {
         assert_eq!(refusals(&refused), unique_on("field_code"));
 
         let handle = format!("Handle-{marker}");
-        create(app, &t, json!({ "field_ci": handle })).await.unwrap();
+        create(app, &t, json!({ "field_ci": handle }))
+            .await
+            .unwrap();
         let refused = create(app, &t, json!({ "field_ci": handle.to_uppercase() }))
             .await
             .expect_err("a case insensitive text in another case");
@@ -488,14 +509,24 @@ fn a_stage_claim_survives_a_live_edit_and_its_publish_releases_the_old_value() {
 
         app.state
             .items()
-            .update_in_stage(item.id, set_fields(json!({ "field_email": staged })), s, &admin())
+            .update_in_stage(
+                item.id,
+                set_fields(json!({ "field_email": staged })),
+                s,
+                &admin(),
+            )
             .await
             .expect("the stage save")
             .expect("the item");
         assert_eq!(
             claims(app, &t).await,
             vec![
-                ("field_email".to_string(), format!("v:{live}"), item.id, None),
+                (
+                    "field_email".to_string(),
+                    format!("v:{live}"),
+                    item.id,
+                    None
+                ),
                 (
                     "field_email".to_string(),
                     format!("v:{staged}"),
@@ -561,11 +592,20 @@ fn a_discard_frees_the_value_the_stage_added() {
             .unwrap();
         app.state
             .items()
-            .update_in_stage(item.id, set_fields(json!({ "field_email": added })), s, &admin())
+            .update_in_stage(
+                item.id,
+                set_fields(json!({ "field_email": added })),
+                s,
+                &admin(),
+            )
             .await
             .unwrap()
             .unwrap();
-        assert!(keys(app, &t, "field_email").await.contains(&format!("v:{added}")));
+        assert!(
+            keys(app, &t, "field_email")
+                .await
+                .contains(&format!("v:{added}"))
+        );
 
         app.stage()
             .discard(s, &admin(), &format!("revision:{}", item.id))
@@ -573,7 +613,12 @@ fn a_discard_frees_the_value_the_stage_added() {
             .expect("discard");
         assert_eq!(
             claims(app, &t).await,
-            vec![("field_email".to_string(), format!("v:{live}"), item.id, None)],
+            vec![(
+                "field_email".to_string(),
+                format!("v:{live}"),
+                item.id,
+                None
+            )],
             "the stage's value is released, Live's kept"
         );
         create(app, &t, json!({ "field_email": added }))
@@ -602,7 +647,11 @@ fn a_discard_frees_the_value_the_stage_added() {
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert_eq!(stage_of, Some(s), "the claim names the stage it was made in");
+        assert_eq!(
+            stage_of,
+            Some(s),
+            "the claim names the stage it was made in"
+        );
     });
 }
 
@@ -887,9 +936,13 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
         // A type with values: refused through config import and through the
         // registry's own setting write, and nothing changes.
         let held = content_type(app, "held", plain.clone()).await;
-        create(app, &held, json!({ "field_email": email("held", &suffix()) }))
-            .await
-            .unwrap();
+        create(
+            app,
+            &held,
+            json!({ "field_email": email("held", &suffix()) }),
+        )
+        .await
+        .unwrap();
         let error = import_type_with_unique(app, &held, "field_email", Some(json!(true)))
             .await
             .expect_err("config import refuses unique on a field with values");
@@ -899,7 +952,12 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
         );
         app.state
             .content_types()
-            .set_field_setting(&held, "field_email", "constraints", json!({ "unique": true }))
+            .set_field_setting(
+                &held,
+                "field_email",
+                "constraints",
+                json!({ "unique": true }),
+            )
             .await
             .expect_err("a settings write refuses it too");
         assert!(claims(app, &held).await.is_empty());
@@ -914,7 +972,10 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
         create(app, &empty, json!({ "field_email": value }))
             .await
             .unwrap();
-        assert_eq!(keys(app, &empty, "field_email").await, vec![format!("v:{value}")]);
+        assert_eq!(
+            keys(app, &empty, "field_email").await,
+            vec![format!("v:{value}")]
+        );
         // Exported as stored, so an export imports back unchanged.
         let exported = trovato_kernel::models::ItemType::find_by_type(&app.db, &empty)
             .await
@@ -927,13 +988,19 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
             .find(|f| f["field_name"] == "field_email")
             .unwrap()
             .clone();
-        assert_eq!(email_field["settings"]["constraints"]["unique"], json!(true));
+        assert_eq!(
+            email_field["settings"]["constraints"]["unique"],
+            json!(true)
+        );
 
         // Off: the claims go, and the value saves twice.
         import_type_with_unique(app, &empty, "field_email", None)
             .await
             .expect("turning unique off saves");
-        assert!(claims(app, &empty).await.is_empty(), "the claims are deleted");
+        assert!(
+            claims(app, &empty).await.is_empty(),
+            "the claims are deleted"
+        );
         app.state.content_types().invalidate(&empty);
         create(app, &empty, json!({ "field_email": value }))
             .await

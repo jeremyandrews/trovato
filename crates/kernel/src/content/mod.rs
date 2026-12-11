@@ -29,6 +29,7 @@ mod filter;
 mod form;
 pub mod item_checks;
 pub(crate) mod item_service;
+pub mod item_write;
 pub mod moderation;
 pub mod owned_vocabulary;
 pub mod page_builder;
@@ -41,6 +42,7 @@ pub mod revision_compare;
 pub mod submission;
 pub mod text_format;
 mod type_registry;
+pub mod unique;
 pub mod view_counter;
 
 pub use block_render::render_blocks;

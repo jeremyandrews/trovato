@@ -12,8 +12,9 @@ per field.
 > fields and generic field validation, as designed in
 > [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
 > the comment and category sections below describe the current code, and that
-> document describes the target. Field constraints (part 1 of its plan) are in
-> the field validation section; rules across fields are not yet.
+> document describes the target. Field constraints (part 1 of its plan) and
+> unique fields (part 4a) are in the field validation section; rules across
+> fields are not yet.
 
 ---
 
@@ -187,12 +188,61 @@ must not hold a pooled connection.
 **One refusal.** A refusal is `InvalidFieldValues`, a list of
 `FieldValueError { field, code, message }`, with `code` one of `required`,
 `min_length`, `max_length`, `min`, `max`, `pattern`, `allowed_values`,
-`cardinality` or `shape`. Each message is built by one function per code from
+`cardinality`, `shape` or `unique` (below). Each message is built by one function per code from
 the field's label. The admin form shows each message beside its field, the
 item API answers 422 with a detail per refusal carrying its code, MCP answers
 an invalid input naming each field (`/fields/<name>`) with its code and
 message, plugin `save-item` answers `ERR_ITEM_INVALID_FIELDS`, and `trovato
 import` and config import report the record with the messages.
+
+### Unique fields
+
+A field is unique when its definition's `settings.constraints.unique` is
+`true` (or, for a `Text` field, `{"case_insensitive": true}`). Six kinds take
+it: `Text`, `Email`, `Integer`, `Link`, `Telephone` and `Date`; the type save
+refuses it on any other (`content::unique::setting_problem`, through
+`field_definition_problem`). A unique field never holds the same value twice
+within one type on one blog, and the database decides it, for every writer.
+
+**Claims.** `item_unique` holds one row per value of a unique field, keyed
+`(tenant_id, item_type, field, value_key)`, with the item that holds it
+(`ON DELETE CASCADE`) and the stage the claim was made in (`NULL` for Live,
+not part of the key). `value_key` (`content::unique`) is the normalized value:
+trimmed and in Unicode NFC, lower cased for `Email` and for a
+`case_insensitive` `Text`, the whole number of an `Integer`, the date of a
+`Date`, the URI of a `Link`, the E.164 form of a `Telephone` (its entered text
+when it has none); stored as `v:` and that value when it is at most 256 bytes,
+otherwise `h:` and its SHA-256 hex, so the two never meet. Each value of a
+multi value field is a claim; a value repeated within one item is one.
+
+**`apply_row_effects`.** The claims are written by
+`content::item_write::apply_row_effects(tx, old, new, stage, definitions)`,
+the one function for an item row's side effects, called in the write's own
+transaction by every writer: `ItemService` creates, updates and stage saves
+(through `Item::create_with_file_refs`, `Item::update_with_file_refs` and
+`Item::insert_stage_revision_checked`), `trovato import`, config import of
+items, `trovato generate`, a stage publish and a stage discard. It inserts the
+keys the write adds with `INSERT ... ON CONFLICT DO NOTHING RETURNING`; a key
+another item holds is the `unique` refusal of its field, and the transaction
+rolls back, so two concurrent creates of one value give one item and one
+refusal. A write of a type with no unique field, or one that leaves the fields
+as they were, runs no statement for it. Later parts add their effects
+(aggregate deltas, tag parent edges, item references) to the same function.
+
+**Stages.** An item holds the keys of its row's values and of each open stage
+revision of it. A write releases a key only when none of those still holds
+it, so a Live edit never drops a stage revision's claim. A new item made in a
+stage claims its values when it is saved. A publish makes the stage's claims
+Live's and releases the keys the published values dropped; it cannot fail on
+uniqueness, because the stage's values were claimed when they were saved. A
+discard releases what only the discarded revision held.
+
+**Turning it on and off.** Until the backfill that claims existing values
+lands (BG11p4b), `unique` can be turned on only for a field that holds no
+value on any item of the type (or any stage revision of one); a trigger on
+`item_type` and `blog_item_type` refuses it otherwise, whatever writes the
+definition (the admin, a plugin's declaration, a config import). Turning it
+off, or removing the field, deletes the field's claims in the same statement.
 
 ### Saving an item
 
@@ -209,7 +259,9 @@ for item writes. A create or update runs in this order:
    stored is what passed.
 4. Write the `item` row and a new `item_revision` row in one transaction, and
    point `current_revision_id` at the new revision. An update locks the item
-   row first and judges its field values again against it.
+   row first and judges its field values again against it. The row's side
+   effects (`apply_row_effects`: the unique claims) are written in the same
+   transaction.
 5. Write the URL alias, purge the CDN tags for the item, and fire
    `tap_item_insert` or `tap_item_update`. These are notifications: a
    handler's answer is not read and a failure is logged.

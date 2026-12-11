@@ -432,6 +432,17 @@ impl StageService {
             .fetch_all(&mut *tx)
             .await
             .context("failed to discard pending revisions")?;
+            // What each discarded revision held, read before it goes, for the
+            // release below; only of an item that has unique claims at all.
+            let discarded: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+                "SELECT r.item_id, i.type, r.fields FROM item_revision r \
+                 JOIN item i ON i.id = r.item_id WHERE r.id = ANY($1) \
+                 AND EXISTS (SELECT 1 FROM item_unique u WHERE u.item_id = r.item_id)",
+            )
+            .bind(&revisions)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to read the discarded revisions")?;
             sqlx::query(
                 "DELETE FROM item_revision r WHERE r.id = ANY($1) \
                  AND NOT EXISTS (SELECT 1 FROM item i WHERE i.current_revision_id = r.id) \
@@ -441,6 +452,22 @@ impl StageService {
             .execute(&mut *tx)
             .await
             .context("failed to delete discarded revisions")?;
+            // The row side effects of each revision gone: a unique value only
+            // the stage held is released.
+            for (id, item_type, fields) in &discarded {
+                crate::content::item_write::apply_row_effects(
+                    &mut tx,
+                    Some(crate::content::item_write::ItemRow {
+                        id: *id,
+                        item_type,
+                        fields,
+                    }),
+                    None,
+                    crate::content::item_write::WriteStage::Pending(stage_id),
+                    None,
+                )
+                .await?;
+            }
         }
         tx.commit().await.context("failed to commit the discard")?;
 

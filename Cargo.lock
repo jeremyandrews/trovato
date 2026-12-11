@@ -7060,6 +7060,7 @@ dependencies = [
  "trovato-search-index",
  "trovato-test-utils",
  "ttf-parser",
+ "unicode-normalization",
  "url",
  "urlencoding",
  "uuid",

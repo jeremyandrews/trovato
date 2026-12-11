@@ -430,14 +430,23 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None, None).await
+        Self::create_with_file_refs(pool, input, None, None, None, None, None).await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
     /// the files they name) in the same transaction when `refs` is given. See
     /// [`crate::content::file_refs`]. `created` sets the authored on time;
     /// `None` is now. `group` writes a new group's counts and creator
-    /// membership in the same transaction.
+    /// membership in the same transaction. The row's side effects (its unique
+    /// claims, [`crate::content::item_write::apply_row_effects`]) are written
+    /// in it too, with `definitions`, the type's field definitions as the
+    /// caller read them (`None` reads them).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::content::InvalidFieldValues`] when a unique value is another
+    /// item's, or a statement's failure; nothing is written either way.
+    #[allow(clippy::too_many_arguments)] // Each is one thing the create writes; a struct would only rename them.
     pub(crate) async fn create_with_file_refs(
         pool: &PgPool,
         input: CreateItem,
@@ -445,6 +454,7 @@ impl Item {
         created: Option<i64>,
         moderation_state: Option<&str>,
         group: Option<&crate::group::GroupSeed>,
+        definitions: Option<&[trovato_sdk::types::FieldDefinition]>,
     ) -> Result<Self> {
         let now = chrono::Utc::now().timestamp();
         let item_id = Uuid::now_v7();
@@ -521,6 +531,19 @@ impl Item {
         if let Some(group) = group {
             group.write(&mut tx, item_id).await?;
         }
+        let fields = input.fields.unwrap_or_else(|| serde_json::json!({}));
+        crate::content::item_write::apply_row_effects(
+            &mut tx,
+            None,
+            Some(crate::content::item_write::ItemRow {
+                id: item_id,
+                item_type: &input.item_type,
+                fields: &fields,
+            }),
+            crate::content::item_write::WriteStage::Row,
+            definitions,
+        )
+        .await?;
 
         tx.commit().await.context("failed to commit transaction")?;
 
@@ -560,7 +583,9 @@ impl Item {
 
     /// [`Self::update`], also rewriting the item's file references (and
     /// promoting the files they name) in the same transaction when `refs` is
-    /// given. See [`crate::content::file_refs`].
+    /// given. See [`crate::content::file_refs`]. The row's side effects (its
+    /// unique claims, [`crate::content::item_write::apply_row_effects`]) are
+    /// written in the same transaction, with `check`'s field definitions.
     ///
     /// The item row is locked as the transaction's first statement and the
     /// update is built over it, not over a copy read earlier. With `check`,
@@ -591,6 +616,9 @@ impl Item {
         // `fields` is replaced whole when given: the caller has already built
         // the complete map (a form save starts from the stored fields, see
         // `content::submission::build_item_fields`).
+        // What the row held, for the side effects of what it now holds.
+        let item_type = current.item_type.clone();
+        let current_fields = current.fields.clone();
         let title = input.title.unwrap_or(current.title);
         let status = input.status.unwrap_or(current.status);
         let promote = input.promote.unwrap_or(current.promote);
@@ -659,11 +687,29 @@ impl Item {
         // narrowed to this item.
         if stage_id != current.stage_id {
             crate::stage::move_dependents(&mut tx, current.stage_id, stage_id, Some(id)).await?;
+            crate::content::item_write::move_claims(&mut tx, &[id], current.stage_id, stage_id)
+                .await?;
         }
 
         if let Some(refs) = refs {
             crate::content::file_refs::sync_item_file_references(&mut tx, id, refs).await?;
         }
+        crate::content::item_write::apply_row_effects(
+            &mut tx,
+            Some(crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &current_fields,
+            }),
+            Some(crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &fields,
+            }),
+            crate::content::item_write::WriteStage::Row,
+            check.map(crate::content::item_checks::LockedCheck::definitions),
+        )
+        .await?;
 
         tx.commit().await.context("failed to commit transaction")?;
         // A menu label mirrors its target's title, and a stage move took the
@@ -1002,7 +1048,9 @@ impl Item {
     /// item as it is when the stage has none. `title` and `fields` the write
     /// leaves `None` are that version's; with `check`, given `fields` are
     /// judged again against its fields, and nothing is written on a refusal.
-    /// Returns the revision's id, title and fields.
+    /// The revision's unique values are claimed for the stage
+    /// ([`crate::content::item_write::apply_row_effects`]) in the same
+    /// transaction. Returns the revision's id, title and fields.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_stage_revision_checked(
         pool: &PgPool,
@@ -1024,9 +1072,12 @@ impl Item {
         if !Self::lock_item_row(&mut tx, id).await? {
             anyhow::bail!("item not found: {id}");
         }
-        let continued = if check.is_some() || title.is_none() || fields.is_none() {
-            let row: (String, serde_json::Value) = sqlx::query_as(
-                "SELECT COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) FROM item i \
+        // Always read: the version continued is also what the stage held
+        // before, whose unique claims the save may release.
+        let (item_type, pending_title, previous): (String, String, serde_json::Value) =
+            sqlx::query_as(
+                "SELECT i.type, COALESCE(r.title, i.title), COALESCE(r.fields, i.fields) \
+                 FROM item i \
                  LEFT JOIN stage_item_revision p ON p.item_id = i.id AND p.stage_id = $2 \
                  LEFT JOIN item_revision r ON r.id = p.revision_id \
                  WHERE i.id = $1",
@@ -1036,23 +1087,11 @@ impl Item {
             .fetch_one(&mut *tx)
             .await
             .context("failed to read the version a stage save continues")?;
-            Some(row)
-        } else {
-            None
-        };
-        if let (Some(check), Some(fields), Some((_, previous))) = (check, &fields, &continued) {
-            check.run(&mut tx, fields, previous).await?;
+        if let (Some(check), Some(fields)) = (check, &fields) {
+            check.run(&mut tx, fields, &previous).await?;
         }
-        let (title, fields) = match continued {
-            Some((pending_title, pending_fields)) => (
-                title.map_or(pending_title, str::to_string),
-                fields.unwrap_or(pending_fields),
-            ),
-            None => (
-                title.unwrap_or_default().to_string(),
-                fields.unwrap_or_default(),
-            ),
-        };
+        let title = title.map_or(pending_title, str::to_string);
+        let fields = fields.unwrap_or_else(|| previous.clone());
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
              log, moderation_state, tenant_id, stage_id) \
@@ -1076,6 +1115,22 @@ impl Item {
             anyhow::bail!("item not found: {id}");
         }
         Self::point_stage_at(&mut tx, stage, id, revision_id, base, author_id, now).await?;
+        crate::content::item_write::apply_row_effects(
+            &mut tx,
+            Some(crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &previous,
+            }),
+            Some(crate::content::item_write::ItemRow {
+                id,
+                item_type: &item_type,
+                fields: &fields,
+            }),
+            crate::content::item_write::WriteStage::Pending(stage),
+            check.map(crate::content::item_checks::LockedCheck::definitions),
+        )
+        .await?;
         tx.commit().await.context("failed to commit a stage save")?;
         Ok((revision_id, title, fields))
     }
