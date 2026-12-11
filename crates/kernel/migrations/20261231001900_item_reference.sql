@@ -1,0 +1,37 @@
+-- BG15b: the item reference index.
+--
+-- `item_reference` holds one row per item that references another item: the
+-- target, the source, the source's field that names it, and the stage whose
+-- values hold the reference (the Live stage's id for the Live row's values,
+-- else the stage of the row or of the open stage revision). It is a lookup
+-- index, rebuildable from the items' fields (`trovato references rebuild`),
+-- never a second source of truth.
+--
+-- Rows are written in each item write's own transaction by
+-- `content::item_write::apply_row_effects`. `source_live_published` is the
+-- index's own copy of "the source is Live and published", for one hot query
+-- later (file serving). Either side's delete takes its rows.
+--
+-- No row names its own source, nor an id that is not an item of the
+-- source's blog; `tenant_id` is the source's blog.
+--
+-- A new table, empty, with its indexes built here: compatible with the
+-- previous release, which never reads it. The rows of items already stored
+-- are written by `trovato references rebuild`, run once after the upgrade.
+CREATE TABLE IF NOT EXISTS item_reference (
+    target_id             UUID        NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+    source_id             UUID        NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+    field                 VARCHAR(64) NOT NULL,
+    stage_id              UUID        NOT NULL,
+    source_live_published BOOLEAN     NOT NULL,
+    tenant_id             UUID        NOT NULL,
+    PRIMARY KEY (target_id, source_id, field, stage_id)
+);
+
+-- The rows of one source: what a write of it reads and rewrites, and what
+-- the source's delete cascades through.
+CREATE INDEX IF NOT EXISTS item_reference_source ON item_reference (source_id);
+
+-- Whether a published Live item uses a target: one probe.
+CREATE INDEX IF NOT EXISTS item_reference_published ON item_reference (target_id)
+    WHERE source_live_published;
