@@ -10,14 +10,42 @@ The cause and the fix are in [b575c-causes.md](b575c-causes.md).
 
 | Test | Before (full lib runs failed, of 20) | After (of 20) |
 | --- | --- | --- |
-| `routes::comment::tests::a_failed_thread_is_logged_at_error_once_with_the_template_and_message` | 2 | 0 |
-| `services::comment::tests::repeated_unreadable_comment_answers_warn_once` | 1 | 0 |
+| `routes::comment::tests::a_failed_thread_is_logged_at_error_once_with_the_template_and_message` | 2 | 0, and 0 at 7bcf08c4 |
+| `services::comment::tests::repeated_unreadable_comment_answers_warn_once` | 1 | 0, and 0 at 7bcf08c4 |
 | The named test alone | 0 of 20 | not rerun |
 
 ## The twenty runs on the fix
 
 | Run | named test | services warn_once sibling | lib result |
 | --- | --- | --- | --- |
+| 1 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 2 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 3 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 4 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 5 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 6 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 7 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 8 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 9 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 10 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 11 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 12 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 13 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 14 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 15 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 16 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 17 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 18 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 19 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+| 20 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
+
+## Twenty more runs at 7bcf08c4
+
+Commit 7bcf08c4 added a rebuild of the callsite interest at the start of
+every capture, which closes the one window left when the global subscriber is
+installed ([b575c-causes.md](b575c-causes.md)). The twenty runs were made
+again on it, the same way:
+
 | 1 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
 | 2 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
 | 3 | ok | ok | ok. 3006 passed; 0 failed; 1 ignored |
