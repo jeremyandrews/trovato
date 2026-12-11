@@ -50,9 +50,14 @@
   if (form) {
     form.addEventListener("submit", function (event) {
       event.preventDefault();
-      var body = { name: form.elements.name.value };
-      var days = form.elements.expires_in_days.value;
-      if (days !== "") { body.expires_in_days = parseInt(days, 10); }
+      var scope = form.querySelector("[name=scope]:checked");
+      var body = {
+        name: form.elements.name.value,
+        scopes: [scope ? scope.value : "content:read"],
+        tools: form.elements.tools.value.split(",").map(function (t) { return t.trim(); }).filter(Boolean),
+        apply: !!(form.elements.apply && form.elements.apply.checked),
+        expires_in_days: parseInt(form.elements.expires_in_days.value, 10)
+      };
       disablePage();
 
       Trovato.fetchJson("/api/v1/tokens", { method: "POST", json: body })

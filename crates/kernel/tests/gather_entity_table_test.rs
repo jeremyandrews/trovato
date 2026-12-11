@@ -57,6 +57,7 @@ async fn run_as(
         current_item_id: None,
         current_item_fields: None,
         language: None,
+        page_at: None,
     };
     app.state
         .gather()
@@ -85,7 +86,7 @@ async fn pending_comment(app: &TestApp, author: Uuid, body: &str) {
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({})),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: None,
@@ -193,7 +194,7 @@ fn a_declared_weaker_permission_is_refused_at_the_page_and_the_api() {
 
         for uri in [
             format!("/gather/{query_id}"),
-            format!("/api/query/{query_id}/execute"),
+            format!("/api/v1/query/{query_id}/execute"),
         ] {
             let (status, body) = get(app, &uri, &cookies).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");

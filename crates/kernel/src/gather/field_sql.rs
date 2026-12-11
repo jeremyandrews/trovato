@@ -57,6 +57,10 @@ pub enum FieldKind {
     Number,
     /// Several values, matched by containment.
     List,
+    /// One date and time, compared by its UTC instant: the `utc` member of a
+    /// `DateTime` value, an RFC 3339 text in UTC with a `Z`, which sorts in time
+    /// order as text.
+    Instant,
 }
 
 impl FieldKind {
@@ -69,6 +73,7 @@ impl FieldKind {
         let kind = match &def.field_type {
             FieldType::Integer | FieldType::Float => Self::Number,
             FieldType::CategoryReference(_) => Self::List,
+            FieldType::DateTime => Self::Instant,
             FieldType::Text { .. }
             | FieldType::Boolean
             | FieldType::Date
@@ -86,6 +91,7 @@ impl FieldKind {
             Self::Text => "text",
             Self::Number => "number",
             Self::List => "list",
+            Self::Instant => "instant",
         }
     }
 
@@ -95,6 +101,7 @@ impl FieldKind {
             "text" => Some(Self::Text),
             "number" => Some(Self::Number),
             "list" => Some(Self::List),
+            "instant" => Some(Self::Instant),
             _ => None,
         }
     }
@@ -117,6 +124,12 @@ pub fn text_sql(column: &str, key: &str) -> String {
     format!("COALESCE({column}->{key}->>'value', {column}->>{key})")
 }
 
+/// A `DateTime` value's UTC instant as text: its `utc` member, or the bare
+/// text of a value stored as one.
+pub fn instant_sql(column: &str, key: &str) -> String {
+    format!("COALESCE({column}->{key}->>'utc', {column}->>{key})")
+}
+
 /// The same payload as `jsonb`.
 pub fn json_sql(column: &str, key: &str) -> String {
     format!("COALESCE({column}->{key}->'value', {column}->{key})")
@@ -137,6 +150,7 @@ pub fn reader(table: &str, field: &str, kind: FieldKind) -> String {
     let key = format!("'{field}'");
     match kind {
         FieldKind::Text => text_sql(&column, &key),
+        FieldKind::Instant => instant_sql(&column, &key),
         FieldKind::Number => number_sql(&column, &key),
         FieldKind::List => json_sql(&column, &key),
     }
@@ -148,7 +162,7 @@ pub fn reader(table: &str, field: &str, kind: FieldKind) -> String {
 /// [`copy_value_sql`], so the reader is a plain extraction.
 fn copy_reader(column: &str, field: &str, kind: FieldKind) -> String {
     match kind {
-        FieldKind::Text => format!("({column}->>'{field}')"),
+        FieldKind::Text | FieldKind::Instant => format!("({column}->>'{field}')"),
         FieldKind::Number => format!("trovato_field_numeric({column}->'{field}')"),
         FieldKind::List => format!("({column}->'{field}')"),
     }
@@ -176,6 +190,7 @@ pub fn copy_value_sql(column: &str, field: &str, kind: FieldKind) -> String {
     let key = format!("'{field}'");
     match kind {
         FieldKind::Text => format!("to_jsonb({})", text_sql(column, &key)),
+        FieldKind::Instant => format!("to_jsonb({})", instant_sql(column, &key)),
         FieldKind::Number => format!("to_jsonb({})", number_sql(column, &key)),
         FieldKind::List => json_sql(column, &key),
     }
@@ -297,7 +312,9 @@ pub fn index_ddl(item_type: &str, field: &str, kind: FieldKind) -> Option<String
     // planner matches it to Gather's `item.filter_values` reader.
     let expr = indexed_expr(COPY_COLUMN, field, kind);
     let body = match kind {
-        FieldKind::Text | FieldKind::Number => format!("(({expr}), created)"),
+        FieldKind::Text | FieldKind::Number | FieldKind::Instant => {
+            format!("(({expr}), created)")
+        }
         FieldKind::List => format!("USING gin (({expr}))"),
     };
     Some(format!(

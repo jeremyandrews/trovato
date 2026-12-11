@@ -83,6 +83,7 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     // After ITEM_TYPE: a lens configuration is checked against its type's
     // fields when it is saved.
     entity_types::LENS,
+    entity_types::VOTE_KIND,
     entity_types::CATEGORY,
     entity_types::TAG,
     entity_types::SEARCH_FIELD_CONFIG,
@@ -361,6 +362,7 @@ fn serialize_entity(entity: &ConfigEntity, warnings: &mut Vec<String>) -> Option
         ConfigEntity::MenuLink(m) => serde_yml::to_string(m),
         ConfigEntity::TextFormat(f) => serde_yml::to_string(f),
         ConfigEntity::Lens(l) => serde_yml::to_string(l),
+        ConfigEntity::VoteKind(k) => serde_yml::to_string(k),
         // The bytes are written beside it by `export_config`; `data` is never
         // serialized.
         ConfigEntity::File(f) => serde_yml::to_string(f),
@@ -1214,7 +1216,30 @@ async fn validate_references(
         Err(_) => storage.field_kinds().unwrap_or(&none).clone(),
     };
     validate_item_type_fields(parsed, &kinds, failures);
+    validate_item_comment_modes(parsed, failures);
     validate_item_field_values(pool, parsed, &kinds, failures).await;
+}
+
+/// Refuse an imported item whose `comment_mode` is not one the item form
+/// offers, rather than store it as "inherit" and leave comments as the type
+/// has them.
+fn validate_item_comment_modes(
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::ITEM).into_iter().flatten() {
+        if let ConfigEntity::Item(item) = &pe.entity
+            && let Some(mode) = &item.comment_mode
+            && !["inherit", "open", "closed", "hidden"].contains(&mode.as_str())
+        {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!(
+                    "comment_mode '{mode}' is not one of inherit, open, closed or hidden"
+                ),
+            });
+        }
+    }
 }
 
 /// Refuse an imported item type whose field definitions the kernel cannot
@@ -1265,16 +1290,17 @@ fn validate_item_type_fields(
 /// Put every imported item's field values in their canonical shape
 /// ([`crate::content::field_value::canonicalize_field_values`]: a
 /// Telephone's `e164`, a Link without its empty members), as every other
-/// write path does, then run them through the field value check the item
-/// service runs on every write
-/// ([`crate::content::field_values::check_field_values`]): cardinality, and
-/// that a `CategoryReference` field holds tags of its category. Before the
-/// first write, so a refused value imports nothing, and what is written is
-/// what passed.
+/// write path does, then run them through the judgement every item write
+/// gets ([`crate::content::item_checks::check_values`]): constraints, shape,
+/// cardinality, and that a `CategoryReference` field holds tags of its
+/// category. Before the first write, so a refused value imports nothing, and
+/// what is written is what passed. An item the database already holds is
+/// judged as an update: a value it keeps as stored is not judged again.
 ///
 /// A type and a tag count when they are in the set or already in the
 /// database; the set wins, as it is what the import is about to write. One
-/// query for the types the set does not carry and one for the tags.
+/// query for the types the set does not carry, one for the tags and one for
+/// the stored items.
 async fn validate_item_field_values(
     pool: &PgPool,
     parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
@@ -1405,11 +1431,40 @@ async fn validate_item_field_values(
         }
     }
 
+    // An item the target already holds is an update: a value it keeps as
+    // stored is not judged again, as on every other write path.
+    let ids: Vec<Uuid> = items.iter().map(|(_, item)| item.id).collect();
+    let stored: HashMap<Uuid, serde_json::Value> =
+        match sqlx::query_as::<_, (Uuid, serde_json::Value)>(
+            "SELECT id, fields FROM item WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: items[0].0.filename.clone(),
+                    error: format!("failed to read the stored items the set updates: {e:#}"),
+                });
+                return;
+            }
+        };
+
     for (pe, item) in items {
         let Some(defs) = definitions.get(&item.item_type) else {
             continue;
         };
-        let errors = field_values::check_field_values(&item.fields, defs, None, &categories, kinds);
+        // The one judgement every item write runs: constraints, then shape,
+        // cardinality and categories.
+        let errors = crate::content::item_checks::check_values(
+            &item.fields,
+            defs,
+            stored.get(&item.id),
+            &categories,
+            kinds,
+        );
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),
@@ -1769,6 +1824,15 @@ async fn known_permissions(pool: &PgPool) -> std::result::Result<HashSet<String>
         .await
         .map_err(|e| format!("failed to read the text formats: {e:#}"))?;
     known.extend(formats.iter().filter_map(|f| f.permission()));
+    // `vote <kind>` and `view <kind> results` for every stored vote kind.
+    let kinds = crate::votes::kinds::list(pool)
+        .await
+        .map_err(|e| format!("failed to read the vote kinds: {e:#}"))?;
+    known.extend(
+        kinds
+            .iter()
+            .flat_map(|k| [k.vote_permission(), k.results_permission()]),
+    );
     Ok(known)
 }
 
@@ -1882,6 +1946,16 @@ async fn validate_role_permissions(
             return;
         }
     };
+
+    // And for every vote kind.
+    if let Some(kinds) = parsed.get(entity_types::VOTE_KIND) {
+        for pe in kinds {
+            if let ConfigEntity::VoteKind(kind) = &pe.entity {
+                known.insert(kind.vote_permission());
+                known.insert(kind.results_permission());
+            }
+        }
+    }
 
     // And for every text format the same set creates.
     if let Some(formats) = parsed.get(entity_types::TEXT_FORMAT) {
@@ -2490,6 +2564,11 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             }
             Ok(ParsedFile::plain(ConfigEntity::Lens(lens)))
         }
+        entity_types::VOTE_KIND => {
+            let kind: crate::votes::VoteKind =
+                serde_yml::from_str(content).context("invalid vote_kind YAML")?;
+            Ok(ParsedFile::plain(ConfigEntity::VoteKind(kind)))
+        }
         entity_types::MENU_LINK => {
             let link: MenuLink = serde_yml::from_str(content).context("invalid menu_link YAML")?;
             Ok(ParsedFile::plain(ConfigEntity::MenuLink(link)))
@@ -2982,6 +3061,7 @@ mod tests {
             entity_types::MENU_LINK,
             entity_types::TEXT_FORMAT,
             entity_types::LENS,
+            entity_types::VOTE_KIND,
         ]
         .into_iter()
         .collect();

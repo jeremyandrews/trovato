@@ -102,6 +102,12 @@ pub struct UserContext {
     /// signed in (`user_name`) without loading the user a second time; never
     /// consulted for an access decision.
     name: Option<String>,
+
+    /// The scope ceiling of an administrator acting through a credential that
+    /// does not carry `full` (B419c): `Some(scope)` means the user is an
+    /// administrator by the column but may do only what `scope` grants. Set only
+    /// by [`crate::auth_scope::effective_rights`]; `is_admin` is then `false`.
+    admin_ceiling: Option<crate::auth_scope::Scope>,
 }
 
 impl UserContext {
@@ -115,6 +121,7 @@ impl UserContext {
             is_admin: false,
             roles: vec![crate::models::role::well_known::ANONYMOUS_ROLE_NAME.to_string()],
             name: None,
+            admin_ceiling: None,
         }
     }
 
@@ -132,6 +139,7 @@ impl UserContext {
             is_admin: false,
             roles: Vec::new(),
             name: None,
+            admin_ceiling: None,
         }
     }
 
@@ -151,6 +159,7 @@ impl UserContext {
             is_admin: true,
             roles: Vec::new(),
             name: None,
+            admin_ceiling: None,
         }
     }
 
@@ -171,6 +180,7 @@ impl UserContext {
             is_admin: false,
             roles: Vec::new(),
             name: None,
+            admin_ceiling: None,
         }
     }
 
@@ -197,6 +207,18 @@ impl UserContext {
         self
     }
 
+    /// This administrator, limited to what `ceiling` grants: the administrator
+    /// flag is dropped, so no bypass built on it opens, and [`can`](Self::can)
+    /// answers only for the scope (`None`: for nothing). A context that is not
+    /// an administrator is returned unchanged.
+    pub(crate) fn limited_to(mut self, ceiling: Option<crate::auth_scope::Scope>) -> Self {
+        if self.is_admin {
+            self.is_admin = false;
+            self.admin_ceiling = ceiling;
+        }
+        self
+    }
+
     /// The signed-in user's account name. See [`with_name`](Self::with_name).
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
@@ -220,7 +242,11 @@ impl UserContext {
     /// cannot forget it or spell it differently, which is how the two notions
     /// of administrator drifted apart (BL-33).
     pub fn can(&self, permission: &str) -> bool {
-        self.is_admin || self.has_permission(permission)
+        self.is_admin
+            || self.has_permission(permission)
+            || self
+                .admin_ceiling
+                .is_some_and(|ceiling| crate::auth_scope::scope_grants(ceiling, permission))
     }
 
     /// Whether this user carries the `users.is_admin` column.
@@ -271,6 +297,11 @@ pub struct RequestServices {
     /// production dispatch paths attach the one built from `Config` via
     /// [`RequestServices::with_http_allow`].
     pub(crate) http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
+    /// The operator allowlist (`PLUGIN_MAIL_ADDRESS_ALLOW`) naming the plugins
+    /// that may call `mail.send-to-address`. Defaults to empty (no plugin may);
+    /// production dispatch paths attach the one built from `Config` via
+    /// [`RequestServices::with_mail_address_allow`].
+    pub(crate) mail_address_allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
     /// Plugin runtime handle, enabling plugin-to-plugin invocation (FR-4a) from
     /// host functions. `None` in serviceless/test contexts; populated via
     /// [`RequestServices::with_plugin_runtime`] on production dispatch paths. When
@@ -321,6 +352,11 @@ pub struct RequestServices {
     /// gather service holds the item service, which holds a `RequestServices`.
     pub(crate) gather_service: Arc<std::sync::OnceLock<std::sync::Weak<GatherService>>>,
 
+    /// The search service, for the `search-items` host call (B257): weak and
+    /// late-bound like [`Self::item_service`].
+    pub(crate) search_service:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::search::SearchService>>>,
+
     /// The group service, for the `group-api` host interface (B298c). `Weak` and
     /// late-bound for the reason [`Self::item_service`] is.
     pub(crate) group_service: Arc<std::sync::OnceLock<std::sync::Weak<crate::group::GroupService>>>,
@@ -329,6 +365,11 @@ pub struct RequestServices {
     /// late-bound for the reason [`Self::item_service`] is.
     pub(crate) geo_service:
         Arc<std::sync::OnceLock<std::sync::Weak<crate::services::geo::GeoService>>>,
+
+    /// The document conversion service, for the `doc-convert` host interface
+    /// (B297c). `Weak` and late-bound for the reason [`Self::item_service`] is.
+    pub(crate) doc_convert_service:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::services::doc_convert::DocConvertService>>>,
 
     /// The site's rate limiter, for the per-plugin `mail` bucket.
     ///
@@ -366,14 +407,17 @@ impl RequestServices {
             ai_budgets,
             http,
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            search_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
+            doc_convert_service: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -393,14 +437,17 @@ impl RequestServices {
             ai_budgets,
             http,
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            search_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
+            doc_convert_service: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -464,6 +511,16 @@ impl RequestServices {
         let _ = self.gather_service.set(Arc::downgrade(gather));
     }
 
+    /// Late-bind the search service the `search-items` host call runs with.
+    pub fn set_search_service(&self, search: &Arc<crate::search::SearchService>) {
+        let _ = self.search_service.set(Arc::downgrade(search));
+    }
+
+    /// The search service, `None` in a context that never wired one.
+    pub fn search_service(&self) -> Option<Arc<crate::search::SearchService>> {
+        self.search_service.get().and_then(std::sync::Weak::upgrade)
+    }
+
     /// Late-bind the group service the `group-api` host interface runs with.
     pub fn set_group_service(&self, groups: &Arc<crate::group::GroupService>) {
         let _ = self.group_service.set(Arc::downgrade(groups));
@@ -472,6 +529,23 @@ impl RequestServices {
     /// Late-bind the geocoding service the `geo` host interface runs with.
     pub fn set_geo_service(&self, geo: &Arc<crate::services::geo::GeoService>) {
         let _ = self.geo_service.set(Arc::downgrade(geo));
+    }
+
+    /// Late-bind the conversion service the `doc-convert` host interface runs with.
+    pub fn set_doc_convert_service(
+        &self,
+        service: &Arc<crate::services::doc_convert::DocConvertService>,
+    ) {
+        let _ = self.doc_convert_service.set(Arc::downgrade(service));
+    }
+
+    /// The conversion service, if one was bound and is still alive.
+    pub fn doc_convert_service(
+        &self,
+    ) -> Option<Arc<crate::services::doc_convert::DocConvertService>> {
+        self.doc_convert_service
+            .get()
+            .and_then(std::sync::Weak::upgrade)
     }
 
     /// The geocoding service, if one was bound and is still alive.
@@ -519,6 +593,18 @@ impl RequestServices {
         self
     }
 
+    /// Attach the site's `PLUGIN_MAIL_ADDRESS_ALLOW` list. Builder-style,
+    /// applied everywhere [`Self::with_http_allow`] is. Without it no plugin
+    /// may call `mail.send-to-address`.
+    #[must_use]
+    pub(crate) fn with_mail_address_allow(
+        mut self,
+        allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
+    ) -> Self {
+        self.mail_address_allow = allow;
+        self
+    }
+
     /// Attach the registry of operator-held signing keys, enabling
     /// `crypto-api`'s `sign-jwt-es256` (B273).
     ///
@@ -553,6 +639,7 @@ impl std::fmt::Debug for RequestServices {
             )
             .field("http", &"reqwest::Client")
             .field("http_allow", &"PluginHttpAllowRuntime")
+            .field("mail_address_allow", &self.mail_address_allow)
             .field(
                 "plugin_runtime",
                 &self.plugin_runtime.as_ref().map(|_| "PluginRuntime"),
@@ -602,6 +689,10 @@ pub struct RequestState {
     /// plugin *can* write through the request-context host function is a separate
     /// field — the depth deliberately does not live there.)
     pub(crate) invocation_depth: u32,
+    /// The plugin whose `invoke` is dispatching this state, for the one call it
+    /// starts. `PluginState::with_db_policy` takes it out, so a tap or invoke the
+    /// callee starts in turn sees its own caller, never this one.
+    pub(crate) invoked_by: Option<String>,
     /// Where to publish the id of the plugin call this state is dispatched into.
     ///
     /// The queue drain sets this before dispatching a job so that, if it later
@@ -629,6 +720,7 @@ impl RequestState {
             context: HashMap::new(),
             services: Some(services),
             invocation_depth: 0,
+            invoked_by: None,
             invocation_sink: None,
             read_stages: vec![LIVE_STAGE_ID],
             language: None,
@@ -675,6 +767,7 @@ impl RequestState {
             context: HashMap::new(),
             services: None,
             invocation_depth: 0,
+            invoked_by: None,
             invocation_sink: None,
             read_stages: vec![LIVE_STAGE_ID],
             language: None,

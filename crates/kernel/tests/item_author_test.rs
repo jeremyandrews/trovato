@@ -5,7 +5,7 @@
 //! in the template context, but never a name — so a theme had to hardcode
 //! "by Jeremy" or print nothing at all. The item page now resolves the
 //! author through `UserService::author_views`, the same cached lookup
-//! `/api/item`'s `include=author` already uses, and puts `author.name` (and
+//! `/api/v1/item`'s `include=author` already uses, and puts `author.name` (and
 //! `author.url`, only when the viewer may see that profile) in the context.
 //! The shipped item template reads it as `{% if author %}by {{ author.name }}{% endif %}`.
 //!
@@ -231,7 +231,7 @@ fn the_item_page_never_prints_the_authors_email() {
     });
 }
 
-/// `/api/item`'s `include=author` resolves through the same cached lookup as
+/// `/api/v1/item`'s `include=author` resolves through the same cached lookup as
 /// the item page, and still answers with the author's id and display name.
 #[test]
 fn the_item_api_includes_the_author() {
@@ -245,13 +245,13 @@ fn the_item_api_includes_the_author() {
             .expect("author name");
         let id = item_by(app, author_id, "B166 api author").await;
 
-        let (status, body) = get(app, "", &format!("/api/item/{id}?include=author")).await;
+        let (status, body) = get(app, "", &format!("/api/v1/item/{id}?include=author")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: serde_json::Value = serde_json::from_str(&body).expect("json");
         assert_eq!(json["author"]["id"], author_id.to_string(), "{body}");
         assert_eq!(json["author"]["name"], name, "{body}");
 
-        let (_, body) = get(app, "", &format!("/api/item/{id}")).await;
+        let (_, body) = get(app, "", &format!("/api/v1/item/{id}")).await;
         let json: serde_json::Value = serde_json::from_str(&body).expect("json");
         assert!(json.get("author").is_none_or(|a| a.is_null()), "{body}");
     });

@@ -33,7 +33,7 @@ async fn make_item(app: &common::TestApp, title: &str, status: i16) -> Uuid {
                 status: Some(status),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({ "field_city": { "value": "Barga" } })),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02", "field_city": { "value": "Barga" } })),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("3.3 rest test".to_string()),
@@ -57,7 +57,7 @@ fn rest_get_item_hides_unpublished_from_anonymous() {
         // Anonymous: unpublished item is 404 (item-level access via the seam).
         let resp = app
             .request(
-                Request::get(format!("/api/item/{draft}"))
+                Request::get(format!("/api/v1/item/{draft}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -71,7 +71,7 @@ fn rest_get_item_hides_unpublished_from_anonymous() {
         // Anonymous: published item on the live stage is visible.
         let resp = app
             .request(
-                Request::get(format!("/api/item/{published}"))
+                Request::get(format!("/api/v1/item/{published}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -109,8 +109,8 @@ fn ssr_view_item_hides_unpublished_from_anonymous() {
 }
 
 /// A1 / AC-R1 CLOSED-BY proof for the REST **list** endpoints. The audit's A1
-/// covers `get_item_api`, `list_items_api` (`/api/items`) and `list_items_by_type`
-/// (`/api/items/{type}`); the single-item case is proven above. Story 3.3 routed
+/// covers `get_item_api`, `list_items_api` (`/api/v1/items`) and `list_items_by_type`
+/// (`/api/v1/items/{type}`); the single-item case is proven above. Story 3.3 routed
 /// all three through the shared `filter_page_for_view` seam, so an anonymous list
 /// must exclude an unpublished item while including a published one.
 #[test]
@@ -122,7 +122,7 @@ fn rest_list_endpoints_hide_unpublished_from_anonymous() {
         let _draft = make_item(app, "REST List Draft Unique", 0).await;
         let published = make_item(app, "REST List Public Unique", 1).await;
 
-        for path in ["/api/items?type=conference", "/api/items/conference"] {
+        for path in ["/api/v1/items?type=conference", "/api/v1/items/conference"] {
             let resp = app
                 .request(Request::get(path).body(Body::empty()).unwrap())
                 .await;
@@ -155,7 +155,7 @@ fn rest_comments_hidden_for_inaccessible_parent() {
         // leak), rather than an empty list.
         let resp = app
             .request(
-                Request::get(format!("/api/item/{draft}/comments"))
+                Request::get(format!("/api/v1/item/{draft}/comments"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -335,7 +335,7 @@ async fn post_comment_to(
 
     let response = app
         .request_with_cookies(
-            Request::post(format!("/api/item/{item_id}/comments"))
+            Request::post(format!("/api/v1/item/{item_id}/comments"))
                 .header("content-type", "application/json")
                 .header("X-CSRF-Token", &token)
                 .header("x-forwarded-for", common::test_ip_for("cmtseam"))
@@ -389,7 +389,7 @@ async fn edit_as(app: &common::TestApp, user: &UserContext, id: Uuid, title: &st
                 status: None,
                 promote: None,
                 sticky: None,
-                fields: Some(serde_json::json!({ "field_city": { "value": city } })),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02", "field_city": { "value": city } })),
                 log: Some(format!("moved to {city}")),
                 stage_id: None,
             },

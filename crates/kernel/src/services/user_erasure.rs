@@ -107,6 +107,11 @@ pub const REGISTRY: &[Entry] = &[
         reason: "The account owns this row through its foreign key.",
     },
     Entry {
+        column: "vote.user_id",
+        action: Action::DeleteRows,
+        reason: "Remove the account's votes and recount every target they voted on.",
+    },
+    Entry {
         column: "external_identity.user_id",
         action: Action::Cascade,
         reason: "Delete the account’s provider links and any encrypted refresh tokens.",
@@ -530,6 +535,7 @@ pub(crate) async fn erase(
     .execute(&mut **tx)
     .await?;
     for statement in [
+        "SELECT vote_purge_user_votes($1)",
         "UPDATE config_revision SET author_id=NULL WHERE author_id=$1",
         "UPDATE stage_deletion SET deleted_by=NULL WHERE deleted_by=$1",
         "UPDATE stage_publish SET user_id=NULL WHERE user_id=$1",

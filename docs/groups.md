@@ -213,7 +213,7 @@ counted and never quoted in a snippet:
 | The Pagefind export and the native search index | Built as the anonymous visitor: published Live items their predicate admits |
 | `GET /api/v1/items`, `GET /api/v1/items/{type}`, the MCP `list_items` tool | Published items (every status for a site administrator) the predicate admits; `total` is the query's count |
 | `GET /api/v1/items/autocomplete` | Published items of the type the predicate admits |
-| `/sitemap.xml` | Published Live items an anonymous outsider may view: private group content, and content a group shows only to members, is not listed |
+| `/sitemap.xml` and its item chunks | Published Live items an anonymous outsider may view: private group content, and content a group shows only to members, is not listed ([the sitemap](sitemap.md)) |
 
 There is no plugin search host call: `search-index-enqueue` only queues
 items for the static index, which the export above builds. The plugin item
@@ -503,3 +503,10 @@ join, count, list or reason about another blog's group or grouped item.
   with.
 - A deleted user's cached grants are not retired; nobody can sign in as
   them, and the entries expire within the hour.
+
+## Import and export
+
+`trovato import` takes group types, memberships, open invitations and content
+relationships, and `trovato export groups` writes them (`docs/design/import.md`,
+"Groups"; `docs/migrating-a-site.md` for a worked example and the mapping from
+Drupal Group and Organic Groups).

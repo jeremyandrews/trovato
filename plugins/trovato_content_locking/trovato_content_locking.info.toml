@@ -15,6 +15,7 @@ weight = 0
 [migrations]
 files = [
     "migrations/001_create_editing_lock.sql",
+    "migrations/002_tenant_id.sql",
 ]
 
 # Declared plugin capabilities (WASM-1, deny-unless-declared). The kernel

@@ -64,6 +64,14 @@
 //!   - `-14`: no rows, or rows that disagree on their columns
 //!   - `≥ 0`: rows inserted, all of them in one statement
 //!
+//! - **`batch(ops_ptr, ops_len, out_ptr, out_max_len) → i32`** (B491)
+//!   - `-82`: more than 50 ops, or an answer too large for the buffer ([`ERR_DB_BATCH_TOO_LARGE`]), nothing written
+//!   - `-14`: no ops, or an op that is malformed, unknown, or has neither `set` nor `add`
+//!   - `-16`: an op names a table outside the allowlist; `-15`: a bad identifier
+//!   - `-87`: a guarded op matched no row ([`ERR_DB_GUARD_UNMATCHED`]), rolled back
+//!   - `-88`: a unique or exclusion constraint refused a write ([`ERR_DB_CONSTRAINT`]), rolled back
+//!   - `≥ 0`: bytes written (a JSON array, one entry per op), all ops committed together
+//!
 //! - **`execute-raw(sql_ptr, sql_len, params_ptr, params_len) → i64`**
 //!   - `-1`: memory missing, `-2`: SQL read failed, `-3`: params read failed
 //!   - `≥ 0`: rows affected
@@ -375,6 +383,19 @@ pub const ERR_RAW_SQL_NOT_DECLARED: i32 = -17;
 /// Added by B80 in 0.105.0.
 pub const ERR_DB_BATCH_TOO_LARGE: i32 = -82;
 
+/// A guarded `update` or `delete` of `batch` matched no row. The whole batch is
+/// rolled back: nothing it held was written.
+///
+/// Added by B491 in 0.107.0.
+pub const ERR_DB_GUARD_UNMATCHED: i32 = -87;
+
+/// A unique or exclusion constraint refused a write of `batch`, which is rolled
+/// back whole. It tells "this fact was already recorded" from a broken database
+/// ([`ERR_SQL_FAILED`]).
+///
+/// Added by B491 in 0.107.0.
+pub const ERR_DB_CONSTRAINT: i32 = -88;
+
 // =============================================================================
 // AI API errors (`trovato:kernel/ai-api`)
 // =============================================================================
@@ -492,6 +513,14 @@ pub const ERR_ITEM_SERVICE_UNAVAILABLE: i32 = -64;
 ///
 /// Added by B72 in 0.105.0.
 pub const ERR_ITEM_INVALID_FIELDS: i32 = -65;
+
+/// `search-items` was given more than 10,000 ids to restrict the search to.
+/// Nothing was searched: the list is refused, never truncated, because a
+/// silently shortened restriction would answer for a smaller set than the
+/// plugin named.
+///
+/// Added by B257.
+pub const ERR_ITEM_SEARCH_IDS_TOO_MANY: i32 = -67;
 
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)
@@ -650,6 +679,50 @@ pub const ERR_GROUP_CONFLICT: i32 = -113;
 pub const ERR_GROUP_LIMIT: i32 = -114;
 
 // =============================================================================
+// Document conversion errors (`trovato:kernel/doc-convert`)
+// =============================================================================
+
+/// The file does not exist, its id is not a uuid, or its bytes are gone from
+/// storage (`not-found`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_NOT_FOUND: i32 = -120;
+
+/// The file or its page count is over the site's conversion limits, or the
+/// result does not fit the output buffer (`too-large`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_TOO_LARGE: i32 = -121;
+
+/// A PDF with no text layer: it needs OCR, which is not a failure of the
+/// file (`needs-ocr`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_NEEDS_OCR: i32 = -122;
+
+/// The file is not a valid document of its kind, or the converter failed on
+/// it (`malformed`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_MALFORMED: i32 = -123;
+
+/// A file type the converter does not handle (`unsupported`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_UNSUPPORTED: i32 = -124;
+
+/// The conversion ran past the time limit and was abandoned (`timed-out`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_TIMED_OUT: i32 = -125;
+
+/// The acting user may not view the file, or the call came from cron or the
+/// queue worker and the plugin does not declare `item_background` (`denied`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_DENIED: i32 = -126;
+
+// =============================================================================
 // HTTP API errors (`trovato:kernel/http`)
 // =============================================================================
 
@@ -762,6 +835,17 @@ pub const ERR_MAIL_RECIPIENT_UNAVAILABLE: i32 = -57;
 /// The user opted out of this plugin's mail with the unsubscribe link. Nothing
 /// was sent; do not retry. Added by B73.
 pub const ERR_MAIL_OPTED_OUT: i32 = -58;
+
+/// The plugin called `send-to-address` without both grants: the
+/// `mail_addresses = true` capability in its manifest and a place in the
+/// operator's `PLUGIN_MAIL_ADDRESS_ALLOW`. One code for both, so a plugin
+/// cannot probe the operator setting. Nothing was sent. Added by B483.
+pub const ERR_MAIL_ADDRESS_DENIED: i32 = -59;
+
+/// `send-to-address` was given something other than exactly one plain
+/// mailbox: a display name, a list, a control character, too long, or not an
+/// address at all. Nothing was sent. Added by B483.
+pub const ERR_MAIL_ADDRESS_INVALID: i32 = -66;
 
 // =============================================================================
 // User directory errors (`trovato:kernel/user-api` `load-users`,

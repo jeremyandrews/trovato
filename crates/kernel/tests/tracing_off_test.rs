@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! With tracing off, a Gander span costs no allocation (BG14).
+//! With tracing off, a telemetry span costs no allocation (BG14).
 //!
 //! The server's own subscriber (`telemetry::subscriber`, as `main` builds it:
 //! the `fmt` layer under the default `RUST_LOG`, the query listener and the
@@ -54,7 +54,7 @@ fn allocations() -> u64 {
     ALLOCATIONS.with(Cell::get)
 }
 
-/// The Gander spans and events reachable from outside the crate, once each:
+/// The telemetry spans and events reachable from outside the crate, once each:
 /// the outgoing call span, the render span, and the in-process cache lookup
 /// event and Redis set counter, which run on every cache lookup. The other
 /// spans (`cache`, `plugin.tap`, `plugin.host_call`, `gather.execute`,
@@ -96,12 +96,12 @@ fn tracing_off_allocates_nothing_for_a_span_and_tracing_on_does() {
             disabled &= make_spans(&metrics);
         }
         let spent = allocations() - before;
-        assert!(disabled, "a Gander span was enabled with tracing off");
+        assert!(disabled, "a telemetry span was enabled with tracing off");
         spent
     });
     assert_eq!(
         off_count, 0,
-        "10,000 rounds of Gander spans allocated {off_count} times with tracing off"
+        "10,000 rounds of telemetry spans allocated {off_count} times with tracing off"
     );
 
     // Tracing on: the same subscriber, exporting. The same calls now make
@@ -120,7 +120,7 @@ fn tracing_off_allocates_nothing_for_a_span_and_tracing_on_does() {
         }
         assert!(
             !disabled,
-            "Gander spans stayed disabled with a layer that wants them"
+            "telemetry spans stayed disabled with a layer that wants them"
         );
         allocations() - before
     });

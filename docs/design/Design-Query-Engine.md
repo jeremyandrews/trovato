@@ -93,8 +93,11 @@ fixed order:
 6. **Stage, blog and type.** Restrict `stage_id` to the stages being read,
    `tenant_id` to the request's blog, and `type` to `item_type`.
 7. **Grouping.** Apply `group_by`, `having` and `distinct`.
-8. **Sorts and window.** Order, then `LIMIT` and `OFFSET`. Where related
-   tables are in play a sort ends with the base `id`, so that paging is stable.
+8. **Sorts and window.** Order, then `LIMIT` and `OFFSET`. An item gather's
+   sort, and any gather's sort on related tables, ends with the base `id` in
+   the direction of the last sort (ascending when there is none), so that
+   tied rows keep one order on every page. A grouped or distinct gather keeps
+   its own order, since the base `id` is not in scope for it.
    With no explicit sort, a semantic search orders by similarity.
 
 `build_count` builds the matching `COUNT(*)`, and `build_window` builds any
@@ -134,9 +137,83 @@ the candidates' access columns in rank order, in one query up to a scan cap
 (`GATHER_ACCESS_MAX_SCAN`, 1000 by default), decides each, and counts the
 visible ones. The `total` and the pager are that count, and page N starts at
 the raw position of the visible row that opens it, so pages neither repeat
-nor skip a row. Past the cap the count is of what was scanned: it can
-under-report, and it never counts a row the viewer cannot see. Field
-visibility is applied to the projected fields afterwards.
+nor skip a row. Past the cap the count is of what was scanned: it is a lower
+bound, and it never counts a row the viewer cannot see. Field visibility is
+applied to the projected fields afterwards.
+
+### Paging guarantee
+
+For every viewer, data set, sort and page size, page N of an access checked
+gather holds exactly the rows that page N of "drop every row `check_access`
+denies, then paginate" holds, in the same order, and `total` is that
+visible count; or the page says it could not, by one of two labels.
+
+The bounds are `GATHER_ACCESS_MAX_SCAN` (1000), the most candidates one
+request counts, and `GATHER_ACCESS_FETCH_FACTOR` and
+`GATHER_ACCESS_MAX_ROUNDS`, which size the windows that read the page's
+rows. No request counts more than `max_scan` candidates, and none reads
+more than `max_scan` whole rows.
+
+Placing page N needs the count of visible rows before it, which one request
+can only take over its first `max_scan` candidates. A page whose start lies
+within that is linked by number alone (`?page=N`). Past it, the pager link
+carries a `page_at` anchor, a fact the page that drew the link learned: "the
+viewer sees V rows up to and including row G, and the next K candidates are
+hidden", where G is a row the viewer can see and K is a whole number of
+scans. The next request looks up where G now stands among the candidates
+(the position is never taken from the link), asks `check_access` about G
+again, and counts on from there, so a reader who follows Next or Previous
+goes past the first `max_scan` candidates and through the whole listing, a
+bounded scan at a time. The anchor is bound to the query and the viewer by a
+digest. One made for another query or viewer, or whose row G is gone or
+hidden, is ignored and the page is counted from the first candidate. An
+anchor never changes what `check_access` answers; it only chooses where
+counting starts, and it tells the viewer nothing a capped page would not.
+The digest is not a signature: a viewer who edits the count in their own
+link can misplace only their own page.
+
+Each request decides at most `max_scan` candidates: the windows that read
+the page's whole rows never reach past the candidates its counting scan
+covered. The scan and the windows read one snapshot (the transaction is
+`REPEATABLE READ`), so a row committed while a page is being read cannot
+shift the positions the windows read from those the scan counted.
+
+What a viewer sees at the bounds:
+
+- `total_is_lower_bound`: the count stopped at the scan cap before the
+  candidates ran out. The pager offers the next page, lists no page it has
+  not counted, and says "at least", as does the wrapper's summary line.
+- `access_capped`: the page is short because a bound stopped the read, not
+  because the rows ran out. Its rows are still rows of the right page, in
+  order, never rows of another page. Its Next link asks for the same page
+  again, counted on from where the scan stopped, so the rest of the page
+  follows. A page asked for by number alone, far past the cap, comes back
+  empty and capped rather than guessed, with the same link.
+
+The JSON API's page carries the same facts beside `data` and `total`:
+`total_is_lower_bound`, `access_capped`, and `next` (`page`, and the
+`page_at` to send with it) whenever `page + 1` alone is not the way on.
+
+What the guarantee does not cover:
+
+- It holds for a listing that does not change while it is read. An item
+  added, removed, re-sorted or made visible or hidden between two requests
+  shifts later pages, as it does for any page numbered listing; an anchor
+  whose row G moved is still honoured from G's new place.
+- The tie on the item id makes the order total for an item gather that
+  yields one row per item. A gather whose relationship joins yield several
+  rows for one item still orders those rows only as the database chooses.
+- A grouped (aggregated) gather gets no tie breaker: its rows are groups,
+  not items, and ordering them by an item id is not defined.
+
+The model is `crates/kernel/src/gather/paging.rs`: `PagePlanner` makes every
+paging decision and `GatherService::fetch_access_filtered` only runs the SQL
+it asks for. `filter_then_paginate` there is the reference, and the property
+test `a_page_is_filter_then_paginate` compares them over random candidate
+lists (up to 5,000 rows, any visibility, clustered or not, page sizes 1 to
+100, every page, every link a page offers, and a reader following Next to the
+end). `crates/kernel/tests/gather_paging_ties_test.rs` walks a real gather
+whose rows all tie on the sort.
 
 A gather over a record type or one of the admin entity tables has no item
 access. A record type with a published column is restricted to published rows
@@ -335,7 +412,8 @@ relationships, 8 `exists` relationships, nesting depth 3.
 A filter or a sort can read a `join` alias with `table_alias`, the same name
 and meaning as on a select field. An `exists` alias is only a predicate and is
 refused there. A sort on related tables ends with a tie breaker on the base
-table's `id`, in the direction of the last sort, so paging is stable.
+table's `id`, in the direction of the last sort, so paging is stable (as an
+item gather's sort always does).
 
 The anonymous viewer is the nil uuid: `current_user` resolves to it and keeps
 constraining, so a feed scoped to the viewer is empty for them, never all rows.
@@ -371,6 +449,12 @@ SELECT "item".* FROM "item" WHERE "item"."status" = '1'
                AND "f"."follower_id" = '<viewer uuid>')
 ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
+
+*In the builder.* Add a relationship, name it `f`, choose "Only when a matching
+row exists", pick the follow table from the table select and fill the two
+fields. Under the row, "Add condition" with the field `follower_id`, "Equals" and
+the value source "Current user". Add a sort on `created`, descending, with
+"Table" left on the base table. No filter names `f`, so it applies on its own.
 
 **Followed author or bookmarked item, excluding one author.** Three `exists`
 relationships (`f` follows, `bm` bookmarks, `nb` matches the author to
@@ -413,6 +497,13 @@ WHERE (NOT EXISTS(SELECT 1 FROM "test_follow" AS "nb"
 ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
 
+
+*In the builder.* The relationships, their conditions and the `not_exists`
+filter on `nb` can all be built: with an `exists` relationship present, a
+filter's operator menu gains a "Related rows" group, and choosing one turns the
+field into a select of those relationships. The OR group is a filter group,
+which the builder cannot show, so this gather is built in its config file.
+
 **Items in a group the current user belongs to**, chained with `local_table`:
 
 ```json
@@ -439,6 +530,12 @@ SELECT "item".* FROM "item" WHERE EXISTS(SELECT 1 FROM "test_group_content" AS "
 ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
 
+
+*In the builder.* Add `gc`, then `gm`; on `gm` set "Joins from" to `gc`, which
+the select offers because `gc` is an "Only when a matching row exists"
+relationship that does not nest too deep. Then add the `user_id` condition under
+`gm`.
+
 **Sort by a related count**, through a `join` and `table_alias`:
 
 ```json
@@ -457,6 +554,11 @@ ORDER BY "cnt"."n" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 
 The count query is `SELECT COUNT(*) FROM "item" INNER JOIN ...` with the same
 join, which is one row per item because `test_count` is unique on `item_id`.
+
+*In the builder.* Add a relationship, leave its kind on "Join", pick the count
+table and fill the fields. On the sort row, set "Table" to `cnt`. The select
+offers the base table and the joins, never an "Only when a matching row exists"
+relationship; the sort then saves with `table_alias`.
 
 **A page of the follow feed is read through its keys.** With `EXISTS` and
 `ORDER BY created DESC LIMIT 20`, PostgreSQL walks the created index backwards

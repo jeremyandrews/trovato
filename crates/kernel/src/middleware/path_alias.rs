@@ -543,6 +543,19 @@ async fn answer(
             let Ok(new_uri) = rewrite_uri(request.uri(), &alias.source) else {
                 return Err(request);
             };
+            // An alias may name any system path: a token that may not manage
+            // the account may not reach it through an alias either.
+            if let Some(auth) = request
+                .extensions()
+                .get::<crate::middleware::api_token::ApiTokenAuth>()
+                && let Some(refusal) = crate::middleware::api_token::account_refusal(
+                    request.method(),
+                    new_uri.path(),
+                    &auth.grant,
+                )
+            {
+                return Ok(refusal);
+            }
             *request.uri_mut() = new_uri;
             // Forward to the inner router with the rewritten URI
             Ok(router

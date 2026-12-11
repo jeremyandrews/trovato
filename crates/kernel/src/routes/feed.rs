@@ -857,42 +857,6 @@ fn feed_title(query: &GatherQuery) -> String {
         .unwrap_or_else(|| query.label.clone())
 }
 
-/// Log one warning when `SITE_URL` cannot be the address of a public site.
-///
-/// Every absolute URL a feed (and the sitemap) emits is built from `SITE_URL`;
-/// the request's `Host` header is deliberately not consulted, since it is
-/// whatever the client sent. Unset, `SITE_URL` defaults to
-/// `http://localhost:$PORT`, so every link in every feed points at the reader's
-/// own machine. Returns whether it warned.
-pub fn warn_if_site_url_unusable(site_url: &str) -> bool {
-    if !is_loopback_site_url(site_url) {
-        return false;
-    }
-    tracing::warn!(
-        site_url = %site_url,
-        "SITE_URL is unset or names a loopback host: feed links, feed ids and \
-         the sitemap will point at it. Set SITE_URL to the site's public address."
-    );
-    true
-}
-
-/// Whether `site_url` is missing a usable public host: unparsable, hostless,
-/// `localhost`, or a loopback or unspecified IP address.
-fn is_loopback_site_url(site_url: &str) -> bool {
-    let Ok(url) = url::Url::parse(site_url.trim()) else {
-        return true;
-    };
-    match url.host() {
-        None => true,
-        Some(url::Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            domain == "localhost" || domain.ends_with(".localhost")
-        }
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
-    }
-}
-
 /// Execute the query as this viewer and render the result as RSS or Atom.
 ///
 /// `segments` are the request's path arguments, empty for a feed that takes
@@ -2073,24 +2037,6 @@ mod tests {
         let paths: Vec<String> = feed_links(&queries).into_iter().map(|f| f.path).collect();
 
         assert_eq!(paths, vec!["/rss/a.xml", "/rss/b.xml"]);
-    }
-
-    #[test]
-    fn a_loopback_or_missing_site_url_is_warned_about() {
-        for url in [
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-            "http://[::1]:3000",
-            "http://0.0.0.0",
-            "http://app.localhost",
-            "not a url",
-            "",
-        ] {
-            assert!(warn_if_site_url_unusable(url), "{url} must warn");
-        }
-        for url in ["https://example.com", "http://192.168.1.20:3000"] {
-            assert!(!warn_if_site_url_unusable(url), "{url} must not warn");
-        }
     }
 
     /// B144: a site reached by IP address still builds absolute feed links —

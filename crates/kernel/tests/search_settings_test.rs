@@ -466,7 +466,15 @@ async fn make_item(app: &TestApp, item_type: &str, title: &str) -> Uuid {
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
-                fields: Some(serde_json::json!({})),
+                // A conference needs its required dates.
+                fields: Some(if item_type == "conference" {
+                    serde_json::json!({
+                        "field_start_date": "2026-05-01",
+                        "field_end_date": "2026-05-02"
+                    })
+                } else {
+                    serde_json::json!({})
+                }),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),
                 log: Some("type boost test".to_string()),

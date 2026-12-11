@@ -171,6 +171,26 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "group_relationship",
     "group_stats",
     "group_membership_role",
+    "blog_item_type",
+    "blog_text_format",
+];
+
+/// Plugin owned tables that hold one blog's content and name it in
+/// `tenant_id` (hosted tenancy part 10): each row is about an item and takes
+/// the item's blog, stored by a trigger whatever writes it, so the owning
+/// plugin's own SQL stores each row on the right blog without naming one.
+/// The plugins read and write them by item id, an item the request already
+/// reached on its blog, so unlike [`PER_BLOG_TABLES`] they stay open to
+/// their plugin on a blog host: refusing them would stop a book's outline
+/// or a document's conversion status from saving there. Filtering plugin
+/// SQL over them by blog waits for the host to scope plugin storage itself.
+/// (`redirect`, the other plugin table that holds blog content, is in
+/// [`PER_BLOG_TABLES`] since part 3.)
+pub const PLUGIN_BLOG_TABLES: &[&str] = &[
+    "book_page",
+    "item_translation",
+    "editing_lock",
+    "doc_ingest_status",
 ];
 
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a

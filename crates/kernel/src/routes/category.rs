@@ -63,29 +63,13 @@ pub fn router() -> Router<AppState> {
 /// and the `X-CSRF-Token` header.
 pub fn api() -> super::api::ApiRoutes {
     use super::api::doc;
-    let list = |summary: &str| doc(summary).paged(LIST_DEFAULT, LIST_MAX).alias();
+    let list = |summary: &str| doc(summary).paged(LIST_DEFAULT, LIST_MAX);
     super::api::ApiRoutes::new("categories")
         .get("/categories", list_categories, list("List categories"))
-        .post(
-            "/category",
-            create_category,
-            doc("Create a category").alias(),
-        )
-        .get(
-            "/category/{id}",
-            get_category,
-            doc("Get a category").alias(),
-        )
-        .put(
-            "/category/{id}",
-            update_category,
-            doc("Update a category").alias(),
-        )
-        .delete(
-            "/category/{id}",
-            delete_category,
-            doc("Delete a category").alias(),
-        )
+        .post("/category", create_category, doc("Create a category"))
+        .get("/category/{id}", get_category, doc("Get a category"))
+        .put("/category/{id}", update_category, doc("Update a category"))
+        .delete("/category/{id}", delete_category, doc("Delete a category"))
         .get(
             "/category/{id}/tags",
             list_tags,
@@ -96,20 +80,16 @@ pub fn api() -> super::api::ApiRoutes {
             get_root_tags,
             list("List a category's top-level tags"),
         )
-        .post("/tag", create_tag, doc("Create a tag").alias())
-        .get("/tag/{id}", get_tag, doc("Get a tag").alias())
-        .put("/tag/{id}", update_tag, doc("Update a tag").alias())
-        .delete("/tag/{id}", delete_tag, doc("Delete a tag").alias())
+        .post("/tag", create_tag, doc("Create a tag"))
+        .get("/tag/{id}", get_tag, doc("Get a tag"))
+        .put("/tag/{id}", update_tag, doc("Update a tag"))
+        .delete("/tag/{id}", delete_tag, doc("Delete a tag"))
         .get(
             "/tag/{id}/parents",
             get_parents,
             list("List a tag's parents"),
         )
-        .put(
-            "/tag/{id}/parents",
-            set_parents,
-            doc("Set a tag's parents").alias(),
-        )
+        .put("/tag/{id}/parents", set_parents, doc("Set a tag's parents"))
         .get(
             "/tag/{id}/children",
             get_children,

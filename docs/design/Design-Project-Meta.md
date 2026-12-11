@@ -130,7 +130,7 @@ Revised estimate: **42-58 weeks** for a single senior Rust developer. The critic
 
 **Phase 0: The Critical Spike (2 weeks)** — Standalone spike. Benchmark handle-based vs. full-serialization data access (500 calls each). Benchmark `Store` pooling with high concurrency (100 parallel requests). Validate async host functions (WASM → Rust → SQLx bridge). Gate: written recommendation on data access mode with benchmark numbers.
 
-**Phase 1: Skeleton (4 weeks)** — Axum server with Postgres and Redis. Login works. Session layer with Stage tracking. Profiling middleware (Gander). Queue API designed. Gate: user can log in, see their active stage in the session, log out.
+**Phase 1: Skeleton (4 weeks)** — Axum server with Postgres and Redis. Login works. Session layer with Stage tracking. Profiling middleware. Queue API designed. Gate: user can log in, see their active stage in the session, log out.
 
 **Phase 2: Plugin Kernel + SDK (8 weeks, extended from 6)** — SDK-first approach. Weeks 1-2: write three reference plugin source files (blog, page, categories) as spec. Weeks 3-5: build plugin-sdk crate. Weeks 6-8: build Kernel-side plugin loader, tap dispatcher, RequestState. Gate: blog plugin registers a route, reads fields via handle-based host functions, returns a JSON Render Element.
 

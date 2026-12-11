@@ -6,7 +6,19 @@ use uuid::Uuid;
 
 /// Every record type, in the order the report lists them.
 pub const RECORD_TYPES: &[&str] = &[
-    "user", "file", "item", "revision", "comment", "alias", "redirect", "tile", "delete",
+    "user",
+    "file",
+    "grouptype",
+    "item",
+    "revision",
+    "comment",
+    "alias",
+    "redirect",
+    "tile",
+    "membership",
+    "invitation",
+    "relationship",
+    "delete",
 ];
 
 /// The kinds a `delete` record may name: every kind with an id of its own
@@ -42,6 +54,10 @@ pub(crate) enum Record {
     User(UserRecord),
     Tile(TileRecord),
     File(FileRecord),
+    GroupType(GroupTypeRecord),
+    Membership(MembershipRecord),
+    Invitation(InvitationRecord),
+    Relationship(RelationshipRecord),
     Delete(DeleteRecord),
 }
 
@@ -57,6 +73,10 @@ impl Record {
             Self::User(_) => "user",
             Self::Tile(_) => "tile",
             Self::File(_) => "file",
+            Self::GroupType(_) => "grouptype",
+            Self::Membership(_) => "membership",
+            Self::Invitation(_) => "invitation",
+            Self::Relationship(_) => "relationship",
             Self::Delete(_) => "delete",
         }
     }
@@ -73,6 +93,10 @@ impl Record {
             Self::User(r) => r.id,
             Self::Tile(r) => r.id,
             Self::File(r) => r.id,
+            Self::GroupType(r) => r.key(),
+            Self::Membership(r) => r.id,
+            Self::Invitation(r) => r.id,
+            Self::Relationship(r) => r.id,
             Self::Delete(r) => r.id,
         }
     }
@@ -274,6 +298,79 @@ pub(crate) struct FileRecord {
     pub filename: String,
     /// The type the bytes are checked against, as an upload is.
     pub mime_type: String,
+    #[serde(deserialize_with = "timestamp")]
+    pub created: i64,
+}
+
+/// A group type: the type's own settings, as the `group_type` config holds
+/// them (`docs/design/import.md`, "Groups"), with `machine_name` and `label`.
+/// It has no `id`: the machine name is its identity. The keys are checked in
+/// the importer, which knows the full list.
+#[derive(Debug, Deserialize)]
+pub(crate) struct GroupTypeRecord(pub serde_json::Map<String, serde_json::Value>);
+
+impl GroupTypeRecord {
+    /// A stable id derived from the machine name, so a type is tracked by the
+    /// run's `touched` set like every other record.
+    pub(crate) fn key(&self) -> Uuid {
+        let name = self
+            .0
+            .get("machine_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("grouptype:{name}").as_bytes())
+    }
+}
+
+/// A user's place in a group, in the state `active` or `pending`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MembershipRecord {
+    /// The relationship's id.
+    pub id: Uuid,
+    pub group_id: Uuid,
+    pub user_id: Uuid,
+    /// `active` (default) or `pending`: a request waiting for approval.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Individual roles of the group's type.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Who made the membership, when known.
+    #[serde(default)]
+    pub owner_id: Option<Uuid>,
+    #[serde(deserialize_with = "timestamp")]
+    pub created: i64,
+}
+
+/// An open invitation: a membership in the state `invited`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InvitationRecord {
+    /// The relationship's id.
+    pub id: Uuid,
+    pub group_id: Uuid,
+    pub user_id: Uuid,
+    /// Who invited, when known.
+    #[serde(default)]
+    pub invited_by: Option<Uuid>,
+    #[serde(deserialize_with = "timestamp")]
+    pub created: i64,
+    /// When it lapses; the next expiry run deletes it.
+    #[serde(deserialize_with = "timestamp")]
+    pub expires: i64,
+}
+
+/// An item placed in a group.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RelationshipRecord {
+    /// The relationship's id.
+    pub id: Uuid,
+    pub group_id: Uuid,
+    pub item_id: Uuid,
+    #[serde(default)]
+    pub owner_id: Option<Uuid>,
     #[serde(deserialize_with = "timestamp")]
     pub created: i64,
 }

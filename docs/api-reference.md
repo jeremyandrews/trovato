@@ -6,11 +6,9 @@ accept and return `application/json` unless otherwise noted.
 ## Conventions
 
 - **One prefix.** Every kernel JSON endpoint is under `/api/v1` and answers
-  with the `x-api-version: 1` header. The paths served before 1.x without the
-  version (`/api/items`, `/api/search`, `/api/tokens`, ...) still answer, as
-  deprecated aliases of the same handlers: each carries a `Deprecation: true`
-  header, is marked `deprecated` in the OpenAPI document, and is removed at
-  2.0. Plugin routes keep the paths their plugins declare.
+  with the `x-api-version: 1` header. The unversioned paths served before
+  (`/api/items`, `/api/search`, `/api/tokens`, ...) are gone; see
+  `UPGRADING.md`. Plugin routes keep the paths their plugins declare.
 - **One list shape.** Every list is a page:
 
   ```json
@@ -324,10 +322,12 @@ GET /api/v1/search?q=hello&page=1&per_page=10
 | Query Param | Default | Range | Description        |
 |-------------|--------:|------:|--------------------|
 | `q`         |         |       | Search query       |
+| `type`      | all     |       | Only these content types; repeat it or give a comma list (`type=page,story`). A type the site lacks is ignored |
+| `sort`      | `relevance` |   | `relevance`, `newest`, `oldest` or `title`; anything else is `relevance`. Ties break on the item id |
 | `page`      |       1 |   1+  | Page number        |
 | `per_page`  |      10 | 1–50  | Results per page (`limit` is an alias) |
 
-The one JSON search: `/api/search` is its deprecated alias. An empty `q`
+The one JSON search. An empty `q`
 answers an empty page.
 
 Needs `search content` and `access content`; what it returns and counts is in
@@ -417,6 +417,30 @@ size; `page` picks the page.
   "per_page": 10
 }
 ```
+
+An Item gather is access checked one bounded scan of candidates at a time
+(`GATHER_ACCESS_MAX_SCAN`). Past that scan the response says so beside the
+four fields above: `total_is_lower_bound: true` when `total` is only what the
+scan counted, `access_capped: true` when the page is short because the scan
+stopped, and `next`, the request to send for the rest, whenever `page + 1`
+alone is not it:
+
+```json
+{
+  "data": [ ... ],
+  "total": 1010,
+  "page": 101,
+  "per_page": 10,
+  "total_is_lower_bound": true,
+  "next": { "page": 102, "page_at": "1010.4f1c...0d2e.0.9a8b7c6d5e4f" }
+}
+```
+
+Send `page_at` back as given, with `page` (a query parameter here, a
+field of the body for the ad hoc query below). The fields are left out when they
+would say nothing, so a gather that fits one scan answers in the four field
+shape. The guarantee is in
+[Design-Query-Engine.md](design/Design-Query-Engine.md#paging-guarantee).
 
 ### Ad-Hoc Query
 
@@ -619,7 +643,7 @@ rolled back; `error_message` names the phase, and the cause is in the server
 log.
 
 **Response (409):** the stage or Live changed since the review; nothing was
-written. `{"error": "stale_review", "message", "review": <StageReview>}`, the
+written. `{"error": "conflict", "message", "detail": <StageReview>}`, the
 review holding the fingerprint to publish it as it is now.
 
 ### Discard from a Stage

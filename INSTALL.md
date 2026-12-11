@@ -486,6 +486,7 @@ enough to write down in full, which is what the paragraph above is.
 | `trovato_scheduled_publishing` | Publish/unpublish content on a schedule |
 | `trovato_content_locking` | Pessimistic content editing locks |
 | `trovato_webhooks` | Outgoing webhook notifications |
+| `trovato_doc_ingest` | Converts uploaded documents into a Markdown field ([guide](docs/doc-ingest.md)) |
 | `trovato_image_styles` | Server-side image derivative generation |
 | `trovato_oauth2` | OAuth2 authorization server (requires `JWT_SECRET`) |
 | `trovato_locale` | Interface translation |
@@ -636,6 +637,11 @@ nothing changes on upgrade) let anonymous pages be marked
 `Cache-Control: public` for a CDN, with a tag header a purge plugin
 (`trovato_cdn_purge_http`, `trovato_cdn_purge_cloudflare`) uses to tell the
 CDN what changed. See [docs/deployment/cdn.md](docs/deployment/cdn.md).
+
+`PAGE_CACHE_TTL` (seconds, unset or `0` is off, at most `86400`) keeps rendered
+anonymous pages in Redis and serves them to every server until a write that
+changed one is recorded, or the time runs out; a write is applied within about
+a second. The same Redis holds sessions: size `maxmemory` for both.
 
 ## Configuration Export/Import
 

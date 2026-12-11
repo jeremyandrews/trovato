@@ -9,5 +9,6 @@
 {%- if element.default_value is defined %}{% set dv = element.default_value %}{% else %}{% set dv = "" %}{% endif -%}
 {%- if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
 {%- if element.input_type == "number" or element.input_type == "date" %}{% set width = "10" %}{% else %}{% set width = "" %}{% endif -%}
-{{ f::field(name=name, label=label, type=element.input_type, value=dv, hint=hint, required=element.required, disabled=element.disabled, errors=errs, attrs=attrs, width=width) }}
+{%- if element.unit %}{% set unit = t(s=element.unit) %}{% else %}{% set unit = "" %}{% endif -%}
+{{ f::field(name=name, label=label, type=element.input_type, value=dv, hint=hint, required=element.required, disabled=element.disabled, errors=errs, attrs=attrs, width=width, unit=unit) }}
 {%- if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}

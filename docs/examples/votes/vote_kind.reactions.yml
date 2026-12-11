@@ -1,0 +1,7 @@
+name: reactions
+label: Reactions
+type: reaction
+item_types:
+  - article
+comment_types:
+  - article

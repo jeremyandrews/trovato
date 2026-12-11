@@ -4718,6 +4718,18 @@ fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
                 ("sitemap", "/sitemap.xml".to_string()),
             ] {
                 let (status, body) = send(app, host, cookies, Method::GET, &path, None).await;
+                // The sitemap is an index: read its item chunks too.
+                let mut body = body;
+                if what == "sitemap" && status == StatusCode::OK {
+                    for chunk in common::sitemap_chunk_paths(&body.clone()) {
+                        let (chunk_status, chunk_body) =
+                            send(app, host, cookies, Method::GET, &chunk, None).await;
+                        if chunk_status != StatusCode::OK {
+                            failures.push(format!("{chunk} on {host}: {chunk_status}"));
+                        }
+                        body.push_str(&chunk_body);
+                    }
+                }
                 if status != StatusCode::OK {
                     failures.push(format!("{what} on {host}: {status}"));
                 }
@@ -7158,7 +7170,7 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
                 .fetch_one(&app.db)
                 .await
                 .expect("A's author role");
-        let author_before = Role::get_permissions(&app.db, author_id)
+        let mut author_before = Role::get_permissions(&app.db, author_id)
             .await
             .expect("A's author grants");
         let mut imported: Role = sqlx::query_as("SELECT * FROM roles WHERE id = $1")
@@ -7176,9 +7188,12 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
         {
             failures.push("a config import saved over A's author role".into());
         }
-        let author_after = Role::get_permissions(&app.db, author_id)
+        let mut author_after = Role::get_permissions(&app.db, author_id)
             .await
             .expect("A's author grants");
+        // The grants table has no order; the check is that the set is unchanged.
+        author_before.sort();
+        author_after.sort();
         if author_after != author_before {
             failures.push(format!(
                 "A's author grants changed: {author_before:?} to {author_after:?}"
@@ -7610,5 +7625,1861 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
             failures.push("re-enabled B still refused a non member".into());
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+// =============================================================================
+// Part 9 (BG4l): a blog's own item types, gathers and text formats
+// =============================================================================
+
+use trovato_kernel::content::CreateContentTypeError;
+use trovato_kernel::content::text_format::{self, FilterKind, TextFormat};
+
+/// A machine name no other run uses, at most 32 bytes (an item type's limit).
+fn bg4l_name(tag: &str) -> String {
+    format!("bg4l_{tag}_{}", short_suffix())
+}
+
+fn field_json(name: &str) -> serde_json::Value {
+    json!({ "fields": [{
+        "field_name": name,
+        "field_type": { "Text": { "max_length": null } },
+        "label": name,
+        "required": false,
+        "cardinality": 1,
+    }] })
+}
+
+/// Put a type of the network's in place for the test, and remove it after.
+async fn network_type(app: &TestApp, name: &str, field: &str) {
+    app.state
+        .content_types()
+        .replace(name, "BG4l network type", None, field_json(field))
+        .await
+        .expect("create the network type");
+    let (db, registry, name) = (
+        app.db.clone(),
+        app.state.content_types().clone(),
+        name.to_string(),
+    );
+    defer_cleanup(move || async move {
+        // Items of the type first: a type that items use is not deleted.
+        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(&name)
+            .execute(&db)
+            .await;
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&name)
+            .execute(&db)
+            .await;
+        registry.invalidate(&name);
+    });
+}
+
+/// `name` created as `tenant`'s own type.
+async fn own_type(app: &TestApp, tenant: Uuid, name: &str, field: &str) {
+    tenant_scope::scope(
+        scope_of(tenant),
+        app.state
+            .content_types()
+            .create(name, "BG4l blog type", None, field_json(field)),
+    )
+    .await
+    .expect("create the blog's own type");
+}
+
+/// An item of `item_type` on `tenant`'s blog.
+async fn typed_item_on(
+    app: &TestApp,
+    tenant: Uuid,
+    item_type: &str,
+    author: Uuid,
+) -> Result<Uuid, String> {
+    tenant_scope::scope(scope_of(tenant), async {
+        app.state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: item_type.to_string(),
+                    title: "bg4l item".to_string(),
+                    author_id: author,
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({})),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: Some("bg4l".to_string()),
+                },
+                &admin_context(),
+            )
+            .await
+            .map(|item| item.id)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
+async fn has_type(app: &TestApp, tenant: Option<Uuid>, name: &str) -> bool {
+    let lookup = async { app.state.content_types().get(name).is_some() };
+    match tenant {
+        Some(tenant) => tenant_scope::scope(scope_of(tenant), lookup).await,
+        None => lookup.await,
+    }
+}
+
+/// A type one blog creates is unknown on another blog and outside any: the
+/// registry, the listing, the item write and the admin screens all answer as
+/// for a missing type; the owning blog's own role administers it.
+#[test]
+fn a_blogs_own_item_type_is_unknown_on_another_blog() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-ua", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4l-ub", admin).await;
+        let name = bg4l_name("only_a");
+        own_type(app, tenant_a, &name, "a_field").await;
+
+        assert!(has_type(app, Some(tenant_a), &name).await, "A has its type");
+        assert!(
+            !has_type(app, Some(tenant_b), &name).await,
+            "B has A's type"
+        );
+        assert!(
+            !has_type(app, None, &name).await,
+            "the network has A's type"
+        );
+        for (tenant, expected) in [(tenant_a, true), (tenant_b, false), (Uuid::nil(), false)] {
+            let listed = tenant_scope::scope(scope_of(tenant), async {
+                app.state
+                    .content_types()
+                    .list()
+                    .iter()
+                    .any(|t| t.machine_name == name)
+            })
+            .await;
+            assert_eq!(listed, expected, "listing on {tenant}");
+        }
+        // The database answer agrees with the cache's.
+        let on_b = tenant_scope::scope(scope_of(tenant_b), async {
+            trovato_kernel::models::ItemType::find_by_type(&app.db, &name).await
+        })
+        .await
+        .expect("find on B");
+        assert!(on_b.is_none(), "B's database lookup finds A's type");
+
+        // An item of the type: A's write works, B's is refused as a missing type.
+        assert!(typed_item_on(app, tenant_a, &name, admin).await.is_ok());
+        assert!(typed_item_on(app, tenant_b, &name, admin).await.is_err());
+        let forced = tenant_scope::scope(scope_of(tenant_b), async {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, tenant_id, stage_id) \
+                 VALUES ($1, $2, 'x', $3, 1, 1, 1, $4, $5)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(&name)
+            .bind(admin)
+            .bind(tenant_b)
+            .bind(LIVE_STAGE_ID)
+            .execute(&app.db)
+            .await
+        })
+        .await;
+        assert!(forced.is_err(), "the database stored B's item of A's type");
+
+        // The admin screens: A's owner administers A's type; nobody sees it on B.
+        let owner = account(app, "tyowner").await;
+        let author = account(app, "tyauthor").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        member_of(app, tenant_a, &author, &[blog_roles::AUTHOR]).await;
+        let owner_a = login_as(app, &host_a, &owner.name).await;
+        let author_a = login_as(app, &host_a, &author.name).await;
+        let fields = format!("/admin/structure/types/{name}/fields");
+        assert_eq!(
+            raw_get(app, &host_a, &owner_a, "/admin/structure/types")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            raw_get(app, &host_a, &owner_a, &fields).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            raw_get(app, &host_a, &author_a, "/admin/structure/types")
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "an author administers no types"
+        );
+        // A network administrator on B: the type is not there.
+        let (_, admin_b) = admin_on(app, &host_b).await;
+        assert_eq!(
+            raw_get(app, &host_b, &admin_b, &fields).await.0,
+            StatusCode::NOT_FOUND
+        );
+        // A's owner holds nothing on B.
+        let owner_on_b = login_as(app, &host_b, &owner.name).await;
+        assert_eq!(
+            raw_get(app, &host_b, &owner_on_b, "/admin/structure/types")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    });
+}
+
+/// Two blogs each own a type of one machine name with different fields; a
+/// blog's field edit stays on its blog; a blog type never takes a network
+/// name and a network type never takes a blog's.
+#[test]
+fn two_blogs_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_network() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4l-sa", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4l-sb", admin).await;
+        let name = bg4l_name("same");
+        own_type(app, tenant_a, &name, "a_field").await;
+        own_type(app, tenant_b, &name, "b_field").await;
+        let fields_on = |tenant: Uuid| {
+            let name = name.clone();
+            async move {
+                tenant_scope::scope(scope_of(tenant), async {
+                    app.state
+                        .content_types()
+                        .get(&name)
+                        .expect("the blog's type")
+                        .fields
+                        .iter()
+                        .map(|f| f.field_name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .await
+            }
+        };
+        assert_eq!(fields_on(tenant_a).await, vec!["a_field".to_string()]);
+        assert_eq!(fields_on(tenant_b).await, vec!["b_field".to_string()]);
+        // A's edit never reaches B.
+        tenant_scope::scope(
+            scope_of(tenant_a),
+            app.state
+                .content_types()
+                .add_field(&name, "a_more", "More", "text"),
+        )
+        .await
+        .expect("A adds a field");
+        assert_eq!(fields_on(tenant_a).await.len(), 2);
+        assert_eq!(fields_on(tenant_b).await, vec!["b_field".to_string()]);
+        // After a reload from the database the answers are the same.
+        app.state
+            .content_types()
+            .reload_from_db()
+            .await
+            .expect("reload");
+        assert_eq!(fields_on(tenant_a).await.len(), 2);
+        assert_eq!(fields_on(tenant_b).await, vec!["b_field".to_string()]);
+
+        // A blog's type never takes a network name.
+        let created = tenant_scope::scope(
+            scope_of(tenant_a),
+            app.state
+                .content_types()
+                .create("page", "Mine", None, json!({})),
+        )
+        .await;
+        assert!(
+            matches!(created, Err(CreateContentTypeError::AlreadyExists { .. })),
+            "a blog type shadowed the network's page: {created:?}"
+        );
+        let raw = sqlx::query("INSERT INTO blog_item_type (tenant_id, type, label, plugin) VALUES ($1, 'page', 'x', 'core')")
+            .bind(tenant_a)
+            .execute(&app.db)
+            .await;
+        assert!(raw.is_err(), "the database stored a blog type named page");
+        // A network type never takes a name a blog owns.
+        let taken =
+            sqlx::query("INSERT INTO item_type (type, label, plugin) VALUES ($1, 'x', 'core')")
+                .bind(&name)
+                .execute(&app.db)
+                .await;
+        assert!(taken.is_err(), "the network took a blog's name");
+        let created = app
+            .state
+            .content_types()
+            .create(&name, "Network", None, json!({}))
+            .await;
+        assert!(created.is_err(), "the network created a type a blog owns");
+    });
+}
+
+/// A network type works on every blog and no blog edits or deletes it, by
+/// the registry or by a blog role at the admin screens.
+#[test]
+fn a_network_item_type_serves_every_blog_and_no_blog_edits_it() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-na", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4l-nb", admin).await;
+        let name = bg4l_name("net");
+        network_type(app, &name, "net_field").await;
+        assert!(has_type(app, Some(tenant_a), &name).await);
+        assert!(has_type(app, Some(tenant_b), &name).await);
+        assert!(typed_item_on(app, tenant_a, &name, admin).await.is_ok());
+        assert!(typed_item_on(app, tenant_b, &name, admin).await.is_ok());
+
+        let registry = app.state.content_types();
+        let blocked = tenant_scope::scope(
+            scope_of(tenant_a),
+            registry.update(&name, "Renamed", None, json!({})),
+        )
+        .await;
+        assert!(blocked.is_err(), "a blog updated a network type");
+        let blocked = tenant_scope::scope(
+            scope_of(tenant_a),
+            registry.add_field(&name, "sneaky", "Sneaky", "text"),
+        )
+        .await;
+        assert!(blocked.is_err(), "a blog added a field to a network type");
+        let deleted = tenant_scope::scope(
+            scope_of(tenant_a),
+            trovato_kernel::models::ItemType::delete(&app.db, &name),
+        )
+        .await
+        .expect("delete runs");
+        assert!(!deleted, "a blog deleted a network type");
+        let still = registry.get(&name).expect("the network type");
+        assert_eq!(still.label, "BG4l network type");
+        assert_eq!(still.fields.len(), 1);
+
+        let owner = account(app, "netowner").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        for path in [
+            format!("/admin/structure/types/{name}/fields"),
+            format!("/admin/structure/types/{name}/edit"),
+        ] {
+            assert_eq!(
+                raw_get(app, &host_a, &cookies, &path).await.0,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        // Items of the network type stand in the way of deleting it, as before.
+        let delete_used = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&name)
+            .execute(&app.db)
+            .await;
+        assert!(delete_used.is_err(), "a type with items was deleted");
+    });
+}
+
+/// A blog's text format is its own and never unfiltered; its roles may hold
+/// the format's permission, other blogs' roles may not.
+#[test]
+fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-fa", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4l-fb", admin).await;
+        let name = bg4l_name("fmt");
+        let format = TextFormat {
+            format: name.clone(),
+            name: "A's format".to_string(),
+            weight: 5,
+            filter: FilterKind::Html,
+            allowed_tags: vec!["p".to_string(), "em".to_string()],
+            allowed_attributes: Default::default(),
+            convert_newlines: false,
+            convert_urls: false,
+        };
+        tenant_scope::scope(scope_of(tenant_a), async {
+            assert!(text_format::validate(&format, None).is_empty());
+            text_format::save(&app.db, &format).await.expect("save");
+        })
+        .await;
+        text_format::changed(&app.db).await;
+        let seen_name = name.clone();
+        let seen = |tenant: Option<Uuid>| {
+            let name = seen_name.clone();
+            async move {
+                let look = async { text_format::get(&name).is_some() };
+                match tenant {
+                    Some(t) => tenant_scope::scope(scope_of(t), look).await,
+                    None => look.await,
+                }
+            }
+        };
+        assert!(seen(Some(tenant_a)).await, "A's format is on A");
+        assert!(!seen(Some(tenant_b)).await, "A's format is on B");
+        assert!(!seen(None).await, "A's format is on the network");
+
+        // Never unfiltered, never a network name, whatever writes the row.
+        let unfiltered = TextFormat {
+            format: bg4l_name("raw"),
+            filter: FilterKind::None,
+            ..format.clone()
+        };
+        let problems = tenant_scope::scope(scope_of(tenant_a), async {
+            text_format::validate(&unfiltered, None)
+        })
+        .await;
+        assert!(
+            problems.iter().any(|(field, _)| *field == "filter"),
+            "{problems:?}"
+        );
+        let shadow = TextFormat {
+            format: "filtered_html".to_string(),
+            ..format.clone()
+        };
+        let problems = tenant_scope::scope(scope_of(tenant_a), async {
+            text_format::validate(&shadow, None)
+        })
+        .await;
+        assert!(
+            problems.iter().any(|(field, _)| *field == "format"),
+            "{problems:?}"
+        );
+        let raw = sqlx::query(
+            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+             VALUES ($1, $2, 'raw', 'none', 1, 1)",
+        )
+        .bind(tenant_a)
+        .bind(bg4l_name("rawdb"))
+        .execute(&app.db)
+        .await;
+        assert!(
+            raw.is_err(),
+            "the database stored an unfiltered blog format"
+        );
+        let raw = sqlx::query(
+            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+             VALUES ($1, 'full_html', 'raw', 'html', 1, 1)",
+        )
+        .bind(tenant_a)
+        .execute(&app.db)
+        .await;
+        assert!(
+            raw.is_err(),
+            "the database stored a blog format named full_html"
+        );
+
+        // The format's permission is the blog's roles' to hold, on that blog only.
+        let machine_a = machine_name_of(app, tenant_a).await;
+        let machine_b = machine_name_of(app, tenant_b).await;
+        let permission = format!("use {name}");
+        blog_roles::add_role(&app.db, &machine_a, "editors", &[permission.as_str()])
+            .await
+            .expect("A's role holds A's format permission");
+        assert!(
+            blog_roles::add_role(&app.db, &machine_b, "editors", &[permission.as_str()])
+                .await
+                .is_err(),
+            "B's role held A's format permission"
+        );
+        assert!(
+            blog_roles::add_role(&app.db, &machine_a, "bad", &["use full_html"])
+                .await
+                .is_err(),
+            "a blog role held use full_html"
+        );
+
+        // A blog role never edits a network format; the owner edits its own.
+        let owner = account(app, "fmtowner").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        assert_eq!(
+            raw_get(app, &host_a, &cookies, "/admin/config/formats")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            raw_get(
+                app,
+                &host_a,
+                &cookies,
+                &format!("/admin/config/formats/{name}/edit")
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            raw_get(
+                app,
+                &host_a,
+                &cookies,
+                "/admin/config/formats/filtered_html/edit"
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        // The network's formats are untouched.
+        let network = text_format::list_network(&app.db).await.expect("list");
+        assert!(network.iter().all(|f| f.format != name));
+        assert!(network.iter().any(|f| f.format == "filtered_html"));
+
+        // Deleting the format removes the blog's grant only.
+        tenant_scope::scope(scope_of(tenant_a), text_format::delete(&app.db, &name))
+            .await
+            .expect("delete");
+        text_format::changed(&app.db).await;
+        assert!(!seen(Some(tenant_a)).await);
+    });
+}
+
+/// Deleting a blog deletes its own types and formats; the network's stay.
+#[test]
+fn deleting_a_blog_removes_its_own_definitions() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host, tenant) = seed_blog(app, "bg4l-del", admin).await;
+        let type_name = bg4l_name("gone");
+        own_type(app, tenant, &type_name, "f").await;
+        let format = TextFormat {
+            format: bg4l_name("gonef"),
+            name: "Gone".to_string(),
+            weight: 0,
+            filter: FilterKind::Escape,
+            allowed_tags: vec![],
+            allowed_attributes: Default::default(),
+            convert_newlines: false,
+            convert_urls: false,
+        };
+        tenant_scope::scope(scope_of(tenant), text_format::save(&app.db, &format))
+            .await
+            .expect("save the blog's format");
+        sqlx::query("DELETE FROM tenant WHERE id = $1")
+            .bind(tenant)
+            .execute(&app.db)
+            .await
+            .expect("delete the blog");
+        for table in ["blog_item_type", "blog_text_format"] {
+            let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} WHERE tenant_id = $1"
+            )))
+            .bind(tenant)
+            .fetch_one(&app.db)
+            .await
+            .expect("count");
+            assert_eq!(left, 0, "{table} kept the deleted blog's rows");
+        }
+        let network_kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item_type WHERE type IN ('page') AND type <> $1",
+        )
+        .bind(&type_name)
+        .fetch_one(&app.db)
+        .await
+        .expect("count");
+        assert_eq!(network_kept, 1, "the network's page type changed");
+        app.state
+            .content_types()
+            .reload_from_db()
+            .await
+            .expect("reload");
+        text_format::changed(&app.db).await;
+        assert!(!has_type(app, Some(tenant), &type_name).await);
+    });
+}
+
+/// A single site's definitions are the network's alone: nothing a blog owns
+/// shows outside a blog scope, and the stored network rows are unchanged.
+#[test]
+fn a_single_site_sees_only_the_networks_definitions() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host, tenant) = seed_blog(app, "bg4l-single", admin).await;
+        let name = bg4l_name("single");
+        own_type(app, tenant, &name, "f").await;
+        let unscoped: Vec<String> = app
+            .state
+            .content_types()
+            .list()
+            .into_iter()
+            .map(|t| t.machine_name)
+            .collect();
+        assert!(!unscoped.contains(&name));
+        let stored = trovato_kernel::models::ItemType::list(&app.db)
+            .await
+            .expect("list");
+        assert!(stored.iter().all(|t| t.type_name != name));
+        let stored_formats = text_format::list(&app.db).await.expect("list");
+        assert!(stored_formats.iter().any(|f| f.format == "filtered_html"));
+        // The seeded owner role holds the blog definition permissions; a
+        // network role cannot be given them as a blog permission elsewhere.
+        for permission in [
+            "administer blog item types",
+            "administer blog gathers",
+            "administer blog text formats",
+        ] {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM role_permissions rp JOIN roles r ON r.id = rp.role_id \
+                 WHERE r.tenant_id = $1 AND r.local_name = 'owner' AND rp.permission = $2)",
+            )
+            .bind(tenant)
+            .bind(permission)
+            .fetch_one(&app.db)
+            .await
+            .expect("owner permission");
+            assert!(held, "the owner role lacks {permission}");
+        }
+    });
+}
+
+/// A blog role never edits a shared gather, and its save of a gather named
+/// like a shared one leaves the shared one as it was.
+#[test]
+fn a_blog_role_never_edits_a_shared_gather() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-ga", admin).await;
+        let id = bg4l_name("gshared");
+        delete_gather_later(app, &id);
+        let shared = listing_gather(&id, None, &format!("/bg4l-{}/feed", short_suffix()));
+        app.state
+            .gather()
+            .register_query(shared.clone())
+            .await
+            .expect("shared gather");
+
+        let mut mine = shared.clone();
+        mine.label = "Taken over by a blog".to_string();
+        let saved =
+            tenant_scope::scope(scope_of(tenant_a), app.state.gather().register_query(mine)).await;
+        assert!(saved.is_err(), "a blog overwrote a shared gather");
+        let deleted = tenant_scope::scope(scope_of(tenant_a), app.state.gather().delete_query(&id))
+            .await
+            .expect("delete runs");
+        assert!(!deleted, "a blog deleted a shared gather");
+        let stored: String =
+            sqlx::query_scalar("SELECT label FROM gather_query WHERE query_id = $1")
+                .bind(&id)
+                .fetch_one(&app.db)
+                .await
+                .expect("the shared gather's row");
+        assert_eq!(stored, shared.label);
+
+        let owner = account(app, "gowner").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        assert_eq!(
+            raw_get(app, &host_a, &cookies, "/admin/gather").await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            raw_get(app, &host_a, &cookies, &format!("/admin/gather/{id}/edit"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    });
+}
+
+/// A format named like a network permission never makes that permission a blog
+/// role's to hold, and a blog's search field configuration is never offered.
+#[test]
+fn a_blog_format_named_like_a_network_permission_grants_nothing() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-pa", admin).await;
+        let format = TextFormat {
+            format: "ai".to_string(),
+            name: "Named like a permission".to_string(),
+            weight: 0,
+            filter: FilterKind::Escape,
+            allowed_tags: vec![],
+            allowed_attributes: Default::default(),
+            convert_newlines: false,
+            convert_urls: false,
+        };
+        let problems = tenant_scope::scope(scope_of(tenant_a), async {
+            text_format::validate(&format, None)
+        })
+        .await;
+        assert!(
+            problems.iter().any(|(field, _)| *field == "format"),
+            "a blog format named `ai` was accepted: {problems:?}"
+        );
+        // Even stored by hand, the permission stays the network's.
+        sqlx::query(
+            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+             VALUES ($1, 'ai', 'x', 'escape', 1, 1)",
+        )
+        .bind(tenant_a)
+        .execute(&app.db)
+        .await
+        .expect("store the format by hand");
+        text_format::changed(&app.db).await;
+        let machine = machine_name_of(app, tenant_a).await;
+        assert!(
+            blog_roles::add_role(&app.db, &machine, "sneaky", &["use ai"])
+                .await
+                .is_err(),
+            "a blog role held the network only `use ai`"
+        );
+        sqlx::query("DELETE FROM blog_text_format WHERE tenant_id = $1")
+            .bind(tenant_a)
+            .execute(&app.db)
+            .await
+            .expect("remove the hand stored format");
+        text_format::changed(&app.db).await;
+
+        // Search field configuration is keyed by type name alone: not a blog's.
+        let name = bg4l_name("srch");
+        own_type(app, tenant_a, &name, "f").await;
+        let owner = account(app, "srchowner").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        assert_eq!(
+            raw_get(
+                app,
+                &host_a,
+                &cookies,
+                &format!("/admin/structure/types/{name}/search/f/delete")
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    });
+}
+
+/// Search switches and a field weight saved on one blog reindex and queue that
+/// blog's items of the type only: another blog may own a type of the same name.
+#[test]
+fn a_reindex_of_a_blog_type_leaves_another_blogs_same_name_items_alone() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4l-ra", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4l-rb", admin).await;
+        let name = bg4l_name("rix");
+        own_type(app, tenant_a, &name, "f").await;
+        own_type(app, tenant_b, &name, "f").await;
+        let item_a = typed_item_on(app, tenant_a, &name, admin)
+            .await
+            .expect("A's item");
+        let item_b = typed_item_on(app, tenant_b, &name, admin)
+            .await
+            .expect("B's item");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(vec![item_a, item_b])
+                .execute(&db)
+                .await;
+        });
+        let queued = |id: Uuid| {
+            let db = app.db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM search_index_queue WHERE item_id = $1",
+                )
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .expect("count the queue")
+            }
+        };
+        sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+            .bind(vec![item_a, item_b])
+            .execute(&app.db)
+            .await
+            .expect("clear the queue");
+
+        tenant_scope::scope(scope_of(tenant_a), async {
+            app.state
+                .search()
+                .reindex_bundle(&name)
+                .await
+                .expect("reindex on A");
+        })
+        .await;
+        assert_eq!(queued(item_a).await, 1, "A's item was not queued");
+        assert_eq!(queued(item_b).await, 0, "B's item was queued from A");
+
+        // A format a blog owns is known to a process that only loads it.
+        let format = "bg4l_cli";
+        sqlx::query(
+            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+             VALUES ($1, $2, 'x', 'escape', 1, 1)",
+        )
+        .bind(tenant_a)
+        .bind(format)
+        .execute(&app.db)
+        .await
+        .expect("store the format");
+        text_format::replace_blog_owned(Default::default());
+        assert!(!text_format::blog_owns(tenant_a, format));
+        text_format::reload(&app.db)
+            .await
+            .expect("load the formats");
+        assert!(text_format::blog_owns(tenant_a, format));
+        sqlx::query("DELETE FROM blog_text_format WHERE tenant_id = $1")
+            .bind(tenant_a)
+            .execute(&app.db)
+            .await
+            .expect("remove the format");
+        text_format::changed(&app.db).await;
+
+        // The database refuses a rename onto a blog's name and a rename of a
+        // type that items use.
+        let renamed = sqlx::query("UPDATE item_type SET type = $1 WHERE type = 'page'")
+            .bind(&name)
+            .execute(&app.db)
+            .await;
+        assert!(renamed.is_err(), "a network type took a blog's name");
+        let stranded =
+            sqlx::query("UPDATE blog_item_type SET type = $2 WHERE tenant_id = $1 AND type = $3")
+                .bind(tenant_a)
+                .bind(bg4l_name("moved"))
+                .bind(&name)
+                .execute(&app.db)
+                .await;
+        assert!(stranded.is_err(), "a used blog type was renamed");
+    });
+}
+
+/// `/` on `host`, anonymously: its status and page.
+async fn front_page_on(app: &TestApp, host: &str) -> (StatusCode, String) {
+    send(app, host, "", Method::GET, "/", None).await
+}
+
+#[test]
+fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_blog() {
+    use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+    use trovato_kernel::services::tenant_service::add_domain;
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg44-a", admin).await;
+        let machine_a = machine_name_of(app, tenant_a).await;
+        let title_a = format!("bg44 promoted on A {}", short_suffix());
+        let item_a = item_on(app, tenant_a, &title_a, admin, json!({}))
+            .await
+            .expect("an item on A");
+        sqlx::query("UPDATE item SET promote = 1 WHERE id = $1")
+            .bind(item_a)
+            .execute(&app.db)
+            .await
+            .expect("promote A's item");
+
+        // The apex must be free, so the cleanup below removes only the row
+        // this test adds.
+        let (status, _) = front_page_on(app, BASE_DOMAIN).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the apex before it is added");
+        let taken: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tenant_domain WHERE hostname = $1)")
+                .bind(BASE_DOMAIN)
+                .fetch_one(&app.db)
+                .await
+                .expect("look for the apex");
+        assert!(!taken, "the apex is already registered");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tenant_domain WHERE hostname = $1")
+                .bind(BASE_DOMAIN)
+                .execute(&db)
+                .await;
+            trovato_kernel::cache::generation::bump(
+                trovato_kernel::cache::generation::CacheKind::TenantDomains,
+            );
+        });
+        add_domain(
+            &app.db,
+            "default",
+            BASE_DOMAIN,
+            Some(BASE_DOMAIN),
+            Some(NETWORK_HOST),
+        )
+        .await
+        .expect("the default blog takes the apex");
+        wait_for_route(app, BASE_DOMAIN, DEFAULT_TENANT_ID).await;
+
+        let mut failures = Vec::new();
+        // Another test may promote an item between the two reads, so the
+        // pair is read again until it agrees or the tries run out.
+        let mut pages = Vec::new();
+        for _ in 0..5 {
+            let network = front_page_on(app, NETWORK_HOST).await;
+            let apex = front_page_on(app, BASE_DOMAIN).await;
+            let agree = network == apex;
+            pages = vec![network, apex];
+            if agree {
+                break;
+            }
+        }
+        if pages[0].0 != StatusCode::OK || pages[0] != pages[1] {
+            failures.push(format!(
+                "the network host answered {} and the apex {}, with different pages: {}",
+                pages[0].0,
+                pages[1].0,
+                pages[0].1 != pages[1].1
+            ));
+        }
+        if pages[1].1.contains(&title_a) {
+            failures.push("the apex listed blog A's item".into());
+        }
+        let (status, body) = front_page_on(app, &host_a).await;
+        if status != StatusCode::OK || !body.contains(&title_a) {
+            failures.push(format!("A's own front page answered {status}"));
+        }
+        if let Some(address) = app.state.tenant_domains().address_of(DEFAULT_TENANT_ID) {
+            failures.push(format!("the network's address became {address}"));
+        }
+        let (status, _) = front_page_on(app, &format!("bg44-nobody.{BASE_DOMAIN}")).await;
+        if status != StatusCode::NOT_FOUND {
+            failures.push(format!("an unknown host answered {status}"));
+        }
+
+        let custom = format!("bg44-{}.example", short_suffix());
+        add_domain(
+            &app.db,
+            &machine_a,
+            &custom,
+            Some(BASE_DOMAIN),
+            Some(NETWORK_HOST),
+        )
+        .await
+        .expect("A takes a custom domain");
+
+        // Each refused with nothing written; the error names the blog that
+        // holds a name already taken.
+        for (blog, hostname, says) in [
+            (machine_a.as_str(), BASE_DOMAIN, "cannot be"),
+            ("default", NETWORK_HOST, "cannot be"),
+            (machine_a.as_str(), NETWORK_HOST, "cannot be"),
+            ("default", custom.as_str(), machine_a.as_str()),
+            ("default", BASE_DOMAIN, "default"),
+        ] {
+            match add_domain(
+                &app.db,
+                blog,
+                hostname,
+                Some(BASE_DOMAIN),
+                Some(NETWORK_HOST),
+            )
+            .await
+            {
+                Ok(_) => failures.push(format!("{blog} took {hostname}")),
+                Err(e) if !format!("{e:#}").contains(says) => {
+                    failures.push(format!("{blog} taking {hostname} was refused with: {e:#}"));
+                }
+                Err(_) => {}
+            }
+        }
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tenant_domain WHERE hostname IN ($1, $2) OR tenant_id = $3",
+        )
+        .bind(BASE_DOMAIN)
+        .bind(NETWORK_HOST)
+        .bind(tenant_a)
+        .fetch_one(&app.db)
+        .await
+        .expect("count the rows");
+        if rows != 3 {
+            failures.push(format!("a refusal wrote a row: {rows} rows, not 3"));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Hosted tenancy part 10 (BG4m): plugins per blog.
+// ---------------------------------------------------------------------------
+
+use trovato_kernel::plugin::blog_plugins::{self, BlogPolicy, MemberRefusal};
+
+/// A catalogue plugin that serves routes (`test_plugin_api`, renamed so no
+/// other suite shares its name, its policy or its per blog rows).
+const ROUTES_PLUGIN: &str = "bg4m_routes";
+/// A catalogue plugin that alters forms (`test_form_taps`, renamed).
+const FORMS_PLUGIN: &str = "bg4m_forms";
+/// A public route `ROUTES_PLUGIN` serves, which reads no table.
+const PLUGIN_ROUTE: &str = "/tpa/headers/none";
+/// What `FORMS_PLUGIN` adds to the sign in form.
+const FORM_PROBE: &str = "b83b-probe";
+
+static PLUGINS_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// The same two fixture plugins on a single site (default tenant
+/// resolution), built with [`plugins_app`].
+static SINGLE_SITE_PLUGINS_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// Taken by every test of plugins per blog: they share the two fixture
+/// plugins' catalogue rows, which each test sets and removes.
+static PLUGIN_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Copy `source` into `parent` as the plugin `name`: its module, and its
+/// manifest with the name changed, without migrations (no table of either is
+/// read here) and without `tap_perm` (its permissions are the original's).
+fn copy_fixture(parent: &std::path::Path, source: &str, name: &str) {
+    let from = common::project_root().join("plugins").join(source);
+    let target = parent.join(name);
+    std::fs::create_dir_all(&target).expect("create the fixture directory");
+    std::fs::copy(
+        from.join(format!("{source}.wasm")),
+        target.join(format!("{name}.wasm")),
+    )
+    .expect("copy the fixture module (build the plugins first)");
+    let manifest = std::fs::read_to_string(from.join(format!("{source}.info.toml")))
+        .expect("read the fixture manifest")
+        .replace(
+            &format!("name = \"{source}\""),
+            &format!("name = \"{name}\""),
+        )
+        .replace("\"tap_perm\",", "")
+        .replace("\"tap_admin_nav\"", "");
+    let manifest = match manifest.find("[migrations]") {
+        Some(start) => {
+            let rest = &manifest[start + 1..];
+            let end = rest
+                .find("\n[")
+                .map_or(manifest.len(), |i| start + 1 + i + 1);
+            format!("{}{}", &manifest[..start], &manifest[end..])
+        }
+        None => manifest,
+    };
+    std::fs::write(target.join(format!("{name}.info.toml")), manifest)
+        .expect("write the fixture manifest");
+}
+
+/// A `host` mode app whose only plugins are the two fixtures, both enabled
+/// network wide.
+fn plugins_app() -> &'static TestApp {
+    PLUGINS_APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let parent =
+                    std::env::temp_dir().join(format!("trovato-bg4m-{}", Uuid::now_v7().simple()));
+                copy_fixture(&parent, "test_plugin_api", ROUTES_PLUGIN);
+                copy_fixture(&parent, "test_form_taps", FORMS_PLUGIN);
+
+                trovato_test_utils::env::load_dotenv();
+                let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+                common::ensure_database_migrated(&url).await;
+                let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+                for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
+                    trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
+                        .await
+                        .expect("enable the fixture");
+                }
+                let plugins = parent.clone();
+                let app = TestApp::with_config(move |config| {
+                    config.plugins_dirs = vec![plugins];
+                    config.database_max_connections = 8;
+                    config.runtime.tenant_resolution = TenantResolution::Host;
+                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                })
+                .await;
+                let plugins = parent.clone();
+                let single_site = TestApp::with_config(move |config| {
+                    config.plugins_dirs = vec![plugins];
+                    config.database_max_connections = 4;
+                })
+                .await;
+                let _ = SINGLE_SITE_PLUGINS_APP.set(single_site);
+                // The names are this file's alone; each test adds the rows it
+                // needs and removes them.
+                sqlx::query("DELETE FROM plugin_status WHERE name = ANY($1)")
+                    .bind([ROUTES_PLUGIN, FORMS_PLUGIN])
+                    .execute(&pool)
+                    .await
+                    .expect("remove the fixture statuses");
+                pool.close().await;
+                std::fs::remove_dir_all(&parent).ok();
+                app
+            })
+        })
+        .join()
+        .expect("plugins test app init thread panicked")
+    })
+}
+
+/// [`SINGLE_SITE_PLUGINS_APP`], built with [`plugins_app`].
+fn single_site_plugins_app() -> &'static TestApp {
+    plugins_app();
+    SINGLE_SITE_PLUGINS_APP
+        .get()
+        .expect("built with the plugins app")
+}
+
+/// Put both fixture plugins in the catalogue under `policy` for the length
+/// of the calling test, and remove every row of theirs afterwards.
+async fn catalogue(app: &TestApp, policy: BlogPolicy) {
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM plugin_tenant WHERE plugin = ANY($1)",
+            "DELETE FROM plugin_blog_policy WHERE plugin = ANY($1)",
+            "DELETE FROM plugin_status WHERE name = ANY($1)",
+        ] {
+            let _ = sqlx::query(sql)
+                .bind([ROUTES_PLUGIN, FORMS_PLUGIN])
+                .execute(&db)
+                .await;
+        }
+        let _ = blog_plugins::reload(&db).await;
+    });
+    for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
+        trovato_kernel::plugin::status::install_plugin(&app.db, plugin, "1.0.0")
+            .await
+            .expect("put the fixture in the catalogue");
+        blog_plugins::set_policy(&app.db, plugin, policy)
+            .await
+            .expect("set the fixture's policy");
+    }
+}
+
+/// The machine name of the blog `tenant`.
+async fn machine_of(app: &TestApp, tenant: Uuid) -> String {
+    sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(&app.db)
+        .await
+        .expect("the blog's machine name")
+}
+
+/// An anonymous GET of `path` on `host`: status and body.
+async fn get_on(app: &TestApp, host: &str, path: &str) -> (StatusCode, String) {
+    let response = app
+        .request(
+            Request::get(path)
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let status = response.status();
+    (status, text_of(response).await)
+}
+
+/// A response body without its `request_id`, which every response has its
+/// own of.
+fn without_request_id(body: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("request_id");
+            }
+            value.to_string()
+        }
+        Err(_) => body.to_string(),
+    }
+}
+
+/// What a blog serves of the two fixture plugins: whether the plugin's route
+/// answers, and whether its form alteration shows on the sign in form. On a
+/// blog that does not run them the route must answer exactly what a path
+/// nothing serves answers.
+async fn plugins_on(app: &TestApp, host: &str) -> (bool, bool) {
+    let (status, body) = get_on(app, host, PLUGIN_ROUTE).await;
+    let route = if status == StatusCode::OK {
+        true
+    } else {
+        let absent = get_on(app, host, "/tpa/bg4m-never-routed").await;
+        assert_eq!(
+            (status, without_request_id(&body)),
+            (absent.0, without_request_id(&absent.1)),
+            "a plugin the blog does not run answered other than an absent route on {host}"
+        );
+        false
+    };
+    let (status, login) = get_on(app, host, "/user/login").await;
+    assert_eq!(status, StatusCode::OK, "the sign in form on {host}");
+    (route, login.contains(FORM_PROBE))
+}
+
+/// The plugin's own handlers, contributions and gathers, as the current
+/// scope sees them.
+fn contributions_here(app: &TestApp) -> (bool, bool, bool) {
+    let registry = app.state.tap_dispatcher().registry();
+    (
+        registry.has_tap("tap_api"),
+        registry.has_tap("tap_form_alter"),
+        app.state.is_plugin_enabled(ROUTES_PLUGIN),
+    )
+}
+
+/// A `blog_choice` plugin runs on the blog that enabled it and nowhere else:
+/// on B (not enabled) its route answers as an absent one, the sign in form
+/// carries none of its elements, no tap of it is dispatched and no gather it
+/// seeded answers. Enabling it on B works at once, with no restart;
+/// disabling it on A stops it there at once and leaves what it stored on A.
+#[test]
+fn a_plugin_runs_only_on_the_blogs_that_enable_it() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let owner = plain_user(app).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4m-a", owner.id).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4m-b", owner.id).await;
+        let (machine_a, machine_b) = (
+            machine_of(app, tenant_a).await,
+            machine_of(app, tenant_b).await,
+        );
+        catalogue(app, BlogPolicy::BlogChoice).await;
+
+        // A gather the routes plugin seeded.
+        let query_id = format!("bg4m_gather_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        {
+            let db = app.db.clone();
+            let id = query_id.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+                    .bind(&id)
+                    .execute(&db)
+                    .await;
+            });
+        }
+        sqlx::query(
+            "INSERT INTO gather_query (query_id, label, definition, display, plugin, created, changed) \
+             VALUES ($1, 'BG4m plugin gather', '{\"base_table\": \"item\"}'::jsonb, '{}'::jsonb, $2, 0, 0)",
+        )
+        .bind(&query_id)
+        .bind(ROUTES_PLUGIN)
+        .execute(&app.db)
+        .await
+        .expect("seed the plugin's gather");
+        app.state
+            .gather()
+            .reload_from_db()
+            .await
+            .expect("reload gathers");
+        let gather_on = |tenant: Uuid| {
+            let id = query_id.clone();
+            tenant_scope::scope(scope_of(tenant), async move {
+                app.state.gather().get_query(&id).is_some()
+            })
+        };
+
+        // Nothing enabled yet: a blog choice plugin is off on both blogs.
+        assert_eq!(plugins_on(app, &host_a).await, (false, false), "off on A");
+        assert!(
+            !gather_on(tenant_a).await,
+            "the plugin's gather answered on A"
+        );
+
+        blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, true)
+            .await
+            .expect("enable the routes plugin on A");
+        blog_plugins::set_for_blog(&app.db, &machine_a, FORMS_PLUGIN, true)
+            .await
+            .expect("enable the forms plugin on A");
+
+        assert_eq!(plugins_on(app, &host_a).await, (true, true), "on A");
+        assert_eq!(
+            plugins_on(app, &host_b).await,
+            (false, false),
+            "absent on B"
+        );
+        let on_a = tenant_scope::scope(scope_of(tenant_a), async { contributions_here(app) }).await;
+        let on_b = tenant_scope::scope(scope_of(tenant_b), async { contributions_here(app) }).await;
+        assert_eq!(on_a, (true, true, true), "A's taps");
+        assert_eq!(
+            on_b,
+            (false, false, false),
+            "B dispatched a tap of a plugin it does not run"
+        );
+        assert!(gather_on(tenant_a).await, "the plugin's gather on A");
+        assert!(
+            !gather_on(tenant_b).await,
+            "the plugin's gather answered on B"
+        );
+
+        // What the plugin stored on A while it ran there.
+        let variable = format!("plugin.{ROUTES_PLUGIN}.bg4m");
+        {
+            let db = app.db.clone();
+            let key = variable.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
+                    .bind(&key)
+                    .execute(&db)
+                    .await;
+            });
+        }
+        trovato_kernel::models::SiteConfig::set_for_tenant(
+            &app.db,
+            &variable,
+            json!("kept"),
+            tenant_a,
+        )
+        .await
+        .expect("store the plugin's variable on A");
+
+        // Enabled on B without a restart.
+        blog_plugins::set_for_blog(&app.db, &machine_b, ROUTES_PLUGIN, true)
+            .await
+            .expect("enable the routes plugin on B");
+        blog_plugins::set_for_blog(&app.db, &machine_b, FORMS_PLUGIN, true)
+            .await
+            .expect("enable the forms plugin on B");
+        assert_eq!(
+            plugins_on(app, &host_b).await,
+            (true, true),
+            "on B once enabled"
+        );
+
+        // Disabled on A without a restart: it stops there, B keeps it, and
+        // A's data stays.
+        assert!(
+            blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, false)
+                .await
+                .expect("disable the routes plugin on A")
+        );
+        blog_plugins::set_for_blog(&app.db, &machine_a, FORMS_PLUGIN, false)
+            .await
+            .expect("disable the forms plugin on A");
+        assert_eq!(
+            plugins_on(app, &host_a).await,
+            (false, false),
+            "off on A again"
+        );
+        assert_eq!(plugins_on(app, &host_b).await, (true, true), "B kept it");
+        let on_a = tenant_scope::scope(scope_of(tenant_a), async { contributions_here(app) }).await;
+        assert_eq!(
+            on_a,
+            (false, false, false),
+            "A still dispatched a disabled plugin"
+        );
+        let kept: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2")
+                .bind(&variable)
+                .bind(tenant_a)
+                .fetch_optional(&app.db)
+                .await
+                .expect("read A's variable");
+        assert_eq!(
+            kept,
+            Some(json!("kept")),
+            "disabling removed the plugin's data on A"
+        );
+    });
+}
+
+/// A required plugin runs on every blog, and neither the operator's per blog
+/// switch nor a blog's own owner can disable it on one.
+#[test]
+fn a_required_plugin_cannot_be_disabled_by_a_blog() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let owner = plain_user(app).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4m-ra", owner.id).await;
+        let machine_a = machine_of(app, tenant_a).await;
+        catalogue(app, BlogPolicy::Required).await;
+        let installed = app.state.network_enabled_plugins();
+
+        let context = tenant_scope::scope(
+            scope_of(tenant_a),
+            trovato_kernel::routes::helpers::user_context_for(&app.state, &owner),
+        )
+        .await;
+        assert!(
+            context.can(blog_plugins::ADMINISTER_BLOG_PLUGINS),
+            "the owner holds it"
+        );
+        let by_owner = tenant_scope::scope(
+            scope_of(tenant_a),
+            blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, false),
+        )
+        .await;
+        assert_eq!(by_owner, Err(MemberRefusal::Required));
+        assert!(
+            blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, false)
+                .await
+                .is_err(),
+            "a required plugin was switched per blog"
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM plugin_tenant WHERE plugin = $1")
+            .bind(ROUTES_PLUGIN)
+            .fetch_one(&app.db)
+            .await
+            .expect("count rows");
+        assert_eq!(rows, 0, "a refusal stored a row");
+        assert_eq!(plugins_on(app, &host_a).await, (true, true), "still on A");
+        let offered = blog_plugins::offered_to(tenant_a, &installed);
+        assert!(
+            offered
+                .iter()
+                .any(|o| o.plugin == ROUTES_PLUGIN && o.enabled && !o.switchable),
+            "a required plugin is listed as on and fixed: {offered:?}"
+        );
+    });
+}
+
+/// A network only plugin never runs on a blog's own host and is never
+/// offered to or enabled by a blog; the network host runs it.
+#[test]
+fn a_network_only_plugin_is_never_offered_to_or_enabled_by_a_blog() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let owner = plain_user(app).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4m-na", owner.id).await;
+        let machine_a = machine_of(app, tenant_a).await;
+        catalogue(app, BlogPolicy::NetworkOnly).await;
+        let installed = app.state.network_enabled_plugins();
+
+        assert!(
+            blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, true)
+                .await
+                .is_err(),
+            "the operator enabled a network only plugin on a blog"
+        );
+        let context = tenant_scope::scope(
+            scope_of(tenant_a),
+            trovato_kernel::routes::helpers::user_context_for(&app.state, &owner),
+        )
+        .await;
+        let by_owner = tenant_scope::scope(
+            scope_of(tenant_a),
+            blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, true),
+        )
+        .await;
+        assert_eq!(by_owner, Err(MemberRefusal::NotOffered));
+        assert!(
+            !blog_plugins::offered_to(tenant_a, &installed)
+                .iter()
+                .any(|o| o.plugin == ROUTES_PLUGIN || o.plugin == FORMS_PLUGIN),
+            "a network only plugin was offered"
+        );
+        assert_eq!(
+            plugins_on(app, &host_a).await,
+            (false, false),
+            "it ran on A"
+        );
+        let (status, _) = get_on(app, NETWORK_HOST, PLUGIN_ROUTE).await;
+        assert_eq!(status, StatusCode::OK, "the network host runs it");
+    });
+}
+
+/// An operator assigned plugin runs only on the blogs the operator enabled it
+/// for; no blog's own roles list, enable or disable it, not even on a blog it
+/// runs on; a blog it is not assigned to answers as if it were absent.
+#[test]
+fn an_operator_assigned_plugin_runs_only_where_the_operator_put_it() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let owner = plain_user(app).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4m-oa", owner.id).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4m-ob", owner.id).await;
+        let machine_a = machine_of(app, tenant_a).await;
+        catalogue(app, BlogPolicy::OperatorAssigned).await;
+        let installed = app.state.network_enabled_plugins();
+        let member = |tenant: Uuid, enabled: bool| {
+            let installed = installed.clone();
+            let owner = owner.clone();
+            tenant_scope::scope(scope_of(tenant), async move {
+                let context =
+                    trovato_kernel::routes::helpers::user_context_for(&app.state, &owner).await;
+                blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
+                    .await
+            })
+        };
+
+        assert_eq!(member(tenant_a, true).await, Err(MemberRefusal::NotOffered));
+        assert!(!plugins_on(app, &host_a).await.0, "a blog role assigned it");
+
+        for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
+            blog_plugins::set_for_blog(&app.db, &machine_a, plugin, true)
+                .await
+                .expect("the operator assigns it to A");
+        }
+        assert_eq!(plugins_on(app, &host_a).await, (true, true), "on A");
+        assert_eq!(
+            plugins_on(app, &host_b).await,
+            (false, false),
+            "absent on B"
+        );
+        assert_eq!(
+            member(tenant_a, false).await,
+            Err(MemberRefusal::NotOffered)
+        );
+        assert_eq!(member(tenant_b, true).await, Err(MemberRefusal::NotOffered));
+        for tenant in [tenant_a, tenant_b] {
+            assert!(
+                !blog_plugins::offered_to(tenant, &installed)
+                    .iter()
+                    .any(|o| o.plugin == ROUTES_PLUGIN),
+                "an operator assigned plugin was listed to a blog"
+            );
+        }
+        assert_eq!(
+            plugins_on(app, &host_a).await,
+            (true, true),
+            "A's owner switched it off"
+        );
+    });
+}
+
+/// A user who can sign in with [`PASSWORD`], removed afterwards.
+async fn user_with_password(app: &TestApp) -> trovato_kernel::models::User {
+    let name = format!("bg4m_{}", &Uuid::now_v7().simple().to_string()[16..]);
+    app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
+        .await;
+    let user = trovato_kernel::models::User::find_by_name(&app.db, &name)
+        .await
+        .expect("load the user")
+        .expect("the user exists");
+    let (db, id) = (app.db.clone(), user.id);
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    user
+}
+
+/// A blog's own role switches only what it is offered, and never reaches
+/// plugin code: the network's plugin screens and the switch that enables a
+/// plugin network wide refuse a blog's owner on the blog's own host, and
+/// nothing changes. A role without the permission switches nothing.
+#[test]
+fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let owner = user_with_password(app).await;
+        let author = plain_user(app).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4m-ca", owner.id).await;
+        let machine_a = machine_of(app, tenant_a).await;
+        trovato_kernel::services::blog_roles::add_member(
+            &app.db,
+            &machine_a,
+            &author.name,
+            &[trovato_kernel::services::blog_roles::AUTHOR],
+        )
+        .await
+        .expect("add the author");
+        catalogue(app, BlogPolicy::BlogChoice).await;
+        let installed = app.state.network_enabled_plugins();
+        let switch = |user: trovato_kernel::models::User, enabled: bool| {
+            let installed = installed.clone();
+            tenant_scope::scope(scope_of(tenant_a), async move {
+                let context =
+                    trovato_kernel::routes::helpers::user_context_for(&app.state, &user).await;
+                blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
+                    .await
+            })
+        };
+
+        // The author holds no `administer blog plugins`.
+        assert_eq!(
+            switch(author.clone(), true).await,
+            Err(MemberRefusal::Denied)
+        );
+        // Off the blog's host there is no blog to switch it on.
+        let context = trovato_kernel::routes::helpers::user_context_for(&app.state, &owner).await;
+        assert_eq!(
+            blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, true).await,
+            Err(MemberRefusal::NotOnABlog)
+        );
+        // The owner may: the switch is the blog's.
+        assert_eq!(switch(owner.clone(), true).await, Ok(true));
+        assert!(plugins_on(app, &host_a).await.0, "the owner enabled it");
+        assert_eq!(switch(owner.clone(), false).await, Ok(true));
+        assert!(!plugins_on(app, &host_a).await.0, "the owner disabled it");
+
+        // The plugin code is the operator's.
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        let before: Vec<(String, i16, String)> = sqlx::query_as(
+            "SELECT name, status, version FROM plugin_status WHERE name = ANY($1) ORDER BY name",
+        )
+        .bind([ROUTES_PLUGIN, FORMS_PLUGIN])
+        .fetch_all(&app.db)
+        .await
+        .expect("read the catalogue");
+        let (listing, _) = send(app, &host_a, &cookies, Method::GET, "/admin/plugins", None).await;
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/plugins/toggle")
+                    .header(header::HOST, &host_a)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("X-CSRF-Token", csrf(app, &host_a, &cookies).await)
+                    .body(Body::from(format!("disable={ROUTES_PLUGIN}")))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let toggled = response.status();
+        let after: Vec<(String, i16, String)> = sqlx::query_as(
+            "SELECT name, status, version FROM plugin_status WHERE name = ANY($1) ORDER BY name",
+        )
+        .bind([ROUTES_PLUGIN, FORMS_PLUGIN])
+        .fetch_all(&app.db)
+        .await
+        .expect("read the catalogue again");
+        assert_eq!(
+            listing,
+            StatusCode::FORBIDDEN,
+            "a blog owner listed the catalogue"
+        );
+        assert_eq!(
+            toggled,
+            StatusCode::FORBIDDEN,
+            "a blog owner's network plugin switch"
+        );
+        assert_eq!(before, after, "a blog owner changed the catalogue");
+    });
+}
+
+/// Outside a blog's own host on a `host` mode install (the network host, the
+/// CLI, a network wide job) every plugin enabled network wide runs, whatever
+/// its policy and with no per blog row: plugin behaviour there is unchanged.
+#[test]
+fn plugins_off_a_blog_host_behave_as_before() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let network = Scope {
+            tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        };
+        for policy in BlogPolicy::ALL {
+            catalogue(app, policy).await;
+            assert_eq!(
+                contributions_here(app),
+                (true, true, true),
+                "no scope, {policy}"
+            );
+            let on_network = tenant_scope::scope(network, async { contributions_here(app) }).await;
+            assert_eq!(on_network, (true, true, true), "the network host, {policy}");
+            assert!(
+                blog_plugins::active_here(ROUTES_PLUGIN),
+                "no scope, {policy}"
+            );
+        }
+        let (status, _) = get_on(app, NETWORK_HOST, PLUGIN_ROUTE).await;
+        assert_eq!(status, StatusCode::OK, "the network host serves the route");
+    });
+}
+
+/// A plugin's blog content row is stored on its item's blog, whatever writes
+/// it and without naming a blog: a translation written by plain SQL for B's
+/// item is B's, and one for A's item is A's.
+#[test]
+fn a_plugin_blog_content_row_is_stored_on_its_items_blog() {
+    run_test(async {
+        let app = host_app();
+        ensure_item_type(app).await;
+        common::ensure_plugin_tables(app, "trovato_content_translation");
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4m-ta", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4m-tb", admin).await;
+        let item_a = item_on(app, tenant_a, "bg4m translated a", admin, json!({}))
+            .await
+            .expect("A's item");
+        let item_b = item_on(app, tenant_b, "bg4m translated b", admin, json!({}))
+            .await
+            .expect("B's item");
+        {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = ANY($1)")
+                    .bind([item_a, item_b])
+                    .execute(&db)
+                    .await;
+            });
+        }
+        for item in [item_a, item_b] {
+            sqlx::query(
+                "INSERT INTO item_translation (item_id, language, title) VALUES ($1, 'it', 'Tradotto')",
+            )
+            .bind(item)
+            .execute(&app.db)
+            .await
+            .expect("store a translation");
+        }
+        let stored = |item: Uuid| async move {
+            stored_tenant(
+                app,
+                "SELECT tenant_id FROM item_translation WHERE item_id = $1",
+                item,
+            )
+            .await
+        };
+        assert_eq!(stored(item_a).await, Some(tenant_a), "A's translation");
+        assert_eq!(stored(item_b).await, Some(tenant_b), "B's translation");
+    });
+}
+
+/// A single site (default tenant resolution) runs every plugin enabled on it
+/// whatever the stored policies say, with no per blog row: its route
+/// answers and its form alteration shows under every policy, as before.
+#[test]
+fn a_single_site_runs_every_plugin_whatever_its_policy() {
+    run_test(async {
+        let app = plugins_app();
+        let single_site = single_site_plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        for policy in BlogPolicy::ALL {
+            catalogue(app, policy).await;
+            assert_eq!(
+                blog_plugins::policy_of(ROUTES_PLUGIN),
+                policy,
+                "the snapshot holds the policy"
+            );
+            let (status, _) = get_on(single_site, "localhost", PLUGIN_ROUTE).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "the route on a single site, {policy}"
+            );
+            let (status, login) = get_on(single_site, "localhost", "/user/login").await;
+            assert_eq!(status, StatusCode::OK, "the sign in form, {policy}");
+            assert!(
+                login.contains(FORM_PROBE),
+                "the form alteration on a single site, {policy}"
+            );
+        }
+    });
+}
+
+/// A row a blog's owner stored while the plugin was `blog_choice` does not
+/// keep the plugin running on the blog once the operator makes it
+/// `operator_assigned`; the operator's own row then does. A change that
+/// stores something queues a purge of every cached page, and one that
+/// stores nothing new queues none.
+#[test]
+fn a_blogs_own_enabling_does_not_assign_an_operator_assigned_plugin() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let owner = plain_user(app).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4m-sa", owner.id).await;
+        let machine_a = machine_of(app, tenant_a).await;
+        catalogue(app, BlogPolicy::BlogChoice).await;
+        let installed = app.state.network_enabled_plugins();
+        let member = |enabled: bool| {
+            let installed = installed.clone();
+            let owner = owner.clone();
+            tenant_scope::scope(scope_of(tenant_a), async move {
+                let context =
+                    trovato_kernel::routes::helpers::user_context_for(&app.state, &owner).await;
+                blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
+                    .await
+            })
+        };
+        // Nothing else in this file drains: what is pending now is dropped,
+        // and what is pending next is this test's.
+        trovato_kernel::edge_cache::drain_now_with(app.state.tap_dispatcher(), &app.db).await;
+        assert!(!trovato_kernel::edge_cache::everything_pending());
+
+        assert_eq!(member(true).await, Ok(true), "the owner enables it");
+        assert!(
+            trovato_kernel::edge_cache::everything_pending(),
+            "a change queued no edge cache purge"
+        );
+        trovato_kernel::edge_cache::drain_now_with(app.state.tap_dispatcher(), &app.db).await;
+        assert_eq!(member(true).await, Ok(false), "already enabled");
+        assert!(
+            !trovato_kernel::edge_cache::everything_pending(),
+            "a switch that stored nothing queued a purge"
+        );
+        assert!(
+            plugins_on(app, &host_a).await.0,
+            "on A by the owner's choice"
+        );
+
+        blog_plugins::set_policy(&app.db, ROUTES_PLUGIN, BlogPolicy::OperatorAssigned)
+            .await
+            .expect("the operator assigns it from now on");
+        assert!(
+            !plugins_on(app, &host_a).await.0,
+            "the owner's own row assigned an operator assigned plugin"
+        );
+        assert!(
+            blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, true)
+                .await
+                .expect("the operator assigns it to A"),
+            "the operator's row is a change"
+        );
+        assert!(plugins_on(app, &host_a).await.0, "on A by the operator");
+    });
+}
+
+/// A blog's switch decided on a policy the operator is replacing does not
+/// land after the replacement: while the operator's policy change is
+/// uncommitted the owner's switch waits, then decides on the new policy and
+/// stores nothing.
+#[test]
+fn a_blog_switch_waits_for_the_operators_policy_change() {
+    run_test(async {
+        let app = plugins_app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        let owner = plain_user(app).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4m-wa", owner.id).await;
+        catalogue(app, BlogPolicy::BlogChoice).await;
+        let installed = app.state.network_enabled_plugins();
+        let context = tenant_scope::scope(
+            scope_of(tenant_a),
+            trovato_kernel::routes::helpers::user_context_for(&app.state, &owner),
+        )
+        .await;
+
+        // The operator's change, held uncommitted.
+        let mut operator = app.db.begin().await.expect("begin the operator's change");
+        sqlx::query("UPDATE plugin_blog_policy SET policy = 'operator_assigned' WHERE plugin = $1")
+            .bind(ROUTES_PLUGIN)
+            .execute(&mut *operator)
+            .await
+            .expect("change the policy");
+        let switch = tokio::spawn({
+            let db = app.db.clone();
+            let installed = installed.clone();
+            let context = context.clone();
+            tenant_scope::scope(scope_of(tenant_a), async move {
+                blog_plugins::set_by_member(&db, &context, &installed, ROUTES_PLUGIN, true).await
+            })
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        operator
+            .commit()
+            .await
+            .expect("commit the operator's change");
+        let decided = switch.await.expect("the switch task");
+        let _ = blog_plugins::reload(&app.db).await;
+
+        assert_eq!(
+            decided,
+            Err(MemberRefusal::NotOffered),
+            "the switch decided on the policy the operator replaced"
+        );
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM plugin_tenant WHERE plugin = $1 AND tenant_id = $2",
+        )
+        .bind(ROUTES_PLUGIN)
+        .bind(tenant_a)
+        .fetch_one(&app.db)
+        .await
+        .expect("count A's rows");
+        assert_eq!(rows, 0, "the stale switch stored a row");
     });
 }

@@ -106,7 +106,7 @@ refuses the call with a documented error rather than truncating it.
 | **Forms** | `tap_form_alter` | the form as JSON (`form_id`, `elements`, `libraries`) | the form, altered; plugins chain in weight order |
 | **Forms** | `tap_form_validate` | `{form_id, values}` (rendered inputs only, no passwords) | `{}` or `{"errors": ["msg" or {"field", "message"}]}` |
 | **Forms** | `tap_form_submit` | `{form_id, values, item_id}` | ignored; fires once after a successful save |
-| **Forms** | `tap_form_ajax` | `{trigger, form_id, values}` (CSRF, form access checked; full host API) | `{"commands": [...]}` or `{}` |
+| **Forms** | `tap_form_ajax` | `{trigger, form_id, item_id, values}` (CSRF, form access checked; `item_id` is the edited item or `null`; full host API) | `{"commands": [...]}` or `{}` |
 | **System** | `tap_menu` | - | `Vec<MenuDefinition>` |
 | **System** | `tap_perm` | - | `Vec<PermissionDefinition>` |
 | **System** | `tap_admin_nav` | - | `Vec<AdminNavDefinition>` |
@@ -136,6 +136,7 @@ FieldType::CategoryReference("topics".into())      // Tags of one category
 FieldType::Link                             // {"uri", "title"?, "new_tab"?}
 FieldType::List                              // chosen key; allowed_values in settings
 FieldType::Telephone                         // {"value", "e164"?}
+FieldType::DateTime                          // {"value", "zone", "utc"} (utc computed by the kernel)
 FieldType::Plugin { kind: "myplugin:point".into() }  // a kind a plugin declares (tap_field_kinds)
 ```
 
@@ -332,10 +333,13 @@ host::queue_push_to("owner_plugin", "notify", &payload)?;   // Err(-42) when ref
 ### Mail
 Needs `mail` in `host_interfaces`. Mailing a member also needs `mail_users = true`
 under [capabilities]; the kernel resolves the address and adds an unsubscribe link.
+Mailing an address the plugin supplies needs `mail_addresses = true` too and the
+operator naming the plugin in `PLUGIN_MAIL_ADDRESS_ALLOW`.
 Many recipients: `queue_push` one job per recipient, send from `tap_queue_worker`.
 ```rust
 host::mail_send_to_site_contacts("Subject", "Body", &[])?;  // site contact only
 host::mail_send_to_user(&user_id, "Subject", "Body")?;      // one member, by id
+host::mail_send_to_address(&guest, "Subject", "Body")?;    // one address, two grants
 ```
 
 ### Items
@@ -433,6 +437,7 @@ let n = db::update("my_votes", &json!({"score": 0}),
 let n = db::delete("my_votes", &json!([{"field": "voter", "op": "in", "value": ["a", "b"]}]))?;
 let row = db::upsert("my_votes", &json!({"k": k, "score": 3}), &json!({"target": ["k"]}))?;
 let n = db::insert_many("my_votes", &rows)?;                      // ≤ 500, all or none; Err(-82)
+let out = db::batch(&ops)?;                                       // ≤ 50 ops, one transaction; "guard": true, Err(-87) / Err(-88)
 ```
 `raw_sql = true` opens `host::query_raw`/`execute_raw` with no viewer, stage or
 language; the admin listing and the boot log name every holder. Before asking

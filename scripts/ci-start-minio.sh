@@ -28,6 +28,15 @@ PASSWORD="$(openssl rand -hex 24)"
 
 mkdir -p "$DATA/$BUCKET"
 docker rm -f "$NAME" >/dev/null 2>&1 || true
+# The registry (cgr.dev) sometimes fails a layer download for a moment; pull with
+# a few spaced attempts so one bad response does not fail a whole CI run.
+pulled=0
+for attempt in 1 2 3 4 5; do
+  if docker pull --quiet "$IMAGE" >/dev/null; then pulled=1; break; fi
+  echo "docker pull of the MinIO image failed (attempt $attempt of 5)" >&2
+  sleep $((attempt * 5))
+done
+[ "$pulled" -eq 1 ] || { echo "::error::could not pull the MinIO image" >&2; exit 1; }
 # Run as the runner user: the image's own user (65532) cannot write a directory
 # the runner created, which Linux enforces and a Mac bind mount hides.
 docker run -d --name "$NAME" --user "$(id -u):$(id -g)" -p "127.0.0.1:$PORT:9000" -v "$DATA:/data" \

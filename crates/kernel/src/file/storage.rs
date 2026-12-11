@@ -924,13 +924,23 @@ impl FileStorage for LocalFileStorage {
     async fn delete(&self, uri: &str) -> Result<()> {
         let path = self.parse_uri(uri)?;
 
-        if path.exists() {
-            fs::remove_file(&path)
-                .await
-                .context("failed to delete file")?;
-            debug!(uri = %uri, "file deleted");
-        } else {
-            warn!(uri = %uri, "file not found for deletion");
+        // One step, not a check and then a removal: another remover (a second
+        // server's sweep, the command that handed an import over) can take
+        // the file between the two, and a file already gone is what a delete
+        // asks for.
+        match fs::remove_file(&path).await {
+            Ok(()) => debug!(uri = %uri, "file deleted"),
+            // A path under a regular file cannot exist either, as the check
+            // this replaced found.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                warn!(uri = %uri, "file not found for deletion");
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("failed to delete file")),
         }
 
         Ok(())
@@ -1042,6 +1052,53 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert!(left.is_empty(), "the sentinel was left behind: {left:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two servers removing the same file at once (an import's upload: the
+    /// command that handed it over, and a server's sweep of finished jobs)
+    /// both succeed: a file another remover took first is removed, not an
+    /// error. B575b: the check for the file and its removal were two steps, and
+    /// a remover that lost the race between them failed with "No such file".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_deletes_of_one_file_all_succeed() {
+        /// Removes the test's directory however the test ends.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("trovato-deletes-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _scratch = Scratch(dir.clone());
+        let storage = std::sync::Arc::new(LocalFileStorage::new(&dir, "https://example.com"));
+        const REMOVERS: usize = 8;
+        let mut failures = Vec::new();
+        for round in 0..200 {
+            let uri = format!("local://race-{round}.json");
+            storage.write(&uri, b"{}\n").await.unwrap();
+            let start = std::sync::Arc::new(tokio::sync::Barrier::new(REMOVERS));
+            let removers: Vec<_> = (0..REMOVERS)
+                .map(|_| {
+                    let (storage, start, uri) = (storage.clone(), start.clone(), uri.clone());
+                    tokio::spawn(async move {
+                        start.wait().await;
+                        storage.delete(&uri).await
+                    })
+                })
+                .collect();
+            for remover in removers {
+                if let Err(e) = remover.await.unwrap() {
+                    failures.push(format!("{uri}: {e:#}"));
+                }
+            }
+            assert!(!storage.exists(&uri).await.unwrap(), "{uri} is gone");
+        }
+        assert!(
+            failures.is_empty(),
+            "{} failed: {failures:?}",
+            failures.len()
+        );
     }
 
     #[tokio::test]

@@ -201,6 +201,20 @@ fn two_blogs_on_two_hosts_render_their_own_themes() {
         let (_, b) = page(app, &host_b, "/user/login").await;
         assert!(b.contains(HARBOUR_CSS), "blog B draws Harbour");
         assert!(!b.contains(LAKESIDE_CSS), "and nothing of Lakeside");
+        // Harbour replaces base.html and has palettes: its template links
+        // the blog's sheet after its own and carries the colour scheme.
+        let own = b.find(HARBOUR_CSS).unwrap();
+        let sheet = b
+            .find("href=\"/_theme/")
+            .expect("blog B links its own sheet");
+        assert!(sheet > own, "after Harbour's sheet, so it wins");
+        assert!(b.contains("data-scheme-default=\"device\""));
+        assert!(b.contains("/static/js/scheme.js"));
+        assert!(b.contains("<fieldset class=\"scheme-choice\" hidden>"));
+        assert!(
+            !a.contains("scheme-choice") && !a.contains("scheme.js"),
+            "Lakeside has no palettes"
+        );
 
         // Blog C stores nothing: the network default, which is unset, so
         // stock; never the default tenant's Harbour.

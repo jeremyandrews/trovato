@@ -414,6 +414,15 @@ pub struct PluginCapabilities {
     #[serde(default)]
     pub mail_users: bool,
 
+    /// Whether this plugin may call `mail.send-to-address`: mail one address
+    /// the plugin supplies, such as a booking guest's. Defaults to `false`.
+    ///
+    /// Half of a double opt in: the operator must also name the plugin in
+    /// `PLUGIN_MAIL_ADDRESS_ALLOW`. Without both the call is refused
+    /// ([`trovato_sdk::host_errors::ERR_MAIL_ADDRESS_DENIED`]).
+    #[serde(default)]
+    pub mail_addresses: bool,
+
     /// Maximum total bytes a single streaming HTTP fetch (`http-open` /
     /// `http-read`, P11e / D-50) may transfer over the wire, in bytes.
     ///
@@ -581,6 +590,8 @@ pub const KNOWN_TAPS: &[&str] = &[
     // Groups (B298a): an item or a user joined, left, or changed state or
     // individual roles in a group. A notification.
     "tap_group_relationship",
+    // A vote was cast, changed or retracted (B294a). A notification.
+    "tap_vote",
 ];
 
 /// Host interface names a plugin may declare under `[capabilities].host_interfaces`.
@@ -617,6 +628,8 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "geo",
     // Membership as the acting user (added by B298c).
     "group-api",
+    // Convert a stored document to Markdown (added by B297c).
+    "doc-convert",
 ];
 
 fn default_true() -> bool {

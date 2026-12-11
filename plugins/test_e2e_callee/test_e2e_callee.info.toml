@@ -17,4 +17,4 @@ files = ["migrations/001_owned.sql"]
 # (function-not-exported).
 [capabilities]
 host_interfaces = ["logging", "db", "plugin-api"]
-public_functions = ["echo", "big_out", "recurse", "read_undeclared", "greedy_mem", "not_exported"]
+public_functions = ["echo", "whoami", "relay", "big_out", "recurse", "read_undeclared", "greedy_mem", "not_exported"]

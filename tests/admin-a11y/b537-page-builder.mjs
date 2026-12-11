@@ -21,9 +21,9 @@
 //
 // Then it takes the screenshots (1440 and 390 pixels, light and dark, and one
 // full page each) into docs/images/admin-ux/b537/ and runs axe on every screen
-// it shows. Puck's editor markup is rebuilt by B538; the violations it
-// raises today are listed in KNOWN_EDITOR below and expected, and any other
-// violation fails the run.
+// it shows. Any violation fails the run (B538 cleared the editor's known
+// violations: the canvas is now a frame whose components are drawn by the
+// kernel).
 import { chromium } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
 import { fileURLToPath } from 'node:url';
@@ -34,30 +34,6 @@ const ADMIN = process.env.ADMIN_A11Y_USER || 'gen_admin';
 const AUTHOR = process.env.B537_AUTHOR || 'b537_author';
 const EDITOR = process.env.B537_EDITOR || 'b537_copy';
 const OUT = fileURLToPath(new URL('../../docs/images/admin-ux/b537/', import.meta.url));
-
-// Violations in Puck's own editor markup (the canvas, its field panel, the
-// component drawer and the outline), owned by B538, the canvas rebuild,
-// which replaces that markup. Each is a rule id and the element it is
-// reported on; a node counts as known only when it is that element and sits
-// inside the editor (`[data-page-builder]`). Any other node, of these rules
-// or another, is a failure.
-const KNOWN_EDITOR = [
-  // owned by B538, canvas rebuild: a canvas component is a selectable
-  // wrapper (`[data-puck-component]`) holding the component's own link.
-  { id: 'nested-interactive', selector: '[data-puck-component]' },
-  // owned by B538, canvas rebuild: the Text block's Markdown textarea in the
-  // field panel has no label.
-  { id: 'label', selector: 'textarea' },
-  // owned by B538, canvas rebuild: the canvas loader is a span carrying
-  // aria-label with no role.
-  { id: 'aria-prohibited-attr', selector: '[class*="_Loader_"]' },
-  // owned by B538, canvas rebuild: the drawer's category headings
-  // ("layout", "content", "media") are grey on grey, 4.35:1.
-  { id: 'color-contrast', selector: 'button[title^="Collapse"] *' },
-  // owned by B538, canvas rebuild: the empty outline is a list holding a
-  // div ("No items").
-  { id: 'list', selector: '[class*="_LayerTree_"]' },
-];
 
 /** Counts of what a person does: clicks, keystrokes, drags. */
 class Tally {
@@ -97,10 +73,12 @@ class Tally {
     const source = page
       .locator('[class*="DrawerItem-name"]', { hasText: new RegExp(`^${name}$`) })
       .first();
-    const zone = page.locator('[data-puck-dropzone]').first();
+    // The canvas is a frame (B538): its drop zone and components are in it.
+    const canvas = page.frameLocator('#preview-frame');
+    const zone = canvas.locator('[data-puck-dropzone]').first();
     const from = await source.boundingBox();
     const area = await zone.boundingBox();
-    const placed = page.locator('[data-puck-component]');
+    const placed = canvas.locator('[data-puck-component]');
     const count = await placed.count();
     const last = count ? await placed.last().boundingBox() : null;
     const y = last ? last.y + last.height + 20 : area.y + 40;
@@ -148,7 +126,6 @@ async function shoot(page, name, { scroll } = {}) {
 }
 
 const failures = [];
-const baseline = [];
 
 async function axe(page, screen) {
   for (const colorScheme of ['light', 'dark']) {
@@ -159,18 +136,7 @@ async function axe(page, screen) {
     for (const violation of violations) {
       for (const node of violation.nodes) {
         const target = node.target.join(' ');
-        const rule = KNOWN_EDITOR.find((k) => k.id === violation.id);
-        const known =
-          rule !== undefined &&
-          (await page.evaluate(
-            ([selector, kind]) => {
-              const element = document.querySelector(selector);
-              return Boolean(element?.matches(kind) && element.closest('[data-page-builder]'));
-            },
-            [target, rule.selector],
-          ));
-        const row = { screen, colorScheme, id: violation.id, impact: violation.impact, target };
-        (known ? baseline : failures).push(row);
+        failures.push({ screen, colorScheme, id: violation.id, impact: violation.impact, target });
       }
     }
   }
@@ -280,12 +246,10 @@ try {
 }
 
 console.log(JSON.stringify({ itemPath, counts }, null, 2));
-console.log('Known editor violations (owned by B538):');
-console.log(JSON.stringify(baseline, null, 2));
 if (failures.length) {
   console.log('Violations:');
   console.log(JSON.stringify(failures, null, 2));
   process.exitCode = 1;
 } else {
-  console.log('No other violations.');
+  console.log('No violations.');
 }

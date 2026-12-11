@@ -211,6 +211,11 @@ enum Commands {
         #[arg(long)]
         skip_upload_limits: bool,
     },
+    /// Write part of the site as import records, for `trovato import`.
+    Export {
+        #[command(subcommand)]
+        action: ExportAction,
+    },
     /// Apply pending kernel and plugin migrations, under one lock.
     ///
     /// Safe to run from several places at once: a second run waits for the
@@ -320,6 +325,11 @@ enum BlogAction {
         #[command(subcommand)]
         action: BlogRoleAction,
     },
+    /// A blog's domains.
+    Domain {
+        #[command(subcommand)]
+        action: BlogDomainAction,
+    },
     /// Disable a blog: it answers 503 "not available" to everyone but its
     /// own members, live without a restart.
     Disable {
@@ -330,6 +340,43 @@ enum BlogAction {
     Enable {
         /// The blog's machine name.
         machine_name: String,
+    },
+    /// The catalogue plugins a blog runs.
+    Plugin {
+        #[command(subcommand)]
+        action: BlogPluginAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogPluginAction {
+    /// Enable a catalogue plugin on a blog, live without a restart. Only a
+    /// `blog_choice` or `operator_assigned` plugin is switched per blog.
+    Enable {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The plugin's machine name.
+        plugin: String,
+    },
+    /// Disable a catalogue plugin on a blog, live without a restart. Its
+    /// data on the blog is kept.
+    Disable {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The plugin's machine name.
+        plugin: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogDomainAction {
+    /// Add a further domain to a blog, live without a restart. The
+    /// `BASE_DOMAIN` apex is taken only by `default`, the network itself.
+    Add {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The host name to route to the blog.
+        hostname: String,
     },
 }
 
@@ -536,6 +583,21 @@ enum LocaleAction {
         language: String,
         /// The `.po` file.
         file: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExportAction {
+    /// Write the site's groups as import records: group types, the groups,
+    /// memberships with their roles, open invitations and content
+    /// relationships (`docs/design/import.md`, "Groups").
+    ///
+    /// The file imports into a site that has the same users, content types
+    /// and content, and importing it again changes nothing.
+    Groups {
+        /// Write the records here instead of standard output.
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
     },
 }
 
@@ -761,6 +823,17 @@ enum PluginAction {
         /// Plugin machine name.
         name: String,
     },
+    /// Set how a catalogue plugin is offered to blogs in `host` mode, live
+    /// without a restart: `blog_choice` (each blog enables it for itself),
+    /// `required` (on for every blog, the default), `network_only` (never
+    /// on a blog) or `operator_assigned` (only on the blogs the operator
+    /// enables it for, with `trovato blog plugin enable`; no blog sees it).
+    Policy {
+        /// Plugin machine name.
+        name: String,
+        /// `blog_choice`, `required`, `network_only` or `operator_assigned`.
+        policy: String,
+    },
 }
 
 #[tokio::main]
@@ -781,7 +854,7 @@ async fn main() -> Result<()> {
     // other command logs where it always has.
     let log_to_stderr = matches!(
         cli.command,
-        Some(Commands::Stage { .. } | Commands::Ai { .. })
+        Some(Commands::Stage { .. } | Commands::Export { .. } | Commands::Ai { .. })
     );
     let log_receiver = init_tracing(log_to_stderr)?;
 
@@ -831,6 +904,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Some(Commands::Export { action }) => run_export_command(action).await,
         Some(Commands::Migrate {
             status,
             dry_run,
@@ -1250,10 +1324,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // with axum's message instead of an explanation of what to do about it.
     routes::sitemap::ensure_reserved_paths_unclaimed(&plugin_menus)?;
 
-    // Every absolute URL a feed or the sitemap emits is built from SITE_URL,
-    // never from the request's Host header; say so once when it cannot be a
-    // public address.
-    routes::feed::warn_if_site_url_unusable(&state.runtime().site_url);
+    state.site_problems().log();
     warn_missing_field_indexes(&state).await;
     state.reconcile_field_indexes();
 
@@ -1346,6 +1417,12 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             trovato_kernel::middleware::negotiate_language,
+        ))
+        // The shared page cache (B313): directly outside language negotiation,
+        // inside maintenance mode, so a hit has passed every gate above.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trovato_kernel::middleware::page_cache_lookup,
         ))
         // Maintenance mode: a 503 for everyone but a holder of the bypass
         // permission. After the installation check, inside the session layer.
@@ -1880,6 +1957,27 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         PluginAction::Disable { name } => {
             plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
         }
+        PluginAction::Policy { name, policy } => {
+            let parsed = plugin::blog_plugins::BlogPolicy::parse(&policy).with_context(|| {
+                format!(
+                    "unknown policy {policy:?}: use blog_choice, required, network_only or \
+                     operator_assigned"
+                )
+            })?;
+            let changed = plugin::blog_plugins::set_policy(&pool, &name, parsed).await?;
+            println!(
+                "{name} is {parsed} on blogs{}.",
+                if changed { "" } else { " (it already was)" }
+            );
+            if changed {
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                );
+                purge_edge_from_cli(&config).await?;
+            }
+            return Ok(());
+        }
     }
 
     // Install and migrate may write any table a plugin's migrations touch.
@@ -2153,6 +2251,11 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
         .await
         .context("failed to create database pool")?;
     prepare_schema_for_cli(&pool, &config).await?;
+    // A role grant validates `use <format>` against the blogs' own formats,
+    // which this process has not loaded.
+    content::text_format::reload(&pool)
+        .await
+        .context("failed to load the text formats")?;
 
     match action {
         BlogAction::Create {
@@ -2239,11 +2342,59 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
             );
         }
+        BlogAction::Domain {
+            action:
+                BlogDomainAction::Add {
+                    machine_name,
+                    hostname,
+                },
+        } => {
+            let hostname = services::tenant_service::add_domain(
+                &pool,
+                &machine_name,
+                &hostname,
+                config.runtime.base_domain.as_deref(),
+                config.runtime.network_host.as_deref(),
+            )
+            .await?;
+            println!("{hostname} now serves {machine_name}.");
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
+            );
+        }
         BlogAction::Disable { machine_name } => {
             set_blog_enabled(&pool, &config, &machine_name, false).await?;
         }
         BlogAction::Enable { machine_name } => {
             set_blog_enabled(&pool, &config, &machine_name, true).await?;
+        }
+        BlogAction::Plugin { action } => {
+            let (machine_name, plugin_name, enable) = match action {
+                BlogPluginAction::Enable {
+                    machine_name,
+                    plugin,
+                } => (machine_name, plugin, true),
+                BlogPluginAction::Disable {
+                    machine_name,
+                    plugin,
+                } => (machine_name, plugin, false),
+            };
+            let changed =
+                plugin::blog_plugins::set_for_blog(&pool, &machine_name, &plugin_name, enable)
+                    .await?;
+            println!(
+                "{plugin_name} is {} on {machine_name}{}.",
+                if enable { "enabled" } else { "disabled" },
+                if changed { "" } else { " (it already was)" }
+            );
+            if changed {
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                );
+                purge_edge_from_cli(&config).await?;
+            }
         }
     }
     Ok(())
@@ -3216,6 +3367,25 @@ async fn clear_caches(config: &Config, kinds: &[CacheKind]) -> Result<()> {
 /// [`clear_caches`] after a command's write, saying what happened in a line
 /// fit for the terminal: the write has happened either way, so a Redis that
 /// cannot be reached is reported rather than turned into a failure.
+/// Send the edge cache purge a change queued in this process now: the
+/// command ends before a server's drain would run, and the queue is this
+/// process's own. A change to which plugins a blog runs queues a purge of
+/// everything, since a cached page may carry what a plugin rendered.
+async fn purge_edge_from_cli(config: &Config) -> Result<()> {
+    let state = AppState::new(config)
+        .await
+        .context("failed to initialize application state")?;
+    if trovato_kernel::edge_cache::drain_now(&state).await
+        == trovato_kernel::edge_cache::DrainOutcome::Failed
+    {
+        eprintln!(
+            "A purge plugin could not take the edge cache purge; a CDN may serve pages \
+             from before the change until they expire."
+        );
+    }
+    Ok(())
+}
+
 async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
     match clear_caches(config, kinds).await {
         Ok(()) => {
@@ -3302,7 +3472,7 @@ fn init_tracing(to_stderr: bool) -> Result<system_log::SystemLogReceiver> {
     let filter = telemetry::log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let (log_layer, log_receiver) = system_log::SystemLogLayer::new();
 
-    // Trace export, off by default: then no layer wants a Gander span and
+    // Trace export, off by default: then no layer wants a telemetry span and
     // none is ever built (`docs/tracing.md`).
     let export = telemetry::export::ExportSettings::from_env()?;
     let provider = if export.otlp {
@@ -3455,6 +3625,34 @@ fn write_images(
             .map_err(|e| format!("{}: {e}", path.display()))?;
         f.write_all(&img.bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+/// `trovato export`: write records in the import format.
+async fn run_export_command(action: ExportAction) -> Result<()> {
+    use std::io::Write;
+    let config = Config::from_env().context("failed to load configuration")?;
+    match action {
+        ExportAction::Groups { output } => {
+            let pool = db::create_pool(&config).await?;
+            let records = import::export_groups(&pool).await?;
+            let mut text = String::new();
+            for record in &records {
+                text.push_str(&record.to_string());
+                text.push('\n');
+            }
+            match output {
+                Some(path) => {
+                    std::fs::write(&path, text)
+                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    eprintln!("Wrote {} records to {}.", records.len(), path.display());
+                }
+                None => std::io::stdout()
+                    .lock()
+                    .write_all(text.as_bytes())
+                    .context("cannot write to standard output")?,
+            }
+        }
     }
     Ok(())
 }

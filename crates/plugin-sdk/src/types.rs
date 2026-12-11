@@ -310,6 +310,25 @@ pub enum FieldType {
     /// Added in the next release. Additive: a plugin that matches on
     /// `FieldType` needs a `_` arm or this one.
     Telephone,
+    /// A wall clock date and time in an IANA time zone, with the UTC instant
+    /// it names.
+    ///
+    /// Storage format: `{"value": "YYYY-MM-DDTHH:MM[:SS]", "zone": "<IANA
+    /// name>", "utc": "<RFC 3339 instant>"}`, for example `{"value":
+    /// "2026-12-01T22:00", "zone": "America/New_York", "utc":
+    /// "2026-12-02T03:00:00Z"}`. A writer sends `value` and `zone`; the kernel
+    /// computes `utc` (always in UTC, written with a `Z`) on every write and
+    /// ignores one the client sent. A zone the time zone database does not
+    /// know, an unparseable `value`, a missing zone and a local time that does
+    /// not exist in the zone (inside a spring forward gap) are refused. A
+    /// local time that happens twice (a fall back overlap) is the earlier
+    /// instant. Gather sorts and compares the field by `utc`. The field is
+    /// single valued and is not indexed by search. A field's optional
+    /// `settings.default_zone` names the zone its form selects first.
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    DateTime,
     /// A kind of field a plugin declares (an address, a geographic point, a
     /// rating scale): `kind` is `<plugin machine name>:<name>`, and the
     /// kernel looks up its parts in the declaring plugin's [`FieldKind`]
@@ -1664,8 +1683,11 @@ pub struct ApiRequest {
     ///
     /// A plugin serving an HTML form has to put a valid token in it, and
     /// `tap_api` is one call with no way to ask the kernel for one. The kernel
-    /// mints a token per request and hands it over here. Write it into a hidden
-    /// `_token` input and the POST is accepted without any JavaScript:
+    /// hands over a stand in here: write it into the page verbatim (escaping is
+    /// fine, hashing or splitting is not) and the kernel replaces it with a real
+    /// token when the page is served; a page that never writes it mints no
+    /// token. Put it in a hidden `_token` input and the POST is accepted
+    /// without any JavaScript:
     ///
     /// ```ignore
     /// format!(
@@ -1680,7 +1702,7 @@ pub struct ApiRequest {
     ///
     /// Present on a POST as well as a GET: a token is single-use, so a submission
     /// that fails the plugin's own validation has already spent the one it
-    /// arrived with, and re-rendering the form needs this one.
+    /// arrived with, and re-rendering the form needs a fresh one.
     ///
     /// **Empty when the caller authenticated with an `Authorization: Bearer`
     /// token**, which needs no CSRF token and is not being served a form. Treat
@@ -3493,6 +3515,7 @@ mod tests {
                 | FieldType::Link
                 | FieldType::List
                 | FieldType::Telephone
+                | FieldType::DateTime
                 | FieldType::Plugin { .. } => {}
             }
         }
@@ -3500,6 +3523,7 @@ mod tests {
         handled(&FieldType::Link);
         handled(&FieldType::List);
         handled(&FieldType::Telephone);
+        handled(&FieldType::DateTime);
         handled(&FieldType::Plugin {
             kind: "plugin:kind".into(),
         });
@@ -4113,4 +4137,29 @@ mod tests {
                 .is_empty()
         );
     }
+}
+
+/// One result of [`crate::host::search_items`] (B257).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// The item's id.
+    pub id: String,
+    /// The item's content type.
+    #[serde(rename = "type")]
+    pub item_type: String,
+    /// The item's title.
+    pub title: String,
+    /// A highlighted excerpt: **HTML** in which the text is escaped and each
+    /// match is wrapped in `<mark>`. `None` when the user may not see the
+    /// item's body.
+    pub excerpt: Option<String>,
+}
+
+/// A page of [`SearchHit`]s and the total, counted after access filtering.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchHits {
+    /// This page, in the order asked for.
+    pub items: Vec<SearchHit>,
+    /// Every result the user may see, across all pages.
+    pub total: i64,
 }

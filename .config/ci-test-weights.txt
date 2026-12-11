@@ -41,14 +41,17 @@
 # on the others.
 @shard1 0
 @shard2 0
-@shard3 0
+# Shard 3 also runs the doc tests; its passes measured 1202 s against the 1200 s budget
+# in run 47689176235 (B384b) with a planned load equal to the others, so it carries
+# 60 s of fixed cost until the next full remeasure (docs/testing-ci.md, Remeasuring).
+@shard3 60
 @shard4 150
 
 trovato-doc-convert::convert_test 3.5
 trovato-kernel::access_administration_pages_test 4.7
 trovato-kernel::access_agreement_test 36.9
 trovato-kernel::access_decide_test 0.0
-trovato-kernel::access_denied_page_test 5.3
+trovato-kernel::access_denied_page_test 4.7
 trovato-kernel::access_lean_differential_test 0.0
 trovato-kernel::access_properties_test 0.3
 trovato-kernel::access_rules_test 4.6
@@ -84,26 +87,27 @@ trovato-kernel::ai_assistant_test 13.1
 trovato-kernel::ai_background_principal_test 0.7
 trovato-kernel::ai_cost_pricing_test 4.3
 trovato-kernel::ai_provider_test_connection_test 3.9
-trovato-kernel::ai_send_path_test 4.7
+trovato-kernel::ai_send_path_test 4.7 0.4
 trovato-kernel::ai_usage_budget_test 6.6
 trovato-kernel::alias_resolution_test 4.2
+trovato-kernel::anonymous_release_test 4.8
 trovato-kernel::anonymous_write_access_test 7.9
 trovato-kernel::api_ai_assist_test 3.9
 trovato-kernel::api_parity_test 4.1
 trovato-kernel::api_token_auth_test 4.4
 trovato-kernel::api_token_page_test 4.1
 trovato-kernel::api_token_security_test 4.1
-trovato-kernel::appearance_test 14.5
+trovato-kernel::appearance_test 14.5 0.5
 trovato-kernel::audit_trail_test 10.9
 trovato-kernel::background_item_api_test 26.5
 trovato-kernel::blog_listing_test 4.2
 trovato-kernel::book_tree_test 7.7
 trovato-kernel::breadcrumb_trail_test 5.2
-trovato-kernel::cache_metrics_test 5.8
-trovato-kernel::cache_test 6.1
+trovato-kernel::cache_metrics_test 5.8 0.7
+trovato-kernel::cache_test 6.1 0.5
 trovato-kernel::category_reference_import_test 2.0
 trovato-kernel::category_reference_test 5.0
-trovato-kernel::category_term_gather_test 1.8
+trovato-kernel::category_term_gather_test 1.8 0.5
 trovato-kernel::category_test 0.0
 trovato-kernel::client_ip_storage_test 9.0
 trovato-kernel::comment_author_pages_test 4.8
@@ -112,13 +116,13 @@ trovato-kernel::comment_mail_test 9.6
 trovato-kernel::comment_moderation_test 6.5
 trovato-kernel::comment_post_message_test 4.5
 trovato-kernel::comment_site_template_test 6.3
-trovato-kernel::comment_subject_or_body_test 6.4
+trovato-kernel::comment_subject_or_body_test 6.4 0.7
 trovato-kernel::comment_subject_test 4.6
 trovato-kernel::comment_thread_settings_test 5.8
 trovato-kernel::comment_trust_ladder_test 6.2
 trovato-kernel::config_admin_coverage_test 4.7
 trovato-kernel::config_import_test 44.1
-trovato-kernel::config_storage_test 18.5
+trovato-kernel::config_storage_test 4.1
 trovato-kernel::contact_form_test 6.2
 trovato-kernel::content_lock_test 5.0
 trovato-kernel::content_moderation_test 4.9
@@ -127,12 +131,12 @@ trovato-kernel::content_type_edit_keeps_fields_test 4.6
 trovato-kernel::content_type_field_shape_test 4.4
 trovato-kernel::cookie_secure_test 8.2
 trovato-kernel::cron_disconnect_test 4.3
-trovato-kernel::cron_scheduler_test 41.0
-trovato-kernel::cron_stuck_task_test 10.4
+trovato-kernel::cron_scheduler_test 41.0 0.1
+trovato-kernel::cron_stuck_task_test 10.4 0.4
 trovato-kernel::cron_test 0.0
-trovato-kernel::default_log_filter_test 13.8
+trovato-kernel::default_log_filter_test 13.8 0.3
 trovato-kernel::delegated_admin_access_test 5.1
-trovato-kernel::drupal_extract_test 3.6
+trovato-kernel::drupal_extract_test 3.6 0.7
 trovato-kernel::e2e_invocation_test 4.5
 trovato-kernel::edge_cache_test 44.8
 trovato-kernel::edit_form_access_test 5.6
@@ -144,9 +148,9 @@ trovato-kernel::export_stack_test 0.0
 trovato-kernel::external_login_test 4.9
 trovato-kernel::feed_settings_test 4.6
 trovato-kernel::feed_shared_atom_test 5.0
-trovato-kernel::feed_test 9.4
+trovato-kernel::feed_test 9.4 0.6
 trovato-kernel::field_access_plugin_test 4.8
-trovato-kernel::field_access_rest_test 14.8
+trovato-kernel::field_access_rest_test 14.8 0.4
 trovato-kernel::field_access_seam_test 4.0
 trovato-kernel::field_access_write_test 6.6
 trovato-kernel::field_index_template_test 1.2
@@ -157,11 +161,11 @@ trovato-kernel::file_config_entity_test 4.1
 trovato-kernel::file_field_reference_test 5.4
 trovato-kernel::file_field_render_test 4.4
 trovato-kernel::file_record_import_s3_test 6.3
-trovato-kernel::file_record_import_test 8.8
+trovato-kernel::file_record_import_test 8.8 0.5
 trovato-kernel::file_reference_import_test 1.9
 trovato-kernel::file_reference_migration_test 1.8
 trovato-kernel::file_serving_access_test 10.6
-trovato-kernel::file_storage_conformance_test 21.3
+trovato-kernel::file_storage_conformance_test 21.3 0.0
 trovato-kernel::file_storage_s3_serving_test 9.5
 trovato-kernel::form_marker_test 8.4
 trovato-kernel::form_pipeline_test 15.0
@@ -181,8 +185,9 @@ trovato-kernel::gather_entity_table_test 4.3
 trovato-kernel::gather_language_test 0.0
 trovato-kernel::gather_list_filter_test 4.4
 trovato-kernel::gather_pager_test 4.5
+trovato-kernel::gather_paging_ties_test 4.4
 trovato-kernel::gather_permission_test 5.4
-trovato-kernel::gather_query_reload_race_test 2.3
+trovato-kernel::gather_query_reload_race_test 2.3 0.7
 trovato-kernel::gather_relationship_sql_test 4.7
 trovato-kernel::gather_route_alias_test 5.6
 trovato-kernel::gather_row_author_test 6.2
@@ -193,25 +198,28 @@ trovato-kernel::gather_sort_test 4.2
 trovato-kernel::gather_stock_sql_test 0.1
 trovato-kernel::gather_table_format_test 3.9
 trovato-kernel::gather_test 0.0
-trovato-kernel::gather_tile_test 9.9
+trovato-kernel::gather_tile_test 9.9 0.7
 trovato-kernel::gather_translation_overlay_test 3.8
 trovato-kernel::gather_wrapped_field_values_test 4.4
-trovato-kernel::geo_slot_test 20.0
+trovato-kernel::geo_slot_test 20.0 0.6
 trovato-kernel::group_access_agreement_test 8.4
 trovato-kernel::group_anonymous_floor_test 6.2
+trovato-kernel::group_conversation_plan_test 127.0
+trovato-kernel::group_conversation_test 8
 trovato-kernel::group_flows_test 9.4
 trovato-kernel::group_listing_leak_test 5.3
 trovato-kernel::group_screenshot_seed 0.0
 trovato-kernel::group_test 8.7
 trovato-kernel::group_ui_test 6.7
 trovato-kernel::i18n_plural_catalogue_test 3.6
-trovato-kernel::image_metadata_test 7.0
-trovato-kernel::import_change_type_test 9.0
-trovato-kernel::import_delete_test 17.4
-trovato-kernel::import_job_test 11.0
-trovato-kernel::import_long_run_test 6.3
-trovato-kernel::import_security_events_test 8.3
-trovato-kernel::import_test 18.6
+trovato-kernel::image_metadata_test 7.0 0.7
+trovato-kernel::import_change_type_test 9.0 0.5
+trovato-kernel::import_delete_test 17.4 0.3
+trovato-kernel::import_groups_test 30.0 0.3
+trovato-kernel::import_job_test 11.0 0.4
+trovato-kernel::import_long_run_test 6.3 0.7
+trovato-kernel::import_security_events_test 8.3 0.5
+trovato-kernel::import_test 18.6 0.3
 trovato-kernel::integration_test 15.0
 trovato-kernel::interface_text_guard_test 0.4
 trovato-kernel::item_author_test 4.3
@@ -234,7 +242,7 @@ trovato-kernel::language_navigation_test 9.8
 trovato-kernel::language_switcher_tile_test 4.0
 trovato-kernel::lens_config_test 4.4
 trovato-kernel::link_list_telephone_fields_test 4.9
-trovato-kernel::link_list_telephone_import_test 6.3
+trovato-kernel::link_list_telephone_import_test 6.3 0.7
 trovato-kernel::listing_settings_test 4.8
 trovato-kernel::login_page_csp_test 4.0
 trovato-kernel::login_page_test 4.1
@@ -242,8 +250,8 @@ trovato-kernel::login_tile_test 4.4
 trovato-kernel::logout_button_style_test 0.0
 trovato-kernel::logout_test 4.4
 trovato-kernel::mail_admin_test 12.3
-trovato-kernel::mail_queue_test 9.7
-trovato-kernel::mail_slot_test 30.4
+trovato-kernel::mail_queue_test 15.0
+trovato-kernel::mail_slot_test 30.4 0.3
 trovato-kernel::maintenance_mode_test 4.7
 trovato-kernel::media_alt_text_test 4.4
 trovato-kernel::media_listing_access_test 5.7
@@ -254,19 +262,20 @@ trovato-kernel::nav_landmarks_test 4.7
 trovato-kernel::one_administrator_test 3.9
 trovato-kernel::owned_vocabulary_test 9.6
 trovato-kernel::page_builder_components_test 6.6
+trovato-kernel::page_cache_test 41.0
 trovato-kernel::page_meta_head_test 4.4
 trovato-kernel::pagefind_fragment_test 4.2
 trovato-kernel::password_policy_test 8.8
 trovato-kernel::password_reset_pages_test 5.7
 trovato-kernel::password_reset_test 4.2
-trovato-kernel::performance_test 108.4
+trovato-kernel::performance_test 224.8 0.0
 trovato-kernel::permission_grid_save_test 5.9
 trovato-kernel::plugin_access_input_test 7.5
 trovato-kernel::plugin_admin_nav_test 6.4
 trovato-kernel::plugin_api_test 6.9
 trovato-kernel::plugin_background_mail_test 1.1
-trovato-kernel::plugin_crypto_jwt_test 1.7
-trovato-kernel::plugin_field_kinds_test 27.8
+trovato-kernel::plugin_crypto_jwt_test 1.7 0.4
+trovato-kernel::plugin_field_kinds_test 27.8 0.4
 trovato-kernel::plugin_item_api_test 11.7
 trovato-kernel::plugin_mail_rate_limit_test 1.3
 trovato-kernel::plugin_mail_test 8.4
@@ -275,7 +284,7 @@ trovato-kernel::plugin_mail_to_user_test 12.1
 trovato-kernel::plugin_menu_callbacks_test 0.0
 trovato-kernel::plugin_permissions_test 4.3
 trovato-kernel::plugin_query_test 4.5
-trovato-kernel::plugin_queue_v2_test 67.4
+trovato-kernel::plugin_queue_v2_test 67.4 0.2
 trovato-kernel::plugin_surfaces_test 0.3
 trovato-kernel::plugin_test 24.6
 trovato-kernel::plugin_view_output_test 5.7
@@ -301,7 +310,7 @@ trovato-kernel::redirect_query_match_test 7.8
 trovato-kernel::redirect_query_test 7.1
 trovato-kernel::redirect_under_user_test 17.7
 trovato-kernel::redirect_writes_test 4.6
-trovato-kernel::redis_stuck_test 42.7
+trovato-kernel::redis_stuck_test 42.7 0.0
 trovato-kernel::referenced_files_test 4.0
 trovato-kernel::referenced_media_render_test 4.7
 trovato-kernel::refusal_rule_test 4.2
@@ -310,12 +319,13 @@ trovato-kernel::request_timing_test 4.0
 trovato-kernel::revision_history_test 5.0
 trovato-kernel::ritrovo_paired_consumer_test 1.0
 trovato-kernel::roles_admin_test 4.4
-trovato-kernel::scheduled_publishing_form_test 11.6
+trovato-kernel::scheduled_publishing_form_test 11.6 0.5
 trovato-kernel::search_access_test 5.1
 trovato-kernel::search_ai_lockdown_test 5.8
 trovato-kernel::search_analytics_test 3.9
 trovato-kernel::search_coverage_test 4.5
 trovato-kernel::search_endpoints_test 4.1
+trovato-kernel::search_filter_test 5.0
 trovato-kernel::search_expansion_cache_test 3.9
 trovato-kernel::search_index_gates_test 19.5
 trovato-kernel::search_index_writers_test 9.5
@@ -323,7 +333,7 @@ trovato-kernel::search_input_test 5.1
 trovato-kernel::search_link_list_test 4.2
 trovato-kernel::search_pager_test 5.4
 trovato-kernel::search_plugin_access_test 5.9
-trovato-kernel::search_query_test 12.3
+trovato-kernel::search_query_test 12.3 0.5
 trovato-kernel::search_report_test 3.8
 trovato-kernel::search_result_url_test 4.2
 trovato-kernel::search_sentiment_test 5.9
@@ -335,7 +345,7 @@ trovato-kernel::security_event_atomicity_test 5.3
 trovato-kernel::server_timing_test 5.2
 trovato-kernel::session_ended_security_test 4.0
 trovato-kernel::session_management_test 6.2
-trovato-kernel::site_operations_test 6.6
+trovato-kernel::site_operations_test 6.6 0.7
 trovato-kernel::site_queries_test 7.1
 trovato-kernel::site_url_ip_test 4.8
 trovato-kernel::sitemap_test 4.1
@@ -352,18 +362,18 @@ trovato-kernel::system_log_login_test 3.9
 trovato-kernel::telemetry_privacy_test 4.3
 trovato-kernel::template_context_test 6.0
 trovato-kernel::tenant_host_resolution_test 4.8
-trovato-kernel::tenant_isolation_test 32.5
+trovato-kernel::tenant_isolation_test 32.5 0.5
 trovato-kernel::term_autocomplete_test 4.6
 trovato-kernel::text_format_config_test 4.3
 trovato-kernel::text_formats_test 4.6
-trovato-kernel::theme_choice_test 32.7
-trovato-kernel::theme_sheet_test 23.9
+trovato-kernel::theme_choice_test 32.7 0.2
+trovato-kernel::theme_sheet_test 23.9 0.3
 trovato-kernel::theme_test 0.0
 trovato-kernel::tile_audience_test 4.6
 trovato-kernel::tile_search_form_test 4.5
 trovato-kernel::timer_bench_test 0.0
-trovato-kernel::timer_plugin_test 28.5
-trovato-kernel::timer_test 27.7
+trovato-kernel::timer_plugin_test 28.5 0.5
+trovato-kernel::timer_test 27.7 0.2
 trovato-kernel::tls_connections_test 0.1
 trovato-kernel::tool_proposals_test 5.3
 trovato-kernel::tools_registry_test 0.6
@@ -384,16 +394,16 @@ trovato-kernel::user_directory_test 10.4
 trovato-kernel::user_display_name_test 10.8
 trovato-kernel::user_role_assignment_test 5.6
 trovato-kernel::user_without_mail_test 11.5
-trovato-kernel::user_write_cache_test 6.3
+trovato-kernel::user_write_cache_test 6.3 0.7
 trovato-kernel::vector_store_test 3.9
 trovato-kernel::version_sync 0.0
 trovato-kernel::viewer_name_test 4.2
 trovato-kernel::webauthn_authentication_test 4.6
 trovato-kernel::webauthn_management_test 4.7
 trovato-kernel::webauthn_registration_test 4.1
-trovato-kernel::zero_downtime_test 80.6
-trovato-kernel::zz_file_store_cli_test 11.7
-trovato-kernel::zz_operator_cli_test 160.3
+trovato-kernel::zero_downtime_test 80.6 0.4
+trovato-kernel::zz_file_store_cli_test 11.7 0.0
+trovato-kernel::zz_operator_cli_test 160.3 0.6
 trovato-kernel::zz_stage_review_edges_test 9.5
 trovato-kernel::zz_stage_review_test 18.1
 trovato-kernel::zz_stage_revision_test 7.6

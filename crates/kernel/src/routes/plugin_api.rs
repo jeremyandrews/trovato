@@ -50,7 +50,7 @@
 //!   session-establishing round-trip.
 //! - **Forms without JavaScript.** The token is read from the `X-CSRF-Token`
 //!   header or from a `_token` field in a form-urlencoded body, and the plugin
-//!   is handed a freshly minted token in [`ApiRequest::csrf_token`] to render
+//!   is handed a stand in for a token in [`ApiRequest::csrf_token`] to render
 //!   into a hidden input. A plain HTML `<form>` cannot set a header, so before
 //!   both halves existed a plugin-served form was refused with 403 whatever it
 //!   rendered, and a public-facing plugin needed JavaScript to post anything.
@@ -107,6 +107,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use rand::RngCore;
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
@@ -421,6 +422,12 @@ async fn serve(
     // A disabled plugin serves nothing, the same 404 the gated kernel routes
     // give — a route registered at startup must not outlive its plugin.
     if !state.is_plugin_enabled(&menu.plugin) {
+        // On a blog that does not run it (hosted tenancy part 10), the answer
+        // of a path nothing serves, so the route cannot be told from an
+        // absent one.
+        if state.is_network_enabled(&menu.plugin) {
+            return crate::routes::helpers::render_not_found();
+        }
         return error_response(StatusCode::NOT_FOUND, "Not found");
     }
 
@@ -524,22 +531,14 @@ async fn serve(
         (body, Vec::new(), form_post)
     };
 
-    // A token for the plugin to embed in a form it serves.
-    //
-    // Accepting `_token` is only half of a no-JS form: the plugin also has to be
-    // able to *render* a valid token, and `tap_api` is a one-shot call with no
-    // way to ask for one. So the kernel mints it here, before dispatch, and the
-    // plugin writes it into a hidden input.
-    //
-    // Minted for a POST as well as a GET. Tokens are single-use, so a submission
-    // that fails the plugin's own validation has already spent the one it
-    // arrived with, and re-rendering the form needs a fresh one.
-    //
-    // Not minted for a bearer-authenticated caller: CSRF does not apply to it
-    // (see the module docs), it is an API client rather than a browser, and
-    // minting writes the session store on every request.
+    // A stand in for the token the plugin embeds in a form it serves. `tap_api`
+    // is a one shot call with no way to ask for a token, and minting writes the
+    // session, which a page with no form must not do (it would never be cached
+    // publicly). `finish` swaps the stand in for a real token only when the
+    // plugin's body carries it. Not given to a bearer caller, which needs no
+    // token (see the module docs).
     let csrf_token = if bearer.is_none() {
-        crate::form::csrf::generate_csrf_token(&session).await
+        stand_in_token()
     } else {
         String::new()
     };
@@ -686,6 +685,56 @@ async fn dispatch_api(
     }
 }
 
+/// A random value shaped like a CSRF token (64 lowercase hex digits) and
+/// stored nowhere, so it verifies as nothing.
+fn stand_in_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Replace the stand in `request` carried with one real token, minted only if
+/// the plugin's body or title holds it. A header or a redirect location is left alone,
+/// because a token never belongs in a URL or a cacheable header.
+async fn substitute_csrf_token(session: &Session, request: &ApiRequest, parsed: &mut ApiResponse) {
+    let stand_in = &request.csrf_token;
+    if stand_in.is_empty() {
+        return;
+    }
+    let in_header = parsed
+        .headers
+        .values()
+        .any(|v| v.contains(stand_in.as_str()))
+        || parsed
+            .location
+            .as_deref()
+            .is_some_and(|l| l.contains(stand_in.as_str()));
+    if in_header {
+        tracing::debug!("a plugin put its CSRF token in a header or location; left as is");
+    }
+    // A redirect's body is never served.
+    if parsed.location.is_some() {
+        return;
+    }
+    let hits = |text: &str| -> Vec<usize> {
+        text.match_indices(stand_in.as_str())
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let (in_body, in_title) = (hits(&parsed.body), hits(&parsed.title));
+    if in_body.is_empty() && in_title.is_empty() {
+        return;
+    }
+    // Token and stand in are the same length, so each hit is overwritten where
+    // it lies and the body is not copied.
+    let token = crate::form::csrf::generate_csrf_token(session).await;
+    for (text, at) in [(&mut parsed.body, in_body), (&mut parsed.title, in_title)] {
+        for i in at {
+            text.replace_range(i..i + stand_in.len(), &token);
+        }
+    }
+}
+
 /// Serve a plugin's answer: its form, if it sent one, built and rendered
 /// after the body, then the body themed or as is.
 ///
@@ -701,6 +750,7 @@ async fn finish(
     mut parsed: ApiResponse,
     failed: Option<FailedForm<'_>>,
 ) -> Response {
+    substitute_csrf_token(session, request, &mut parsed).await;
     // A refused redirect is a 500 that shows none of the plugin's messages.
     let redirect = match parsed.location.take() {
         Some(location) => match redirect_response(state, plugin, &parsed, &location) {
@@ -753,6 +803,31 @@ async fn finish(
     if parsed.theme {
         parsed.body = state.theme().render_plugin_output(&parsed.body);
     }
+    // A form of a plugin that sends mail says so when the site cannot send it:
+    // the same notice the kernel's own mail forms show, above the form.
+    let form_html = form_html.map(|html| {
+        let notice_due = parsed.theme
+            && !crate::theme::ThemeEngine::is_admin_path(&request.path)
+            && state.visible_site_problems().is_some_and(|p| p.no_mail)
+            && state
+                .plugin_runtime()
+                .get_plugin(plugin)
+                .is_some_and(|p| p.declares_host_interface("mail"));
+        if !notice_due {
+            return html;
+        }
+        match state
+            .theme()
+            .tera()
+            .render("elements/site-mail-notice.html", &tera::Context::new())
+        {
+            Ok(notice) => notice + &html,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to render the site mail notice");
+                html
+            }
+        }
+    });
     if let Some(html) = form_html {
         parsed.body.push_str(&html);
         if !parsed.theme {
@@ -1417,6 +1492,7 @@ async fn themed_response(
     // pick `page--admin.html` as a suggestion and the themed error page uses
     // to decide the same thing.
     let shell = if crate::theme::ThemeEngine::is_admin_path(path) {
+        crate::routes::helpers::add_site_problems_banner(state, &viewer, &mut context);
         Some(crate::routes::admin_nav::insert_context(state, &viewer, path, &mut context).await)
     } else {
         None

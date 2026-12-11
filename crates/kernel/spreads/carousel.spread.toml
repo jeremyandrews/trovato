@@ -1,0 +1,107 @@
+# The `carousel` spread (docs/design/display.md, section 4): rows as slides
+# in one scroll snap row. Without script it is that row, focusable and
+# scrollable; the kernel `carousel` behaviour adds the controls, the
+# carousel roles, the keys and the loop. Every setting becomes a class of a
+# finite set or a data attribute the behaviour reads; nothing is an inline
+# style.
+label = "Carousel"
+description = "Rows as slides in one row that moves sideways, with buttons, dots and a count."
+rows = "items"
+row_mode = "lens"
+stylesheets = ["css/spreads/carousel.css"]
+classes = ["spread-carousel--peek", "spread-carousel--fade"]
+cell_width = "100vw / per_view"
+
+[[settings]]
+name = "label"
+label = "Name for screen readers"
+help = "Empty is the gather's title."
+type = "text"
+max_length = 120
+default = ""
+
+[[settings]]
+name = "loop"
+label = "Loop: after the last slide comes the first"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "arrows"
+label = "Previous and next buttons"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "dots"
+label = "A dot per slide"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "count"
+label = "Show the count (3 of 12)"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "per_view"
+label = "Slides in view"
+type = "responsive"
+of = "integer"
+min = 1
+max = 4
+default = { base = 1, md = 2, lg = 3 }
+
+[[settings]]
+name = "per_move"
+label = "Slides moved by one press"
+type = "integer"
+min = 1
+max = 4
+default = 1
+
+[[settings]]
+name = "effect"
+label = "Movement"
+help = "A fade shows one slide at a time."
+type = "select"
+default = "slide"
+options = [
+  { value = "slide", label = "Slide" },
+  { value = "fade", label = "Fade" },
+]
+
+[[settings]]
+name = "peek"
+label = "Show the edge of the next slide"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "autoplay"
+label = "Move on by itself"
+help = "Never for visitors who ask for reduced motion; stops while the pointer is over the carousel or focus is in it."
+type = "boolean"
+default = false
+
+[[settings]]
+name = "interval"
+label = "Time on each slide"
+type = "duration"
+min = 2000
+max = 30000
+default = 5000
+
+[[settings]]
+name = "pause_button"
+label = "A button that stops and starts the movement"
+help = "Always on when the carousel moves by itself."
+type = "boolean"
+default = false
+
+# WCAG 2.2.2: moving content has a control that stops it.
+[[constraints]]
+rule = "forces"
+when = "autoplay"
+then = "pause_button"

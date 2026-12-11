@@ -419,8 +419,9 @@ chose for each. `theme_admin` stays network only: the admin is the network's.
 `ThemeSettings::validate(theme: &ThemeInfo, raw: &Value) -> Result<Self>`,
 which parses into the typed struct, checks every value against the kernel
 bounds and the theme's declared options, checks the two web font family cap
-and the font budget, and returns the value to store (part (d) adds the
-adjusted accent; upload checks are part (j)'s). A `theme_settings.<machine name>` write is refused unless that theme
+and the font budget, and returns the value to store: the owner's accent as
+chosen, never the adjusted one, which is derived where it is needed (see
+"Part (d), first half"; upload checks are part (j)'s). A `theme_settings.<machine name>` write is refused unless that theme
 is offered to the blog (`themes_offered` or its `themes_extra`) and installed,
 the same check as `theme_default`. Reads parse the stored JSON field by field
 (`deny_unknown_fields` applies to writes only; on read an unknown key is
@@ -702,8 +703,9 @@ scheduled theme changes, settings import and export (BL candidates later).
 - **Accent.** The owner picks one accent: from three suggested swatches (the chosen
   palette's own accent and the accents of the theme's other two palettes,
   each in the chosen palette's mode) or a colour input, always shown with its hex value and a plain
-  colour name (nearest of about 30 names, "deep teal", "brick red"). On write
-  the kernel derives a light and a dark variant by moving OKLCH lightness
+  colour name (nearest of about 30 names, "deep teal", "brick red"). From
+  it (stored as chosen; see "Part (d), first half") the kernel derives a
+  light and a dark variant by moving OKLCH lightness
   only (hue and chroma kept, chroma reduced only if the colour falls out of
   sRGB gamut), separately per mode, until:
   - links reach 4.5:1 against every surface of that mode;
@@ -808,7 +810,9 @@ scheduled theme changes, settings import and export (BL candidates later).
   variable files do not (part (e) measures each and records it), no
   local subsetting (no font tooling in the repository). Files must cover at
   least Latin Extended A (Italian, Polish); other scripts fall back to the
-  system stack.
+  system stack. No upstream face covers the whole block: each face's gaps
+  are recorded and tested, and the languages they touch are listed in
+  "Part (e), first half".
 - Licences allowed: SIL OFL 1.1, Apache 2.0, MIT, CC0. Each licence's full
   text ships beside the files; Reserved Font Names are recorded in
   `static/fonts/LICENCES.md` (for example "Source" for Source Serif 4).
@@ -1677,7 +1681,15 @@ uses). Nothing had changed since part (b).
   for stock), and `blog_stylesheet()` reading the shared theme map for the
   render's blog (empty with no blog in scope and on `/admin`). No inline
   style or script was added. A theme that replaces `base.html` links what it
-  wants, as before.
+  wants, as before. Since B538 the stock `base.html` links
+  `site_stylesheets()` (`theme::engine::site_stylesheets`), by part:
+  `base`, `theme_css` (stock only), `chain` and `blog`, the same URLs in
+  the same order and the same bytes around them as before. The page builder
+  canvas links the same sheets as one list for the blog's front end,
+  `canvas_stylesheets()`, with `page-builder.css` after it.
+  `theme_stylesheets()` and `blog_stylesheet()` remain for a theme's own
+  `base.html`; the canvas does not follow such a template, only the
+  sheets of the theme's chain.
 - `theme_asset(path=…)`: `/static/themes/<machine name>/<path>?v=<hash>`,
   the first 16 hex characters of the content hash of the file that URL
   serves, computed at start along the theme's chain with `content_hashes`
@@ -1703,3 +1715,322 @@ uses). Nothing had changed since part (b).
   (part (d)); web fonts (part (e)); uploads and the alt text escaping guard
   (part (j), where alt text lives on media items); the customise screen and
   preview (parts (k) and (l)).
+
+## Part (d), first half: what this run built
+
+**Facts rechecked on `origin/main` at `21912ea9` (2026-12-09).** As listed
+for part (c): `Palette` held an id and a name, `ThemeSettings.accent` an
+`#rrggbb` or `None`, `compile.rs` had `RULE_COUNT` 1, `COMPILER` 1 and an
+empty `scheme_blocks`, and the kernel had no colour math. No shipped theme
+declares a palette; only the `bg27b_themes` fixtures and unit test
+manifests do.
+
+- `crates/kernel/src/theme/colour.rs`: `Oklch` and `Oklab`, conversions
+  to and from linear sRGB (Ottosson's matrices), gamut check and chroma
+  reduction (`fit_gamut`, lightness and hue kept), WCAG 2 relative
+  luminance and contrast, APCA Lc (APCA W3 0.0.98G-4g, the SA98G
+  constants), OKLab distance, and `Vision`: typical, protanopia,
+  deuteranopia and tritanopia (Machado, Oliveira and Fernandes 2009,
+  severity 1.0, on linear RGB), tritanopia (Brettel, Viénot and Mollon
+  1997, folded into linear RGB from DaltonLens-Python's model, whose output
+  the tests check against) and achromatopsia (luminance only). Each matrix
+  is a constant with its source.
+- **Token format.** Each `[[palettes]]` table holds `light` and `dark`
+  tables (`light = { page = "oklch(0.985 0.005 230)", … }`, or
+  `[palettes.light]`, the same TOML) with all fifteen tokens: `page`,
+  `surface`, `surface-quote`, `surface-code`, `surface-header`, `text`,
+  `text-muted`, `text-faint`, `border`, `accent`, `ok`, `warn`, `error`,
+  `diff-add`, `diff-del`. A value is `oklch(L C H)` in plain decimals, `L` 0
+  to 1, `C` 0 to 0.4, `H` 0 to 360, parsed into numbers at discovery; the
+  string goes no further, so nothing written in a manifest can reach a
+  stylesheet.
+- `crates/kernel/src/theme/palette.rs`: `Tokens`, `Palette` (moved from
+  `settings.rs`, which re-exports it) and the rules, checked at discovery
+  in both modes for a child's palettes and its base's alike. The theme is
+  refused, with the palette, the mode, the rule and the numbers, when a
+  palette lacks a token set or a token, writes a value any other way, or
+  has: a token outside the sRGB gamut (added here, since contrast of a
+  colour no screen shows means nothing); a light surface, `--surface-header`
+  included, under relative luminance 0.5, or a dark one over 0.05; in dark
+  mode `--page` lightness under 0.18, `--text` lightness over 0.95, body
+  text on `--page` or `--surface` outside 7:1 to 15:1 or under APCA |Lc| 75;
+  in any vision body text under 7:1 on `--page`, `--surface` or either diff
+  tint, muted or faint text under 4.5:1 on `--page` or `--surface`, or
+  `--ok` and `--error`, or `--diff-add` and `--diff-del`, closer than OKLab
+  distance 0.08; or its own accent failing an accent rule.
+- `crates/kernel/src/theme/accent.rs`: `adjust(palette, accent)`, a pure
+  function giving per mode the accent as `Oklch`, `--on-accent` (`--text`
+  or `--page`, whichever has more contrast on the fill, at least 4.5:1),
+  whether it differs from the owner's colour, and a fallback reason. It
+  moves OKLCH lightness only, in steps of 0.001 outwards from the owner's
+  to the first lightness at which the accent reaches 4.5:1 on every surface
+  of the mode (so UI parts their 3:1) and `--on-accent` 4.5:1 on it, in
+  every vision, then halves the last step ten times towards the owner's,
+  so it lands within about a millionth of the nearest passing lightness;
+  with none, the palette's own accent and the reason. Under the polarity
+  rule black on a light palette and white on a dark one always pass, so an
+  owner's colour is always reachable on a palette discovery accepts; the
+  fallback covers a palette built some other way.
+- **Stored and derived.** `ThemeSettings` stores the owner's accent as
+  chosen (`#rrggbb`, or empty for the palette's own) and nothing derived;
+  the adjusted accents are computed from the palette and that input
+  wherever they are needed (the compiler, the customise screen). This
+  replaces the earlier "returns the value to store (part (d) adds the
+  adjusted accent)"; `ThemeSettings::validate` and `choice::write` are
+  unchanged, since adjustment never refuses.
+- **Speed.** In a release build on the Mac Studio, `adjust` takes 82
+  microseconds on average over the 24 hue inputs and the three fixture
+  palettes, 369 at the slowest, and 230 when one mode tries every
+  lightness and falls back; checking a palette takes about 8. So the
+  second half can call it once per blog per theme map rebuild without a
+  cache; nothing calls it yet.
+- **Fixtures.** `bg27b_themes/harbour` declares `bonaccia` (cool, a blue
+  accent) and `burrasca` (warm, a brick accent), and `cove` adds `secca`
+  (green), each passing every rule; the unit tests read their palettes from
+  those files. Body text APCA Lc on `--page`: 99.4, 99.0, 98.9 in light
+  mode and -89.6, -87.6, -89.7 in dark.
+- **Not built here (the second half, BG27db):** compiling the tokens and
+  the adjusted accent into the per blog sheet (the `:root` aliases of the
+  component properties and the scheme blocks), raising `RULE_COUNT` and
+  `COMPILER`, the `base.css` replacements (`--control-border`,
+  `--button-secondary`, the focus ring, `--gradient-hero`), `scheme.js`,
+  the reader control and `data-scheme-default`. Until then no page or
+  stylesheet changes.
+
+## Part (d), second half: what this run built
+
+**Facts rechecked on `origin/main` at `b326bafb` (2026-12-10).** As the
+first half left them: `compile(&ThemeSettings)` wrote one `:root` rule,
+`RULE_COUNT` 1, `COMPILER` 1, `accent::adjust` and `Palette` as described
+above, no caller of either outside their tests. `base.css` also reads
+`--white` (the lightbox, with a white fallback) and `--primary-darker` (the
+primary button's hover, falling back to `--gray-900`), neither declared in
+its `:root`; both are colours a palette must set, so the sheet sets them.
+
+- **The compiler takes the palette.** `compile(settings, palette)`, where
+  `palette` is a `SheetPalette`: the theme's palette the settings chose
+  (`ThemeSchema::palette`) with the owner's accent adjusted to it
+  (`accent::adjust`), `None` for a theme without palettes, whose sheet is
+  byte for byte the part (c) sheet (one rule, no colour, whatever scheme or
+  accent is stored). The adjustment is most of the cost, so the theme map
+  keeps it (`BlogTheme::palette`): a rebuild (`build_map_reusing`, which
+  every save runs while holding `ThemeEngine::lock_applying`) reuses a
+  blog's from the map before when its palette and accent are unchanged, and
+  blogs with the same theme, palette and accent share one; the sheet route
+  reuses the map's. Colours are written by `Oklch::css()` with every number
+  exact (`format!` on `f64`), so an adjusted accent at 4.5:1 stays on its
+  side of the threshold. A token keeps four decimal places when it is read
+  (`Oklch::parse`), however many a theme writes, so every check runs on the
+  colour the sheet holds and the longest palette sheet, every token at four
+  places and the accent at full precision, is 6,136 bytes.
+- **What a palette sheet holds.** `:root`: the part (c) settings, then the
+  colours of the mode it shows (its `color-scheme`, the fifteen tokens with
+  `--accent` the owner's adjusted accent, `--on-accent` and `--on-danger`,
+  each `var(--text)` or `var(--page)`, whichever has more contrast), then
+  the component aliases of "Colour and contrast", declared once. Only the
+  tokens and the derived values repeat per mode.
+- **Selectors** (kernel `&'static str`, so the injection test's character
+  set gained nothing: OKLCH and `color-mix()` are written in it already, and
+  `[`, `]`, `=` and `@` only ever come from these constants). Following the
+  device: `:root` light with `color-scheme: light dark`; `@media
+  (prefers-color-scheme: dark) { :root:not([data-scheme=light]) }` dark;
+  `:root[data-scheme=dark]` dark; `:root[data-scheme=light]` only
+  `color-scheme: light` (its tokens are already on `:root`). A fixed scheme:
+  `:root` that mode; `:root[data-scheme=<other>]` the other; `@media
+  (prefers-color-scheme: light) { :root[data-scheme=device] }` light and the
+  same for dark. Light on a fixed light `:root` needs no
+  `:root[data-scheme=light]` rule: `:root` already says `color-scheme:
+  light`. So every palette sheet has four rules, `RULE_COUNT` is 4, and
+  `COMPILER` is 2, so `store_recompiled` repairs every stored hash.
+- **Changed from the design.** `--primary-50` (the pager link's hover fill,
+  with accent text on it) is `--page`, not the surface with accent mixed in:
+  the adjusted accent is only just 4.5:1 on the surfaces, so any accent in
+  the fill takes the pair under. `--primary-light` is the mix, since
+  `base.css` now reads it only for the default of `--focus-ring`, which the
+  sheet sets to the accent. `--primary-darker` is the accent (a primary
+  button keeps its fill on hover).
+- **`base.css`** gained, in its `:root`, each defaulting to the property
+  its rule read before, so stock (whose `theme.css` sets `--gray-200`,
+  `--gray-300`, `--gray-900` and `--primary-light`) and any theme without
+  palettes draw exactly as before: `--control-border` (text input, select
+  and textarea borders, `var(--gray-200)`), `--button-secondary`
+  (`.button--secondary`, `.btn--secondary:hover`, `var(--gray-200)`),
+  `--button-secondary-hover` (`.button--secondary:hover`,
+  `var(--gray-300)`: one property for both would have changed stock's
+  hover), `--focus-ring` (the input focus shadow, `var(--primary-light)`),
+  `--on-danger` (`.button--danger` text, `var(--on-primary)`), `--skip-link`
+  (`var(--gray-900)`) and `--hero-fill` (the hero lens behind its image,
+  `var(--gray-900)`), and `--button-hover-opacity` (`.btn:hover` and the
+  login button's hover, `0.9`). A palette sheet sets them to `--text-faint`, the text
+  mixed into the surface at 8% and 14%, the accent, `--text` or `--page`,
+  the accent again (the skip link's text is `--on-primary`, so the accent
+  fill keeps it at 4.5:1), a fixed dark `oklch(0.21 0.03 265)`, since the
+  hero's text is always white on a black scrim, and `1`: a hovered primary
+  button faded to 0.9 over the page takes an accent that is only just
+  4.5:1 under it (4.44:1 for one of the 24 hue inputs), and its lift and
+  glow still mark the hover.
+- **Changed from the design: the skip link.** The design points it at
+  `--gradient-hero` and `--on-hero`, but stock's `--gradient-hero` is an
+  indigo gradient while its skip link is solid `--gray-900`, so that would
+  have changed stock; it got its own `--skip-link` instead.
+- **The fixtures' light state colours** were too light to be text (under
+  4.5:1 on the page, where `.text-warn` and the account tables draw them):
+  `--ok` is now `oklch(0.31 0.06 165)`, `--warn` `oklch(0.48 0.1 70)` and
+  `--error` `oklch(0.52 0.18 27)`, and dark `--error` `oklch(0.71 0.16 25)`
+  (0.17 in `burrasca` and `secca`), so `.button--danger` text reaches 4.5:1.
+  The palette rules now refuse such a palette when its theme loads: in
+  typical vision, as the sheet draws them, each state colour at 4.5:1 on
+  `--page`, `--surface` and its own message fill (the colour mixed into the
+  surface at 10%), body text at 4.5:1 on each notice fill, body text on the
+  secondary button's fills (8% and 14%) and muted text on the first, body
+  and muted text on `--surface-header` (the hero), and `--text` or
+  `--page` at 4.5:1 on `--error` (the danger button's label). The mixes
+  are `palette::STATE_FILL`, `BUTTON_SECONDARY` and
+  `BUTTON_SECONDARY_HOVER`, and a compiler test checks they are the fills
+  the sheet draws. Simulated colour vision stays a body text rule.
+- **The page.** `site_stylesheets()` carries `scheme`, the owner's scheme
+  when the blog's sheet has scheme blocks, from the theme map (no row, no
+  cache lookup). Only then does `base.html` put `data-scheme-default` on
+  `<html>`, load `/static/js/scheme.js?v=…` in `<head>` without `defer`,
+  and add the reader control after `{% block footer %}`: a `<fieldset
+  hidden class="scheme-choice">` with the legend "Colour scheme" and the
+  radios "Light", "Dark" and "Device", through `t()`. With no palette the
+  page is byte for byte what it was. `scheme.js` sets `data-scheme` from
+  `localStorage['trovato-scheme']` when it is `light`, `dark` or `device`
+  and ignores anything else, then checks the matching radio (with nothing
+  stored, the owner's scheme), shows the control and stores a change.
+- **Tests.** Unit tests of `compile.rs`, over every palette in the
+  repository: every colour `base.css` reads with `var()` (read from the
+  file, all but `--radius*`, `--shadow*`, `--transition*`, the spacing
+  ones and `--button-hover-opacity`, a number) resolves from the sheet alone in both modes and every scheme, every
+  token is concrete per mode, no alias names itself; a table of every pair
+  `base.css` draws at 4.5:1 for text and 3:1 for borders and focus, with
+  the palette's accent and the 24 hue inputs, and a hovered primary button
+  composited at its opacity over the page and a card; the 3 × 4 × 2 matrix of owner
+  scheme, reader choice and device, resolving the compiler's own selectors
+  by specificity and order; the adjusted accent and `--on-accent` per mode;
+  the injection property test with the scheme, palette and accent among
+  the generated values. The palettes are those of every theme under
+  `themes/`, `crates/kernel/tests/fixtures` and
+  `tests/admin-a11y/fixtures/*/themes`. In a debug build the slowest compile
+  is 49 microseconds and the slowest accent adjustment 3.0 ms (about 0.4 ms in
+  release, BG27da's figure); the largest fixture sheet is 5,615 bytes raw.
+- **A theme that replaces `base.html`** gets neither its palette nor the
+  reader control unless its template does what the kernel's does: read
+  `site_stylesheets()`, link `site.blog` after its own sheet, and with
+  `site.scheme` set write `data-scheme-default` on `<html>`, load
+  `scheme.js` in `<head>` and add the hidden fieldset to the footer. The
+  kernel cannot add them to a template it does not render. The `harbour`
+  fixture does all of it, and `theme_choice_test` checks that its pages
+  link the blog's sheet and carry the control.
+  `tests/admin-a11y/bg27db-scheme.mjs` checks the same matrix, first paint
+  and scripts off in Chromium against a server drawing with the
+  `fixtures/bg27db/themes/marina` theme; it is run by hand.
+- **Not built here:** images marked as diagrams in dark mode (a block
+  editor class and its light backing), a follow up; web fonts (part (e));
+  the `Theme accessibility` job (part (f)).
+
+## Part (e), first half: what this run built
+
+The font files, their licences and their measurements. No page loads them
+yet: `FontId::stack()` still compiles every web face to its system stack,
+and no stylesheet or template changed.
+
+- `static/fonts/<id>/` for each web `FontId`: `roman.woff2`, `italic.woff2`
+  (none for JetBrains Mono, the code face, which loads no italic), the
+  upstream `OFL.txt` and a `SOURCE.md` naming the upstream URL, version, the
+  upstream path of each file (renamed, bytes unchanged) and its SHA-256.
+  All seven families are SIL OFL 1.1; Source Serif 4 alone reserves a font
+  name ("Source"). `static/fonts/LICENCES.md` has one row per family. The
+  stock theme's Inter and JetBrains Mono subsets, already in `static/fonts/`,
+  got a `SOURCE.md` and a row too, so the check covers every font the site
+  serves.
+- Sizes in KB of 1000 bytes, rounded up, against part (b)'s estimates, and
+  why each family is variable or static. The variable files are preferred;
+  a family is static when its variable files do not fit the most a theme
+  may declare (250 KB) for a body face's roman and italic. A static family
+  ships one file per face, because the budget counts one roman and one
+  italic. The two families the six themes use only for headings ship the cut
+  their theme names: Fraunces 9pt Soft SemiBold (Pietra) and Newsreader
+  72pt Bold (Rivista). The body families ship Regular and Italic.
+
+  | Family | Roman KB (estimate) | Italic KB (estimate) | Files and why |
+  |---|---|---|---|
+  | Atkinson Hyperlegible Next | 49 (38) | 53 (40) | variable `wght`, 101 KB for both |
+  | Literata 3.103 | 98 (98) | 99 (104) | static: the variable files are 397 KB each |
+  | Source Serif 4 4.005R | 77 (72) | 60 (64) | static, Text optical size: variable 430 and 347 KB |
+  | Fraunces 1.000 | 29 (84) | 36 (92) | static: variable 196 and 236 KB |
+  | Newsreader | 53 (88) | 56 (90) | static: variable 215 and 240 KB |
+  | Public Sans v2.001 | 34 (46) | 36 (48) | static: no upstream variable WOFF2 |
+  | JetBrains Mono v2.304 | 93 (54) | none | static: no variable WOFF2 in the release |
+
+  What each theme's defaults load: Bolina 246 KB (Atkinson roman, Literata
+  roman and italic), Pietra 166, Cronaca 163 (with JetBrains Mono), Rivista
+  123, Pellicola 70, Foglio nothing. The first four declare a
+  `font_budget_kb` when their parts build them.
+- **Language coverage.** No upstream face maps all of Latin Extended A
+  (U+0100 to U+017F). A test holds each face to its recorded gaps, so it
+  fails when a face loses a letter or a file changes. Every face covers
+  Polish, Czech, Slovak, Croatian, Slovenian, Hungarian, Romanian, Turkish,
+  Maltese, Lithuanian, Latvian, Estonian, Welsh and every Western European
+  language, with the exceptions below. Of the gaps, ŉ is deprecated by
+  Unicode, ſ and ĸ are archaic, and Ĳ ĳ are normally typed as I plus J, so
+  none of these four affects a current orthography. Languages a family does
+  not fully support:
+
+  | Family | Lacks | Languages not fully supported |
+  |---|---|---|
+  | Atkinson Hyperlegible Next | Ĉĉ Ĝĝ Ĥĥ Ĵĵ Ŝŝ Ŭŭ, Ōō, Ŋŋ Ŧŧ, Ĩĩ Ũũ, Ŗŗ, Ŀŀ, Ĕĕ Ĭĭ Ŏŏ, ĸ ŉ ſ | Esperanto; Māori, Hawaiian, Samoan, Tongan, Tuvaluan and Hepburn romanised Japanese (ō); Northern Sami (ŋ ŧ); Greenlandic's old orthography (ĩ ũ ĸ); Kikuyu and Guarani (ĩ ũ); Latgalian and Livonian (ō ŗ, and Latvian's pre-1946 spelling); Catalan only where l·l is typed as the compatibility letter ŀ rather than l, U+00B7, l; breve vowels of Latin prosody and McCune-Reischauer Korean (ĕ ĭ ŏ) |
+  | Source Serif 4 | Ĭĭ, Ĳĳ, Ŧŧ | Northern Sami (ŧ); McCune-Reischauer and Latin prosody (ĭ) |
+  | Fraunces | ŉ ſ; italic also đ | in italic, Croatian, Bosnian, Serbian Latin, Northern Sami and Vietnamese (đ) |
+  | Newsreader, Public Sans | Ĳĳ ŉ ſ | none |
+  | JetBrains Mono | Ĳĳ | none |
+  | Literata | ſ | none |
+
+  These statements cover Latin Extended A only: Romanian's ș and ț (Latin
+  Extended B) and Vietnamese (Latin Extended Additional) need letters no test
+  checks.
+- `static/fonts/metrics.toml`: each face's fallback (Arial for the sans
+  faces, Georgia for the serif ones, Courier New for JetBrains Mono, the one
+  monospace face Windows and macOS both ship) and its `size_adjust`,
+  `ascent_override`, `descent_override` and `line_gap_override` as ratios to
+  four decimals. `size_adjust` is the face's average Latin advance over the
+  fallback's. Both use `xAvgCharWidth` as OS/2 version 1 defined it (the
+  lowercase letters and the space weighted by English frequency), which is
+  the value Arial and Georgia publish. The face's own later
+  `xAvgCharWidth` is skipped because it averages every glyph and so
+  measures coverage. The other three are the face's ascender, descender and
+  line gap (`ttf-parser`'s, which honours `USE_TYPO_METRICS`) over the
+  adjusted em. Only the fallbacks' `unitsPerEm` and average advance enter
+  the formula; they are constants with their source in
+  `crates/kernel/src/theme/fonts_tests.rs`, and the overrides hold only for
+  the face they were computed against, so BG27eb's fallback face names
+  `local("Courier New")` for the code face.
+- `crates/kernel/src/theme/settings.rs`: the face table charges the
+  measured sizes; the budget test's Literata pair is 197 KB.
+- `scripts/check-font-licences.sh` (bash 3.2 and later, no Python) walks
+  `static/fonts/*/`. It requires `OFL.txt` or `LICENSE` whose terms hash
+  (from the licence's first line of terms to the end, whitespace collapsed)
+  to OFL 1.1, Apache 2.0, MIT or CC0 (each licence file there is, if more
+  than one), with nothing above the terms but lines starting "Copyright", the
+  licence's own pointer lines and rules; a copyright line's wording is left
+  to people, as it names the holders. It requires
+  a `SOURCE.md` holding a matching `sha256sum` line for every `.woff2` and
+  naming no missing file, and a `LICENCES.md` row. It refuses any other
+  file, hidden ones included, anything beside the families but
+  `LICENCES.md` and `metrics.toml`, and any symbolic link, never reading a
+  linked `SOURCE.md` or `LICENCES.md`. It runs in `scripts/pre-commit-check.sh` and in the Test
+  job (shard 1). `scripts/ci-scripts-test.sh` runs it on a good fixture
+  (`scripts/fixtures/fonts/good`) and on thirteen broken copies of it.
+- **Tests** (`crates/kernel/src/theme/fonts_tests.rs`, unit tests, no
+  database): the face table against the sizes on disk (an italic on disk
+  with no size in the table fails), the recorded Latin Extended A gaps,
+  and `metrics.toml` against the files; `UPDATE_FONT_METRICS=1` rewrites
+  it. `ttf-parser` and `wuff` (which unpacks WOFF2) are dev dependencies
+  only.
+- **Left for BG27eb:** the `@font-face` rules (`font-display: optional`),
+  the metric matched fallback faces from `metrics.toml`, the preload of the
+  blog's body roman, `--font-code` for a theme's web code face, and
+  `FontId::stack()` naming the web family first. The overrides measure the
+  regular fallback, so a bold heading face (Fraunces SemiBold, Newsreader
+  Bold) falling back to Georgia Bold is matched less closely.

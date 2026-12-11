@@ -108,6 +108,18 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // tenancy part 8, `services::blog_roles`): what a blog's owner role
     // holds. Granted by no migration.
     "administer blog members",
+    // A blog's own item types, gathers and text formats (hosted tenancy part 9):
+    // what a blog's owner role holds to define and edit the blog's own, never
+    // a network definition, which stays `administer site`. Granted by no
+    // migration but the blog owner seeding.
+    "administer blog item types",
+    "administer blog gathers",
+    "administer blog text formats",
+    // Enable and disable, on the blog, the catalogue plugins offered to blogs
+    // (hosted tenancy part 10, `plugin::blog_plugins`). Never install,
+    // upgrade or remove plugin code, which stays the operator's. Granted by
+    // no migration but the blog owner seeding.
+    "administer blog plugins",
     // Content moderation (B158, `content::moderation`): one permission per
     // transition of the Editorial workflow, named as Drupal names them, and
     // the latest (draft) revision of an item ahead of its published one, with
@@ -187,6 +199,7 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     "administer languages",
     "use filtered_html",
     "use full_html",
+    "use markdown",
     "use ai",
     "use ai chat",
     "use ai assistant",
@@ -270,6 +283,18 @@ pub fn is_network_only(permission: &str) -> bool {
         || (permission.starts_with("use ")
             && !permission.starts_with("use editorial transition ")
             && !BLOG_USABLE_FORMAT_PERMISSIONS.contains(&permission))
+}
+
+/// Whether `permission` is `use <format>` for a text format `blog` owns, the
+/// one `use ...` permission outside the network's list a blog role may hold.
+pub fn is_blog_format_permission(blog: Uuid, permission: &str) -> bool {
+    // A format named like a network permission (`ai`, `stages`) never makes
+    // that permission the blog's to hold.
+    !NETWORK_ONLY_PERMISSIONS.contains(&permission)
+        && !KERNEL_PERMISSIONS.contains(&permission)
+        && permission
+            .strip_prefix("use ")
+            .is_some_and(|format| crate::content::text_format::blog_owns(blog, format))
 }
 
 /// A user's assignments on one blog: the names of the roles assigned there
@@ -435,18 +460,25 @@ impl Role {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Get all permissions for this role.
+    /// Get all permissions for this role, sorted by name.
+    ///
+    /// Sorted here rather than by the statement, whose text the performance
+    /// fixtures pin: without an order the rows came in whatever order the
+    /// plan read them, the order written under a sequential scan and the
+    /// key's under an index scan, so two reads of the same rows could differ
+    /// (and a config export of the role with them).
     pub async fn get_permissions<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         role_id: Uuid,
     ) -> Result<Vec<String>> {
-        let permissions = sqlx::query_scalar::<_, String>(
+        let mut permissions = sqlx::query_scalar::<_, String>(
             "SELECT permission FROM role_permissions WHERE role_id = $1",
         )
         .bind(role_id)
         .fetch_all(pool)
         .await
         .context("failed to get role permissions")?;
+        permissions.sort_unstable();
 
         Ok(permissions)
     }
@@ -690,7 +722,7 @@ impl Role {
         for (role, permission) in rows {
             roles.insert(role);
             if let Some(permission) = permission
-                && !is_network_only(&permission)
+                && (!is_network_only(&permission) || is_blog_format_permission(tenant, &permission))
             {
                 permissions.insert(permission);
             }

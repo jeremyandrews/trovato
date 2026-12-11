@@ -219,9 +219,9 @@ in [the test pyramid](testing-pyramid.md).
 | --- | --- | --- |
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
-| One target's test time, both passes | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
-| A shard's integration passes | 1200 s; shard 4, which builds the kernel library in its first pass, 1300 s | the same |
-| The suite's tests, normalized for the runner's speed | 5% over the last `suite` baseline | the same |
+| One target's test time, twice its faster pass, calibrated | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
+| A shard's integration passes, its targets calibrated | 1200 s; shard 4, which builds the kernel library in its first pass, 1300 s; and 1500 s of wall time, as measured (`shard_wall`) | the same |
+| The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-01, below) | `timeout-minutes` on the Test job |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
@@ -336,10 +336,10 @@ measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 
 | Gate | Where it runs | Budget | Fails when |
 | --- | --- | --- | --- |
-| Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times over both passes added up, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt` |
-| Shard | each Test shard, step *Shard time budget* | `shard 1200`, `shard4 1300` | the shard's two integration passes, building and linking included, take more than its budget; it prints the shard's ten most expensive targets |
-| Weights drift | *Test time budgets* job, after the four shards | `drift 2` | a target, divided by its shard's runner index (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
-| Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | the four shards' test time, each divided by its runner index, adds up to more than 5% over the baseline |
+| Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times in its faster pass, doubled and divided by its calibration, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt`; or its slower pass alone does |
+| Shard | each Test shard, step *Shard time budget* | `shard 1200`, `shard4 1300` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget, or more than `shard_wall` seconds of wall time; it prints the shard's ten most expensive targets |
+| Weights drift | *Test time budgets* job, after the four shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
+| Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | the four shards' targets, both passes, each divided by its calibration, add up to more than 5% over the baseline |
 
 How each one measures:
 
@@ -401,6 +401,83 @@ How each one measures:
   runner was slow. [The measurement](design/ci-time-2026-12.md) has the
   runs, the replay and why the time grew.
 
+### What the gates measure since B575a, and why it is stable
+
+On an unchanged commit every gate gives the same verdict on any GitHub
+runner, so a pull request fails a time gate only when it made the tests
+slower. Until B575a about four in ten CI runs were red and most of those
+were these gates judging the runner: in 10 of 18 failed runs of 2026-12-09
+and 10 a time gate was the only failure, and four went green on a rerun of
+the same commit. [The measurement](design/ci-flakes-2026-12/gate-inputs.md)
+rebuilt every gate's input from the job logs of 372 attempts and replayed
+the old and new gates on them. Two statistics do the work, both in
+`measure` in `scripts/ci-time-budgets.sh`:
+
+- **A calibration for each target.** Each target's seconds are divided by
+  `1 - scale + scale * index`. The *index* is the shard's runner index, now
+  the median over the targets weighted at `index_min` seconds or more that
+  carry no scale. A target's *scale*, the third column of its line in
+  `.config/ci-test-weights.txt` (1 when there is none), is the part of its
+  time that moves with the runner. `performance_test`, `redis_stuck_test`
+  and others wait on their own sleeps and timeouts, take as long on a fast
+  runner as on a slow one, and divided by the whole index they read up to
+  half again too high on the fast kind. That was most of what still split
+  the suite gate. `scripts/ci-time-budgets.sh fit <timings dir>...` fits
+  the scales from many shards' timings (the line through each target's time
+  over weight against its runner index); only targets under 0.8 carry one.
+- **The faster of the two passes.** Both passes run the same tests on the
+  same runner minutes apart, so a neighbour, a lock wait or a one off stall
+  slows one of them; the faster is what the code costs. A test slow in both
+  passes is slow in this too.
+
+Per gate:
+
+| Gate | Measures | Was moved by | Replayed: commits split, old then new |
+| --- | --- | --- | --- |
+| Suite | both passes of each target, divided by its calibration, added up | the runner kind, through targets bound by sleeps | 28 of 66, then 0 |
+| Shard | building and setup as measured, plus both passes of each target divided by its calibration | the runner kind (a slow runner took the same shard a fifth longer) | 27 of 284, then 16, all from before B488's bundle, when shards sat at their budgets with 350 to 650 s of building |
+| Weights drift | twice the faster pass, divided by the calibration | one slow pass of a small target (`mail_queue_test` 20.2 s against 9.7) | 15 of 66, then 1 |
+| Target | the tests' own times in the faster pass, doubled, divided by the calibration | a one off wait in one pass (`zz_operator_cli_test`, four tests at 61 to 75 s) | 3 of 284, then 1 (that test stalled in both passes) |
+| Slow test | an integration test's faster pass, divided by its target's calibration; unit and doc tests as before | the same | 1 of 284, then 0 |
+
+Why building is not divided: it took the same on both kinds of runner (356
+and 350 s on indexes 0.75 and 1.11, run 47707548921), so dividing it by an
+index measured on the tests would add noise; a cold cache is still reported,
+not failed. The numbers in `.config/ci-budgets.txt` are unchanged, except
+the suite baseline: the measurement changed, so it was re-measured on the
+run the previous line came from (3291 s then, 3133 s on the new measure),
+with the same 5% tolerance.
+
+Each gate still fails what it should. `scripts/ci-time-budgets-test.sh`
+runs the gates on four pairs of attempts CI recorded (the fixtures in
+`scripts/ci-time-budgets-test/`) and checks that each pair, which the old
+gate split, now gets one verdict, and that a tenth added to the suite (as
+new targets, or as its slowest targets slowed), a target more than doubled,
+six minutes of new tests in one shard, and a test grown past 30 s in both
+passes all still fail. It runs in the Test job's first shard and in
+`scripts/pre-commit-check.sh`, in under ten seconds.
+
+The faster pass and the calibration each hide something, so each has a
+backstop that reads the raw seconds:
+
+- a test whose slower pass alone takes more than three times its budget
+  (90 s, or three times its allowlist line) fails the slow test gate, so a
+  test that is slow only on a used database is still caught;
+- a target whose slower pass alone is over its limit fails the target gate;
+- a shard whose two passes take more than `shard_wall` (1500 s) of wall time
+  fails the shard gate, whatever the runner index says, so a slowdown of
+  every test by one factor, which the index reads as a slow runner, still
+  fails once it costs a quarter more than a shard's budget; no shard
+  with an exact cache took more than 1445 s in the 372 attempts measured;
+- a scale must be under 0.8 (the fit writes none higher), so a weights line
+  cannot take a target out of the index by claiming it moves with the runner.
+
+What is left: a uniform slowdown under that wall ceiling still reads as a
+slow runner; and targets whose time is their own timers (`redis_stuck_test`,
+whose two passes come to 120, 130, 150 or 180 s) or that stall
+(`zz_operator_cli_test`) are fixed in the tests themselves (B575b), since
+the harness cannot time a test's own sleeps.
+
 Every report a gate reads must exist and hold numbers: a missing or empty
 one, a line that is not `<target> [<test>] <seconds>`, a cache result that
 is neither `true` nor `false`, a budget that is not a number, or an
@@ -446,8 +523,8 @@ line per integration target per pass (`pass-N.txt`), one per integration test
 restored an exact cache (`cache-hit.txt`), the doc tests' (`doc.txt`), and the
 nextest JUnit report. To
 rebalance, take several recent runs' artifacts, divide each target's time
-(the sum of its two passes) by its shard's runner index (the suite gate
-prints it), and set each target's weight to the median of that over the
+(the sum of its two passes) by its calibration (`1 - scale + scale *
+index`, with the runner index the suite gate prints), and set each target's weight to the median of that over the
 runs. Dividing by the index keeps the weights on the scale they had, so the
 suite baseline stays comparable, and a target is not weighted by the kind of
 runner it last landed on. Set the `@shard` lines to what each shard's
@@ -455,7 +532,11 @@ integration passes do besides its targets: building the bundle's fixed part
 on every shard (0, since only the differences matter), and on shard 4, which
 has no unit or doc step before its passes, the kernel library and fixture
 build at the start of its first pass (its pass 1 less its tests, less another
-shard's). Set `@per_target` to what one more target costs the first pass's
+shard's). After a refresh, run `scripts/ci-time-budgets.sh fit` over the same
+runs' artifacts (a few dozen shards at least; a target needs eight) and
+write the scales it prints as each listed target's third column, then run
+it again until it prints the same: a scale takes its target out of the
+index, which moves the others a little. Set `@per_target` to what one more target costs the first pass's
 build. Count each fixed cost once, in `@shard` or in `@per_target`, never
 both. The partition is longest first onto the least loaded shard, so the
 weights only need to be right relative to each other.
@@ -493,3 +574,48 @@ cargo nextest run --workspace --lib --bins --profile ci
 cargo nextest list --workspace --run-ignored all --message-format oneline
 cargo test --all --doc -- --list
 ```
+
+That is what CI itself runs. For local work, including by an agent, see "How
+to test fast" in `CONTRIBUTING.md`: `scripts/test-changed.sh` while iterating
+and `scripts/test-all.sh` for the final run. The measurements behind them are
+in `docs/performance/test-suite.md`.
+
+### The flake hunt
+
+A test that fails one run in ten passes most pull requests and reddens the
+rest. `scripts/ci-flake-hunt.sh` runs the integration targets many times the
+way a Test shard does and counts:
+
+```sh
+./scripts/ci-flake-hunt.sh --runs 5                      # every shard, five times
+./scripts/ci-flake-hunt.sh --runs 3 --shard 1 --out /tmp/hunt.md
+./scripts/ci-flake-hunt.sh --runs 20 --filter mail_queue_test
+```
+
+Each run of a shard is `scripts/ci-test-shard.sh` twice on one database,
+with the same partition, the same bundle and `RUST_TEST_THREADS=4`. The
+database is the hunt's own, `<name>_hunt_<pid>` beside the one
+`DATABASE_URL` names: the hunt creates it (and stops if it exists, rather
+than drop a database it did not make), drops and creates it again before
+every run, and drops it at the end, also when interrupted. Two hunts on one
+server never share one. The Redis database `REDIS_URL` names is emptied
+before every run (the hunt speaks to Redis itself, so it takes a host name or
+IPv4 address and plain credentials). `--filter` runs only
+the named targets, in the shards that hold them (the shard script's `ONLY`).
+It never stops at a failure. It prints, and with `--out` writes, a table of
+every test that failed at least once: in how many of the runs, in which
+pass, and the first line of each distinct failure message; a target whose
+process died without a result (a stack overflow, a signal) is a row of its
+own. The exit code is 1 when any test failed. Locally it needs what a shard
+needs (Postgres, Redis, the WASM plugins) and `psql`; a run of shard 1 took
+about ten minutes on a Mac Studio.
+
+In CI it is the *Flake hunt* job of `ci.yml`, four shards at once: on a
+dispatch of the workflow (`gh workflow run ci.yml --ref <branch> -f
+runs=5`; `runs=0` skips it) and nightly on `main`, where it is the only
+job that runs. Each shard's table is
+its job summary and the `flake-hunt-shard-N` artifact, with every pass's
+log. The job may go red; the workflow does not, and it never runs on a pull
+request. `scripts/ci-flake-hunt-test.sh` tests the script itself with
+stand-ins for the shard script, the Postgres client and Redis.
+

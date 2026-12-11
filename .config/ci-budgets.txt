@@ -42,6 +42,18 @@ shard 1200
 # 27 minutes both times.
 shard4 1300
 
+# Since B575a the shard budgets above compare normalized seconds: each
+# target's time divided by its calibration (index_min below), building and
+# setup as measured, so a shard reads the same on either kind of runner (on
+# a runner of index 1, which is the slower kind, it is the wall time, so the
+# budgets keep their numbers). This is the wall time they no longer limit:
+# both passes, on any runner, building included. 1500 s and five minutes of
+# setup and unit step (above) are 30 minutes, the Test job's cancel. Since
+# B488 (2026-12-08 to 10) shards took at most 1165 s of wall time (shard 4).
+# Like the budgets, a shard that restored no exact cache is reported here,
+# not failed.
+shard_wall 1500
+
 # How far the suite's normalized test time (below) may rise over the
 # baseline before a pull request fails, in percent.
 suite_tolerance 5
@@ -66,6 +78,16 @@ drift 2
 # the index, the suite was 1.0% (at most 4.2%) from it. Targets of a few seconds are mostly setup and noise; at 5 s
 # each shard indexes about forty of its targets, and the noise was lowest
 # (2, 3, 8 and 12 s were tried).
+#
+# Since B575a the index leaves out the targets with a scale in
+# .config/ci-test-weights.txt (the part of a target's time that moves with
+# the runner, fitted by `scripts/ci-time-budgets.sh fit`; only targets under
+# 0.8 carry one), and each target is divided by its own calibration, `1 -
+# scale + scale * index`, not by the whole index: a target that waits on its
+# own sleeps and timeouts read up to half again too high on a fast runner.
+# Replayed on 327 suite measurements of 2026-12-03 to 10, the commits CI
+# measured twice or more split their verdict 28 times in 66 before and none
+# after (docs/design/ci-flakes-2026-12/gate-inputs.md).
 index_min 5
 
 # The suite baseline. The LAST `suite` line is the baseline; each is `suite
@@ -85,3 +107,7 @@ suite 3700 | 2026-12-02, runs above: the slowest warm total, 3679 s (46884146442
 suite 4170 | 2026-12-04, 47393319841 (4169, 4150 and 3943 s over three attempts): main itself measures 4063 and 4080 s since B298c and B444 (47371698468, 47389026601); the category term gather tests add about 5 s
 suite 4443 | 2026-12-07, 47803612298: main already measured above the 4170 baseline from runner speed (about ten percent between runs); the search input tests add about 15 s, one of them building a rate limited app so the beacon bucket is tested through the real middleware
 suite 3050 | 2026-12-07, B488 (47885550440, 47890022149, 47895051564, 47896086994: 2937, 2985, 3015 and 3040 s): the first line in normalized test time, the slowest of B488's runs rounded up. Main measured 2831 to 2909 s on this scale before B488, which changed no test: targets that wait on sleeps read high on a fast runner, and in the last two runs the shard holding most of them (performance_test, plugin_queue_v2_test, redis_stuck_test, timer_test) drew one (index 0.70)
+suite 3267 | 2026-12-09, 48408019437: the blog item type, gather and text format isolation tests (tenant_isolation_test) seed blogs, items and definitions on one shared hosted app, adding test time; this is the isolation coverage the part requires
+suite 3291 | 2026-12-10, B297d, 48482793890: the document ingest tests add about 20 s over both passes (twelve tests building one app and running real conversions through the queue); the rest of the rise over the 3050 s baseline is runner speed, as in the lines above
+suite 3133 | 2026-12-10, B575a: the measurement changed (each target divided by its own calibration, the runner index taken over the targets that move with the runner; see index_min above), so the baseline is re-measured the way the 3291 line was, on the same run 48482793890, which reads 3133 s on the new measure; the tolerance is the same 5%. Main measured 3081 to 3185 s on it on 2026-12-10 (docs/design/ci-flakes-2026-12/gate-inputs.md)
+suite 3328 | 2026-12-10, B298d, 48655460007: group_conversation_plan_test seeds 100,000 two member conversations, 190,000 messages and 200,000 memberships so the planner prefers indexes over sequential scans, which is what the test proves; the rest of the rise is runner speed

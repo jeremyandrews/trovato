@@ -137,6 +137,9 @@ pub fn tap_menu() -> Vec<MenuRoute> {
             "X-Kept",
         ]),
         MenuRoute::api("GET", "/tpa/download", "download"),
+        // Lazy CSRF tokens (B549): a page that writes the token twice and
+        // also leaks it into a header.
+        MenuRoute::api("GET", "/tpa/stand-in", "stand_in"),
         MenuRoute::api("GET", "/tpa/redirect", "redirect"),
         MenuRoute::api("POST", "/tpa/checkout", "checkout"),
         // A page entry, to prove the kernel routes only `api` entries here.
@@ -172,6 +175,7 @@ pub fn tap_api(request: ApiRequest) -> ApiResponse {
         "echo_headers" => ApiResponse::json(&request.headers)
             .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
         "download" => download(&request),
+        "stand_in" => stand_in(&request),
         "redirect" => redirect(&request),
         "checkout" => ApiResponse::redirect("/tpa/themed")
             .with_message(StatusMessage::status("Payment started.")),
@@ -220,8 +224,9 @@ fn show_pipeline_form(request: &ApiRequest) -> ApiResponse {
     ApiResponse::themed(
         "A pipeline form",
         format!(
-            "<p id=\"tpa-pipeline-intro\" data-accept-language=\"{}\">Leave a note.</p>",
-            escape_html(request.header("accept-language").unwrap_or_default())
+            "<p id=\"tpa-pipeline-intro\" data-accept-language=\"{}\" data-token=\"{}\">Leave a note.</p>",
+            escape_html(request.header("accept-language").unwrap_or_default()),
+            escape_html(&request.csrf_token)
         ),
     )
     .with_form(serde_json::json!({
@@ -409,7 +414,13 @@ fn upload_attachment(request: &ApiRequest) -> ApiResponse {
     match host::save_item(&serde_json::json!({
         "type": "conference",
         "title": title,
-        "fields": { "field_logo": upload.id },
+        // The conference type marks its dates required, and every write
+        // path judges that.
+        "fields": {
+            "field_logo": upload.id,
+            "field_start_date": "2026-05-01",
+            "field_end_date": "2026-05-02",
+        },
     })) {
         Ok(Some(item)) => ApiResponse::json(&serde_json::json!({
             "item_id": item.id,
@@ -463,6 +474,19 @@ fn download(request: &ApiRequest) -> ApiResponse {
         .with_header("Location", "/elsewhere")
         .with_header("Content-Type", "text/plain")
         .with_header("Link", "</a>\r\nSet-Cookie: plugin=2")
+}
+
+/// The token twice in the body, or as the title of a themed page with
+/// `?themed`, and once in a header the kernel must leave alone.
+fn stand_in(request: &ApiRequest) -> ApiResponse {
+    let token = &request.csrf_token;
+    let response = if request.query.contains_key("themed") {
+        ApiResponse::themed(token, "<p>themed</p>")
+    } else {
+        ApiResponse::with_status(200, format!("first=[{token}] second=[{token}]"))
+            .content_type("text/html; charset=utf-8")
+    };
+    response.with_header("ETag", token)
 }
 
 /// Redirect to `?to=` under `?status=`, 303 when none is given.
@@ -543,10 +567,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_menu_declares_twenty_two_api_routes_with_callbacks() {
+    fn the_menu_declares_twenty_three_api_routes_with_callbacks() {
         let menus = __inner_tap_menu();
         let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "api").collect();
-        assert_eq!(api.len(), 22);
+        assert_eq!(api.len(), 23);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
         assert_eq!(
             api.iter()

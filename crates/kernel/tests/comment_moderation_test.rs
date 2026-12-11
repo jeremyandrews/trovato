@@ -198,7 +198,7 @@ async fn post_comment(app: &TestApp, cookies: &str, item_id: Uuid) -> serde_json
 
     let response = app
         .request_with_cookies(
-            Request::post(format!("/api/item/{item_id}/comments"))
+            Request::post(format!("/api/v1/item/{item_id}/comments"))
                 .header("content-type", "application/json")
                 .header("X-CSRF-Token", &token)
                 .body(Body::from(
@@ -217,7 +217,7 @@ async fn post_comment(app: &TestApp, cookies: &str, item_id: Uuid) -> serde_json
 async fn public_comment_count(app: &TestApp, item_id: Uuid) -> i64 {
     let response = app
         .request(
-            Request::get(format!("/api/item/{item_id}/comments"))
+            Request::get(format!("/api/v1/item/{item_id}/comments"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -466,7 +466,7 @@ fn pending_comments_are_listable_by_status() {
 // Problem 6 — a held comment was readable by id.
 //
 // The listing endpoint filters on status, so a pending, unpublished or spam
-// comment never appears in it. `GET /api/comment/{id}` checked the parent item
+// comment never appears in it. `GET /api/v1/comment/{id}` checked the parent item
 // and then returned the comment whatever its status, so anyone who could see the
 // item could read every held comment on it one id at a time. The two endpoints
 // now agree, with the three exceptions that already exist elsewhere: the
@@ -495,7 +495,7 @@ fn a_held_comment_is_not_readable_by_id() {
         let (reader_cookies, _) = commenter_with(app, &["access content"]).await;
         let response = app
             .request_with_cookies(
-                Request::get(format!("/api/comment/{comment_id}"))
+                Request::get(format!("/api/v1/comment/{comment_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &reader_cookies,
@@ -511,7 +511,7 @@ fn a_held_comment_is_not_readable_by_id() {
         // comment and not about the parent.
         let response = app
             .request_with_cookies(
-                Request::get(format!("/api/item/{item_id}"))
+                Request::get(format!("/api/v1/item/{item_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &reader_cookies,
@@ -527,7 +527,7 @@ fn a_held_comment_is_not_readable_by_id() {
         // posted while it waits.
         let response = app
             .request_with_cookies(
-                Request::get(format!("/api/comment/{comment_id}"))
+                Request::get(format!("/api/v1/comment/{comment_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &author_cookies,
@@ -544,7 +544,7 @@ fn a_held_comment_is_not_readable_by_id() {
             commenter_with(app, &["access content", "administer comments"]).await;
         let response = app
             .request_with_cookies(
-                Request::get(format!("/api/comment/{comment_id}"))
+                Request::get(format!("/api/v1/comment/{comment_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &moderator_cookies,
@@ -576,7 +576,7 @@ fn a_published_comment_is_still_readable_by_id() {
         let (reader_cookies, _) = commenter_with(app, &["access content"]).await;
         let response = app
             .request_with_cookies(
-                Request::get(format!("/api/comment/{comment_id}"))
+                Request::get(format!("/api/v1/comment/{comment_id}"))
                     .body(Body::empty())
                     .unwrap(),
                 &reader_cookies,

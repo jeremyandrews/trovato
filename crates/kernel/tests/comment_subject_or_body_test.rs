@@ -507,7 +507,7 @@ fn the_comment_form_posts_a_comment_with_only_a_subject() {
         ensure_item_type(app).await;
         let (cookies, _) = member(app).await;
         let item = create_item(app, "B348 form create").await;
-        let uri = format!("/api/item/{item}/comments");
+        let uri = format!("/api/v1/item/{item}/comments");
 
         let html = page(app, &cookies, &format!("/item/{item}")).await;
         let (status, body) = post_form(

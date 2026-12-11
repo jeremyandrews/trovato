@@ -33,6 +33,31 @@ use super::helpers::{
 /// The permission every route here takes.
 pub const PERMISSION: &str = "administer text formats";
 
+/// The permission that administers formats on a blog's own host: the blog's
+/// own formats only, never the network's.
+const BLOG_PERMISSION: &str = "administer blog text formats";
+
+/// Require `PERMISSION` on the network host and a single site, and on a blog's
+/// own host `BLOG_PERMISSION`, which opens the blog's own formats alone: a
+/// format named in the path that is not the blog's own (a network format, or
+/// another blog's) answers as a missing one.
+async fn require_format_admin(
+    state: &AppState,
+    session: &Session,
+    format: Option<&str>,
+) -> Result<User, Response> {
+    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        return require_permission(state, session, PERMISSION).await;
+    };
+    let user = require_permission(state, session, BLOG_PERMISSION).await?;
+    if let Some(format) = format
+        && !text_format::blog_owns(blog, format)
+    {
+        return Err(render_not_found());
+    }
+    Ok(user)
+}
+
 const BASE: &str = "/admin/config/formats";
 const FORMAT_FORM_ID: &str = "text_format_form";
 const DELETE_FORM_ID: &str = "text_format_delete_form";
@@ -100,7 +125,7 @@ struct FormatRow {
 
 /// GET /admin/config/formats
 async fn list_formats(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -327,10 +352,15 @@ fn format_form(
         form.element(
             "filter",
             FormElement::radio(
-                [FilterKind::Html, FilterKind::Escape, FilterKind::None]
-                    .iter()
-                    .map(|k| (k.as_str().to_string(), k.label().to_string()))
-                    .collect(),
+                [
+                    FilterKind::Html,
+                    FilterKind::Escape,
+                    FilterKind::None,
+                    FilterKind::Markdown,
+                ]
+                .iter()
+                .map(|k| (k.as_str().to_string(), k.label().to_string()))
+                .collect(),
             )
             .title("Filter")
             .description(
@@ -458,7 +488,8 @@ async fn render_format_form(
     let permission =
         text_format::permission_for(&values.format).unwrap_or_else(|| "use new format".to_string());
     let roles = role_grants(state, &permission).await.unwrap_or_default();
-    let roles_editable = editing.is_none() || may_grant(state, user, &permission).await;
+    let roles_editable = crate::tenant_scope::blog_host_tenant().is_none()
+        && (editing.is_none() || may_grant(state, user, &permission).await);
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = super::admin_nav::AdminText::for_page(state, &viewer, &action).await;
     let form_html = match admin_form::render(
@@ -483,7 +514,7 @@ async fn render_format_form(
 
 /// GET /admin/config/formats/add
 async fn add_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -516,7 +547,7 @@ async fn edit_form(
     session: Session,
     Path(format): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, Some(&format)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -558,7 +589,7 @@ async fn save(
     posted: PostedForm,
     editing: Option<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, editing.as_deref()).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -614,7 +645,11 @@ async fn save(
 
     // Who may use it: the `use <format>` grant on each role, within what the
     // editor holds.
-    if let Some(permission) = format.permission()
+    // Not on a blog's host: the roles listed here are the network's, and a
+    // blog's own format is granted to the blog's own roles
+    // (`trovato blog role add`), never to a network role.
+    if crate::tenant_scope::blog_host_tenant().is_none()
+        && let Some(permission) = format.permission()
         && may_grant(&state, &user, &permission).await
     {
         let wanted: Vec<Uuid> = values.roles.iter().filter_map(|r| r.parse().ok()).collect();
@@ -680,7 +715,7 @@ async fn delete_form(
     session: Session,
     Path(format): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, Some(&format)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -712,7 +747,7 @@ async fn delete_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, PERMISSION).await {
+    let user = match require_format_admin(&state, &session, Some(&format)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };

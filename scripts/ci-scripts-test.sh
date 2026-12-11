@@ -270,6 +270,22 @@ LIST="$WORK/empty.list" expect "bundle: a listing of no tests fails the shard" 1
 sed 's/"name": "mcp_test"/"name": "ci_shard_bundle"/' "$WORK/bundle.json" > "$WORK/reserved.json"
 META="$WORK/reserved.json" expect "bundle: another package's target named ci_shard_bundle is refused" 1 bshard
 if grep -qF "trovato-mcp ci_shard_bundle" "$WORK/out" && ! grep -q "cargo test" "$WORK/bundle.log"; then pass "bundle: by name, before anything builds"; else fail "bundle: by name, before anything builds"; sed 's/^/     /' "$WORK/out"; fi
+# PLAN_FILE (what scripts/test-all.sh asks the partition through): the lanes
+# together hold every target exactly once, and nothing is built.
+cat > "$WORK/plan.json" <<'EOF'
+{"packages": [
+  {"name": "a", "targets": [{"name": "t1_test", "kind": ["test"]}, {"name": "t2_test", "kind": ["test"]}, {"name": "cluster_test", "kind": ["test"]}]},
+  {"name": "b", "targets": [{"name": "t3_test", "kind": ["test"]}, {"name": "lib_b", "kind": ["lib"]}]}
+]}
+EOF
+for lane in 1 2; do
+  PLAN_FILE="$WORK/plan$lane.txt" PATH="$WORK/bin:$PATH" FAKE_METADATA="$WORK/plan.json" SHARD=$lane TOTAL_SHARDS=2 "$ROOT/scripts/ci-test-shard.sh" > "$WORK/out" 2>&1 || true
+done
+if [ "$(cat "$WORK/plan1.txt" "$WORK/plan2.txt" | sort | tr '\n' ' ')" = "a t1_test a t2_test b t3_test " ]; then
+  pass "shard: PLAN_FILE lanes hold every target once, and leave cluster_test out"
+else
+  fail "shard: PLAN_FILE lanes hold every target once, and leave cluster_test out"; cat "$WORK/plan1.txt" "$WORK/plan2.txt"
+fi
 
 # ── ci-time-budgets.sh ───────────────────────────────────────────────────────
 
@@ -281,6 +297,7 @@ suite_tolerance 5
 drift 2
 index_min 5
 shard4 1400
+shard_wall 2000
 suite 5000 | an older baseline
 suite 4000 | the baseline: the last line wins
 EOF
@@ -301,7 +318,7 @@ tb_has() { # tb_has <name> <text>: the last run's output contains the text
   if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
 }
 
-# Per target: its tests' own times, both passes added together.
+# Per target: its tests' own times, twice those of its faster pass.
 printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::big_test one 90.0\n' > "$WORK/p1.tests"
 cp "$WORK/p1.tests" "$WORK/p2.tests"
 expect "target: 50 s of tests over both passes, and an allowlisted 180 s, pass" 0 tb target "$WORK/p1.tests" "$WORK/p2.tests"
@@ -310,19 +327,23 @@ expect "target: 31 s in one pass, 56 s with the other, passes" 0 tb target "$WOR
 # Three tests, none slow, that each run beside the others: the gate counts
 # all three, not the wall time they share.
 printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::a_test new_1 4.0\ntrovato-kernel::a_test new_2 4.0\ntrovato-kernel::a_test new_3 3.0\n' > "$WORK/p1-over.tests"
-expect "target: 36 and 25 s, 61 s of tests over both passes, fails" 1 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
-tb_has "target: the failure names the target and the line to add" "@target trovato-kernel::a_test | 61.0 | <why it cannot be faster>"
+expect "target: 36 s in each pass, 72 s of tests, fails" 1 tb target "$WORK/p1-over.tests" "$WORK/p1-over.tests"
+tb_has "target: the failure names the target and the line to add" "@target trovato-kernel::a_test | 72.0 | <why it cannot be faster>"
 tb_has "target: the failure names the file" ".config/slow-tests.txt"
 printf 'trovato-kernel::big_test one 120.0\n' > "$WORK/p1-big.tests"
-expect "target: an allowlisted target fails at twice its time" 1 tb target "$WORK/p1-big.tests" "$WORK/p2.tests"
-tb_has "target: and says what to write" "@target trovato-kernel::big_test | 210.0 | <reason>"
+expect "target: an allowlisted target fails at twice its time" 1 tb target "$WORK/p1-big.tests" "$WORK/p1-big.tests"
+tb_has "target: and says what to write" "@target trovato-kernel::big_test | 240.0 | <reason>"
+# One slow pass is the runner's or a neighbour's, not the code's: the
+# faster pass is what the target costs (B575a). 36 s and 25 s is 50 s.
+expect "target: one pass of 36 s and one of 25 s passes, twice the faster" 0 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
+expect "target: an allowlisted target slow in one pass only passes" 0 tb target "$WORK/p1-big.tests" "$WORK/p2.tests"
 printf 'trovato-kernel::slow_test one_slow_test 70.0\n' > "$WORK/p1-test.tests"
 expect "target: a test's allowlist entry does not cover its target" 1 tb target "$WORK/p1-test.tests" "$WORK/p2.tests"
 printf 'trovato-kernel::a_test with spaces in its name 70.0\n' > "$WORK/p1-spaces.tests"
-expect "target: a test name with spaces is read by its last field" 1 tb target "$WORK/p1-spaces.tests" "$WORK/p2.tests"
-tb_has "target: and counted whole" "@target trovato-kernel::a_test | 95.0 |"
-printf 'trovato-kernel::a_test one 30.02\n' > "$WORK/p1-edge.tests"
-printf 'trovato-kernel::a_test one 30.00\n' > "$WORK/p2-edge.tests"
+expect "target: a test name with spaces is read by its last field" 1 tb target "$WORK/p1-spaces.tests" "$WORK/p1-spaces.tests"
+tb_has "target: and counted whole" "@target trovato-kernel::a_test | 140.0 |"
+printf 'trovato-kernel::a_test one 30.01\n' > "$WORK/p1-edge.tests"
+printf 'trovato-kernel::a_test one 30.01\n' > "$WORK/p2-edge.tests"
 expect "target: 60.02 s against 60 fails, though it prints as 60.0" 1 tb target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
 printf '\n\n' > "$WORK/blank.tests"
 expect "target: reports of blank lines fail" 1 tb target "$WORK/blank.tests" "$WORK/blank.tests"
@@ -348,7 +369,7 @@ mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test
 mkshard "$WORK/s/under" 700 300 true 20 10 1
 expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under" 1
 tb_has "shard: it lists the shard's targets" "40.0 s  trovato-kernel::a_test"
-tb_has "shard: and the building" "of which 31 s running targets and 669 s building, linking and setting up"
+tb_has "shard: and the building" "pass 1: 700 s, of which 669 s building, linking and setting up"
 mkshard "$WORK/s/over" 900 400 true 20 10 1
 expect "shard: 1300 s fails" 1 tb shard "$WORK/s/over" 1
 tb_has "shard: the failure names the file and the line" "writing \`shard1 <seconds>\` in .config/ci-budgets.txt"
@@ -426,6 +447,7 @@ cat > "$WORK/sbudgets.txt" <<'EOF'
 target 60
 shard 1200
 shard4 1400
+shard_wall 2000
 drift 2
 suite_tolerance 5
 index_min 5
@@ -489,10 +511,10 @@ expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROO
 
 mkshard "$WORK/u/7" 910 300 false 20 10 1
 expect "summary: a table of the shards and the suite" 0 sb summary "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/1 "$WORK"/u/7
-tb_has "summary: a shard's row" "| 3 | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
-tb_has "summary: a slow runner's row" "| 2 | 900 s | 1200 s | 75% | yes | 78 s | 1.300 | 60 s |"
-tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
-tb_has "summary: the suite's row" "| All | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
+tb_has "summary: a shard's row" "| 3 | 900 s | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
+tb_has "summary: a slow runner's row" "| 2 | 882 s | 900 s | 1200 s | 74% | yes | 78 s | 1.300 | 60 s |"
+tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
+tb_has "summary: the suite's row" "| All | | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
 expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
 
 # The repository's budgets file: every gate reads its own number from it.
@@ -1631,6 +1653,213 @@ if [ "$(id -u)" -ne 0 ]; then
   expect "no drupal: an unreadable in scope file fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
   chmod 644 "$WORK/nd/templates/t.html"
 fi
+# ── scripts/test-changed.sh selection logic ─────────────────────────────────
+#
+# A made-up two-package workspace, entirely under $WORK: no real build, no
+# real git history. TEST_CHANGED_ROOT_OVERRIDE points the script at it instead
+# of this checkout; TEST_CHANGED_OVERRIDE supplies the "changed files" list
+# instead of git. The fake cargo answers `metadata` from a canned JSON and
+# logs a `test` invocation's arguments instead of building anything.
+TC_WS="$WORK/tc-ws"
+mkdir -p "$TC_WS/crates/kernel/tests" "$TC_WS/crates/search_index/tests" "$TC_WS/migrations"
+echo '// fixture' > "$TC_WS/crates/kernel/tests/redirect_query_test.rs"
+echo '// fixture' > "$TC_WS/crates/kernel/tests/front_page_test.rs"
+echo 'use services::redirect;' > "$TC_WS/crates/kernel/tests/feed_test.rs"
+echo '// fixture' > "$TC_WS/crates/search_index/tests/search_index_test.rs"
+echo 'use services::redirect;' > "$TC_WS/crates/search_index/tests/consumer_test.rs"
+
+cat > "$WORK/tc-metadata.json" <<EOF
+{"packages": [
+  {"name": "trovato-kernel", "manifest_path": "$TC_WS/crates/kernel/Cargo.toml", "targets": [
+    {"name": "redirect_query_test", "kind": ["test"], "src_path": "$TC_WS/crates/kernel/tests/redirect_query_test.rs"},
+    {"name": "front_page_test", "kind": ["test"], "src_path": "$TC_WS/crates/kernel/tests/front_page_test.rs"},
+    {"name": "feed_test", "kind": ["test"], "src_path": "$TC_WS/crates/kernel/tests/feed_test.rs"}
+  ]},
+  {"name": "trovato-search-index", "manifest_path": "$TC_WS/crates/search_index/Cargo.toml", "targets": [
+    {"name": "search_index_test", "kind": ["test"], "src_path": "$TC_WS/crates/search_index/tests/search_index_test.rs"},
+    {"name": "consumer_test", "kind": ["test"], "src_path": "$TC_WS/crates/search_index/tests/consumer_test.rs"}
+  ]}
+]}
+EOF
+
+mkdir -p "$WORK/tc-bin"
+cat > "$WORK/tc-bin/cargo" <<EOF
+#!/bin/sh
+if [ "\$1" = metadata ]; then
+  cat "$WORK/tc-metadata.json"
+elif [ "\$1" = test ]; then
+  shift
+  echo "cargo test \$*" >> "$WORK/tc-cargo-test.log"
+else
+  echo "fake cargo: \$*" >&2
+  exit 99
+fi
+EOF
+chmod +x "$WORK/tc-bin/cargo"
+
+changed() { # changed <changed-files> <args...>: run the script, capture stdout in $WORK/out
+  local files="$1"; shift
+  : > "$WORK/tc-cargo-test.log"
+  PATH="$WORK/tc-bin:$PATH" TEST_CHANGED_ROOT_OVERRIDE="$TC_WS" TEST_CHANGED_OVERRIDE="$files" \
+    "$ROOT/scripts/test-changed.sh" "$@" > "$WORK/out" 2>&1
+}
+
+changed "crates/kernel/src/services/redirect.rs"
+if grep -q "integration target redirect_query_test" "$WORK/out" \
+  && grep -q "integration target feed_test" "$WORK/out" \
+  && ! grep -q "integration target search_index_test" "$WORK/out" \
+  && grep -q "unit tests (--lib --bins): trovato-kernel" "$WORK/out"; then
+  pass "test-changed: a src/ change selects its crate's unit tests and matching targets"
+else
+  fail "test-changed: a src/ change selects its crate's unit tests and matching targets"; sed 's/^/     /' "$WORK/out"
+fi
+if grep -q "integration target consumer_test (trovato-search-index)" "$WORK/out"; then
+  pass "test-changed: a src/ change selects a matching target of another package"
+else
+  fail "test-changed: a src/ change selects a matching target of another package"; sed 's/^/     /' "$WORK/out"
+fi
+if grep -q -e "--test redirect_query_test --test feed_test" "$WORK/tc-cargo-test.log"; then
+  pass "test-changed: it runs the selection in one cargo invocation"
+else
+  fail "test-changed: it runs the selection in one cargo invocation"; sed 's/^/     /' "$WORK/tc-cargo-test.log"
+fi
+
+changed "" front_page_test search_index_test
+if ! grep -q -e '--lib' "$WORK/tc-cargo-test.log"; then
+  pass "test-changed: naming targets alone runs no unit tests"
+else
+  fail "test-changed: naming targets alone runs no unit tests"; sed 's/^/     /' "$WORK/tc-cargo-test.log"
+fi
+if grep -q "integration target front_page_test (trovato-kernel): named on the command line" "$WORK/out" \
+  && grep -q "integration target search_index_test (trovato-search-index): named on the command line" "$WORK/out"; then
+  pass "test-changed: named targets are selected across packages with no change at all"
+else
+  fail "test-changed: named targets are selected across packages with no change at all"; sed 's/^/     /' "$WORK/out"
+fi
+
+changed "crates/kernel/tests/front_page_test.rs"
+if grep -q "integration target front_page_test (trovato-kernel): own file" "$WORK/out"; then
+  pass "test-changed: a target's own file changing selects it"
+else
+  fail "test-changed: a target's own file changing selects it"; sed 's/^/     /' "$WORK/out"
+fi
+
+changed "crates/kernel/tests/common/mod.rs"
+if grep -q "Running everything" "$WORK/out" && grep -q "cargo test --all --no-fail-fast" "$WORK/tc-cargo-test.log"; then
+  pass "test-changed: a shared-fixture change runs everything"
+else
+  fail "test-changed: a shared-fixture change runs everything"; sed 's/^/     /' "$WORK/out"
+fi
+
+changed "migrations/20260101000000_x.sql"
+if grep -q "Running everything" "$WORK/out" && grep -q "is a migration" "$WORK/out"; then
+  pass "test-changed: a migration change runs everything"
+else
+  fail "test-changed: a migration change runs everything"; sed 's/^/     /' "$WORK/out"
+fi
+
+changed "Cargo.lock"
+if grep -q "Running everything" "$WORK/out"; then
+  pass "test-changed: a Cargo.lock change anywhere runs everything"
+else
+  fail "test-changed: a Cargo.lock change anywhere runs everything"; sed 's/^/     /' "$WORK/out"
+fi
+
+changed ""
+if grep -qxF "Nothing in the change set selects a package or a target; nothing to run." "$WORK/out"; then
+  pass "test-changed: no changes and no named targets selects nothing"
+else
+  fail "test-changed: no changes and no named targets selects nothing"; sed 's/^/     /' "$WORK/out"
+fi
+
+expect "test-changed: an unknown named target is refused" 1 \
+  env PATH="$WORK/tc-bin:$PATH" TEST_CHANGED_ROOT_OVERRIDE="$TC_WS" TEST_CHANGED_OVERRIDE="" \
+  "$ROOT/scripts/test-changed.sh" no_such_target_xyz
+
+# ── scripts/test-all.sh reports a failed or missing component ───────────────
+#
+# A copy of the runner in a made-up checkout, with a fake cargo (a canned
+# metadata and build listing, a nextest and doc test whose exit status the case
+# chooses), a fake psql, and one fake integration binary.
+TA_WS="$WORK/ta ws" # a space in the path is part of the case
+mkdir -p "$TA_WS/scripts" "$TA_WS/.config" "$TA_WS/crates/kernel/tests" "$TA_WS/crates/kernel-test-common/src" \
+  "$TA_WS/plugins/trovato_blog" "$TA_WS/bin"
+cp "$ROOT/scripts/test-all.sh" "$ROOT/scripts/ci-test-shard.sh" "$ROOT/scripts/ci-test-timings.awk" "$TA_WS/scripts/"
+cp "$ROOT/.config/ci-test-weights.txt" "$TA_WS/.config/"
+cp "$ROOT/crates/kernel-test-common/src/lib.rs" "$TA_WS/crates/kernel-test-common/src/lib.rs"
+: > "$TA_WS/plugins/trovato_blog/trovato_blog.wasm"
+cat > "$TA_WS/crates/kernel/tests/a_test.rs" <<'EOF'
+// fixture
+EOF
+cat > "$TA_WS/bin/a_test" <<'EOF'
+#!/bin/sh
+echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+exit "${FAKE_BIN_RC:-0}"
+EOF
+cat > "$TA_WS/bin/psql" <<'EOF'
+#!/bin/sh
+case "$*" in *max_connections*) echo 100 ;; esac
+exit 0
+EOF
+cat > "$TA_WS/bin/cargo" <<EOF
+#!/bin/sh
+case "\$1" in
+  metadata) echo '{"packages":[{"name":"trovato-kernel","manifest_path":"$TA_WS/crates/kernel/Cargo.toml","targets":[{"name":"a_test","kind":["test"],"src_path":"$TA_WS/crates/kernel/tests/a_test.rs"}]}]}' ;;
+  nextest) exit "\${FAKE_NEXTEST_RC:-0}" ;;
+  test)
+    case "\$*" in
+      *--no-run*) echo '{"reason":"compiler-artifact","profile":{"test":true},"executable":"$TA_WS/bin/a_test","manifest_path":"$TA_WS/crates/kernel/Cargo.toml","target":{"name":"a_test","kind":["test"]}}' ;;
+      *--doc*) exit "\${FAKE_DOC_RC:-0}" ;;
+    esac ;;
+esac
+EOF
+chmod +x "$TA_WS/bin/"* "$TA_WS/scripts/test-all.sh"
+ta() { # ta <expected exit> <label> [VAR=value...]
+  local want=$1 label=$2 rc=0; shift 2
+  env PATH="$TA_WS/bin:$PATH" DATABASE_URL="postgres://u:p@localhost/db?sslmode=disable" REDIS_URL="redis://localhost" \
+    "$@" "$TA_WS/scripts/test-all.sh" --lanes 1 > "$WORK/ta.out" 2>&1 || rc=$?
+  if [ "$rc" -eq "$want" ]; then pass "test-all: $label"; else fail "test-all: $label (exit $rc, wanted $want)"; sed 's/^/     /' "$WORK/ta.out"; fi
+}
+ta 0 "everything passing passes, from a path with a space"
+ta 1 "a failing nextest run fails" FAKE_NEXTEST_RC=1
+ta 1 "a failing doc test run fails" FAKE_DOC_RC=1
+ta 1 "a failing integration binary fails" FAKE_BIN_RC=1
+
+# ── check-font-licences.sh ───────────────────────────────────────────────────
+
+# font_case <name> <change made to a copy of the good fixture> <the line the
+# check must print, or nothing when it must pass>
+font_case() {
+  rm -rf "$WORK/fonts" && cp -R "$ROOT/scripts/fixtures/fonts/good" "$WORK/fonts"
+  (cd "$WORK/fonts" && eval "$2")
+  if [ -z "$3" ]; then
+    expect "fonts: $1" 0 "$ROOT/scripts/check-font-licences.sh" "$WORK/fonts"
+  else
+    expect "fonts: $1" 1 "$ROOT/scripts/check-font-licences.sh" "$WORK/fonts"
+    has "fonts: $1, said" "$WORK/out" "$3"
+  fi
+}
+font_case "the good fixture passes" ":" ""
+font_case "a missing licence fails" "rm demo/OFL.txt" "demo: no licence file (OFL.txt or LICENSE)"
+font_case "an edited licence fails" "sed 's/worldwide/nationwide/' demo/OFL.txt > x && mv x demo/OFL.txt" \
+  "demo: OFL.txt is not one of the allowed licences (OFL-1.1, Apache-2.0, MIT, CC0-1.0)"
+font_case "a condition above the licence terms fails" \
+  "{ echo 'Not for commercial use.'; cat demo/OFL.txt; } > x && mv x demo/OFL.txt" \
+  "demo: OFL.txt is not one of the allowed licences (OFL-1.1, Apache-2.0, MIT, CC0-1.0)"
+font_case "a font missing from its family fails" "rm demo/roman.woff2" "demo: roman.woff2 is in SOURCE.md but missing"
+font_case "a missing SOURCE.md fails" "rm demo/SOURCE.md" "demo: no SOURCE.md"
+font_case "a family missing from LICENCES.md fails" "grep -v demo LICENCES.md > x && mv x LICENCES.md" \
+  "demo: no row in LICENCES.md"
+font_case "a file its SOURCE.md checksum does not match fails" "echo changed >> demo/roman.woff2" \
+  "demo: roman.woff2 does not match its SHA-256 in SOURCE.md"
+font_case "a linked SOURCE.md fails" "mv demo/SOURCE.md ../s.md && ln -s ../../s.md demo/SOURCE.md" "demo: SOURCE.md is a symbolic link"
+font_case "a linked family fails" "ln -s demo linked" "linked: is a symbolic link"
+font_case "a file that is not a font fails" "touch demo/font.js" "demo: font.js is not a font, a licence or SOURCE.md"
+font_case "a hidden file fails" "touch demo/.htaccess" "demo: .htaccess is not a font, a licence or SOURCE.md"
+font_case "a file beside the families fails" "touch stray.woff2" "stray.woff2: is not a font family, LICENCES.md or metrics.toml"
+font_case "a second licence that is not allowed fails" "echo 'All rights reserved.' > demo/LICENSE" \
+  "demo: LICENSE is not one of the allowed licences (OFL-1.1, Apache-2.0, MIT, CC0-1.0)"
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"

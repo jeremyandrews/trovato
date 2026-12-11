@@ -6,8 +6,20 @@ dependencies = []
 
 [taps]
 implements = [
+    "tap_comment_delete",
+    "tap_comment_insert",
+    "tap_comment_update",
+    "tap_cron",
+    "tap_item_delete",
+    "tap_item_insert",
+    "tap_item_update",
     "tap_menu",
     "tap_perm",
+    "tap_queue_info",
+    "tap_queue_worker",
+    "tap_user_delete",
+    "tap_user_register",
+    "tap_user_update",
 ]
 weight = 0
 
@@ -16,14 +28,17 @@ files = [
     "migrations/001_create_webhook.sql",
     "migrations/002_create_webhook_delivery.sql",
     "migrations/003_gather_queries.sql",
+    "migrations/004_delivery_status.sql",
 ]
 
 # Declared plugin capabilities (WASM-1, deny-unless-declared). The kernel
 # builds this plugin's WASM linker from host_interfaces — it receives exactly
-# the host interfaces named here (plus baseline WASI). Derived from the
-# compiled .wasm import section.
+# the host interfaces named here (plus baseline WASI). `db` reads the endpoints
+# and writes the delivery rows (the plugin's own tables only: no raw_sql, no
+# db_tables); `queue` carries each delivery; `http` sends it; `crypto-api`
+# signs it and makes the delivery id; `logging` is the failure trail.
 [capabilities]
-host_interfaces = []
+host_interfaces = ["db", "queue", "http", "crypto-api", "logging"]
 
 # Site configuration this plugin owns: `config export` writes each row of
 # these tables and `config import` reads them back. A secret column is never

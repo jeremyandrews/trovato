@@ -122,6 +122,97 @@ pub struct SearchResult {
     pub created: i64,
 }
 
+/// How a search orders its results (B257). Every order ends on the item id,
+/// so two rows never tie and a page boundary never repeats or skips a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SearchSort {
+    /// Best match first (the default): rank, then newest, then id.
+    #[default]
+    Relevance,
+    /// Most recently created first.
+    Newest,
+    /// Oldest first.
+    Oldest,
+    /// Title, A to Z, ignoring case.
+    Title,
+}
+
+impl SearchSort {
+    /// Every sort, in the order the search form lists them.
+    pub const ALL: [Self; 4] = [Self::Relevance, Self::Newest, Self::Oldest, Self::Title];
+
+    /// The sort a `sort` parameter names; anything else (absent, empty,
+    /// unknown) is [`Self::Relevance`], never an error.
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("newest") => Self::Newest,
+            Some("oldest") => Self::Oldest,
+            Some("title") => Self::Title,
+            _ => Self::Relevance,
+        }
+    }
+
+    /// The parameter value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Relevance => "relevance",
+            Self::Newest => "newest",
+            Self::Oldest => "oldest",
+            Self::Title => "title",
+        }
+    }
+
+    /// The label the search form shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relevance => "Relevance",
+            Self::Newest => "Newest first",
+            Self::Oldest => "Oldest first",
+            Self::Title => "Title",
+        }
+    }
+
+    /// The `ORDER BY` terms: fixed strings, never built from input.
+    fn order_by(self) -> &'static str {
+        match self {
+            Self::Relevance => "rank DESC, item.created DESC, item.id DESC",
+            Self::Newest => "item.created DESC, item.id DESC",
+            Self::Oldest => "item.created ASC, item.id ASC",
+            Self::Title => "lower(item.title) ASC, item.id ASC",
+        }
+    }
+}
+
+/// What a search narrows to, on top of what the viewer may see (B257). Both
+/// restrictions go into the one `WHERE` the count and the page share, so a
+/// total and a pager stay right.
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilter {
+    /// Content types to keep; empty keeps every type. A name no type has
+    /// simply matches nothing.
+    pub types: Vec<String>,
+    /// Only these item ids, when set (a plugin's own grouping). `Some(vec![])`
+    /// matches nothing.
+    pub item_ids: Option<Vec<Uuid>>,
+    /// The order of the results.
+    pub sort: SearchSort,
+}
+
+/// Largest id restriction a search takes; a longer one is refused by the
+/// caller (the host call answers an error), never truncated.
+pub const MAX_RESTRICT_IDS: usize = 10_000;
+
+/// The filter's `WHERE` terms: the types bound at `$types` and the id
+/// restriction bound at `$ids`. Every statement of a search (the plugin
+/// region, the count, the page) takes its restriction from here, so they
+/// cannot disagree about which rows are in.
+fn filter_sql(types: usize, ids: usize) -> String {
+    format!(
+        "(cardinality(${types}::text[]) = 0 OR item.type = ANY(${types}::text[])) \
+         AND (${ids}::uuid[] IS NULL OR item.id = ANY(${ids}::uuid[]))"
+    )
+}
+
 /// What a search may return to a viewer: the single statement the count query
 /// and the page query are both built from, so they agree by construction and
 /// a total can never count a row the page does not show (B248).
@@ -428,7 +519,12 @@ impl SearchVisibility {
     /// (`$1` the query text, `$2` the stage list): nothing when no plugin
     /// answers `tap_item_access`, or when more rows than
     /// [`PLUGIN_REGION_LIMIT`] match.
-    async fn plugin_correction(&self, pool: &PgPool, ts_query: &str) -> Result<PluginCorrection> {
+    async fn plugin_correction(
+        &self,
+        pool: &PgPool,
+        ts_query: &str,
+        filter: &SearchFilter,
+    ) -> Result<PluginCorrection> {
         let Some(plugins) = self.plugins.as_ref().filter(|_| !self.admin_bypass) else {
             return Ok(PluginCorrection::default());
         };
@@ -446,7 +542,7 @@ impl SearchVisibility {
                 "SELECT id, type, author_id, status, stage_id{fields} FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
                  AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
-                 LIMIT $3",
+                 AND {restriction} LIMIT $3",
                 // The statement without fields is the one search ran
                 // before B411, so a site no plugin declares fields on runs
                 // it unchanged. With them it reads the declared keys of the
@@ -458,11 +554,14 @@ impl SearchVisibility {
                     .unwrap_or_default(),
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
+                restriction = filter_sql(4, 5),
             )),
         )
         .bind(ts_query)
         .bind(&self.stage_ids)
         .bind(PLUGIN_REGION_LIMIT + 1)
+        .bind(&filter.types)
+        .bind(filter.item_ids.as_deref())
         .fetch_all(pool)
         .await
         .context("failed to find the rows plugins decide")?;
@@ -783,9 +882,22 @@ impl SearchService {
         limit: i64,
         offset: i64,
     ) -> Result<SearchResults> {
+        self.search_filtered(query, visibility, &SearchFilter::default(), limit, offset)
+            .await
+    }
+
+    /// [`search`](Self::search) narrowed and ordered by `filter` (B257).
+    pub async fn search_filtered(
+        &self,
+        query: &str,
+        visibility: &SearchVisibility,
+        filter: &SearchFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<SearchResults> {
         let settings = self.settings().await;
         let results = self
-            .search_with(&settings, query, visibility, limit, offset)
+            .search_with(&settings, query, visibility, filter, limit, offset)
             .await?;
         if offset == 0 {
             self.analytics
@@ -803,9 +915,89 @@ impl SearchService {
         limit: i64,
         offset: i64,
     ) -> Result<SearchResults> {
-        let settings = self.settings().await;
-        self.search_with(&settings, query, visibility, limit, offset)
+        self.search_unrecorded_filtered(query, visibility, &SearchFilter::default(), limit, offset)
             .await
+    }
+
+    /// [`search_unrecorded`](Self::search_unrecorded) narrowed and ordered by
+    /// `filter` (B257): what the plugin host call searches with.
+    pub async fn search_unrecorded_filtered(
+        &self,
+        query: &str,
+        visibility: &SearchVisibility,
+        filter: &SearchFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<SearchResults> {
+        let settings = self.settings().await;
+        self.search_with(&settings, query, visibility, filter, limit, offset)
+            .await
+    }
+
+    /// The names in `types` that are content types of this site, in the order
+    /// given and without repeats (B257). A name the site does not have is
+    /// dropped here, so a filter never turns an unknown type into an error or
+    /// an empty page, wherever in the list it stands. A failed lookup is an
+    /// error, never an empty answer: an empty list means "every type" to the
+    /// search statements.
+    pub async fn known_types(&self, types: &[String]) -> Result<Vec<String>> {
+        if types.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The site's own types are few; intersecting in memory keeps the
+        // statement independent of how long the request's list is.
+        let site: std::collections::HashSet<String> =
+            sqlx::query_scalar("SELECT type FROM item_type")
+                .fetch_all(&self.pool)
+                .await
+                .context("failed to list content types")?
+                .into_iter()
+                .collect();
+        let mut seen = std::collections::HashSet::new();
+        Ok(types
+            .iter()
+            .filter(|name| site.contains(*name) && seen.insert(name.as_str()))
+            .cloned()
+            .collect())
+    }
+
+    /// The content types the search form offers a viewer (B257): the types of
+    /// the items this query finds for them, under the same predicate the count
+    /// and the page use (stage, status, group, site and plugin rules), so a
+    /// type with nothing the viewer may see is never named. No statement runs
+    /// for an empty query.
+    pub async fn filterable_types(
+        &self,
+        query: &str,
+        visibility: &SearchVisibility,
+    ) -> Result<Vec<String>> {
+        let query_clean = query.trim();
+        if query_clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let built_query = build_prefix_tsquery(&crate::content::page_meta::text_of(query_clean));
+        let ts_query = built_query.as_str();
+        let correction = visibility
+            .plugin_correction(&self.pool, ts_query, &SearchFilter::default())
+            .await?;
+        let predicate = visibility.predicate_with(&correction, 4, 5);
+        let mut types = sqlx::query_scalar::<_, String>(
+            // Built from the access predicate, whose names and ids the query
+            // builder escaped: no raw input.
+            AssertSqlSafe(format!(
+                "SELECT DISTINCT type FROM item WHERE ({predicate}) ORDER BY type"
+            )),
+        )
+        .bind(ts_query)
+        .bind(visibility.stage_ids.as_slice())
+        .bind(visibility.own_unpublished_author);
+        if !correction.is_empty() {
+            types = types.bind(&correction.denied).bind(&correction.granted);
+        }
+        types
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list searchable types")
     }
 
     /// Search for items matching the query.
@@ -825,6 +1017,7 @@ impl SearchService {
         settings: &SearchSettings,
         query: &str,
         visibility: &SearchVisibility,
+        filter: &SearchFilter,
         limit: i64,
         offset: i64,
     ) -> Result<SearchResults> {
@@ -875,9 +1068,18 @@ impl SearchService {
         // The plugins' answers on the rows they may decide go into both
         // statements alike, so the total still counts exactly the rows the
         // pages show.
-        let correction = visibility.plugin_correction(&self.pool, ts_query).await?;
+        let correction = visibility
+            .plugin_correction(&self.pool, ts_query, filter)
+            .await?;
         let corrected = !correction.is_empty();
-        let predicate = visibility.predicate_with(&correction, 4, 5);
+        // The filter binds sit before the plugins' lists, so each statement
+        // keeps one fixed numbering. The restriction is outside the access
+        // predicate and outside a plugin's grant, so it can only narrow.
+        let predicate = format!(
+            "({}) AND {}",
+            visibility.predicate_with(&correction, 6, 7),
+            filter_sql(4, 5)
+        );
         let predicate = predicate.as_str();
 
         let mut count = sqlx::query_as(
@@ -893,7 +1095,9 @@ impl SearchService {
         )
         .bind(ts_query)
         .bind(stage_ids)
-        .bind(visibility.own_unpublished_author);
+        .bind(visibility.own_unpublished_author)
+        .bind(&filter.types)
+        .bind(filter.item_ids.as_deref());
         if corrected {
             count = count.bind(&correction.denied).bind(&correction.granted);
         }
@@ -901,7 +1105,11 @@ impl SearchService {
             .fetch_one(&self.pool)
             .await
             .context("failed to count search results")?;
-        let predicate = visibility.predicate_with(&correction, 8, 9);
+        let predicate = format!(
+            "({}) AND {}",
+            visibility.predicate_with(&correction, 10, 11),
+            filter_sql(8, 9)
+        );
         let predicate = predicate.as_str();
 
         // The ranked page, over the same predicate. The snippet is
@@ -932,9 +1140,10 @@ impl SearchService {
                 LEFT JOIN unnest($6::text[], $7::real[]) AS boost(item_type, factor)
                     ON boost.item_type = item.type
                 WHERE {predicate}
-                ORDER BY rank DESC, created DESC
+                ORDER BY {order}
                 LIMIT $4 OFFSET $5
                 "#,
+                order = filter.sort.order_by(),
                 source = snippet::SOURCE_SQL,
                 options = snippet::HEADLINE_OPTIONS,
             )),
@@ -945,7 +1154,9 @@ impl SearchService {
         .bind(limit)
         .bind(offset)
         .bind(&boost_types)
-        .bind(&boost_values);
+        .bind(&boost_values)
+        .bind(&filter.types)
+        .bind(filter.item_ids.as_deref());
         if corrected {
             page = page.bind(&correction.denied).bind(&correction.granted);
         }
@@ -1068,15 +1279,19 @@ impl SearchService {
     }
 
     /// Reindex all items of a specific type, as [`Self::reindex_item`] does one.
+    /// On a blog host only that blog's items: another blog may own a type of
+    /// the same name.
     pub async fn reindex_bundle(&self, bundle: &str) -> Result<u64> {
         let result = sqlx::query(
             r#"
             UPDATE item
             SET search_vector = item_search_vector(id, type, title, fields)
             WHERE type = $1
+              AND ($2::uuid IS NULL OR tenant_id = $2)
             "#,
         )
         .bind(bundle)
+        .bind(crate::tenant_scope::blog_host_tenant())
         .execute(&self.pool)
         .await
         .context("failed to reindex bundle")?;

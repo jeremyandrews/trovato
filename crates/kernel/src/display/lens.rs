@@ -662,6 +662,7 @@ pub fn field_type_name(field_type: &FieldType) -> &'static str {
         FieldType::Link => "link",
         FieldType::List => "list",
         FieldType::Telephone => "telephone",
+        FieldType::DateTime => "datetime",
         FieldType::Plugin { .. } => "plugin",
         _ => "other",
     }

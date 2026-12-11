@@ -24,6 +24,27 @@ use super::helpers::{
     render_admin_template, render_not_found, render_server_error, require_permission,
 };
 
+/// Require `administer site` on the network host and a single site, and on a
+/// blog's own host `administer blog gathers`, which opens the blog's own
+/// gathers alone: a gather named in the path that is not the blog's own (a
+/// shared one, or another blog's) answers as a missing one.
+async fn require_gather_admin(
+    state: &AppState,
+    session: &Session,
+    query_id: Option<&str>,
+) -> Result<crate::models::User, axum::response::Response> {
+    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        return require_permission(state, session, "administer site").await;
+    };
+    let user = require_permission(state, session, "administer blog gathers").await?;
+    if let Some(id) = query_id
+        && !state.gather().owned_by(id, blog)
+    {
+        return Err(render_not_found());
+    }
+    Ok(user)
+}
+
 /// The listing, and where every form here returns.
 const BASE: &str = "/admin/gather";
 
@@ -106,6 +127,18 @@ const BUILDER_OPERATORS: &[(&str, &str, &str, bool)] = &[
     ),
     ("full_text_search", "Full-text search", "Search", false),
     ("semantic_similarity", "Semantic similarity", "Search", true),
+    (
+        "exists",
+        "A matching related row exists",
+        "Related rows",
+        false,
+    ),
+    (
+        "not_exists",
+        "No matching related row exists",
+        "Related rows",
+        false,
+    ),
 ];
 
 /// The relationship join types the builder offers.
@@ -179,6 +212,29 @@ const BUILDER_STRINGS: &[(&str, &str)] = &[
         "max_relationships_reached",
         "Maximum of {max} relationships reached",
     ),
+    (
+        "max_joins_reached",
+        "Maximum of {max} joined relationships reached. Further relationships can only be of the kind “Only when a matching row exists”.",
+    ),
+    (
+        "max_exists_reached",
+        "Maximum of {max} relationships of the kind “Only when a matching row exists” reached.",
+    ),
+    ("relationship_mode", "Relationship kind"),
+    ("mode_join", "Join"),
+    ("mode_exists", "Only when a matching row exists"),
+    ("joins_from", "Joins from"),
+    ("other_table", "Another table (type its name)"),
+    ("other_table_name", "Name of the other table"),
+    ("filter_table", "Filter table"),
+    ("sort_table", "Sort table"),
+    ("related_rows_field", "Related rows to check"),
+    ("add_condition", "Add condition"),
+    ("conditions_heading", "Conditions on the related rows"),
+    (
+        "exists_nesting_limit",
+        "Relationships of the kind “Only when a matching row exists” nest at most {max} deep.",
+    ),
     ("include_name", "Include name"),
     ("parent_field_example", "Parent field (e.g., id)"),
     ("parent_field", "Parent field"),
@@ -212,6 +268,54 @@ fn insert_builder_words(context: &mut tera::Context) {
     context.insert("builder_join_types", BUILDER_JOIN_TYPES);
     context.insert("builder_sort_directions", BUILDER_SORT_DIRECTIONS);
     context.insert("builder_strings", BUILDER_STRINGS);
+}
+
+/// One table a gather relationship may reach, as the builder's table select
+/// reads it: the name, and the columns a gather may read (`None`: every one).
+#[derive(serde::Serialize)]
+struct JoinableTableChoice {
+    /// The table name.
+    table: String,
+    /// The allowed columns, when the registration lists them.
+    columns: Option<Vec<String>>,
+}
+
+/// `value` as JSON that is safe inside a `<script type="application/json">`
+/// block: `<` is written as `<`, so no text can close the block.
+fn script_json<T: serde::Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "[]".to_string())
+        .replace('<', "\\u003c")
+}
+
+/// The tables a relationship may reach, for the builder's table select.
+///
+/// The engine's registry has no listing, so this asks it about each table the
+/// database has (`joinable_table` honours the denylist and carries the column
+/// allowlist). A table registered but not yet created is not offered; the
+/// select's free text fallback still reaches it.
+async fn joinable_tables(state: &AppState) -> Vec<JoinableTableChoice> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
+         ORDER BY table_name",
+    )
+    .fetch_all(state.db())
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "could not list tables for the gather builder");
+        Vec::new()
+    });
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let registered = crate::gather::joinable_table(&name)?;
+            Some(JoinableTableChoice {
+                columns: registered.columns.clone(),
+                table: name,
+            })
+        })
+        .collect()
 }
 
 /// Whether a definition uses a shape the builder has no control for. The
@@ -583,6 +687,12 @@ async fn render_editor(
     context.insert("editing", &page.editing.is_some());
     context.insert("label", &page.values.label);
     insert_builder_words(&mut context);
+    context.insert(
+        "builder_tables_json",
+        &script_json(&joinable_tables(state).await),
+    );
+    let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+    context.insert("builder_errors_json", &script_json(&messages));
     context.insert("path", &path);
     super::helpers::inject_site_context(state, session, &mut context, BASE).await;
     render_admin_template(state, &viewer, "admin/gather-form.html", context).await
@@ -685,7 +795,7 @@ async fn list_queries(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -764,7 +874,7 @@ async fn list_queries(
 ///
 /// GET /admin/gather/create
 async fn create_form(State(state): State<AppState>, session: Session) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -796,7 +906,7 @@ async fn create_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, None).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -892,7 +1002,7 @@ async fn edit_form(
     session: Session,
     Path(id): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -936,7 +1046,7 @@ async fn save_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1070,7 +1180,7 @@ async fn clone_query(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1129,7 +1239,7 @@ async fn delete_form(
     session: Session,
     Path(id): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -1159,7 +1269,7 @@ async fn delete_query(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_gather_admin(&state, &session, Some(&id)).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };

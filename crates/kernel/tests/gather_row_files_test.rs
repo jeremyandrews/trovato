@@ -159,6 +159,7 @@ async fn gather_fields(
         current_item_id: None,
         current_item_fields: None,
         language: None,
+        page_at: None,
     };
     app.state
         .gather()

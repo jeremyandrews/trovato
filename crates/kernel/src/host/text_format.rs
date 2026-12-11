@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn an_unknown_format_is_refused() {
         assert_eq!(
-            filter_for(&user(&["use full_html"]), "x", "markdown"),
+            filter_for(&user(&["use full_html"]), "x", "wiki_markup"),
             Err(host_errors::ERR_TEXT_FORMAT_UNKNOWN)
         );
     }

@@ -11,6 +11,9 @@
 //! field whose value the write leaves as it was is not judged again, so an
 //! item saved before a field's cardinality was lowered stays editable.
 //!
+//! [`crate::content::item_checks`] runs it, after each field's declared
+//! constraints, as the one judgement of a write.
+//!
 //! The check itself ([`check_field_values`]) is pure. The tag lookup it needs
 //! is one query for the whole set ([`tag_categories`]); config import answers
 //! it from the set it is importing plus that one query.
@@ -30,6 +33,10 @@ use crate::content::field_kinds::FieldKinds;
 pub struct FieldValueError {
     /// The field's machine name.
     pub field: String,
+    /// What kind of refusal it is, one of the codes in
+    /// [`crate::content::constraints`] (`required`, `max_length`, …,
+    /// `cardinality`, `shape`): the JSON API's detail code and MCP's.
+    pub code: &'static str,
     /// What is wrong, in words for the person who wrote it.
     pub message: String,
     /// The form element the message belongs beside, when it is not the
@@ -41,10 +48,16 @@ pub struct FieldValueError {
 }
 
 impl FieldValueError {
-    /// A refusal of `field` as a whole.
+    /// A refusal of the shape of `field`'s value, as a whole (code `shape`).
     pub fn on_field(field: &str, message: impl Into<String>) -> Self {
+        Self::coded(field, crate::content::constraints::SHAPE, message)
+    }
+
+    /// A refusal of `field` as a whole, with its code.
+    pub fn coded(field: &str, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             field: field.to_string(),
+            code,
             message: message.into(),
             element: None,
             path: None,
@@ -75,6 +88,7 @@ impl FieldValueError {
         };
         Self {
             field: name.clone(),
+            code: crate::content::constraints::SHAPE,
             message: format!("{}: {message}", field.label),
             element,
             path,
@@ -101,17 +115,27 @@ impl std::error::Error for InvalidFieldValues {}
 
 /// Why the kernel cannot hold `field` as declared, or `None` when it can.
 ///
-/// A `Link` is single valued: its form widget is one address with its own
+/// Its constraints must be usable
+/// ([`crate::content::constraints::definition_problem`]: a pattern that
+/// compiles and is at most 1 KB, a minimum not above its maximum, each
+/// constraint on a field type it applies to). A `Link` is single valued: its form widget is one address with its own
 /// title and "new tab" inputs, and the submission reads those by the field's
 /// own name, so a multi value Link would render indexed inputs the
 /// submission never reads, and saving any edit would drop the field. The one
 /// rule every way a definition arrives is checked by: the admin field form,
 /// a plugin's `tap_item_info` declaration and a config import.
-pub fn field_definition_problem(field: &FieldDefinition) -> Option<&'static str> {
+pub fn field_definition_problem(field: &FieldDefinition) -> Option<String> {
     if matches!(field.field_type, FieldType::Link) && field.cardinality != 1 {
-        return Some("a Link field holds a single value: its number of values must be 1.");
+        return Some(
+            "a Link field holds a single value: its number of values must be 1.".to_string(),
+        );
     }
-    None
+    if matches!(field.field_type, FieldType::DateTime) && field.cardinality != 1 {
+        return Some(
+            "a DateTime field holds a single value: its number of values must be 1.".to_string(),
+        );
+    }
+    crate::content::constraints::definition_problem(field)
 }
 
 /// Whether `field` stores a list of values rather than one.
@@ -220,7 +244,11 @@ pub fn check_field_values(
         if !has_structured_value(field)
             && let Some(message) = too_many_values(field, value_count(value))
         {
-            errors.push(refuse(message));
+            errors.push(FieldValueError::coded(
+                name,
+                crate::content::constraints::CARDINALITY,
+                message,
+            ));
         }
 
         // A kind a plugin declares: its parts are checked structurally, and a
@@ -305,25 +333,6 @@ pub async fn tag_categories(
     .await
     .context("failed to read the categories of the tags a write names")?;
     Ok(rows.into_iter().collect())
-}
-
-/// Run [`check_field_values`] for one write, looking the tags up in the
-/// database: `Err` carrying [`InvalidFieldValues`] when anything is refused.
-pub(crate) async fn validate_field_values(
-    conn: &mut PgConnection,
-    definitions: &[FieldDefinition],
-    fields: &Value,
-    previous: Option<&Value>,
-    kinds: &FieldKinds,
-) -> Result<()> {
-    let ids = category_tag_ids(fields, definitions, previous);
-    let categories = tag_categories(conn, &ids).await?;
-    let errors = check_field_values(fields, definitions, previous, &categories, kinds);
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(InvalidFieldValues(errors).into())
-    }
 }
 
 #[cfg(test)]
@@ -543,6 +552,54 @@ mod tests {
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].message.contains("platinum"));
+    }
+
+    #[test]
+    fn a_definition_with_unusable_constraints_is_refused() {
+        let with = |field_type: FieldType, constraints: serde_json::Value| {
+            let mut f = field("f", "F", field_type, 1);
+            f.settings = json!({ "constraints": constraints });
+            f
+        };
+        let text = || FieldType::Text { max_length: None };
+        let refused = [
+            (
+                "a pattern over 1 KB",
+                with(text(), json!({ "pattern": "a".repeat(1025) })),
+            ),
+            (
+                "a pattern that does not compile",
+                with(text(), json!({ "pattern": "[a-" })),
+            ),
+            (
+                "min above max",
+                with(FieldType::Integer, json!({ "min": 3, "max": 1 })),
+            ),
+            (
+                "min_length above max_length",
+                with(text(), json!({ "min_length": 3, "max_length": 1 })),
+            ),
+            (
+                "a constraint on a type it does not apply to",
+                with(FieldType::Boolean, json!({ "pattern": "x" })),
+            ),
+        ];
+        for (case, f) in &refused {
+            let problem = field_definition_problem(f);
+            assert!(
+                problem
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("constraints:")),
+                "{case}: {problem:?}"
+            );
+        }
+        assert!(
+            field_definition_problem(&with(
+                text(),
+                json!({ "max_length": 5, "pattern": "^[a-z]+$" })
+            ))
+            .is_none()
+        );
     }
 
     #[test]

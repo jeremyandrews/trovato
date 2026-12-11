@@ -47,7 +47,7 @@ routes check, so the two ways into the same operation agree.
 | `/admin/content` | GET | `edit any content` |
 | `/admin/content/add` | GET | `create content` |
 | `/admin/content/add/{type}` | GET, POST | `create {type} content` |
-| `/admin/content/{id}/edit` | GET, POST | `edit any content` |
+| `/admin/content/{id}/edit` | GET, POST | `access administration pages` or `edit any content` to ask; then the item's own edit decision (`edit any content`, `edit any {type}`, `edit {type} content`, `edit own content`, `edit own {type}` or a plugin's grant) |
 | `/admin/content/{id}/delete` | POST | `delete any content` |
 | `/admin/content/bulk` | POST | `edit any content`; plus `publish content` when the action is `publish` or `unpublish`; `delete any content` when it is `delete` |
 

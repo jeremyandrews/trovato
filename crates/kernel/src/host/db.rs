@@ -143,6 +143,31 @@ async fn do_query_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_query_raw(sql))?;
+    run_query(pool, sql, params).await
+}
+
+/// A structured `select`: the kernel built the statement from validated
+/// identifiers and `enforce_table` already judged the table against the
+/// plugin's own allowlist, so the raw SQL guard (which refuses a protected
+/// table whoever asks) is not asked again. That is what lets a plugin read a
+/// protected table it owns (see `OWNER_EXEMPT`).
+async fn do_query_structured(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+) -> std::result::Result<String, i32> {
+    if has_semicolons(sql) {
+        return Err(host_errors::ERR_DDL_REJECTED);
+    }
+    run_query(pool, sql, params).await
+}
+
+/// Run a read statement the caller has already judged.
+async fn run_query(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+) -> std::result::Result<String, i32> {
     refuse_raw_per_blog_on_blog_host(sql)?;
 
     // Read only from the transaction's first statement. The parser above is the
@@ -268,6 +293,27 @@ async fn do_execute_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_execute_raw(sql))?;
+    run_execute(pool, sql, params).await
+}
+
+/// The structured write counterpart of `do_query_structured`.
+async fn do_execute_structured(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+) -> std::result::Result<u64, i32> {
+    if has_semicolons(sql) {
+        return Err(host_errors::ERR_DDL_REJECTED);
+    }
+    run_execute(pool, sql, params).await
+}
+
+/// Run a write statement the caller has already judged.
+async fn run_execute(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+) -> std::result::Result<u64, i32> {
     refuse_raw_per_blog_on_blog_host(sql)?;
 
     let mut conn = pool.acquire().await.map_err(|e| {
@@ -319,10 +365,13 @@ async fn do_execute_raw(
 /// that fails is logged and left to the watcher's retry; until then this server
 /// may still serve what it held before.
 async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
-    let kinds: Vec<CacheKind> = tables
+    let mut kinds: Vec<CacheKind> = tables
         .into_iter()
         .filter_map(CacheKind::for_table)
         .collect();
+    // Two tables of one kind are one bump.
+    kinds.sort_by_key(|kind| kind.as_str());
+    kinds.dedup();
     if !kinds.is_empty() {
         crate::cache::generation::clear_then_bump(&kinds).await;
     }
@@ -355,7 +404,7 @@ fn refuse_per_blog_on_blog_host<'a>(
     }
     match tables
         .into_iter()
-        .find(|table| crate::tenant_scope::is_refused_on_blog_host(table))
+        .find(|table| crate::tenant_scope::is_refused_on_blog_host(&table.to_ascii_lowercase()))
     {
         Some(table) => {
             warn!(
@@ -453,7 +502,54 @@ async fn do_select(
         params.push(serde_json::json!(limit));
     }
 
-    do_query_raw(pool, &sql, &params).await
+    do_query_structured(pool, &sql, &params).await
+}
+
+/// One statement a structured call builds: SQL over placeholders, the values
+/// they bind, and the table it writes. The single calls and `batch` both run
+/// what these builders return, so what a write may say is decided in one place.
+struct Stmt {
+    sql: String,
+    params: Vec<serde_json::Value>,
+    table: String,
+}
+
+/// Check `table` as every structured call does, before any pool work.
+fn checked_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32> {
+    if !VALID_IDENTIFIER.is_match(table) {
+        return Err(host_errors::ERR_INVALID_IDENTIFIER);
+    }
+    enforce_table(policy, table)
+}
+
+/// Parse a JSON object of columns to values, every column a valid identifier.
+fn column_map(json: &str) -> std::result::Result<serde_json::Map<String, serde_json::Value>, i32> {
+    let map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
+    if map.keys().any(|col| !VALID_IDENTIFIER.is_match(col)) {
+        return Err(host_errors::ERR_INVALID_IDENTIFIER);
+    }
+    Ok(map)
+}
+
+/// A structured INSERT returning the row.
+fn insert_stmt(policy: &DbPolicy, table: &str, data_json: &str) -> std::result::Result<Stmt, i32> {
+    checked_table(policy, table)?;
+    let data = column_map(data_json)?;
+    if data.is_empty() {
+        return Err(host_errors::ERR_PARAM_DESERIALIZE);
+    }
+    let columns: Vec<&str> = data.keys().map(String::as_str).collect();
+    let holes: Vec<String> = (1..=data.len()).map(|i| format!("${i}")).collect();
+    Ok(Stmt {
+        sql: format!(
+            "INSERT INTO {table} ({}) VALUES ({}) RETURNING *",
+            columns.join(", "),
+            holes.join(", ")
+        ),
+        params: data.into_iter().map(|(_, v)| v).collect(),
+        table: table.to_string(),
+    })
 }
 
 /// Build and execute a structured INSERT.
@@ -463,44 +559,49 @@ async fn do_insert(
     table: &str,
     data_json: &str,
 ) -> std::result::Result<String, i32> {
-    if !VALID_IDENTIFIER.is_match(table) {
-        return Err(host_errors::ERR_INVALID_IDENTIFIER);
-    }
-
-    // WASM-2 allowlist gate (before any pool work).
-    enforce_table(policy, table)?;
-
-    let data: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(data_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
-
-    if data.is_empty() {
-        return Err(host_errors::ERR_PARAM_DESERIALIZE);
-    }
-
-    let mut columns = Vec::new();
-    let mut placeholders = Vec::new();
-    let mut params = Vec::new();
-
-    for (idx, (col, val)) in (1..).zip(&data) {
-        if !VALID_IDENTIFIER.is_match(col) {
-            return Err(host_errors::ERR_INVALID_IDENTIFIER);
-        }
-        columns.push(col.as_str());
-        placeholders.push(format!("${idx}"));
-        params.push(val.clone());
-    }
-
-    let sql = format!(
-        "INSERT INTO {} ({}) VALUES ({}) RETURNING *",
-        table,
-        columns.join(", "),
-        placeholders.join(", ")
-    );
-
+    let stmt = insert_stmt(policy, table, data_json)?;
     // Bypass read-only guard since INSERT RETURNING needs row results.
-    let rows = fetch_rows(pool, &sql, &params, Access::ReadWrite).await?;
+    let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
     clear_and_bump_tables([table]).await;
     Ok(rows)
+}
+
+/// A structured UPDATE: `set` columns to values, `add` columns to themselves
+/// plus an integer (`col = col + $n`), rows chosen by `where_json`.
+fn update_stmt(
+    policy: &DbPolicy,
+    table: &str,
+    set_json: &str,
+    add_json: &str,
+    where_json: &str,
+) -> std::result::Result<Stmt, i32> {
+    let bad = host_errors::ERR_PARAM_DESERIALIZE;
+    checked_table(policy, table)?;
+    let set = column_map(set_json)?;
+    let add = column_map(add_json)?;
+    if (set.is_empty() && add.is_empty())
+        || add.keys().any(|col| set.contains_key(col))
+        || !add.values().all(|delta| delta.is_i64())
+    {
+        return Err(bad);
+    }
+
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    for (col, val) in set {
+        params.push(val);
+        parts.push(format!("{col} = ${}", params.len()));
+    }
+    for (col, delta) in add {
+        params.push(delta);
+        parts.push(format!("{col} = {col} + ${}", params.len()));
+    }
+    let where_sql = where_sql(where_json, &mut params)?;
+    Ok(Stmt {
+        sql: format!("UPDATE {table} SET {} WHERE {where_sql}", parts.join(", ")),
+        params,
+        table: table.to_string(),
+    })
 }
 
 /// Build and execute a structured UPDATE.
@@ -511,39 +612,8 @@ async fn do_update(
     data_json: &str,
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
-    if !VALID_IDENTIFIER.is_match(table) {
-        return Err(host_errors::ERR_INVALID_IDENTIFIER);
-    }
-
-    // WASM-2 allowlist gate (before any pool work).
-    enforce_table(policy, table)?;
-
-    let data: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(data_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
-
-    if data.is_empty() {
-        return Err(host_errors::ERR_PARAM_DESERIALIZE);
-    }
-
-    let mut set_parts = Vec::new();
-    let mut params = Vec::new();
-
-    for (col, val) in &data {
-        if !VALID_IDENTIFIER.is_match(col) {
-            return Err(host_errors::ERR_INVALID_IDENTIFIER);
-        }
-        params.push(val.clone());
-        set_parts.push(format!("{col} = ${}", params.len()));
-    }
-
-    let where_sql = where_sql(where_json, &mut params)?;
-    let sql = format!(
-        "UPDATE {} SET {} WHERE {where_sql}",
-        table,
-        set_parts.join(", ")
-    );
-
-    do_execute_raw(pool, &sql, &params).await
+    let stmt = update_stmt(policy, table, data_json, "{}", where_json)?;
+    do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
 
 /// One condition of an array `where`: `{"field", "op", "value"}`.
@@ -638,6 +708,18 @@ fn is_scalar(value: &serde_json::Value) -> bool {
     )
 }
 
+/// A structured DELETE.
+fn delete_stmt(policy: &DbPolicy, table: &str, where_json: &str) -> std::result::Result<Stmt, i32> {
+    checked_table(policy, table)?;
+    let mut params = Vec::new();
+    let where_sql = where_sql(where_json, &mut params)?;
+    Ok(Stmt {
+        sql: format!("DELETE FROM {table} WHERE {where_sql}"),
+        params,
+        table: table.to_string(),
+    })
+}
+
 /// Build and execute a structured DELETE.
 async fn do_delete(
     policy: &DbPolicy,
@@ -645,18 +727,8 @@ async fn do_delete(
     table: &str,
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
-    if !VALID_IDENTIFIER.is_match(table) {
-        return Err(host_errors::ERR_INVALID_IDENTIFIER);
-    }
-
-    // WASM-2 allowlist gate (before any pool work).
-    enforce_table(policy, table)?;
-
-    let mut params = Vec::new();
-    let where_sql = where_sql(where_json, &mut params)?;
-    let sql = format!("DELETE FROM {table} WHERE {where_sql}");
-
-    do_execute_raw(pool, &sql, &params).await
+    let stmt = delete_stmt(policy, table, where_json)?;
+    do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
 
 /// `upsert`'s conflict spec: the unique columns, and the columns a conflict
@@ -668,23 +740,19 @@ struct Conflict {
     update: Option<Vec<String>>,
 }
 
-/// Build and execute `INSERT ... ON CONFLICT (target) DO UPDATE ... RETURNING *`.
+/// A structured `INSERT ... ON CONFLICT (target) DO UPDATE ... RETURNING *`.
 ///
 /// The row comes back either way. When the update set is empty (every column
 /// is in the target) the first target column is set to itself, which changes
 /// nothing and still returns the row, where `DO NOTHING` would return none.
-async fn do_upsert(
+fn upsert_stmt(
     policy: &DbPolicy,
-    pool: &PgPool,
     table: &str,
     data_json: &str,
     conflict_json: &str,
-) -> std::result::Result<String, i32> {
+) -> std::result::Result<Stmt, i32> {
     let bad = host_errors::ERR_PARAM_DESERIALIZE;
-    if !VALID_IDENTIFIER.is_match(table) {
-        return Err(host_errors::ERR_INVALID_IDENTIFIER);
-    }
-    enforce_table(policy, table)?;
+    checked_table(policy, table)?;
 
     let data: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(data_json).map_err(|_| bad)?;
@@ -731,10 +799,231 @@ async fn do_upsert(
         conflict.target.join(", "),
         set.join(", ")
     );
-    let params: Vec<serde_json::Value> = data.into_iter().map(|(_, v)| v).collect();
-    let rows = fetch_rows(pool, &sql, &params, Access::ReadWrite).await?;
+    Ok(Stmt {
+        sql,
+        params: data.into_iter().map(|(_, v)| v).collect(),
+        table: table.to_string(),
+    })
+}
+
+/// Build and execute a structured upsert.
+async fn do_upsert(
+    policy: &DbPolicy,
+    pool: &PgPool,
+    table: &str,
+    data_json: &str,
+    conflict_json: &str,
+) -> std::result::Result<String, i32> {
+    let stmt = upsert_stmt(policy, table, data_json, conflict_json)?;
+    let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
     clear_and_bump_tables([table]).await;
     Ok(rows)
+}
+
+/// Most ops one `batch` runs.
+pub const MAX_BATCH_OPS: usize = 50;
+
+/// One op of a `batch`. A malformed op, an unknown `op`, or a key it does not
+/// take is [`host_errors::ERR_PARAM_DESERIALIZE`].
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum BatchOp {
+    Insert {
+        table: String,
+        data: serde_json::Value,
+    },
+    Update {
+        table: String,
+        set: Option<serde_json::Value>,
+        add: Option<serde_json::Value>,
+        #[serde(rename = "where")]
+        where_: serde_json::Value,
+        #[serde(default)]
+        guard: bool,
+    },
+    Delete {
+        table: String,
+        #[serde(rename = "where")]
+        where_: serde_json::Value,
+        #[serde(default)]
+        guard: bool,
+    },
+    Upsert {
+        table: String,
+        data: serde_json::Value,
+        conflict: serde_json::Value,
+    },
+}
+
+/// What a batch op answers with, and whether it must match a row.
+enum Answer {
+    Row,
+    Rows { guard: bool },
+}
+
+/// An op that passed its single call's checks, ready to run.
+struct Planned {
+    stmt: Stmt,
+    answer: Answer,
+}
+
+/// Run an op through the same builder as its single call.
+fn plan_op(policy: &DbPolicy, op: serde_json::Value) -> std::result::Result<Planned, i32> {
+    let op: BatchOp = serde_json::from_value(op).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
+    let json_or =
+        |v: Option<serde_json::Value>| v.map_or_else(|| "{}".to_string(), |v| v.to_string());
+    Ok(match op {
+        BatchOp::Insert { table, data } => Planned {
+            stmt: insert_stmt(policy, &table, &data.to_string())?,
+            answer: Answer::Row,
+        },
+        BatchOp::Update {
+            table,
+            set,
+            add,
+            where_,
+            guard,
+        } => Planned {
+            stmt: update_stmt(
+                policy,
+                &table,
+                &json_or(set),
+                &json_or(add),
+                &where_.to_string(),
+            )?,
+            answer: Answer::Rows { guard },
+        },
+        BatchOp::Delete {
+            table,
+            where_,
+            guard,
+        } => Planned {
+            stmt: delete_stmt(policy, &table, &where_.to_string())?,
+            answer: Answer::Rows { guard },
+        },
+        BatchOp::Upsert {
+            table,
+            data,
+            conflict,
+        } => Planned {
+            stmt: upsert_stmt(policy, &table, &data.to_string(), &conflict.to_string())?,
+            answer: Answer::Row,
+        },
+    })
+}
+
+/// The code a failed batch statement answers with: a unique or exclusion
+/// violation is told apart from a broken database.
+fn batch_error(op: usize, error: &sqlx::Error) -> i32 {
+    warn!(op, error = %error, "plugin batch op failed");
+    let code = error.as_database_error().and_then(|e| e.code());
+    match code.as_deref() {
+        Some("23505" | "23P01") => host_errors::ERR_DB_CONSTRAINT,
+        _ => host_errors::ERR_SQL_FAILED,
+    }
+}
+
+/// Run the ops in order on one transaction, one answer per op. The first
+/// failure, or a guarded op that matched no row, ends it.
+async fn run_batch(
+    conn: &mut sqlx::PgConnection,
+    plan: &[Planned],
+) -> std::result::Result<Vec<serde_json::Value>, i32> {
+    let mut answers = Vec::with_capacity(plan.len());
+    for (i, Planned { stmt, answer }) in plan.iter().enumerate() {
+        let query = bind_json_params(&stmt.params, sqlx::query(AssertSqlSafe(stmt.sql.as_str())));
+        answers.push(match answer {
+            Answer::Row => {
+                let rows = query
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|e| batch_error(i, &e))?;
+                rows.first().map_or(serde_json::Value::Null, row_to_json)
+            }
+            Answer::Rows { guard } => {
+                let n = query
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| batch_error(i, &e))?
+                    .rows_affected();
+                if *guard && n == 0 {
+                    warn!(op = i, "plugin batch aborted: a guarded op matched no row");
+                    return Err(host_errors::ERR_DB_GUARD_UNMATCHED);
+                }
+                serde_json::json!({ "rows": n })
+            }
+        });
+    }
+    Ok(answers)
+}
+
+/// Build and execute a batch: every op passes its single call's checks before
+/// the transaction opens, then all run in it or none do.
+///
+/// Each statement keeps the single calls' timeout; the batch as a whole is
+/// rolled back past three times it. Caches are cleared once, after the commit.
+/// An answer that would not fit `out_max` bytes rolls the batch back
+/// ([`host_errors::ERR_DB_BATCH_TOO_LARGE`]), so an error never follows a commit.
+async fn do_batch(
+    policy: &DbPolicy,
+    pool: &PgPool,
+    ops_json: &str,
+    out_max: usize,
+) -> std::result::Result<String, i32> {
+    let ops: Vec<serde_json::Value> =
+        serde_json::from_str(ops_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
+    if ops.is_empty() {
+        return Err(host_errors::ERR_PARAM_DESERIALIZE);
+    }
+    if ops.len() > MAX_BATCH_OPS {
+        return Err(host_errors::ERR_DB_BATCH_TOO_LARGE);
+    }
+    let plan = ops
+        .into_iter()
+        .enumerate()
+        .map(|(i, op)| {
+            plan_op(policy, op).inspect_err(|code| warn!(op = i, code, "plugin batch refused"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let failed = |e: sqlx::Error| {
+        warn!(error = %e, "plugin batch could not start");
+        host_errors::ERR_SQL_FAILED
+    };
+    let mut tx = pool.begin().await.map_err(failed)?;
+    tx.execute(AssertSqlSafe(format!(
+        "SET LOCAL statement_timeout = '{PLUGIN_QUERY_TIMEOUT_MS}'"
+    )))
+    .await
+    .map_err(failed)?;
+    let budget = std::time::Duration::from_millis(u64::from(PLUGIN_QUERY_TIMEOUT_MS) * 3);
+    let answers = match tokio::time::timeout(budget, run_batch(&mut tx, &plan)).await {
+        Ok(Ok(answers)) => serde_json::to_string(&answers).ok(),
+        Ok(Err(code)) => {
+            let _ = tx.rollback().await;
+            return Err(code);
+        }
+        Err(_) => {
+            warn!("plugin batch rolled back: it ran past its time budget");
+            let _ = tx.rollback().await;
+            return Err(host_errors::ERR_SQL_FAILED);
+        }
+    };
+    let answers = match answers {
+        Some(answers) if answers.len() < out_max => answers,
+        Some(_) => {
+            warn!("plugin batch rolled back: its answer does not fit the output buffer");
+            let _ = tx.rollback().await;
+            return Err(host_errors::ERR_DB_BATCH_TOO_LARGE);
+        }
+        None => {
+            let _ = tx.rollback().await;
+            return Err(host_errors::ERR_SERIALIZE_FAILED);
+        }
+    };
+    tx.commit().await.map_err(|e| batch_error(plan.len(), &e))?;
+    clear_and_bump_tables(plan.iter().map(|p| p.stmt.table.as_str())).await;
+    Ok(answers)
 }
 
 /// Most rows one `insert-many` writes.
@@ -799,7 +1088,7 @@ async fn do_insert_many(
         columns.join(", "),
         tuples.join(", ")
     );
-    do_execute_raw(pool, &sql, &params).await
+    do_execute_structured(pool, &sql, &params).await
 }
 
 /// Structured SELECT query format.
@@ -1092,6 +1381,49 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     match do_insert_many(&policy, &pool, &table, &rows).await {
                         Ok(n) => n as i64,
                         Err(code) => i64::from(code),
+                    }
+                })
+            },
+        )
+        .into_anyhow()?;
+
+    // batch(ops_json, out) -> i32 (bytes written or error)
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/db",
+            "batch",
+            |mut caller: wasmtime::Caller<'_, PluginState>,
+             (ops_ptr, ops_len, out_ptr, out_max_len): (i32, i32, i32, i32)| {
+                Box::new(async move {
+                    let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
+                        return host_errors::ERR_MEMORY_MISSING;
+                    };
+                    let Ok(ops) = read_string_from_memory(&memory, &caller, ops_ptr, ops_len)
+                    else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
+                    let policy = caller.data().db_policy.clone();
+                    let Some(services) = caller.data().request.services() else {
+                        return host_errors::ERR_NO_SERVICES;
+                    };
+                    let pool = services.db.clone();
+                    match do_batch(
+                        &policy,
+                        &pool,
+                        &ops,
+                        usize::try_from(out_max_len).unwrap_or(0),
+                    )
+                    .await
+                    {
+                        Ok(result) => write_string_to_memory(
+                            &memory,
+                            &mut caller,
+                            out_ptr,
+                            out_max_len,
+                            &result,
+                        )
+                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT),
+                        Err(code) => code,
                     }
                 })
             },
@@ -1631,6 +1963,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_op_names_a_per_blog_table_in_any_case_on_a_blog_host() {
+        let policy = DbPolicy::from_parts("probe", ["Item".to_string()], false);
+        let ops = r#"[{"op":"insert","table":"Item","data":{"title":"x"}}]"#;
+        let refused = crate::tenant_scope::scope(on_blog(), async {
+            do_batch(&policy, &lazy_pool(), ops, 1024)
+                .await
+                .unwrap_err()
+        })
+        .await;
+        assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
+    }
+
+    #[tokio::test]
     async fn a_structured_call_on_a_per_blog_table_is_refused_on_a_blog_host() {
         let policy = DbPolicy::from_parts("probe", ["item".to_string()], false);
         let q = r#"{"table":"item","columns":["id"]}"#;
@@ -1660,6 +2005,31 @@ mod tests {
                 refuse_raw_per_blog_on_blog_host(&format!("SELECT * FROM {table}")),
                 Ok(())
             );
+        }
+    }
+
+    /// A plugin's blog content table (hosted tenancy part 10) stays open to
+    /// its plugin on a blog host, read and written by item id: a book's
+    /// outline and a document's status save there, as they did before the
+    /// table named its blog. A statement that also names a per blog table
+    /// is still refused.
+    #[tokio::test]
+    async fn a_plugin_blog_content_table_stays_open_on_a_blog_host() {
+        for table in crate::tenant_scope::PLUGIN_BLOG_TABLES {
+            let write = format!("INSERT INTO {table} (item_id) VALUES ($1::uuid)");
+            let read = format!("SELECT * FROM {table} WHERE item_id = $1::uuid");
+            let joined = format!("SELECT t.* FROM {table} t JOIN item i ON i.id = t.item_id");
+            let (write, read, joined) = crate::tenant_scope::scope(on_blog(), async {
+                (
+                    refuse_raw_per_blog_on_blog_host(&write),
+                    refuse_raw_per_blog_on_blog_host(&read),
+                    refuse_raw_per_blog_on_blog_host(&joined),
+                )
+            })
+            .await;
+            assert_eq!(write, Ok(()), "{table}");
+            assert_eq!(read, Ok(()), "{table}");
+            assert_eq!(joined, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
         }
     }
 

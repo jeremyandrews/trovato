@@ -3,15 +3,23 @@
 //! Provides Tera-based template rendering with template suggestion resolution
 //! and RenderElement to HTML conversion.
 
+pub mod accent;
 pub mod choice;
+pub mod colour;
 pub mod compile;
 mod engine;
+pub mod palette;
 pub mod registry;
 mod render;
 pub mod settings;
 pub mod sheet;
 pub mod tokens;
 mod viewer;
+
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod fonts_tests;
 
 pub use engine::{
     ActiveThemes, BrokenTemplate, RenderScope, TemplateParseError, ThemeEngine, current_blog_scope,

@@ -18,3 +18,32 @@
 }
 .pb-server-preview__note { font-size: 12px; color: #667085; }
 .pb-server-preview__zone { min-height: 48px; }
+/* Puck's drawer headings are grey 05 on its light grey, 4.35:1; grey 04 is
+   above 4.5:1 (WCAG 1.4.3). */
+.pb-editor [class*="_ComponentList-title_"] { color: var(--puck-color-grey-04, #5a5a5a); }
+/* On the canvas a section's only child is its zone slot, where the page has
+   the components themselves, so the section width rules of page-builder.css
+   (".pb-section--width-* > *") are given to the components in the slot, and
+   not to those in a nested zone, which the page does not size either. */
+.pb-section > .pb-zone-slot { max-width: none; margin-left: 0; margin-right: 0; }
+@scope (.pb-section--width-default > .pb-zone-slot) to (.pb-zone-slot) {
+  .pb-server-preview .pb-server-preview__html > * { max-width: 48rem; margin-left: auto; margin-right: auto; }
+}
+@scope (.pb-section--width-wide > .pb-zone-slot) to (.pb-zone-slot) {
+  .pb-server-preview .pb-server-preview__html > * { max-width: 64rem; margin-left: auto; margin-right: auto; }
+}
+@scope (.pb-section--width-full > .pb-zone-slot) to (.pb-zone-slot) {
+  .pb-server-preview .pb-server-preview__html > * { max-width: none; }
+}
+/* dnd-kit (inside Puck) inserts its own <style> for the grabbing cursor and
+   selection suppression when a drag starts; a style-src without
+   'unsafe-inline' blocks that (BL-68). Puck marks the drag with this
+   attribute, so the same effect is a permanent rule. */
+[data-puck-dragging],
+[data-puck-dragging] * {
+  cursor: grabbing !important;
+}
+[data-puck-dragging],
+[data-puck-dragging] * {
+  user-select: none !important;
+}

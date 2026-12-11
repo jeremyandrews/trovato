@@ -432,7 +432,7 @@ fn a_bearer_authenticated_write_needs_no_csrf_token() {
             &app.db,
             user,
             "k1 test token",
-            None,
+            &trovato_kernel::auth_scope::TokenGrant::full(),
         )
         .await
         .expect("mint api token");
@@ -1060,8 +1060,8 @@ fn a_token_minted_for_one_session_does_not_verify_in_another() {
 /// `test_plugin_api` enabled, checks the plugin's `api` entries are in it and
 /// its page entry is not, and then requests every path the document lists,
 /// with the method it lists. A kernel path must reach its route: answered
-/// with the `x-api-version` header (or, for a deprecated alias, the
-/// `Deprecation` header) that only a matched route is given, and not 405. A
+/// with the `x-api-version` header that only a matched route is given, and
+/// not 405. A
 /// plugin path must answer other than 404 or 405.
 #[test]
 fn openapi_lists_plugin_routes_and_every_listed_path_is_served() {
@@ -1096,7 +1096,7 @@ fn openapi_lists_plugin_routes_and_every_listed_path_is_served() {
             "a page entry is not an api"
         );
 
-        // Every kernel route under /api/v1, the old paths as deprecated aliases.
+        // Every kernel route under /api/v1; the unversioned aliases are gone.
         for listed in ["/api/v1/items", "/api/v1/item/{id}", "/api/v1/categories"] {
             assert_eq!(
                 paths[listed]["get"]["deprecated"],
@@ -1104,7 +1104,7 @@ fn openapi_lists_plugin_routes_and_every_listed_path_is_served() {
                 "{listed}"
             );
             let alias = listed.replace("/api/v1/", "/api/");
-            assert_eq!(paths[&alias]["get"]["deprecated"], true, "{alias}");
+            assert!(!paths.contains_key(&alias), "{alias} was removed");
         }
         assert!(!paths.contains_key("/api/v1/items/{id}"), "never served");
 

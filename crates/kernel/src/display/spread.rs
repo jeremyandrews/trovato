@@ -41,6 +41,14 @@ pub const LIST: &str = "list";
 pub const GRID: &str = "grid";
 /// The `table` spread.
 pub const TABLE: &str = "table";
+/// The `carousel` spread.
+pub const CAROUSEL: &str = "carousel";
+/// The `gallery` spread.
+pub const GALLERY: &str = "gallery";
+/// The `accordion` spread.
+pub const ACCORDION: &str = "accordion";
+/// The `tabs` spread.
+pub const TABS: &str = "tabs";
 /// The spread a `custom` format is read as: the named template, drawn as
 /// before spreads.
 pub const LEGACY_TEMPLATE: &str = "legacy_template";
@@ -285,8 +293,16 @@ macro_rules! kernel_spreads {
 
 /// Every `crates/kernel/spreads/<name>.spread.toml`, by name, in the order
 /// the gather builder offers them.
-pub const KERNEL_SPREAD_FILES: &[(&str, &str)] =
-    kernel_spreads!["list", "grid", "table", "legacy_template"];
+pub const KERNEL_SPREAD_FILES: &[(&str, &str)] = kernel_spreads![
+    "list",
+    "grid",
+    "table",
+    "carousel",
+    "gallery",
+    "accordion",
+    "tabs",
+    "legacy_template"
+];
 
 /// The kernel's source.
 pub fn kernel_source() -> SpreadSource {
@@ -603,7 +619,7 @@ pub fn effective(query: &GatherQuery) -> Effective {
     let mut row = stored_row.or(default_row).unwrap_or_else(|| {
         if items && spread.row_mode().lens() {
             RowPlan::Lens {
-                lens: if spread.name() == GRID {
+                lens: if matches!(spread.name(), GRID | CAROUSEL | GALLERY) {
                     super::lens::CARD
                 } else {
                     super::lens::SUMMARY
@@ -812,7 +828,28 @@ mod tests {
     fn the_kernel_spreads_load_without_a_refusal() {
         check_kernel().unwrap();
         let names: Vec<&str> = all().iter().map(Spread::name).collect();
-        assert_eq!(names, [LIST, GRID, TABLE, LEGACY_TEMPLATE]);
+        assert_eq!(
+            names,
+            [
+                LIST,
+                GRID,
+                TABLE,
+                CAROUSEL,
+                GALLERY,
+                ACCORDION,
+                TABS,
+                LEGACY_TEMPLATE
+            ]
+        );
+        // The interactive spreads draw items through a lens; a script of
+        // their own they do not ship: the kernel behaviours enhance them.
+        for name in [CAROUSEL, GALLERY, ACCORDION, TABS] {
+            let spread = find(name).unwrap();
+            assert_eq!(spread.rows(), RowsAccepted::Items, "{name}");
+            assert!(spread.row_mode().lens() && !spread.row_mode().fields());
+            assert!(spread.module().is_none(), "{name}");
+            assert!(spread.offered());
+        }
         assert!(find(TABLE).unwrap().row_mode().fields());
         assert!(!find(TABLE).unwrap().row_mode().lens());
         assert!(!find(LEGACY_TEMPLATE).unwrap().offered());

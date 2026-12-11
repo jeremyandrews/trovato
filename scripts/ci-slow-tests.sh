@@ -42,7 +42,11 @@ if [ "$#" -eq 0 ]; then
 fi
 
 ENTRIES=$(mktemp)
-trap 'rm -f "$ENTRIES"' EXIT
+PASSES=$(mktemp)
+CALIB=$(mktemp)
+WORK_HI=$(mktemp)
+trap 'rm -f "$ENTRIES" "$PASSES" "$CALIB" "$WORK_HI"' EXIT
+TESTS_REPORTS=""
 
 for report in "$@"; do
   if [ ! -s "$report" ]; then
@@ -62,13 +66,49 @@ for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
 PY
       ;;
     *.tests)
-      awk 'NF >= 3 { t = $2; for (i = 3; i < NF; i++) t = t " " $i; print $1 " " t "\t" $NF }' "$report" >> "$ENTRIES"
+      # Gathered, and read after the loop: a test's two passes are one entry.
+      awk 'NF >= 3 { t = $2; for (i = 3; i < NF; i++) t = t " " $i; print $1 " " t "\t" $NF }' "$report" >> "$PASSES"
+      TESTS_REPORTS="$TESTS_REPORTS $report"
       ;;
     *)
       awk 'NF >= 2 { print $1 "\t" $2 }' "$report" >> "$ENTRIES"
       ;;
   esac
 done
+
+# An integration test runs in both passes of a shard, on one runner minutes
+# apart. Its entry is the faster of the two: a pass that a neighbour, a lock
+# wait or a one off timeout slowed is the slower one, and a test slow in
+# every pass is slow in this too. It is divided by its target's calibration
+# (scripts/ci-time-budgets.sh, `measure`): the seconds it would have taken
+# on the runner the weights were measured on, so a test near the line is
+# judged the same on either kind of GitHub runner. The calibration needs the
+# shard's `pass-1.txt` and `pass-2.txt` beside the reports, as CI has them;
+# without them it is 1. Unit and doc tests are timed once, as they were.
+if [ -n "$TESTS_REPORTS" ]; then
+  dir1=""
+  for r in $TESTS_REPORTS; do
+    case "$r" in */pass-[0-9]*.tests) ;; *) dir1="-"; break ;; esac
+    if [ -z "$dir1" ]; then dir1=$(dirname "$r"); elif [ "$dir1" != "$(dirname "$r")" ]; then dir1="-"; break; fi
+  done
+  if [ "$dir1" != "-" ] && [ -s "$dir1/pass-1.txt" ] && [ -s "$dir1/pass-2.txt" ]; then
+    "$ROOT/scripts/ci-time-budgets.sh" calibration "$dir1" > "$CALIB" || exit 1
+    echo "integration tests: the faster pass, divided by the target's calibration (scripts/ci-time-budgets.sh)"
+  else
+    echo "integration tests: the faster pass (no calibration: the reports are not one shard's timings)"
+  fi
+  awk -F '\t' -v cf="$CALIB" -v hi="$WORK_HI" '
+    BEGIN { while ((getline line < cf) > 0) { split(line, c, " "); cal[c[1]] = c[2] + 0 } }
+    { if (!($1 in lo) || $2 < lo[$1]) lo[$1] = $2; if (!($1 in up) || $2 > up[$1]) up[$1] = $2 }
+    END {
+      for (k in lo) {
+        t = k; sub(/ .*$/, "", t)
+        cf1 = ((t in cal) && cal[t] > 0) ? cal[t] : 1
+        printf "%s\t%.3f\n", k, lo[k] / cf1
+        printf "%s\t%.3f\n", k, up[k] / cf1 > hi
+      }
+    }' "$PASSES" >> "$ENTRIES"
+fi
 
 echo "slowest entries:"
 # awk takes the first ten rather than `head`, which exits early and, under
@@ -99,6 +139,25 @@ FAILED=$(awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
       printf "%s took %.1f s, over the %d s budget, and is not in .config/slow-tests.txt\n", $1, $2, limit
     }
   }' "$ENTRIES")
+
+# The backstop for the slower pass: a test that is fast in one pass and over
+# three times the budget in the other (a test that slows on a database used
+# once, say) still fails. One off stalls seen in CI (zz_operator_cli_test,
+# 61 to 75 s in one pass) stay under it. Allowlisted tests have their own
+# line, twice their recorded time, on the faster pass.
+SLOWER=$(awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
+  BEGIN {
+    while ((getline line < allow) > 0) {
+      if (line ~ /^[ \t]*(#|$)/ || line ~ /^[ \t]*@target[ \t]/) continue
+      split(line, f, "|"); name = f[1]; gsub(/^[ \t]+|[ \t]+$/, "", name); rec[name] = 1
+    }
+  }
+  {
+    key = $1; sp = index(key, " ")
+    if ((key in rec) || (sp > 0 && (substr(key, 1, sp - 1) in rec))) next
+    if ($2 > 3 * limit) printf "%s took %.1f s in its slower pass, over three times the %d s budget, and is not in .config/slow-tests.txt\n", $1, $2, limit
+  }' "$WORK_HI")
+if [ -n "$SLOWER" ]; then FAILED=$(printf '%s\n%s' "$FAILED" "$SLOWER" | sed '/^$/d'); fi
 
 if [ -n "$FAILED" ]; then
   printf '%s\n' "$FAILED" | sed 's/^/::error::/'

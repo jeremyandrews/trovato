@@ -624,7 +624,7 @@ See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
 | `tap_form_alter` | the form as JSON | the form as JSON | Change a form before it is rendered |
 | `tap_form_validate` | `{form_id, values}` | `{}` or `{"errors": [...]}` | Refuse a submission, on a field or the whole form |
 | `tap_form_submit` | `{form_id, values, item_id}` | ignored | Notification after a successful save, once |
-| `tap_form_ajax` | `{trigger, form_id, values}` | `{"commands": [...]}` or `{}` | Answer an AJAX trigger the kernel does not handle itself |
+| `tap_form_ajax` | `{trigger, form_id, item_id, values}` (`item_id` is the item an item form edits, which the user may edit, else `null`) | `{"commands": [...]}` or `{}` | Answer an AJAX trigger the kernel does not handle itself |
 
 Every content and profile form goes through these taps: `item_add_{type}` and
 `item_edit_{type}` (both on `/item/...` and on `/admin/content/...`), and
@@ -749,6 +749,7 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 | Link | `FieldType::Link` | A hyperlink: `{"uri": "<url>", "title": "<text>", "new_tab": true}`, `title` omitted when empty and `new_tab` omitted when false. `uri` is an absolute `http`/`https` URL or a local path (`/item/<uuid>` included); anything else (`javascript:`, `data:`, `mailto:`, a protocol-relative `//host`) is refused. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | List | `FieldType::List` | One choice from a fixed set, stored as the chosen key (a JSON string). The allowed keys and labels live in `FieldDefinition::settings.allowed_values` (`FieldDefinition::allowed_values`); a written value must be one of the keys. Single or multiple is the field's ordinary `cardinality`. An exposed gather filter on a `List` field renders a select of **Any** plus its allowed values (labels shown, keys submitted) with no widget of its own, and a multiple `List` field filters with `jsonb_array_contains` rather than `equals`. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Telephone | `FieldType::Telephone` | A telephone number: `{"value": "<as entered>", "e164": "+<digits>"}`, `e164` filled in on write when the number has a recognisable country prefix (a leading `+` or `00`), omitted otherwise. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+| Date and time | `FieldType::DateTime` | A wall clock time in an IANA zone: `{"value": "2026-12-01T22:00", "zone": "America/New_York", "utc": "2026-12-02T03:00:00Z"}`. A writer sends `value` and `zone`; the kernel computes `utc` on every write and ignores one it is sent. A missing or unknown zone, an unparseable time and a time inside a spring forward gap are refused, naming the field; a time inside a fall back overlap is the earlier instant. Single valued. The field's `settings.default_zone` names the zone its form selects first. Gather sorts and compares by `utc`. Not indexed by search. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Plugin kind | `FieldType::Plugin { kind }` | A kind of field a plugin declares with `tap_field_kinds`: one JSON object of named parts. See [Field kinds a plugin declares](#field-kinds-a-plugin-declares). Added in the next release. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 
 ### Field kinds a plugin declares
@@ -1286,6 +1287,14 @@ host::delete_item(&id)?;
 
 // Load what the user may view, in full, on the request's stage.
 let pages = host::query_items(&json!({ "type": "page", "limit": 20 }))?;
+
+// Search the site as the acting user, with the access rules of `/search`.
+// `item_ids` restricts to your own grouping (at most 10,000, else
+// ERR_ITEM_SEARCH_IDS_TOO_MANY); `limit` is at most 50; `excerpt` is HTML.
+let hits = host::search_items(&json!({
+    "query": "memcache", "types": ["blog"], "item_ids": group_item_ids,
+    "sort": "newest", "offset": 0, "limit": 10
+}))?;                                                            // hits.items, hits.total
 
 // Translations: read many items' at once, write one language at a time.
 let translations = host::list_translations(&[&id_a, &id_b])?;   // ≤ 100 ids
@@ -1944,6 +1953,12 @@ body size cap (`MAX_REQUEST_BODY`, the 8 MiB plugin I/O ceiling) applies to
 this case exactly as it always has, because `request.body` still crosses the
 WASM boundary.
 
+`request.csrf_token` is a stand in, not yet a token. Write it into the page
+verbatim (escaping is fine, hashing or splitting is not); when the page is
+served the kernel replaces it with one real, single use token, and only then
+opens the session. A page that never writes it mints no token. A stand in
+in a response header or a redirect location is left as is.
+
 **A file in the form is different.** When the request's `Content-Type` is
 `multipart/form-data`, the kernel parses it itself before dispatch: every part
 carrying a filename is stored through the same `FileService` `/file/upload`
@@ -2128,9 +2143,9 @@ line break or another control character is dropped with a warning. A themed
 response ignores `content-disposition`. `cache-control` is kept only on a
 response no visitor's session or credentials went into: when the request
 carries the session cookie or an `Authorization` header, or the response sets
-a cookie, the kernel serves `private, no-store` instead. Every request not
-authenticated by a bearer token mints a CSRF token into the visitor's session,
-and a bearer request carries `Authorization`, so today that is every response.
+a cookie, the kernel serves `private, no-store` instead. A page that renders
+no form and sets no status message opens no session and sets no cookie, so its
+`cache-control` survives.
 
 A response may redirect. `ApiResponse::redirect(location)` answers 303, and
 `redirect_with_status(location, status)` takes 301, 302, 303, 307 or 308. A
@@ -2225,6 +2240,49 @@ column, store the key as text or filter on it in a [query](#queries).
 
 To count, sum or group your own rows, use `host::query` with `group_by` and
 `aggregates` ([Queries](#queries)) rather than raw SQL.
+
+### Several writes at once
+
+`db::batch` commits up to 50 writes on your own tables together or not at all.
+Each op is an `insert`, `update`, `delete` or `upsert` taking what its single
+call takes, and passes the same checks before anything runs. An `update` also
+takes `add`, a map of column to integer written as `col = col + n` (negative
+subtracts), and an `update` or `delete` with `"guard": true` rolls the whole
+batch back when it matches no row. The result has one entry per op: the row for
+an insert or upsert, `{"rows": n}` otherwise.
+
+Reserving part of a refundable balance, only if that much is left:
+
+```rust
+let batch = db::batch(&[
+    json!({"op": "update", "table": "pay_payable", "guard": true,
+           "add": {"refundable_minor": -amount},
+           "where": [{"field": "id", "op": "=", "value": payable},
+                     {"field": "refundable_minor", "op": ">=", "value": amount}]}),
+    json!({"op": "insert", "table": "pay_refund",
+           "data": {"id": refund_id, "payable": payable, "amount_minor": amount}}),
+]);
+match batch {
+    Ok(_) => { /* reserved, and the refund row is written */ }
+    Err(host_errors::ERR_DB_GUARD_UNMATCHED) => { /* less than `amount` was left */ }
+    Err(host_errors::ERR_DB_CONSTRAINT) => { /* this refund id was already recorded */ }
+    Err(code) => { /* any other host error */ }
+}
+```
+
+Two requests reserving at once cannot overspend: the second update waits for
+the first to commit, then checks the balance that is left. With 1,000 left,
+reservations of 600 and 600 let one through, while 400 and 400 both fit.
+
+Ops cannot refer to one another's results, so a row whose id a later op needs
+gets an id the plugin made itself, such as a UUID. More than 50 ops is `-82`,
+a malformed op, an empty array, or an `update` with neither `set` nor `add`, the
+same column in both, or a delta that is not an integer, is `-14`. A table outside
+your allowlist is `-16`, and a bad name `-15`. Each statement has the 5 second
+limit a single call has, and the batch is rolled back past 15 seconds in all
+(`-12`). The answer comes back through the same 256 KiB output buffer as an
+`insert`'s, so a batch whose answer would not fit is rolled back and answers `-82`;
+keep returned rows small. There is no raw SQL in a batch.
 
 ### Raw SQL (Requires `raw_sql`)
 
@@ -2337,6 +2395,19 @@ if host::plugin_exists("other_plugin") {
     )?;
 }
 ```
+
+A function reached through `invoke` can ask which plugin called it:
+
+```rust
+// Refuse everyone but the payments plugin.
+if host::invoke_caller().as_deref() != Some("payments") {
+    return Err("refund is only for the payments plugin".to_string());
+}
+```
+
+`invoke_caller` is the direct caller, so in a chain from A to B to C, C sees B.
+It is `None` in a tap the kernel dispatched. The kernel sets it, so the callee
+cannot be told a different name.
 
 ---
 
@@ -2863,8 +2934,18 @@ the one `target` kept, and such a link gets `rel="noopener noreferrer"`.
 
 The kernel's accessibility checks apply to plugin components too: an `image`
 field without alt text that is not marked decorative is refused on save, and
-the component renders as an accessibility error rather than as an unlabelled
-image. A page whose headings skip a level is logged as a warning.
+a stored one is not drawn rather than drawn as an unlabelled image. A page
+whose headings skip a level is logged as a warning.
+
+A component that cannot be drawn, because its template fails (a variable it
+does not guard with `default`, a filter given the wrong type), its template is
+missing, or it fails the accessibility checks, hides only itself: the rest of
+the page renders. A visitor sees nothing in its place; someone with `use page
+builder` sees `<div class="pb-render-error" role="note">` saying the
+component, by its `label`, could not be shown, in the canvas and on the page
+(`templates/pb/render-error.html`); a component with zones shows none of its
+children then, on either. The failure is logged with the component type and
+the item.
 
 ### Stylesheets
 
@@ -2872,8 +2953,10 @@ image. A page whose headings skip a level is logged as a warning.
 kernel serves an enabled plugin's `static/` at `/static/plugins/<plugin>/`,
 and a page links each stylesheet in its `<head>` once, and only if a component
 that declares it is on the page. The standard components' styles,
-`/static/css/page-builder.css`, are linked the same way. The editor loads a
-component's stylesheets into the canvas too, so the preview matches the page.
+`/static/css/page-builder.css`, are linked the same way. The editor's canvas
+is a frame that links the site's own sheets (those the stock `base.html`
+links for the item's page) and the stylesheets of the components on the
+canvas, in page order, so the canvas matches the page.
 
 Write the CSS against your own classes, and set colours on the component's
 own elements: the theme colours headings and paragraphs, and a heading on a
@@ -2882,13 +2965,17 @@ as specific (`.promo-cards .promo-cards__title`).
 
 ### In the editor
 
-The editor needs no change for a new component. Each field type has its
-editor control (a textarea for `rich_text` with a server-rendered preview, a
-media library picker with an alt text box and a decorative checkbox for
-`image`, a search box for `reference`, a sortable list for `list`), and the
-canvas shows a plugin component by asking the kernel to render it
-(`POST /api/v1/page-builder/preview`) with the same template, sanitizer and
-checks as the page, so what the editor shows is what the page will show.
+The editor needs no change for a new component, and a component needs no
+React code. Each field type has its editor control (a textarea for
+`rich_text` with a server-rendered preview, a media library picker with an alt
+text box and a decorative checkbox for `image`, a search box for `reference`,
+a sortable list for `list`). The canvas draws every component, the standard
+set's and yours alike, by asking the kernel to render it
+(`POST /api/v1/page-builder/preview`, batched) with the same template,
+sanitizer and checks as the page, in a frame styled by the site's own
+stylesheets, so what the editor shows is what the page will show. A component
+with zones gets the editor's drop zones where its template draws each zone's
+children. See [page-builder.md](page-builder.md#the-canvas).
 
 ### A complete example
 

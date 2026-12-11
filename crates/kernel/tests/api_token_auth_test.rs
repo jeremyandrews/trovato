@@ -67,9 +67,14 @@ async fn fresh_user(app: &TestApp, prefix: &str) -> (Uuid, String) {
 /// Mint a token the way the token admin surface does, and delete it again when
 /// the test ends.
 async fn mint(app: &TestApp, user_id: Uuid, name: &str) -> (Uuid, String) {
-    let (token, raw) = ApiToken::create(&app.db, user_id, name, None)
-        .await
-        .expect("mint api token");
+    let (token, raw) = ApiToken::create(
+        &app.db,
+        user_id,
+        name,
+        &trovato_kernel::auth_scope::TokenGrant::full(),
+    )
+    .await
+    .expect("mint api token");
     let pool = app.db.clone();
     let id = token.id;
     common::defer_cleanup(move || async move {
@@ -78,11 +83,11 @@ async fn mint(app: &TestApp, user_id: Uuid, name: &str) -> (Uuid, String) {
     (token.id, raw)
 }
 
-/// `GET /api/tokens` authenticated by a bearer token, from the token owner's
+/// `GET /api/v1/tokens` authenticated by a bearer token, from the token owner's
 /// own test IP so the request lands in its own rate-limit bucket.
 async fn list_with_token(app: &TestApp, raw: &str, ip: &str) -> axum::response::Response {
     app.request(
-        Request::get("/api/tokens")
+        Request::get("/api/v1/tokens")
             .header(header::AUTHORIZATION, format!("Bearer {raw}"))
             .header("x-forwarded-for", ip)
             .body(Body::empty())
@@ -216,7 +221,7 @@ fn a_revoked_token_is_refused_on_the_very_next_request() {
         let csrf = csrf_from(&html_of(page).await);
         let revoke = app
             .request_with_cookies(
-                Request::delete(format!("/api/tokens/{token_id}"))
+                Request::delete(format!("/api/v1/tokens/{token_id}"))
                     .header("x-csrf-token", &csrf)
                     .body(Body::empty())
                     .unwrap(),
@@ -256,7 +261,7 @@ fn a_cookie_and_a_token_together_act_as_the_cookie_user() {
         let cookies = app.login(&cookie_name, PASSWORD).await;
         let response = app
             .request_with_cookies(
-                Request::get("/api/tokens")
+                Request::get("/api/v1/tokens")
                     .header(header::AUTHORIZATION, format!("Bearer {raw}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -276,7 +281,7 @@ fn a_cookie_and_a_token_together_act_as_the_cookie_user() {
 
 /// **A token-authenticated write needs no CSRF token; a cookie one still does.**
 ///
-/// `POST /api/tokens` is a JSON write that checks CSRF. A token is not attached
+/// `POST /api/v1/tokens` is a JSON write that checks CSRF. A token is not attached
 /// to a cross-site request by any browser, so there is nothing to forge; a
 /// cookie is, so the same write from a cookie alone is still refused.
 #[test]
@@ -289,11 +294,11 @@ fn a_token_write_needs_no_csrf_but_a_cookie_write_still_does() {
 
         let by_token = app
             .request(
-                Request::post("/api/tokens")
+                Request::post("/api/v1/tokens")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, format!("Bearer {raw}"))
                     .header("x-forwarded-for", &ip)
-                    .body(Body::from(r#"{"name":"made by a token"}"#))
+                    .body(Body::from(r#"{"name":"made by a token","scopes":["content:read"],"expires_in_days":30}"#))
                     .unwrap(),
             )
             .await;
@@ -308,9 +313,9 @@ fn a_token_write_needs_no_csrf_but_a_cookie_write_still_does() {
         let cookies = app.login(&name, PASSWORD).await;
         let by_cookie = app
             .request_with_cookies(
-                Request::post("/api/tokens")
+                Request::post("/api/v1/tokens")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"name":"made by a cookie"}"#))
+                    .body(Body::from(r#"{"name":"made by a cookie","scopes":["content:read"],"expires_in_days":30}"#))
                     .unwrap(),
                 &cookies,
             )

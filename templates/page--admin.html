@@ -166,6 +166,16 @@
             (`routes::flash`), each a `UiMessage` with a `type`, rendered with
             `t_message` in the admin language; one a route built by hand
             (`type` and `text`) is translated with `t`. -#}
+        {% if site_problems is defined %}
+        <div class="admin-messages">
+            {% if site_problems.site_address %}
+            <div class="notice notice--warning" role="status"><strong class="notice__label">{{ t(s="Warning:") }}</strong> {{ t(s="This site's address is not set, so links in its email, feeds and sitemap point at {site_url}, which nobody else can open. Set SITE_URL in the server environment to the address visitors use (for example https://{host}) and restart the server. On a hosted network, the server's operator sets it.", site_url=site_problems.site_url, host=site_problems.host) }}</div>
+            {% endif %}
+            {% if site_problems.no_mail %}
+            <div class="notice notice--warning" role="status"><strong class="notice__label">{{ t(s="Warning:") }}</strong> {{ t(s="This site cannot send email: no mail transport is configured. Set SMTP_HOST (with SMTP_PORT, SMTP_FROM_EMAIL and the credentials it needs) or choose a mail transport provider with SLOT_MAIL_TRANSPORT, then restart the server.") }}</div>
+            {% endif %}
+        </div>
+        {% endif -%}
         {% if messages or error_message %}
         <div class="admin-messages">
             {% for message in messages | default(value=[]) %}

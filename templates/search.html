@@ -32,6 +32,37 @@
         {% endif %}
 
         {% if query %}
+        {# B257: the filter and the sort, a plain GET form back to /search. The
+           query rides along as a hidden field, so with JavaScript off a visitor
+           narrows a search without retyping it. #}
+        <form class="search-filters" method="get" action="{{ language_prefix | default(value="") }}/search">
+            <input type="hidden" name="q" value="{{ query }}">
+            {% if limit_param %}<input type="hidden" name="limit" value="{{ limit_param }}">{% endif %}
+            {% if type_options | length > 0 %}
+            <fieldset class="search-filter-types">
+                <legend>{{ t(s="Content type") }}</legend>
+                {% for option in type_options %}
+                <div class="search-filter-type">
+                    <input type="checkbox" id="search-type-{{ option.name }}" name="type" value="{{ option.name }}"{% if option.checked %} checked{% endif %}>
+                    <label for="search-type-{{ option.name }}">{{ option.label }}</label>
+                </div>
+                {% endfor %}
+            </fieldset>
+            {% endif %}
+            <div class="search-filter-sort">
+                <label for="search-sort">{{ t(s="Sort by") }}</label>
+                <select id="search-sort" name="sort">
+                    {% for option in sort_options %}
+                    <option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <button type="submit" class="button">{{ t(s="Apply") }}</button>
+            {% if filters_active %}<a class="search-filter-reset" href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}">{{ t(s="Clear filters") }}</a>{% endif %}
+        </form>
+        {% endif %}
+
+        {% if query %}
             {% if not no_terms %}
             <p class="search-summary" aria-live="polite">{{ t(s="Found {count} result for “{query}”", plural="Found {count} results for “{query}”", count=total, query=query) }}</p>
             {% endif %}
@@ -53,11 +84,11 @@
                 {% if total_pages > 1 %}
                 <nav class="search-pagination" aria-label="{{ t(s='Search results pagination') }}">
                     {% if has_prev %}
-                        <a href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}{% if keep_engine_flag %}&engine=server{% endif %}&page={{ prev_page }}">&laquo; {{ t(s="Previous") }}</a>
+                        <a href="{{ language_prefix | default(value="") }}/search?{{ pager_query }}&amp;page={{ prev_page }}">&laquo; {{ t(s="Previous") }}</a>
                     {% endif %}
                     <span class="page-info">{{ t(s="Page {page} of {total}", page=page, total=total_pages) }}</span>
                     {% if has_next %}
-                        <a href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}{% if keep_engine_flag %}&engine=server{% endif %}&page={{ next_page }}">{{ t(s="Next") }} &raquo;</a>
+                        <a href="{{ language_prefix | default(value="") }}/search?{{ pager_query }}&amp;page={{ next_page }}">{{ t(s="Next") }} &raquo;</a>
                     {% endif %}
                 </nav>
                 {% endif %}

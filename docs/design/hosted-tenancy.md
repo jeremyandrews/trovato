@@ -1,6 +1,6 @@
 # Hosted Tenancy: One Install, Many Blogs by Host Name
 
-**Status:** Design, parts 1 to 8 landed (see "What this run built" and the
+**Status:** Design, parts 1 to 8, part 9 (BG4l) and part 10 (BG4m) landed (see "What this run built" and the
 "What part N built" sections at the end).
 **Read against:** `origin/main` at `0833f5e`, re-verified fact by fact (see
 "Problem statement recheck" below) and re-confirmed still current at
@@ -67,9 +67,15 @@ split works out as follows:
 **Shared across the whole network (never scoped by tenant):**
 `users`, `sessions`, `roles`/`role_permissions`/`user_roles` (site-wide
 administrator), `access_rule` (by prompt mandate — network-wide blocklist),
-plugin *code* and the WIT contract, `item_type` definitions, shared gather
-query definitions unless a blog opts one in as its own, text formats, theme
+plugin *code*, shared as a catalogue with enablement per blog (see "Plugins
+per blog"), and the WIT contract, `item_type` and `text_format` defaults (every blog inherits them; since part 9 a blog may add its own beside them), shared gather
+query definitions unless a blog opts one in as its own, theme
 files on disk (a blog picks among installed themes, never uploads one).
+
+Item types and text formats moved from shared to network defaults plus per
+blog definitions (part 9) because an imported site brings its own content
+types and formats, and a hosted blog should be as close to a full instance as
+possible.
 
 **Per blog (every blog owner's own data and settings):**
 `item`, `item_revision`, `category`, `category_tag`, `file_managed`,
@@ -176,6 +182,11 @@ CLI and the admin screen call through, if it equals the base domain, is a
 subdomain of it, or matches a reserved-host list (`www`, `admin`, the
 configured network host, `localhost`, any RFC 6761 special-use name). This
 check lives in one function so there is one place to extend the reserved list.
+**Amended in BG44:** the default blog alone may take the `BASE_DOMAIN` apex
+itself, through `trovato blog domain add default {BASE_DOMAIN}`
+(`tenant_service::add_domain`), so the network's own front page answers
+there as well as on `NETWORK_HOST`; the domain stays out of the default
+blog's address, which remains `SITE_URL`.
 
 ### A configured network host
 
@@ -382,6 +393,86 @@ Tenant reaches plugin code through additive fields only:
   the default in a follow-up part once every call site is audited and
   passing, is the safer order — named here as explicit follow-up work, not
   silently deferred.
+
+### Plugins per blog
+
+Plugin code is shared as a catalogue, and enablement is per blog. The
+operator installs, upgrades and removes plugin code and enables or disables a
+plugin network wide (`plugin_status`, unchanged); in `host` mode each blog
+then runs a catalogue plugin by the plugin's policy (`plugin_blog_policy`, no
+row meaning `required`) and, for `blog_choice` and `operator_assigned`, the
+blog's own row in `plugin_tenant`:
+
+- `required`: every blog runs it; none can switch it off. The default, so
+  every existing plugin keeps running on every blog after the upgrade.
+- `blog_choice`: a blog runs it once the blog enables it; the seeded owner
+  role holds `administer blog plugins` for that.
+- `network_only`: no blog's own host runs it, and no blog is offered it.
+- `operator_assigned`: only the blogs the operator enabled it for run it
+  (`trovato blog plugin enable`), and no blog's own roles list, enable or
+  disable it, even where it runs. For one site's own plugin. Each per blog
+  row records whether the operator or the blog stored it, and only the
+  operator's rows count here: a row a blog's owner stored while the plugin
+  was `blog_choice` does not keep it running once the operator makes it
+  `operator_assigned`.
+
+A switch is decided and stored under a share lock on the plugin's policy
+row, and a policy change takes that row's update lock, so a blog's switch
+decided on a policy the operator is replacing either finishes before the
+change or waits for it and then decides on the new policy.
+
+Two new tables rather than a wider `plugin_status`: the per blog rows and the
+policy touch none of `plugin_status`'s readers (the plugin admin, the CLI, the
+config export and import, the migration runner, startup), whose statements
+pinning its columns stay byte identical. Only `host` mode reads them.
+
+The decision is one in memory function, `plugin::blog_plugins::active_here`,
+answered from a snapshot loaded at startup in `host` mode and rebuilt on a
+`CacheKind::BlogPlugins` bump (and every minute, bounding a missed bump), so
+no request runs a query for it. Reloads run one at a time, so the last to
+finish holds what was stored last. Off a blog's own host (a single site, the
+network host, the CLI, a network wide job) it answers yes for everything
+enabled network wide, so nothing there changes. On a blog's host, and in a
+job enqueued from it, these ask it: the tap registry hands out no handler of
+a plugin the blog does not run (taps, form alteration, cron and queue work
+for the blog, field access and item access), the plugin gates and plugin
+served routes answer the not found page a path nothing serves answers, and
+the plugin's menu entries, local tasks, seeded gathers, gather filters,
+relationships and sorts, field kinds, static files, `plugin-api`
+invocations and audit rows are absent, as are the OAuth, image style and
+locale services of those plugins. Cached field access answers carry the
+snapshot's epoch, so none made before a switch is read after it, and a
+change queues a purge of every page the edge cache holds, since a cached
+page may carry what the plugin rendered and pages carry no blog tag.
+
+Not yet asked, and listed under "Left for later" in part 10: plugin timers,
+which are network wide (one per owner and name, with no blog, as part 4
+left them); a plugin's network wide `tap_cron`; and the registries built
+once at startup from the network's plugins (assistant scopes, page builder
+components, declared permissions, plugin template directories), though
+every tap behind them is filtered. Item types and fields a plugin
+registered are stored definitions and stay, as they do when a plugin is
+disabled network wide.
+
+A plugin's migrations run once per install: the code is shared, its data is
+per blog. A disabled plugin's stored data on a blog stays where it is. Plugin
+cache keys, variables and jobs are already per blog (part 4). A plugin owned
+table holding one blog's content names its blog in `tenant_id`, stored by a
+trigger from the item the row is about (`book_page`, `item_translation`,
+`editing_lock`, `doc_ingest_status`; `redirect` since part 3). The owning
+plugin reads and writes those rows by item id, so its SQL over them stays
+open on a blog host (`tenant_scope::PLUGIN_BLOG_TABLES`), and the trigger
+stores each row on its item's blog; filtering that SQL by blog waits for the
+host to scope plugin storage itself.
+
+Blog uploaded plugin code (tier 2) is after 1.0. Catalogue code is vetted by
+the operator, which is why `raw_sql` and the per plugin table allowlist in
+`plugin/db_policy.rs` are acceptable for it. Code a blog uploads would need
+more: no raw SQL at all; database access the host scopes to the blog (every
+structured read filtered by the blog, every write storing it, unique keys
+that include it); fuel metering on, so one blog's plugin cannot spend
+another's CPU; and its migrations namespaced per blog or refused, since a
+shared table created by one blog's code is a channel to every other blog.
 
 ### Uniqueness per blog
 
@@ -595,6 +686,18 @@ blog needs its own feed route) — "live without a restart" falls out of
 reusing the generation-bump/rebuild mechanism above rather than being a
 separate guarantee to maintain.
 
+### Signup (after 1.0)
+
+Signup lives on the network host and is by invite. An invite request form at
+`/invite` comes first; signup itself follows after 1.0 and ends in
+`create_blog` with the new account as the blog's owner. `/invite` and
+`/signup` are kept free on the network host for them: on `main` at BG44
+nothing routes either (the only near names are the groups plugin's
+`/group/{id}/invite` and account registration at `/user/register`). Until
+then the network front page's "Request an invite" link
+(`deploy/network-site/config`) is the single place that later form takes
+over. Nothing for this is built yet: no form, route, table or setting.
+
 ## What this design chose not to build (named explicitly)
 
 - Self-service custom domains with DNS proof — backlog, per the prompt.
@@ -649,7 +752,8 @@ is on `main`; the others follow it in order, each standing alone behind
 9. The admin screen, the route coverage test, screenshots and the benchmark
    (BG4j).
 10. Per blog item types, gather definitions and text formats (BG4l).
-11. Per blog plugin enabling (BG4m).
+11. Per blog plugin enabling (landed, BG4m, titled part 10 because it
+    landed before BG4j; see "What part 10 built").
 
 ## What this run built
 
@@ -1048,7 +1152,7 @@ these places, and the code was followed (each amended above):
 | Plugin mail unsubscribe link | `host/mail.rs` | network wide (accounts) |
 | WebAuthn relying party | `state.rs` (`build_webauthn`) | network wide |
 | Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide (follow up) |
-| Boot warning for an unusable `SITE_URL` | `main.rs` (`feed::warn_if_site_url_unusable`) | network wide |
+| Boot warning for an unusable `SITE_URL` | `main.rs` (`SiteProblems::log`) | network wide |
 
 **What changed.** `AppState::base_url` gives the request's blog its
 address from the in-memory directory (`TenantDirectory::address_of`, filled
@@ -1282,3 +1386,140 @@ invitation flow is out of scope. A network setting that names a role (a
 tile's role list, the field access reference plugin's role rules) matches a
 blog role of the same name on that blog; the rate limit and upload limits
 read network roles only.
+
+## What part 9 built (BG4l)
+
+Re-verified against `main` first. The recheck differed from the plan in
+these places, and the code was followed:
+
+- `gather_query` already had `tenant_id` (part 5), but its key stays
+  `query_id` alone, and its save let a blog's host update a shared (network)
+  gather and delete one. That is a blog role editing a network definition, so
+  the save and the delete now touch a shared gather from the network host or
+  a job only. Two blogs owning a gather of one `query_id` is not built (the
+  registry, the routes built from it and the feed addresses key on the id);
+  see "Left for later".
+- `item_type (type)` and `text_format (format)` are the `ON CONFLICT`
+  arbiters of the previous release, of every plugin registration and of
+  several test fixtures, so, as with roles in part 8, the existing keys
+  stay. A blog's own definition is a row of a table of its own,
+  `blog_item_type` and `blog_text_format`, keyed `(tenant_id, name)`, and the
+  existing tables stay exactly the network's.
+- `item.type` named `item_type(type)` as a foreign key, which a blog's type
+  cannot satisfy; it is replaced by triggers with the same meaning (an item's
+  type is a network type or its own blog's; a type that items use is not
+  deleted).
+- The kernel has no per type tables for field storage; fields live in the
+  type's `settings` JSON, so they follow the type. `search_field_config` (read
+  by the static index job only) and `lens_config` (display lenses) are keyed
+  by type name alone and were not widened; see "Left for later".
+
+**What changed.** Migration `20261231001000` (expand only) creates
+`blog_item_type`, the shadowing triggers (a blog's type never takes a network
+name, a network type never takes a blog's, under a lock per name), replaces
+the `item.type` foreign key with triggers, and gives every existing blog's
+owner role `administer blog item types`, `administer blog gathers` and
+`administer blog text formats`. Migration `20261231001100` creates
+`blog_text_format`, whose `filter` the database limits to `escape` and `html`,
+so no write of any kind stores an unfiltered blog format, with the same
+shadowing triggers.
+
+- Models and registries resolve per request, from memory, through
+  `tenant_scope::blog_host_tenant`: `ContentTypeRegistry` holds a second cache
+  keyed `(blog, name)` beside the network's and answers the blog's own type
+  first, then the network's; the text format registry builds each blog's set
+  (network plus own) once when the formats load. Both are refilled by their
+  writes, the existing generation bump and the periodic reload, so no query is
+  added on the read path. On a blog's host a write always goes to the blog's
+  own table, so a network type or format is never found there to edit.
+- Permissions: `administer blog item types`, `administer blog gathers` and
+  `administer blog text formats`, held by every blog's `owner` role and
+  network only in no sense: they are blog permissions. The admin screens
+  require `administer site` (`administer text formats` for formats) on the network host and a single site, and the
+  blog permission on a blog's host, where a definition that is not the
+  blog's own answers `404` as a missing one. `use <format>` for a format a
+  blog owns is the one `use ...` permission outside the network's list that a
+  blog role may hold, and only on that blog.
+- Single sites (`default` and `header` modes) and the network host see
+  the network's tables alone; nothing changed for them.
+
+**Left for later.** The same `query_id` on two blogs; a record kind for item
+types in the importer (an import into a blog uses the blog's own types, and
+a blog's own types are created at its admin screens or through its scope);
+`lens_config`, `search_field_config` and the static index job, which read the
+network's types only; pathauto patterns and display settings keyed by type
+name read the blog's own `site_config`, which is already per blog. A blog's
+own roles for a format are granted by the network operator
+(`trovato blog role add`) until the admin screens for roles on a blog
+arrive (BG4j).
+
+## What part 10 built (BG4m)
+
+Re-verified against `main` first (`b5356190` was the check of 2026-12-02;
+`dedb3862` the recheck). Every fact held, with these differences, and the
+code was followed:
+
+- `plugin_status` (migration `20260219000001`) is network wide, as stated.
+  Its readers are the ones named plus `routes/plugin_admin.rs` (the network's
+  plugin screen); none of them changed.
+- Taps, routes and contributions are built from the enabled set at startup,
+  but the set itself (`AppState::enabled_plugins`) is a runtime set that the
+  plugin gates, plugin served routes, owned vocabulary routes and the admin
+  navigation already read per request. Filtering that set and the tap
+  registry by the request's blog reached nearly every place at once.
+- Part 4 scoped plugin cache keys, variables and jobs, but no plugin owned
+  table: only `redirect` (the plugin's own migration `004`, part 3) and the
+  per user `external_identity` carried `tenant_id`. `book_page`,
+  `item_translation`, `editing_lock` and `doc_ingest_status` hold one blog's
+  content without it; each plugin gains a migration adding it.
+  `doc_ingest_mapping` and `config_translation` hold definitions and
+  configuration, not blog content, and stay network tables; see "Left for
+  later".
+- `plugin/db_policy.rs` is unchanged but for `plugin_blog_policy` and
+  `plugin_tenant` joining the protected tables.
+
+**What changed.** Migration `20261231001300` (expand only) creates
+`plugin_blog_policy` and `plugin_tenant` and gives every existing blog's
+owner role `administer blog plugins`. `plugin::blog_plugins` holds the
+snapshot, `active_here`, and the services: `set_policy` (`trovato plugin
+policy`), `set_for_blog` (`trovato blog plugin enable|disable`, the
+operator's, and the only way an `operator_assigned` plugin reaches a blog),
+`set_by_member` (a blog role with `administer blog plugins` on its own blog,
+`blog_choice` only) and `offered_to` (what a blog's roles see:
+`blog_choice` and `required`, never `network_only` or
+`operator_assigned`). `plugin_tenant.set_by` keeps the operator's rows apart
+from a blog's, and only the operator's run an `operator_assigned` plugin.
+`TapRegistry::get_handlers`, `has_tap` and `handler_count` (the last two
+reading the blog's plugins once and copying no handler),
+`AppState::is_plugin_enabled` and `enabled_plugins`, the menu registry's
+navigation and local tasks, `GatherService::serves`, the gather extension
+registry's filters, relationships and sorts, field kinds, plugin static
+files, `plugin-api` `invoke` and `plugin-exists`, and the audit trail ask
+`active_here`. The plugin gates, `/api` plugin routes and plugin served
+routes answer a plugin the blog does not run with the site's not found page,
+so it cannot be told from an absent route. Four plugin migrations add
+`tenant_id` with a trigger taking the item's blog; the `editing_lock` one
+finds the item by its primary key and skips the lookup when a renewal leaves
+the locked entity alone.
+
+**Left for later.** The blog's plugin screen (with the admin screens,
+BG4j), which calls `offered_to` and `set_by_member`. Scoping plugin storage in
+the host (structured calls filtered and stamped by the blog, unique keys
+widened), after which plugin SQL over the plugin blog content tables can be
+filtered by blog too. `doc_ingest_mapping` per blog item type and
+`config_translation` per blog configuration. A plugin's network wide
+`tap_cron` still runs once, unscoped; a plugin that should do per blog cron
+work enqueues per blog jobs. Plugin timers stay network wide (one per owner
+and name, with no blog), for the reason part 4 gives. The registries built
+at startup (assistant scopes, page builder components, declared
+permissions, plugin template directories) are not filtered per blog, though
+every tap behind them is. The config export and import carry no policy or
+per blog row. Dependencies between catalogue plugins are not checked per
+blog: enabling a plugin on a blog does not enable what it depends on. A job
+queued on a blog before the blog disabled its plugin fails as one for an
+absent plugin and is dead lettered rather than kept. A plugin chosen for a
+slot can be given a policy other than `required`. A blog created by the
+previous release during the rollout has an owner role without `administer
+blog plugins`. The edge cache purge on a change is network wide, since pages
+carry no blog tag. The snapshot is read again in full every minute on every
+server.

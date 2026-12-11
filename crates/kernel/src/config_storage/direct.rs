@@ -194,6 +194,15 @@ impl DirectConfigStorage {
         }
     }
 
+    /// Save a vote kind: normalized (defaults filled in) and checked first,
+    /// every problem named.
+    async fn save_vote_kind(&self, kind: &crate::votes::VoteKind) -> Result<()> {
+        let kind = kind.clone().normalized().map_err(|errors| {
+            anyhow::anyhow!("invalid vote_kind.{}: {}", kind.name, errors.join("; "))
+        })?;
+        crate::votes::kinds::save(&self.pool, &kind).await
+    }
+
     async fn delete_file(&self, id: &str) -> Result<bool> {
         let id = id.parse::<Uuid>().context("invalid file UUID")?;
         self.files()?.delete(id).await
@@ -963,6 +972,7 @@ impl DirectConfigStorage {
                 sticky: r.sticky != 0,
                 created: r.created,
                 changed: r.changed,
+                comment_mode: r.comment_mode,
             })
         }))
     }
@@ -1159,8 +1169,8 @@ impl DirectConfigStorage {
         sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
-                              promote, sticky, stage_id, language, item_group_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                              promote, sticky, stage_id, language, item_group_id, comment_mode)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $15)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 fields = EXCLUDED.fields,
@@ -1169,7 +1179,8 @@ impl DirectConfigStorage {
                 promote = EXCLUDED.promote,
                 sticky = EXCLUDED.sticky,
                 created = COALESCE($14, item.created),
-                changed = EXCLUDED.changed
+                changed = EXCLUDED.changed,
+                comment_mode = COALESCE($15, item.comment_mode)
             "#,
         )
         .bind(item.id)
@@ -1186,6 +1197,10 @@ impl DirectConfigStorage {
         .bind(&item.language)
         .bind(item.id) // item_group_id: its own logical item
         .bind(declared_created)
+        .bind(
+            crate::content::comment_settings::CommentOverride::parse(item.comment_mode.as_deref())
+                .as_stored(),
+        )
         .execute(&mut *tx)
         .await
         .context("failed to save item")?;
@@ -1259,6 +1274,7 @@ impl DirectConfigStorage {
                     sticky: r.sticky != 0,
                     created: r.created,
                     changed: r.changed,
+                    comment_mode: r.comment_mode,
                 })
             })
             .collect())
@@ -1674,6 +1690,9 @@ impl ConfigStorage for DirectConfigStorage {
                     .await?
                     .map(|l| ConfigEntity::Lens(super::ConfigLens::from_stored(l))))
             }
+            entity_types::VOTE_KIND => Ok(crate::votes::kinds::find(&self.pool, id)
+                .await?
+                .map(ConfigEntity::VoteKind)),
             entity_types::PLUGIN_STATUS => Ok(plugin_config::load_status(&self.pool, id)
                 .await?
                 .map(ConfigEntity::PluginStatus)),
@@ -1720,6 +1739,7 @@ impl ConfigStorage for DirectConfigStorage {
             }
             ConfigEntity::File(f) => self.save_file(f).await,
             ConfigEntity::Lens(l) => self.save_lens(l).await,
+            ConfigEntity::VoteKind(k) => self.save_vote_kind(k).await,
             ConfigEntity::PluginStatus(p) => self.save_plugin_status(p).await,
             ConfigEntity::PluginRow(r) => plugin_config::save_row(&self.pool, r).await,
         };
@@ -1766,6 +1786,7 @@ impl ConfigStorage for DirectConfigStorage {
                 }
                 None => Ok(false),
             },
+            entity_types::VOTE_KIND => crate::votes::kinds::delete(&self.pool, id).await,
             entity_types::PLUGIN_STATUS => plugin_config::delete_status(&self.pool, id).await,
             _ => Err(anyhow::anyhow!("unknown entity type: {entity_type}")),
         };
@@ -1805,6 +1826,11 @@ impl ConfigStorage for DirectConfigStorage {
                 .await?
                 .into_iter()
                 .map(|l| ConfigEntity::Lens(super::ConfigLens::from_stored(l)))
+                .collect()),
+            entity_types::VOTE_KIND => Ok(crate::votes::kinds::list(&self.pool)
+                .await?
+                .into_iter()
+                .map(ConfigEntity::VoteKind)
                 .collect()),
             entity_types::PLUGIN_STATUS => Ok(plugin_config::list_statuses(&self.pool)
                 .await?

@@ -37,12 +37,12 @@ pub fn api() -> super::api::ApiRoutes {
         .post(
             "/lock/heartbeat",
             heartbeat,
-            doc("Extend the caller's edit lock (`X-CSRF-Token`)").alias(),
+            doc("Extend the caller's edit lock (`X-CSRF-Token`)"),
         )
         .post(
             "/lock/break",
             break_lock,
-            doc("Break another user's edit lock (`break content lock`; `X-CSRF-Token`)").alias(),
+            doc("Break another user's edit lock (`break content lock`; `X-CSRF-Token`)"),
         )
         .post(
             "/lock/release",
@@ -50,8 +50,7 @@ pub fn api() -> super::api::ApiRoutes {
             doc(
                 "Release the caller's own edit lock at once, e.g. on `pagehide` via \
                  `navigator.sendBeacon` (`X-CSRF-Token`, or a form-urlencoded `_token` field)",
-            )
-            .alias(),
+            ),
         )
         .plugin("trovato_content_locking")
 }

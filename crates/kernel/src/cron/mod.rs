@@ -621,7 +621,7 @@ async fn run_queue_job(
     job: ClaimedJob,
     invocation_sink: Arc<AtomicU64>,
 ) -> Result<JobOutcome> {
-    // Gander's queue choke point: a job is traced like a request. It has no
+    // The telemetry queue choke point: a job is traced like a request. It has no
     // request profile: nothing would read its counts.
     let span = tracing::trace_span!(
         target: crate::telemetry::TARGET,
@@ -1136,6 +1136,8 @@ pub struct CronService {
     /// `CronService` on its own, which is today's behaviour: no plugin
     /// reaches a private or loopback address.
     http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
+    /// The operator list of plugins that may mail an address they supply.
+    mail_address_allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
     pagefind_enabled: bool,
     /// `true` in `host` tenancy mode, where the static (Pagefind) index is not
     /// built (hosted tenancy part 6): it is one bundle for the whole install,
@@ -1154,6 +1156,9 @@ pub struct CronService {
     /// `CronService` on its own; a `query` call from `tap_cron` or
     /// `tap_queue_worker` then gets `ERR_NO_SERVICES`.
     gather: Option<Arc<GatherService>>,
+    /// The document conversion service the background dispatch services carry
+    /// for the `doc-convert` host interface (B297c).
+    doc_convert: Option<Arc<crate::services::doc_convert::DocConvertService>>,
     /// The directory the generated Pagefind index is written to.
     ///
     /// Defaults to `./static/pagefind` so a harness without a `Config` still has
@@ -1214,8 +1219,10 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             items: None,
             gather: None,
+            doc_convert: None,
             pagefind_enabled: false,
             static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
@@ -1245,8 +1252,10 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             items: None,
             gather: None,
+            doc_convert: None,
             pagefind_enabled: false,
             static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
@@ -1378,6 +1387,15 @@ impl CronService {
         self.items = Some(items);
     }
 
+    /// Set the conversion service `tap_cron` and `tap_queue_worker` reach the
+    /// `doc-convert` host interface with.
+    pub fn set_doc_convert_service(
+        &mut self,
+        service: Arc<crate::services::doc_convert::DocConvertService>,
+    ) {
+        self.doc_convert = Some(service);
+    }
+
     /// Set the gather service `tap_cron` and `tap_queue_worker` reach the
     /// `query` host interface with.
     ///
@@ -1395,6 +1413,15 @@ impl CronService {
     /// at startup: the same `Arc` `tap_services` carries.
     pub(crate) fn set_http_allow(&mut self, allow: Arc<crate::host::http::PluginHttpAllowRuntime>) {
         self.http_allow = allow;
+    }
+
+    /// Attach the `PLUGIN_MAIL_ADDRESS_ALLOW` list, so `tap_cron` and
+    /// `tap_queue_worker` honour the same grants a request-path call does.
+    pub(crate) fn set_mail_address_allow(
+        &mut self,
+        allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
+    ) {
+        self.mail_address_allow = allow;
     }
 
     /// Wire in search, so cron prunes its analytics past the retention window.
@@ -2758,6 +2785,7 @@ impl CronService {
         )
         .with_plugin_runtime(dispatcher.runtime().clone())
         .with_http_allow(self.http_allow.clone())
+        .with_mail_address_allow(self.mail_address_allow.clone())
         // A fresh registry per background dispatch, not a shared one: a
         // background drain is not the hot path `sign-jwt-es256` is for, and
         // `CronService` has no long-lived place to hold one of its own.
@@ -2785,6 +2813,9 @@ impl CronService {
         // viewer and `item_background` before it reads this.
         if let Some(gather) = &self.gather {
             services.set_gather_service(gather);
+        }
+        if let Some(doc_convert) = &self.doc_convert {
+            services.set_doc_convert_service(doc_convert);
         }
         services
     }

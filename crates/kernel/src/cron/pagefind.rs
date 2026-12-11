@@ -429,6 +429,8 @@ pub async fn indexable_documents_for(
             .push((row.field_name, pagefind_weight(letter)));
     }
 
+    // A DateTime field is kept out the same way: its `value` is a wall clock
+    // time, not text to search.
     // A Telephone field's name, by type, so a config-only entry below (an
     // admin can give any field name a search weight, not only a text one,
     // same gap `item_search_vector`'s own `field_kinds` CTE closes) never
@@ -477,7 +479,7 @@ pub async fn indexable_documents_for(
                             name: def.field_name,
                             kind: SearchFieldKind::of(&def.field_type, &def.settings),
                         });
-                    } else if matches!(def.field_type, trovato_sdk::types::FieldType::Telephone) {
+                    } else if never_indexed(&def.field_type) {
                         telephones.insert(def.field_name);
                     }
                 }
@@ -1055,9 +1057,28 @@ fn extract_field_text(fields: &serde_json::Value, field_name: &str) -> Option<St
     crate::content::body_field::field_text(fields, field_name)
 }
 
+/// A field kind whose value is never search text: a phone number, or a wall clock
+/// time with its zone.
+fn never_indexed(field_type: &trovato_sdk::types::FieldType) -> bool {
+    matches!(
+        field_type,
+        trovato_sdk::types::FieldType::Telephone | trovato_sdk::types::FieldType::DateTime
+    )
+}
+
 #[cfg(test)]
 mod group_tests {
     use super::*;
+
+    /// A DateTime is kept out of the index as a Telephone is, so neither its
+    /// name nor a `body` fallback can make its wall clock value searchable.
+    #[test]
+    fn a_date_time_is_never_indexed() {
+        use trovato_sdk::types::FieldType;
+        assert!(never_indexed(&FieldType::DateTime));
+        assert!(never_indexed(&FieldType::Telephone));
+        assert!(!never_indexed(&FieldType::TextLong));
+    }
 
     /// Without group rules the export's candidate query is the one it ran
     /// before groups (B298b).

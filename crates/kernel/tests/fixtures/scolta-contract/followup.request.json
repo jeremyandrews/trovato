@@ -1,0 +1,5 @@
+{"messages": [
+  {"role": "user", "content": "Search query: rust async\n\nSearch result excerpts:\n[1] Fixture title\n{{ITEM_URL}}\nBROWSER_SUPPLIED_TEXT"},
+  {"role": "assistant", "content": "A short summary."},
+  {"role": "user", "content": "Tell me more"}
+]}

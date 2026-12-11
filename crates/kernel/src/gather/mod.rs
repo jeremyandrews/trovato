@@ -15,6 +15,7 @@ pub mod field_sql;
 mod gather_service;
 mod handlers;
 pub mod joinable;
+mod paging;
 mod query_builder;
 pub mod types;
 
@@ -25,8 +26,7 @@ pub use category_service::CategoryService;
 #[allow(unused_imports)]
 pub use extension::{
     FilterContext, FilterExtension, FilterHandler, GatherExtensionDeclaration,
-    GatherExtensionRegistry, JoinSpec, RelationshipContext, RelationshipExtension,
-    RelationshipHandler, SortContext, SortExtension, SortHandler,
+    GatherExtensionRegistry, RelationshipExtension, SortContext, SortExtension, SortHandler,
 };
 #[allow(unused_imports)]
 pub use gather_service::{

@@ -1,0 +1,3 @@
+# Serve the page above at `/`.
+key: site_front_page
+value: /hosting

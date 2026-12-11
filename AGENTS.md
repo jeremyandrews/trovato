@@ -39,6 +39,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --all --lib                        # unit tests, no database or Redis
 ```
 
+Testing, in two commands ([CONTRIBUTING.md](CONTRIBUTING.md#how-to-test-fast)).
+Run `./scripts/ci-build-plugins.sh` once per checkout first:
+
+```sh
+./scripts/test-changed.sh                     # the inner loop: only what your change touches
+./scripts/test-all.sh                         # the last step: every test, in parallel lanes
+```
+
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
 `createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.
 The database need not be fresh or migrated ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
@@ -101,11 +109,12 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 - Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: `(0, 107)`, declared in a manifest as `api_version = "0.107"`
 - CLI subcommands, from `crates/kernel/src/main.rs`:
   - `trovato ai`: `off`, `on`, `status`
-  - `trovato blog`: `create`, `disable`, `enable`, `member`, `role`
+  - `trovato blog`: `create`, `disable`, `domain`, `enable`, `member`, `plugin`, `role`
   - `trovato cache`: `clear`
   - `trovato config`: `export`, `import`
   - `trovato doc`: `convert`
   - `trovato drupal`: `extract`
+  - `trovato export`: `groups`
   - `trovato files`: `migrate-to-s3`
   - `trovato generate`
   - `trovato import`
@@ -114,7 +123,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `trovato locale`: `import`
   - `trovato mail`: `limits`, `suppress`, `suppressed`, `unsuppress`
   - `trovato migrate`
-  - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`
+  - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`
   - `trovato queue-runner`: `disable`, `enable`, `show`
   - `trovato search`: `rebuild`
   - `trovato serve`
@@ -124,14 +133,15 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `ai-api`: `ai-request`
   - `cache-api`: `get`, `invalidate-tag`, `set`
   - `crypto-api`: `constant-time-eq`, `hmac-sha256`, `random-bytes`, `sha256`, `sign-jwt-es256`
-  - `db`: `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `update`, `upsert`
+  - `db`: `batch`, `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `update`, `upsert`
+  - `doc-convert`: `convert-file`
   - `geo`: `geocode`
   - `group-api`: `add-relationship`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`
   - `http`: `http-close`, `http-open`, `http-read`, `request`
-  - `item-api`: `delete-item`, `delete-translation`, `get-item`, `list-translations`, `query-items`, `save-item`, `save-translation`
+  - `item-api`: `delete-item`, `delete-translation`, `get-item`, `list-translations`, `query-items`, `save-item`, `save-translation`, `search-items`
   - `logging`: `log`
-  - `mail`: `send-to-site-contacts`, `send-to-user`
-  - `plugin-api`: `invoke`, `plugin-exists`
+  - `mail`: `send-to-address`, `send-to-site-contacts`, `send-to-user`
+  - `plugin-api`: `caller`, `invoke`, `plugin-exists`
   - `query`: `run`
   - `queue`: `enqueue`, `push`, `push-to`
   - `request-context`: `get`, `set`
@@ -140,19 +150,20 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `user-api`: `current-user-has-permission`, `current-user-id`, `find-user-by-name`, `find-users-by-name-prefix`, `load-users`
   - `variables`: `get`, `set`
   - `vocabulary`: `create-owned`, `list-owned`
-- Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-api`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-assistant-tool`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-theme`, `tap-timer`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`
-- Manifest `[capabilities]` keys, from `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs`: `ai_background`, `db_tables`, `host_interfaces`, `http_max_transfer`, `item_background`, `mail_users`, `public_functions`, `raw_sql`, `user_directory`
+- Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-api`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-assistant-tool`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-theme`, `tap-timer`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`, `tap-vote`
+- Manifest `[capabilities]` keys, from `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs`: `ai_background`, `db_tables`, `host_interfaces`, `http_max_transfer`, `item_background`, `mail_addresses`, `mail_users`, `public_functions`, `raw_sql`, `user_directory`
 - Plugin error codes, from `crates/plugin-sdk/src/host_errors.rs` (meanings in `docs/plugin-error-codes.md`):
   - `ERR_MEMORY_MISSING = -1`, `ERR_PARAM1_READ = -2`, `ERR_PARAM2_OR_OUTPUT = -3`, `ERR_PARAM3_READ = -4`
   - `ERR_NO_SERVICES = -10`, `ERR_DDL_REJECTED = -11`, `ERR_SQL_FAILED = -12`, `ERR_SERIALIZE_FAILED = -13`, `ERR_PARAM_DESERIALIZE = -14`, `ERR_INVALID_IDENTIFIER = -15`, `ERR_TABLE_NOT_DECLARED = -16`, `ERR_RAW_SQL_NOT_DECLARED = -17`
   - `ERR_AI_NO_PROVIDER = -20`, `ERR_AI_REQUEST_FAILED = -21`, `ERR_AI_RATE_LIMITED = -22`, `ERR_AI_INVALID_REQUEST = -23`, `ERR_AI_AUTH_FAILED = -24`, `ERR_AI_PROVIDER_ERROR = -25`, `ERR_AI_BUDGET_EXCEEDED = -26`, `ERR_AI_PERMISSION_DENIED = -27`, `ERR_AI_BACKGROUND_DENIED = -28`, `ERR_AI_DISABLED = -29`
   - `ERR_HTTP_REQUEST_FAILED = -30`, `ERR_HTTP_TIMEOUT = -31`, `ERR_HTTP_INVALID_URL = -32`, `ERR_HTTP_RESPONSE_TOO_LARGE = -33`, `ERR_QUEUE_INVALID_PAYLOAD = -34`, `ERR_QUEUE_INVALID_OPTS = -35`, `ERR_QUEUE_INSERT_FAILED = -36`, `ERR_HTTP_HANDLE_INVALID = -37`, `ERR_HTTP_STREAM_READ_FAILED = -38`, `ERR_HTTP_TRANSFER_BUDGET = -39`
   - `ERR_HTTP_TOO_MANY_HANDLES = -40`, `ERR_AI_OPERATION_UNSUPPORTED = -41`, `ERR_QUEUE_PUSH_REFUSED = -42`
-  - `ERR_MAIL_NOT_CONFIGURED = -50`, `ERR_MAIL_NO_RECIPIENT = -51`, `ERR_MAIL_INVALID_REQUEST = -52`, `ERR_MAIL_ATTACHMENT_TOO_LARGE = -53`, `ERR_MAIL_SEND_FAILED = -54`, `ERR_MAIL_RATE_LIMITED = -55`, `ERR_MAIL_USERS_DENIED = -56`, `ERR_MAIL_RECIPIENT_UNAVAILABLE = -57`, `ERR_MAIL_OPTED_OUT = -58`
-  - `ERR_ITEM_ACCESS_DENIED = -60`, `ERR_ITEM_BACKGROUND_DENIED = -61`, `ERR_ITEM_NOT_FOUND = -62`, `ERR_ITEM_WRITE_DEPTH = -63`, `ERR_ITEM_SERVICE_UNAVAILABLE = -64`, `ERR_ITEM_INVALID_FIELDS = -65`
+  - `ERR_MAIL_NOT_CONFIGURED = -50`, `ERR_MAIL_NO_RECIPIENT = -51`, `ERR_MAIL_INVALID_REQUEST = -52`, `ERR_MAIL_ATTACHMENT_TOO_LARGE = -53`, `ERR_MAIL_SEND_FAILED = -54`, `ERR_MAIL_RATE_LIMITED = -55`, `ERR_MAIL_USERS_DENIED = -56`, `ERR_MAIL_RECIPIENT_UNAVAILABLE = -57`, `ERR_MAIL_OPTED_OUT = -58`, `ERR_MAIL_ADDRESS_DENIED = -59`
+  - `ERR_ITEM_ACCESS_DENIED = -60`, `ERR_ITEM_BACKGROUND_DENIED = -61`, `ERR_ITEM_NOT_FOUND = -62`, `ERR_ITEM_WRITE_DEPTH = -63`, `ERR_ITEM_SERVICE_UNAVAILABLE = -64`, `ERR_ITEM_INVALID_FIELDS = -65`, `ERR_MAIL_ADDRESS_INVALID = -66`, `ERR_ITEM_SEARCH_IDS_TOO_MANY = -67`
   - `ERR_TEXT_FORMAT_NOT_PERMITTED = -70`, `ERR_TEXT_FORMAT_UNKNOWN = -71`, `ERR_TEXT_FORMAT_TOO_LARGE = -72`, `ERR_USER_DIRECTORY_DENIED = -73`, `ERR_USER_IDS_INVALID = -74`, `ERR_USER_IDS_TOO_MANY = -75`, `ERR_USER_NAME_INVALID = -76`, `ERR_USER_NAME_PREFIX_INVALID = -77`
-  - `ERR_QUERY_INVALID = -80`, `ERR_QUERY_BOUND = -81`, `ERR_DB_BATCH_TOO_LARGE = -82`, `ERR_CRYPTO_KEY_UNMAPPED = -83`, `ERR_CRYPTO_KEY_INVALID = -84`, `ERR_CRYPTO_JWT_INVALID_JSON = -85`, `ERR_CRYPTO_JWT_ALG_OVERRIDE = -86`
+  - `ERR_QUERY_INVALID = -80`, `ERR_QUERY_BOUND = -81`, `ERR_DB_BATCH_TOO_LARGE = -82`, `ERR_CRYPTO_KEY_UNMAPPED = -83`, `ERR_CRYPTO_KEY_INVALID = -84`, `ERR_CRYPTO_JWT_INVALID_JSON = -85`, `ERR_CRYPTO_JWT_ALG_OVERRIDE = -86`, `ERR_DB_GUARD_UNMATCHED = -87`, `ERR_DB_CONSTRAINT = -88`
   - `ERR_VOCABULARY_OWNER_UNDECLARED = -90`, `ERR_VOCABULARY_INVALID = -91`, `ERR_VOCABULARY_EXISTS = -92`, `ERR_TIMER_INVALID = -95`, `ERR_TIMER_PAYLOAD_TOO_LARGE = -96`, `ERR_TIMER_REPEAT_TOO_SHORT = -97`, `ERR_TIMER_LIMIT = -98`
   - `ERR_SDK_SERIALIZE = -100`, `ERR_SDK_UTF8 = -101`, `ERR_SDK_DESERIALIZE = -102`, `ERR_SDK_OUTPUT_BUFFER_EXCEEDED = -103`
   - `ERR_GROUP_INVALID = -110`, `ERR_GROUP_NOT_FOUND = -111`, `ERR_GROUP_DENIED = -112`, `ERR_GROUP_CONFLICT = -113`, `ERR_GROUP_LIMIT = -114`
+  - `ERR_DOC_NOT_FOUND = -120`, `ERR_DOC_TOO_LARGE = -121`, `ERR_DOC_NEEDS_OCR = -122`, `ERR_DOC_MALFORMED = -123`, `ERR_DOC_UNSUPPORTED = -124`, `ERR_DOC_TIMED_OUT = -125`, `ERR_DOC_DENIED = -126`
 <!-- END GENERATED: agent facts -->

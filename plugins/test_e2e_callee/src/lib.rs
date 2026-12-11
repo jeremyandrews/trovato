@@ -31,6 +31,22 @@ fn echo(input: serde_json::Value) -> serde_json::Value {
     input
 }
 
+/// Published. Reports which plugin invoked it.
+#[plugin_tap]
+fn whoami(_input: serde_json::Value) -> serde_json::Value {
+    json!({ "caller": trovato_sdk::host::invoke_caller() })
+}
+
+/// Published. Invokes `whoami` on itself, so the answer is the direct caller
+/// of the nested call (this plugin), not the plugin that started the chain.
+#[plugin_tap]
+fn relay(_input: serde_json::Value) -> serde_json::Value {
+    match trovato_sdk::host::invoke("test_e2e_callee", "whoami", "{}") {
+        Ok(inner) => json!({ "inner": inner }),
+        Err(error) => json!({ "err": error }),
+    }
+}
+
 /// **Unpublished** (exported, but not in `public_functions`). Invoking it must be
 /// rejected by the callee-consent gate with `permission-denied`.
 #[plugin_tap]
