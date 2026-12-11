@@ -63,13 +63,17 @@ fn store_embedding_graceful_when_unavailable() {
                 .await;
             assert!(result.is_ok(), "store_embedding failed: {result:?}");
 
-            // Search should find it
-            let results = store
-                .similarity_search(&[0.1, 0.2, 0.3, 0.4], "test-model", 10)
-                .await
-                .unwrap();
+            // The plugin's search should find it
+            let results = common::semantic::candidates(
+                &app.db,
+                &[0.1, 0.2, 0.3, 0.4],
+                "test-model",
+                10,
+                false,
+            )
+            .await;
             assert!(
-                results.iter().any(|r| r.item_id == item_id),
+                results.contains(&item_id),
                 "expected to find stored embedding"
             );
 
@@ -92,10 +96,9 @@ fn store_embedding_graceful_when_unavailable() {
                 .await;
             assert!(result.is_err(), "should fail when pgvector unavailable");
 
-            let results = store
-                .similarity_search(&[0.1, 0.2, 0.3], "test-model", 10)
-                .await
-                .unwrap();
+            let results =
+                common::semantic::candidates(&app.db, &[0.1, 0.2, 0.3], "test-model", 10, false)
+                    .await;
             assert!(results.is_empty(), "should return empty without pgvector");
 
             let deleted = store.delete_embeddings(Uuid::nil()).await.unwrap();

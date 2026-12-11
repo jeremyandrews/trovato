@@ -1,0 +1,167 @@
+//! The `trovato_semantic` plugin, loaded for a test that needs to rank items.
+//!
+//! The similarity query lives in the plugin (it owns the embedding tables), so
+//! a test that seeds embeddings and wants the ranked ids asks the plugin the
+//! way the kernel does: a `tap_ranked_candidates` dispatch to that one plugin.
+//! Build it first with `./scripts/ci-build-plugins.sh`.
+
+use std::sync::Arc;
+
+use sqlx::PgPool;
+use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
+use trovato_kernel::tap::{
+    DispatchOutcome, RequestServices, RequestState, TapDispatcher, TapRegistry, UserContext,
+};
+use uuid::Uuid;
+
+/// The plugin's machine name, which is also its provider name.
+pub const PLUGIN: &str = "trovato_semantic";
+
+/// A dispatcher over a runtime that loaded only the semantic plugin.
+pub fn dispatcher() -> Arc<TapDispatcher> {
+    let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
+    runtime
+        .load_plugin(&super::project_root().join("plugins").join(PLUGIN))
+        .unwrap_or_else(|e| {
+            panic!("load '{PLUGIN}': {e:#}\nbuild it first: ./scripts/ci-build-plugins.sh")
+        });
+    let runtime = Arc::new(runtime);
+    let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+    Arc::new(TapDispatcher::new(runtime, registry))
+}
+
+/// The services a dispatch over `dispatcher` is made with.
+pub fn services(db: &PgPool, dispatcher: &Arc<TapDispatcher>) -> RequestServices {
+    RequestServices::for_background(db.clone(), None, None, reqwest::Client::new())
+        .with_plugin_runtime(Arc::clone(dispatcher.runtime()))
+}
+
+/// The plugin's answer, as the item ids nearest `vector` among `model`'s
+/// embeddings, best first, in whatever tenant scope the caller is inside.
+///
+/// # Panics
+///
+/// When the plugin's tap fails or answers something that is not ids.
+pub async fn candidates(
+    db: &PgPool,
+    vector: &[f32],
+    model: &str,
+    limit: u32,
+    network_wide: bool,
+) -> Vec<Uuid> {
+    let dispatcher = dispatcher();
+    let request = serde_json::json!({
+        "v": 1,
+        "provider": PLUGIN,
+        "vector": vector,
+        "model": model,
+        "limit": limit,
+        "network_wide": network_wide,
+    });
+    let state = RequestState::new(UserContext::background(), services(db, &dispatcher));
+    let outcome = dispatcher
+        .dispatch_to_plugin_outcome("tap_ranked_candidates", &request.to_string(), PLUGIN, state)
+        .await;
+    let DispatchOutcome::Ok(result) = outcome else {
+        panic!("tap_ranked_candidates failed: {outcome:?}");
+    };
+    let answer: serde_json::Value = serde_json::from_str(&result.output).expect("JSON answer");
+    answer["ids"]
+        .as_array()
+        .expect("an ids array")
+        .iter()
+        .map(|id| Uuid::parse_str(id.as_str().expect("an id string")).expect("a uuid"))
+        .collect()
+}
+
+static APP: std::sync::OnceLock<super::TestApp> = std::sync::OnceLock::new();
+
+/// The plugin's `plugin_status` row as the fixture found it: status, version,
+/// installed and updated times, or `None` when there was none.
+static PREVIOUS_ROW: std::sync::OnceLock<Option<(i16, String, i64, i64)>> =
+    std::sync::OnceLock::new();
+
+/// Put the plugin's `plugin_status` row back as [`app`] found it (removed when
+/// there was none), so the shared database does not keep the plugin enabled.
+/// [`app`] registers this with `defer_cleanup` for the calling test.
+pub async fn restore_plugin_row(db: &PgPool) {
+    let Some(previous) = PREVIOUS_ROW.get() else {
+        return;
+    };
+    let result = match previous {
+        None => {
+            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(db)
+                .await
+        }
+        Some((status, version, installed_at, updated_at)) => {
+            sqlx::query(
+                "UPDATE plugin_status SET status = $2, version = $3, installed_at = $4, \
+                 updated_at = $5 WHERE name = $1",
+            )
+            .bind(PLUGIN)
+            .bind(status)
+            .bind(version)
+            .bind(installed_at)
+            .bind(updated_at)
+            .execute(db)
+            .await
+        }
+    };
+    result.expect("restore the plugin row");
+}
+
+/// An app with the semantic plugin installed and enabled, over the shared
+/// database, for a test of a semantic Gather that must reach the provider. The
+/// shared app discovers no plugins, so there the provider is absent.
+///
+/// # Panics
+///
+/// When the database is unreachable or the plugin cannot be installed.
+pub fn app() -> &'static super::TestApp {
+    let app = APP.get_or_init(|| {
+        let handle = super::shared_runtime_handle();
+        std::thread::spawn(move || handle.block_on(build_app()))
+            .join()
+            .expect("semantic app init thread panicked")
+    });
+    let db = app.db.clone();
+    super::defer_cleanup(move || async move {
+        restore_plugin_row(&db).await;
+    });
+    app
+}
+
+async fn build_app() -> super::TestApp {
+    trovato_test_utils::env::load_dotenv();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    super::ensure_database_migrated(&database_url).await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("connect for fixture setup");
+    let previous = sqlx::query_as::<_, (i16, String, i64, i64)>(
+        "SELECT status, version, installed_at, updated_at FROM plugin_status WHERE name = $1",
+    )
+    .bind(PLUGIN)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the plugin row");
+    PREVIOUS_ROW
+        .set(previous)
+        .expect("the fixture is built once");
+    trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "1.0.0")
+        .await
+        .unwrap_or_else(|e| panic!("install '{PLUGIN}': {e:#}"));
+    pool.close().await;
+    // Integration tests run with the crate directory as the working directory,
+    // so the default `./plugins` finds nothing.
+    super::TestApp::with_config(|config| {
+        if std::env::var_os("PLUGINS_DIR").is_none() {
+            config.plugins_dirs = vec![super::project_root().join("plugins")];
+        }
+    })
+    .await
+}

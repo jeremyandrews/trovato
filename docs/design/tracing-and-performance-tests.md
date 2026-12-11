@@ -246,7 +246,7 @@ They bring three crates outside the family, all theirs to choose: `prost` and
 second `reqwest`: `opentelemetry-http` 0.33 depends on `reqwest` 0.13 while
 the kernel is on 0.12. That is a second copy of one crate the kernel already
 trusts, not a new one, and it goes when the kernel moves to 0.13. It is given
-the `native-tls` feature, the TLS the kernel's 0.12 already uses, so an
+the `rustls` feature, on the kernel's `aws-lc-rs` provider, so an
 `https://` collector works; that adds no crate the lock file did not already
 hold (the `reqwest-otlp-tls` entry in the kernel's `Cargo.toml`). Writing a
 client of our own for 0.12 to avoid it would be code to maintain for a build

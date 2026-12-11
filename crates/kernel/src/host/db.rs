@@ -236,6 +236,17 @@ async fn fetch_rows(
     params: &[serde_json::Value],
     access: Access,
 ) -> std::result::Result<String, i32> {
+    fetch_rows_within(pool, sql, params, access, PLUGIN_QUERY_TIMEOUT_MS).await
+}
+
+/// [`fetch_rows`] under a statement timeout of `timeout_ms`.
+async fn fetch_rows_within(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+    access: Access,
+    timeout_ms: u32,
+) -> std::result::Result<String, i32> {
     let mut conn = pool.acquire().await.map_err(|e| {
         warn!(error = %e, "failed to acquire DB connection for plugin query");
         host_errors::ERR_SQL_FAILED
@@ -252,7 +263,7 @@ async fn fetch_rows(
     // Set statement timeout scoped to this transaction.
     let timeout_result = conn
         .execute(AssertSqlSafe(format!(
-            "SET LOCAL statement_timeout = '{PLUGIN_QUERY_TIMEOUT_MS}'"
+            "SET LOCAL statement_timeout = '{timeout_ms}'"
         )))
         .await;
     if let Err(e) = timeout_result {
@@ -503,6 +514,111 @@ async fn do_select(
     }
 
     do_query_structured(pool, &sql, &params).await
+}
+
+/// The most results one similarity search may return. Each row is about 54
+/// bytes and the SDK sizes its output buffer from the request's `limit`, so
+/// this bounds the answer at a few MiB, inside a plugin's memory limit.
+const SIMILARITY_MAX_LIMIT: u32 = crate::gather::ranked::CANDIDATE_POOL_MAX;
+
+/// How long a similarity search may run. A scan of a large embedding table with
+/// no index takes longer than an ordinary plugin query is allowed.
+const SIMILARITY_TIMEOUT_MS: u32 = 30_000;
+
+/// The most dimensions a query vector may have (pgvector's own ceiling).
+const SIMILARITY_MAX_DIMENSIONS: usize = 16_000;
+
+/// What `similarity-search` takes.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimilarityRequest {
+    /// An embedding table the plugin owns.
+    table: String,
+    /// The query vector.
+    vector: Vec<f32>,
+    /// Only embeddings made by this model are ranked.
+    model: String,
+    /// How many results at most.
+    limit: u32,
+    /// Rank every blog's items; honoured on the network host only.
+    #[serde(default)]
+    network_wide: bool,
+}
+
+/// A cosine distance search over an embedding table the plugin owns.
+///
+/// The table must pass the plugin's allowlist and the protected floor, as every
+/// structured call does, and must have the columns `item_id`,
+/// `model`, `embedding` and `tenant_id`; no other column is read. Everything a
+/// request supplies is a bound parameter. The blog scope is applied here, not
+/// by the plugin: a request on a blog's host ranks that blog's items only, and
+/// only a network wide search on the network host spans every blog. The blog
+/// host refusal of [`enforce_table`] is not asked of the semantic provider (it
+/// exists because plugin SQL names no blog, and this statement always does).
+/// The call answers that one plugin only; any other is refused whatever tables
+/// it declares.
+async fn do_similarity_search(
+    policy: &DbPolicy,
+    pool: &PgPool,
+    request_json: &str,
+) -> std::result::Result<String, i32> {
+    let request: SimilarityRequest =
+        serde_json::from_str(request_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
+    if !VALID_IDENTIFIER.is_match(&request.table) {
+        return Err(host_errors::ERR_INVALID_IDENTIFIER);
+    }
+    policy.check_table(&request.table).map_err(|msg| {
+        warn!(denied = %msg, "plugin similarity search rejected: table outside allowlist");
+        host_errors::ERR_TABLE_NOT_DECLARED
+    })?;
+    // Only the semantic provider ranks embeddings: another plugin that declares
+    // a table of this name would get ids back that item access never judged.
+    if policy.plugin_name() != crate::gather::ranked::SEMANTIC_PROVIDER {
+        warn!(
+            plugin = policy.plugin_name(),
+            "plugin similarity search rejected: not the semantic provider"
+        );
+        return Err(host_errors::ERR_TABLE_NOT_DECLARED);
+    }
+    if request.vector.is_empty()
+        || request.vector.len() > SIMILARITY_MAX_DIMENSIONS
+        || request.vector.iter().any(|f| !f.is_finite())
+        || request.limit == 0
+        || request.limit > SIMILARITY_MAX_LIMIT
+    {
+        return Err(host_errors::ERR_PARAM_DESERIALIZE);
+    }
+    let literal = format!(
+        "[{}]",
+        request
+            .vector
+            .iter()
+            .map(f32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let tenant = crate::tenant_scope::current()
+        .filter(|scope| !(request.network_wide && scope.network_host))
+        .map(|scope| scope.tenant);
+
+    let table = &request.table;
+    let mut params = vec![
+        serde_json::Value::String(literal),
+        serde_json::Value::String(request.model),
+    ];
+    let mut filter = String::new();
+    if let Some(tenant) = tenant {
+        params.push(serde_json::Value::String(tenant.to_string()));
+        filter = " AND tenant_id = $3::uuid".to_string();
+    }
+    let limit_slot = params.len() + 1;
+    params.push(serde_json::json!(request.limit));
+    let sql = format!(
+        "SELECT item_id \
+         FROM {table} WHERE model = $2{filter} \
+         ORDER BY embedding <=> $1::vector LIMIT ${limit_slot}"
+    );
+    fetch_rows_within(pool, &sql, &params, Access::ReadOnly, SIMILARITY_TIMEOUT_MS).await
 }
 
 /// One statement a structured call builds: SQL over placeholders, the values
@@ -1430,6 +1546,42 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
         )
         .into_anyhow()?;
 
+    // similarity-search(request_json, out) -> i32 (bytes written or error)
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/db",
+            "similarity-search",
+            |mut caller: wasmtime::Caller<'_, PluginState>,
+             (req_ptr, req_len, out_ptr, out_max_len): (i32, i32, i32, i32)| {
+                Box::new(async move {
+                    let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
+                        return host_errors::ERR_MEMORY_MISSING;
+                    };
+                    let Ok(request) = read_string_from_memory(&memory, &caller, req_ptr, req_len)
+                    else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
+                    let policy = caller.data().db_policy.clone();
+                    let Some(services) = caller.data().request.services() else {
+                        return host_errors::ERR_NO_SERVICES;
+                    };
+                    let pool = services.db.clone();
+                    match do_similarity_search(&policy, &pool, &request).await {
+                        Ok(result) => write_string_to_memory(
+                            &memory,
+                            &mut caller,
+                            out_ptr,
+                            out_max_len,
+                            &result,
+                        )
+                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT),
+                        Err(code) => code,
+                    }
+                })
+            },
+        )
+        .into_anyhow()?;
+
     // query-raw(sql, params_json, out) -> i32 (bytes written or error)
     linker
         .func_wrap_async_traced(
@@ -1929,6 +2081,15 @@ mod tests {
         DbPolicy::from_parts("probe", [table.to_string()], false)
     }
 
+    /// The semantic provider's policy over its embedding table.
+    fn semantic_policy() -> DbPolicy {
+        DbPolicy::from_parts(
+            crate::gather::ranked::SEMANTIC_PROVIDER,
+            ["item_embeddings".to_string()],
+            false,
+        )
+    }
+
     /// A blog host's scope (hosted tenancy, `host` mode).
     fn on_blog() -> crate::tenant_scope::Scope {
         crate::tenant_scope::Scope {
@@ -1984,6 +2145,39 @@ mod tests {
         })
         .await;
         assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
+    }
+
+    /// A plugin that merely declares `item_embeddings` gets no similarity search
+    /// of it, on a single site or on a blog host; the semantic provider is the
+    /// one that does, so it gets as far as the database.
+    #[tokio::test]
+    async fn only_the_semantic_provider_searches_embeddings() {
+        let request = r#"{"table":"item_embeddings","vector":[0.1],"model":"m","limit":5}"#;
+        let other = DbPolicy::from_parts("probe", ["item_embeddings".to_string()], false);
+        let single_site = do_similarity_search(&other, &lazy_pool(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(single_site, host_errors::ERR_TABLE_NOT_DECLARED);
+        let refused = crate::tenant_scope::scope(on_blog(), async {
+            do_similarity_search(&other, &lazy_pool(), request)
+                .await
+                .unwrap_err()
+        })
+        .await;
+        assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
+
+        let provider = DbPolicy::from_parts(
+            crate::gather::ranked::SEMANTIC_PROVIDER,
+            ["item_embeddings".to_string()],
+            false,
+        );
+        let reached_the_database = crate::tenant_scope::scope(on_blog(), async {
+            do_similarity_search(&provider, &lazy_pool(), request)
+                .await
+                .unwrap_err()
+        })
+        .await;
+        assert_eq!(reached_the_database, host_errors::ERR_SQL_FAILED);
     }
 
     #[tokio::test]
@@ -2052,6 +2246,49 @@ mod tests {
         })
         .await;
         assert_eq!(own, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn similarity_search_rejects_a_table_the_plugin_does_not_own() {
+        let policy = semantic_policy();
+        let request = |table: &str| {
+            format!(r#"{{"table":"{table}","vector":[0.1,0.2],"model":"m","limit":5}}"#)
+        };
+        for table in ["item", "users", "other_plugin_table"] {
+            assert_eq!(
+                do_similarity_search(&policy, &lazy_pool(), &request(table))
+                    .await
+                    .unwrap_err(),
+                host_errors::ERR_TABLE_NOT_DECLARED,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            do_similarity_search(&policy, &lazy_pool(), &request("item; DROP"))
+                .await
+                .unwrap_err(),
+            host_errors::ERR_INVALID_IDENTIFIER
+        );
+    }
+
+    #[tokio::test]
+    async fn similarity_search_refuses_a_malformed_request() {
+        let policy = semantic_policy();
+        for body in [
+            r#"{"table":"item_embeddings","vector":[],"model":"m","limit":5}"#,
+            r#"{"table":"item_embeddings","vector":[1.0],"model":"m","limit":0}"#,
+            r#"{"table":"item_embeddings","vector":[1.0],"model":"m","limit":99999999}"#,
+            r#"{"table":"item_embeddings","vector":[1.0],"model":"m","limit":1,"order":"x"}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                do_similarity_search(&policy, &lazy_pool(), body)
+                    .await
+                    .unwrap_err(),
+                host_errors::ERR_PARAM_DESERIALIZE,
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]

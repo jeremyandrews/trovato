@@ -1,15 +1,15 @@
 //! Exercise discovery, authorization and code exchange against a local provider.
 use super::*;
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair},
+};
 use axum::{
     Form, Json, Router,
     extract::State,
     routing::{get, post},
 };
 use jsonwebtoken::{EncodingKey, Header, encode};
-use ring::{
-    rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair},
-};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -181,4 +181,33 @@ async fn verifies_provider_tokens_and_refreshes_unknown_keys() {
     );
     assert!(!id.verified);
     server.abort();
+}
+
+/// Sealed by the `ring` code this replaced, with the key `00..1f`, nonce
+/// `09 08 07 06 05 04 03 02 01 00 0a 0b` and context `ctx`.
+const SEALED_BEFORE_AWS_LC: &str =
+    "090807060504030201000a0b7f9dde1394ee3af61907df8d7d8000b88188c4868bf9c2acb13c90b065c0dd";
+
+#[test]
+fn a_refresh_token_sealed_before_the_provider_change_is_sealed_identically_now() {
+    let key: Vec<u8> = (0..32).collect();
+    let nonce = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 10, 11];
+    let sealed = seal_with_nonce(&key, b"ctx", "refresh-token-1", nonce).expect("seal");
+    let hex: String = sealed.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, SEALED_BEFORE_AWS_LC);
+}
+
+#[test]
+fn a_refresh_token_sealed_before_the_provider_change_still_opens() {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let key: Vec<u8> = (0..32).collect();
+    let mut envelope: Vec<u8> = (0..SEALED_BEFORE_AWS_LC.len() / 2)
+        .map(|i| u8::from_str_radix(&SEALED_BEFORE_AWS_LC[2 * i..2 * i + 2], 16).expect("hex"))
+        .collect();
+    let mut sealed = envelope.split_off(12);
+    let nonce = Nonce::try_assume_unique_for_key(&envelope).expect("nonce");
+    let opened = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).expect("key"))
+        .open_in_place(nonce, Aad::from(b"ctx".as_slice()), &mut sealed)
+        .expect("a value sealed before the change must open");
+    assert_eq!(opened, b"refresh-token-1");
 }

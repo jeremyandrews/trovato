@@ -330,12 +330,17 @@ impl Provider {
 }
 
 fn seal_refresh(key: &[u8], context: &[u8], refresh: &str) -> Result<Vec<u8>> {
-    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    seal_with_nonce(key, context, refresh, rand::random())
+}
+
+/// The envelope is the 12 byte nonce, then the AES-256-GCM ciphertext and tag
+/// with `context` as associated data. Stored values depend on this layout.
+fn seal_with_nonce(key: &[u8], context: &[u8], refresh: &str, nonce: [u8; 12]) -> Result<Vec<u8>> {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     let key = LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, key)
             .map_err(|_| anyhow::anyhow!("invalid encryption key"))?,
     );
-    let nonce = rand::random::<[u8; 12]>();
     let mut sealed = refresh.as_bytes().to_vec();
     key.seal_in_place_append_tag(
         Nonce::assume_unique_for_key(nonce),

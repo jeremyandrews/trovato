@@ -108,6 +108,7 @@ struct Client {
 
 impl Client {
     fn new(base: &str) -> Self {
+        trovato_kernel::tls::install_crypto_provider();
         Self {
             base: base.trim_end_matches('/').to_string(),
             http: reqwest::Client::builder()

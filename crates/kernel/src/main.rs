@@ -881,6 +881,8 @@ enum PluginAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Before any pool, transport or client exists: they all read the process default.
+    trovato_kernel::tls::install_crypto_provider();
     // Load .env file if present
     dotenvy::dotenv().ok();
 

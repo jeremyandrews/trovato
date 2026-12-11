@@ -21,6 +21,7 @@ pub mod import_fixture;
 pub mod perf;
 pub mod plugin_copy;
 pub mod search_index;
+pub mod semantic;
 pub mod smtp_sink;
 
 use axum::Router;
@@ -362,6 +363,7 @@ impl TestApp {
         site: bool,
         default_max_connections: u32,
     ) -> Self {
+        trovato_kernel::tls::install_crypto_provider();
         // `dotenvy::dotenv` calls `set_var` for every line it applies, so it goes
         // through the workspace env lock like any other mutation. It is also the
         // last environment *mutation* left in this fixture: everything below is a

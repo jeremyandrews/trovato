@@ -702,14 +702,7 @@ mod tests {
 
     #[test]
     fn queue_worker_logs_kernel_diagnostics_at_error_level() {
-        use tracing_subscriber::fmt::MakeWriter;
-        static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(|| LOGS.make_writer())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::ERROR)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let ((), logs) = crate::test_log::capture_logs(tracing::Level::ERROR, || {
             let guest =
                 anyhow::Error::new(QueueGuestFailure("private".into())).context("call failed");
             for error in [
@@ -720,7 +713,6 @@ mod tests {
                 log_tap_failure("fixture", "tap_queue_worker", &error);
             }
         });
-        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
         assert!(logs.contains("tap not exported"));
         assert!(logs.contains("output out of bounds"));
         assert!(!logs.contains("private"));
