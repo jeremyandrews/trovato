@@ -142,152 +142,108 @@ jobs:
         # plugins; the lint has to reach them.
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-  # THE LOCAL GATE IS STRICTLY STRONGER THAN THIS JOB. Read this before trusting
-  # a green CI run as equivalent to a green local run.
+  # THE LOCAL GATE IS STRICTLY STRONGER THAN THE TEST JOB. Read this before
+  # trusting a green CI run as equivalent to a green local run.
   #
   # `./scripts/pre-commit-check.sh --full` followed by `cargo test --all` runs
   # every test target against ONE database, so cross-file interference is
-  # observable. This job splits the targets across four runners with four
-  # separate databases, so two files that interact through shared state can land
-  # in different shards and never meet. CI green therefore does NOT imply
-  # `cargo test --all` green.
+  # observable. The Test job splits the targets across several runners with
+  # separate databases, so two files that interact through shared state can
+  # land in different shards and never meet. CI green therefore does NOT
+  # imply `cargo test --all` green.
   #
   # That asymmetry is accepted deliberately rather than closed, because the two
   # ways to close it are both worse:
   #
-  #   - Un-sharding puts us back on one runner linking 43 test binaries at
-  #     ~180 MB each, which is the disk exhaustion that caused this in the first
-  #     place (see the reclaim step below).
+  #   - Un-sharding puts every integration pass on one runner: about 57
+  #     minutes of tests (both passes) one after another.
   #   - A fresh database per test target would make cross-file contamination
   #     structurally IMPOSSIBLE to observe, which is worse than observing it in
   #     only one shard: it would convert a detectable bug class into an
-  #     undetectable one, while costing 43 migration runs per shard.
+  #     undetectable one, while costing a migration run per target.
   #
   # So the gap is mitigated instead: the shared seeders are made concurrency-safe
   # at the root (advisory lock, crates/kernel-test-common/src/lib.rs), and each shard runs a
   # contamination guard after its targets. Anyone changing shared test fixtures
   # should run `cargo test --all` locally — CI will not catch it for you.
   #
-  # One thing this job DOES now catch that a single local run does not: each
+  # One thing the Test job DOES catch that a single local run does not: each
   # shard runs its targets TWICE against one database, and fails if a pass
   # grew the shared fixture. The database is not migrated beforehand either,
   # so the harness has to prepare it. Those two properties — runnable again,
   # runnable from a bare `createdb` — were invisible to every job here until
   # they were added.
   #
-  # CAPACITY, when this job starts running out of disk again. Shard 1 used to
-  # carry all of the unit and doc tests and finished at ~13 GB free, against
-  # 19-20 GB for shards 2 and 3, so it was the one that tipped first. They are
-  # now spread one part per shard (see "Unit tests" below). If one shard still
-  # tips, the recorded remedy is backlog key `ci-split-unit-doc-job`: move the
-  # unit/doc steps into their own job. The fourth shard (B371) was added for
-  # time, not disk: at three, a warm shard had grown to 24 minutes against a
-  # 30 minute budget (270 targets, 90 of them added since the budget was set),
-  # and a cold dependency cache or a slow runner took it over. A fourth
-  # restores the dependency cache like the others, so it costs a runner's
-  # minutes, not a dependency build. A GitHub-hosted larger runner is not an option — it needs an
-  # organization-owned repo, and `ci-larger-runner` is closed as REJECTED, not
-  # deferred.
+  # COMPILE ONCE, RUN ON MANY (B219). Until B219 every Test shard compiled:
+  # shard 1 the library unit tests, shard 2 the binary targets', shard 3 the
+  # doc tests, and each its own share of the integration targets, five to
+  # ten minutes of each shard's 17 to 27. Now:
   #
-  # WALL CLOCK. The slowest job sets how long a pull request waits, and this
-  # job's slowest shard is usually it. docs/testing-ci.md has the budget, where
-  # each shard's minutes go, and how to remeasure them.
-  test:
+  #   Build tests  builds the WASM plugins and every integration target once,
+  #                the kernel's ~400 as four bundles whatever the shard count
+  #                (scripts/ci-test-shard.sh, PREBUILD), and hands them to the
+  #                shards as one artifact.
+  #   Test         the shards: they start with everything else, set up,
+  #                wait for the artifact, unpack it and run their share of
+  #                the targets (PREBUILT), building nothing.
+  #   Unit tests   the library and binary unit tests under nextest, and Doc
+  #   Doc tests    tests, each in its own job beside the build, since the job
+  #                that compiles them runs them in a minute or two: an archive
+  #                handed to a shard would put their compile on the shards'
+  #                path for nothing. Doc tests compile when they run (stable
+  #                rustc cannot keep them), so they cannot be prebuilt at all.
+  #
+  # THE SHARD COUNT is the Test job's matrix, the one place it is set: the
+  # partition, the job names and Test time budgets read it as
+  # `strategy.job-total`. It was chosen by measurement (docs/testing-ci.md,
+  # "Compile once"): with no building in a shard, a shard costs its setup (about two minutes) and its
+  # share of the tests, so more shards shorten the path until the setup
+  # dominates. A GitHub-hosted larger runner is not an option — it needs an
+  # organization-owned repo, and `ci-larger-runner` is closed as REJECTED,
+  # not deferred.
+  #
+  # DISK. One runner linking every test binary exhausted the disk once
+  # ("No space left on device", and `ld` dying with a Bus error, which is the
+  # same event), on runners with ~14 GB free; that is why the shards existed
+  # in the first place. Build tests links far less than that did: the
+  # kernel's ~400 targets are four bundle binaries, not ~400 binaries of
+  # ~170 MB, and only ten other targets link their own; the build adds about
+  # 6 GB to target/. The runners B219 measured on have a 145 GB volume with
+  # 87 GB free, so it fits with no reclaim at all. Build tests still starts
+  # the reclaim in the background and waits for it only on a runner with
+  # under 40 GB free, and prints the free space at the end (96 GB on B219's
+  # runs). A shard compiles nothing; it unpacks 6 GB.
+  #
+  # WALL CLOCK. The slowest job sets how long a pull request waits.
+  # docs/testing-ci.md has the budget, where each job's minutes go, and how to
+  # remeasure them.
+  build-tests:
     if: github.event_name != 'schedule'
-    name: Test (shard ${{ matrix.shard }}/4)
+    name: Build tests
     runs-on: ubuntu-latest
-    # BUDGET: expected time plus half, to catch a hang, not to time a run.
-    # Expected 20 minutes, warm: 14 to 20.7 in runs 46748047179 and
-    # 46754833195 (B396, 2026-12-01). Before B396 warm shards took 18 to 27
-    # (runs 46704884985, 46713247133, 46720291922), mostly building: every
-    # test binary compiled the shared fixture again until it became the
-    # trovato-kernel-test-common crate. A cold dependency cache adds about
-    # six. Caches are saved on main only (see the rust-cache step): when pull
-    # requests saved theirs too, the repository's 10 GB of cache storage
-    # overflowed, main's caches were evicted, and five of six shards
-    # cancelled here between 2026-11-29 and 2026-11-30 had started cold.
-    # docs/testing-ci.md has the budgets and where each shard's minutes go.
-    timeout-minutes: 30
-    strategy:
-      # One shard's failure should not hide another's.
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: trovato
-          POSTGRES_PASSWORD: trovato
-          POSTGRES_DB: trovato_test
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
-      redis:
-        image: redis:7
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 6379:6379
+    # BUDGET: expected time plus half, to catch a hang. Expected 8 minutes
+    # warm (B219's runs: 7.5 to 9); a cold dependency cache adds about six,
+    # and 14 plus half is 21, rounded up.
+    timeout-minutes: 25
     env:
-      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
-      REDIS_URL: redis://127.0.0.1:6379
+      # The same as the shards had when they built, so the build, and the
+      # cache key rust-cache hashes from the CARGO_ and RUST variables, are
+      # the ones the Test job used before B219 (see the rust-cache step).
       RUST_LOG: warn
-      TOTAL_SHARDS: 4
       # Line tables, not full debug info: a backtrace still names every file
       # and line, but there is no variable information for a debugger nobody
       # attaches here. Building the kernel's test targets takes a quarter less
       # CPU (1955 to 1450 CPU-seconds, measured locally 2026-11-24), and the
-      # shards spend most of their first pass building. CI only; a local
-      # build keeps the full debug info.
+      # artifact the shards download is smaller. CI only; a local build keeps
+      # the full debug info.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
 
-      # The scripts that time the tests and hold them to the budget, tested
-      # on their own before anything builds: a parser that stopped matching
-      # would otherwise pass every test it no longer saw.
-      - name: Test the timing scripts
-        if: matrix.shard == 1
-        run: |
-          ./scripts/ci-scripts-test.sh
-          ./scripts/ci-time-budgets-test.sh
-          ./scripts/ci-flake-hunt-test.sh
-
-      # Every bundled font carries an allowed licence, its checksums and a row
-      # in static/fonts/LICENCES.md (docs/design/themes.md, part (e)).
-      - name: Check the font licences
-        if: matrix.shard == 1
-        run: ./scripts/check-font-licences.sh
-
-      # Reclaim the ~25-30 GB of preinstalled toolchains we never use.
-      #
-      # This step alone used to be the whole fix for the intermittent
-      # "No space left on device" + "ld terminated with signal 7 [Bus error]"
-      # failures — the SIGBUS during ld is the linker mmap-ing temp/output files
-      # on a volume that ran out of space mid-link, so the Bus error and the
-      # disk-full error are the SAME event. It is no longer sufficient on its
-      # own, which is why the job is now sharded (see "Run tests" below):
-      # ubuntu-latest gives ~14 GB free and this gets us to ~33 GB, but a full
-      # `cargo test --all` links 50+ integration test binaries at ~180 MB each
-      # (~9.5 GB) on top of the dependency build, sqlx-cli, and the WASM
-      # plugins. Measured 2026-07-27 after Epic 4 pushed it over the edge.
-      # Cutting debuginfo was tried and rejected: `line-tables-only` shrinks a
-      # test binary only 182 MB -> 172 MB, ~5%, nowhere near enough.
-      #
-      # In the background: the deletion took 0.9 to 1.7 minutes of every
-      # shard's critical path (run 45316035626), and nothing before the
-      # integration build needs the space. The toolchain, the cache restore,
-      # the WASM build and the unit or doc step run meanwhile; "Wait for the
-      # disk space" below is the point past which the space is needed, and it
-      # waits for this to finish.
+      # Reclaim the ~25-30 GB of preinstalled toolchains we never use, in the
+      # background: nothing before the integration build needs the space,
+      # and the deletion took 0.9 to 1.7 minutes of a shard's critical path
+      # when it ran in the foreground (run 45316035626).
       - name: Free up runner disk space (in the background)
         run: |
           df -h /
@@ -317,16 +273,346 @@ jobs:
       # six Test shards cancelled at 30 minutes on main on 2026-11-29 and 30
       # (B371). The Pagefind Harness and Rollback jobs, off the critical path,
       # keep only the registry for the same reason.
+      #
+      # `shared-key` names the key the Test job's shards saved before B219
+      # (rust-cache's default is the job's id, `test`, after `key`), so this
+      # job and the Unit and Doc tests jobs restore that one cache: the same
+      # dependencies, built with the same environment. A key of their own
+      # would start every one of them cold until main saved it, and add a
+      # third entry against the 10 GB (see the Clippy job's note). Only this
+      # job saves it.
       - uses: Swatinem/rust-cache@v2
-        id: cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: profile-${{ steps.profile.outputs.hash }}
+          shared-key: profile-${{ steps.profile.outputs.hash }}-test
+
+      # The one list of plugins the tests load lives in the script, which every
+      # job that builds plugins calls; the Plugin Build Parity Guard fails a pull
+      # request that builds them any other way (B235).
+      - name: Build WASM plugins
+        run: ./scripts/ci-build-plugins.sh
+
+      # Only on a runner short of space. The runners B219 measured on had a
+      # 145 GB volume with 87 GB free before any reclaim, and the build took
+      # 6 GB of it, so waiting there cost 32 s of the critical path for
+      # nothing; a runner of the old ~14 GB free waits as the shards did.
+      - name: Wait for the disk space, if short of it
+        run: |
+          free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          if [ "$free" -ge 40 ]; then echo "${free} GB free: not waiting for the reclaim"; exit 0; fi
+          until [ -f "$RUNNER_TEMP/disk-reclaimed" ]; do sleep 2; done
+          cat "$RUNNER_TEMP/disk-reclaim.log"
+          df -h /
+
+      # Every integration target a shard can be given, whatever the shard
+      # count, in one cargo invocation: the kernel's as one bundle of all of
+      # them, the rest as their own binaries, and the binaries the tests
+      # start (`trovato`, `trovato-mcp`). cluster_test is not among them: the
+      # Cluster job builds and runs it beside its image build, which is
+      # longer than this whole job, so taking it from here would only make it
+      # wait. The manifest names each binary.
+      #
+      # BUNDLE_PARTS: the kernel's targets as four bundles rather than one,
+      # one for each of the runner's cores. rustc checks a crate on one core,
+      # so one bundle of ~400 targets kept one core busy for minutes while
+      # the other three idled (locally, 156 s of wall time for 206 s of CPU,
+      # and 9.7 GB at its peak). A shard does not care which part holds a
+      # target: the manifest says.
+      - name: Build the integration tests
+        env:
+          PREBUILD: target/ci-prebuilt/manifest.txt
+          BUNDLE_PARTS: 4
+        run: |
+          mkdir -p target/ci-prebuilt
+          ./scripts/ci-test-shard.sh
+
+      # One file, so the executables keep their mode (an artifact does not)
+      # and the shards unpack it with one command: the binaries the manifest
+      # names, the manifest, and the plugins the tests load. Everything else
+      # a test reads (sources, templates, migrations, fixtures) is in the
+      # shard's own checkout, at the same path as here.
+      - name: Pack the tests
+        run: |
+          set -euo pipefail
+          m=target/ci-prebuilt/manifest.txt
+          {
+            echo "$m"
+            awk '$1 == "bundle" || $1 == "bin" { print $2 } $1 == "test" { print $4 }' "$m" | sed "s|^$PWD/||"
+            ls plugins/*/*.wasm plugins/ritrovo_importer/BUILT_FROM
+          } > "$RUNNER_TEMP/prebuilt-files"
+          tar -cf - -T "$RUNNER_TEMP/prebuilt-files" | zstd -T0 -3 -q -o "$RUNNER_TEMP/prebuilt-tests.tar.zst"
+          echo "packed $(wc -l < "$RUNNER_TEMP/prebuilt-files") files: $(du -sh "$RUNNER_TEMP/prebuilt-tests.tar.zst" | cut -f1) compressed, $(xargs du -cb < "$RUNNER_TEMP/prebuilt-files" | tail -1 | cut -f1) bytes before"
+          df -h /
+
+      - name: Keep the tests for the shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-tests
+          path: ${{ runner.temp }}/prebuilt-tests.tar.zst
+          # Already compressed.
+          compression-level: 0
+          # A re-run of this job replaces the first attempt's, built from the
+          # same commit.
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  # The library and binary targets' unit tests, under nextest: one process
+  # per test and as many at once as there are cores, which is what dropped
+  # `--test-threads=1`: what it guarded was the process environment, which
+  # `EnvGuard` (crates/test-utils/src/env.rs) already locks and which no
+  # other test process can see. Its own job since B219 (see "COMPILE ONCE"
+  # above): building them is most of it, and nothing waits for it.
+  unit-tests:
+    if: github.event_name != 'schedule'
+    name: Unit tests
+    runs-on: ubuntu-latest
+    # BUDGET: expected time plus half, to catch a hang. Expected 15 minutes
+    # warm (B219).
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: trovato
+          POSTGRES_PASSWORD: trovato
+          POSTGRES_DB: trovato_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
+      REDIS_URL: redis://127.0.0.1:6379
+      RUST_LOG: warn
+      # As in Build tests, and for the shared cache key.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+
+      # The scripts that time the tests and hold them to the budget, tested
+      # on their own before anything builds: a parser that stopped matching
+      # would otherwise pass every test it no longer saw.
+      - name: Test the timing scripts
+        run: |
+          ./scripts/ci-scripts-test.sh
+          ./scripts/ci-time-budgets-test.sh
+          ./scripts/ci-flake-hunt-test.sh
+
+      # Every bundled font carries an allowed licence, its checksums and a row
+      # in static/fonts/LICENCES.md (docs/design/themes.md, part (e)).
+      - name: Check the font licences
+        run: ./scripts/check-font-licences.sh
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-wasip1
+      - name: Key the cache on the dev profile
+        id: profile
+        run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      # Build tests' cache, restored and never saved; see that job.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          shared-key: profile-${{ steps.profile.outputs.hash }}-test
       # Prebuilt binary; see the sqlx-cli note in the Coverage job.
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+
+      # NO `sqlx migrate run` STEP, as in the Test job (see its note).
+
+      # Some unit tests load the plugins.
+      - name: Build WASM plugins
+        id: plugins
+        run: ./scripts/ci-build-plugins.sh
+
+      # The expand-then-contract rule (docs/design/upgrades-and-probes.md §3):
+      # a new migration that would break the previous release fails here unless
+      # it carries `-- trovato:contract <release>: <reason>`. First, on its own,
+      # so a failure says what it is; the unit test step reuses its build.
+      - name: Migration compatibility rule
+        run: cargo nextest run --no-fail-fast --workspace --lib --profile ci -E 'test(migration_rule)'
+
+      # A failing rule must not hide the unit tests, nor the library's the
+      # binaries': each runs when the plugins built.
+      #
+      # `--bins` is NOT redundant with `--lib`, and leaving it off silently drops
+      # tests: `trovato-phase0` has no library target at all, so its 13 unit
+      # tests exist only in its bin target, and the `trovato` binary's own
+      # tests (the command line's, in main.rs) are only there.
+      - name: Unit tests (library targets)
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: |
+          rc=0
+          cargo nextest run --no-fail-fast --workspace --lib --profile ci || rc=$?
+          cp target/nextest/ci/junit.xml "$RUNNER_TEMP/junit-lib.xml"
+          exit "$rc"
+      - name: Unit tests (binary targets)
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: |
+          rc=0
+          cargo nextest run --no-fail-fast --workspace --bins --profile ci || rc=$?
+          cp target/nextest/ci/junit.xml "$RUNNER_TEMP/junit-bins.xml"
+          exit "$rc"
+
+      # The per-test budget: no test over 30 s unless .config/slow-tests.txt
+      # says why, each unit test timed by nextest's JUnit report. Both reports
+      # are passed whether or not they exist: the script fails on a missing
+      # one, which would otherwise leave its tests out of the budget.
+      - name: Slow test budget
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: ./scripts/ci-slow-tests.sh "$RUNNER_TEMP/junit-lib.xml" "$RUNNER_TEMP/junit-bins.xml"
+
+      - name: Keep the test timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-timings
+          path: |
+            ${{ runner.temp }}/junit-lib.xml
+            ${{ runner.temp }}/junit-bins.xml
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # nextest does not run doc tests; cargo does, and compiles them as it runs
+  # them, so they cannot be built ahead (see "COMPILE ONCE" above). Each
+  # crate's doc tests are timed together, for the slow test budget
+  # (scripts/ci-test-timings.awk).
+  doc-tests:
+    if: github.event_name != 'schedule'
+    name: Doc tests
+    runs-on: ubuntu-latest
+    # BUDGET: expected time plus half, to catch a hang. Expected 9 minutes
+    # warm (B219).
+    timeout-minutes: 20
+    env:
+      RUST_LOG: warn
+      # As in Build tests, and for the shared cache key.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-wasip1
+      - name: Key the cache on the dev profile
+        id: profile
+        run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      # Build tests' cache, restored and never saved; see that job.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          shared-key: profile-${{ steps.profile.outputs.hash }}-test
+      - name: Doc tests
+        run: |
+          set -euo pipefail
+          mkdir -p target/ci-timings
+          cargo test --no-fail-fast --all --doc 2>&1 \
+            | awk -v doc=1 -v targets=target/ci-timings/doc.txt -f scripts/ci-test-timings.awk
+      - name: Slow test budget
+        if: ${{ !cancelled() }}
+        run: ./scripts/ci-slow-tests.sh target/ci-timings/doc.txt
+      - name: Keep the test timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: doc-test-timings
+          path: target/ci-timings/doc.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Not `needs: build-tests`, on purpose. A job that needs another joins the
+  # runner queue when that one finishes, eight minutes in, behind every job
+  # of every run that started meanwhile: on B219's first run the six shards
+  # waited 1.7 to 9 minutes for runners after the build was done. Started
+  # with the rest of the workflow, a shard does its own setup and then
+  # waits for the build's artifact ("Wait for Build tests"), and fails at
+  # once if Build tests fails.
+  test:
+    if: github.event_name != 'schedule'
+    name: Test (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    # BUDGET: expected time plus half, to catch a hang, not to time a run,
+    # in two parts since B219. The wait for Build tests' artifact has its
+    # own 40 minutes (its step below): Build tests' 25 minute cancel and
+    # 15 of queueing; it takes about eight and was queued up to eight more
+    # behind other runs' jobs (runs 48730882859, 48754170191). The 30
+    # after it are the cancel the shard budgets were always set against:
+    # setup, download and unpacking (about three minutes) and the
+    # two integration passes (`shard_wall` in .config/ci-budgets.txt keeps
+    # them inside it). Before B219 each shard built its own binaries and
+    # took 17 to 27 minutes under a 30 minute cancel.
+    timeout-minutes: 70
+    outputs:
+      # The shard count, for the Test time budgets job.
+      count: ${{ steps.count.outputs.count }}
+    strategy:
+      # One shard's failure should not hide another's.
+      fail-fast: false
+      matrix:
+        # THE SHARD COUNT, the one place it is set (B219): the partition
+        # (TOTAL_SHARDS below), the job names and the Test time budgets job
+        # all read it as `strategy.job-total`. Four, chosen by measurement
+        # (docs/testing-ci.md, "Where a Test shard's minutes go"); to try
+        # another count, change this list, then set the `shard` budget in
+        # .config/ci-budgets.txt from that count's runs.
+        shard: [1, 2, 3, 4]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: trovato
+          POSTGRES_PASSWORD: trovato
+          POSTGRES_DB: trovato_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
+      REDIS_URL: redis://127.0.0.1:6379
+      RUST_LOG: warn
+      TOTAL_SHARDS: ${{ strategy.job-total }}
+    steps:
+      - name: The shard count
+        id: count
+        run: echo "count=$TOTAL_SHARDS" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v5
+
+      # No cache and no wasm target: nothing is compiled here. The toolchain
+      # is the pinned one for `cargo metadata` (the partition) and for the
+      # tests that run cargo themselves (agent_guide_test's docs path script).
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       # NO `sqlx migrate run` STEP, deliberately, and no sqlx-cli to run it
       # with. The test harness migrates the database itself, before it seeds
@@ -338,94 +624,10 @@ jobs:
       # unmigrated database collapsed at the first target needing the shared
       # app, for months, green all the while.
       #
-      # If something here ever does need the schema before `cargo test`, add
+      # If something here ever does need the schema before the tests, add
       # sqlx-cli back for that step alone and say why; do not restore a blanket
       # migrate.
 
-      # The one list of plugins the tests load lives in the script, which every
-      # job that builds plugins calls; the Plugin Build Parity Guard fails a pull
-      # request that builds them any other way (B235).
-      - name: Build WASM plugins
-        id: plugins
-        run: ./scripts/ci-build-plugins.sh
-
-      # The expand-then-contract rule (docs/design/upgrades-and-probes.md §3):
-      # a new migration that would break the previous release fails here unless
-      # it carries `-- trovato:contract <release>: <reason>`. First, on its own,
-      # so a failure says what it is; the unit test step reuses its build.
-      - name: Migration compatibility rule
-        if: ${{ matrix.shard == 1 && !cancelled() && steps.plugins.outcome == 'success' }}
-        run: cargo nextest run --no-fail-fast --workspace --lib --profile ci -E 'test(migration_rule)'
-
-      # Unit + doc tests are cheap relative to the integration binaries, so each
-      # runs once for the whole workspace rather than on every shard. They are
-      # split one part each on shards 1 to 3 (shard 4 has none), because each
-      # part's cost is mostly one compile of the kernel with `cfg(test)`: on one
-      # shard they were 6.7 minutes that put shard 1 ten minutes behind the
-      # others (run 45316035626). The partition (scripts/ci-test-shard.sh)
-      # does not count these steps: it balances the integration passes, which
-      # is what the shard budgets count (B488).
-      #
-      # `--bins` is NOT redundant with `--lib`, and leaving it off silently drops
-      # tests: `trovato-phase0` has no library target at all, so its 13 unit
-      # tests exist only in its bin target, and the `trovato` binary's own
-      # tests (the command line's, in main.rs) are only there. Until B488
-      # main.rs declared every kernel module again instead of using the
-      # library, so this step compiled the whole kernel a third time and ran
-      # its 2,352 unit tests a second time (353 s on main 47877529952, 186 s
-      # since), and every shard's first pass compiled it a second time for the
-      # binary the integration tests run.
-      #
-      # Under nextest, one process per test and as many at once as there are
-      # cores, which is what dropped `--test-threads=1`: what it guarded was the
-      # process environment, which `EnvGuard` (crates/test-utils/src/env.rs)
-      # already locks and which no other test process can see.
-      - name: Unit tests (library targets)
-        if: ${{ matrix.shard == 1 && !cancelled() && steps.plugins.outcome == 'success' }}
-        run: cargo nextest run --no-fail-fast --workspace --lib --profile ci
-      - name: Unit tests (binary targets)
-        if: ${{ matrix.shard == 2 && !cancelled() && steps.plugins.outcome == 'success' }}
-        run: cargo nextest run --no-fail-fast --workspace --bins --profile ci
-      # nextest does not run doc tests; cargo does. Each crate's doc tests are
-      # timed together, for the budget step (scripts/ci-test-timings.awk).
-      - name: Doc tests
-        if: ${{ matrix.shard == 3 && !cancelled() && steps.plugins.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          mkdir -p target/ci-timings
-          cargo test --no-fail-fast --all --doc 2>&1 \
-            | awk -v doc=1 -v targets=target/ci-timings/doc.txt -f scripts/ci-test-timings.awk
-
-      # A failing migration rule, unit or doc step must not hide the shard's
-      # integration targets, which no other step runs (B371). So from the
-      # plugin build on, no step takes the default `success()` condition: each
-      # runs when the step before it in its own chain succeeded, the unit and
-      # doc steps after `steps.plugins`, the integration chain from the disk
-      # wait to the slow test budget one step after another. Any failed step
-      # still fails the job.
-      #
-      # Here, not before the first build: the unit or doc step builds into
-      # the ~14 GB the runner starts with while the deletion runs (it took
-      # 74 to 108 s of waiting in run 45406677098), and is done long before
-      # the 60-odd integration binaries below need the reclaimed space.
-      - name: Wait for the disk space
-        id: disk
-        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
-        run: |
-          until [ -f "$RUNNER_TEMP/disk-reclaimed" ]; do sleep 2; done
-          cat "$RUNNER_TEMP/disk-reclaim.log"
-          df -h /
-
-      # Integration tests, split across shards so no single runner has to link
-      # all 50+ test binaries onto one 33 GB volume. The enumeration and the
-      # partition live in `scripts/ci-test-shard.sh` — a script rather than
-      # inline YAML because it is now run twice, and because a CI script nobody
-      # can execute locally is a script that only gets debugged by pushing.
-      #
-      # The database is NOT migrated beforehand (see the note above the WASM
-      # step): this first pass starts from the bare database the Postgres
-      # service created, so the harness's own migration is exercised on every
-      # run.
       # The search index gates (crates/kernel/tests/search_index_gates_test.rs)
       # compare the native index with a build by the pinned Pagefind CLI (gate
       # 2) and query both through the stock pagefind.js in Node (gate 3). A
@@ -434,13 +636,9 @@ jobs:
       # test tool only: the kernel builds the index itself and the image has
       # no `pagefind` binary.
       - uses: actions/setup-node@v5
-        id: node
-        if: ${{ !cancelled() && steps.disk.outcome == 'success' }}
         with:
           node-version: 22
       - name: Install the pinned Pagefind CLI for the index gates
-        id: pagefind
-        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: |
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
@@ -452,19 +650,89 @@ jobs:
       # random credentials made by the script; they fail, not skip, under CI
       # when it is missing.
       - name: Start MinIO for the S3 storage tests
-        id: minio
-        if: ${{ !cancelled() && steps.pagefind.outcome == 'success' }}
         run: ./scripts/ci-start-minio.sh
 
-      - name: Run integration tests (shard ${{ matrix.shard }}/4)
+      # Polls this run's artifacts for Build tests' (in the background of
+      # every shard's setup above, Build tests has been building), and stops
+      # with Build tests' own conclusion if it ends without one. A poll every
+      # 20 s and the job list every third: about 30 calls a shard for a
+      # build of eight minutes, and at most 160 over the step's whole 40, so
+      # several runs at once stay inside the token's 1,000 calls an hour.
+      #
+      # The step's 40 minutes are Build tests' own 25 minute cancel and 15
+      # of queueing behind other runs' jobs (it waited up to eight in B219's
+      # runs). Once Build tests has started, its cancel ends the wait first.
+      #
+      # The artifact is kept a day (Build tests' upload). Re-running a failed
+      # shard within the day reuses it; after that it has expired and the
+      # shard says to re-run all jobs, which builds it again.
+      - name: Wait for Build tests
+        timeout-minutes: 40
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          start=$(date +%s); n=0
+          while :; do
+            state=$(gh api "$api/artifacts?name=prebuilt-tests" --jq 'if any(.artifacts[]; .expired | not) then "ready" elif .total_count > 0 then "expired" else "none" end')
+            [ "$state" = ready ] && break
+            if [ "$state" = expired ]; then
+              echo "::error::Build tests' prebuilt-tests artifact has expired (it is kept a day); re-run all jobs, not only the failed ones, to build it again"
+              exit 1
+            fi
+            n=$((n + 1))
+            if [ $((n % 3)) = 0 ]; then
+              c=$(gh api "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "Build tests") | .conclusion // ""')
+              if [ -n "$c" ] && [ "$c" != success ]; then
+                echo "::error::Build tests ended $c, so there are no tests to run"
+                exit 1
+              fi
+            fi
+            sleep 20
+          done
+          echo "waited $(( $(date +%s) - start )) s for Build tests"
+
+      # What Build tests built: the test binaries, the binaries they start
+      # and the plugins, unpacked where they were built (the paths are
+      # compiled into them). `target/tmp` is CARGO_TARGET_TMPDIR, which
+      # cargo makes when it builds.
+      - uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-tests
+          path: ${{ runner.temp }}
+      - name: Unpack the tests
+        id: unpack
+        run: |
+          zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
+          rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
+          mkdir -p target/tmp target/ci-timings
+          df -h /
+
+      # From here on, no step takes the default `success()` condition: each
+      # runs when the step before it in its chain succeeded, so the budget
+      # steps after the second pass still run when a guard between fails. Any
+      # failed step still fails the job.
+      #
+      # Integration tests, split across the shards. The enumeration and the
+      # partition live in `scripts/ci-test-shard.sh` — a script rather than
+      # inline YAML because it is run twice, and because a CI script nobody
+      # can execute locally is a script that only gets debugged by pushing.
+      # PREBUILT runs the shard's targets from the unpacked binaries.
+      #
+      # The database is NOT migrated beforehand (see the note above): this
+      # first pass starts from the bare database the Postgres service created,
+      # so the harness's own migration is exercised on every run.
+      - name: Run integration tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         id: pass1
-        if: ${{ !cancelled() && steps.minio.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
         env:
           SHARD: ${{ matrix.shard }}
+          PREBUILT: target/ci-prebuilt/manifest.txt
           TIMINGS_FILE: target/ci-timings/pass-1.txt
           TEST_TIMINGS_FILE: target/ci-timings/pass-1.tests
           PASS_TIME_FILE: target/ci-timings/pass-1.time
-        run: mkdir -p target/ci-timings && ./scripts/ci-test-shard.sh
+        run: ./scripts/ci-test-shard.sh
 
       # A snapshot of the rows that a pass must not add to, for the guard after
       # the second pass.
@@ -510,11 +778,11 @@ jobs:
       # not to drop the database in between, and CONTRIBUTING.md told people to
       # drop it, so in practice nobody.
       #
-      # COST, measured end to end rather than estimated. The second pass is the
-      # tests alone — nothing is rebuilt and nothing is relinked — so it is a
-      # fraction of the first, which carries the compile and the link of the
-      # shard's test binaries. Run 37411105400 against its merge base
-      # (37310835359):
+      # COST, measured end to end rather than estimated, when it was added:
+      # the second pass was the tests alone — nothing rebuilt, nothing
+      # relinked — so it was a fraction of the first, which then carried the
+      # compile and the link of the shard's test binaries (since B219 neither
+      # pass builds). Run 37411105400 against its merge base (37310835359):
       #
       #   first pass    8.9, 8.5, 5.8 min across the three shards
       #   second pass   2.5, 3.1, 2.1 min  =  7.7 job-minutes added
@@ -527,11 +795,12 @@ jobs:
       # have been. A nightly finds the regression after it is merged, by which
       # time the branch that caused it has moved on — and at three minutes a
       # shard, off the critical path, there is nothing to buy by waiting.
-      - name: Re-run integration tests on the same database (shard ${{ matrix.shard }}/4)
+      - name: Re-run integration tests on the same database (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         id: pass2
         if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
         env:
           SHARD: ${{ matrix.shard }}
+          PREBUILT: target/ci-prebuilt/manifest.txt
           TIMINGS_FILE: target/ci-timings/pass-2.txt
           TEST_TIMINGS_FILE: target/ci-timings/pass-2.tests
           PASS_TIME_FILE: target/ci-timings/pass-2.time
@@ -596,8 +865,8 @@ jobs:
 
       # Shared-fixture contamination guard.
       #
-      # Sharding costs CI a real property: with the targets split across three
-      # runners and three databases, a file that corrupts shared state and a
+      # Sharding costs CI a real property: with the targets split across
+      # several runners and as many databases, a file that corrupts shared state and a
       # file that asserts on it can land in different shards, so the damage is
       # invisible. That is not hypothetical — it is exactly how
       # `tutorial_test`'s "exactly 3 hand-created conferences" assertion was
@@ -642,9 +911,9 @@ jobs:
           echo "shared conference fixture is unique — no contamination from this shard."
 
       # The per-test budget: no test over 30 s unless .config/slow-tests.txt
-      # says why. Unit tests are timed one by one by nextest's JUnit report,
-      # integration tests one by one by libtest (see scripts/ci-test-shard.sh),
-      # doc tests one crate at a time. An integration test is held to the
+      # says why. Integration tests are timed one by one by libtest (see
+      # scripts/ci-test-shard.sh); the Unit and Doc tests jobs hold their own
+      # tests to it. An integration test is held to the
       # budget by its faster pass, divided by its target's calibration, so one
       # slow pass on a busy runner does not fail it; and its slower pass alone
       # fails at three times the budget, so a test that is only slow on a
@@ -655,15 +924,7 @@ jobs:
       # missing would otherwise leave its tests out of the budget, unnoticed.
       - name: Slow test budget
         if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          reports="target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests"
-          case "${{ matrix.shard }}" in
-            1|2) reports="$reports target/nextest/ci/junit.xml" ;;
-            3) reports="$reports target/ci-timings/doc.txt" ;;
-          esac
-          # shellcheck disable=SC2086
-          ./scripts/ci-slow-tests.sh $reports
+        run: ./scripts/ci-slow-tests.sh target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests
 
       # The per target budget: each integration target's tests, their own
       # times in the faster pass doubled and divided by the target's
@@ -679,16 +940,18 @@ jobs:
         if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
         run: ./scripts/ci-time-budgets.sh target target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests
 
-      # The per shard budget: this shard's two integration passes, building
-      # and linking included, against `shard` (or `shard4`) in .config/ci-budgets.txt,
-      # with its ten most expensive targets. A shard that restored no exact cache
-      # builds its dependencies too, so it is reported, not failed. The cache
-      # result is written here, into the timings the artifact keeps, for the
-      # Test time budgets job.
+      # The per shard budget: this shard's two integration passes against
+      # `shard` in .config/ci-budgets.txt, with its ten most expensive
+      # targets. Since B219 a pass builds nothing, so the budget is its
+      # tests and the script's setup. The gate reports rather than fails a
+      # shard over budget that restored no exact cache, which excused the
+      # dependency build a pass used to include. A pass compiles nothing
+      # now, so a cold cache (Build tests') cannot slow it: the shard
+      # records `true`, and an overrun always fails.
       - name: Shard time budget
         if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
         run: |
-          echo "${{ steps.cache.outputs.cache-hit || 'false' }}" > target/ci-timings/cache-hit.txt
+          echo true > target/ci-timings/cache-hit.txt
           ./scripts/ci-time-budgets.sh shard target/ci-timings ${{ matrix.shard }}
 
       # The measured times, kept so the partition in .config/ci-test-weights.txt
@@ -698,9 +961,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-timings-shard-${{ matrix.shard }}
-          path: |
-            target/ci-timings/
-            target/nextest/ci/junit.xml
+          path: target/ci-timings/
           if-no-files-found: ignore
           retention-days: 30
 
@@ -726,27 +987,39 @@ jobs:
         shell: bash
     env:
       REPORT_ONLY: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && '1' || '' }}
+      SHARDS: ${{ needs.test.outputs.count }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           pattern: test-timings-shard-*
           path: timings
+      # Every shard's timings in shard order, shard 1 first, as the gates
+      # read them: one for each of the Test job's shards, whether or not
+      # its artifact arrived (a missing one fails the gate that reads it).
+      - name: The shards' timings
+        run: echo "DIRS=$(seq -f 'timings/test-timings-shard-%g' 1 "${SHARDS:-0}" | tr '\n' ' ')" >> "$GITHUB_ENV"
       # A shard that stopped before its second pass leaves its timings
       # incomplete; the summary then fails here without failing the job,
       # which the shard has already done.
       - name: Job summary
         continue-on-error: ${{ needs.test.result != 'success' }}
-        run: ./scripts/ci-time-budgets.sh summary timings/test-timings-shard-{1,2,3,4} | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          # shellcheck disable=SC2086 # one argument per shard
+          ./scripts/ci-time-budgets.sh summary $DIRS | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Weights drift
         if: ${{ !cancelled() && needs.test.result == 'success' }}
-        run: ./scripts/ci-time-budgets.sh drift timings/test-timings-shard-{1,2,3,4}
+        run: |
+          # shellcheck disable=SC2086 # one argument per shard
+          ./scripts/ci-time-budgets.sh drift $DIRS
       - name: Suite time ratchet
         if: ${{ !cancelled() && needs.test.result == 'success' }}
-        run: ./scripts/ci-time-budgets.sh suite timings/test-timings-shard-{1,2,3,4}
+        run: |
+          # shellcheck disable=SC2086 # one argument per shard
+          ./scripts/ci-time-budgets.sh suite $DIRS
 
   # THE FLAKE HUNT (B575a): the integration targets run `runs` times as a Test
-  # shard runs them (scripts/ci-flake-hunt.sh: the same partition, bundle and
+  # shard runs them (scripts/ci-flake-hunt.sh: the partition, bundle and
   # four test threads, both passes on one fresh database each run), never
   # stopping at a failure, and a table of every test that failed at least
   # once, how often, and the first line of each distinct message. On a
@@ -754,6 +1027,12 @@ jobs:
   # request, and never a gate: the job may go red, the workflow does not
   # (`continue-on-error`). The table is the job summary and the
   # `flake-hunt-shard-N` artifact. docs/testing-ci.md, "The flake hunt".
+  #
+  # Its own four shards, not the Test job's count (B219): each builds its own share,
+  # as a Test shard did before B219, and runs it many times, so the count
+  # sets how long a hunt takes, not a pull request; and a schedule runs no
+  # Build tests job to hand it binaries. The partition is the Test job's
+  # over four shards.
   flake-hunt:
     name: Flake hunt (shard ${{ matrix.shard }}/4)
     if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.runs || '5') != '0') }}
@@ -795,6 +1074,8 @@ jobs:
       RUST_LOG: warn
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       RUNS: ${{ inputs.runs || '5' }}
+      # The matrix above; see the note on the count.
+      TOTAL_SHARDS: 4
     steps:
       - uses: actions/checkout@v5
       # As in the Test job, for the same 50-odd linked binaries.

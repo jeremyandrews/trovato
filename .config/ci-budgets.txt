@@ -21,26 +21,23 @@
 # reason.
 target 150
 
-# One Test shard's own work, in seconds: the first integration pass
-# (building and linking its test binaries, then running them) plus the
-# second, as scripts/ci-test-shard.sh timed them. Not the job's wall clock,
-# which adds the runner, the cache restore and the unit step. `shard` is the
-# budget of every shard without its own `shard<N>` line. The warm shards 1
-# to 3 above measured 566 to 997 s. 1200 s leaves the setup and the unit
-# step (up to five minutes) ten minutes before the 30 minute cancel. Raise a
-# budget only with the job's `timeout-minutes` and the budget table in
-# docs/testing-ci.md, and say why here.
-shard 1200
-
-# Shard 4 runs no unit step, so its first pass also builds the kernel
-# library and the test fixture, which shards 1 to 3 build in their unit
-# step (the `@shard4` line of .config/ci-test-weights.txt): 318 to 520 s of
-# building against 176 to 341 s on the others. Warm, it measured 717 to
-# 1090 s above, and about 1145 s in B425's own run 46920724243 (1175 s with
-# that run's three 20 s throwaway tests). The B396 "before" runs 46713247133
-# and 46720291922 measured 1469 and 1392 s on it, and it finished last in
-# 27 minutes both times.
-shard4 1300
+# One Test shard's own work, in seconds: its first integration pass plus
+# its second, as scripts/ci-test-shard.sh timed them, normalized (below).
+# Not the job's wall clock, which adds the runner, the wait for Build tests,
+# and unpacking. `shard` is the budget of every shard without its own
+# `shard<N>` line; since B219 none has one. Since B219 the shards build
+# nothing (Build tests compiles every test binary once), so a pass is the
+# targets' run time and about 8 s of setting up, the same on every shard,
+# and shard 4 lost the building its `shard4` line (1300 s) was for. On four
+# shards B219's run 48740628642 measured 805, 873, 918 and 919 s; five and
+# six shards measured 674 to 781 s (48736319093) and 477 to 666 s
+# (48725841235, 48730882859). The budget keeps the headroom the old 1200 s
+# had over the warm shards it was set on (997 s, about a fifth): 919 s and a
+# fifth is 1103 s, rounded to 1100 s. Before B219 it was 1200 s and shard
+# 4's 1300 s, with the building in. Raise a budget only with the job's
+# `timeout-minutes` and the budget table in docs/testing-ci.md, and say why
+# here.
+shard 1100
 
 # Since B575a the shard budgets above compare normalized seconds: each
 # target's time divided by its calibration (index_min below), building and
@@ -50,6 +47,10 @@ shard4 1300
 # both passes, on any runner, building included. 1500 s and five minutes of
 # setup and unit step (above) are 30 minutes, the Test job's cancel. Since
 # B488 (2026-12-08 to 10) shards took at most 1165 s of wall time (shard 4).
+# Since B219 the Test job's cancel is 70 minutes: 40 for the wait for
+# Build tests, a step with its own cancel, and the same 30 after it, which
+# hold about three minutes of setup, download and unpacking and these
+# 1500 s. B219's four shards took 712 to 986 s of wall time (48740628642).
 # Like the budgets, a shard that restored no exact cache is reported here,
 # not failed.
 shard_wall 1500
