@@ -221,6 +221,12 @@ async fn dashboard(State(state): State<AppState>, session: Session) -> Response 
         }
     }
     context.insert("dashboard_cards", &cards);
+    // A hosted network's blogs, on its own host only (BG4j): the screens
+    // are in no group, since a single site has none.
+    if viewer.can(super::admin_network::PERMISSION) && super::admin_network::on_network_host(&state)
+    {
+        context.insert("network_admin", &true);
+    }
     // What needs the viewer now: each panel only for someone who may open
     // the page it is about.
     context.insert(
@@ -1768,6 +1774,8 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_performance::router())
         // Languages (B161)
         .merge(super::admin_language::router())
+        // The network's blogs, on a hosted network's own host (BG4j)
+        .merge(super::admin_network::router())
         // Search settings and the search report
         .merge(super::admin_search::router())
         .merge(super::admin_shell::router())

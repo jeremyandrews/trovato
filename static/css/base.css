@@ -844,7 +844,8 @@ a {
 
 .comment__date {
     font-size: 0.8125rem;
-    color: var(--gray-400);
+    /* gray-500: gray-400 on white is 2.6:1, under WCAG AA's 4.5:1. */
+    color: var(--gray-500);
 }
 
 .comment__body {
@@ -952,6 +953,11 @@ a {
     color: var(--gray-500);
     border: 1px solid var(--gray-200);
     box-shadow: var(--shadow-xs);
+}
+
+/* The primary color is 4.46:1 on white in the stock theme, under AA's 4.5:1. */
+.comments__login-prompt a {
+    color: var(--primary-dark);
 }
 
 /* ═══════════════════════════════════════════════════════════════

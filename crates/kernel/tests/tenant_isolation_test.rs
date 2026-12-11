@@ -270,19 +270,48 @@ async fn send(
     cookies: &str,
     method: Method,
     path: &str,
-    body: Option<serde_json::Value>,
+    body: Option<RowBody>,
 ) -> (StatusCode, String) {
     let mut builder = Request::builder()
         .method(method.clone())
         .uri(path)
         .header(header::HOST, host);
+    let mut token = String::new();
     if method != Method::GET {
-        builder = builder.header("X-CSRF-Token", csrf(app, host, cookies).await);
+        token = csrf(app, host, cookies).await;
+        builder = builder.header("X-CSRF-Token", &token);
     }
     let request = match body {
-        Some(body) => builder
+        Some(RowBody::Json(body)) => builder
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string())),
+        Some(RowBody::Form(fields)) => builder
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(
+                fields.replace("{token}", &urlencoding::encode(&token)),
+            )),
+        Some(RowBody::RenderedForm {
+            page,
+            form_id,
+            fields,
+        }) => {
+            let response = app
+                .request_with_cookies(
+                    Request::get(page.as_str())
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .unwrap(),
+                    cookies,
+                )
+                .await;
+            let html = text_of(response).await;
+            builder
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "{}&{fields}",
+                    common::form_fields(&html, &form_id)
+                )))
+        }
         None => builder.body(Body::empty()),
     }
     .unwrap();
@@ -494,14 +523,41 @@ enum Expect {
     /// No trace of B, any status: for the gathers in [`BROKEN_GATHERS`]
     /// only, which answer `500` in the default mode too.
     AbsentFromBroken,
+    /// No trace of B, and no server error, whatever else the route answers
+    /// (a page, a refusal, a form error): the rows of [`ROUTE_ROWS`], one
+    /// per route that takes nothing of B's or is a network page.
+    NoLeak,
+    /// As [`Expect::NoLeak`], but `503` is also the route's answer where
+    /// its plugin does not run: the kernel's OAuth endpoints, which answer
+    /// "OAuth not enabled" on a blog without `trovato_oauth2` (part 10) as
+    /// a single site without it does.
+    NoLeakOrNotRunHere,
 }
 
 struct Row {
     description: String,
     method: Method,
     path: String,
-    body: Option<serde_json::Value>,
+    body: Option<RowBody>,
     expect: Expect,
+}
+
+/// What a row sends.
+#[derive(Clone)]
+enum RowBody {
+    /// A JSON body, as the JSON APIs take.
+    Json(serde_json::Value),
+    /// A form body, as the kernel's forms post it; `{token}` is replaced
+    /// with the session's CSRF token, so the handler is reached.
+    Form(String),
+    /// The form `form_id` as the page `page` renders it on the same host
+    /// (its token and build id), with `fields` added: a kernel form's
+    /// handler checks both before anything else.
+    RenderedForm {
+        page: String,
+        form_id: String,
+        fields: String,
+    },
 }
 
 fn row(description: &str, method: Method, path: String, expect: Expect) -> Row {
@@ -522,7 +578,15 @@ fn row_with(
     expect: Expect,
 ) -> Row {
     Row {
-        body: Some(body),
+        body: Some(RowBody::Json(body)),
+        ..row(description, method, path, expect)
+    }
+}
+
+/// A row posting the form fields `form` (`{token}` the CSRF token).
+fn row_form(description: &str, method: Method, path: String, form: &str, expect: Expect) -> Row {
+    Row {
+        body: Some(RowBody::Form(form.to_string())),
         ..row(description, method, path, expect)
     }
 }
@@ -941,18 +1005,62 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             .routes
             .iter()
             .map(|route| route.path.clone())
-            .chain(query.display.canonical_url.clone())
-            .filter(|path| !path.contains('{'));
+            .chain(query.display.canonical_url.clone());
         for path in own_paths {
+            // A route taking an argument is asked with B's tag id in it:
+            // an argument B alone has, which may be refused but must not
+            // show B.
+            let (path, expect) = if path.contains('{') {
+                (with_arguments(&path, &tag.to_string()), Expect::NoLeak)
+            } else {
+                (path, absent)
+            };
             rows.push(row(
                 &format!("gather {id} at {path}"),
                 Method::GET,
                 path,
-                absent,
+                expect,
             ));
         }
     }
+    // Every feed the gathers serve, RSS and Atom.
+    let queries = app.state.gather().list_queries();
+    for feed in trovato_kernel::routes::feed::plan_feeds(&queries).feeds() {
+        let paths = std::iter::once(feed.path.clone())
+            .filter(|_| feed.served)
+            .chain(feed.atom.clone().filter(|_| feed.serves_atom));
+        for path in paths {
+            let (path, expect) = if path.contains('{') {
+                (with_arguments(&path, &tag.to_string()), Expect::NoLeak)
+            } else if BROKEN_GATHERS.contains(&feed.query_id.as_str()) {
+                (path, Expect::AbsentFromBroken)
+            } else {
+                (path, Expect::Absent)
+            };
+            rows.push(row(
+                &format!("gather {} feed {path}", feed.query_id),
+                Method::GET,
+                path,
+                expect,
+            ));
+        }
+    }
+    rows.extend(route_rows(b, true));
     rows
+}
+
+/// `pattern` with every `{segment}` replaced by `value`.
+fn with_arguments(pattern: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = pattern;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let close = rest[open..].find('}').map_or(rest.len(), |c| open + c + 1);
+        out.push_str(value);
+        rest = &rest[close..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Listings that show B's marker on B's own host; the matching rows on A
@@ -985,6 +1093,10 @@ fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<Stri
         Expect::NotFound => status == StatusCode::NOT_FOUND && !leaked,
         Expect::Refused => status.is_client_error() && !leaked,
         Expect::AbsentFromBroken => !leaked,
+        Expect::NoLeak => !status.is_server_error() && !leaked,
+        Expect::NoLeakOrNotRunHere => {
+            (!status.is_server_error() || status == StatusCode::SERVICE_UNAVAILABLE) && !leaked
+        }
         Expect::Absent => (status.is_success() || status == StatusCode::NOT_FOUND) && !leaked,
     };
     (!ok).then(|| {
@@ -1010,9 +1122,11 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
         let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, cookies_network) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, _tenant_a) = seed_blog(app, "bg4d-a", admin).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4d-a", admin).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4d-b", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        // A's own things, whose forms the form rows post to B's paths.
+        let own = seed_b(app, tenant_a, admin).await;
         let (_, cookies) = admin_on(app, &host_a).await;
 
         // Positive controls: the same listings on B's own host do show B's
@@ -1051,7 +1165,7 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
             ));
         }
 
-        for row in read_rows(app, &b) {
+        for row in read_rows(app, &b).into_iter().chain(b_form_rows(&b, &own)) {
             let (status, body) = send(
                 app,
                 &host_a,
@@ -1064,6 +1178,28 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
             if let Some(failure) = judge(&row, status, &body, &b.marker) {
                 failures.push(failure);
             }
+        }
+
+        // The positive control: the form the rows posted, sent to A's own
+        // comment, is taken, so B's 404s are the blog filter and not a
+        // form the handler refused.
+        let (status, _) = send(
+            app,
+            &host_a,
+            &cookies,
+            Method::POST,
+            &format!("/admin/content/comments/{}/approve", own.comment),
+            Some(RowBody::RenderedForm {
+                page: "/admin/content/comments".to_string(),
+                form_id: "comment_actions_form".to_string(),
+                fields: String::new(),
+            }),
+        )
+        .await;
+        if !status.is_redirection() {
+            failures.push(format!(
+                "positive control: approving A's own comment with its form got {status}"
+            ));
         }
 
         // The refused writes left B as it was.
@@ -1339,6 +1475,30 @@ async fn b_is_intact(app: &TestApp, b: &BlogB) -> Vec<String> {
         .fetch_optional(&app.db)
         .await
         .expect("B's comment");
+    // Both were seeded published; an approve, spam or unpublish action from
+    // A must not move them.
+    let comment_status: Option<i16> =
+        sqlx::query_scalar("SELECT status::smallint FROM comment WHERE id = $1")
+            .bind(b.comment)
+            .fetch_optional(&app.db)
+            .await
+            .expect("B's comment status");
+    if comment_status.is_some_and(|status| status != 1) {
+        failures.push(format!(
+            "B's comment status changed from A: {comment_status:?}, not 1"
+        ));
+    }
+    let item_status: Option<i16> =
+        sqlx::query_scalar("SELECT status::smallint FROM item WHERE id = $1")
+            .bind(b.item)
+            .fetch_optional(&app.db)
+            .await
+            .expect("B's item status");
+    if item_status.is_some_and(|status| status != 1) {
+        failures.push(format!(
+            "B's item status changed from A: {item_status:?}, not 1"
+        ));
+    }
     if !body.as_deref().is_some_and(|t| t.starts_with(&b.marker)) {
         failures.push(format!(
             "B's comment was edited or deleted from A: {body:?}"
@@ -1423,7 +1583,9 @@ fn every_write_on_blog_a_stores_blog_a() {
             &cookies,
             Method::POST,
             &format!("/item/add/{ITEM_TYPE}"),
-            Some(json!({ "title": format!("{marker} item"), "fields": {}, "status": 1 })),
+            Some(RowBody::Json(
+                json!({ "title": format!("{marker} item"), "fields": {}, "status": 1 }),
+            )),
         )
         .await;
         assert!(
@@ -1463,7 +1625,9 @@ fn every_write_on_blog_a_stores_blog_a() {
             &cookies,
             Method::POST,
             &format!("/item/{item}/edit"),
-            Some(json!({ "title": format!("{marker} item edited"), "fields": {} })),
+            Some(RowBody::Json(
+                json!({ "title": format!("{marker} item edited"), "fields": {} }),
+            )),
         )
         .await;
         assert!(
@@ -1493,7 +1657,9 @@ fn every_write_on_blog_a_stores_blog_a() {
             &cookies,
             Method::POST,
             &format!("/api/v1/item/{item}/comments"),
-            Some(json!({ "body": format!("{marker} comment") })),
+            Some(RowBody::Json(
+                json!({ "body": format!("{marker} comment") }),
+            )),
         )
         .await;
         assert!(status.is_success(), "comment post on A: {status} {body}");
@@ -1528,7 +1694,9 @@ fn every_write_on_blog_a_stores_blog_a() {
             &cookies,
             Method::POST,
             "/api/v1/category",
-            Some(json!({ "id": category, "label": format!("{marker} category"), "hierarchy": 1 })),
+            Some(RowBody::Json(
+                json!({ "id": category, "label": format!("{marker} category"), "hierarchy": 1 }),
+            )),
         )
         .await;
         assert!(status.is_success(), "category create on A: {status} {body}");
@@ -1550,11 +1718,11 @@ fn every_write_on_blog_a_stores_blog_a() {
                 &cookies,
                 Method::POST,
                 "/api/v1/tag",
-                Some(json!({
+                Some(RowBody::Json(json!({
                     "category_id": category,
                     "label": format!("{marker} {label}"),
                     "parent_ids": parent_ids,
-                })),
+                }))),
             )
             .await;
             assert!(status.is_success(), "tag create on A: {status} {body}");
@@ -4286,26 +4454,30 @@ fn a_blog_host_sees_and_acts_on_its_own_dead_jobs_only() {
     });
 }
 
+/// Count statements with the query listener, as in production. The
+/// binary's one global subscriber: a scoped one can miss the first
+/// statement of a callsite whose interest was cached before it existed.
+fn count_statements() {
+    use tracing_subscriber::layer::SubscriberExt;
+    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
+    SUBSCRIBER.call_once(|| {
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry()
+                .with(trovato_kernel::telemetry::query_listener::query_listener()),
+        )
+        .expect("the only subscriber in this binary");
+    });
+}
+
 /// A blog reading a setting it has not set itself (a plugin variable the
 /// network set, say) costs the one statement a single site's read costs.
 #[test]
 fn a_blog_reads_an_inherited_setting_in_one_statement() {
     use std::sync::Arc;
-    use tracing_subscriber::layer::SubscriberExt;
     use trovato_kernel::models::SiteConfig;
     use trovato_kernel::telemetry::RequestProfile;
     use trovato_kernel::telemetry::profile;
-    use trovato_kernel::telemetry::query_listener::query_listener;
-    // Statements are counted by the query listener, as in production. The
-    // binary's one global subscriber: a scoped one can miss the first
-    // statement of a callsite whose interest was cached before it existed.
-    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
-    SUBSCRIBER.call_once(|| {
-        tracing::subscriber::set_global_default(
-            tracing_subscriber::registry().with(query_listener()),
-        )
-        .expect("the only subscriber in this binary");
-    });
+    count_statements();
     run_test(async {
         let app = host_app();
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -9481,5 +9653,1843 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
         .await
         .expect("count A's rows");
         assert_eq!(rows, 0, "the stale switch stored a row");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Route coverage (hosted tenancy part 11, BG4j): every route the kernel and
+// the loaded plugins register has a row in this file, or is on the network
+// wide list below with the reason it needs none.
+
+/// Routes that serve the network and never a blog's data, so a blog host
+/// has nothing of another blog to leak through them. Each says why.
+const NETWORK_WIDE_ROUTES: &[(&str, &str)] = &[
+    // Liveness and readiness probes: exempt from host resolution, they read
+    // no content.
+    ("/health", "a probe, exempt from host resolution"),
+    ("/health/live", "a probe, exempt from host resolution"),
+    ("/health/ready", "a probe, exempt from host resolution"),
+    // The reverse proxy's certificate check, answered from the domain map
+    // and reachable from loopback or with the shared secret only.
+    (
+        "/_tenant/domain-allowed",
+        "the domain check endpoint, exempt from host resolution",
+    ),
+    // The installer answers only before the network is installed, and then
+    // for the network as a whole.
+    ("/install", "the network's installer"),
+    ("/install/welcome", "the network's installer"),
+    ("/install/admin", "the network's installer"),
+    ("/install/site", "the network's installer"),
+    ("/install/complete", "the network's installer"),
+    // The network's operational endpoints: process metrics, the cron
+    // trigger (secret keyed) and the mail provider's webhook (signature
+    // keyed), whose answer carries nothing of any blog's mail.
+    ("/metrics", "process metrics of the network's server"),
+    (
+        "/cron/{key}",
+        "the network's cron trigger, keyed by its secret",
+    ),
+    ("/cron/status", "the network's cron status"),
+    (
+        "/mail/webhook/mailgun",
+        "the network's mail provider webhook",
+    ),
+];
+
+/// `.route(` arguments the source scan cannot read as a path, each with
+/// where the routes it registers are listed instead. A new one fails the
+/// coverage test until it is added here, so no route registered from a
+/// variable slips past the scan.
+const DYNAMIC_ROUTE_ARGS: &[(&str, &str, &str)] = &[
+    // Plugin `api` menu entries: listed from the menu registry.
+    ("routes/plugin_api.rs", "&entry.path", "plugin api entries"),
+    // Gather feeds and gather route aliases: one row per gather in
+    // `read_rows`.
+    ("routes/feed.rs", "route_path", "gather rows"),
+    ("routes/gather_routes.rs", "&route.path", "gather rows"),
+    // Owned vocabulary routes: listed from the plugins that declare owners.
+    (
+        "routes/owned_vocabulary.rs",
+        "&base",
+        "owned vocabulary owners",
+    ),
+    // `ApiRoutes::route` and its builders: listed from `kernel_api()`.
+    ("routes/api.rs", "Method::GET", "kernel_api()"),
+    ("routes/api.rs", "Method::POST", "kernel_api()"),
+    ("routes/api.rs", "Method::PUT", "kernel_api()"),
+    ("routes/api.rs", "Method::DELETE", "kernel_api()"),
+    ("routes/api.rs", "path", "kernel_api()"),
+    (
+        "routes/assistant.rs",
+        "axum::http::Method::POST",
+        "kernel_api()",
+    ),
+    (
+        "routes/api_chat.rs",
+        "axum::http::Method::POST",
+        "kernel_api()",
+    ),
+    ("routes/api_search.rs", "Method::POST", "kernel_api()"),
+    ("routes/file.rs", "axum::http::Method::POST", "kernel_api()"),
+    // The account routes: listed from `account_routes()`.
+    ("routes/account.rs", "route.path", "account_routes()"),
+    // The admin shell's own constants and group landing pages: listed from
+    // `admin_nav`.
+    (
+        "routes/admin_shell.rs",
+        "admin_nav::PREFERENCES",
+        "admin_nav",
+    ),
+    ("routes/admin_shell.rs", "admin_nav::SEARCH", "admin_nav"),
+    (
+        "routes/admin_shell.rs",
+        "&g.group.landing_href()",
+        "admin_nav",
+    ),
+    // Not a router: the mail slot's own `route` method.
+    ("services/mail_slot.rs", "mail", "not a route"),
+    (
+        "routes/owned_vocabulary.rs",
+        "&format!(\"{base}/{{vocabulary}}\")",
+        "owned vocabulary owners",
+    ),
+    (
+        "routes/owned_vocabulary.rs",
+        "&format!(\"{base}/{{vocabulary}}/add\")",
+        "owned vocabulary owners",
+    ),
+    (
+        "routes/owned_vocabulary.rs",
+        "&format!(\"{base}/{{vocabulary}}/terms/{{term}}/edit\")",
+        "owned vocabulary owners",
+    ),
+    (
+        "routes/owned_vocabulary.rs",
+        "&format!(\"{base}/{{vocabulary}}/terms/{{term}}/delete\")",
+        "owned vocabulary owners",
+    ),
+];
+
+/// A route: its method and its path pattern.
+type Route = (String, String);
+
+/// The methods a method router chains at its top level, `get(a).post(b)`
+/// or `axum::routing::get(a)`: the calls outside every parenthesis. Every
+/// method axum's routing functions name is read (`options`, `head`, ...);
+/// `any(..)` and `on(..)` answer every method and are read as `ANY`, which a
+/// row of any method meets.
+fn chained_methods(text: &str) -> Vec<String> {
+    let mut methods = Vec::new();
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    let name: String = text[..i]
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    if [
+                        "get", "post", "put", "patch", "delete", "options", "head", "trace",
+                        "connect",
+                    ]
+                    .contains(&name.as_str())
+                    {
+                        methods.push(name.to_uppercase());
+                    } else if name == "any" || name == "on" {
+                        methods.push("ANY".to_string());
+                    }
+                }
+                depth += 1;
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    methods
+}
+
+/// The path arguments of every `.route_service(` call in `code`.
+fn route_service_args(code: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut rest = code;
+    while let Some(at) = rest.find(".route_service(") {
+        rest = &rest[at + ".route_service(".len()..];
+        args.push(rest[..argument_end(rest)].trim().to_string());
+    }
+    args
+}
+
+/// The scan reads every method a method router can register, so a method
+/// added to a covered path needs its own row, and reports every mounted
+/// service, so none is registered unseen.
+#[test]
+fn the_route_scan_reads_every_method_and_mounted_service() {
+    assert_eq!(chained_methods("get(a).post(b)"), vec!["GET", "POST"]);
+    assert_eq!(
+        chained_methods("axum::routing::get(page).options(preflight)"),
+        vec!["GET", "OPTIONS"]
+    );
+    assert_eq!(
+        chained_methods("get(a).head(b).trace(c).put(d).patch(e).delete(f)"),
+        vec!["GET", "HEAD", "TRACE", "PUT", "PATCH", "DELETE"]
+    );
+    assert_eq!(chained_methods("any(handler)"), vec!["ANY"]);
+    assert_eq!(
+        chained_methods("on(MethodFilter::GET, handler).route_layer(layer)"),
+        vec!["ANY"]
+    );
+    // Calls inside a handler's arguments are not the router's.
+    assert_eq!(
+        chained_methods("post(move |s| delete(s.clone(), get(x)))"),
+        vec!["POST"]
+    );
+    assert_eq!(
+        route_service_args(
+            "Router::new().route_service(\"/files/{*path}\", ServeDir::new(dir))\n\
+             .route(\"/x\", get(x)).route_service(PATH, svc)"
+        ),
+        vec!["\"/files/{*path}\"", "PATH"]
+    );
+}
+
+/// Where the argument starting `text` ends: the first `,` or `)` outside
+/// every parenthesis.
+fn argument_end(text: &str) -> usize {
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return i,
+            ')' => depth -= 1,
+            ',' if depth == 0 => return i,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// The routes every `.route(` call in the kernel's source registers, read
+/// as `routes::admin_design_tests` reads them: the path a string literal, a
+/// module constant, or a `format!` of constants, the methods those its
+/// method router chains. The account tables' `AccountRoute` entries are
+/// read the same way. Test modules and comments are skipped. Returns the
+/// routes and the `.route(` arguments it could not read, each with its file
+/// relative to `src/` and the methods it chains.
+fn scanned_kernel_routes() -> (
+    std::collections::BTreeSet<Route>,
+    Vec<(String, String, Vec<String>)>,
+) {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut routes = std::collections::BTreeSet::new();
+    let mut unread = Vec::new();
+    let mut dirs = vec![src.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read a source dir") {
+            let path = entry.expect("a source entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&src)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&path).expect("read a source file");
+            // The file's test module, conventionally last, registers test
+            // routers only.
+            let text = match text.find("#[cfg(test)]\nmod ").or_else(|| {
+                text.find("#[cfg(test)]\n#[allow(clippy::unwrap_used, clippy::expect_used)]\nmod ")
+            }) {
+                Some(at) => &text[..at],
+                None => text.as_str(),
+            };
+            let code: String = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut consts = std::collections::HashMap::new();
+            for line in code.lines() {
+                let line = line.trim();
+                let line = line.strip_prefix("pub ").unwrap_or(line);
+                let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
+                if let Some(rest) = line.strip_prefix("const ")
+                    && let Some((name, value)) = rest.split_once(": &str = \"")
+                    && let Some(value) = value.strip_suffix("\";")
+                {
+                    consts.insert(name.to_string(), value.to_string());
+                }
+            }
+            let mut rest = code.as_str();
+            while let Some(at) = rest.find(".route(") {
+                rest = &rest[at + ".route(".len()..];
+                let end = argument_end(rest);
+                let arg = rest[..end].trim();
+                let methods = if rest[end..].starts_with(',') {
+                    let handler = &rest[end + 1..];
+                    chained_methods(&handler[..argument_end(handler)])
+                } else {
+                    Vec::new()
+                };
+                let read =
+                    if let Some(lit) = arg.strip_prefix('"').and_then(|a| a.strip_suffix('"')) {
+                        Some(lit.to_string())
+                    } else if let Some(value) = consts.get(arg) {
+                        Some(value.clone())
+                    } else if let Some(fmt) = arg
+                        .strip_prefix("&format!(\"")
+                        .and_then(|a| a.strip_suffix("\")"))
+                    {
+                        let mut s = fmt.to_string();
+                        for (name, value) in &consts {
+                            s = s.replace(&format!("{{{name}}}"), value);
+                        }
+                        let s = s.replace("{{", "\u{1}").replace("}}", "\u{2}");
+                        (!s.contains('{')).then(|| s.replace('\u{1}', "{").replace('\u{2}', "}"))
+                    } else {
+                        None
+                    };
+                match read {
+                    Some(path) if !methods.is_empty() => {
+                        for method in methods {
+                            routes.insert((method, path.clone()));
+                        }
+                    }
+                    _ => unread.push((relative.clone(), arg.to_string(), methods)),
+                }
+            }
+            // A service mounted at a path answers every method with code the
+            // scan cannot read: each must be listed in DYNAMIC_ROUTE_ARGS.
+            for arg in route_service_args(&code) {
+                unread.push((relative.clone(), format!("route_service {arg}"), Vec::new()));
+            }
+            // The account tables: `AccountRoute { path: "..", .., methods: || get(a) }`.
+            let mut rest = code.as_str();
+            while let Some(at) = rest.find("AccountRoute {") {
+                let declares = !rest[..at].trim_end().ends_with("struct")
+                    && !rest[..at].trim_end().ends_with("impl");
+                rest = &rest[at + "AccountRoute {".len()..];
+                let entry = &rest[..rest.find("AccountRoute {").unwrap_or(rest.len())];
+                if !declares {
+                    continue;
+                }
+                let Some(path) = entry
+                    .split_once("path: \"")
+                    .and_then(|(_, after)| after.split_once('"'))
+                    .map(|(path, _)| path.to_string())
+                else {
+                    continue;
+                };
+                let methods = entry
+                    .split_once("methods:")
+                    .map(|(_, after)| {
+                        let after = after.trim_start().trim_start_matches("||");
+                        chained_methods(&after[..argument_end(after)])
+                    })
+                    .unwrap_or_default();
+                if methods.is_empty() {
+                    unread.push((relative.clone(), format!("AccountRoute {path}"), Vec::new()));
+                }
+                for method in methods {
+                    routes.insert((method, path.clone()));
+                }
+            }
+        }
+    }
+    (routes, unread)
+}
+
+/// In-tree plugins that implement `tap_menu` but that ci-build-plugins.sh
+/// does not build, so no test can load them, each with why it registers no
+/// route.
+const UNBUILT_PLUGINS: &[(&str, &str)] = &[(
+    "goose",
+    "its menu declares two pages (`/test-runs`, `/sites`), no `api` route",
+)];
+
+/// The routes of every plugin in the tree, enabled here or not: each
+/// non-test plugin that implements `tap_menu` or declares an owned
+/// vocabulary is loaded on its own runtime and asked for its menu, so a
+/// plugin no test enables still has its routes listed.
+async fn every_plugin_route_source() -> (
+    Vec<trovato_kernel::menu::MenuDefinition>,
+    Vec<trovato_kernel::content::owned_vocabulary::RegisteredOwner>,
+) {
+    let plugins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    // The plugins the tests can load: the ones ci-build-plugins.sh builds.
+    let script = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci-build-plugins.sh"),
+    )
+    .expect("scripts/ci-build-plugins.sh");
+    let built: Vec<&str> = script
+        .split_once("PLUGINS=(")
+        .and_then(|(_, list)| list.split_once(')'))
+        .map(|(list, _)| list.split_whitespace().collect())
+        .expect("the PLUGINS list of ci-build-plugins.sh");
+    let mut runtime =
+        trovato_kernel::plugin::PluginRuntime::new(&trovato_kernel::plugin::PluginConfig {
+            max_instances: 64,
+            ..trovato_kernel::plugin::PluginConfig::default()
+        })
+        .expect("a plugin runtime");
+    let mut dirs: Vec<_> = std::fs::read_dir(&plugins)
+        .expect("the plugins directory")
+        .map(|entry| entry.expect("a plugin entry").path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if name.starts_with("test_") {
+            continue;
+        }
+        let Ok(info) = std::fs::read_to_string(dir.join(format!("{name}.info.toml"))) else {
+            continue;
+        };
+        if !info.contains("tap_menu") && !info.contains("[[vocabulary_owners]]") {
+            continue;
+        }
+        if !built.iter().any(|b| *b == name) {
+            assert!(
+                UNBUILT_PLUGINS.iter().any(|(n, _)| *n == name),
+                "{name} may register routes but ci-build-plugins.sh does not build it: \
+                 build it there, or list it in UNBUILT_PLUGINS with why it serves none"
+            );
+            // It cannot be loaded, so its source is read instead: a menu
+            // entry is a route only when built with a route constructor
+            // (`MenuRoute::route`, or the older `api` ones) or given a
+            // handler type by hand, a plugin page is a `tap_page` export,
+            // and an owned vocabulary is declared in its manifest.
+            assert!(
+                !info.contains("[[vocabulary_owners]]"),
+                "{name} is not built but declares an owned vocabulary, whose routes no row covers"
+            );
+            let mut sources = vec![dir.join("src")];
+            while let Some(path) = sources.pop() {
+                if path.is_dir() {
+                    sources.extend(
+                        std::fs::read_dir(&path)
+                            .expect("a plugin source dir")
+                            .map(|entry| entry.expect("a plugin source entry").path()),
+                    );
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let code = std::fs::read_to_string(&path).expect("a plugin source file");
+                    assert!(
+                        !code.contains("::api(")
+                            && !code.contains("::route(")
+                            && !code.contains("handler_type")
+                            && !code.contains("tap_page"),
+                        "{}: {name} is not built but declares an api route, which no row \
+                         covers: build it in ci-build-plugins.sh",
+                        path.display()
+                    );
+                }
+            }
+            continue;
+        }
+        runtime.load_plugin(&dir).unwrap_or_else(|e| {
+            panic!("{name}: {e:#} (build the plugins first: ./scripts/ci-build-plugins.sh)")
+        });
+    }
+    let runtime = std::sync::Arc::new(runtime);
+    let registry = std::sync::Arc::new(trovato_kernel::tap::TapRegistry::from_plugins(&runtime));
+    let dispatcher = trovato_kernel::tap::TapDispatcher::new(runtime.clone(), registry);
+    let results = dispatcher
+        .dispatch(
+            "tap_menu",
+            "{}",
+            trovato_kernel::tap::RequestState::without_services(
+                trovato_kernel::tap::UserContext::anonymous(),
+            ),
+        )
+        .await;
+    let menus = trovato_kernel::menu::MenuRegistry::from_tap_results(
+        results
+            .into_iter()
+            .map(|r| (r.plugin_name, r.output))
+            .collect(),
+    );
+    (
+        menus.all().cloned().collect(),
+        trovato_kernel::content::owned_vocabulary::owners_of(&runtime),
+    )
+}
+
+/// Every route the host app registers: the kernel's scanned routes, its
+/// API routes, its admin shell pages, the routes of every plugin in the
+/// tree (their `api` entries and owned vocabularies), and every gather's
+/// own routes and feeds. Each is its method and path pattern.
+async fn registered_routes(app: &TestApp) -> (std::collections::BTreeSet<Route>, Vec<String>) {
+    let (mut routes, unread) = scanned_kernel_routes();
+    let mut problems = Vec::new();
+    let (plugin_menus, plugin_owners) = every_plugin_route_source().await;
+    let mut menus: Vec<_> = app.state.menu_registry().all().cloned().collect();
+    menus.extend(plugin_menus);
+    let mut owners =
+        trovato_kernel::content::owned_vocabulary::owners_of(app.state.plugin_runtime());
+    owners.extend(plugin_owners);
+    for (file, arg, methods) in unread {
+        if !DYNAMIC_ROUTE_ARGS
+            .iter()
+            .any(|(f, a, _)| *f == file && *a == arg)
+        {
+            problems.push(format!(
+                "{file}: `.route({arg}, ..)` registers a route the scan cannot read; \
+                 list where its routes come from in DYNAMIC_ROUTE_ARGS"
+            ));
+            continue;
+        }
+        // The arguments whose paths are known here, with the methods the
+        // scan read from their method routers.
+        let mut paths = Vec::new();
+        match arg.as_str() {
+            "admin_nav::PREFERENCES" => {
+                paths.push(trovato_kernel::routes::admin_nav::PREFERENCES.to_string());
+            }
+            "admin_nav::SEARCH" => {
+                paths.push(trovato_kernel::routes::admin_nav::SEARCH.to_string());
+            }
+            "&g.group.landing_href()" => {
+                for group in trovato_kernel::routes::admin_nav::GROUPS {
+                    paths.push(group.group.landing_href());
+                }
+            }
+            _ if file == "routes/owned_vocabulary.rs" => {
+                let suffix = arg
+                    .strip_prefix("&format!(\"{base}")
+                    .and_then(|a| a.strip_suffix("\")"))
+                    .unwrap_or("")
+                    .replace("{{", "{")
+                    .replace("}}", "}");
+                for owner in &owners {
+                    paths.push(format!("{}{suffix}", owner.decl.path));
+                }
+            }
+            _ => {}
+        }
+        for path in paths {
+            for method in &methods {
+                routes.insert((method.clone(), path.clone()));
+            }
+        }
+    }
+    let scanned: std::collections::BTreeSet<&str> =
+        routes.iter().map(|(_, path)| path.as_str()).collect();
+    for route in trovato_kernel::routes::account::account_routes() {
+        if !scanned.contains(route.path) {
+            problems.push(format!(
+                "{}: an account route the scan of the account tables missed",
+                route.path
+            ));
+        }
+    }
+    for doc in trovato_kernel::routes::api_v1::kernel_api().docs() {
+        routes.insert((doc.method.to_uppercase(), doc.path));
+    }
+    let (served, _) = trovato_kernel::routes::plugin_api::served_api_entries(&menus);
+    for entry in served {
+        routes.insert((entry.method.to_uppercase(), entry.path));
+    }
+    // Every gather's own routes and feeds (`gather_routes`, `feed`).
+    let queries = app.state.gather().list_queries();
+    for query in &queries {
+        for route in &query.display.routes {
+            if route.path.starts_with('/') {
+                routes.insert(("GET".to_string(), route.path.clone()));
+            }
+        }
+    }
+    for feed in trovato_kernel::routes::feed::plan_feeds(&queries).feeds() {
+        if feed.served {
+            routes.insert(("GET".to_string(), feed.path.clone()));
+        }
+        if feed.serves_atom
+            && let Some(atom) = &feed.atom
+        {
+            routes.insert(("GET".to_string(), atom.clone()));
+        }
+    }
+    (routes, problems)
+}
+
+/// How many static segments `pattern` has, when `path` matches it.
+fn match_route(pattern: &str, path: &str) -> Option<usize> {
+    let path = path.split('?').next().unwrap_or(path);
+    let pattern_segments: Vec<&str> = pattern.split('/').collect();
+    let path_segments: Vec<&str> = path.split('/').collect();
+    let mut statics = 0;
+    for (i, segment) in pattern_segments.iter().enumerate() {
+        if segment.starts_with("{*") {
+            return (path_segments.len() > i && !path_segments[i].is_empty()).then_some(statics);
+        }
+        let part = path_segments.get(i)?;
+        if let (Some(open), Some(close)) = (segment.find('{'), segment.rfind('}')) {
+            let (prefix, suffix) = (&segment[..open], &segment[close + 1..]);
+            if !(part.len() > prefix.len() + suffix.len()
+                && part.starts_with(prefix)
+                && part.ends_with(suffix))
+            {
+                return None;
+            }
+            if !prefix.is_empty() || !suffix.is_empty() {
+                statics += 1;
+            }
+        } else if segment == part {
+            statics += 1;
+        } else {
+            return None;
+        }
+    }
+    (pattern_segments.len() == path_segments.len()).then_some(statics)
+}
+
+/// One row per route that no row above covers (hosted tenancy part 11):
+/// its method, and its path with B's ids where it takes them (`{item}`,
+/// `{rev}`, `{comment}`, `{tag}`, `{category}`), the fixture type
+/// (`{type}`), or an id nothing has (`{none}`). A `GET` row is asked by the
+/// network administrator on A, any other by A's own owner, with an empty
+/// JSON body: either way B must not show, and nothing may answer `5xx`.
+const ROUTE_ROWS: &[(&str, &str)] = &[
+    // The network administrator's blog screens: on a blog's host they are
+    // the site's not found page, for everyone (`network_blogs_admin_test`).
+    ("GET", "/admin/network/blogs"),
+    ("GET", "/admin/network/blogs/{blog}"),
+    ("GET", "/admin/network/plugins"),
+    ("POST", "/admin/network/blogs/{blog}/domains"),
+    ("POST", "/admin/network/blogs/{blog}/domains/primary"),
+    ("POST", "/admin/network/blogs/{blog}/domains/remove"),
+    ("POST", "/admin/network/blogs/{blog}/members"),
+    ("POST", "/admin/network/blogs/{blog}/members/remove"),
+    ("POST", "/admin/network/blogs/{blog}/status"),
+    ("POST", "/admin/network/blogs/{blog}/plugins/assign"),
+    ("POST", "/admin/network/blogs/{blog}/plugins/unassign"),
+    ("GET", "/_theme/bg4j-missing"),
+    ("GET", "/admin"),
+    ("GET", "/admin/appearance"),
+    ("GET", "/admin/appearance/overview"),
+    ("GET", "/admin/appearance/stock/screenshot"),
+    ("GET", "/admin/config"),
+    ("GET", "/admin/config/formats"),
+    ("GET", "/admin/config/formats/add"),
+    ("GET", "/admin/config/formats/plain_text/delete"),
+    ("GET", "/admin/config/formats/plain_text/edit"),
+    ("GET", "/admin/config/languages"),
+    ("GET", "/admin/config/languages/add"),
+    ("GET", "/admin/config/languages/it/delete"),
+    ("GET", "/admin/config/languages/it/edit"),
+    ("GET", "/admin/config/media"),
+    ("GET", "/admin/config/overview"),
+    ("GET", "/admin/config/pathauto"),
+    ("POST", "/admin/config/pathauto/regenerate"),
+    ("GET", "/admin/config/people/security"),
+    ("GET", "/admin/config/performance"),
+    ("GET", "/admin/config/redirects"),
+    ("GET", "/admin/config/redirects/add"),
+    ("GET", "/admin/config/redirects/{none}/delete"),
+    ("GET", "/admin/config/redirects/{none}/edit"),
+    ("GET", "/admin/config/search"),
+    ("POST", "/admin/config/search/embedding"),
+    ("GET", "/admin/config/site"),
+    ("POST", "/admin/config/site/maintenance"),
+    ("POST", "/admin/config/site/test-email"),
+    ("GET", "/admin/confirm"),
+    ("GET", "/admin/content/add"),
+    ("GET", "/admin/content/add/{type}"),
+    ("POST", "/admin/content/bulk"),
+    ("GET", "/admin/content/comments/settings"),
+    ("POST", "/admin/content/comments/{comment}/approve"),
+    ("GET", "/admin/content/comments/{comment}/delete"),
+    ("POST", "/admin/content/comments/{comment}/spam"),
+    ("POST", "/admin/content/comments/{comment}/unpublish"),
+    ("GET", "/admin/content/files"),
+    ("GET", "/admin/content/files/{none}"),
+    ("POST", "/admin/content/files/{none}/alt-text"),
+    ("GET", "/admin/content/files/{none}/delete"),
+    ("GET", "/admin/content/overview"),
+    ("GET", "/admin/content/{item}/translate"),
+    ("GET", "/admin/content/{item}/translate/it"),
+    ("POST", "/admin/content/{item}/translate/it/delete"),
+    ("POST", "/admin/embed/backfill"),
+    ("GET", "/admin/embed/status"),
+    ("GET", "/admin/extend"),
+    ("GET", "/admin/extend/overview"),
+    ("GET", "/admin/gather"),
+    ("GET", "/admin/gather/create"),
+    ("POST", "/admin/gather/{none}/clone"),
+    ("GET", "/admin/gather/{none}/delete"),
+    ("GET", "/admin/gather/{none}/edit"),
+    ("POST", "/admin/gather/{none}/save"),
+    ("GET", "/admin/mail"),
+    ("GET", "/admin/media"),
+    ("GET", "/admin/people"),
+    ("GET", "/admin/people/add"),
+    ("GET", "/admin/people/overview"),
+    ("GET", "/admin/people/permissions"),
+    ("GET", "/admin/people/roles"),
+    ("GET", "/admin/people/roles/add"),
+    ("GET", "/admin/people/roles/{none}/delete"),
+    ("GET", "/admin/people/roles/{none}/edit"),
+    ("GET", "/admin/people/rules"),
+    ("GET", "/admin/people/rules/add"),
+    ("POST", "/admin/people/rules/check"),
+    ("GET", "/admin/people/rules/{none}/delete"),
+    ("GET", "/admin/people/rules/{none}/edit"),
+    ("GET", "/admin/people/who-can"),
+    ("GET", "/admin/people/{none}/cancel"),
+    ("GET", "/admin/people/{none}/delete"),
+    ("GET", "/admin/people/{none}/edit"),
+    ("GET", "/admin/plugins"),
+    ("POST", "/admin/plugins/toggle"),
+    ("GET", "/admin/preferences"),
+    ("POST", "/admin/preferences/nav"),
+    ("GET", "/admin/proposals"),
+    ("GET", "/admin/proposals/{none}"),
+    ("POST", "/admin/proposals/{none}/apply"),
+    ("POST", "/admin/proposals/{none}/reject"),
+    ("GET", "/admin/recovery"),
+    ("GET", "/admin/reports"),
+    ("GET", "/admin/reports/accessibility"),
+    ("GET", "/admin/reports/cron"),
+    ("POST", "/admin/reports/cron/queue-runner"),
+    ("POST", "/admin/reports/cron/scheduler"),
+    ("GET", "/admin/reports/log"),
+    ("GET", "/admin/reports/mail"),
+    ("GET", "/admin/reports/mail/suppressions"),
+    ("POST", "/admin/reports/mail/suppressions/remove"),
+    ("GET", "/admin/reports/mail/{none}"),
+    ("POST", "/admin/reports/mail/{none}/cancel"),
+    ("POST", "/admin/reports/mail/{none}/retry"),
+    ("GET", "/admin/reports/overview"),
+    ("GET", "/admin/reports/search"),
+    ("GET", "/admin/reports/status"),
+    ("GET", "/admin/reports/timers"),
+    ("GET", "/admin/reports/timers/settings"),
+    ("GET", "/admin/reports/timers/{none}/edit"),
+    ("GET", "/admin/reports/timers/{none}/pause"),
+    ("GET", "/admin/reports/tools"),
+    ("GET", "/admin/search"),
+    ("GET", "/admin/search/suggest"),
+    ("GET", "/admin/stage/current"),
+    ("POST", "/admin/stage/switch"),
+    ("GET", "/admin/structure"),
+    ("GET", "/admin/structure/aliases"),
+    ("GET", "/admin/structure/aliases/add"),
+    ("GET", "/admin/structure/aliases/{none}/delete"),
+    ("GET", "/admin/structure/aliases/{none}/edit"),
+    ("GET", "/admin/structure/categories/add"),
+    ("GET", "/admin/structure/categories/{category}/tags/add"),
+    ("GET", "/admin/structure/menus"),
+    ("GET", "/admin/structure/menus/main"),
+    ("GET", "/admin/structure/menus/main/add"),
+    ("GET", "/admin/structure/menus/main/{none}/delete"),
+    ("GET", "/admin/structure/menus/main/{none}/edit"),
+    ("GET", "/admin/structure/overview"),
+    ("GET", "/admin/structure/records"),
+    ("GET", "/admin/structure/records/{type}"),
+    ("GET", "/admin/structure/records/{type}/{none}"),
+    ("GET", "/admin/structure/stages"),
+    ("GET", "/admin/structure/stages/add"),
+    ("GET", "/admin/structure/stages/{none}/delete"),
+    ("GET", "/admin/structure/stages/{none}/edit"),
+    ("GET", "/admin/structure/tiles"),
+    ("GET", "/admin/structure/tiles/add"),
+    ("GET", "/admin/structure/tiles/{none}/delete"),
+    ("GET", "/admin/structure/tiles/{none}/edit"),
+    ("GET", "/admin/structure/types"),
+    ("GET", "/admin/structure/types/add"),
+    ("GET", "/admin/structure/types/{type}/edit"),
+    ("GET", "/admin/structure/types/{type}/fields"),
+    ("POST", "/admin/structure/types/{type}/fields/add"),
+    ("GET", "/admin/structure/types/{type}/fields/body/delete"),
+    ("GET", "/admin/structure/types/{type}/fields/body/edit"),
+    ("GET", "/admin/structure/types/{type}/search"),
+    ("POST", "/admin/structure/types/{type}/search/add"),
+    ("POST", "/admin/structure/types/{type}/search/reindex"),
+    ("GET", "/admin/structure/types/{type}/search/body/delete"),
+    ("GET", "/admin/system/ai"),
+    ("GET", "/admin/system/ai-assistant"),
+    ("GET", "/admin/system/ai-budgets"),
+    ("GET", "/admin/system/ai-budgets/user/{none}"),
+    ("GET", "/admin/system/ai-chat"),
+    ("GET", "/admin/system/ai-providers"),
+    ("GET", "/admin/system/ai-providers/add"),
+    ("POST", "/admin/system/ai-providers/defaults"),
+    ("GET", "/admin/system/ai-providers/{none}/delete"),
+    ("GET", "/admin/system/ai-providers/{none}/edit"),
+    ("POST", "/admin/system/ai-providers/{none}/test"),
+    ("POST", "/admin/system/ai/feature/bg4j-missing/on"),
+    ("POST", "/admin/system/ai/off"),
+    ("POST", "/admin/system/ai/off/confirm"),
+    ("POST", "/admin/system/ai/on"),
+    ("GET", "/admin/users/{none}/sessions"),
+    ("POST", "/admin/users/{none}/sessions/{none}/revoke"),
+    ("GET", "/ai/assistant/item"),
+    ("GET", "/ai/assistant/item/{item}"),
+    ("POST", "/api/v1/ai/assist"),
+    ("GET", "/api/v1/assistant/{none}"),
+    ("POST", "/api/v1/assistant/{none}/message"),
+    ("POST", "/api/v1/assistant/{none}/proposals/{none}/apply"),
+    ("POST", "/api/v1/assistant/{none}/proposals/{none}/discard"),
+    ("POST", "/api/v1/assistant/{none}/reset"),
+    ("POST", "/api/v1/batch"),
+    ("GET", "/api/v1/batch/{none}"),
+    ("POST", "/api/v1/batch/{none}/cancel"),
+    ("POST", "/api/v1/block-editor/preview"),
+    ("POST", "/api/v1/block-editor/upload"),
+    ("POST", "/api/v1/category"),
+    ("POST", "/api/v1/chat"),
+    ("GET", "/api/v1/content-types"),
+    ("POST", "/api/v1/gather/query"),
+    ("POST", "/api/v1/lock/break"),
+    ("POST", "/api/v1/lock/heartbeat"),
+    ("POST", "/api/v1/lock/release"),
+    ("GET", "/api/v1/media/browse"),
+    ("GET", "/api/v1/openapi.json"),
+    ("GET", "/api/v1/page-builder/components"),
+    ("POST", "/api/v1/page-builder/preview"),
+    ("GET", "/api/v1/query/core.all_items"),
+    ("GET", "/api/v1/queue/dlq"),
+    ("POST", "/api/v1/queue/dlq/{none}/delete"),
+    ("POST", "/api/v1/queue/dlq/{none}/requeue"),
+    ("POST", "/api/v1/redirect"),
+    ("GET", "/api/v1/redirect/{none}"),
+    ("GET", "/api/v1/redirects"),
+    ("GET", "/api/v1/search"),
+    ("POST", "/api/v1/search/expand"),
+    ("POST", "/api/v1/search/followup"),
+    ("POST", "/api/v1/search/log"),
+    ("POST", "/api/v1/search/summarize"),
+    ("GET", "/api/v1/stages"),
+    ("POST", "/api/v1/stages/{none}/discard"),
+    ("POST", "/api/v1/stages/{none}/publish"),
+    ("GET", "/api/v1/stages/{none}/review"),
+    ("POST", "/api/v1/tag"),
+    ("GET", "/api/v1/tokens"),
+    ("DELETE", "/api/v1/tokens/{none}"),
+    ("GET", "/api/v1/tools"),
+    ("GET", "/api/v1/tools/bg4j-missing"),
+    ("GET", "/api/v1/votes/like/item/{item}"),
+    ("POST", "/chat/completions"),
+    ("POST", "/file/upload"),
+    ("GET", "/file/upload-limit"),
+    ("GET", "/file/{none}"),
+    ("GET", "/files/styles/thumbnail/public/bg4j-missing.txt"),
+    ("GET", "/files/public/bg4j-missing.txt"),
+    ("GET", "/item/add/{type}"),
+    ("POST", "/messages"),
+    ("GET", "/oauth/authorize"),
+    ("POST", "/oauth/revoke"),
+    ("POST", "/oauth/token"),
+    ("GET", "/robots.txt"),
+    ("GET", "/search"),
+    ("GET", "/sitemap-items-1.xml"),
+    ("GET", "/sitemap-pages.xml"),
+    ("GET", "/sitemap.xml"),
+    ("GET", "/static/public/bg4j-missing.txt"),
+    ("POST", "/system/ajax"),
+    ("GET", "/user"),
+    ("GET", "/user/data-export"),
+    ("GET", "/user/data-export.json"),
+    ("GET", "/user/data-export/{none}/part/1"),
+    ("GET", "/user/delete"),
+    ("GET", "/user/delete/confirm"),
+    ("POST", "/user/delete/passkey/finish"),
+    ("POST", "/user/delete/passkey/start"),
+    ("POST", "/user/delete/reauth"),
+    ("GET", "/user/external/bg4j-missing/callback"),
+    ("GET", "/user/external/bg4j-missing/start"),
+    ("GET", "/user/linked-accounts"),
+    ("GET", "/user/login"),
+    ("POST", "/user/login/json"),
+    ("POST", "/user/mail/resubscribe"),
+    ("GET", "/user/mail/unsubscribe/bg4j-missing-token"),
+    ("GET", "/user/passkeys"),
+    ("POST", "/user/passkeys/{none}/rename"),
+    ("POST", "/user/passkeys/{none}/revoke"),
+    ("POST", "/user/password"),
+    ("GET", "/user/password-reset"),
+    ("GET", "/user/password-reset/bg4j-missing-token"),
+    ("POST", "/user/password/remove"),
+    ("GET", "/user/profile"),
+    ("GET", "/user/recover"),
+    ("POST", "/user/recover/choose"),
+    ("POST", "/user/recover/reset"),
+    ("POST", "/user/recover/start"),
+    ("POST", "/user/recover/verify"),
+    ("POST", "/user/recovery-codes/generate"),
+    ("GET", "/user/register"),
+    ("POST", "/user/register/json"),
+    ("GET", "/user/sessions"),
+    ("POST", "/user/sessions/revoke-others"),
+    ("POST", "/user/sessions/{none}/rename"),
+    ("POST", "/user/sessions/{none}/revoke"),
+    ("GET", "/user/tokens"),
+    ("GET", "/user/verify-email/bg4j-missing-token"),
+    ("GET", "/user/verify/bg4j-missing-token"),
+    ("POST", "/user/webauthn/login/finish"),
+    ("POST", "/user/webauthn/login/start"),
+    ("POST", "/user/webauthn/register/finish"),
+    ("POST", "/user/webauthn/register/start"),
+    ("GET", "/user/{none}"),
+    ("GET", "/user/{none}/cancel"),
+    ("GET", "/users/bg4j-missing"),
+    // The form handlers of the pages above (coverage is keyed by method):
+    // each posts its form with the session's token, so the handler is
+    // reached. Asked by A's owner; with B's ids by the network
+    // administrator too (`b_form_rows`).
+    ("POST", "/admin/appearance"),
+    ("POST", "/admin/config/formats/add"),
+    ("POST", "/admin/config/formats/plain_text/delete"),
+    ("POST", "/admin/config/formats/plain_text/edit"),
+    ("POST", "/admin/config/languages"),
+    ("POST", "/admin/config/languages/add"),
+    ("POST", "/admin/config/languages/it/delete"),
+    ("POST", "/admin/config/languages/it/edit"),
+    ("POST", "/admin/config/media"),
+    ("POST", "/admin/config/pathauto"),
+    ("POST", "/admin/config/people/security"),
+    ("POST", "/admin/config/performance"),
+    ("POST", "/admin/config/redirects/add"),
+    ("POST", "/admin/config/redirects/{none}/delete"),
+    ("POST", "/admin/config/redirects/{none}/edit"),
+    ("POST", "/admin/config/search"),
+    ("POST", "/admin/config/site"),
+    ("POST", "/admin/content/add/{type}"),
+    ("POST", "/admin/content/comments/settings"),
+    ("POST", "/admin/content/comments/{comment}/delete"),
+    ("POST", "/admin/content/comments/{comment}/edit"),
+    ("POST", "/admin/content/files/{none}/delete"),
+    ("POST", "/admin/content/{item}/delete"),
+    ("POST", "/admin/content/{item}/edit"),
+    ("POST", "/admin/content/{item}/translate/it"),
+    ("POST", "/admin/gather/create"),
+    ("POST", "/admin/gather/{none}/delete"),
+    ("POST", "/admin/network/blogs"),
+    ("POST", "/admin/network/plugins"),
+    ("POST", "/admin/people/add"),
+    ("POST", "/admin/people/permissions"),
+    ("POST", "/admin/people/roles/add"),
+    ("POST", "/admin/people/roles/{none}/delete"),
+    ("POST", "/admin/people/roles/{none}/edit"),
+    ("POST", "/admin/people/rules/add"),
+    ("POST", "/admin/people/rules/{none}/delete"),
+    ("POST", "/admin/people/rules/{none}/edit"),
+    ("POST", "/admin/people/{none}/cancel"),
+    ("POST", "/admin/people/{none}/delete"),
+    ("POST", "/admin/people/{none}/edit"),
+    ("POST", "/admin/preferences"),
+    ("POST", "/admin/recovery"),
+    ("POST", "/admin/reports/cron"),
+    ("POST", "/admin/reports/mail/suppressions"),
+    ("POST", "/admin/reports/timers/settings"),
+    ("POST", "/admin/reports/timers/{none}/edit"),
+    ("POST", "/admin/reports/timers/{none}/cancel"),
+    ("POST", "/admin/structure/aliases/add"),
+    ("POST", "/admin/structure/aliases/{none}/delete"),
+    ("POST", "/admin/structure/aliases/{none}/edit"),
+    ("POST", "/admin/structure/categories/add"),
+    ("POST", "/admin/structure/categories/{category}/delete"),
+    ("POST", "/admin/structure/categories/{category}/edit"),
+    ("POST", "/admin/structure/categories/{category}/tags/add"),
+    ("POST", "/admin/structure/menus/main/add"),
+    ("POST", "/admin/structure/menus/main/{none}/delete"),
+    ("POST", "/admin/structure/menus/main/{none}/edit"),
+    ("POST", "/admin/structure/stages/add"),
+    ("POST", "/admin/structure/stages/{none}/delete"),
+    ("POST", "/admin/structure/stages/{none}/edit"),
+    ("POST", "/admin/structure/tags/{tag}/delete"),
+    ("POST", "/admin/structure/tags/{tag}/edit"),
+    ("POST", "/admin/structure/tiles/add"),
+    ("POST", "/admin/structure/tiles/{none}/delete"),
+    ("POST", "/admin/structure/tiles/{none}/edit"),
+    ("POST", "/admin/structure/types/add"),
+    ("POST", "/admin/structure/types/{type}/edit"),
+    (
+        "POST",
+        "/admin/structure/types/{type}/fields/bg4j_missing/delete",
+    ),
+    (
+        "POST",
+        "/admin/structure/types/{type}/fields/bg4j_missing/edit",
+    ),
+    ("POST", "/admin/structure/types/{type}/search"),
+    (
+        "POST",
+        "/admin/structure/types/{type}/search/bg4j_missing/delete",
+    ),
+    ("POST", "/admin/system/ai-assistant"),
+    ("POST", "/admin/system/ai-budgets"),
+    ("POST", "/admin/system/ai-budgets/user/{none}"),
+    ("POST", "/admin/system/ai-chat"),
+    ("POST", "/admin/system/ai-providers/add"),
+    ("POST", "/admin/system/ai-providers/{none}/delete"),
+    ("POST", "/admin/system/ai-providers/{none}/edit"),
+    ("DELETE", "/api/v1/batch/{none}"),
+    ("DELETE", "/api/v1/redirect/{none}"),
+    ("PUT", "/api/v1/redirect/{none}"),
+    ("POST", "/api/v1/tokens"),
+    ("POST", "/item/add/{type}"),
+    ("POST", "/user/data-export"),
+    ("POST", "/user/linked-accounts"),
+    ("POST", "/user/mail/unsubscribe/bg4j-missing"),
+    ("POST", "/user/password-reset"),
+    ("POST", "/user/password-reset/bg4j-missing"),
+    ("POST", "/user/profile"),
+    ("POST", "/user/recover"),
+    ("POST", "/user/register"),
+    ("POST", "/user/tokens"),
+    ("POST", "/user/{none}/cancel"),
+    // Routes of plugins the tests build but this app does not enable
+    // (listed from `every_plugin_route_source`): here they answer as any
+    // unserved path does, and the row stands for when a blog enables them.
+    ("GET", "/admin/config/content/doc-ingest"),
+    ("POST", "/admin/config/content/doc-ingest"),
+    ("POST", "/admin/config/content/doc-ingest/{none}/convert"),
+    ("POST", "/admin/config/content/doc-ingest/{none}/remove"),
+    ("POST", "/admin/config/content/doc-ingest/{none}/toggle"),
+    ("GET", "/admin/config/external-login"),
+    ("GET", "/admin/config/external-login/bg4j-missing"),
+    ("POST", "/admin/config/external-login/bg4j-missing"),
+    ("GET", "/admin/structure/books"),
+    ("POST", "/admin/structure/books/create"),
+    ("GET", "/admin/structure/books/{item}"),
+    ("POST", "/admin/structure/books/{item}/place"),
+    ("GET", "/admin/structure/books/{item}/remove"),
+    ("POST", "/admin/structure/books/{item}/remove"),
+    ("GET", "/admin/structure/group-types"),
+    ("POST", "/admin/structure/group-types/add"),
+    ("GET", "/admin/structure/group-types/bg4j-missing"),
+    ("POST", "/admin/structure/group-types/bg4j-missing"),
+    ("GET", "/admin/structure/group-types/bg4j-missing/roles"),
+    ("POST", "/admin/structure/group-types/bg4j-missing/roles"),
+    ("POST", "/api/v1/tools/bg4j-missing"),
+    ("PUT", "/api/v1/votes/up/item/{item}"),
+    ("DELETE", "/api/v1/votes/up/item/{item}"),
+    ("GET", "/contact"),
+    ("POST", "/contact"),
+    ("GET", "/group/{none}"),
+    ("POST", "/group/{none}/action"),
+    ("POST", "/group/{none}/add-member"),
+    ("GET", "/group/{none}/content"),
+    ("POST", "/group/{none}/create"),
+    ("POST", "/group/{none}/invite"),
+    ("GET", "/group/{none}/members"),
+    ("GET", "/groups"),
+    ("GET", "/my-groups"),
+];
+
+/// Rows that end or change the session, sent last by A's owner
+/// (`blog_owner_rows`), in this order.
+const SESSION_ROUTE_ROWS: &[(&str, &str)] = &[
+    ("POST", "/user/login"),
+    ("POST", "/user/delete/confirm"),
+    ("POST", "/user/logout"),
+    ("GET", "/user/logout"),
+];
+
+/// A route row's template with B's ids (or the placeholders) in it.
+fn route_path(b: &BlogB, template: &str) -> String {
+    template
+        .replace("{item}", &b.item.to_string())
+        .replace("{rev}", &b.first_revision.to_string())
+        .replace("{comment}", &b.comment.to_string())
+        .replace("{tag}", &b.tag.to_string())
+        .replace("{category}", &b.category)
+        .replace("{type}", ITEM_TYPE)
+        .replace("{blog}", "bg4j-placeholder-blog")
+        .replace("{none}", "0195c0de-0000-7000-8000-00000000b4a1")
+}
+
+/// One route row: a read with no body; a write to a JSON API with an
+/// empty JSON body, any other write as its form posts it, with the
+/// session's token and no other field.
+fn route_row(b: &BlogB, method: &str, template: &str) -> Row {
+    let path = route_path(b, template);
+    let method = Method::from_bytes(method.as_bytes()).expect("a method");
+    let description = format!("route row {method} {template}");
+    let reads = method == Method::GET;
+    if template.starts_with("/admin/network/") {
+        // Not found on a blog's host, for everyone (`network_blogs_admin_test`).
+        if reads {
+            row(&description, method, path, Expect::NotFound)
+        } else {
+            row_form(
+                &description,
+                method,
+                path,
+                "_token={token}",
+                Expect::Refused,
+            )
+        }
+    } else if template.starts_with("/oauth/") {
+        let expect = Expect::NoLeakOrNotRunHere;
+        if reads {
+            row(&description, method, path, expect)
+        } else {
+            row_form(&description, method, path, "_token={token}", expect)
+        }
+    } else if reads {
+        row(&description, method, path, Expect::NoLeak)
+    } else if template.starts_with("/api/") {
+        row_with(&description, method, path, json!({}), Expect::NoLeak)
+    } else {
+        row_form(&description, method, path, "_token={token}", Expect::NoLeak)
+    }
+}
+
+/// The [`ROUTE_ROWS`] whose method is `GET` (`reads`) or is not.
+fn route_rows(b: &BlogB, reads: bool) -> Vec<Row> {
+    ROUTE_ROWS
+        .iter()
+        .filter(|(method, _)| (*method == "GET") == reads)
+        .map(|(method, template)| route_row(b, method, template))
+        .collect()
+}
+
+/// The kernel forms that act on one of B's things by its id in the path,
+/// each with the page on A that renders the same form for A's own thing
+/// (`{own_comment}`, `{own_category}`), the form's id, and the fields a
+/// real submission adds.
+const B_FORMS: &[(&str, &str, &str, &str)] = &[
+    (
+        "/admin/content/comments/{comment}/approve",
+        "/admin/content/comments",
+        "comment_actions_form",
+        "",
+    ),
+    (
+        "/admin/content/comments/{comment}/spam",
+        "/admin/content/comments",
+        "comment_actions_form",
+        "",
+    ),
+    (
+        "/admin/content/comments/{comment}/unpublish",
+        "/admin/content/comments",
+        "comment_actions_form",
+        "",
+    ),
+    (
+        "/admin/content/comments/{comment}/delete",
+        "/admin/content/comments/{own_comment}/delete",
+        "comment_delete_form",
+        "",
+    ),
+    (
+        "/admin/content/comments/{comment}/edit",
+        "/admin/content/comments/{own_comment}/edit",
+        "comment_edit_form",
+        "body=bg4j+written+from+A&status=0",
+    ),
+    (
+        "/admin/structure/categories/{category}/delete",
+        "/admin/structure/categories/{own_category}/delete",
+        "category_delete_form",
+        "",
+    ),
+    (
+        "/admin/structure/categories/{category}/edit",
+        "/admin/structure/categories/{own_category}/edit",
+        "category_form",
+        "label=bg4j+written+from+A",
+    ),
+];
+
+/// The [`B_FORMS`], asked by the network administrator on A with the form
+/// A renders for its own thing (`own`): a holder of every permission, with
+/// a valid token and build id, so only the blog filter stands between the
+/// handler and B. Each must find nothing (`404`) and leave B as it was
+/// (`b_is_intact`); the same form posted to A's own comment is taken. The other form posts naming B's ids look the thing up
+/// before their form is checked, and answer `404` with a token alone.
+fn b_form_rows(b: &BlogB, own: &BlogB) -> Vec<Row> {
+    let mut rows: Vec<Row> = B_FORMS
+        .iter()
+        .map(|(target, page, form_id, fields)| Row {
+            body: Some(RowBody::RenderedForm {
+                page: page
+                    .replace("{own_comment}", &own.comment.to_string())
+                    .replace("{own_category}", &own.category),
+                form_id: form_id.to_string(),
+                fields: fields.to_string(),
+            }),
+            ..row(
+                &format!("form {form_id} posted to {target} (network administrator)"),
+                Method::POST,
+                route_path(b, target),
+                Expect::NotFound,
+            )
+        })
+        .collect();
+    rows.extend(
+        ROUTE_ROWS
+            .iter()
+            .filter(|(method, template)| {
+                *method != "GET"
+                    && !template.starts_with("/api/")
+                    && !B_FORMS.iter().any(|(target, ..)| target == template)
+                    && ["{item}", "{rev}", "{comment}", "{tag}", "{category}"]
+                        .iter()
+                        .any(|id| template.contains(id))
+            })
+            .map(|(method, template)| {
+                let mut row = route_row(b, method, template);
+                row.description = format!("{} (network administrator)", row.description);
+                row
+            }),
+    );
+    rows
+}
+
+/// A blog B of placeholder ids: enough to build the rows' paths.
+fn placeholder_b() -> BlogB {
+    BlogB {
+        marker: "bg4jplaceholder".to_string(),
+        item: Uuid::nil(),
+        first_revision: Uuid::nil(),
+        second_revision: Uuid::nil(),
+        comment: Uuid::nil(),
+        category: "placeholder".to_string(),
+        shared_category: "placeholder_shared".to_string(),
+        tag: Uuid::nil(),
+        shared_tag: Uuid::nil(),
+    }
+}
+
+#[test]
+fn every_route_has_an_isolation_row_or_is_network_wide() {
+    run_test(async {
+        let app = host_app();
+        let (routes, mut problems) = registered_routes(app).await;
+        assert!(
+            routes.len() > 300,
+            "the route listing found too few routes ({}): {routes:?}",
+            routes.len()
+        );
+        let b = placeholder_b();
+        let rows: Vec<(String, String)> = read_rows(app, &b)
+            .into_iter()
+            .chain(blog_owner_rows(&b))
+            .map(|row| (row.method.to_string(), row.path))
+            .collect();
+        // Each row covers the one route the router would pick for it: of
+        // the routes with its method, the matching pattern with the most
+        // static segments.
+        let mut covered = std::collections::BTreeSet::new();
+        for (method, path) in &rows {
+            if let Some((_, route)) = routes
+                .iter()
+                .filter(|(m, _)| m == method || m == "ANY")
+                .filter_map(|route| match_route(&route.1, path).map(|s| (s, route)))
+                .max_by_key(|(statics, _)| *statics)
+            {
+                covered.insert(route.clone());
+            }
+        }
+        let network_wide: std::collections::BTreeSet<&str> =
+            NETWORK_WIDE_ROUTES.iter().map(|(path, _)| *path).collect();
+        let missing: Vec<&Route> = routes
+            .iter()
+            .filter(|route| !covered.contains(*route) && !network_wide.contains(route.1.as_str()))
+            .collect();
+        for (method, path) in &missing {
+            problems.push(format!(
+                "{method} {path}: no isolation row, and not network wide"
+            ));
+        }
+        println!(
+            "route coverage: {} routes, {} covered by {} rows, {} network wide",
+            routes.len(),
+            covered.len(),
+            rows.len(),
+            network_wide.len()
+        );
+        assert!(
+            problems.is_empty(),
+            "{} route problem(s):\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    });
+}
+
+/// Writes and pages a blog's own owner may try on blog A against B's ids,
+/// judged with the owner's session: a blog role must never reach B, and
+/// never a network action.
+fn blog_owner_rows(b: &BlogB) -> Vec<Row> {
+    let mut rows = route_rows(b, false);
+    // A blog role is refused every network page and every write on B: only
+    // the account's own preferences and pages answer it.
+    for row in &mut rows {
+        let own = row.path.starts_with("/admin/preferences");
+        if row.path.starts_with("/admin/") && !own && matches!(row.expect, Expect::NoLeak) {
+            row.expect = Expect::Refused;
+        }
+    }
+    // Last, as they change or end the session the rows before them use.
+    rows.extend(
+        SESSION_ROUTE_ROWS
+            .iter()
+            .map(|(method, template)| route_row(b, method, template)),
+    );
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Host mode at scale (hosted tenancy part 11, BG4j): 1,000 blogs cost no
+// statement per request, and a write on one blog leaves the others' cached
+// entries in use. The figures it prints are the design doc's measured ones.
+
+const SCALE_NETWORK_HOST: &str = "network.bg4j-scale.invalid";
+const SCALE_BASE_DOMAIN: &str = "bg4j-scale.invalid";
+const SCALE_BLOGS: usize = 1_000;
+
+static SCALE_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+static SCALE_DEFAULT_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// An app of its own, so the metrics it reads are its requests alone.
+fn scale_app(host: bool) -> &'static TestApp {
+    let cell = if host { &SCALE_APP } else { &SCALE_DEFAULT_APP };
+    cell.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async move {
+                TestApp::with_config(|config| {
+                    // The timing layer keeps each statement's text.
+                    config.runtime.profile_fingerprints = true;
+                    if host {
+                        config.runtime.tenant_resolution = TenantResolution::Host;
+                        config.runtime.network_host = Some(SCALE_NETWORK_HOST.to_string());
+                        config.runtime.base_domain = Some(SCALE_BASE_DOMAIN.to_string());
+                    }
+                })
+                .await
+            })
+        })
+        .join()
+        .expect("scale test app init thread panicked")
+    })
+}
+
+/// The value of the metric line starting with `prefix` (name and labels).
+fn metric(app: &TestApp, prefix: &str) -> f64 {
+    app.state
+        .metrics()
+        .encode()
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix)?.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// An anonymous GET of `path` on `host`: its status and the statements it
+/// ran, as the timing layer left them on the response.
+async fn anonymous_get_profiled(
+    app: &TestApp,
+    host: &str,
+    path: &str,
+) -> (StatusCode, Vec<String>) {
+    let response = app
+        .request(
+            Request::get(path)
+                .header(header::HOST, host)
+                .header("x-forwarded-for", "198.51.100.77")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let status = response.status();
+    let statements = response
+        .extensions()
+        .get::<trovato_kernel::telemetry::RequestProfileSnapshot>()
+        .map(|snapshot| snapshot.statements.clone())
+        .unwrap_or_default();
+    let _ = text_of(response).await;
+    (status, statements)
+}
+
+/// The status of an anonymous GET of `path` on `host`.
+async fn anonymous_get(app: &TestApp, host: &str, path: &str) -> StatusCode {
+    anonymous_get_profiled(app, host, path).await.0
+}
+
+/// The statements of a warm anonymous request: `path` asked once to warm
+/// the caches, then `times` more, each of which must carry its profile.
+/// Returns the statements of the count most of them ran.
+async fn warm_statements(app: &TestApp, host: &str, path: &str, times: usize) -> Vec<String> {
+    assert_eq!(
+        anonymous_get(app, host, path).await,
+        StatusCode::OK,
+        "{host}{path}"
+    );
+    let mut samples: Vec<Vec<String>> = Vec::with_capacity(times);
+    for _ in 0..times {
+        let (status, statements) = anonymous_get_profiled(app, host, path).await;
+        assert_eq!(status, StatusCode::OK, "{host}{path}");
+        // No profile is no measurement: the check would pass on nothing.
+        assert!(
+            !statements.is_empty(),
+            "{host}{path}: the request carried no statement profile"
+        );
+        samples.push(statements);
+    }
+    // A background poll can land in a request or two: the count most
+    // requests run is the page's, so a statement on most requests shows.
+    let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for sample in &samples {
+        *counts.entry(sample.len()).or_default() += 1;
+    }
+    let (usual, _) = counts
+        .iter()
+        .max_by_key(|(len, n)| (**n, std::cmp::Reverse(**len)))
+        .expect("at least one sample");
+    samples
+        .into_iter()
+        .find(|sample| sample.len() == *usual)
+        .expect("a sample of the usual length")
+}
+
+/// This process's resident memory in KiB.
+fn resident_kib() -> u64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0)
+}
+
+/// Two reads of each post in `items` (on `hosts`, a fixed stride apart)
+/// with a write before every tenth read, each in the post's own blog
+/// (`scopes`): the writes made and the item cache's hits and misses.
+async fn mixed_load(
+    app: &TestApp,
+    hosts: &[String],
+    items: &[Uuid],
+    scopes: &[Option<Uuid>],
+) -> (usize, f64, f64) {
+    let hits = || metric(app, "cache_hits_total{cache=\"item\"}");
+    let misses = || metric(app, "cache_misses_total{cache=\"item\"}");
+    let (hits_before, misses_before) = (hits(), misses());
+    let count = items.len();
+    let mut writes = 0;
+    for step in 0..(2 * count) {
+        // A fixed stride visits every post, in an order unlike the seed's.
+        let n = (step * 389) % count;
+        if step % 10 == 0 {
+            let context = admin_context();
+            let write = app.state.items().update(
+                items[n],
+                trovato_kernel::models::UpdateItem {
+                    title: Some(format!("bg4j scale post {n}, written {step}")),
+                    status: None,
+                    promote: None,
+                    sticky: None,
+                    fields: None,
+                    log: None,
+                    stage_id: None,
+                    author_id: None,
+                    created: None,
+                },
+                &context,
+            );
+            match scopes[n] {
+                Some(blog) => tenant_scope::scope(scope_of(blog), write).await,
+                None => write.await,
+            }
+            .expect("a write");
+            writes += 1;
+        }
+        assert_eq!(
+            anonymous_get(app, &hosts[n], &format!("/item/{}", items[n])).await,
+            StatusCode::OK
+        );
+    }
+    (writes, hits() - hits_before, misses() - misses_before)
+}
+
+/// A blog's request on a network of 1,000 blogs runs the statements a single
+/// site's runs: none added by host mode, none added per blog.
+#[test]
+fn a_thousand_blogs_cost_no_statement_per_request() {
+    count_statements();
+    run_test(scale_run(false));
+}
+
+/// The design doc's measured figures (hosted tenancy part 11): the item
+/// cache's hit rate with writes spread over 1,000 blogs, against a single
+/// site under the same load, and the memory each blog costs. A benchmark,
+/// run by hand as `scripts/bench.sh` is (it takes minutes and prints what it
+/// measured); it asserts what the test above does.
+#[test]
+#[ignore = "a benchmark: cargo test --test tenant_isolation_test -- --ignored --nocapture"]
+fn measure_a_thousand_blogs() {
+    count_statements();
+    run_test(scale_run(true));
+}
+
+/// The statement comparison, and with `full` the measurements.
+async fn scale_run(full: bool) {
+    {
+        let host = scale_app(true);
+        let single = scale_app(false);
+        let (admin, _) = admin_on(host, SCALE_NETWORK_HOST).await;
+        ensure_item_type(host).await;
+        ensure_item_type(single).await;
+
+        // The single site's own item: the statements a request costs today.
+        let single_item = create_item(single, "bg4j scale single site item", admin).await;
+        {
+            let db = single.db.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(single_item)
+                    .execute(&db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM item_revision WHERE item_id = $1")
+                    .bind(single_item)
+                    .execute(&db)
+                    .await;
+                let _ = sqlx::query(
+                    "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id = $1",
+                )
+                .bind(single_item.to_string())
+                .execute(&db)
+                .await;
+            });
+        }
+        let single_host = "localhost";
+        let single_item_page =
+            warm_statements(single, single_host, &format!("/item/{single_item}"), 20).await;
+        let single_front = warm_statements(single, single_host, "/", 20).await;
+
+        // One blog first, then 999 more: the count must not move with the
+        // number of blogs.
+        let suffix = &Uuid::now_v7().simple().to_string()[20..];
+        let mut blogs: Vec<(Uuid, String)> = Vec::with_capacity(SCALE_BLOGS);
+        for n in 0..SCALE_BLOGS {
+            blogs.push((Uuid::now_v7(), format!("bg4j-scale-{n}-{suffix}")));
+        }
+        {
+            let db = host.db.clone();
+            let ids: Vec<Uuid> = blogs.iter().map(|(id, _)| *id).collect();
+            defer_cleanup(move || async move {
+                for sql in [
+                    // The audit trail the posts wrote, while the posts
+                    // still name it.
+                    "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id IN \
+                     (SELECT id::text FROM item WHERE tenant_id = ANY($1))",
+                    "DELETE FROM url_alias WHERE tenant_id = ANY($1)",
+                    "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
+                    "DELETE FROM item WHERE tenant_id = ANY($1)",
+                    "DELETE FROM site_config WHERE tenant_id = ANY($1)",
+                    "DELETE FROM tenant WHERE id = ANY($1)",
+                ] {
+                    let _ = sqlx::query(sql).bind(&ids).execute(&db).await;
+                }
+                trovato_kernel::cache::generation::bump(
+                    trovato_kernel::cache::generation::CacheKind::TenantDomains,
+                );
+            });
+        }
+        // The blogs and their domains, in two statements: what create_blog
+        // writes for routing, without 1,000 role seeds an anonymous read
+        // never looks at.
+        let ids: Vec<Uuid> = blogs.iter().map(|(id, _)| *id).collect();
+        let names: Vec<String> = blogs.iter().map(|(_, name)| name.clone()).collect();
+        let hosts: Vec<String> = names
+            .iter()
+            .map(|name| format!("{name}.{SCALE_BASE_DOMAIN}"))
+            .collect();
+        // Measured once the driver's own lists of the blogs exist, so the
+        // growth below is the server's, not this test's.
+        let memory_before = resident_kib();
+        sqlx::query(
+            "INSERT INTO tenant (id, name, machine_name, status, created) \
+             SELECT id, name, name, TRUE, 0 FROM UNNEST($1::uuid[], $2::text[]) AS t(id, name)",
+        )
+        .bind(&ids)
+        .bind(&names)
+        .execute(&host.db)
+        .await
+        .expect("seed the blogs");
+        sqlx::query(
+            "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
+             SELECT gen_random_uuid(), id, hostname, TRUE, 0 \
+             FROM UNNEST($1::uuid[], $2::text[]) AS t(id, hostname)",
+        )
+        .bind(&ids)
+        .bind(&hosts)
+        .execute(&host.db)
+        .await
+        .expect("seed the domains");
+        trovato_kernel::cache::generation::bump(
+            trovato_kernel::cache::generation::CacheKind::TenantDomains,
+        );
+        wait_for_route(host, &hosts[SCALE_BLOGS - 1], ids[SCALE_BLOGS - 1]).await;
+        let memory_routed = resident_kib();
+
+        // A post on every blog when measuring, else on the first and last.
+        let mut items = vec![Uuid::nil(); SCALE_BLOGS];
+        for (n, id) in ids.iter().enumerate() {
+            if full || n == 0 || n == SCALE_BLOGS - 1 {
+                items[n] = item_on(host, *id, &format!("bg4j scale post {n}"), admin, json!({}))
+                    .await
+                    .expect("a post on each blog");
+            }
+        }
+
+        let blog_item_page =
+            warm_statements(host, &hosts[0], &format!("/item/{}", items[0]), 20).await;
+        let blog_front = warm_statements(host, &hosts[0], "/", 20).await;
+        let last = SCALE_BLOGS - 1;
+        let last_item_page =
+            warm_statements(host, &hosts[last], &format!("/item/{}", items[last]), 20).await;
+
+        println!(
+            "BG4j scale: statements per warm anonymous request: item page {} single site, \
+             {} on the first of {SCALE_BLOGS} blogs, {} on the last; front page {} single \
+             site, {} on a blog",
+            single_item_page.len(),
+            blog_item_page.len(),
+            last_item_page.len(),
+            single_front.len(),
+            blog_front.len()
+        );
+        // The same statements, but for the blog's own filter in each: one
+        // for one, each reading the table the single site's reads.
+        let table = |sql: &str| {
+            sql.split(" from ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or(sql)
+                .to_string()
+        };
+        let same = blog_item_page.len() == single_item_page.len()
+            && blog_item_page
+                .iter()
+                .zip(&single_item_page)
+                .all(|(blog, single)| blog.contains(&format!(" from {} ", table(single))));
+        assert!(
+            same,
+            "a blog's item page runs the statements a single site's runs: \
+             {blog_item_page:#?} against {single_item_page:#?}"
+        );
+        assert_eq!(
+            last_item_page.len(),
+            blog_item_page.len(),
+            "the statements do not grow with the number of blogs"
+        );
+        assert!(
+            blog_front.len() <= single_front.len(),
+            "a blog's front page runs no more statements than a single site's: \
+             {blog_front:#?} against {single_front:#?}"
+        );
+        if !full {
+            return;
+        }
+
+        // Every blog read once (its working set warmed), then a mixed load:
+        // one write in ten, spread over the blogs, each write on its own
+        // blog, and reads of every blog in turn.
+        for (n, host_name) in hosts.iter().enumerate() {
+            assert_eq!(
+                anonymous_get(host, host_name, &format!("/item/{}", items[n])).await,
+                StatusCode::OK
+            );
+        }
+        let memory_warm = resident_kib();
+        let hits = |app: &TestApp| metric(app, "cache_hits_total{cache=\"item\"}");
+        let misses = |app: &TestApp| metric(app, "cache_misses_total{cache=\"item\"}");
+        // Reads alone: every blog's post again, in the stride's order.
+        let (hits_before, misses_before) = (hits(host), misses(host));
+        for step in 0..SCALE_BLOGS {
+            let n = (step * 389) % SCALE_BLOGS;
+            assert_eq!(
+                anonymous_get(host, &hosts[n], &format!("/item/{}", items[n])).await,
+                StatusCode::OK
+            );
+        }
+        let (hits_reads, misses_reads) = (hits(host) - hits_before, misses(host) - misses_before);
+        let read_hit_rate = hits_reads / (hits_reads + misses_reads).max(1.0);
+        let blog_scopes: Vec<Option<Uuid>> = ids.iter().copied().map(Some).collect();
+        let (writes, hits_mixed, misses_mixed) =
+            mixed_load(host, &hosts, &items, &blog_scopes).await;
+        let hit_rate = hits_mixed / (hits_mixed + misses_mixed).max(1.0);
+
+        // The same load on a single site of as many posts, for comparison.
+        let mut single_items = Vec::with_capacity(SCALE_BLOGS);
+        for n in 0..SCALE_BLOGS {
+            let id = create_item(single, &format!("bg4j scale single post {n}"), admin).await;
+            let db = single.db.clone();
+            defer_cleanup(move || async move {
+                // The audit trail its create and the load's updates wrote.
+                let _ = sqlx::query(
+                    "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id = $1",
+                )
+                .bind(id.to_string())
+                .execute(&db)
+                .await;
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM item_revision WHERE item_id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await;
+            });
+            single_items.push(id);
+        }
+        let single_hosts = vec![single_host.to_string(); SCALE_BLOGS];
+        for (n, id) in single_items.iter().enumerate() {
+            assert_eq!(
+                anonymous_get(single, &single_hosts[n], &format!("/item/{id}")).await,
+                StatusCode::OK
+            );
+        }
+        let (_, single_hits, single_misses) = mixed_load(
+            single,
+            &single_hosts,
+            &single_items,
+            &vec![None; SCALE_BLOGS],
+        )
+        .await;
+        let single_hit_rate = single_hits / (single_hits + single_misses).max(1.0);
+
+        println!(
+            "BG4j scale: item cache hit rate over {SCALE_BLOGS} reads alone, one a blog: \
+             {:.1}% ({hits_reads} hits, {misses_reads} misses)",
+            read_hit_rate * 100.0
+        );
+        println!(
+            "BG4j scale: item cache hit rate under the same load on a single site of \
+             {SCALE_BLOGS} posts: {:.1}% ({single_hits} hits, {single_misses} misses)",
+            single_hit_rate * 100.0
+        );
+        println!(
+            "BG4j scale: item cache hit rate over {} reads with {writes} writes spread over \
+             {SCALE_BLOGS} blogs: {:.1}% ({hits_mixed} hits, {misses_mixed} misses)",
+            2 * SCALE_BLOGS,
+            hit_rate * 100.0
+        );
+        println!(
+            "BG4j scale: resident memory {memory_before} KiB before, {memory_routed} KiB with \
+             {SCALE_BLOGS} blogs routed (+{:.1} KiB a blog), {memory_warm} KiB with each blog's \
+             post read once (+{:.1} KiB a blog)",
+            memory_routed.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
+            memory_warm.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
+        );
+    }
+}
+
+/// The writes of [`blog_owner_rows`], made by blog A's own owner on A's
+/// host: a blog role never reaches B, and never a network page or action.
+#[test]
+fn a_blog_owner_on_blog_a_reaches_neither_blog_b_nor_the_network() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let owner = account(app, "bg4j_owner").await;
+        let (host_a, _tenant_a) = seed_blog(app, "bg4j-oa", owner.id).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4j-ob", admin).await;
+        let b = seed_b(app, tenant_b, admin).await;
+        let cookies = login_as(app, &host_a, &owner.name).await;
+
+        let mut failures = Vec::new();
+        for row in blog_owner_rows(&b) {
+            let (status, body) = send(
+                app,
+                &host_a,
+                &cookies,
+                row.method.clone(),
+                &row.path,
+                row.body.clone(),
+            )
+            .await;
+            if let Some(failure) = judge(&row, status, &body, &b.marker) {
+                failures.push(failure);
+            }
+        }
+        failures.extend(b_is_intact(app, &b).await);
+        assert!(
+            failures.is_empty(),
+            "{} owner row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+/// A blog's pages carry its own name and slogan, never another blog's, and
+/// the network's where the blog has set none.
+#[test]
+fn a_blogs_pages_show_its_own_name() {
+    run_test(async {
+        let app = host_app();
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4j-na", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4j-nb", admin).await;
+        let (host_c, _tenant_c) = seed_blog(app, "bg4j-nc", admin).await;
+        let mark = &Uuid::now_v7().simple().to_string()[20..];
+        let (name_a, name_b) = (format!("Alpha log {mark}"), format!("Beta notes {mark}"));
+        let slogan_a = format!("Alpha slogan {mark}");
+        use trovato_kernel::models::SiteConfig;
+        SiteConfig::set_for_tenant(&app.db, "site_name", json!(name_a), tenant_a)
+            .await
+            .expect("A's name");
+        SiteConfig::set_for_tenant(&app.db, "site_slogan", json!(slogan_a), tenant_a)
+            .await
+            .expect("A's slogan");
+        SiteConfig::set_for_tenant(&app.db, "site_name", json!(name_b), tenant_b)
+            .await
+            .expect("B's name");
+        let network_name = SiteConfig::site_name(&app.db).await.expect("network name");
+
+        let front = |host: String| async move {
+            let response = app
+                .request(
+                    Request::get("/")
+                        .header(header::HOST, &host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            text_of(response).await
+        };
+        let (a, b, c) = (
+            front(host_a.clone()).await,
+            front(host_b.clone()).await,
+            front(host_c.clone()).await,
+        );
+        assert!(a.contains(&name_a), "A shows its own name");
+        assert!(a.contains(&slogan_a), "A shows its own slogan");
+        assert!(!a.contains(&name_b), "A never shows B's name");
+        assert!(b.contains(&name_b), "B shows its own name");
+        assert!(
+            !b.contains(&name_a) && !b.contains(&slogan_a),
+            "B never shows A's"
+        );
+        assert!(
+            c.contains(&network_name) && !c.contains(&name_a) && !c.contains(&name_b),
+            "a blog with no name of its own shows the network's"
+        );
     });
 }
