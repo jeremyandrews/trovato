@@ -87,7 +87,7 @@ pub struct ChunkStart {
 /// What the item types leave out of the sitemap.
 #[derive(Debug, Default)]
 struct Exclusions {
-    /// Types that list no pages (`settings.sitemap` is false).
+    /// Types that list no pages (`settings.sitemap` or `settings.has_page` is false).
     types: Vec<String>,
     /// Per type, the boolean field that leaves a page out when it is set
     /// (`settings.sitemap_exclude_field`).
@@ -99,10 +99,10 @@ impl Exclusions {
     /// site.
     async fn load(state: &AppState) -> anyhow::Result<Self> {
         let rows: Vec<(String, bool, Option<String>)> = sqlx::query_as(
-            "SELECT type, coalesce(settings->'sitemap' = 'false'::jsonb, false), \
+            "SELECT type, coalesce(settings->'sitemap' = 'false'::jsonb OR settings->'has_page' = 'false'::jsonb, false), \
                     settings->>'sitemap_exclude_field' \
              FROM item_type \
-             WHERE settings->'sitemap' = 'false'::jsonb \
+             WHERE settings->'sitemap' = 'false'::jsonb OR settings->'has_page' = 'false'::jsonb \
                 OR coalesce(settings->>'sitemap_exclude_field', '') <> '' \
              ORDER BY type",
         )
