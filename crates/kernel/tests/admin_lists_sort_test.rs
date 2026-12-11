@@ -96,6 +96,11 @@ const LISTINGS: &[(&str, &str, &[&str])] = &[
         &["time", "level", "type"],
     ),
     (
+        "NOT_FOUND_SORTS",
+        "/admin/reports/page-not-found",
+        &["hits", "first_seen", "last_seen"],
+    ),
+    (
         "CATEGORY_SORTS",
         "/admin/structure/categories",
         &["weight", "name", "id", "tags"],
