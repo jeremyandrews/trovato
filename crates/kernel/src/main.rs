@@ -2099,8 +2099,9 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     let blog = match &action {
         ConfigAction::Export { blog, .. } | ConfigAction::Import { blog, .. } => blog.as_deref(),
     };
+    // The network's own site's name runs as the command without the flag.
     let scope = match blog {
-        Some(blog) => Some(tenant_scope::of_blog(&pool, blog).await?),
+        Some(blog) => Some(tenant_scope::of_blog(&pool, blog).await?).filter(|s| !s.network_host),
         None => None,
     };
 

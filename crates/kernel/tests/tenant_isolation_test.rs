@@ -9830,9 +9830,9 @@ fn a_blogs_config_export_holds_only_its_rows_and_reimports_unchanged() {
     });
 }
 
-/// Under `--blog`, a file of a network only type and a variable no blog may
-/// hold are each skipped with a warning naming the file, and nothing is
-/// written anywhere.
+/// Under `--blog`, a file of a network only type, a variable no blog may
+/// hold, and a network row the blog inherits as the file says it, are each
+/// skipped with a warning naming the file, and nothing is written anywhere.
 #[test]
 fn a_blog_import_skips_what_only_the_network_holds() {
     run_test(async {
@@ -9846,7 +9846,18 @@ fn a_blog_import_skips_what_only_the_network_holds() {
             format!("bg43a_plugin_{m}"),
             format!("bg43a_var_{m}"),
         );
+        let plain = text_format::find(&app.db, "plain_text")
+            .await
+            .expect("read formats")
+            .expect("the network's plain_text");
         let cases = [
+            // As the network holds it: every blog inherits it already.
+            (
+                "text_format.plain_text.yml".to_string(),
+                serde_json::to_value(&plain).expect("format json"),
+                "SELECT count(*) FROM blog_text_format WHERE format = $1",
+                "plain_text".to_string(),
+            ),
             (
                 format!("role.{role}.yml"),
                 json!({"id": role, "name": format!("bg43a role {m}"), "created": "2026-01-01T00:00:00Z"}),
@@ -9925,7 +9936,8 @@ fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
             .register_query(shared.clone())
             .await
             .expect("a network gather");
-        let mut taken: Vec<(String, serde_json::Value)> = rows_b
+        const HELD: &str = "is stored on another blog or the network";
+        let mut taken: Vec<(String, serde_json::Value, &str)> = rows_b
             .iter()
             .filter(|r| !r.file.starts_with("item_type.") && !r.file.starts_with("text_format."))
             .filter(|r| !r.file.starts_with("variable."))
@@ -9936,30 +9948,55 @@ fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
                     content["type"] = json!(ITEM_TYPE);
                     content["fields"] = json!({});
                 }
-                (r.file.clone(), content)
+                (r.file.clone(), content, HELD)
             })
             .collect();
         taken.push((
             format!("gather_query.{network_gather}.yml"),
             json!({"query_id": network_gather, "label": "taken", "description": null,
                 "definition": shared.definition, "display": shared.display, "plugin": "core"}),
+            HELD,
         ));
+        // New ids, naming a row of B's: a menu link under B's link, and a
+        // tile taking B's tile's machine name.
+        let row_of = |prefix: &str| {
+            rows_b
+                .iter()
+                .find(|r| r.file.starts_with(prefix))
+                .expect("B's row")
+                .content
+                .clone()
+        };
+        let (child, tile) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut link = row_of("menu_link.");
+        link["parent_id"] = link["id"].clone();
+        link["id"] = json!(child);
+        link["path"] = json!(format!("/bg43a-child-{child}"));
+        taken.push((
+            format!("menu_link.{child}.yml"),
+            link,
+            "its parent menu link",
+        ));
+        let mut named = row_of("tile.");
+        named["id"] = json!(tile);
+        taken.push((format!("tile.{tile}.yml"), named, "tile machine name"));
         taken.push((
             format!("item_type.{ITEM_TYPE}.yml"),
             json!({"type": ITEM_TYPE, "label": "taken", "description": null, "has_title": true,
                 "title_label": null, "plugin": "core", "settings": {}}),
+            HELD,
         ));
 
         let a_before = blog_checksums(app, tenant_a).await;
         let b_before = blog_checksums(app, tenant_b).await;
         let mut failures = Vec::new();
-        for (file, content) in taken {
+        for (file, content, refusal) in taken {
             let dir = tempfile::tempdir().expect("config dir");
             std::fs::write(dir.path().join(&file), content.to_string()).expect("config file");
             match import_into(app, tenant_a, dir.path(), false).await {
                 Ok(result) => failures.push(format!("{file}: imported: {result:?}")),
-                Err(e) if !format!("{e:#}").contains(&file) => {
-                    failures.push(format!("{file}: the refusal does not name it: {e:#}"));
+                Err(e) if !format!("{e:#}").contains(refusal) => {
+                    failures.push(format!("{file}: not refused as held elsewhere: {e:#}"));
                 }
                 Err(_) => {}
             }

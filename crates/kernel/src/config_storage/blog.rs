@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{ConfigEntity, ConfigStorage, entity_types};
+use crate::models::tenant::DEFAULT_TENANT_ID;
 
 /// Why a config entity type is the network's alone, `None` for a type a
 /// blog holds its own rows of. Every type in
@@ -145,11 +146,11 @@ pub async fn holders(
     };
     let mut holders = Holders::default();
     for (key, holder) in rows {
-        if holder == Some(blog) {
-            holders.own.insert(key);
-        } else {
-            holders.foreign.insert(key);
-        }
+        match holder {
+            Some(holder) if holder == blog => holders.own.insert(key),
+            Some(holder) if holder != DEFAULT_TENANT_ID => holders.other_blog.insert(key),
+            _ => holders.network.insert(key),
+        };
     }
     Ok(holders)
 }
@@ -159,6 +160,26 @@ pub async fn holders(
 pub struct Holders {
     /// Keys stored on the blog.
     pub own: HashSet<String>,
-    /// Keys stored on another blog or the network.
-    pub foreign: HashSet<String>,
+    /// Keys stored on the network, which every blog sees.
+    pub network: HashSet<String>,
+    /// Keys stored on another blog.
+    pub other_blog: HashSet<String>,
+}
+
+/// The machine names, of `names`, that a tile of another blog or the
+/// network holds: tile machine names are unique across every blog.
+pub async fn tile_names_held_elsewhere(
+    pool: &PgPool,
+    blog: Uuid,
+    names: &[String],
+) -> Result<HashSet<String>> {
+    let held: Vec<String> = sqlx::query_scalar(
+        "SELECT machine_name FROM tile WHERE machine_name = ANY($1) AND tenant_id <> $2",
+    )
+    .bind(names)
+    .bind(blog)
+    .fetch_all(pool)
+    .await
+    .context("failed to read which blogs hold these tile machine names")?;
+    Ok(held.into_iter().collect())
 }

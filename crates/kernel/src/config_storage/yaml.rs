@@ -1069,18 +1069,82 @@ async fn narrow_to_blog(
         if !kept.is_empty() {
             let keys: Vec<String> = kept.iter().map(|pe| pe.entity.id()).collect();
             let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
-            for pe in kept
-                .iter()
-                .filter(|pe| held.foreign.contains(&pe.entity.id()))
-            {
-                failures.push(ConfigImportFailure {
-                    filename: pe.filename.clone(),
-                    error: format!(
-                        "{entity_type} '{}' is stored on another blog or the network, and an \
-                         import into a blog never writes there",
-                        pe.entity.id()
-                    ),
-                });
+            let refuse = |pe: &ParsedEntity, why: String| ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!("{why}, and an import into a blog never writes there"),
+            };
+            let mut admitted = Vec::new();
+            for pe in kept {
+                let id = pe.entity.id();
+                if held.other_blog.contains(&id)
+                    || (held.network.contains(&id)
+                        && !same_as_stored(storage, pool, entity_type, &pe).await?)
+                {
+                    failures.push(refuse(
+                        &pe,
+                        format!("{entity_type} '{id}' is stored on another blog or the network"),
+                    ));
+                } else if held.network.contains(&id) {
+                    // What every blog inherits, as the file says it (a built
+                    // in text format, a `stages` tag): the blog has it.
+                    result.warnings.push(format!(
+                        "skipped {}: the network holds it as the file says, and the blog \
+                         inherits it",
+                        pe.filename
+                    ));
+                    result.skipped += 1;
+                    continue;
+                }
+                admitted.push(pe);
+            }
+            kept = admitted;
+
+            // A row named from outside the set is one of the blog's own: a
+            // menu link's parent, and a tile's machine name, unique across
+            // every blog.
+            if entity_type == entity_types::MENU_LINK {
+                let parents: Vec<String> = kept
+                    .iter()
+                    .filter_map(|pe| menu_link_of(pe)?.parent_id.map(|p| p.to_string()))
+                    .collect();
+                let held = super::blog::holders(storage, pool, entity_type, blog, &parents).await?;
+                for pe in &kept {
+                    if let Some(parent) = menu_link_of(pe).and_then(|l| l.parent_id)
+                        && !keys.contains(&parent.to_string())
+                        && (held.network.contains(&parent.to_string())
+                            || held.other_blog.contains(&parent.to_string()))
+                    {
+                        failures.push(refuse(
+                            pe,
+                            format!(
+                                "its parent menu link {parent} is another blog's or the network's"
+                            ),
+                        ));
+                    }
+                }
+            }
+            if entity_type == entity_types::TILE {
+                let names: Vec<String> = kept
+                    .iter()
+                    .filter_map(|pe| match &pe.entity {
+                        ConfigEntity::Tile(t) => Some(t.machine_name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let taken = super::blog::tile_names_held_elsewhere(pool, blog, &names).await?;
+                for pe in &kept {
+                    if let ConfigEntity::Tile(t) = &pe.entity
+                        && taken.contains(&t.machine_name)
+                    {
+                        failures.push(refuse(
+                            pe,
+                            format!(
+                                "tile machine name '{}' is held by another blog or the network",
+                                t.machine_name
+                            ),
+                        ));
+                    }
+                }
             }
         }
         *entities = kept;
@@ -1099,19 +1163,7 @@ async fn drop_unchanged(
     for (entity_type, entities) in parsed.iter_mut() {
         let mut kept = Vec::new();
         for pe in std::mem::take(entities) {
-            let same = match storage.load(entity_type, &pe.entity.id()).await? {
-                // Compared as an export writes them, which leaves out what
-                // the store keeps for itself (a gather's timestamps).
-                Some(stored) => {
-                    let written = entity_yaml(&stored);
-                    written.is_some()
-                        && written == entity_yaml(&pe.entity)
-                        && same_bytes(&stored, &pe.entity)
-                        && same_parents(pool, &pe).await?
-                }
-                None => false,
-            };
-            if same {
+            if same_as_stored(storage, pool, entity_type, &pe).await? {
                 result.unchanged += 1;
             } else {
                 kept.push(pe);
@@ -1120,6 +1172,25 @@ async fn drop_unchanged(
         *entities = kept;
     }
     Ok(())
+}
+
+/// Whether `pe` is stored, as the current scope sees it, exactly as its file
+/// says. Compared as an export writes them, which leaves out what the store
+/// keeps for itself (a gather's timestamps).
+async fn same_as_stored(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    entity_type: &str,
+    pe: &ParsedEntity,
+) -> Result<bool> {
+    let Some(stored) = storage.load(entity_type, &pe.entity.id()).await? else {
+        return Ok(false);
+    };
+    let written = entity_yaml(&stored);
+    Ok(written.is_some()
+        && written == entity_yaml(&pe.entity)
+        && same_bytes(&stored, &pe.entity)
+        && same_parents(pool, pe).await?)
 }
 
 /// An entity as its export file holds it (a tag without its parents, which
@@ -1607,9 +1678,13 @@ async fn validate_item_field_values(
     if !missing.is_empty() {
         match sqlx::query_as::<_, (String, serde_json::Value, Option<String>)>(
             "SELECT type, COALESCE(settings, '{}'::jsonb), title_label FROM item_type \
-             WHERE type = ANY($1)",
+             WHERE type = ANY($1) \
+             UNION ALL SELECT type, COALESCE(settings, '{}'::jsonb), title_label \
+             FROM blog_item_type WHERE tenant_id = $2 AND type = ANY($1)",
         )
         .bind(&missing)
+        // Under `--blog`, the blog's own types too (`NULL` matches none).
+        .bind(crate::tenant_scope::blog_host_tenant())
         .fetch_all(pool)
         .await
         {
