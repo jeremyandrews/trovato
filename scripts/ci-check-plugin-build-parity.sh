@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 #
-# Fails when CI's Test and Coverage jobs could build different WASM plugins.
+# Fails when CI's test jobs could build different WASM plugins: Build tests
+# (which builds them for the Test shards, since B219), Unit tests and
+# Coverage.
 #
-# Both jobs must build the plugins the tests load by calling
+# Each must build the plugins the tests load by calling
 # scripts/ci-build-plugins.sh, which holds the one list of them. Coverage runs
 # only on pushes to main, so a pull request never shows it: when B218 added two
 # plugins to the Test job's hand-written list and not to Coverage's, Coverage
@@ -10,11 +12,11 @@
 # runs on pull requests, costs a second, and builds nothing.
 #
 # It fails when:
-#   - the Test or the Coverage job does not run ./scripts/ci-build-plugins.sh
+#   - one of those jobs does not run ./scripts/ci-build-plugins.sh
 #     in a step without a step-level `if:` (Coverage runs only on pushes to
 #     main, so a condition can skip the build exactly where it is needed);
-#   - the Test or the Coverage job mentions wasm32-wasip1 anywhere else but the
-#     toolchain's `targets:` line, so neither can build or copy a plugin of its
+#   - one of those jobs mentions wasm32-wasip1 anywhere else but the
+#     toolchain's `targets:` line, so none can build or copy a plugin of its
 #     own, however the names are spelled;
 #   - any job in the workflow names plugins by hand on a wasm32-wasip1 build
 #     (`cargo build -p <name>` or `--package <name>` ... `--target
@@ -46,7 +48,7 @@ job_body() {
     on { print }' "$WORKFLOW"
 }
 
-for job in test coverage; do
+for job in build-tests unit-tests coverage; do
   body=$(job_body "$job")
   if [ -z "$body" ]; then
     fail "no job '$job' in $WORKFLOW"
