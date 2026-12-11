@@ -521,12 +521,25 @@ pub async fn export_config(
     // rows warns once.
     let mut undeclared: HashSet<(String, String)> = HashSet::new();
 
+    // An export of one blog (`--blog`) writes that blog's own rows alone.
+    let blog = crate::tenant_scope::blog_host_tenant();
     for entity_type in &order {
         let entity_type = entity_type.as_str();
-        let entities = storage
+        let mut entities = storage
             .list(entity_type, None)
             .await
             .with_context(|| format!("failed to list {entity_type} entities"))?;
+        if let Some(blog) = blog {
+            entities = blog_rows(
+                storage,
+                pool,
+                blog,
+                entity_type,
+                entities,
+                &mut result.warnings,
+            )
+            .await?;
+        }
 
         let mut count = 0usize;
 
@@ -841,6 +854,10 @@ pub async fn import_config_with_env(
         storage.upload_ceiling(),
     )
     .await?;
+    let blog = crate::tenant_scope::blog_host_tenant();
+    if let Some(blog) = blog {
+        narrow_to_blog(storage, pool, blog, &mut parsed, &mut result, &mut failures).await?;
+    }
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
     debug!(
         files = parsed_total,
@@ -863,6 +880,10 @@ pub async fn import_config_with_env(
             imported: BTreeMap::new(),
         }
         .into());
+    }
+
+    if blog.is_some() {
+        drop_unchanged(storage, pool, &mut parsed, &mut result).await?;
     }
 
     if dry_run {
@@ -1002,6 +1023,162 @@ pub async fn import_config_with_env(
     info!(total = result.total(), "Config import complete");
 
     Ok(result)
+}
+
+/// Keep, of an import into `blog`, what a blog holds: a file of a network
+/// only type, or a variable no blog holds, is skipped with a warning naming
+/// it; a plugin row takes the blog; and a file whose id another blog or the
+/// network holds fails, so nothing at all is written.
+async fn narrow_to_blog(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    blog: Uuid,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    result: &mut ConfigOpResult,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    for (entity_type, entities) in parsed.iter_mut() {
+        let type_reason = if storage
+            .plugins()
+            .is_some_and(|p| p.owner(entity_type).is_some())
+        {
+            (!super::blog::plugin_table_is_per_blog(pool, entity_type).await?)
+                .then_some("this plugin table names no blog, so its rows are the network's")
+        } else {
+            super::blog::network_only(entity_type)
+        };
+        let mut kept = Vec::new();
+        for mut pe in std::mem::take(entities) {
+            let reason = type_reason.or(match &pe.entity {
+                ConfigEntity::Variable { key, .. } => super::blog::variable_not_per_blog(key),
+                _ => None,
+            });
+            if let Some(reason) = reason {
+                result
+                    .warnings
+                    .push(format!("skipped {}: {reason}", pe.filename));
+                result.skipped += 1;
+                continue;
+            }
+            if let ConfigEntity::PluginRow(row) = &mut pe.entity {
+                row.row
+                    .insert("tenant_id".to_string(), blog.to_string().into());
+            }
+            kept.push(pe);
+        }
+        if !kept.is_empty() {
+            let keys: Vec<String> = kept.iter().map(|pe| pe.entity.id()).collect();
+            let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
+            for pe in kept
+                .iter()
+                .filter(|pe| held.foreign.contains(&pe.entity.id()))
+            {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!(
+                        "{entity_type} '{}' is stored on another blog or the network, and an \
+                         import into a blog never writes there",
+                        pe.entity.id()
+                    ),
+                });
+            }
+        }
+        *entities = kept;
+    }
+    Ok(())
+}
+
+/// Leave out of an import into one blog every entity already stored as its
+/// file says, so that importing a blog's own export reports no change.
+async fn drop_unchanged(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    result: &mut ConfigOpResult,
+) -> Result<()> {
+    for (entity_type, entities) in parsed.iter_mut() {
+        let mut kept = Vec::new();
+        for pe in std::mem::take(entities) {
+            let same = match storage.load(entity_type, &pe.entity.id()).await? {
+                Some(stored) => {
+                    serde_json::to_value(&stored)? == serde_json::to_value(&pe.entity)?
+                        && same_parents(pool, &pe).await?
+                }
+                None => false,
+            };
+            if same {
+                result.unchanged += 1;
+            } else {
+                kept.push(pe);
+            }
+        }
+        *entities = kept;
+    }
+    Ok(())
+}
+
+/// Whether a tag's stored parents are the ones its file names (a file naming
+/// none leaves them as they are).
+async fn same_parents(pool: &PgPool, pe: &ParsedEntity) -> Result<bool> {
+    let ConfigEntity::Tag(tag) = &pe.entity else {
+        return Ok(true);
+    };
+    if pe.tag_parents.is_empty() {
+        return Ok(true);
+    }
+    let mut stored: Vec<Uuid> = Tag::get_parents(pool, tag.id)
+        .await?
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    let mut declared = pe.tag_parents.clone();
+    stored.sort();
+    declared.sort();
+    Ok(stored == declared)
+}
+
+/// Of `entities`, the ones an export of `blog` writes: its own rows, never a
+/// network only type, nor a row the blog only inherits from the network.
+async fn blog_rows(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    blog: Uuid,
+    entity_type: &str,
+    entities: Vec<ConfigEntity>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ConfigEntity>> {
+    let plugin_table = storage
+        .plugins()
+        .is_some_and(|p| p.owner(entity_type).is_some());
+    if super::blog::network_only(entity_type).is_some()
+        || (plugin_table && !super::blog::plugin_table_is_per_blog(pool, entity_type).await?)
+    {
+        return Ok(Vec::new());
+    }
+    // A blog's variables are read from its own settings already.
+    if entity_type == entity_types::VARIABLE {
+        return Ok(entities
+            .into_iter()
+            .filter(|entity| {
+                let ConfigEntity::Variable { key, .. } = entity else {
+                    return true;
+                };
+                let reason = super::blog::variable_not_per_blog(key);
+                if let Some(reason) = reason
+                    && !RUNTIME_STATE_KEYS.contains(&key.as_str())
+                {
+                    warnings.push(format!("not exported: variable '{key}': {reason}"));
+                }
+                reason.is_none()
+            })
+            .collect());
+    }
+    let keys: Vec<String> = entities.iter().map(ConfigEntity::id).collect();
+    let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
+    Ok(entities
+        .into_iter()
+        .filter(|entity| held.own.contains(&entity.id()))
+        .collect())
 }
 
 /// Refuse a gather in the set whose feed path, or derived Atom path, another

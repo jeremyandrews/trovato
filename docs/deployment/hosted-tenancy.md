@@ -161,7 +161,7 @@ What each cache, Redis key family, plugin storage call and job is:
 | Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
 Still shared between blogs until later parts land: plugin timers, the cron
-cycle itself, imports and the CLI (which write to the default blog); and
+cycle itself; and
 the admin screen
 for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
@@ -169,6 +169,33 @@ resolution itself refuses an unrecognised host cleanly.
 
 A single-site install needs none of this: leave `TENANT_RESOLUTION_METHOD`
 unset and everything below is inert.
+
+## Loading a site into a blog
+
+A site's config directory (the output of `trovato config export`) and its
+content (an import file, `docs/design/import.md`) load into one blog, in
+this order:
+
+```sh
+trovato blog create myblog --owner alice --domain myblog.example.com
+trovato blog plugin enable myblog trovato_categories   # each plugin the site uses
+trovato config import ./site/config --blog myblog --dry-run
+trovato config import ./site/config --blog myblog
+trovato import ./site/content.ndjson --blog myblog
+```
+
+The blog's plugins come first because a config directory does not enable
+them: its `plugin_status` files are skipped under `--blog`, each with a
+warning. So are its roles, languages, stages, lenses, search field
+configurations and vote kinds, which are the network's, and any variable
+that is not one of a blog's own settings. A file whose id another blog or
+the network already holds stops the import with nothing written; loading
+one directory into two blogs as two copies is not built yet.
+
+`trovato config export ./out --blog myblog` writes that blog's own
+configuration only, and importing it into the same blog again reports every
+entity `unchanged`. Neither command, with or without `--blog`, changes
+anything for a single site install.
 
 ## Settings
 

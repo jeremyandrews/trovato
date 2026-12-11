@@ -1119,8 +1119,9 @@ previous release's `ON CONFLICT (owner, name)` needs, so it is an expand in
 one release and a contract in the next. A queued blog job claimed by a
 server still on the previous release (a rolling deploy, a rollback) runs
 network wide. `tap_cron` and the kernel's own cron tasks run
-network wide, imports and the CLI still write to the default blog, and the
-search index queue is the search part's.
+network wide, and the search index queue is the search part's. (Imports
+and the CLI wrote to the default blog then; the content importer takes
+`--blog` since B458, and config import and export since BG43a.)
 
 ## What part 5 built (BG4g)
 
@@ -1523,3 +1524,72 @@ previous release during the rollout has an owner role without `administer
 blog plugins`. The edge cache purge on a change is network wide, since pages
 carry no blog tag. The snapshot is read again in full every minute on every
 server.
+
+## What BG43a built: config import and export into one blog
+
+Re-verified against `main` (`25a06850`) first. The facts the plan named
+held, with these differences, and the code was followed:
+
+- BG4l left item types and text formats writing to `blog_item_type` and
+  `blog_text_format` whenever a write runs in a blog's scope, and categories,
+  tags, aliases and files already took `tenant_scope::write_tenant()`. The
+  config storage's own SQL for items, tiles, menu links, tags and gathers
+  named no blog, so those rows took the column default (the network's).
+- The content importer's `--blog` (B458) built its scope in `main.rs`; that
+  lookup is now `tenant_scope::of_blog`, shared by `trovato import` and
+  `trovato config`.
+
+**What changed.** `trovato config import <dir> --blog <machine_name>` and
+`trovato config export <dir> --blog <machine_name>` run the whole command in
+the blog's scope (`network_host: false`), and the config storage reads and
+writes the scope's tenant. Without `--blog` nothing changed.
+
+| Config entity type | Class | Read and written by |
+|---|---|---|
+| `plugin_status` | network only (a blog's plugins: `trovato blog plugin enable`) | `plugin_config::save_status` |
+| `variable` | per blog for a blog's own settings (`SiteConfig::blog_role_may_write`), else network only | `direct.rs` variable helpers, `SiteConfig::set_for_tenant` |
+| `language` | network only | `Language::upsert` |
+| `text_format` | per blog (`blog_text_format`) | `content::text_format::save` |
+| `role` | network only (a blog's own roles: `trovato blog role add`) | `direct.rs` `save_role` |
+| `item_type` | per blog (`blog_item_type`), fields in its settings | `ItemType::upsert` |
+| `lens` | network only (keyed by type name) | `display::store::save` |
+| `vote_kind` | network only | `votes::kinds::save` |
+| `category`, `tag` | per blog | `Category::create`/`update`, `direct.rs` `save_tag` |
+| `search_field_config` | network only (keyed by type name) | `direct.rs` |
+| `gather_query` | per blog (`tenant_id`; `NULL` is shared) | `direct.rs` `save_gather_query` |
+| `stage` | network only | `direct.rs` `save_stage` |
+| `url_alias` | per blog | `direct.rs` `save_url_alias` |
+| `file` | per blog, bytes under the blog's prefix | `FileService::store_within_ceiling` |
+| `item` | per blog | `direct.rs` `save_item` |
+| `item_translation` | per blog, its item's (by trigger) | `direct.rs` `save_item_translation` |
+| `tile`, `menu_link` | per blog | `direct.rs` |
+| a plugin config table | per blog when it has `tenant_id` (`redirect`), else network only | `plugin_config::save_row` |
+
+The class is decided once, in `config_storage::blog`. Under `--blog`:
+
+- **Skipped.** A file of a network only type, a variable that is not a
+  blog's own setting, and a row of a plugin table without `tenant_id` are
+  skipped before validation, each with one warning naming the file and the
+  reason, counted as `skipped`; nothing is written for them anywhere. `env:`
+  values are never resolved for a blog (the secret variables are network
+  only).
+- **Refused.** A file whose id or key is stored on another blog or on the
+  network (for item types and formats, which are keyed per blog, only a
+  network row of the name counts) fails validation, so the import writes
+  nothing, exits nonzero and names every such file: the rule the content
+  importer's `refuse_other_site` applies.
+- **Unchanged.** An entity stored exactly as its file says is not written
+  and is counted as `unchanged`, so importing a blog's own export reports
+  no change.
+- **Export** lists each type and keeps the rows stored on the blog: a
+  network type, format or gather the blog only inherits is not exported,
+  nor is a network only type, nor a variable that is not a blog's own
+  setting (warned).
+- The cache bump and the search index rebuild after an import stay whole:
+  the cache generations and the static index are network wide.
+
+**Left for later (BG43b).** Loading one config directory into two blogs as
+two copies, with ids remapped; until then the second import is refused on
+the first one's ids. A plugin enabled for a blog only (not on the network)
+has its config table read by an export only when the network enables it.
+

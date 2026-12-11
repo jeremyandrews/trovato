@@ -509,6 +509,10 @@ enum ConfigAction {
         /// Remove stale .yml config files after exporting.
         #[arg(long)]
         clean: bool,
+        /// Export only this blog's own config (`host` mode), by its machine
+        /// name; nothing the blog inherits from the network is written.
+        #[arg(long)]
+        blog: Option<String>,
     },
     /// Import config from YAML files.
     Import {
@@ -518,6 +522,10 @@ enum ConfigAction {
         /// Validate files without writing to the database.
         #[arg(long)]
         dry_run: bool,
+        /// Import into this blog (`host` mode), by its machine name: every
+        /// row lands on it, and a file only the network holds is skipped.
+        #[arg(long)]
+        blog: Option<String>,
     },
 }
 
@@ -2086,6 +2094,16 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
 
     prepare_schema_for_cli(&pool, &config).await?;
 
+    // Resolved before anything is read or written, so a name no blog has
+    // stops the command first.
+    let blog = match &action {
+        ConfigAction::Export { blog, .. } | ConfigAction::Import { blog, .. } => blog.as_deref(),
+    };
+    let scope = match blog {
+        Some(blog) => Some(tenant_scope::of_blog(&pool, blog).await?),
+        None => None,
+    };
+
     // `file` config entities carry bytes, which go to the site's file storage.
     let files = std::sync::Arc::new(
         trovato_kernel::file::FileService::new(
@@ -2117,28 +2135,40 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         );
     }
 
-    match action {
-        ConfigAction::Export { dir, clean } => {
-            let dir = std::path::PathBuf::from(dir);
-            let result = config_storage::yaml::export_config(&storage, &pool, &dir, clean).await?;
-            print_config_summary("Exported", &dir, &result.counts, &result.warnings);
-        }
-        ConfigAction::Import { dir, dry_run } => {
-            let dir = std::path::PathBuf::from(dir);
-            let result =
-                config_storage::yaml::import_config(&storage, &pool, &dir, dry_run).await?;
-            let verb = if dry_run { "Would import" } else { "Imported" };
-            print_config_summary(verb, &dir, &result.counts, &result.warnings);
-            if !dry_run {
-                // Any cached kind may have changed, so every kind is bumped.
-                println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
-                // Imported content, aliases and search settings bypass the item
-                // service, so the static search index is rebuilt in full.
-                trovato_kernel::cron::request_search_index_rebuild(&pool).await;
-                if result.counts.contains_key("plugin_status") {
-                    println!("{CLI_PLUGIN_RESTART_NOTE}");
-                }
+    let run = async {
+        match action {
+            ConfigAction::Export { dir, clean, .. } => {
+                let dir = std::path::PathBuf::from(dir);
+                let result =
+                    config_storage::yaml::export_config(&storage, &pool, &dir, clean).await?;
+                print_config_summary("Exported", &dir, &result);
+                Ok(None)
             }
+            ConfigAction::Import { dir, dry_run, .. } => {
+                let dir = std::path::PathBuf::from(dir);
+                let result =
+                    config_storage::yaml::import_config(&storage, &pool, &dir, dry_run).await?;
+                let verb = if dry_run { "Would import" } else { "Imported" };
+                print_config_summary(verb, &dir, &result);
+                Ok((!dry_run).then_some(result))
+            }
+        }
+    };
+    // In the blog's scope, as a request on its own host: every read and
+    // write the command makes is the blog's.
+    let imported: Result<Option<config_storage::yaml::ConfigOpResult>> = match scope {
+        Some(scope) => tenant_scope::scope(scope, run).await,
+        None => run.await,
+    };
+    if let Some(result) = imported? {
+        // Cache generations and the static search index are network wide.
+        // Any cached kind may have changed, so every kind is bumped.
+        println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
+        // Imported content, aliases and search settings bypass the item
+        // service, so the static search index is rebuilt in full.
+        trovato_kernel::cron::request_search_index_rebuild(&pool).await;
+        if result.counts.contains_key("plugin_status") {
+            println!("{CLI_PLUGIN_RESTART_NOTE}");
         }
     }
 
@@ -3539,13 +3569,20 @@ async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
 fn print_config_summary(
     verb: &str,
     dir: &std::path::Path,
-    counts: &std::collections::BTreeMap<String, usize>,
-    warnings: &[String],
+    result: &config_storage::yaml::ConfigOpResult,
 ) {
+    let (counts, warnings) = (&result.counts, &result.warnings);
     let total: usize = counts.values().sum();
     println!("{verb} {total} config entities ({})", dir.display());
     for (entity_type, count) in counts {
         println!("  {entity_type}: {count}");
+    }
+    // Only an import into one blog counts these, so a plain run prints as
+    // it always has.
+    for (label, count) in [("unchanged", result.unchanged), ("skipped", result.skipped)] {
+        if count > 0 {
+            println!("  {label}: {count}");
+        }
     }
     if !warnings.is_empty() {
         println!("{} warning(s):", warnings.len());
