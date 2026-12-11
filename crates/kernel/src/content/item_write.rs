@@ -11,10 +11,11 @@
 //! discard (`stage::service`). A deleted item's effects go by
 //! `ON DELETE CASCADE`.
 //!
-//! In this part the one effect is the unique field claims (`item_unique`,
-//! [`crate::content::unique`]). Later parts add theirs here, beside them,
-//! not in each writer: aggregate deltas, tag parent edges and item
-//! references.
+//! The effects: the unique field claims (`item_unique`,
+//! [`crate::content::unique`]) and the item reference index
+//! (`item_reference`, [`crate::content::references`]). Later parts add theirs
+//! here, beside them, not in each writer: aggregate deltas and tag parent
+//! edges.
 //!
 //! ## Unique claims
 //!
@@ -28,6 +29,16 @@
 //! A write that drops a value releases its key only when nothing else the
 //! item holds still has it, so a Live edit never drops a stage revision's
 //! claim, and a discard frees only what the stage alone held.
+//!
+//! ## References
+//!
+//! The holder's references are the rows of its stage: the row's (its
+//! `stage_id`, the Live stage's id for a Live item) or the stage revision's.
+//! A write rewrites them when they change, and a status change of the row
+//! sets `source_live_published` on its Live rows. A discard deletes the
+//! stage's rows. A publish's moves are the publish's own
+//! ([`crate::content::references::move_rows`] and
+//! [`crate::content::references::drop_stage`]), as for unique claims.
 
 use std::collections::BTreeSet;
 
@@ -37,6 +48,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::content::field_values::{FieldValueError, InvalidFieldValues};
+use crate::content::references;
 use crate::content::unique::{self, UniqueField};
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -49,6 +61,9 @@ pub struct ItemRow<'a> {
     pub item_type: &'a str,
     /// Its field map.
     pub fields: &'a Value,
+    /// Its status (`1` published). Read for the row's own writes: a stage
+    /// revision's status names nothing in the index.
+    pub status: i16,
 }
 
 /// Where a write's values are held.
@@ -87,13 +102,16 @@ const CLAIM_ATTEMPTS: usize = 3;
 /// create); `new` is what the write leaves (`None` when the holder goes: a
 /// discarded stage revision). `stage` says which holder the write is.
 ///
-/// A write that leaves the type and fields as they were runs no statement.
-/// Any other takes the type's shared unique lock and then reads the type's
-/// field definitions (two statements), whatever the writer read before its
-/// transaction: a definition that turns `unique` on takes the lock
-/// exclusively (the `item_unique_definition_guard` trigger), so it either
-/// committed before and is read here, or waits for this write and then sees
-/// its values. A type with no unique field stops there.
+/// A write of the row that leaves the type and fields as they were runs no
+/// statement, or one when it changes the row's status (its references'
+/// `source_live_published`). Any other takes the type's shared unique lock
+/// and then reads the type's field definitions (two statements), whatever
+/// the writer read before its transaction: a definition that turns `unique`
+/// on takes the lock exclusively (the `item_unique_definition_guard`
+/// trigger), so it either committed before and is read here, or waits for
+/// this write and then sees its values. A type with neither a unique field
+/// nor a field that names items stops there; one whose references are as
+/// they were writes none.
 ///
 /// # Errors
 ///
@@ -108,16 +126,28 @@ pub async fn apply_row_effects(
 ) -> Result<()> {
     let Some(new) = new else {
         // The holder went: what it alone held is released. An item delete
-        // needs nothing: its claims go by the foreign key's cascade.
+        // needs nothing: its claims and references go by the foreign keys'
+        // cascades.
         if let Some(old) = old {
+            if let WriteStage::Pending(stage) = stage {
+                references::drop_stage(conn, &[old.id], stage).await?;
+            }
             release_unheld(conn, old.id).await?;
         }
         return Ok(());
     };
+    let status_changed = stage == WriteStage::Row && old.is_some_and(|o| o.status != new.status);
+    // A stage revision's values are compared with what it continues, which
+    // is Live's on the stage's first save: its references are written even
+    // when they are Live's, so they stay the stage's when Live changes.
     if let Some(old) = old
+        && stage == WriteStage::Row
         && old.item_type == new.item_type
         && (std::ptr::eq(old.fields, new.fields) || old.fields == new.fields)
     {
+        if status_changed {
+            references::sync_published(conn, &[new.id]).await?;
+        }
         return Ok(());
     }
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext('item_unique:' || $1))")
@@ -127,20 +157,32 @@ pub async fn apply_row_effects(
         .context("failed to take the type's unique lock")?;
     let definitions =
         crate::content::file_refs::load_field_definitions(conn, new.item_type).await?;
-    let fields = unique::unique_fields(&definitions);
     let retyped = old.is_some_and(|o| o.item_type != new.item_type);
-    if fields.is_empty() && !retyped {
-        return Ok(());
+    let fields = unique::unique_fields(&definitions);
+    if !fields.is_empty() || retyped {
+        claim_effects(conn, old, new, stage, &fields, retyped).await?;
     }
+    reference_effects(conn, old, new, stage, &definitions, retyped, status_changed).await
+}
 
-    let new_keys = unique::keys_of(&fields, new.fields);
+/// The unique claims of one write ([`apply_row_effects`]): claim what the
+/// new values add, release what no holder of the item holds any more.
+async fn claim_effects(
+    conn: &mut PgConnection,
+    old: Option<ItemRow<'_>>,
+    new: ItemRow<'_>,
+    stage: WriteStage,
+    fields: &[UniqueField<'_>],
+    retyped: bool,
+) -> Result<()> {
+    let new_keys = unique::keys_of(fields, new.fields);
     let old_keys = match old {
-        Some(o) if !retyped => unique::keys_of(&fields, o.fields),
+        Some(o) if !retyped => unique::keys_of(fields, o.fields),
         _ => BTreeSet::new(),
     };
     let added: Vec<(String, String)> = new_keys.difference(&old_keys).cloned().collect();
     if !added.is_empty() {
-        claim(conn, new, stage, &fields, added).await?;
+        claim(conn, new, stage, fields, added).await?;
     }
     if retyped && stage == WriteStage::Row && !fields.is_empty() {
         // The item's open stage revisions hold their values in the new type
@@ -148,19 +190,55 @@ pub async fn apply_row_effects(
         let names: Vec<&str> = fields.iter().map(|f| f.name).collect();
         for (stage_id, held) in holders(conn, new.id, &names).await? {
             let Some(stage_id) = stage_id else { continue };
-            let pending: Vec<(String, String)> = unique::keys_of(&fields, &held)
+            let pending: Vec<(String, String)> = unique::keys_of(fields, &held)
                 .difference(&new_keys)
                 .cloned()
                 .collect();
             if !pending.is_empty() {
-                claim(conn, new, WriteStage::Pending(stage_id), &fields, pending).await?;
+                claim(conn, new, WriteStage::Pending(stage_id), fields, pending).await?;
             }
         }
     }
     if retyped || !old_keys.is_subset(&new_keys) {
-        release_unheld_with(conn, new.id, new.item_type, &fields).await?;
+        release_unheld_with(conn, new.id, new.item_type, fields).await?;
     }
     Ok(())
+}
+
+/// The references of one write ([`apply_row_effects`]): the holder's rows
+/// rewritten when its references change, and `source_live_published` set
+/// when only the row's status does. A type with no field that names items
+/// writes nothing; a type change rewrites the rows whatever the new type
+/// holds, so the old type's go.
+async fn reference_effects(
+    conn: &mut PgConnection,
+    old: Option<ItemRow<'_>>,
+    new: ItemRow<'_>,
+    stage: WriteStage,
+    definitions: &[trovato_sdk::types::FieldDefinition],
+    retyped: bool,
+    status_changed: bool,
+) -> Result<()> {
+    if !retyped && !references::has_reference_fields(definitions) {
+        return Ok(());
+    }
+    let wanted = references::references_in(new.fields, definitions);
+    let unchanged = match old {
+        Some(o) => {
+            stage == WriteStage::Row
+                && !retyped
+                && references::references_in(o.fields, definitions) == wanted
+        }
+        // A new item: nothing to delete.
+        None => wanted.is_empty(),
+    };
+    if unchanged {
+        if status_changed {
+            references::sync_published(conn, &[new.id]).await?;
+        }
+        return Ok(());
+    }
+    references::write(conn, new.id, stage.pending(), &wanted).await
 }
 
 /// What became of the keys a claim's insert skipped, by who holds each now.

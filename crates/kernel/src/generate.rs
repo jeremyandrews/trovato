@@ -458,6 +458,7 @@ async fn claim_unique_values(
                     id: *id,
                     item_type: "blog",
                     fields,
+                    status: 1,
                 }),
                 crate::content::item_write::WriteStage::Row,
             )
