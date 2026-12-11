@@ -1,7 +1,7 @@
 //! The bulk actions a batch can run.
 //!
 //! One [`BulkActionRegistry`] is built at startup and held in `AppState`. The
-//! content list renders its action select from it, `/api/batch` refuses any
+//! content list renders its action select from it, `/api/v1/batch` refuses any
 //! name it does not hold, and the executor looks every batch's `operation_type`
 //! up in it. The permission sets an action needs live here and nowhere else.
 //!
@@ -47,7 +47,7 @@ pub enum BulkOp {
 /// One bulk action: its name, its label, who may run it and what it does.
 #[derive(Debug, Clone)]
 pub struct BulkAction {
-    /// The name a form posts and `/api/batch` takes as `operation_type`.
+    /// The name a form posts and `/api/v1/batch` takes as `operation_type`.
     pub name: String,
     /// The select's option, an English source the form templates translate.
     pub label: String,

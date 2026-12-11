@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! B81b: one batch executor for every content list bulk action and every
-//! `/api/batch` call.
+//! `/api/v1/batch` call.
 //!
 //! The content list used to run a bulk action inside the request, one item
-//! after another, and `/api/batch` recorded any name it was given and ran
+//! after another, and `/api/v1/batch` recorded any name it was given and ran
 //! nothing. These tests drive both through the real routes and read the
-//! batch record the way the page's script does: `GET /api/batch/{id}`.
+//! batch record the way the page's script does: `GET /api/v1/batch/{id}`.
 //!
 //! The tests that stop a run part way need the run to be at a known place.
 //! They hold a row lock on one item of the second chunk, so the executor is
@@ -172,8 +172,8 @@ fn batch_id_in(location: &str) -> String {
 }
 
 async fn batch(app: &TestApp, cookies: &str, ip: &str, id: &str) -> Value {
-    let (status, body) = get(app, cookies, &format!("/api/batch/{id}"), ip).await;
-    assert_eq!(status, StatusCode::OK, "GET /api/batch/{id}: {body}");
+    let (status, body) = get(app, cookies, &format!("/api/v1/batch/{id}"), ip).await;
+    assert_eq!(status, StatusCode::OK, "GET /api/v1/batch/{id}: {body}");
     serde_json::from_str(&body).unwrap()
 }
 
@@ -207,7 +207,7 @@ fn finished(state: &Value) -> bool {
     )
 }
 
-/// POST /api/batch as the user, with the page's token in the header.
+/// POST /api/v1/batch as the user, with the page's token in the header.
 async fn api_create(
     app: &TestApp,
     cookies: &str,
@@ -217,7 +217,7 @@ async fn api_create(
 ) -> StatusCode {
     let (_, page) = get(app, cookies, "/", ip).await;
     app.request_with_cookies(
-        Request::post("/api/batch")
+        Request::post("/api/v1/batch")
             .header("content-type", "application/json")
             .header("x-forwarded-for", ip)
             .header("X-CSRF-Token", token_in(&page))
@@ -268,7 +268,7 @@ fn a_large_publish_runs_in_three_chunks_and_reports() {
     });
 }
 
-/// `/api/batch` refuses a name nothing can run (400) and a registered name
+/// `/api/v1/batch` refuses a name nothing can run (400) and a registered name
 /// the caller may not run (403).
 #[test]
 fn the_batch_api_refuses_unregistered_and_unpermitted_names() {
@@ -337,7 +337,7 @@ fn a_cancelled_batch_stops_after_its_current_chunk() {
         let (_, page) = get(app, &cookies, "/admin/content", &ip).await;
         let cancel = app
             .request_with_cookies(
-                Request::post(format!("/api/batch/{id}/cancel"))
+                Request::post(format!("/api/v1/batch/{id}/cancel"))
                     .header("x-forwarded-for", &ip)
                     .header("X-CSRF-Token", token_in(&page))
                     .body(Body::empty())

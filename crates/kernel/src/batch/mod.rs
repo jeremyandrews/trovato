@@ -2,7 +2,7 @@
 //!
 //! This module provides an API for starting, monitoring, and retrieving
 //! results of long-running background operations. The bulk actions of the
-//! content list and `/api/batch` are the operations it runs: they are
+//! content list and `/api/v1/batch` are the operations it runs: they are
 //! registered in [`BulkActionRegistry`] and run by [`BatchExecutor`].
 
 mod actions;

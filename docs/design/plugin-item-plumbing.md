@@ -157,7 +157,7 @@ declaring plugin (`dispatch_to_plugin`) with one chunk:
 `edit` at execution time; the tap's `RequestState` carries the submitting user, so
 any `item-api` call it makes is judged as that user.
 
-**One executor.** Submitting (the content list form, or `POST /api/batch`) checks
+**One executor.** Submitting (the content list form, or `POST /api/v1/batch`) checks
 the action's permissions, creates the `BatchService` record (`operation_type` =
 action name, `params.item_ids`), and enqueues a kernel job through
 `enqueue_kernel_job` (`host/queue.rs:63`) under a reserved name, `__kernel_batch`,
@@ -175,9 +175,9 @@ actions load the chunk with one set query, decide `edit` per item through
 ("N item(s) published. M item(s) failed."). The executor never uses the background
 principal's authority; it always acts as the re-resolved submitting user.
 
-**`/api/batch`** accepts only registered action names and refuses anything else
+**`/api/v1/batch`** accepts only registered action names and refuses anything else
 with 400, so it no longer records intentions nothing will run. `/admin/content`
-redirects to itself with the batch id, and the page polls `GET /api/batch/{id}`
+redirects to itself with the batch id, and the page polls `GET /api/v1/batch/{id}`
 (a script file, not inline, for the CSP) to show progress and the final message.
 
 **As built (B81b).** Reality changed what is described above in several ways. The kernel actions are

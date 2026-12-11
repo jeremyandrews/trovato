@@ -3,7 +3,7 @@
  * list reloads with ?batch=<id> and shows where the run is. A selection that
  * fits in a request has already finished and the page says so on its own; a
  * larger one runs in the background, and this script asks
- * GET /api/batch/<id> until it ends, moving the bar and the count. When the
+ * GET /api/v1/batch/<id> until it ends, moving the bar and the count. When the
  * run ends it reloads the page, which writes the final message in the
  * reader's language.
  *
@@ -31,7 +31,7 @@
   }
 
   function poll() {
-    fetch("/api/batch/" + encodeURIComponent(id), {
+    fetch("/api/v1/batch/" + encodeURIComponent(id), {
       credentials: "same-origin",
       headers: { "Accept": "application/json" }
     })
@@ -66,7 +66,7 @@
   if (cancel) {
     cancel.addEventListener("click", function () {
       cancel.disabled = true;
-      Trovato.fetchJson("/api/batch/" + encodeURIComponent(id) + "/cancel", {
+      Trovato.fetchJson("/api/v1/batch/" + encodeURIComponent(id) + "/cancel", {
         method: "POST",
         json: {}
       }).catch(function () { cancel.disabled = false; });

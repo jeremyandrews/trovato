@@ -222,10 +222,9 @@ new `doc-convert` host interface can convert a stored DOCX, ODT, PDF or text
 file to Markdown (see `docs/plugin-capabilities.md`); the optional site config
 key `doc_convert` sets its limits.
 
-### `/api/batch` now refuses names nothing can run
+### `/api/v1/batch` now refuses names nothing can run
 
-**Who is affected:** anyone with a script or plugin that calls `POST /api/batch`
-(or `/api/v1/batch`). Nobody else needs to act. **Check before you upgrade:**
+**Who is affected:** anyone with a script or plugin that calls `POST /api/v1/batch`. Nobody else needs to act. **Check before you upgrade:**
 search your scripts for `operation_type`; a value other than a content list bulk
 action (`publish`, `unpublish`, `promote`, `demote`, `sticky`, `unsticky`,
 `delete`, `move_to_stage`) is affected.
@@ -237,7 +236,7 @@ name the caller may not run. `params.item_ids` (an array of item ids, at least
 one) is required, and `move_to_stage` also takes `params.stage`. A selection of
 up to 100 items has run when the call returns; a larger one runs in the
 background, 100 items at a time, as the user who submitted it, and
-`GET /api/batch/{id}` shows its progress. The content list's bulk form uses the
+`GET /api/v1/batch/{id}` shows its progress. The content list's bulk form uses the
 same path, so a large selection no longer runs inside one request.
 
 **No migration.** The kernel queue of batch jobs uses the existing

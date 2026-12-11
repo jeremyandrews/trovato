@@ -82,7 +82,7 @@ struct BatchProgressResponse {
 }
 
 /// Create a bulk action batch for `user` and start it: the one submit path of
-/// the content list form and `POST /api/batch`.
+/// the content list form and `POST /api/v1/batch`.
 ///
 /// A selection that fits in a request has run when this returns; a larger one
 /// is queued and a drain of the batch queue is started on a spawned task, so
@@ -118,7 +118,7 @@ pub(crate) async fn submit_batch(
 
 /// Create and start a bulk action batch.
 ///
-/// POST /api/batch
+/// POST /api/v1/batch
 async fn create_batch(
     State(state): State<AppState>,
     session: Session,
@@ -145,7 +145,7 @@ async fn create_batch(
 
 /// Get batch operation status.
 ///
-/// GET /api/batch/{id}
+/// GET /api/v1/batch/{id}
 async fn get_batch(
     State(state): State<AppState>,
     session: Session,
@@ -162,7 +162,7 @@ async fn get_batch(
 
 /// Cancel a batch operation.
 ///
-/// POST /api/batch/{id}/cancel
+/// POST /api/v1/batch/{id}/cancel
 async fn cancel_batch(
     State(state): State<AppState>,
     session: Session,
@@ -201,7 +201,7 @@ async fn cancel_batch(
 
 /// Delete a batch operation.
 ///
-/// DELETE /api/batch/{id}
+/// DELETE /api/v1/batch/{id}
 async fn delete_batch(
     State(state): State<AppState>,
     session: Session,

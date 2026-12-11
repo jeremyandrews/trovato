@@ -216,7 +216,7 @@ struct AppStateInner {
     /// Batch operations service.
     batch: Arc<BatchService>,
 
-    /// Runs the bulk actions of the content list and `/api/batch`; holds the
+    /// Runs the bulk actions of the content list and `/api/v1/batch`; holds the
     /// registry of them.
     batch_executor: Arc<crate::batch::BatchExecutor>,
 

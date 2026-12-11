@@ -682,7 +682,7 @@ failed and is left alone.
 ### Create Batch
 
 ```
-POST /api/batch
+POST /api/v1/batch
 Content-Type: application/json
 X-CSRF-Token: <token>
 
@@ -708,7 +708,7 @@ needs an edit permission and `publish content`, `delete` a delete permission).
 ### Get Status
 
 ```
-GET /api/batch/{id}
+GET /api/v1/batch/{id}
 ```
 
 Only the user who created the batch, or an administrator, can read it.
@@ -742,7 +742,7 @@ in `error`.
 ### Cancel Batch
 
 ```
-POST /api/batch/{id}/cancel
+POST /api/v1/batch/{id}/cancel
 ```
 
 Returns 409 if the operation already finished.
@@ -750,7 +750,7 @@ Returns 409 if the operation already finished.
 ### Delete Batch
 
 ```
-DELETE /api/batch/{id}
+DELETE /api/v1/batch/{id}
 ```
 
 **Response:** 204 No Content.

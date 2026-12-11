@@ -1,6 +1,6 @@
 //! The one executor of bulk actions.
 //!
-//! The content list form and `POST /api/batch` both create a batch record and
+//! The content list form and `POST /api/v1/batch` both create a batch record and
 //! hand it here. A batch of [`INLINE_MAX`] items or fewer runs in the request
 //! that submitted it; a larger one is queued as a kernel job
 //! ([`KERNEL_BATCH_PLUGIN`]) that the queue drain runs. Either way the work is
