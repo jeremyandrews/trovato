@@ -751,7 +751,7 @@ impl ContentTypeRegistry {
     /// error loading it is the caller's to treat as closed.
     pub async fn limited_fields(&self, type_name: &str, operation: &str) -> Result<Vec<String>> {
         let def = match self.inner.types.get(type_name) {
-            Some(def) => def,
+            Some(cached) => cached.def,
             None => match self.get_or_load(type_name).await? {
                 Some(def) => def,
                 None => return Ok(Vec::new()),
