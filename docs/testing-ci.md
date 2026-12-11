@@ -111,7 +111,10 @@ fixture four times. Now:
   minutes for runners after the build was done. So the Test job does not
   need Build tests: each shard sets up and then polls the run's artifacts
   for `prebuilt-tests` (stopping with Build tests' own conclusion if that
-  ends without one).
+  ends without one). The artifact is kept a day: re-running only a failed
+  shard reuses it within the day, and after that the shard fails saying to
+  re-run all jobs, which builds it again. A waiting shard holds its
+  runner; measured against `needs:`, the shards still finished sooner.
 
 `scripts/ci-test-shard.sh` with neither variable set builds and runs a
 shard by itself, as it always did; that is what a local run, the Coverage
@@ -307,7 +310,7 @@ in [the test pyramid](testing-pyramid.md).
 | One target's test time, twice its faster pass, calibrated | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
 | A shard's integration passes, its targets calibrated | 1100 s, and 1500 s of wall time, as measured (`shard_wall`) | the same |
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
-| A Test shard | 50 minutes: 20 to wait for Build tests (its own step cancel), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
+| A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
 
@@ -470,9 +473,11 @@ How each one measures:
   binaries, and shard 4's the kernel library too, which had a budget of its
   own, `shard4`). Setup and the wait for Build tests are left out; they
   vary with the runner and the queue, not with the tests. `cache-hit.txt`
-  is Build tests' rust-cache result (`true` or `false`; anything else
-  fails): a shard over budget after a build that restored no exact cache is
-  reported, not failed, as when the shards built.
+  says whether the passes ran on an exact rust-cache (`true` or `false`;
+  anything else fails), and a shard over budget without one is reported,
+  not failed: the dependency build used to be in the first pass. Since B219
+  the passes compile nothing, whatever Build tests restored, so the Test
+  job always writes `true` and an overrun always fails.
 - **Weights drift** and **Suite ratchet** need every shard, so they run in
   the *Test time budgets* job, which downloads every `test-timings-shard-N`
   artifacts after the Test shards; the two gates run when every shard
@@ -627,8 +632,8 @@ normalized test time; its first baseline is in `.config/ci-budgets.txt`.
 
 Each shard uploads its timings as the `test-timings-shard-N` artifact: one
 line per integration target per pass (`pass-N.txt`), one per integration test
-(`pass-N.tests`), each pass's seconds (`pass-N.time`), and whether Build tests
-restored an exact cache (`cache-hit.txt`). The Unit tests job uploads its two
+(`pass-N.tests`), each pass's seconds (`pass-N.time`), and `cache-hit.txt`
+(always `true` since B219, see "Shard" above). The Unit tests job uploads its two
 nextest JUnit reports as `unit-test-timings`, and the Doc tests job its
 `doc.txt` as `doc-test-timings`. To
 rebalance, take several recent runs' artifacts, divide each target's time

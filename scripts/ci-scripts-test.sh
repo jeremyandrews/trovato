@@ -194,6 +194,10 @@ case "$1 $2" in
     for a in "$@"; do
       if [ "$prev" = --test ]; then
         case "$a" in
+          # With FAKE_PARTS set, each part of a split bundle is its own
+          # binary (bundle.part<k>), so a target run from the wrong part shows.
+          ci_shard_bundle_all_[0-9]*) exe=$FAKE_BUNDLE; [ -z "${FAKE_PARTS:-}" ] || exe="$FAKE_BUNDLE.part${a##*_}"
+            echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"$a\",\"kind\":[\"test\"]},\"executable\":\"$exe\"}" ;;
           ci_shard_bundle_*) echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"$a\",\"kind\":[\"test\"]},\"executable\":\"$FAKE_BUNDLE\"}" ;;
           *) echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"$a\",\"kind\":[\"test\"]},\"executable\":\"${FAKE_REST:-/nowhere}/$(echo "$a" | tr - _)-0123abcd\",\"manifest_path\":\"${FAKE_PKG:-/nowhere}/Cargo.toml\"}" ;;
         esac
@@ -218,11 +222,14 @@ echo "host: x86_64-unknown-linux-gnu"
 EOF
 cat > "$WORK/bb/bundle" <<'EOF'
 #!/bin/sh
+# Called by another name (a part, bundle.part<k>), it lists FAKE_LIST.<name>
+# when there is one and logs under that name.
+me=$(basename "$0")
 if [ "$1" = --list ]; then
   [ -z "${FAKE_LIST_FAIL:-}" ] || exit 101
-  cat "$FAKE_LIST"; exit 0
+  if [ -r "$FAKE_LIST.$me" ]; then cat "$FAKE_LIST.$me"; else cat "$FAKE_LIST"; fi; exit 0
 fi
-echo "bundle $*" >> "$WORK_LOG"
+echo "$me $*" >> "$WORK_LOG"
 shift # --exact
 n=0; for a in "$@"; do case "$a" in -Z) break ;; esac; n=$((n + 1)); done
 printf '\nrunning %d tests\n' "$n"
@@ -330,7 +337,19 @@ fi
 if [ "$(grep -c '^module ' "$M2")" = 3 ] && [ "$(grep -c '^bundle ' "$M2")" = 2 ]; then pass "prebuild: the manifest names both parts and every target"; else fail "prebuild: the manifest names both parts and every target"; cat "$M2"; fi
 if ls "$K"/tests/ci_shard_bundle_all* > /dev/null 2>&1; then fail "prebuild: every generated part is removed on exit"; else pass "prebuild: every generated part is removed on exit"; fi
 expect "prebuilt: a shard runs from the parts" 0 pshard PREBUILT="$M2"
-logs "prebuilt: a target of the second part runs exactly its own tests" "bundle --exact dir_test::inner -Z"
+logs "prebuilt: a target of the first part runs exactly its own tests" "bundle --exact dir_test::inner -Z"
+# Each part its own binary with its own tests: a target must run from the
+# part that holds it (b_test is the second part's; the first lists none of
+# it, so running it from there runs nothing).
+ln -sf bundle "$WORK/bb/bundle.part1"; ln -sf bundle "$WORK/bb/bundle.part2"
+printf 'a_test::one: test\na_test::two: test\ndir_test::inner: test\n' > "$WORK/bundle.list.bundle.part1"
+printf 'b_test::solo: test\n' > "$WORK/bundle.list.bundle.part2"
+M3="$WORK/prebuilt/parts3.txt"
+expect "prebuild: each part its own binary" 0 pshard FAKE_PARTS=1 PREBUILD="$M3" BUNDLE_PARTS=2 SHARD= TOTAL_SHARDS=
+expect "prebuilt: a shard runs from parts that are separate binaries" 0 pshard FAKE_PARTS=1 PREBUILT="$M3"
+logs "prebuilt: a target of the first part runs from the first part" "bundle.part1 --exact a_test::one a_test::two -Z"
+logs "prebuilt: a target of the second part runs from the second part" "bundle.part2 --exact b_test::solo -Z"
+if grep -q "bundle.part1 --exact b_test" "$WORK/bundle.log"; then fail "prebuilt: and not from the first"; else pass "prebuilt: and not from the first"; fi
 expect "prebuild: BUNDLE_PARTS without PREBUILD is refused" 1 bshard BUNDLE_PARTS=2
 expect "prebuilt: a missing manifest fails" 1 pshard PREBUILT="$WORK/prebuilt/none.txt"
 expect "prebuilt: PREBUILD and PREBUILT at once fail" 1 pshard PREBUILD="$M.2" PREBUILT="$M"
@@ -603,6 +622,16 @@ expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$
 expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
 expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 expect "budgets: without its index_min line the suite gate fails" 1 env BUDGETS="$WORK/missing-index_min.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+
+# A Test shard's passes compile nothing (B219), so no cache result may
+# excuse its overrun: the shard records `true` itself and takes no other
+# job's cache-hit.txt.
+awk '/^  test:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.github/workflows/ci.yml" > "$WORK/test-job"
+if grep -qE '^          echo true > target/ci-timings/cache-hit\.txt$' "$WORK/test-job" && [ "$(grep -c 'cache-hit' "$WORK/test-job")" -eq 1 ]; then
+  pass "test job: an overrun fails whatever Build tests' cache restored"
+else
+  fail "test job: an overrun fails whatever Build tests' cache restored"; grep -n 'cache-hit' "$WORK/test-job" | sed 's/^/     /'
+fi
 
 # The Test time budgets job runs after failed shards too, for its summary;
 # its gates wait for every shard to pass.

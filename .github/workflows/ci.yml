@@ -282,7 +282,6 @@ jobs:
       # third entry against the 10 GB (see the Clippy job's note). Only this
       # job saves it.
       - uses: Swatinem/rust-cache@v2
-        id: cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: profile-${{ steps.profile.outputs.hash }}-test
@@ -336,12 +335,8 @@ jobs:
         run: |
           set -euo pipefail
           m=target/ci-prebuilt/manifest.txt
-          # Whether the build restored rust-cache's exact key, for the shard
-          # budgets' cache-hit.txt (see the Test job).
-          echo "${{ steps.cache.outputs.cache-hit || 'false' }}" > target/ci-prebuilt/cache-hit.txt
           {
             echo "$m"
-            echo target/ci-prebuilt/cache-hit.txt
             awk '$1 == "bundle" || $1 == "bin" { print $2 } $1 == "test" { print $4 }' "$m" | sed "s|^$PWD/||"
             ls plugins/*/*.wasm plugins/ritrovo_importer/BUILT_FROM
           } > "$RUNNER_TEMP/prebuilt-files"
@@ -451,7 +446,6 @@ jobs:
       # it carries `-- trovato:contract <release>: <reason>`. First, on its own,
       # so a failure says what it is; the unit test step reuses its build.
       - name: Migration compatibility rule
-        id: rule
         run: cargo nextest run --no-fail-fast --workspace --lib --profile ci -E 'test(migration_rule)'
 
       # A failing rule must not hide the unit tests, nor the library's the
@@ -555,14 +549,15 @@ jobs:
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang, not to time a run,
     # in two parts since B219. The wait for Build tests' artifact has its
-    # own 20 minutes (its step below): Build tests takes about eight and
-    # was queued up to five more behind other runs' jobs (run 48730882859).
-    # The 30 after it are the cancel the shard budgets were always set
-    # against: setup, download and unpacking (about three minutes) and the
+    # own 40 minutes (its step below): Build tests' 25 minute cancel and
+    # 15 of queueing; it takes about eight and was queued up to eight more
+    # behind other runs' jobs (runs 48730882859, 48754170191). The 30
+    # after it are the cancel the shard budgets were always set against:
+    # setup, download and unpacking (about three minutes) and the
     # two integration passes (`shard_wall` in .config/ci-budgets.txt keeps
     # them inside it). Before B219 each shard built its own binaries and
     # took 17 to 27 minutes under a 30 minute cancel.
-    timeout-minutes: 50
+    timeout-minutes: 70
     outputs:
       # The shard count, for the Test time budgets job.
       count: ${{ steps.count.outputs.count }}
@@ -659,27 +654,42 @@ jobs:
 
       # Polls this run's artifacts for Build tests' (in the background of
       # every shard's setup above, Build tests has been building), and stops
-      # with Build tests' own conclusion if it ends without one. One call a
-      # poll, and the job list every fourth: four shards for even the step's
-      # whole 20 minutes stay far inside the token's API limit.
+      # with Build tests' own conclusion if it ends without one. A poll every
+      # 20 s and the job list every third: about 30 calls a shard for a
+      # build of eight minutes, and at most 160 over the step's whole 40, so
+      # several runs at once stay inside the token's 1,000 calls an hour.
+      #
+      # The step's 40 minutes are Build tests' own 25 minute cancel and 15
+      # of queueing behind other runs' jobs (it waited up to eight in B219's
+      # runs). Once Build tests has started, its cancel ends the wait first.
+      #
+      # The artifact is kept a day (Build tests' upload). Re-running a failed
+      # shard within the day reuses it; after that it has expired and the
+      # shard says to re-run all jobs, which builds it again.
       - name: Wait for Build tests
-        timeout-minutes: 20
+        timeout-minutes: 40
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           start=$(date +%s); n=0
-          until [ "$(gh api "$api/artifacts?name=prebuilt-tests" --jq .total_count)" -gt 0 ]; do
+          while :; do
+            state=$(gh api "$api/artifacts?name=prebuilt-tests" --jq 'if any(.artifacts[]; .expired | not) then "ready" elif .total_count > 0 then "expired" else "none" end')
+            [ "$state" = ready ] && break
+            if [ "$state" = expired ]; then
+              echo "::error::Build tests' prebuilt-tests artifact has expired (it is kept a day); re-run all jobs, not only the failed ones, to build it again"
+              exit 1
+            fi
             n=$((n + 1))
-            if [ $((n % 4)) = 0 ]; then
+            if [ $((n % 3)) = 0 ]; then
               c=$(gh api "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "Build tests") | .conclusion // ""')
               if [ -n "$c" ] && [ "$c" != success ]; then
                 echo "::error::Build tests ended $c, so there are no tests to run"
                 exit 1
               fi
             fi
-            sleep 10
+            sleep 20
           done
           echo "waited $(( $(date +%s) - start )) s for Build tests"
 
@@ -933,13 +943,15 @@ jobs:
       # The per shard budget: this shard's two integration passes against
       # `shard` in .config/ci-budgets.txt, with its ten most expensive
       # targets. Since B219 a pass builds nothing, so the budget is its
-      # tests and the script's setup. The cache result copied here, into the
-      # timings the artifact keeps, is Build tests' (a shard has no cache);
-      # the gate reports rather than fails a shard over budget without one.
+      # tests and the script's setup. The gate reports rather than fails a
+      # shard over budget that restored no exact cache, which excused the
+      # dependency build a pass used to include. A pass compiles nothing
+      # now, so a cold cache (Build tests') cannot slow it: the shard
+      # records `true`, and an overrun always fails.
       - name: Shard time budget
         if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
         run: |
-          cp target/ci-prebuilt/cache-hit.txt target/ci-timings/cache-hit.txt
+          echo true > target/ci-timings/cache-hit.txt
           ./scripts/ci-time-budgets.sh shard target/ci-timings ${{ matrix.shard }}
 
       # The measured times, kept so the partition in .config/ci-test-weights.txt
