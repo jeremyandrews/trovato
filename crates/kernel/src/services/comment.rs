@@ -415,34 +415,7 @@ mod tests {
 
     #[test]
     fn repeated_unreadable_comment_answers_warn_once() {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct Captured(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-            type Writer = Captured;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
-        let captured = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(captured.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let ((), log) = crate::test_log::capture_logs(tracing::Level::INFO, || {
             for _ in 0..3 {
                 assert_eq!(
                     comment_tap_verdict([("warning_capture_plugin", "bad")]),
@@ -450,7 +423,6 @@ mod tests {
                 );
             }
         });
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert_eq!(
             log.lines()
                 .filter(|line| line.contains("WARN")
