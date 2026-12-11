@@ -102,6 +102,7 @@ trovato-kernel::background_item_api_test 26.5
 trovato-kernel::blog_listing_test 4.2
 trovato-kernel::book_tree_test 7.7
 trovato-kernel::breadcrumb_trail_test 5.2
+trovato-kernel::bulk_action_test 24.8
 trovato-kernel::cache_metrics_test 5.8 0.7
 trovato-kernel::cache_test 6.1 0.5
 trovato-kernel::category_reference_import_test 2.0
