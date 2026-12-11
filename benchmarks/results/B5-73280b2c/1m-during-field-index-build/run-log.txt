@@ -1,0 +1,12 @@
+2026-12-09T20:30:24Z redis: deleted 0 non-session keys
+2026-12-09T20:30:27Z server started pid 90261 against trovato_1m
+2026-12-09T20:30:27Z smoke / -> 200
+2026-12-09T20:30:27Z smoke /blog/feed.xml -> 200
+2026-12-09T20:30:33Z smoke /blog/tag/topic-1 -> 200
+2026-12-09T20:30:44Z smoke /search?q=river -> 200
+2026-12-09T20:31:04Z BEGIN warm-anonymous: scripts/bench.sh --pages front item feed category --runs 3 --requests 2000 --label 1m --out benchmarks/results/B5-73280b2c/1m/warm-anonymous.json
+2026-12-09T21:45:36Z END warm-anonymous rc=1; over the part: host_busy=12.2 kw1_busy=7.8 neighbor_load=4.4
+2026-12-09T21:45:56Z BEGIN warm-admin: scripts/bench.sh --pages admin --login gen_admin:bench-password-1 --runs 3 --requests 2000 --label 1m --out benchmarks/results/B5-73280b2c/1m/warm-admin.json
+2026-12-09T22:10:53Z END warm-admin rc=0; over the part: host_busy=12.8 kw1_busy=7.6 neighbor_load=5.2
+2026-12-09T22:11:13Z BEGIN cold-anonymous: scripts/bench.sh --cold --pages item front category --runs 3 --label 1m --out benchmarks/results/B5-73280b2c/1m/cold-anonymous.json
+2026-12-09T22:31:32Z stopped: the server was building the item field index (filter_values backfill, then CREATE INDEX CONCURRENTLY item_fx_blog__field_tags) from 20:30Z to 22:30:37Z, during these runs; kept as evidence, not the baseline

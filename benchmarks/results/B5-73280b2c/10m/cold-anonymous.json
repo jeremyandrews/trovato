@@ -1,0 +1,75 @@
+{
+  "label": "10m",
+  "requests": 200,
+  "concurrency": 1,
+  "cold": true,
+  "signed_in": false,
+  "pages": {
+    "category": {
+      "path": "/blog/tag/topic-1",
+      "median_ms": 474.451935,
+      "p99_ms": 1250.331839,
+      "runs": [
+        {
+          "median_ms": 474.451935,
+          "p99_ms": 1182.488905,
+          "errors": 0
+        },
+        {
+          "median_ms": 472.025915,
+          "p99_ms": 1250.331839,
+          "errors": 0
+        },
+        {
+          "median_ms": 476.16927599999997,
+          "p99_ms": 1295.169015,
+          "errors": 0
+        }
+      ]
+    },
+    "front": {
+      "path": "/",
+      "median_ms": 81.153483,
+      "p99_ms": 196.331375,
+      "runs": [
+        {
+          "median_ms": 83.52549300000001,
+          "p99_ms": 196.331375,
+          "errors": 0
+        },
+        {
+          "median_ms": 81.153483,
+          "p99_ms": 202.11906,
+          "errors": 0
+        },
+        {
+          "median_ms": 71.986938,
+          "p99_ms": 178.924111,
+          "errors": 0
+        }
+      ]
+    },
+    "item": {
+      "path": "/item/a591c6c4-50e5-480f-1005-e982d8a76703",
+      "median_ms": 34.568784,
+      "p99_ms": 120.493471,
+      "runs": [
+        {
+          "median_ms": 32.388895,
+          "p99_ms": 120.493471,
+          "errors": 0
+        },
+        {
+          "median_ms": 34.568784,
+          "p99_ms": 113.686138,
+          "errors": 0
+        },
+        {
+          "median_ms": 45.491009999999996,
+          "p99_ms": 122.908078,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

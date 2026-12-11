@@ -1,0 +1,95 @@
+# B5 system info, collected 2026-12-09T01:54:06Z
+BASE: 73280b2cb31b43231f2fa192c72c00184df3b2c0
+
+## Node kw1.pozza (kubectl get node kw1.pozza -o json, excerpt)
+capacity: {"cpu":"8","ephemeral-storage":"125723628Ki","hugepages-1Gi":"0","hugepages-2Mi":"0","memory":"65814680Ki","pods":"110"}
+allocatable: {"cpu":"7","ephemeral-storage":"111571928077","hugepages-1Gi":"0","hugepages-2Mi":"0","memory":"63205528Ki","pods":"110"}
+nodeInfo: {"architecture":"amd64","bootID":"ff2c91e0-15d1-422d-bd0e-614c8ea5311a","containerRuntimeVersion":"containerd://2.3.4-k3s1.36","kernelVersion":"6.19.10-300.fc44.x86_64","kubeProxyVersion":"","kubeletVersion":"v1.36.5+k3s1","machineID":"14467fa8fe514356ad31e20410b3b9be","operatingSystem":"linux","osImage":"Fedora Linux 44 (Cloud Edition)","systemUUID":"14467fa8-fe51-4356-ad31-e20410b3b9be"}
+labels: {"beta.kubernetes.io/arch":"amd64","beta.kubernetes.io/instance-type":"k3s","beta.kubernetes.io/os":"linux","failure-domain.beta.kubernetes.io/zone":"epyc","kubernetes.io/arch":"amd64","kubernetes.io/hostname":"kw1.pozza","kubernetes.io/os":"linux","node.kubernetes.io/instance-type":"k3s","plan.upgrade.cattle.io/agent-plan":"2338042de5ae9232c684cf3cdfe71221139d7160ab6b3548abcafd83","pozza/role":"amd64-worker","topology.kubernetes.io/zone":"epyc"}
+taints: [{"effect":"NoSchedule","key":"pozza/amd64","value":"true"}]
+
+## Workbench container
+### uname -a
+Linux bench 6.19.10-300.fc44.x86_64 #1 SMP PREEMPT_DYNAMIC Wed Mar 25 18:23:49 UTC 2026 x86_64 GNU/Linux
+### nproc
+8
+### free -h
+               total        used        free      shared  buff/cache   available
+Mem:            62Gi       1.8Gi        46Gi        16Mi        15Gi        60Gi
+Swap:             0B          0B          0B
+### lscpu
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           48 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  8
+On-line CPU(s) list:                     0-7
+Vendor ID:                               AuthenticAMD
+Model name:                              AMD EPYC 7302 16-Core Processor
+CPU family:                              23
+Model:                                   49
+Thread(s) per core:                      1
+Core(s) per socket:                      8
+Socket(s):                               1
+Stepping:                                0
+BogoMIPS:                                5988.74
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm rep_good nopl xtopology cpuid extd_apicid tsc_known_freq pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy svm cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw perfctr_core ssbd ibrs ibpb stibp vmmcall fsgsbase tsc_adjust bmi1 avx2 smep bmi2 rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 clzero xsaveerptr wbnoinvd arat npt lbrv nrip_save tsc_scale vmcb_clean flushbyasid pausefilter pfthreshold v_vmsave_vmload vgif umip rdpid overflow_recov succor arch_capabilities
+Virtualization:                          AMD-V
+Hypervisor vendor:                       KVM
+Virtualization type:                     full
+L1d cache:                               512 KiB (8 instances)
+L1i cache:                               512 KiB (8 instances)
+L2 cache:                                4 MiB (8 instances)
+L3 cache:                                128 MiB (8 instances)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-7
+Vulnerability Gather data sampling:      Not affected
+Vulnerability Ghostwrite:                Not affected
+Vulnerability Indirect target selection: Not affected
+Vulnerability Itlb multihit:             Not affected
+Vulnerability L1tf:                      Not affected
+Vulnerability Mds:                       Not affected
+Vulnerability Meltdown:                  Not affected
+Vulnerability Mmio stale data:           Not affected
+Vulnerability Old microcode:             Not affected
+Vulnerability Reg file data sampling:    Not affected
+Vulnerability Retbleed:                  Mitigation; untrained return thunk; SMT disabled
+Vulnerability Spec rstack overflow:      Mitigation; SMT disabled
+Vulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl
+Vulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization
+Vulnerability Spectre v2:                Mitigation; Retpolines; IBPB conditional; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI Not affected
+Vulnerability Srbds:                     Not affected
+Vulnerability Tsa:                       Not affected
+Vulnerability Tsx async abort:           Not affected
+Vulnerability Vmscape:                   Not affected
+### df -h /work
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda3       120G   15G  104G  13% /work
+### lsblk
+NAME  SIZE ROTA MODEL
+sda   120G    0 QEMU HARDDISK   
+sr0     4M    1 QEMU DVD-ROM    
+sda rotational=0
+### rustc / cargo
+rustc 1.97.0 (2d8144b78 2026-07-07)
+cargo 1.97.0 (c980f4866 2026-06-30)
+### postgres --version
+postgres (PostgreSQL) 16.16 (Debian 16.16-1.pgdg13+1)
+### redis-server --version
+Redis server v=7.4.12 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=13f1be1732592706
+### PostgreSQL settings (image defaults, unchanged)
+checkpoint_timeout = 300 s
+effective_cache_size = 524288 8kB
+fsync = on
+jit = on
+maintenance_work_mem = 65536 kB
+max_connections = 100
+max_parallel_workers_per_gather = 2
+max_wal_size = 1024 MB
+random_page_cost = 4
+shared_buffers = 16384 8kB
+synchronous_commit = on
+wal_buffers = 512 8kB
+work_mem = 4096 kB
+### Pod notes
+One pod (trovato-bench-b5/bench) on kw1.pozza: postgres:16, redis:7, rust:1.97.0-bookworm workbench; shared network namespace; no CPU or memory requests or limits. PostgreSQL data and the workbench on local-path PVCs (same disk, /dev/sda3). /dev/shm for postgres is a 2Gi memory emptyDir (a container's default is 64 MiB).

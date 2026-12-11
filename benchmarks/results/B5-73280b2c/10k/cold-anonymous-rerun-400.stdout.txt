@@ -1,0 +1,10 @@
+--cold: concurrency forced to 1, no warmup, 400 requests per page per run
+(--concurrency 8 ignored: a cold request is never raced by another)
+category run 1: median 22.90 ms, p99 101.78 ms, 0 errors
+front run 1: median 32.33 ms, p99 141.38 ms, 0 errors
+item run 1: median 11.30 ms, p99 72.95 ms, 0 errors
+| page | median ms | p99 ms | runs (median / p99) | errors |
+|---|---|---|---|---|
+| category | 22.90 | 101.78 | 22.90 / 101.78 | 0 |
+| front | 32.33 | 141.38 | 32.33 / 141.38 | 0 |
+| item | 11.30 | 72.95 | 11.30 / 72.95 | 0 |

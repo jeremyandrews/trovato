@@ -1,0 +1,6 @@
+admin run 1: median 306.43 ms, p99 1982.69 ms, 0 errors
+admin run 2: median 297.23 ms, p99 1730.42 ms, 0 errors
+admin run 3: median 286.79 ms, p99 1678.57 ms, 0 errors
+| page | median ms | p99 ms | runs (median / p99) | errors |
+|---|---|---|---|---|
+| admin | 297.23 | 1730.42 | 306.43 / 1982.69, 297.23 / 1730.42, 286.79 / 1678.57 | 0 |

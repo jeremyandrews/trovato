@@ -1,0 +1,7 @@
+# Neighbor load over each part, sampled afterwards from the cluster Prometheus
+# (read only, through the API server proxy) on 2026-12-11, for the parts whose
+# run-log.txt END line has none. Same queries as scripts/measure.sh neighbor():
+# rate over the part (begin to end), evaluated at its end.
+# part begin end host_busy kw1_busy neighbor_load
+# 10m warm-admin: its END line was lost when the step runner was swapped; the window ends 20 s before cold-anonymous began.
+warm-admin 2026-12-10T13:09:51Z 2026-12-10T18:49:48Z host_busy=15.9 kw1_busy=7.6 neighbor_load=8.3

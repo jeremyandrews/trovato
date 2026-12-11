@@ -1,0 +1,3 @@
+#!/bin/bash
+# Run a bash command in the bench pod's workbench container.
+exec "$(dirname "$0")/k" -n trovato-bench-b5 exec bench -c workbench -- bash -lc "export CARGO_HOME=/work/cargo-home RUSTUP_HOME=/work/rustup-home CARGO_TARGET_DIR=/work/target PATH=/work/cargo-home/bin:/usr/local/cargo/bin:\$PATH; $1"
