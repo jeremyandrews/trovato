@@ -9,7 +9,7 @@ dependencies = []
 implements = [
     "tap_ranked_candidates",
     "tap_menu",
-    "tap_api",
+    "tap_page",
 ]
 weight = 0
 

@@ -97,7 +97,7 @@ fn ids_in_order(rows: &[serde_json::Value]) -> Vec<String> {
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("GET", ADMIN_PATH, "status")
+        MenuRoute::route("GET", ADMIN_PATH, "status")
             .title("Semantic search")
             .permission(ADMIN_PERMISSION)
             .parent("/admin/config/search"),
@@ -106,7 +106,7 @@ pub fn tap_menu() -> Vec<MenuRoute> {
 
 /// Serve one request.
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "status" => status_page(),
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].path, ADMIN_PATH);
         assert_eq!(routes[0].permission, ADMIN_PERMISSION);
-        assert_eq!(routes[0].handler_type, "api");
+        assert_eq!(routes[0].handler_type, "route");
     }
 
     #[test]
