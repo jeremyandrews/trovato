@@ -22,7 +22,7 @@ use common::{TestApp, defer_cleanup, extract_cookies, form_fields, run_test};
 use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::plugin::blog_plugins::{self, BlogPolicy, MemberRefusal};
-use trovato_kernel::services::blog_roles;
+use trovato_kernel::services::{blog_roles, tenant_service};
 use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
 
@@ -506,6 +506,50 @@ fn a_refused_blog_is_shown_again_with_its_errors() {
         assert!(html.contains(&nobody), "the owner typed is kept");
         let made: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenant WHERE machine_name = $1")
             .bind("Bad Name")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(made, 0);
+
+        // The anonymous account has a row but is nobody: it owns no blog,
+        // on the screen or through the service the CLI calls.
+        let machine = format!("bg4j-anon-{}", suffix());
+        own_blog(app, &machine);
+        let (_, html) = get(app, NETWORK_HOST, &cookies, "/admin/network/blogs").await;
+        let body = format!(
+            "{}&machine_name={machine}&name=X&owner=anonymous&domain=",
+            form_fields(&html, "network_blog_create_form")
+        );
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/network/blogs")
+                    .header(header::HOST, NETWORK_HOST)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = text_of(response).await;
+        assert!(html.contains("owner-error"), "{html}");
+        let refused = tenant_service::create_blog(
+            &app.db,
+            "X",
+            &machine,
+            Uuid::nil(),
+            Some(BASE_DOMAIN),
+            Some(NETWORK_HOST),
+            None,
+        )
+        .await
+        .expect_err("the anonymous account owns no blog");
+        assert_eq!(
+            refused.downcast_ref::<tenant_service::Refusal>(),
+            Some(&tenant_service::Refusal::NoSuchUser(Uuid::nil()))
+        );
+        let made: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenant WHERE machine_name = $1")
+            .bind(&machine)
             .fetch_one(&app.db)
             .await
             .unwrap();

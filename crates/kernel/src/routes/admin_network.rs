@@ -180,11 +180,13 @@ fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
 
 /// The account `name_or_mail` names: its exact username, else its email
 /// address. The network administrator may learn whether an account exists.
+/// The anonymous account is never found: it is nobody.
 async fn find_account(state: &AppState, name_or_mail: &str) -> anyhow::Result<Option<User>> {
-    if let Some(user) = User::find_by_name(state.db(), name_or_mail).await? {
-        return Ok(Some(user));
-    }
-    User::find_by_mail(state.db(), name_or_mail).await
+    let user = match User::find_by_name(state.db(), name_or_mail).await? {
+        Some(user) => Some(user),
+        None => User::find_by_mail(state.db(), name_or_mail).await?,
+    };
+    Ok(user.filter(|user| !user.id.is_nil()))
 }
 
 /// How a policy is named on the screens.

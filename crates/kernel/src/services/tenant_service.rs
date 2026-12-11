@@ -145,9 +145,12 @@ pub async fn create_blog_with_id(
     if let Some(hostname) = &custom_domain {
         refuse_taken(pool, hostname).await?;
     }
-    if crate::models::User::find_by_id(pool, owner_user_id)
-        .await?
-        .is_none()
+    // The anonymous account (the nil id) has a row but is nobody: it cannot
+    // sign in, so it can own nothing.
+    if owner_user_id.is_nil()
+        || crate::models::User::find_by_id(pool, owner_user_id)
+            .await?
+            .is_none()
     {
         return Err(Refusal::NoSuchUser(owner_user_id).into());
     }

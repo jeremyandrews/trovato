@@ -270,19 +270,48 @@ async fn send(
     cookies: &str,
     method: Method,
     path: &str,
-    body: Option<serde_json::Value>,
+    body: Option<RowBody>,
 ) -> (StatusCode, String) {
     let mut builder = Request::builder()
         .method(method.clone())
         .uri(path)
         .header(header::HOST, host);
+    let mut token = String::new();
     if method != Method::GET {
-        builder = builder.header("X-CSRF-Token", csrf(app, host, cookies).await);
+        token = csrf(app, host, cookies).await;
+        builder = builder.header("X-CSRF-Token", &token);
     }
     let request = match body {
-        Some(body) => builder
+        Some(RowBody::Json(body)) => builder
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string())),
+        Some(RowBody::Form(fields)) => builder
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(
+                fields.replace("{token}", &urlencoding::encode(&token)),
+            )),
+        Some(RowBody::RenderedForm {
+            page,
+            form_id,
+            fields,
+        }) => {
+            let response = app
+                .request_with_cookies(
+                    Request::get(page.as_str())
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .unwrap(),
+                    cookies,
+                )
+                .await;
+            let html = text_of(response).await;
+            builder
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "{}&{fields}",
+                    common::form_fields(&html, &form_id)
+                )))
+        }
         None => builder.body(Body::empty()),
     }
     .unwrap();
@@ -498,14 +527,37 @@ enum Expect {
     /// (a page, a refusal, a form error): the rows of [`ROUTE_ROWS`], one
     /// per route that takes nothing of B's or is a network page.
     NoLeak,
+    /// As [`Expect::NoLeak`], but `503` is also the route's answer where
+    /// its plugin does not run: the kernel's OAuth endpoints, which answer
+    /// "OAuth not enabled" on a blog without `trovato_oauth2` (part 10) as
+    /// a single site without it does.
+    NoLeakOrNotRunHere,
 }
 
 struct Row {
     description: String,
     method: Method,
     path: String,
-    body: Option<serde_json::Value>,
+    body: Option<RowBody>,
     expect: Expect,
+}
+
+/// What a row sends.
+#[derive(Clone)]
+enum RowBody {
+    /// A JSON body, as the JSON APIs take.
+    Json(serde_json::Value),
+    /// A form body, as the kernel's forms post it; `{token}` is replaced
+    /// with the session's CSRF token, so the handler is reached.
+    Form(String),
+    /// The form `form_id` as the page `page` renders it on the same host
+    /// (its token and build id), with `fields` added: a kernel form's
+    /// handler checks both before anything else.
+    RenderedForm {
+        page: String,
+        form_id: String,
+        fields: String,
+    },
 }
 
 fn row(description: &str, method: Method, path: String, expect: Expect) -> Row {
@@ -526,7 +578,15 @@ fn row_with(
     expect: Expect,
 ) -> Row {
     Row {
-        body: Some(body),
+        body: Some(RowBody::Json(body)),
+        ..row(description, method, path, expect)
+    }
+}
+
+/// A row posting the form fields `form` (`{token}` the CSRF token).
+fn row_form(description: &str, method: Method, path: String, form: &str, expect: Expect) -> Row {
+    Row {
+        body: Some(RowBody::Form(form.to_string())),
         ..row(description, method, path, expect)
     }
 }
@@ -945,19 +1005,62 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             .routes
             .iter()
             .map(|route| route.path.clone())
-            .chain(query.display.canonical_url.clone())
-            .filter(|path| !path.contains('{'));
+            .chain(query.display.canonical_url.clone());
         for path in own_paths {
+            // A route taking an argument is asked with B's tag id in it:
+            // an argument B alone has, which may be refused but must not
+            // show B.
+            let (path, expect) = if path.contains('{') {
+                (with_arguments(&path, &tag.to_string()), Expect::NoLeak)
+            } else {
+                (path, absent)
+            };
             rows.push(row(
                 &format!("gather {id} at {path}"),
                 Method::GET,
                 path,
-                absent,
+                expect,
+            ));
+        }
+    }
+    // Every feed the gathers serve, RSS and Atom.
+    let queries = app.state.gather().list_queries();
+    for feed in trovato_kernel::routes::feed::plan_feeds(&queries).feeds() {
+        let paths = std::iter::once(feed.path.clone())
+            .filter(|_| feed.served)
+            .chain(feed.atom.clone().filter(|_| feed.serves_atom));
+        for path in paths {
+            let (path, expect) = if path.contains('{') {
+                (with_arguments(&path, &tag.to_string()), Expect::NoLeak)
+            } else if BROKEN_GATHERS.contains(&feed.query_id.as_str()) {
+                (path, Expect::AbsentFromBroken)
+            } else {
+                (path, Expect::Absent)
+            };
+            rows.push(row(
+                &format!("gather {} feed {path}", feed.query_id),
+                Method::GET,
+                path,
+                expect,
             ));
         }
     }
     rows.extend(route_rows(b, true));
     rows
+}
+
+/// `pattern` with every `{segment}` replaced by `value`.
+fn with_arguments(pattern: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = pattern;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let close = rest[open..].find('}').map_or(rest.len(), |c| open + c + 1);
+        out.push_str(value);
+        rest = &rest[close..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Listings that show B's marker on B's own host; the matching rows on A
@@ -991,6 +1094,9 @@ fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<Stri
         Expect::Refused => status.is_client_error() && !leaked,
         Expect::AbsentFromBroken => !leaked,
         Expect::NoLeak => !status.is_server_error() && !leaked,
+        Expect::NoLeakOrNotRunHere => {
+            (!status.is_server_error() || status == StatusCode::SERVICE_UNAVAILABLE) && !leaked
+        }
         Expect::Absent => (status.is_success() || status == StatusCode::NOT_FOUND) && !leaked,
     };
     (!ok).then(|| {
@@ -1016,9 +1122,11 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
         let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, cookies_network) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, _tenant_a) = seed_blog(app, "bg4d-a", admin).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4d-a", admin).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4d-b", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
+        // A's own things, whose forms the form rows post to B's paths.
+        let own = seed_b(app, tenant_a, admin).await;
         let (_, cookies) = admin_on(app, &host_a).await;
 
         // Positive controls: the same listings on B's own host do show B's
@@ -1057,7 +1165,7 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
             ));
         }
 
-        for row in read_rows(app, &b) {
+        for row in read_rows(app, &b).into_iter().chain(b_form_rows(&b, &own)) {
             let (status, body) = send(
                 app,
                 &host_a,
@@ -1070,6 +1178,28 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
             if let Some(failure) = judge(&row, status, &body, &b.marker) {
                 failures.push(failure);
             }
+        }
+
+        // The positive control: the form the rows posted, sent to A's own
+        // comment, is taken, so B's 404s are the blog filter and not a
+        // form the handler refused.
+        let (status, _) = send(
+            app,
+            &host_a,
+            &cookies,
+            Method::POST,
+            &format!("/admin/content/comments/{}/approve", own.comment),
+            Some(RowBody::RenderedForm {
+                page: "/admin/content/comments".to_string(),
+                form_id: "comment_actions_form".to_string(),
+                fields: String::new(),
+            }),
+        )
+        .await;
+        if !status.is_redirection() {
+            failures.push(format!(
+                "positive control: approving A's own comment with its form got {status}"
+            ));
         }
 
         // The refused writes left B as it was.
@@ -1345,6 +1475,30 @@ async fn b_is_intact(app: &TestApp, b: &BlogB) -> Vec<String> {
         .fetch_optional(&app.db)
         .await
         .expect("B's comment");
+    // Both were seeded published; an approve, spam or unpublish action from
+    // A must not move them.
+    let comment_status: Option<i16> =
+        sqlx::query_scalar("SELECT status::smallint FROM comment WHERE id = $1")
+            .bind(b.comment)
+            .fetch_optional(&app.db)
+            .await
+            .expect("B's comment status");
+    if comment_status.is_some_and(|status| status != 1) {
+        failures.push(format!(
+            "B's comment status changed from A: {comment_status:?}, not 1"
+        ));
+    }
+    let item_status: Option<i16> =
+        sqlx::query_scalar("SELECT status::smallint FROM item WHERE id = $1")
+            .bind(b.item)
+            .fetch_optional(&app.db)
+            .await
+            .expect("B's item status");
+    if item_status.is_some_and(|status| status != 1) {
+        failures.push(format!(
+            "B's item status changed from A: {item_status:?}, not 1"
+        ));
+    }
     if !body.as_deref().is_some_and(|t| t.starts_with(&b.marker)) {
         failures.push(format!(
             "B's comment was edited or deleted from A: {body:?}"
@@ -1429,7 +1583,9 @@ fn every_write_on_blog_a_stores_blog_a() {
             &cookies,
             Method::POST,
             &format!("/item/add/{ITEM_TYPE}"),
-            Some(json!({ "title": format!("{marker} item"), "fields": {}, "status": 1 })),
+            Some(RowBody::Json(
+                json!({ "title": format!("{marker} item"), "fields": {}, "status": 1 }),
+            )),
         )
         .await;
         assert!(
@@ -1469,7 +1625,9 @@ fn every_write_on_blog_a_stores_blog_a() {
             &cookies,
             Method::POST,
             &format!("/item/{item}/edit"),
-            Some(json!({ "title": format!("{marker} item edited"), "fields": {} })),
+            Some(RowBody::Json(
+                json!({ "title": format!("{marker} item edited"), "fields": {} }),
+            )),
         )
         .await;
         assert!(
@@ -1499,7 +1657,9 @@ fn every_write_on_blog_a_stores_blog_a() {
             &cookies,
             Method::POST,
             &format!("/api/v1/item/{item}/comments"),
-            Some(json!({ "body": format!("{marker} comment") })),
+            Some(RowBody::Json(
+                json!({ "body": format!("{marker} comment") }),
+            )),
         )
         .await;
         assert!(status.is_success(), "comment post on A: {status} {body}");
@@ -1534,7 +1694,9 @@ fn every_write_on_blog_a_stores_blog_a() {
             &cookies,
             Method::POST,
             "/api/v1/category",
-            Some(json!({ "id": category, "label": format!("{marker} category"), "hierarchy": 1 })),
+            Some(RowBody::Json(
+                json!({ "id": category, "label": format!("{marker} category"), "hierarchy": 1 }),
+            )),
         )
         .await;
         assert!(status.is_success(), "category create on A: {status} {body}");
@@ -1556,11 +1718,11 @@ fn every_write_on_blog_a_stores_blog_a() {
                 &cookies,
                 Method::POST,
                 "/api/v1/tag",
-                Some(json!({
+                Some(RowBody::Json(json!({
                     "category_id": category,
                     "label": format!("{marker} {label}"),
                     "parent_ids": parent_ids,
-                })),
+                }))),
             )
             .await;
             assert!(status.is_success(), "tag create on A: {status} {body}");
@@ -9609,14 +9771,68 @@ const DYNAMIC_ROUTE_ARGS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The paths every `.route(` call in the kernel's source registers, read
-/// as `routes::admin_design_tests` reads them: a string literal, a module
-/// constant, or a `format!` of constants. Test modules and comments are
-/// skipped. Returns the paths and the arguments it could not read, each
-/// with its file relative to `src/`.
-fn scanned_kernel_routes() -> (std::collections::BTreeSet<String>, Vec<(String, String)>) {
+/// A route: its method and its path pattern.
+type Route = (String, String);
+
+/// The methods a method router chains at its top level, `get(a).post(b)`
+/// or `axum::routing::get(a)`: the calls outside every parenthesis.
+fn chained_methods(text: &str) -> Vec<String> {
+    let mut methods = Vec::new();
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    let name: String = text[..i]
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    if ["get", "post", "put", "patch", "delete"].contains(&name.as_str()) {
+                        methods.push(name.to_uppercase());
+                    }
+                }
+                depth += 1;
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    methods
+}
+
+/// Where the argument starting `text` ends: the first `,` or `)` outside
+/// every parenthesis.
+fn argument_end(text: &str) -> usize {
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return i,
+            ')' => depth -= 1,
+            ',' if depth == 0 => return i,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// The routes every `.route(` call in the kernel's source registers, read
+/// as `routes::admin_design_tests` reads them: the path a string literal, a
+/// module constant, or a `format!` of constants, the methods those its
+/// method router chains. The account tables' `AccountRoute` entries are
+/// read the same way. Test modules and comments are skipped. Returns the
+/// routes and the `.route(` arguments it could not read, each with its file
+/// relative to `src/` and the methods it chains.
+fn scanned_kernel_routes() -> (
+    std::collections::BTreeSet<Route>,
+    Vec<(String, String, Vec<String>)>,
+) {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut paths = std::collections::BTreeSet::new();
+    let mut routes = std::collections::BTreeSet::new();
     let mut unread = Vec::new();
     let mut dirs = vec![src.clone()];
     while let Some(dir) = dirs.pop() {
@@ -9664,24 +9880,14 @@ fn scanned_kernel_routes() -> (std::collections::BTreeSet<String>, Vec<(String, 
             let mut rest = code.as_str();
             while let Some(at) = rest.find(".route(") {
                 rest = &rest[at + ".route(".len()..];
-                let mut depth = 0i32;
-                let mut end = rest.len();
-                for (i, c) in rest.char_indices() {
-                    match c {
-                        '(' => depth += 1,
-                        ')' if depth == 0 => {
-                            end = i;
-                            break;
-                        }
-                        ')' => depth -= 1,
-                        ',' if depth == 0 => {
-                            end = i;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
+                let end = argument_end(rest);
                 let arg = rest[..end].trim();
+                let methods = if rest[end..].starts_with(',') {
+                    let handler = &rest[end + 1..];
+                    chained_methods(&handler[..argument_end(handler)])
+                } else {
+                    Vec::new()
+                };
                 let read =
                     if let Some(lit) = arg.strip_prefix('"').and_then(|a| a.strip_suffix('"')) {
                         Some(lit.to_string())
@@ -9701,65 +9907,234 @@ fn scanned_kernel_routes() -> (std::collections::BTreeSet<String>, Vec<(String, 
                         None
                     };
                 match read {
-                    Some(path) => {
-                        paths.insert(path);
+                    Some(path) if !methods.is_empty() => {
+                        for method in methods {
+                            routes.insert((method, path.clone()));
+                        }
                     }
-                    None => unread.push((relative.clone(), arg.to_string())),
+                    _ => unread.push((relative.clone(), arg.to_string(), methods)),
+                }
+            }
+            // The account tables: `AccountRoute { path: "..", .., methods: || get(a) }`.
+            let mut rest = code.as_str();
+            while let Some(at) = rest.find("AccountRoute {") {
+                let declares = !rest[..at].trim_end().ends_with("struct")
+                    && !rest[..at].trim_end().ends_with("impl");
+                rest = &rest[at + "AccountRoute {".len()..];
+                let entry = &rest[..rest.find("AccountRoute {").unwrap_or(rest.len())];
+                if !declares {
+                    continue;
+                }
+                let Some(path) = entry
+                    .split_once("path: \"")
+                    .and_then(|(_, after)| after.split_once('"'))
+                    .map(|(path, _)| path.to_string())
+                else {
+                    continue;
+                };
+                let methods = entry
+                    .split_once("methods:")
+                    .map(|(_, after)| {
+                        let after = after.trim_start().trim_start_matches("||");
+                        chained_methods(&after[..argument_end(after)])
+                    })
+                    .unwrap_or_default();
+                if methods.is_empty() {
+                    unread.push((relative.clone(), format!("AccountRoute {path}"), Vec::new()));
+                }
+                for method in methods {
+                    routes.insert((method, path.clone()));
                 }
             }
         }
     }
-    (paths, unread)
+    (routes, unread)
+}
+
+/// In-tree plugins that implement `tap_menu` but that ci-build-plugins.sh
+/// does not build, so no test can load them, each with why it registers no
+/// route.
+const UNBUILT_PLUGINS: &[(&str, &str)] = &[(
+    "goose",
+    "its menu declares two pages (`/test-runs`, `/sites`), no `api` route",
+)];
+
+/// The routes of every plugin in the tree, enabled here or not: each
+/// non-test plugin that implements `tap_menu` or declares an owned
+/// vocabulary is loaded on its own runtime and asked for its menu, so a
+/// plugin no test enables still has its routes listed.
+async fn every_plugin_route_source() -> (
+    Vec<trovato_kernel::menu::MenuDefinition>,
+    Vec<trovato_kernel::content::owned_vocabulary::RegisteredOwner>,
+) {
+    let plugins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    // The plugins the tests can load: the ones ci-build-plugins.sh builds.
+    let script = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci-build-plugins.sh"),
+    )
+    .expect("scripts/ci-build-plugins.sh");
+    let built: Vec<&str> = script
+        .split_once("PLUGINS=(")
+        .and_then(|(_, list)| list.split_once(')'))
+        .map(|(list, _)| list.split_whitespace().collect())
+        .expect("the PLUGINS list of ci-build-plugins.sh");
+    let mut runtime =
+        trovato_kernel::plugin::PluginRuntime::new(&trovato_kernel::plugin::PluginConfig {
+            max_instances: 64,
+            ..trovato_kernel::plugin::PluginConfig::default()
+        })
+        .expect("a plugin runtime");
+    let mut dirs: Vec<_> = std::fs::read_dir(&plugins)
+        .expect("the plugins directory")
+        .map(|entry| entry.expect("a plugin entry").path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if name.starts_with("test_") {
+            continue;
+        }
+        let Ok(info) = std::fs::read_to_string(dir.join(format!("{name}.info.toml"))) else {
+            continue;
+        };
+        if !info.contains("tap_menu") && !info.contains("[[vocabulary_owners]]") {
+            continue;
+        }
+        if !built.iter().any(|b| *b == name) {
+            assert!(
+                UNBUILT_PLUGINS.iter().any(|(n, _)| *n == name),
+                "{name} may register routes but ci-build-plugins.sh does not build it: \
+                 build it there, or list it in UNBUILT_PLUGINS with why it serves none"
+            );
+            continue;
+        }
+        runtime.load_plugin(&dir).unwrap_or_else(|e| {
+            panic!("{name}: {e:#} (build the plugins first: ./scripts/ci-build-plugins.sh)")
+        });
+    }
+    let runtime = std::sync::Arc::new(runtime);
+    let registry = std::sync::Arc::new(trovato_kernel::tap::TapRegistry::from_plugins(&runtime));
+    let dispatcher = trovato_kernel::tap::TapDispatcher::new(runtime.clone(), registry);
+    let results = dispatcher
+        .dispatch(
+            "tap_menu",
+            "{}",
+            trovato_kernel::tap::RequestState::without_services(
+                trovato_kernel::tap::UserContext::anonymous(),
+            ),
+        )
+        .await;
+    let menus = trovato_kernel::menu::MenuRegistry::from_tap_results(
+        results
+            .into_iter()
+            .map(|r| (r.plugin_name, r.output))
+            .collect(),
+    );
+    (
+        menus.all().cloned().collect(),
+        trovato_kernel::content::owned_vocabulary::owners_of(&runtime),
+    )
 }
 
 /// Every route the host app registers: the kernel's scanned routes, its
-/// API routes, its account routes and admin shell pages, and the routes
-/// of every plugin it loaded (their `api` entries and owned vocabularies).
-fn registered_routes(app: &TestApp) -> (std::collections::BTreeSet<String>, Vec<String>) {
+/// API routes, its admin shell pages, the routes of every plugin in the
+/// tree (their `api` entries and owned vocabularies), and every gather's
+/// own routes and feeds. Each is its method and path pattern.
+async fn registered_routes(app: &TestApp) -> (std::collections::BTreeSet<Route>, Vec<String>) {
     let (mut routes, unread) = scanned_kernel_routes();
     let mut problems = Vec::new();
-    for (file, arg) in unread {
+    let (plugin_menus, plugin_owners) = every_plugin_route_source().await;
+    let mut menus: Vec<_> = app.state.menu_registry().all().cloned().collect();
+    menus.extend(plugin_menus);
+    let mut owners =
+        trovato_kernel::content::owned_vocabulary::owners_of(app.state.plugin_runtime());
+    owners.extend(plugin_owners);
+    for (file, arg, methods) in unread {
         if !DYNAMIC_ROUTE_ARGS
             .iter()
             .any(|(f, a, _)| *f == file && *a == arg)
         {
             problems.push(format!(
-                "{file}: `.route({arg}, ..)` registers a path the scan cannot read; \
+                "{file}: `.route({arg}, ..)` registers a route the scan cannot read; \
                  list where its routes come from in DYNAMIC_ROUTE_ARGS"
+            ));
+            continue;
+        }
+        // The arguments whose paths are known here, with the methods the
+        // scan read from their method routers.
+        let mut paths = Vec::new();
+        match arg.as_str() {
+            "admin_nav::PREFERENCES" => {
+                paths.push(trovato_kernel::routes::admin_nav::PREFERENCES.to_string())
+            }
+            "admin_nav::SEARCH" => {
+                paths.push(trovato_kernel::routes::admin_nav::SEARCH.to_string())
+            }
+            "&g.group.landing_href()" => {
+                for group in trovato_kernel::routes::admin_nav::GROUPS {
+                    paths.push(group.group.landing_href());
+                }
+            }
+            _ if file == "routes/owned_vocabulary.rs" => {
+                let suffix = arg
+                    .strip_prefix("&format!(\"{base}")
+                    .and_then(|a| a.strip_suffix("\")"))
+                    .unwrap_or("")
+                    .replace("{{", "{")
+                    .replace("}}", "}");
+                for owner in &owners {
+                    paths.push(format!("{}{suffix}", owner.decl.path));
+                }
+            }
+            _ => {}
+        }
+        for path in paths {
+            for method in &methods {
+                routes.insert((method.clone(), path.clone()));
+            }
+        }
+    }
+    let scanned: std::collections::BTreeSet<&str> =
+        routes.iter().map(|(_, path)| path.as_str()).collect();
+    for route in trovato_kernel::routes::account::account_routes() {
+        if !scanned.contains(route.path) {
+            problems.push(format!(
+                "{}: an account route the scan of the account tables missed",
+                route.path
             ));
         }
     }
     for doc in trovato_kernel::routes::api_v1::kernel_api().docs() {
-        routes.insert(doc.path);
+        routes.insert((doc.method.to_uppercase(), doc.path));
     }
-    for route in trovato_kernel::routes::account::account_routes() {
-        routes.insert(route.path.to_string());
-    }
-    routes.insert(trovato_kernel::routes::admin_nav::PREFERENCES.to_string());
-    routes.insert(trovato_kernel::routes::admin_nav::SEARCH.to_string());
-    for group in trovato_kernel::routes::admin_nav::GROUPS {
-        routes.insert(group.group.landing_href());
-    }
-    let menus: Vec<_> = app.state.menu_registry().all().cloned().collect();
     let (served, _) = trovato_kernel::routes::plugin_api::served_api_entries(&menus);
     for entry in served {
-        routes.insert(entry.path);
+        routes.insert((entry.method.to_uppercase(), entry.path));
     }
-    for owner in trovato_kernel::content::owned_vocabulary::owners_of(app.state.plugin_runtime()) {
-        let base = owner.decl.path.clone();
-        for suffix in [
-            "",
-            "/{vocabulary}",
-            "/{vocabulary}/add",
-            "/{vocabulary}/terms/{term}/edit",
-            "/{vocabulary}/terms/{term}/delete",
-        ] {
-            routes.insert(format!("{base}{suffix}"));
+    // Every gather's own routes and feeds (`gather_routes`, `feed`).
+    let queries = app.state.gather().list_queries();
+    for query in &queries {
+        for route in &query.display.routes {
+            if route.path.starts_with('/') {
+                routes.insert(("GET".to_string(), route.path.clone()));
+            }
         }
     }
-    // The scan reads the owned vocabulary builder's own format strings too;
-    // the real paths are the owners' above.
-    routes.retain(|path| !path.starts_with("{base}"));
+    for feed in trovato_kernel::routes::feed::plan_feeds(&queries).feeds() {
+        if feed.served {
+            routes.insert(("GET".to_string(), feed.path.clone()));
+        }
+        if feed.serves_atom
+            && let Some(atom) = &feed.atom
+        {
+            routes.insert(("GET".to_string(), atom.clone()));
+        }
+    }
     (routes, problems)
 }
 
@@ -10084,41 +10459,311 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/user/{none}"),
     ("GET", "/user/{none}/cancel"),
     ("GET", "/users/bg4j-missing"),
+    // The form handlers of the pages above (keyed by method since review):
+    // each posts its form with the session's token, so the handler is
+    // reached. Asked by A's owner; with B's ids by the network
+    // administrator too (`b_form_rows`).
+    ("POST", "/admin/appearance"),
+    ("POST", "/admin/config/formats/add"),
+    ("POST", "/admin/config/formats/plain_text/delete"),
+    ("POST", "/admin/config/formats/plain_text/edit"),
+    ("POST", "/admin/config/languages"),
+    ("POST", "/admin/config/languages/add"),
+    ("POST", "/admin/config/languages/it/delete"),
+    ("POST", "/admin/config/languages/it/edit"),
+    ("POST", "/admin/config/media"),
+    ("POST", "/admin/config/pathauto"),
+    ("POST", "/admin/config/people/security"),
+    ("POST", "/admin/config/performance"),
+    ("POST", "/admin/config/redirects/add"),
+    ("POST", "/admin/config/redirects/{none}/delete"),
+    ("POST", "/admin/config/redirects/{none}/edit"),
+    ("POST", "/admin/config/search"),
+    ("POST", "/admin/config/site"),
+    ("POST", "/admin/content/add/{type}"),
+    ("POST", "/admin/content/comments/settings"),
+    ("POST", "/admin/content/comments/{comment}/delete"),
+    ("POST", "/admin/content/comments/{comment}/edit"),
+    ("POST", "/admin/content/files/{none}/delete"),
+    ("POST", "/admin/content/{item}/delete"),
+    ("POST", "/admin/content/{item}/edit"),
+    ("POST", "/admin/content/{item}/translate/it"),
+    ("POST", "/admin/gather/create"),
+    ("POST", "/admin/gather/{none}/delete"),
+    ("POST", "/admin/network/blogs"),
+    ("POST", "/admin/network/plugins"),
+    ("POST", "/admin/people/add"),
+    ("POST", "/admin/people/permissions"),
+    ("POST", "/admin/people/roles/add"),
+    ("POST", "/admin/people/roles/{none}/delete"),
+    ("POST", "/admin/people/roles/{none}/edit"),
+    ("POST", "/admin/people/rules/add"),
+    ("POST", "/admin/people/rules/{none}/delete"),
+    ("POST", "/admin/people/rules/{none}/edit"),
+    ("POST", "/admin/people/{none}/cancel"),
+    ("POST", "/admin/people/{none}/delete"),
+    ("POST", "/admin/people/{none}/edit"),
+    ("POST", "/admin/preferences"),
+    ("POST", "/admin/recovery"),
+    ("POST", "/admin/reports/cron"),
+    ("POST", "/admin/reports/mail/suppressions"),
+    ("POST", "/admin/reports/timers/settings"),
+    ("POST", "/admin/reports/timers/{none}/edit"),
+    ("POST", "/admin/reports/timers/{none}/cancel"),
+    ("POST", "/admin/structure/aliases/add"),
+    ("POST", "/admin/structure/aliases/{none}/delete"),
+    ("POST", "/admin/structure/aliases/{none}/edit"),
+    ("POST", "/admin/structure/categories/add"),
+    ("POST", "/admin/structure/categories/{category}/delete"),
+    ("POST", "/admin/structure/categories/{category}/edit"),
+    ("POST", "/admin/structure/categories/{category}/tags/add"),
+    ("POST", "/admin/structure/menus/main/add"),
+    ("POST", "/admin/structure/menus/main/{none}/delete"),
+    ("POST", "/admin/structure/menus/main/{none}/edit"),
+    ("POST", "/admin/structure/stages/add"),
+    ("POST", "/admin/structure/stages/{none}/delete"),
+    ("POST", "/admin/structure/stages/{none}/edit"),
+    ("POST", "/admin/structure/tags/{tag}/delete"),
+    ("POST", "/admin/structure/tags/{tag}/edit"),
+    ("POST", "/admin/structure/tiles/add"),
+    ("POST", "/admin/structure/tiles/{none}/delete"),
+    ("POST", "/admin/structure/tiles/{none}/edit"),
+    ("POST", "/admin/structure/types/add"),
+    ("POST", "/admin/structure/types/{type}/edit"),
+    (
+        "POST",
+        "/admin/structure/types/{type}/fields/bg4j_missing/delete",
+    ),
+    (
+        "POST",
+        "/admin/structure/types/{type}/fields/bg4j_missing/edit",
+    ),
+    ("POST", "/admin/structure/types/{type}/search"),
+    (
+        "POST",
+        "/admin/structure/types/{type}/search/bg4j_missing/delete",
+    ),
+    ("POST", "/admin/system/ai-assistant"),
+    ("POST", "/admin/system/ai-budgets"),
+    ("POST", "/admin/system/ai-budgets/user/{none}"),
+    ("POST", "/admin/system/ai-chat"),
+    ("POST", "/admin/system/ai-providers/add"),
+    ("POST", "/admin/system/ai-providers/{none}/delete"),
+    ("POST", "/admin/system/ai-providers/{none}/edit"),
+    ("DELETE", "/api/v1/batch/{none}"),
+    ("DELETE", "/api/v1/redirect/{none}"),
+    ("PUT", "/api/v1/redirect/{none}"),
+    ("POST", "/api/v1/tokens"),
+    ("POST", "/item/add/{type}"),
+    ("POST", "/user/data-export"),
+    ("POST", "/user/linked-accounts"),
+    ("POST", "/user/mail/unsubscribe/bg4j-missing"),
+    ("POST", "/user/password-reset"),
+    ("POST", "/user/password-reset/bg4j-missing"),
+    ("POST", "/user/profile"),
+    ("POST", "/user/recover"),
+    ("POST", "/user/register"),
+    ("POST", "/user/tokens"),
+    ("POST", "/user/{none}/cancel"),
+    // Routes of plugins the tests build but this app does not enable
+    // (listed from `every_plugin_route_source`): here they answer as any
+    // unserved path does, and the row stands for when a blog enables them.
+    ("GET", "/admin/config/content/doc-ingest"),
+    ("POST", "/admin/config/content/doc-ingest"),
+    ("POST", "/admin/config/content/doc-ingest/{none}/convert"),
+    ("POST", "/admin/config/content/doc-ingest/{none}/remove"),
+    ("POST", "/admin/config/content/doc-ingest/{none}/toggle"),
+    ("GET", "/admin/config/external-login"),
+    ("GET", "/admin/config/external-login/bg4j-missing"),
+    ("POST", "/admin/config/external-login/bg4j-missing"),
+    ("GET", "/admin/structure/books"),
+    ("POST", "/admin/structure/books/create"),
+    ("GET", "/admin/structure/books/{item}"),
+    ("POST", "/admin/structure/books/{item}/place"),
+    ("GET", "/admin/structure/books/{item}/remove"),
+    ("POST", "/admin/structure/books/{item}/remove"),
+    ("GET", "/admin/structure/group-types"),
+    ("POST", "/admin/structure/group-types/add"),
+    ("GET", "/admin/structure/group-types/bg4j-missing"),
+    ("POST", "/admin/structure/group-types/bg4j-missing"),
+    ("GET", "/admin/structure/group-types/bg4j-missing/roles"),
+    ("POST", "/admin/structure/group-types/bg4j-missing/roles"),
+    ("POST", "/api/v1/tools/bg4j-missing"),
+    ("PUT", "/api/v1/votes/up/item/{item}"),
+    ("DELETE", "/api/v1/votes/up/item/{item}"),
+    ("GET", "/contact"),
+    ("POST", "/contact"),
+    ("GET", "/group/{none}"),
+    ("POST", "/group/{none}/action"),
+    ("POST", "/group/{none}/add-member"),
+    ("GET", "/group/{none}/content"),
+    ("POST", "/group/{none}/create"),
+    ("POST", "/group/{none}/invite"),
+    ("GET", "/group/{none}/members"),
+    ("GET", "/groups"),
+    ("GET", "/my-groups"),
 ];
+
+/// Rows that end or change the session, sent last by A's owner
+/// (`blog_owner_rows`), in this order.
+const SESSION_ROUTE_ROWS: &[(&str, &str)] = &[
+    ("POST", "/user/login"),
+    ("POST", "/user/delete/confirm"),
+    ("POST", "/user/logout"),
+    ("GET", "/user/logout"),
+];
+
+/// A route row's template with B's ids (or the placeholders) in it.
+fn route_path(b: &BlogB, template: &str) -> String {
+    template
+        .replace("{item}", &b.item.to_string())
+        .replace("{rev}", &b.first_revision.to_string())
+        .replace("{comment}", &b.comment.to_string())
+        .replace("{tag}", &b.tag.to_string())
+        .replace("{category}", &b.category)
+        .replace("{type}", ITEM_TYPE)
+        .replace("{blog}", "bg4j-placeholder-blog")
+        .replace("{none}", "0195c0de-0000-7000-8000-00000000b4a1")
+}
+
+/// One route row: a read with no body; a write to a JSON API with an
+/// empty JSON body, any other write as its form posts it, with the
+/// session's token and no other field.
+fn route_row(b: &BlogB, method: &str, template: &str) -> Row {
+    let path = route_path(b, template);
+    let method = Method::from_bytes(method.as_bytes()).expect("a method");
+    let description = format!("route row {method} {template}");
+    let reads = method == Method::GET;
+    if template.starts_with("/admin/network/") {
+        // Not found on a blog's host, for everyone (`network_blogs_admin_test`).
+        if reads {
+            row(&description, method, path, Expect::NotFound)
+        } else {
+            row_form(
+                &description,
+                method,
+                path,
+                "_token={token}",
+                Expect::Refused,
+            )
+        }
+    } else if template.starts_with("/oauth/") {
+        let expect = Expect::NoLeakOrNotRunHere;
+        if reads {
+            row(&description, method, path, expect)
+        } else {
+            row_form(&description, method, path, "_token={token}", expect)
+        }
+    } else if reads {
+        row(&description, method, path, Expect::NoLeak)
+    } else if template.starts_with("/api/") {
+        row_with(&description, method, path, json!({}), Expect::NoLeak)
+    } else {
+        row_form(&description, method, path, "_token={token}", Expect::NoLeak)
+    }
+}
 
 /// The [`ROUTE_ROWS`] whose method is `GET` (`reads`) or is not.
 fn route_rows(b: &BlogB, reads: bool) -> Vec<Row> {
     ROUTE_ROWS
         .iter()
         .filter(|(method, _)| (*method == "GET") == reads)
-        .map(|(method, template)| {
-            let path = template
-                .replace("{item}", &b.item.to_string())
-                .replace("{rev}", &b.first_revision.to_string())
-                .replace("{comment}", &b.comment.to_string())
-                .replace("{tag}", &b.tag.to_string())
-                .replace("{category}", &b.category)
-                .replace("{type}", ITEM_TYPE)
-                .replace("{blog}", "bg4j-placeholder-blog")
-                .replace("{none}", "0195c0de-0000-7000-8000-00000000b4a1");
-            let method = Method::from_bytes(method.as_bytes()).expect("a method");
-            let description = format!("route row {method} {template}");
-            if template.starts_with("/admin/network/") {
-                // Not found on a blog's host. A write's JSON body is refused
-                // before the handler; the form's own post meets the not
-                // found page (`network_blogs_admin_test`).
-                if reads {
-                    row(&description, method, path, Expect::NotFound)
-                } else {
-                    row_with(&description, method, path, json!({}), Expect::Refused)
-                }
-            } else if reads {
-                row(&description, method, path, Expect::NoLeak)
-            } else {
-                row_with(&description, method, path, json!({}), Expect::NoLeak)
-            }
-        })
+        .map(|(method, template)| route_row(b, method, template))
         .collect()
+}
+
+/// The kernel forms that act on one of B's things by its id in the path,
+/// each with the page on A that renders the same form for A's own thing
+/// (`{own_comment}`, `{own_category}`), the form's id, and the fields a
+/// real submission adds.
+const B_FORMS: &[(&str, &str, &str, &str)] = &[
+    (
+        "/admin/content/comments/{comment}/approve",
+        "/admin/content/comments",
+        "comment_actions_form",
+        "",
+    ),
+    (
+        "/admin/content/comments/{comment}/spam",
+        "/admin/content/comments",
+        "comment_actions_form",
+        "",
+    ),
+    (
+        "/admin/content/comments/{comment}/unpublish",
+        "/admin/content/comments",
+        "comment_actions_form",
+        "",
+    ),
+    (
+        "/admin/content/comments/{comment}/delete",
+        "/admin/content/comments/{own_comment}/delete",
+        "comment_delete_form",
+        "",
+    ),
+    (
+        "/admin/content/comments/{comment}/edit",
+        "/admin/content/comments/{own_comment}/edit",
+        "comment_edit_form",
+        "body=bg4j+written+from+A&status=0",
+    ),
+    (
+        "/admin/structure/categories/{category}/delete",
+        "/admin/structure/categories/{own_category}/delete",
+        "category_delete_form",
+        "",
+    ),
+    (
+        "/admin/structure/categories/{category}/edit",
+        "/admin/structure/categories/{own_category}/edit",
+        "category_form",
+        "label=bg4j+written+from+A",
+    ),
+];
+
+/// The [`B_FORMS`], asked by the network administrator on A with the form
+/// A renders for its own thing (`own`): a holder of every permission, with
+/// a valid token and build id, so only the blog filter stands between the
+/// handler and B. Each must find nothing (`404`) and leave B as it was
+/// (`b_is_intact`); the same form posted to A's own comment is taken. The other form posts naming B's ids look the thing up
+/// before their form is checked, and answer `404` with a token alone.
+fn b_form_rows(b: &BlogB, own: &BlogB) -> Vec<Row> {
+    let mut rows: Vec<Row> = B_FORMS
+        .iter()
+        .map(|(target, page, form_id, fields)| Row {
+            body: Some(RowBody::RenderedForm {
+                page: page
+                    .replace("{own_comment}", &own.comment.to_string())
+                    .replace("{own_category}", &own.category),
+                form_id: form_id.to_string(),
+                fields: fields.to_string(),
+            }),
+            ..row(
+                &format!("form {form_id} posted to {target} (network administrator)"),
+                Method::POST,
+                route_path(b, target),
+                Expect::NotFound,
+            )
+        })
+        .collect();
+    rows.extend(
+        ROUTE_ROWS
+            .iter()
+            .filter(|(method, template)| {
+                *method != "GET"
+                    && !template.starts_with("/api/")
+                    && !B_FORMS.iter().any(|(target, ..)| target == template)
+                    && ["{item}", "{rev}", "{comment}", "{tag}", "{category}"]
+                        .iter()
+                        .any(|id| template.contains(id))
+            })
+            .map(|(method, template)| {
+                let mut row = route_row(b, method, template);
+                row.description = format!("{} (network administrator)", row.description);
+                row
+            }),
+    );
+    rows
 }
 
 /// A blog B of placeholder ids: enough to build the rows' paths.
@@ -10140,38 +10785,42 @@ fn placeholder_b() -> BlogB {
 fn every_route_has_an_isolation_row_or_is_network_wide() {
     run_test(async {
         let app = host_app();
-        let (routes, mut problems) = registered_routes(app);
+        let (routes, mut problems) = registered_routes(app).await;
         assert!(
             routes.len() > 300,
             "the route listing found too few routes ({}): {routes:?}",
             routes.len()
         );
         let b = placeholder_b();
-        let rows: Vec<String> = read_rows(app, &b)
+        let rows: Vec<(String, String)> = read_rows(app, &b)
             .into_iter()
             .chain(blog_owner_rows(&b))
-            .map(|row| row.path)
+            .map(|row| (row.method.to_string(), row.path))
             .collect();
-        // Each row covers the one route the router would pick for it: the
-        // matching pattern with the most static segments.
+        // Each row covers the one route the router would pick for it: of
+        // the routes with its method, the matching pattern with the most
+        // static segments.
         let mut covered = std::collections::BTreeSet::new();
-        for path in &rows {
-            if let Some((_, pattern)) = routes
+        for (method, path) in &rows {
+            if let Some((_, route)) = routes
                 .iter()
-                .filter_map(|pattern| match_route(pattern, path).map(|s| (s, pattern)))
+                .filter(|(m, _)| m == method)
+                .filter_map(|route| match_route(&route.1, path).map(|s| (s, route)))
                 .max_by_key(|(statics, _)| *statics)
             {
-                covered.insert(pattern.clone());
+                covered.insert(route.clone());
             }
         }
         let network_wide: std::collections::BTreeSet<&str> =
             NETWORK_WIDE_ROUTES.iter().map(|(path, _)| *path).collect();
-        let missing: Vec<&String> = routes
+        let missing: Vec<&Route> = routes
             .iter()
-            .filter(|route| !covered.contains(*route) && !network_wide.contains(route.as_str()))
+            .filter(|route| !covered.contains(*route) && !network_wide.contains(route.1.as_str()))
             .collect();
-        for route in &missing {
-            problems.push(format!("{route}: no isolation row, and not network wide"));
+        for (method, path) in &missing {
+            problems.push(format!(
+                "{method} {path}: no isolation row, and not network wide"
+            ));
         }
         println!(
             "route coverage: {} routes, {} covered by {} rows, {} network wide",
@@ -10202,13 +10851,12 @@ fn blog_owner_rows(b: &BlogB) -> Vec<Row> {
             row.expect = Expect::Refused;
         }
     }
-    // Last, as it ends the session the rows before it use.
-    rows.push(row(
-        "route row POST /user/logout",
-        Method::POST,
-        "/user/logout".to_string(),
-        Expect::NoLeak,
-    ));
+    // Last, as they change or end the session the rows before them use.
+    rows.extend(
+        SESSION_ROUTE_ROWS
+            .iter()
+            .map(|(method, template)| route_row(b, method, template)),
+    );
     rows
 }
 
@@ -10414,6 +11062,12 @@ async fn scale_run(full: bool) {
                     .bind(single_item)
                     .execute(&db)
                     .await;
+                let _ = sqlx::query(
+                    "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id = $1",
+                )
+                .bind(single_item.to_string())
+                .execute(&db)
+                .await;
             });
         }
         let single_host = "localhost";
@@ -10434,6 +11088,10 @@ async fn scale_run(full: bool) {
             let ids: Vec<Uuid> = blogs.iter().map(|(id, _)| *id).collect();
             defer_cleanup(move || async move {
                 for sql in [
+                    // The audit trail the posts wrote, while the posts
+                    // still name it.
+                    "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id IN \
+                     (SELECT id::text FROM item WHERE tenant_id = ANY($1))",
                     "DELETE FROM url_alias WHERE tenant_id = ANY($1)",
                     "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
                     "DELETE FROM item WHERE tenant_id = ANY($1)",
