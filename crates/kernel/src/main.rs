@@ -509,6 +509,10 @@ enum ConfigAction {
         /// Remove stale .yml config files after exporting.
         #[arg(long)]
         clean: bool,
+        /// Export only this blog's own config (`host` mode), by its machine
+        /// name; nothing the blog inherits from the network is written.
+        #[arg(long)]
+        blog: Option<String>,
     },
     /// Import config from YAML files.
     Import {
@@ -518,6 +522,10 @@ enum ConfigAction {
         /// Validate files without writing to the database.
         #[arg(long)]
         dry_run: bool,
+        /// Import into this blog (`host` mode), by its machine name: every
+        /// row lands on it, and a file only the network holds is skipped.
+        #[arg(long)]
+        blog: Option<String>,
     },
 }
 
@@ -1205,6 +1213,9 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // are written to `system_log`.
     system_log::spawn_writer(state.db().clone(), log_receiver);
 
+    // The 404 log (`/admin/reports/page-not-found`).
+    state.not_found_log().spawn_writer(state.db().clone()).await;
+
     // Create a cancellation token for coordinated shutdown of background tasks.
     let shutdown_token = tokio_util::sync::CancellationToken::new();
 
@@ -1311,6 +1322,22 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             source = ?scheduler_config.source,
             "Built-in cron scheduler starting"
         );
+        // HTTP cron needs a `CRON_KEY` (B376). Without one `POST /cron/{key}`
+        // refuses every key, so say so once: loudly when the built-in scheduler is
+        // also off, because then cron never runs at all.
+        if state.runtime().cron_key.is_none() {
+            if scheduler_config.enabled() {
+                info!(
+                    "CRON_KEY has no usable value: HTTP cron is disabled; the built-in scheduler runs cron"
+                );
+            } else {
+                tracing::warn!(
+                    "CRON_KEY is unset, empty or the retired example value: HTTP cron is disabled, \
+                     and the built-in cron scheduler is off too, so cron only runs from the admin \
+                     reports page. Set CRON_KEY or CRON_INTERVAL_SECS"
+                );
+            }
+        }
         tokio::spawn(async move { cron.run_scheduler(token).await })
     };
 
@@ -1473,10 +1500,18 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // Middleware layers (last added = first executed in request flow):
         // TraceLayer → track_request_timing → security_headers → CORS → cache headers →
         // resolve_tenant → session → rate_limit(per-IP) → bearer_auth → api_token →
-        // rate_limit(per-user) → install_check → negotiate_language → redirect → routes
+        // rate_limit(per-user) → install_check → negotiate_language → not_found_log →
+        // redirect → routes
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             trovato_kernel::middleware::check_redirect,
+        ))
+        // The 404 log (B306): records a final 404 keyed on exactly the path
+        // and language `check_redirect` just matched against. Directly
+        // outside it, inside `negotiate_language`.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trovato_kernel::middleware::record_not_found,
         ))
         // Who is acting and from where, for the audit rows the write services
         // record. Inside the session and API token layers, which it reads.
@@ -2088,6 +2123,16 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         .await
         .context("failed to create database pool")?;
 
+    // Resolved before anything is written (schema preparation included), so
+    // a name that is no blog stops the command first.
+    let blog = match &action {
+        ConfigAction::Export { blog, .. } | ConfigAction::Import { blog, .. } => blog.as_deref(),
+    };
+    let scope = match blog {
+        Some(blog) => Some(config_storage::blog::scope(&pool, blog).await?),
+        None => None,
+    };
+
     prepare_schema_for_cli(&pool, &config).await?;
 
     // `file` config entities carry bytes, which go to the site's file storage.
@@ -2121,28 +2166,40 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         );
     }
 
-    match action {
-        ConfigAction::Export { dir, clean } => {
-            let dir = std::path::PathBuf::from(dir);
-            let result = config_storage::yaml::export_config(&storage, &pool, &dir, clean).await?;
-            print_config_summary("Exported", &dir, &result.counts, &result.warnings);
-        }
-        ConfigAction::Import { dir, dry_run } => {
-            let dir = std::path::PathBuf::from(dir);
-            let result =
-                config_storage::yaml::import_config(&storage, &pool, &dir, dry_run).await?;
-            let verb = if dry_run { "Would import" } else { "Imported" };
-            print_config_summary(verb, &dir, &result.counts, &result.warnings);
-            if !dry_run {
-                // Any cached kind may have changed, so every kind is bumped.
-                println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
-                // Imported content, aliases and search settings bypass the item
-                // service, so the static search index is rebuilt in full.
-                trovato_kernel::cron::request_search_index_rebuild(&pool).await;
-                if result.counts.contains_key("plugin_status") {
-                    println!("{CLI_PLUGIN_RESTART_NOTE}");
-                }
+    let run = async {
+        match action {
+            ConfigAction::Export { dir, clean, .. } => {
+                let dir = std::path::PathBuf::from(dir);
+                let result =
+                    config_storage::yaml::export_config(&storage, &pool, &dir, clean).await?;
+                print_config_summary("Exported", &dir, &result);
+                Ok(None)
             }
+            ConfigAction::Import { dir, dry_run, .. } => {
+                let dir = std::path::PathBuf::from(dir);
+                let result =
+                    config_storage::yaml::import_config(&storage, &pool, &dir, dry_run).await?;
+                let verb = if dry_run { "Would import" } else { "Imported" };
+                print_config_summary(verb, &dir, &result);
+                Ok((!dry_run).then_some(result))
+            }
+        }
+    };
+    // In the blog's scope, as a request on its own host: every read and
+    // write the command makes is the blog's.
+    let imported: Result<Option<config_storage::yaml::ConfigOpResult>> = match scope {
+        Some(scope) => tenant_scope::scope(scope, run).await,
+        None => run.await,
+    };
+    if let Some(result) = imported? {
+        // Cache generations and the static search index are network wide.
+        // Any cached kind may have changed, so every kind is bumped.
+        println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
+        // Imported content, aliases and search settings bypass the item
+        // service, so the static search index is rebuilt in full.
+        trovato_kernel::cron::request_search_index_rebuild(&pool).await;
+        if result.counts.contains_key("plugin_status") {
+            println!("{CLI_PLUGIN_RESTART_NOTE}");
         }
     }
 
@@ -2686,7 +2743,6 @@ async fn run_import_command(
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-    let tenant = blog_tenant(state.db(), blog).await?;
     let run = async {
         if let Some(data) = &stdin_data {
             import::import_with(&state, data.as_slice(), dry_run, options).await
@@ -2701,11 +2757,8 @@ async fn run_import_command(
     // In the same scope a server's job for the same site runs in, so the
     // database ends the same whichever path ran: a blog's, or the network's
     // own site (every model write and delete scoped to it).
-    let scope = match tenant {
-        Some(tenant) => tenant_scope::Scope {
-            tenant,
-            network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
-        },
+    let scope = match blog {
+        Some(blog) => tenant_scope::of_blog(state.db(), blog).await?,
         None => tenant_scope::Scope {
             tenant: models::tenant::DEFAULT_TENANT_ID,
             network_host: true,
@@ -2721,10 +2774,7 @@ async fn blog_tenant(pool: &sqlx::PgPool, blog: Option<&str>) -> Result<Option<U
     let Some(blog) = blog else {
         return Ok(None);
     };
-    let tenant = models::tenant::Tenant::find_by_machine_name(pool, blog)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
-    Ok(Some(tenant.id))
+    Ok(Some(tenant_scope::of_blog(pool, blog).await?.tenant))
 }
 
 /// Hand the import to the running server and wait for its result: `None`
@@ -3570,13 +3620,20 @@ async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
 fn print_config_summary(
     verb: &str,
     dir: &std::path::Path,
-    counts: &std::collections::BTreeMap<String, usize>,
-    warnings: &[String],
+    result: &config_storage::yaml::ConfigOpResult,
 ) {
+    let (counts, warnings) = (&result.counts, &result.warnings);
     let total: usize = counts.values().sum();
     println!("{verb} {total} config entities ({})", dir.display());
     for (entity_type, count) in counts {
         println!("  {entity_type}: {count}");
+    }
+    // Only an import into one blog counts these, so a plain run prints as
+    // it always has.
+    for (label, count) in [("unchanged", result.unchanged), ("skipped", result.skipped)] {
+        if count > 0 {
+            println!("  {label}: {count}");
+        }
     }
     if !warnings.is_empty() {
         println!("{} warning(s):", warnings.len());

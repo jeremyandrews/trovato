@@ -33,6 +33,7 @@
 //! let categories = storage.list("category", None).await?;
 //! ```
 
+pub mod blog;
 mod direct;
 pub mod plugin_config;
 pub mod yaml;

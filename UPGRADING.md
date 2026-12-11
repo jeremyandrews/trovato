@@ -222,6 +222,27 @@ new `doc-convert` host interface can convert a stored DOCX, ODT, PDF or text
 file to Markdown (see `docs/plugin-capabilities.md`); the optional site config
 key `doc_convert` sets its limits.
 
+### `/api/v1/batch` now refuses names nothing can run
+
+**Who is affected:** anyone with a script or plugin that calls `POST /api/v1/batch`. Nobody else needs to act. **Check before you upgrade:**
+search your scripts for `operation_type`; a value other than a content list bulk
+action (`publish`, `unpublish`, `promote`, `demote`, `sticky`, `unsticky`,
+`delete`, `move_to_stage`) is affected.
+
+**What changed.** The endpoint used to store any `operation_type` and run
+nothing, so a batch only recorded an intention. It now runs the content list's
+bulk actions, and answers `400` for any other name, and `403` for a registered
+name the caller may not run. `params.item_ids` (an array of item ids, at least
+one) is required, and `move_to_stage` also takes `params.stage`. A selection of
+up to 100 items has run when the call returns; a larger one runs in the
+background, 100 items at a time, as the user who submitted it, and
+`GET /api/v1/batch/{id}` shows its progress. The content list's bulk form uses the
+same path, so a large selection no longer runs inside one request.
+
+**No migration.** The kernel queue of batch jobs uses the existing
+`plugin_queue` table under the reserved name `__kernel_batch`. Rolling back the
+binary leaves any queued batch job unread.
+
 ### The largest upload is configurable
 
 **Who is affected:** every site; nothing changes unless you act. **Check before
@@ -478,6 +499,16 @@ now answers 404 is one.
 that no kernel code ever called and a WASM plugin cannot implement. A plugin
 manifest that declares a Gather relationship still parses and still gets the
 "unknown handler" warning it always got. Nothing to do.
+
+### No default cron key (behavior change)
+
+**Behavior change.** **Who is affected:** a site that calls `POST /cron/default-cron-key`, either because it never set `CRON_KEY` (the kernel then used that value) or because it copied `.env.example`, which shipped it.
+
+**What changed.** `CRON_KEY` has no default. Unset, empty, or the literal `default-cron-key`, HTTP cron is disabled: `POST /cron/{key}` answers 403 "HTTP cron is disabled on this site: set CRON_KEY" for every key, and startup logs a warning when the built-in scheduler is off too. The old default let anyone who read the example file trigger cron, plugin AI spend and index rebuilds included.
+
+**Do this before you upgrade, if an outside caller runs cron.** Set a key and use it in the caller's URL: `openssl rand -hex 32`, then `CRON_KEY=<that value>` in the environment. Or drop the outside caller and let the built-in scheduler run cron, which needs no key (`CRON_INTERVAL_SECS`, or the setting on `/admin/reports/cron`).
+
+**To find out whether this is you:** `grep -rn "cron/default-cron-key"` over your crontabs, systemd timers and sidecar definitions, and check that `CRON_KEY` is set in the running environment.
 
 ### No write grants to a visitor with no session (behavior change)
 
@@ -1016,6 +1047,42 @@ file's accepted permissions as soon as the workflow is imported.
 **How to find out.** Nothing to grep for on a site that only uses
 `editorial`; `config export` on a site that already has a custom
 `moderation.workflows` value shows what it has.
+
+### A 404 log, item cloning, and a per type "has its own page" setting (B306)
+
+**Who is affected:** nobody who does not use any of the three. No action
+needed to keep a site answering exactly as it did before.
+
+**What changed.**
+
+A new table, `not_found_log`, records the addresses a visitor requested with a
+`GET` or `HEAD` that the site could not find, aggregated per blog, path and
+language (system paths and the ignore list below are skipped, and a hit is
+dropped rather than waited for when the write queue is full). It is on by
+default, keeps 90 days or 10,000 rows (whichever is smaller), and ignores a
+short list of paths common to a scan for another CMS's files
+(`wp-admin`, `wp-login`, `wp-content`, `wp-includes`, `xmlrpc`, `.php`, `.asp`,
+`.env`, `.git`, `cgi-bin`) out of the box. Turn it off, or change its
+retention, row cap or ignore list, at
+`/admin/reports/page-not-found/settings` (`administer site`). It stores no IP
+address, user id, user agent or query string.
+
+A new permission, `clone {type} content`, is added for every content type a
+site already has, granted to no role (an administrator and `administer
+content` already hold it implicitly, so nothing changes for them). Grant it
+to a role whose members should be able to clone an item of that type into a
+draft.
+
+Every content type gains a settings key, `has_page`, defaulting to on for
+every type that exists today, so no site changes behavior until an
+administrator turns one off on purpose at a type's edit screen. Off, an item
+of that type answers 404 at its own address to an ordinary visitor, is left
+out of the sitemap, and is left out of both search backends; it still appears
+anywhere it is embedded, referenced or listed.
+
+**How to find out.** Nothing to grep for; every default keeps today's
+behavior. See [docs/admin-permissions.md](docs/admin-permissions.md) for the
+new routes and permission.
 
 ### Search needs `access content` and counts only what it shows
 

@@ -437,9 +437,9 @@ pub async fn negotiate_language(
         {
             url_language = Some(lang);
             if let Ok(new_uri) = rewrite_uri_path(request.uri(), &rewritten) {
+                // The URIs are not logged: a path can carry a secret, such as
+                // the key of `POST /cron/{key}`.
                 tracing::debug!(
-                    original = %request.uri(),
-                    new_uri = %new_uri,
                     url_language = ?url_language,
                     "stripped language prefix from URI"
                 );

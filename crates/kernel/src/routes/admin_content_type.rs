@@ -179,6 +179,11 @@ struct ContentTypeFormData {
     comment_threading: Option<String>,
     comment_order: Option<String>,
     comment_per_page: Option<String>,
+    /// Whether items of this type answer at their own URL, are in the
+    /// sitemap and in search (B306). Kept out of [`DEFAULT_SWITCHES`]: every
+    /// key there defaults to off when its checkbox is unchecked, and this one
+    /// defaults to on.
+    has_page: Option<String>,
     allow_anonymous_release: Option<String>,
 }
 
@@ -216,6 +221,7 @@ impl ContentTypeFormData {
             comment_threading: get("comment_threading"),
             comment_order: get("comment_order"),
             comment_per_page: get("comment_per_page"),
+            has_page: get("has_page"),
             allow_anonymous_release: get("allow_anonymous_release"),
         }
     }
@@ -261,6 +267,10 @@ impl ContentTypeFormData {
         settings.insert(
             crate::content::moderation::WORKFLOW_SETTING.to_string(),
             serde_json::Value::from(self.moderation_workflow()),
+        );
+        settings.insert(
+            "has_page".to_string(),
+            serde_json::Value::Bool(self.has_page.is_some()),
         );
         settings.insert(
             crate::content::preview::SETTING.to_string(),
@@ -323,6 +333,7 @@ impl ContentTypeFormData {
             values[*key] = serde_json::Value::Bool(self.switch(key));
         }
         values["moderation_workflow"] = serde_json::Value::from(self.moderation_workflow());
+        values["has_page"] = serde_json::Value::Bool(self.has_page.is_some());
         values[crate::services::anonymous_release::SETTING] =
             serde_json::Value::Bool(self.allow_anonymous_release.is_some());
         values["sitemap"] = self.sitemap.is_some().into();
@@ -419,6 +430,10 @@ fn content_type_form(
         .get(crate::content::comment_settings::PER_PAGE)
         .cloned()
         .unwrap_or_else(|| serde_json::Value::from(50));
+    let has_page = values
+        .get("has_page")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     crate::form::Form::new(CONTENT_TYPE_FORM_ID)
         .action(action)
         .element(
@@ -521,10 +536,26 @@ fn content_type_form(
                 ),
         )
         .element(
+            "visibility",
+            FormElement::fieldset().title("Visibility").weight(6).child(
+                "has_page",
+                FormElement::checkbox()
+                    .title("Items of this type have their own page")
+                    .description(
+                        "Unchecked, an item of this type answers 404 at its own address \
+                             (to an administrator, its page with a warning), is left out of \
+                             the sitemap, and is left out of search. It still appears where it \
+                             is embedded, referenced or listed.",
+                    )
+                    .default_value(has_page)
+                    .weight(0),
+            ),
+        )
+        .element(
             "publishing_options",
             FormElement::fieldset()
                 .title("Publishing options")
-                .weight(6)
+                .weight(7)
                 .child(
                     "published_default",
                     FormElement::checkbox()
@@ -883,6 +914,15 @@ async fn edit_content_type_form(
                 .unwrap_or(false),
         );
     }
+    // Defaults to on, unlike every key above: a missing key (a type never
+    // saved through this form) reads as having its own page.
+    values["has_page"] = serde_json::Value::Bool(
+        db_type
+            .as_ref()
+            .and_then(|it| it.settings.get("has_page"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+    );
     values[crate::services::anonymous_release::SETTING] = serde_json::Value::Bool(
         db_type
             .as_ref()
@@ -979,6 +1019,7 @@ async fn edit_content_type_submit(
 
     // Update the content type
     let settings = form.settings();
+    let had_page = state.content_types().has_page(&type_name);
 
     match state
         .content_types()
@@ -993,6 +1034,16 @@ async fn edit_content_type_submit(
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(machine_name = %type_name, "content type updated");
+            // `has_page` takes a type's items out of search and the sitemap
+            // (or back in): only when it changed, recompute the type's vectors
+            // and queue it for the Pagefind index (`reindex_bundle` does both),
+            // as a search switches save does. Any other edit leaves the index
+            // alone.
+            if had_page != form.has_page.is_some()
+                && let Err(e) = state.search().reindex_bundle(&type_name).await
+            {
+                tracing::error!(error = %e, content_type = %type_name, "failed to reindex after content type save");
+            }
             Redirect::to("/admin/structure/types").into_response()
         }
         Err(e) => {

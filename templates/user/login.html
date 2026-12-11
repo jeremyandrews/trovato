@@ -35,9 +35,11 @@
         </p>
         {% endif %}
 
+        {% if registration_open %}
         <div class="login-card__footer">
             {{ t(s="Don't have an account?") }} <a href="{{ language_prefix }}/user/register">{{ t(s="Create an account") }}</a>
         </div>
+        {% endif %}
     </div>
 </div>
 
