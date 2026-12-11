@@ -138,6 +138,7 @@ trovato-kernel::default_log_filter_test 13.8 0.3
 trovato-kernel::delegated_admin_access_test 5.1
 trovato-kernel::drupal_extract_test 3.6 0.7
 trovato-kernel::e2e_invocation_test 4.5
+trovato-kernel::edge_cache_lean_differential_test 0.0
 trovato-kernel::edge_cache_test 44.8
 trovato-kernel::edit_form_access_test 5.6
 trovato-kernel::embed_async_test 5.4

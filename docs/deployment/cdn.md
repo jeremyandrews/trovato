@@ -72,6 +72,51 @@ public.
 A route that sets its own `Cache-Control` (a feed, a static file, a health
 check) is left exactly as it answered; this layer never overwrites it.
 
+### A plugin's own `Cache-Control` (B489, B400h)
+
+A plugin route may set `Cache-Control`. The kernel treats it as a ceiling it
+only tightens:
+
+- It reads the directives on an allowlist: `public`, `private`, `no-store`,
+  `no-cache`, `max-age=<digits>`, `s-maxage=<digits>`, `must-revalidate`,
+  `proxy-revalidate`, `no-transform`, `immutable`,
+  `stale-while-revalidate=<digits>` and `stale-if-error=<digits>`, names in any
+  case. Anything else, and anything that does not parse (`max-age=6x0`,
+  `max-age="60"`, a number past `u64`), is dropped, never passed through.
+  Every value the plugin gave under any casing of the name is read.
+- A request carrying the session cookie or `Authorization`, a method other
+  than `GET` or `HEAD`, or a response that sets a cookie gets exactly
+  `private, no-store`, whatever the plugin said.
+- Otherwise `no-store` beats `private`, which beats `public`: `public, private`
+  becomes `private`, and `public` or `s-maxage` beside `no-store` is dropped.
+  Of two `max-age` or `s-maxage` values, the smaller wins. One header goes out,
+  its directives in a fixed order.
+- A header a shared cache may store (neither `private` nor `no-store`) gains
+  `Vary: Cookie`, merged with the plugin's own `Vary`.
+- A header in which nothing parses is dropped, and the rules above decide as
+  if the plugin had set none.
+
+These rules are proven in Lean over a model of this layer
+(`verification/README.md`, "The edge cache headers"), and a differential test
+holds the Rust to the model:
+
+1. Privacy: a session cookie, `Authorization`, a method other than `GET` or
+   `HEAD`, or a response that sets a cookie means `private, no-store`, with no
+   `public`, `s-maxage`, `stale-while-revalidate` or `stale-if-error`.
+2. Only tighten: the output is at least as strict as the plugin's header, and
+   no `max-age` or `s-maxage` is larger than the plugin's.
+3. Coherence: at most one `Cache-Control`, which parses back to exactly what
+   was written and never pairs `public` with `private`, or `public` or
+   `s-maxage` with `no-store`.
+4. Preservation: an anonymous, cookie free `GET` or `HEAD` whose plugin header
+   is valid and already coherent keeps exactly its directives.
+5. Malformed input never appears in the output.
+6. A kernel handler's `Cache-Control` is left as it answered, and `Vary` keeps
+   every dimension a handler set and gains `Cookie` at most once.
+
+The proofs assume HTTP caches obey RFC 9111 for the directives modeled; the
+CDN itself is not modeled.
+
 ## The tag vocabulary
 
 Three kinds of tag, carried in the configured tag header:

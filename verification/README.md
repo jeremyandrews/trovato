@@ -4,8 +4,10 @@ Two kinds of model of Trovato live here:
 
 - `tla/`: TLA+ specifications of cache generations and the edge cache purge
   drain, model checked by `scripts/tla-check.sh` (B405).
-- The rest of this directory: a Lean 4 model of the item access rule, with
-  proofs of what it guarantees (B400a). This README is about that one.
+- The rest of this directory: Lean 4 models of the item access rule (B400a)
+  and of the edge cache headers (B400h), with proofs of what they guarantee.
+  This README is about those; the edge cache model has its own section,
+  [The edge cache headers](#the-edge-cache-headers-b400h).
 
 ## What is modeled
 
@@ -159,6 +161,94 @@ in both codecs passes the echo and fails the projection test. A mistake confined
 the encoder can pass the projection test and fail the echo. Serde, the test harness
 and its expected fixture values remain trusted. Generated cases provide sampled evidence.
 
+## The edge cache headers (B400h)
+
+### What is modeled
+
+`Trovato/EdgeCache.lean` mirrors the header decision of the edge cache
+middleware, `crates/kernel/src/middleware/edge_cache.rs`, step for step:
+`parse_directive` and `parse_directives` (a plugin's `Cache-Control` read
+against the allowlist), `CacheControl::with`, `CacheControl::tightened` and
+`merge_plugin_cache_control` (the merge), `render_cache_control`,
+`merge_vary_cookie`, `decide`, and the layer's two halves `prepare_headers` and
+`write_decision`, composed as `cache_layer_headers` composes them (`layer`).
+Header values are their characters, read the way the Rust reads them: split
+on commas, trimmed of space and tab, names compared with ASCII case folding.
+
+The input is what the layer reads: the request's method (GET or HEAD or not),
+session cookie and `Authorization`; the response's status (200 or not), HTML or
+not, `Set-Cookie`, language fixed by the URL or not; whether the response is a
+plugin's; its `Cache-Control` lines (a kernel handler's or a plugin's) and a
+kernel handler's `CacheControlIfSetsCookie`; its `Vary` lines; and the two
+settings. How the session cookie is found among the `Cookie` lines, and how a
+plugin's header map becomes `Cache-Control` lines (`apply_plugin_headers`), are
+checked by the differential test, not modeled.
+
+### What is proven
+
+`Trovato/EdgeCacheTheorems.lean`, each theorem about the model's `layer`:
+
+1. **Privacy** (`privacy`). When the request carries a session cookie or
+   `Authorization`, its method is not GET or HEAD, or the response sets a
+   cookie, the response leaves with exactly `private, no-store`: it carries
+   `private` and `no-store` and no `public`, `s-maxage`,
+   `stale-while-revalidate` or `stale-if-error`, whatever a plugin sent. A
+   kernel handler's own header is theorem 6's, not this one's.
+2. **Only tighten** (`only_tightens`). For every plugin header and every
+   request, the output is at least as strict as the plugin's header in the
+   order no-store, private, public, and every `max-age` or `s-maxage` it
+   carries is at most each one the plugin gave. A plugin header in which
+   nothing parses sets no ceiling: the kernel then decides as if the plugin had
+   sent none.
+3. **Coherence** (`coherence`). A response this layer sets `Cache-Control` on
+   carries at most one such header; it parses back to exactly the directives
+   written, and they hold no contradicting pair (`public` with `private`,
+   `public` or `s-maxage` with `no-store`).
+4. **Preservation** (`preservation`). An anonymous, cookie free GET or HEAD
+   whose plugin header parses, is on the allowlist and is already coherent (no
+   contradicting pair, no duration given two values) keeps exactly the
+   plugin's directives, so caching for anonymous traffic is not lost. Outside
+   those two conditions the ruling itself changes the header (`public, private`
+   becomes `private`; the smaller of two `max-age` wins), so the theorem cannot
+   hold there.
+5. **Malformed input** (`malformed_dropped`). A member that fails to parse or
+   is not on the allowlist never appears in a `Cache-Control` this layer
+   writes.
+6. **Kernel handlers unchanged** (`kernel_handler_unchanged`, `vary_kept`). A
+   response whose `Cache-Control` came from a kernel handler leaves with exactly
+   that header (its `CacheControlIfSetsCookie` swap included, as before) and
+   its `Vary` as set. On every response, `Vary` is left as it was, or keeps
+   every dimension it held (ignoring ASCII case) and carries `Cookie` exactly
+   once.
+
+The stated assumptions:
+
+- HTTP caches obey RFC 9111 for the directives modeled (`public`, `private`,
+  `no-store`, `max-age`, `s-maxage`, `stale-while-revalidate`,
+  `stale-if-error`); the CDN itself, the purge path
+  (`tla/EdgeCacheDrain.tla`) and cache generations are not modeled.
+- The two settings are `u64` in the Rust; theorems 3 and 5 assume
+  `EDGE_CACHE_MAX_AGE` and `EDGE_CACHE_S_MAXAGE` at most `u64::MAX`.
+- `Vary` values are ASCII, as every real one is (the Rust reads a value that is
+  not as absent).
+- Theorems 1, 3 and 5 are about responses whose `Cache-Control` no kernel
+  handler set; a kernel handler's header is left as it answered (theorem 6),
+  as before B400h.
+
+### How it is held to the Rust
+
+`trovato_spec --edge-cache` reads one JSON input per line and writes the
+`Cache-Control` and `Vary` lines `layer` leaves.
+`crates/kernel/tests/edge_cache_lean_differential_test.rs` generates requests
+(methods, `Cookie` lines with the session cookie sometimes in a second line,
+`Authorization`) and responses (status, content type, `Set-Cookie`, language,
+a kernel handler's lines or a plugin's header map with names in mixed case and
+values valid, contradicting, malformed, unknown, out of range and repeated),
+runs the Rust `cache_layer_headers` (and `apply_plugin_headers` for a plugin),
+and compares its headers with the oracle's. The model is given the facts the
+generator knows it built, so the Rust's own reading of the raw headers is
+checked too. It also replays the counterexamples to B489's merge by hand.
+
 ## Building and running locally
 
 Install elan (`curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh`);
@@ -172,7 +262,8 @@ lake exe trovato_spec --schema > schema.txt  # after changing a structure
 
 cd ..
 TROVATO_SPEC_BIN=$PWD/verification/.lake/build/bin/trovato_spec PROPTEST_CASES=20000 \
-  cargo test -p trovato-kernel --test access_lean_differential_test -- --nocapture
+  cargo test -p trovato-kernel --test access_lean_differential_test \
+  --test edge_cache_lean_differential_test -- --nocapture
 ```
 
 Without `TROVATO_SPEC_BIN` the differential test skips itself, so `cargo test`
