@@ -516,9 +516,9 @@ async fn do_select(
     do_query_structured(pool, &sql, &params).await
 }
 
-/// The most results one similarity search may return. The answer is read into
-/// the SDK's 256 KiB output buffer, and each row is about 54 bytes, so more
-/// would come back as an error rather than as results.
+/// The most results one similarity search may return. Each row is about 54
+/// bytes and the SDK sizes its output buffer from the request's `limit`, so
+/// this bounds the answer at a few MiB, inside a plugin's memory limit.
 const SIMILARITY_MAX_LIMIT: u32 = crate::gather::ranked::CANDIDATE_POOL_MAX;
 
 /// How long a similarity search may run. A scan of a large embedding table with
@@ -553,11 +553,10 @@ struct SimilarityRequest {
 /// request supplies is a bound parameter. The blog scope is applied here, not
 /// by the plugin: a request on a blog's host ranks that blog's items only, and
 /// only a network wide search on the network host spans every blog. The blog
-/// host refusal of [`enforce_table`] is not asked of the semantic provider
-/// (it exists because plugin SQL names no blog, and this statement always
-/// does), and `network_wide` is honoured for that provider only; any other
-/// plugin that declares such a table is refused on a blog host and kept to its
-/// own blog, as a structured read of it would be.
+/// host refusal of [`enforce_table`] is not asked of the semantic provider (it
+/// exists because plugin SQL names no blog, and this statement always does).
+/// The call answers that one plugin only; any other is refused whatever tables
+/// it declares.
 async fn do_similarity_search(
     policy: &DbPolicy,
     pool: &PgPool,
@@ -572,12 +571,14 @@ async fn do_similarity_search(
         warn!(denied = %msg, "plugin similarity search rejected: table outside allowlist");
         host_errors::ERR_TABLE_NOT_DECLARED
     })?;
-    // Only the semantic provider may read a per blog embedding table across the
-    // blog host refusal and span blogs; a plugin that merely declares the table
-    // is held to what a structured read of it would be.
-    let provider = policy.plugin_name() == crate::gather::ranked::SEMANTIC_PROVIDER;
-    if !provider {
-        refuse_per_blog_on_blog_host([request.table.as_str()])?;
+    // Only the semantic provider ranks embeddings: another plugin that declares
+    // a table of this name would get ids back that item access never judged.
+    if policy.plugin_name() != crate::gather::ranked::SEMANTIC_PROVIDER {
+        warn!(
+            plugin = policy.plugin_name(),
+            "plugin similarity search rejected: not the semantic provider"
+        );
+        return Err(host_errors::ERR_TABLE_NOT_DECLARED);
     }
     if request.vector.is_empty()
         || request.vector.len() > SIMILARITY_MAX_DIMENSIONS
@@ -597,7 +598,7 @@ async fn do_similarity_search(
             .join(",")
     );
     let tenant = crate::tenant_scope::current()
-        .filter(|scope| !(provider && request.network_wide && scope.network_host))
+        .filter(|scope| !(request.network_wide && scope.network_host))
         .map(|scope| scope.tenant);
 
     let table = &request.table;
@@ -2080,6 +2081,15 @@ mod tests {
         DbPolicy::from_parts("probe", [table.to_string()], false)
     }
 
+    /// The semantic provider's policy over its embedding table.
+    fn semantic_policy() -> DbPolicy {
+        DbPolicy::from_parts(
+            crate::gather::ranked::SEMANTIC_PROVIDER,
+            ["item_embeddings".to_string()],
+            false,
+        )
+    }
+
     /// A blog host's scope (hosted tenancy, `host` mode).
     fn on_blog() -> crate::tenant_scope::Scope {
         crate::tenant_scope::Scope {
@@ -2138,12 +2148,16 @@ mod tests {
     }
 
     /// A plugin that merely declares `item_embeddings` gets no similarity search
-    /// of it on a blog host; the semantic provider is the one that does (its
-    /// statement names the blog), so it gets as far as the database.
+    /// of it, on a single site or on a blog host; the semantic provider is the
+    /// one that does, so it gets as far as the database.
     #[tokio::test]
-    async fn only_the_semantic_provider_searches_embeddings_on_a_blog_host() {
+    async fn only_the_semantic_provider_searches_embeddings() {
         let request = r#"{"table":"item_embeddings","vector":[0.1],"model":"m","limit":5}"#;
         let other = DbPolicy::from_parts("probe", ["item_embeddings".to_string()], false);
+        let single_site = do_similarity_search(&other, &lazy_pool(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(single_site, host_errors::ERR_TABLE_NOT_DECLARED);
         let refused = crate::tenant_scope::scope(on_blog(), async {
             do_similarity_search(&other, &lazy_pool(), request)
                 .await
@@ -2236,7 +2250,7 @@ mod tests {
 
     #[tokio::test]
     async fn similarity_search_rejects_a_table_the_plugin_does_not_own() {
-        let policy = policy_allowing("item_embeddings");
+        let policy = semantic_policy();
         let request = |table: &str| {
             format!(r#"{{"table":"{table}","vector":[0.1,0.2],"model":"m","limit":5}}"#)
         };
@@ -2259,7 +2273,7 @@ mod tests {
 
     #[tokio::test]
     async fn similarity_search_refuses_a_malformed_request() {
-        let policy = policy_allowing("item_embeddings");
+        let policy = semantic_policy();
         for body in [
             r#"{"table":"item_embeddings","vector":[],"model":"m","limit":5}"#,
             r#"{"table":"item_embeddings","vector":[1.0],"model":"m","limit":0}"#,

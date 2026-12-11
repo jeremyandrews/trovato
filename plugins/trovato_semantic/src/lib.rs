@@ -118,8 +118,10 @@ pub fn tap_page(request: ApiRequest) -> ApiResponse {
 enum TableState {
     /// The table is there, with this many rows at most (the probe reads one).
     Present,
-    /// The table is not there: pgvector is not installed.
-    Missing,
+    /// The table could not be read: most likely it does not exist because
+    /// pgvector is not installed, though the host call fails the same way for
+    /// an unrelated database error.
+    Unreadable,
     /// A blog's host: the table names every blog, so it is not read here.
     BlogHost,
 }
@@ -129,7 +131,7 @@ fn table_state() -> TableState {
     match db::select(&json!({"table": EMBEDDINGS_TABLE, "columns": ["id"], "limit": 1})) {
         Ok(_) => TableState::Present,
         Err(code) if code == host_errors::ERR_TABLE_NOT_DECLARED => TableState::BlogHost,
-        Err(_) => TableState::Missing,
+        Err(_) => TableState::Unreadable,
     }
 }
 
@@ -146,12 +148,15 @@ fn render_status(state: &TableState) -> String {
             "Semantic Gather filters are answered by this plugin from the embeddings \
              stored on this site.",
         ),
-        TableState::Missing => (
-            "pgvector is not installed",
-            "The embedding table does not exist because the pgvector extension is not \
-             installed in this site's database, so semantic Gather filters match nothing. \
-             Install pgvector, then disable and enable this plugin so its table is \
-             created.",
+        TableState::Unreadable => (
+            "The embedding table could not be read",
+            "Most likely the pgvector extension is not installed in this site's \
+             database, so the table does not exist and semantic Gather filters match \
+             nothing; a database error would look the same, so check the log. After \
+             installing pgvector, run CREATE EXTENSION vector, delete this plugin's \
+             rows with DELETE FROM plugin_migration WHERE plugin = 'trovato_semantic', \
+             and restart Trovato: the plugin's migrations run again and create the \
+             table.",
         ),
         TableState::BlogHost => (
             "Shown on the network host",
@@ -181,6 +186,12 @@ mod tests {
             limit: 5,
             network_wide: false,
         }
+    }
+
+    #[test]
+    fn a_request_for_this_provider_reaches_the_host_call() {
+        let answer = __inner_tap_ranked_candidates(request(PLUGIN));
+        assert_eq!(answer.ids, vec![host::db::STUB_SIMILARITY_ID.to_string()]);
     }
 
     #[test]
@@ -218,8 +229,10 @@ mod tests {
 
     #[test]
     fn the_page_says_plainly_when_pgvector_is_missing() {
-        let page = render_status(&TableState::Missing);
-        assert!(page.contains("pgvector is not installed"), "{page}");
+        let page = render_status(&TableState::Unreadable);
+        assert!(page.contains("pgvector"), "{page}");
+        assert!(page.contains("DELETE FROM plugin_migration"), "{page}");
+        assert!(page.contains("could not be read"), "{page}");
         assert!(render_status(&TableState::Present).contains("pgvector is installed"));
     }
 }

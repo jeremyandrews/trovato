@@ -103,6 +103,10 @@ fn a_semantic_gather_with_the_plugin_disabled_fails_loudly() {
 fn a_semantic_gather_with_the_plugin_enabled_reaches_the_provider() {
     run_test(async {
         let app = common::semantic::app();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            common::semantic::restore_plugin_row(&db).await;
+        });
         app.ensure_conference_items().await;
         let total = run(app, &admin_ctx())
             .await
@@ -237,9 +241,12 @@ fn the_plugin_ranks_the_same_ids_the_similarity_query_does() {
         let ranked = common::semantic::candidates(&app.db, &query, &model, 100, false).await;
         assert_eq!(ranked, expected, "the same ranked ids as the query");
 
+        // The limit counts rows, before an item embedded twice is collapsed: the
+        // nearest two rows are both of the first item, so one id comes back.
         let limited = common::semantic::candidates(&app.db, &query, &model, 2, false).await;
-        assert_eq!(limited.len(), 2, "the limit applies");
-        assert_eq!(limited[0], items[0]);
+        assert_eq!(limited, vec![items[0]], "the limit applies to rows");
+        let limited = common::semantic::candidates(&app.db, &query, &model, 3, false).await;
+        assert_eq!(limited, vec![items[0], items[1]], "three rows, two items");
     });
 }
 
@@ -340,6 +347,43 @@ fn ranked_ids_stay_access_checked() {
         assert!(
             !anonymous.contains(&hidden.to_string()),
             "the unpublished item stays hidden: {anonymous:?}"
+        );
+    });
+}
+
+/// An exposed semantic filter the reader left unanswered is not dropped as a
+/// match all while its plugin is disabled: an administrator still sees which
+/// plugin to enable, and a visitor still sees no rows, never the full list.
+#[test]
+fn an_unanswered_exposed_semantic_filter_still_fails_with_the_plugin_disabled() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_conference_items().await;
+        let mut definition = semantic_definition("");
+        definition.filters[0].exposed = true;
+        let display = QueryDisplay {
+            items_per_page: Some(25),
+            ..Default::default()
+        };
+        let run_as = |ctx: QueryContext| {
+            let (definition, display) = (&definition, &display);
+            async move {
+                app.state
+                    .gather()
+                    .execute_definition(definition, display, 1, HashMap::new(), LIVE_STAGE_ID, &ctx)
+                    .await
+                    .map(|r| r.total)
+            }
+        };
+        let err = run_as(admin_ctx())
+            .await
+            .expect_err("an administrator sees an error");
+        assert!(format!("{err:#}").contains("trovato_semantic"), "{err:#}");
+        assert_eq!(
+            run_as(QueryContext::default())
+                .await
+                .expect("a visitor gets no rows"),
+            0
         );
     });
 }

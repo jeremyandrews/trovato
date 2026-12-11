@@ -36,10 +36,9 @@ const SEMANTIC_SEARCH_USAGE_SOURCE: &str = KernelAiSource::SemanticFilter.entry(
 /// The tap a provider plugin implements.
 pub const RANKED_CANDIDATES_TAP: &str = "tap_ranked_candidates";
 
-/// The most candidates a provider is asked for. The host call that answers them
-/// reads its rows into the SDK's 256 KiB output buffer, so a larger pool of
-/// `GATHER_SEMANTIC_SEARCH_MAX` is capped here.
-pub const CANDIDATE_POOL_MAX: u32 = 4_000;
+/// The most candidates a provider is asked for. A `GATHER_SEMANTIC_SEARCH_MAX`
+/// above this is capped here, which bounds the host call's answer.
+pub const CANDIDATE_POOL_MAX: u32 = 50_000;
 
 /// Every provider name a filter may name. Whether its plugin is enabled is a
 /// run time fact, which [`RankedProviders::get`] answers.
@@ -158,6 +157,25 @@ impl RankedProviders {
         });
     }
 
+    /// The dispatcher and services for `name`'s plugin, when it is enabled in
+    /// the current scope and implements the tap.
+    fn plugin_side(&self, name: &str) -> Option<(Arc<TapDispatcher>, RequestServices)> {
+        let side = self.plugins.get()?;
+        let implemented = side
+            .dispatcher
+            .registry()
+            .get_handlers(RANKED_CANDIDATES_TAP)
+            .iter()
+            .any(|handler| handler.plugin.info.name == name);
+        implemented.then(|| (side.dispatcher.clone(), side.services.clone()))
+    }
+
+    /// Whether `name`'s plugin is there to answer: a filter naming a provider
+    /// that is not must reach the loud failure, never be dropped as unanswered.
+    pub fn is_available(&self, name: &str) -> bool {
+        is_registered(name) && self.plugin_side(name).is_some()
+    }
+
     /// The provider for `name`, or `None` for a name no filter may use. The
     /// provider answers [`Candidates::Unregistered`] when its plugin is not
     /// enabled in the current scope or does not implement the tap.
@@ -165,15 +183,7 @@ impl RankedProviders {
         if !is_registered(name) {
             return None;
         }
-        let plugin = self.plugins.get().and_then(|side| {
-            let implemented = side
-                .dispatcher
-                .registry()
-                .get_handlers(RANKED_CANDIDATES_TAP)
-                .iter()
-                .any(|handler| handler.plugin.info.name == name);
-            implemented.then(|| (side.dispatcher.clone(), side.services.clone()))
-        });
+        let plugin = self.plugin_side(name);
         Some(Arc::new(SemanticProvider {
             name: name.to_string(),
             ai: self.ai.clone(),
@@ -289,6 +299,12 @@ impl SemanticProvider {
 impl RankedCandidateProvider for SemanticProvider {
     fn candidates<'a>(&'a self, filter: &'a QueryFilter, network_wide: bool) -> ProviderFuture<'a> {
         Box::pin(async move {
+            // A provider whose plugin is not there is not registered: the
+            // gather fails for an administrator and lists nothing for anyone
+            // else, whatever the search switch says.
+            let Some(plugin) = &self.plugin else {
+                return Candidates::Unregistered;
+            };
             // With the search switch off, a semantic filter becomes a keyword
             // search over its text, when it has any.
             if let Some(ai) = &self.ai
@@ -307,12 +323,6 @@ impl RankedCandidateProvider for SemanticProvider {
                 }
                 return Candidates::Replace(Box::new(keyword));
             }
-            // Past the switch, a provider whose plugin is not there is not
-            // registered: the gather fails for an administrator and lists
-            // nothing for anyone else.
-            let Some(plugin) = &self.plugin else {
-                return Candidates::Unregistered;
-            };
             match self.ids(plugin, filter, network_wide).await {
                 Some(ids) if !ids.is_empty() => Candidates::Ranked(ids),
                 _ => Candidates::NoMatch,
@@ -333,6 +343,31 @@ mod tests {
     async fn a_known_name_without_its_plugin_is_unregistered() {
         let providers = RankedProviders::new(None, None, 1);
         assert!(providers.get("trovato_no_such_provider").is_none());
+        let provider = providers.get(SEMANTIC_PROVIDER).expect("a known name");
+        let filter = QueryFilter {
+            table_alias: None,
+            field: "id".into(),
+            operator: FilterOperator::SemanticSimilarity,
+            value: super::super::types::FilterValue::String("rust".into()),
+            exposed: false,
+            exposed_label: None,
+            widget: Default::default(),
+        };
+        assert!(matches!(
+            provider.candidates(&filter, false).await,
+            Candidates::Unregistered
+        ));
+    }
+
+    /// With the plugin not there the filter is unregistered whatever the AI
+    /// search switch says: it never becomes a keyword search, which would list
+    /// rows for a visitor and hide the error from an administrator.
+    #[tokio::test]
+    async fn a_missing_plugin_is_unregistered_whatever_the_search_switch_says() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/trovato").expect("lazy pool");
+        let ai = Arc::new(AiProviderService::new(pool));
+        let providers = RankedProviders::new(Some(ai), None, 1);
+        assert!(!providers.is_available(SEMANTIC_PROVIDER));
         let provider = providers.get(SEMANTIC_PROVIDER).expect("a known name");
         let filter = QueryFilter {
             table_alias: None,

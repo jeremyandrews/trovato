@@ -76,6 +76,42 @@ pub async fn candidates(
 
 static APP: std::sync::OnceLock<super::TestApp> = std::sync::OnceLock::new();
 
+/// The plugin's `plugin_status` row as the fixture found it: status, version,
+/// installed and updated times, or `None` when there was none.
+static PREVIOUS_ROW: std::sync::OnceLock<Option<(i16, String, i64, i64)>> =
+    std::sync::OnceLock::new();
+
+/// Put the plugin's `plugin_status` row back as [`app`] found it (removed when
+/// there was none), so the shared database does not keep the plugin enabled.
+/// A test that calls [`app`] registers this with `defer_cleanup`.
+pub async fn restore_plugin_row(db: &PgPool) {
+    let Some(previous) = PREVIOUS_ROW.get() else {
+        return;
+    };
+    let result = match previous {
+        None => {
+            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(db)
+                .await
+        }
+        Some((status, version, installed_at, updated_at)) => {
+            sqlx::query(
+                "UPDATE plugin_status SET status = $2, version = $3, installed_at = $4, \
+                 updated_at = $5 WHERE name = $1",
+            )
+            .bind(PLUGIN)
+            .bind(status)
+            .bind(version)
+            .bind(installed_at)
+            .bind(updated_at)
+            .execute(db)
+            .await
+        }
+    };
+    result.expect("restore the plugin row");
+}
+
 /// An app with the semantic plugin installed and enabled, over the shared
 /// database, for a test of a semantic Gather that must reach the provider. The
 /// shared app discovers no plugins, so there the provider is absent.
@@ -101,6 +137,16 @@ async fn build_app() -> super::TestApp {
         .connect(&database_url)
         .await
         .expect("connect for fixture setup");
+    let previous = sqlx::query_as::<_, (i16, String, i64, i64)>(
+        "SELECT status, version, installed_at, updated_at FROM plugin_status WHERE name = $1",
+    )
+    .bind(PLUGIN)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the plugin row");
+    PREVIOUS_ROW
+        .set(previous)
+        .expect("the fixture is built once");
     trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "1.0.0")
         .await
         .unwrap_or_else(|e| panic!("install '{PLUGIN}': {e:#}"));

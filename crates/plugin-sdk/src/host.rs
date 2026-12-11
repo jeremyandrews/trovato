@@ -375,13 +375,23 @@ unsafe extern "C" {
 /// parse what it wrote.
 #[cfg(target_arch = "wasm32")]
 fn item_call<T: serde::de::DeserializeOwned>(call: impl FnOnce(i32, i32) -> i32) -> Result<T, i32> {
-    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    item_call_sized(MAX_OUTPUT_BUFFER, call)
+}
+
+/// [`item_call`] with an output buffer of `size` bytes, for a call whose answer
+/// is known to be larger than the default.
+#[cfg(target_arch = "wasm32")]
+fn item_call_sized<T: serde::de::DeserializeOwned>(
+    size: usize,
+    call: impl FnOnce(i32, i32) -> i32,
+) -> Result<T, i32> {
+    let mut buf = vec![0u8; size];
     let result = call(buf.as_mut_ptr() as i32, buf.len() as i32);
     if result < 0 {
         return Err(result);
     }
     let len = result as usize;
-    if len >= MAX_OUTPUT_BUFFER {
+    if len >= size {
         return Err(crate::host_errors::ERR_SDK_OUTPUT_BUFFER_EXCEEDED);
     }
     buf.truncate(len);
@@ -2414,6 +2424,10 @@ pub fn delete_translation(_item_id: &str, _language: &str) -> Result<bool, i32> 
 /// column needs the column to be text, or the comparison done in a `query`
 /// definition.
 pub mod db {
+    /// The item id the native `similarity_search` stub answers with.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const STUB_SIMILARITY_ID: &str = "00000000-0000-0000-0000-0000000000aa";
+
     #[cfg(target_arch = "wasm32")]
     #[link(wasm_import_module = "trovato:kernel/db")]
     unsafe extern "C" {
@@ -2631,7 +2645,7 @@ pub mod db {
 
     /// Rank the rows of an embedding table this plugin owns by cosine distance
     /// to `vector`: `{"table", "vector", "model", "limit", "network_wide"?}`.
-    /// Returns `{item_id}` objects, nearest first (`limit` at most 4000), scoped
+    /// Returns `{item_id}` objects, nearest first (`limit` at most 50000), scoped
     /// by the kernel to the request's blog.
     ///
     /// # Errors
@@ -2641,15 +2655,20 @@ pub mod db {
     #[cfg(target_arch = "wasm32")]
     pub fn similarity_search(request: &serde_json::Value) -> Result<Vec<serde_json::Value>, i32> {
         let q = json(request)?;
-        super::item_call(|out, max| unsafe {
+        // A row is about 54 bytes: size the buffer from the limit asked for, so a
+        // small answer costs little and a large pool still fits.
+        let limit = request["limit"].as_u64().unwrap_or(0) as usize;
+        let size = limit.saturating_mul(64).saturating_add(1024);
+        super::item_call_sized(size, |out, max| unsafe {
             __db_similarity_search(q.as_ptr() as i32, q.len() as i32, out, max)
         })
     }
 
-    /// Similarity search (stub for native testing, always no rows).
+    /// Similarity search (stub for native testing, answers one fixed row so a
+    /// test can tell a request that was sent from one that was not).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn similarity_search(_request: &serde_json::Value) -> Result<Vec<serde_json::Value>, i32> {
-        Ok(Vec::new())
+        Ok(vec![serde_json::json!({"item_id": STUB_SIMILARITY_ID})])
     }
 
     /// Batch (stub for native testing, answers one empty row per op).

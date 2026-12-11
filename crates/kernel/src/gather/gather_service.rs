@@ -3237,7 +3237,11 @@ impl GatherService {
         }
 
         definition.filters.retain(|filter| {
-            let unanswered = Self::exposed_filter_is_unanswered(filter);
+            // A ranked filter whose plugin is disabled is kept, however unset:
+            // it must reach `resolve_ranked_filters` and fail there.
+            let provider_missing = ranked::provider_name(filter)
+                .is_some_and(|name| !self.ranked_providers.is_available(name));
+            let unanswered = !provider_missing && Self::exposed_filter_is_unanswered(filter);
             if unanswered {
                 tracing::debug!(
                     field = %filter.field,
