@@ -570,7 +570,7 @@ jobs:
         # all read it as `strategy.job-total`. Chosen by measurement
         # (docs/testing-ci.md, "Compile once"); to try another count, change
         # this list and nothing else.
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5]
     services:
       postgres:
         image: postgres:16
