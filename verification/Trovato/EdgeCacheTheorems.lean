@@ -900,4 +900,228 @@ theorem mergeVary_spec (lines : List (List Char)) :
       rw [List.countP_append, this]
       simp [eqIgnoreCase]
 
+/-! ## The theorems -/
+
+/-- The strictness of a directive list: `no-store` 2, else `private` 1,
+else 0 (`public`, or nothing said). -/
+def rank (ds : List Directive) : Nat :=
+  if .NoStore ∈ ds then 2 else if .Private ∈ ds then 1 else 0
+
+/-- Every member of the lines parses and is on the allowlist. -/
+def AllParse (lines : List (List Char)) : Prop := ∀ m ∈ members lines, parseDirective m ≠ none
+
+/-- Theorem 1, privacy: when the request carries a session cookie or
+`Authorization`, its method is not GET or HEAD, or the response sets a cookie,
+the response carries exactly `private, no-store` (so `private` and `no-store`,
+and no `public`, `s-maxage`, `stale-while-revalidate` or `stale-if-error`),
+whatever the plugin sent; a kernel handler's own header is theorem 6's. -/
+theorem privacy (i : Input) (h : fromKernelHandler i = false)
+    (hp : i.has_session_cookie = true ∨ i.has_authorization = true ∨
+      i.method_is_get_or_head = false ∨ i.sets_cookie = true) :
+    (layer i).cache_control = [render privateNoStore] ∧
+    .Private ∈ parseDirectives (layer i).cache_control ∧
+    .NoStore ∈ parseDirectives (layer i).cache_control ∧
+    ∀ d ∈ parseDirectives (layer i).cache_control,
+      d ≠ .Public ∧ (∀ n, d ≠ .SMaxAge n) ∧ (∀ n, d ≠ .StaleWhileRevalidate n) ∧
+      (∀ n, d ≠ .StaleIfError n) := by
+  have hcc : (layer i).cache_control = [render privateNoStore] := by
+    rcases layer_cases i with ⟨hk, hl, -⟩ | ⟨-, -, hr, -, -⟩ | ⟨-, hL⟩
+    · simp [fromKernelHandler, hk, hl] at h
+    · rw [(privateRequired_iff i).mpr hp] at hr; cases hr
+    · rw [hL, decide_unset_private _ rfl hp]; rfl
+  refine ⟨hcc, ?_⟩
+  rw [hcc, privateNoStore_directives]
+  refine ⟨by simp, by simp, ?_⟩
+  intro d hd
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
+  rcases hd with rfl | rfl <;> simp
+
+/-- Theorem 2, only tighten: for every plugin header and every request, the
+output is at least as strict as the plugin's header (no-store over private
+over public), and every `max-age` or `s-maxage` it carries is at most each
+the plugin gave. -/
+theorem only_tightens (i : Input) (hp : i.plugin_body = true) (hl : i.cache_control ≠ []) :
+    rank (parseDirectives i.cache_control) ≤ rank (parseDirectives (layer i).cache_control) ∧
+    (∀ v w, .MaxAge v ∈ parseDirectives (layer i).cache_control →
+      .MaxAge w ∈ parseDirectives i.cache_control → v ≤ w) ∧
+    (∀ v w, .SMaxAge v ∈ parseDirectives (layer i).cache_control →
+      .SMaxAge w ∈ parseDirectives i.cache_control → v ≤ w) := by
+  have hk : fromKernelHandler i = false := by simp [fromKernelHandler, hp]
+  have rank_le : ∀ ds, rank ds ≤ 2 := by intro ds; unfold rank; split <;> (try split) <;> omega
+  cases hr : privateRequired i
+  · -- Not private: the plugin's own header, merged.
+    have hsc : i.sets_cookie = false := by
+      cases hs : i.sets_cookie
+      · rfl
+      · have := (privateRequired_iff i).mpr (.inr (.inr (.inr hs))); rw [hr] at this; cases this
+    have hH := handlerLines_of_no_cookie hsc
+    generalize hds : parseDirectives i.cache_control = ds
+    have hm : mergePlugin (handlerLines i) = (collect ds).tightened := by
+      rw [hH, mergePlugin, hds]
+    obtain ⟨t1, t2, t3, t4, -⟩ := tightened_fields (collect ds)
+    rcases layer_cases i with ⟨hk', -, -⟩ | ⟨-, -, -, -, hL⟩ | ⟨hor, hL⟩
+    · rw [hp] at hk'; cases hk'
+    · rw [hL]
+      simp only
+      rw [parseDirectives_render _ (toDirectives_bounded (mergePlugin_bounded _)), hm]
+      refine ⟨?_, ?_, ?_⟩
+      · unfold rank
+        simp only [mem_toDirectives_no_store, mem_toDirectives_private, t1, t2,
+          collect_no_store, collect_private, any_isNoStore, any_isPrivate]
+        exact Nat.le_refl _
+      · intro v w hv hw
+        rw [mem_toDirectives_max_age, t3] at hv
+        exact (collect_max_age hv).1 w hw
+      · intro v w hv hw
+        rw [mem_toDirectives_s_maxage] at hv
+        rcases t4 with t4 | t4 <;> rw [t4] at hv
+        · exact (collect_s_maxage hv).1 w hw
+        · cases hv
+    · -- Nothing of the plugin's parsed: the kernel decides as if it sent none.
+      have he : (mergePlugin (handlerLines i)).isEmpty = true := by
+        rcases hor with h1 | h1 | h1 | h1
+        · rw [hp] at h1; cases h1
+        · rw [hH] at h1; exact absurd h1 hl
+        · rw [hr] at h1; cases h1
+        · exact h1
+      rw [hm, isEmpty_iff] at he
+      have hns : (collect ds).no_store = false := by
+        rw [← t2, he]
+      have hpr : (collect ds).«private» = false := by
+        rw [← t1, he]
+      have hma : (collect ds).max_age = none := by
+        rw [← t3, he]
+      have hsm : (collect ds).s_maxage = none := by
+        rw [← tightened_s_maxage_of hns, he]
+      have r0 : rank ds = 0 := by
+        unfold rank
+        rw [collect_no_store, ← Bool.not_eq_true, any_isNoStore] at hns
+        rw [collect_private, ← Bool.not_eq_true, any_isPrivate] at hpr
+        simp [hns, hpr]
+      refine ⟨by rw [r0]; exact Nat.zero_le _, ?_, ?_⟩
+      · intro v w _ hw; exact absurd hw (collect_max_age_none hma w)
+      · intro v w _ hw; exact absurd hw (collect_s_maxage_none hsm w)
+  · -- Private: exactly `private, no-store`.
+    obtain ⟨hcc, -, -, hnone⟩ := privacy i hk ((privateRequired_iff i).mp hr)
+    rw [hcc, privateNoStore_directives]
+    refine ⟨?_, ?_, ?_⟩
+    · have : rank [.Private, .NoStore] = 2 := by decide
+      rw [this]; exact rank_le _
+    · intro v w hv; simp at hv
+    · intro v w hv; simp at hv
+
+/-- Theorem 3, coherence: a response this layer sets `Cache-Control` on
+carries at most one such header; it parses back to exactly the directives
+written, and they hold no contradicting pair. -/
+theorem coherence (i : Input) (h : fromKernelHandler i = false)
+    (hb : i.max_age ≤ U64_MAX ∧ i.s_maxage ≤ U64_MAX) :
+    (layer i).cache_control.length ≤ 1 ∧
+    ∀ s ∈ (layer i).cache_control, ∃ c : CacheControl,
+      s = render c ∧ parseDirectives [s] = toDirectives c ∧ Coherent (parseDirectives [s]) := by
+  refine ⟨?_, ?_⟩
+  · rcases out_cases h with hc | hc | hc | ⟨-, -, -, hc⟩ <;> rw [hc] <;> simp
+  · intro s hs
+    obtain ⟨c, rfl, hcb, hcoh⟩ := written_line h hb s hs
+    have := parseDirectives_render c (toDirectives_bounded hcb)
+    exact ⟨c, rfl, this, this ▸ hcoh⟩
+
+/-- Theorem 4, preservation: an anonymous, cookie free GET or HEAD whose
+plugin header parses, is on the allowlist and is already coherent (no
+contradicting pair, no duration given two values) keeps exactly the
+plugin's directives. -/
+theorem preservation (i : Input) (hp : i.plugin_body = true)
+    (hanon : i.has_session_cookie = false ∧ i.has_authorization = false ∧
+      i.method_is_get_or_head = true ∧ i.sets_cookie = false)
+    (_hparse : AllParse i.cache_control) (hne : parseDirectives i.cache_control ≠ [])
+    (hcoh : Coherent (parseDirectives i.cache_control))
+    (huniq : Unique (parseDirectives i.cache_control)) :
+    ∃ c : CacheControl, (layer i).cache_control = [render c] ∧
+      ∀ d, d ∈ parseDirectives (layer i).cache_control ↔ d ∈ parseDirectives i.cache_control := by
+  obtain ⟨h1, h2, h3, h4⟩ := hanon
+  have hr : privateRequired i = false := by simp [privateRequired, h1, h2, h3, h4]
+  have hH := handlerLines_of_no_cookie h4
+  generalize hds : parseDirectives i.cache_control = ds at hne hcoh huniq ⊢
+  have hm : mergePlugin (handlerLines i) = collect ds := by
+    rw [hH, mergePlugin, hds]
+    obtain ⟨c1, c2, c3⟩ := hcoh
+    apply tightened_of_coherent
+    · rw [collect_public, collect_private, any_isPublic, any_isPrivate]; exact c1
+    · rw [collect_public, collect_no_store, any_isPublic, any_isNoStore]; exact c2
+    · intro ⟨hs, hn⟩
+      obtain ⟨n, hn'⟩ := Option.isSome_iff_exists.mp hs
+      rw [collect_no_store, any_isNoStore] at hn
+      exact c3 n ⟨(collect_s_maxage hn').2, hn⟩
+  have hne' : (mergePlugin (handlerLines i)).isEmpty = false := by
+    rw [hm]
+    cases he : (collect ds).isEmpty
+    · rfl
+    · rw [isEmpty_iff] at he; exact absurd he (foldl_ne_empty _ _ hne)
+  rcases layer_cases i with ⟨hk', -, -⟩ | ⟨-, -, -, -, hL⟩ | ⟨hor, -⟩
+  · rw [hp] at hk'; cases hk'
+  · refine ⟨_, by rw [hL], ?_⟩
+    intro d
+    rw [hL]
+    simp only
+    rw [parseDirectives_render _ (toDirectives_bounded (mergePlugin_bounded _)), hm]
+    exact mem_collect_iff ds huniq d
+  · exfalso
+    have hl : handlerLines i ≠ [] := by
+      intro hl
+      rw [hH] at hl
+      rw [hl] at hds
+      exact hne (by rw [← hds]; rfl)
+    rcases hor with h | h | h | h
+    · rw [hp] at h; cases h
+    · exact hl h
+    · rw [hr] at h; cases h
+    · rw [hne'] at h; cases h
+
+/-- Theorem 5, malformed input: a member that fails to parse or is not on the
+allowlist never appears in a `Cache-Control` this layer writes. -/
+theorem malformed_dropped (i : Input) (h : fromKernelHandler i = false)
+    (hb : i.max_age ≤ U64_MAX ∧ i.s_maxage ≤ U64_MAX) (m : List Char)
+    (hm : parseDirective m = none) : m ∉ members (layer i).cache_control := by
+  intro hin
+  have key : ∀ c : CacheControl, c.Bounded → m ∈ members [render c] → False := by
+    intro c hc hmem
+    rw [members_render] at hmem
+    obtain ⟨d, hd, rfl⟩ := List.mem_map.mp hmem
+    rw [parseDirective_render d (toDirectives_bounded hc d hd)] at hm
+    cases hm
+  rcases out_cases h with hc | hc | hc | ⟨-, -, -, hc⟩ <;> rw [hc] at hin
+  · simp [members] at hin
+  · exact key _ (by simp [CacheControl.Bounded, privateNoStore]) hin
+  · exact key _ (kernelPublic_bounded hb) hin
+  · exact key _ (mergePlugin_bounded _) hin
+
+/-- Theorem 6, kernel handlers unchanged: a response whose `Cache-Control`
+came from a kernel handler leaves with exactly that header (its
+`CacheControlIfSetsCookie` swap included, as before) and its `Vary` as set. -/
+theorem kernel_handler_unchanged (i : Input) (hk : i.plugin_body = false)
+    (hl : handlerLines i ≠ []) :
+    layer i = { cache_control := handlerLines i, vary := i.vary } := by
+  rcases layer_cases i with ⟨-, -, hL⟩ | ⟨hp, -⟩ | ⟨-, hL⟩
+  · exact hL
+  · rw [hk] at hp; cases hp
+  · unfold layer at hL ⊢
+    unfold decisionInput prepare
+    simp [hk, hl, decide, write]
+
+/-- Theorem 6, `Vary`: on every response, `Vary` is left as it was, or keeps
+every dimension it held (ignoring ASCII case) and carries `Cookie` exactly
+once. -/
+theorem vary_kept (i : Input) :
+    (layer i).vary = i.vary ∨
+    ((∀ p ∈ members i.vary, ∃ q ∈ members (layer i).vary, eqIgnoreCase q p = true) ∧
+      (members (layer i).vary).countP (eqIgnoreCase · nCookie) = 1) := by
+  have hv : (layer i).vary = i.vary ∨ (layer i).vary = mergeVary i.vary := by
+    rcases layer_cases i with ⟨-, -, hL⟩ | ⟨-, -, -, -, hL⟩ | ⟨-, hL⟩ <;> rw [hL]
+    · exact .inl rfl
+    · split <;> simp
+    · rcases decide_unset { decisionInput i with handler_set_cache_control := false } rfl with
+        hd | hd | hd <;> rw [hd] <;> simp [write]
+  rcases hv with hv | hv
+  · exact .inl hv
+  · rw [hv]; exact .inr (mergeVary_spec i.vary)
+
 end Trovato.EdgeCache
