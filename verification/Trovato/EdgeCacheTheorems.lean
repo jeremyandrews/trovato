@@ -575,4 +575,329 @@ theorem privateNoStore_directives : parseDirectives [render privateNoStore] = [.
   rw [parseDirectives_render _ (toDirectives_bounded (by simp [CacheControl.Bounded, privateNoStore]))]
   rfl
 
+/-! ## Lemmas: the layer -/
+
+set_option linter.unusedSimpArgs false in
+theorem layer_cases (i : Input) :
+    (i.plugin_body = false ∧ handlerLines i ≠ [] ∧
+      layer i = { cache_control := handlerLines i, vary := i.vary }) ∨
+    (i.plugin_body = true ∧ handlerLines i ≠ [] ∧ privateRequired i = false ∧
+      (mergePlugin (handlerLines i)).isEmpty = false ∧
+      layer i = { cache_control := [render (mergePlugin (handlerLines i))],
+                  vary := if (mergePlugin (handlerLines i)).sharedCacheable then mergeVary i.vary
+                          else i.vary }) ∨
+    ((i.plugin_body = false ∨ handlerLines i = [] ∨ privateRequired i = true ∨
+        (mergePlugin (handlerLines i)).isEmpty = true) ∧
+      layer i = write (decide { decisionInput i with handler_set_cache_control := false }) i [] i.vary) := by
+  unfold layer decisionInput prepare
+  cases hp : i.plugin_body <;> by_cases hl : handlerLines i = [] <;>
+    cases hr : privateRequired i <;> cases he : (mergePlugin (handlerLines i)).isEmpty <;>
+    simp [hp, hl, hr, he, decide, write]
+
+theorem decide_unset_private (d : DecisionInput) (h : d.handler_set_cache_control = false)
+    (hp : d.has_session_cookie = true ∨ d.has_authorization = true ∨
+      d.method_is_get_or_head = false ∨ d.sets_cookie = true) :
+    decide d = .PrivateNoStore := by
+  unfold decide
+  rcases hp with hp | hp | hp | hp <;> simp [h, hp]
+
+theorem decide_unset (d : DecisionInput) (h : d.handler_set_cache_control = false) :
+    decide d = .Public ∨ decide d = .PrivateNoStore ∨ decide d = .Nothing := by
+  unfold decide
+  simp only [h]
+  split <;> (try split) <;> (try split) <;> simp_all
+
+theorem write_unset (d : Decision) (i : Input) (hd : d ≠ .LeaveAlone) :
+    (write d i [] i.vary).cache_control = [] ∨
+    (write d i [] i.vary).cache_control = [render privateNoStore] ∨
+    (write d i [] i.vary).cache_control = [render (kernelPublic i.max_age i.s_maxage)] := by
+  cases d <;> simp [write] at hd ⊢
+
+theorem privateRequired_iff (i : Input) : privateRequired i = true ↔
+    (i.has_session_cookie = true ∨ i.has_authorization = true ∨
+      i.method_is_get_or_head = false ∨ i.sets_cookie = true) := by
+  unfold privateRequired
+  cases i.has_session_cookie <;> cases i.has_authorization <;> cases i.method_is_get_or_head <;>
+    cases i.sets_cookie <;> simp
+
+theorem handlerLines_of_no_cookie {i : Input} (h : i.sets_cookie = false) :
+    handlerLines i = i.cache_control := by
+  unfold handlerLines; rw [h]
+
+/-- The `Cache-Control` the layer leaves on a response no kernel handler
+set one on: nothing, the kernel's own, or a plugin's merged. -/
+theorem out_cases {i : Input} (h : fromKernelHandler i = false) :
+    (layer i).cache_control = [] ∨
+    (layer i).cache_control = [render privateNoStore] ∨
+    (layer i).cache_control = [render (kernelPublic i.max_age i.s_maxage)] ∨
+    (i.plugin_body = true ∧ privateRequired i = false ∧
+      (mergePlugin (handlerLines i)).isEmpty = false ∧
+      (layer i).cache_control = [render (mergePlugin (handlerLines i))]) := by
+  rcases layer_cases i with ⟨hp, hl, -⟩ | ⟨hp, -, hr, he, hL⟩ | ⟨-, hL⟩
+  · simp [fromKernelHandler, hp, hl] at h
+  · exact .inr (.inr (.inr ⟨hp, hr, he, by rw [hL]⟩))
+  · rw [hL]
+    rcases decide_unset { decisionInput i with handler_set_cache_control := false } rfl with
+      hd | hd | hd <;> rw [hd] <;> simp [write]
+
+theorem kernelPublic_bounded {i : Input} (hb : i.max_age ≤ U64_MAX ∧ i.s_maxage ≤ U64_MAX) :
+    (kernelPublic i.max_age i.s_maxage).Bounded := by
+  obtain ⟨h1, h2⟩ := hb
+  refine ⟨fun n hn => ?_, fun n hn => ?_, fun n hn => ?_, fun n hn => ?_⟩
+  · simp only [kernelPublic, Option.some.injEq] at hn; exact hn ▸ h1
+  · simp only [kernelPublic, Option.some.injEq] at hn; exact hn ▸ h2
+  · simp [kernelPublic] at hn
+  · simp [kernelPublic] at hn
+
+theorem written_line {i : Input} (h : fromKernelHandler i = false)
+    (hb : i.max_age ≤ U64_MAX ∧ i.s_maxage ≤ U64_MAX) :
+    ∀ s ∈ (layer i).cache_control, ∃ c : CacheControl, s = render c ∧ c.Bounded ∧
+      Coherent (toDirectives c) := by
+  intro s hs
+  rcases out_cases h with hc | hc | hc | ⟨-, -, -, hc⟩
+  · rw [hc] at hs; exact absurd hs List.not_mem_nil
+  · have hs' : s = render privateNoStore := List.mem_singleton.mp (hc ▸ hs)
+    refine ⟨privateNoStore, hs', by simp [CacheControl.Bounded, privateNoStore], ?_⟩
+    simp [Coherent, toDirectives, privateNoStore]
+  · have hs' : s = render (kernelPublic i.max_age i.s_maxage) := List.mem_singleton.mp (hc ▸ hs)
+    refine ⟨_, hs', kernelPublic_bounded hb, ?_⟩
+    simp [Coherent, toDirectives, kernelPublic]
+  · have hs' : s = render (mergePlugin (handlerLines i)) := List.mem_singleton.mp (hc ▸ hs)
+    exact ⟨_, hs', mergePlugin_bounded _, tightened_coherent _⟩
+
+/-! ## Lemmas: membership and normal form -/
+
+/-- What `d ∈ toDirectives c` says about `c`'s fields. -/
+def fieldOf (c : CacheControl) : Directive → Prop
+  | .Public => c.«public» = true
+  | .Private => c.«private» = true
+  | .NoStore => c.no_store = true
+  | .NoCache => c.no_cache = true
+  | .MaxAge n => c.max_age = some n
+  | .SMaxAge n => c.s_maxage = some n
+  | .MustRevalidate => c.must_revalidate = true
+  | .ProxyRevalidate => c.proxy_revalidate = true
+  | .NoTransform => c.no_transform = true
+  | .Immutable => c.immutable = true
+  | .StaleWhileRevalidate n => c.stale_while_revalidate = some n
+  | .StaleIfError n => c.stale_if_error = some n
+
+theorem mem_toDirectives (c : CacheControl) (d : Directive) : d ∈ toDirectives c ↔ fieldOf c d := by
+  cases c; cases d <;> simp [toDirectives, fieldOf]
+
+theorem collect_flag_iff (get : CacheControl → Bool) (flag : Directive)
+    (hw : ∀ c d, get (c.with d) = (get c || d == flag)) (hget : get {} = false)
+    (ds : List Directive) : get (collect ds) = true ↔ flag ∈ ds := by
+  have := foldl_flag get (· == flag) hw {} ds
+  simp only [collect, this, hget, Bool.false_or]
+  simp
+
+theorem collect_dur_iff (get : CacheControl → Option Nat) (mk : Nat → Directive)
+    (sel : Directive → Option Nat) (hsel : ∀ d n, sel d = some n ↔ d = mk n)
+    (hw : ∀ c d, get (c.with d) = match sel d with
+      | some n => minSeconds (get c) n
+      | none => get c) (hget : get {} = none)
+    (ds : List Directive) (huniq : ∀ a b, mk a ∈ ds → mk b ∈ ds → a = b) (n : Nat) :
+    get (collect ds) = some n ↔ mk n ∈ ds := by
+  constructor
+  · intro h
+    obtain ⟨-, -, h3⟩ := foldl_dur get sel hw {} ds n h
+    rcases h3 with h3 | ⟨d, hd, hd'⟩
+    · rw [hget] at h3; cases h3
+    · rw [hsel] at hd'; subst hd'; exact hd
+  · intro hn
+    cases hc : get (collect ds) with
+    | none =>
+      have := (foldl_dur_none get sel hw {} ds hc).2 _ hn
+      have h' := (hsel (mk n) n).mpr rfl
+      rw [this] at h'; cases h'
+    | some u =>
+      obtain ⟨-, -, h3⟩ := foldl_dur get sel hw {} ds u hc
+      rcases h3 with h3 | ⟨d, hd, hd'⟩
+      · rw [hget] at h3; cases h3
+      · rw [hsel] at hd'; subst hd'; rw [huniq u n hd hn]
+
+/-- Each duration a directive list gives, it gives one value. -/
+def Unique (ds : List Directive) : Prop :=
+  (∀ a b, .MaxAge a ∈ ds → .MaxAge b ∈ ds → a = b) ∧
+  (∀ a b, .SMaxAge a ∈ ds → .SMaxAge b ∈ ds → a = b) ∧
+  (∀ a b, .StaleWhileRevalidate a ∈ ds → .StaleWhileRevalidate b ∈ ds → a = b) ∧
+  (∀ a b, .StaleIfError a ∈ ds → .StaleIfError b ∈ ds → a = b)
+
+theorem mem_collect_iff (ds : List Directive) (hu : Unique ds) (d : Directive) :
+    d ∈ toDirectives (collect ds) ↔ d ∈ ds := by
+  obtain ⟨u1, u2, u3, u4⟩ := hu
+  rw [mem_toDirectives]
+  cases d <;> simp only [fieldOf]
+  all_goals first
+    | exact collect_flag_iff _ _ (by intro c d; cases d <;> simp [CacheControl.with]) rfl ds
+    | exact collect_dur_iff (·.max_age) Directive.MaxAge maxAgeOf
+        (by intro d n; cases d <;> simp [maxAgeOf]) (by intro c d; cases d <;> rfl) rfl ds u1 _
+    | exact collect_dur_iff (·.s_maxage) Directive.SMaxAge sMaxAgeOf
+        (by intro d n; cases d <;> simp [sMaxAgeOf]) (by intro c d; cases d <;> rfl) rfl ds u2 _
+    | exact collect_dur_iff (·.stale_while_revalidate) Directive.StaleWhileRevalidate
+        (fun | .StaleWhileRevalidate n => some n | _ => none)
+        (by intro d n; cases d <;> simp) (by intro c d; cases d <;> rfl) rfl ds u3 _
+    | exact collect_dur_iff (·.stale_if_error) Directive.StaleIfError
+        (fun | .StaleIfError n => some n | _ => none)
+        (by intro d n; cases d <;> simp) (by intro c d; cases d <;> rfl) rfl ds u4 _
+
+theorem with_ne_empty (c : CacheControl) (d : Directive) : c.with d ≠ {} := by
+  cases c; cases d <;> simp [CacheControl.with, minSeconds]
+
+theorem foldl_ne_empty : ∀ (c : CacheControl) (ds : List Directive), ds ≠ [] →
+    ds.foldl CacheControl.with c ≠ {}
+  | _, [], h => absurd rfl h
+  | c, [d], _ => by simpa using with_ne_empty c d
+  | c, d :: d' :: ds, _ => by
+    simp only [List.foldl_cons]
+    exact foldl_ne_empty (c.with d) (d' :: ds) (by simp)
+
+theorem isEmpty_iff (c : CacheControl) : c.isEmpty = true ↔ c = {} := by
+  simp [CacheControl.isEmpty]
+
+theorem tightened_s_maxage_of {c : CacheControl} (h : c.no_store = false) :
+    c.tightened.s_maxage = c.s_maxage := by
+  cases c with
+  | mk pu pr ns nc ma sm mr pv nt im swr sie =>
+    simp at h; subst h; cases pr <;> simp [CacheControl.tightened]
+
+/-! ## Lemmas: `Vary` -/
+
+theorem eqIgnoreCase_iff (a b : List Char) : eqIgnoreCase a b = true ↔ lower a = lower b := by
+  simp [eqIgnoreCase]
+
+theorem members_good {lines : List (List Char)} : ∀ w ∈ members lines, Good w := by
+  intro w hw
+  simp only [members, List.mem_filter, List.mem_map, List.mem_flatten] at hw
+  obtain ⟨⟨p, ⟨l, ⟨line, -, rfl⟩, hp⟩, rfl⟩, hne⟩ := hw
+  refine ⟨by simpa using hne, fun c hc => splitComma_no_comma hp c (mem_of_mem_trim hc),
+    trim_idem p⟩
+
+theorem dedupe_sub : ∀ {acc ps : List (List Char)} {x : List Char},
+    x ∈ dedupe acc ps → x ∈ acc ∨ x ∈ ps
+  | acc, [], x, h => .inl h
+  | acc, p :: ps, x, h => by
+    simp only [dedupe] at h
+    rcases dedupe_sub h with h | h
+    · split at h
+      · exact .inl h
+      · simp only [List.mem_append, List.mem_singleton] at h
+        rcases h with h | rfl
+        · exact .inl h
+        · exact .inr (by simp)
+    · exact .inr (by simp [h])
+
+theorem dedupe_keeps_acc : ∀ {acc ps : List (List Char)} {x : List Char},
+    x ∈ acc → x ∈ dedupe acc ps
+  | acc, [], x, h => h
+  | acc, p :: ps, x, h => by
+    simp only [dedupe]
+    apply dedupe_keeps_acc
+    split
+    · exact h
+    · simp [h]
+
+theorem dedupe_covers : ∀ {acc ps : List (List Char)} {p : List Char},
+    p ∈ ps → ∃ q ∈ dedupe acc ps, eqIgnoreCase q p = true
+  | acc, [], p, h => absurd h List.not_mem_nil
+  | acc, x :: ps, p, h => by
+    simp only [List.mem_cons] at h
+    simp only [dedupe]
+    rcases h with rfl | h
+    · split
+      · rename_i hany
+        obtain ⟨q, hq, hq'⟩ := List.any_eq_true.mp hany
+        exact ⟨q, dedupe_keeps_acc hq, hq'⟩
+      · exact ⟨p, dedupe_keeps_acc (by simp), by simp [eqIgnoreCase]⟩
+    · exact dedupe_covers h
+
+/-- No two members equal, ignoring ASCII case. -/
+def Distinct (l : List (List Char)) : Prop := l.Pairwise (fun a b => eqIgnoreCase a b = false)
+
+theorem dedupe_distinct : ∀ {acc ps : List (List Char)}, Distinct acc → Distinct (dedupe acc ps)
+  | acc, [], h => h
+  | acc, p :: ps, h => by
+    simp only [dedupe]
+    apply dedupe_distinct
+    split
+    · exact h
+    · rename_i hany
+      unfold Distinct
+      rw [List.pairwise_append]
+      refine ⟨h, by simp, ?_⟩
+      intro a ha b hb
+      simp only [List.mem_singleton] at hb
+      subst hb
+      cases he : eqIgnoreCase a b
+      · rfl
+      · exact absurd (List.any_eq_true.mpr ⟨a, ha, he⟩) hany
+
+theorem countP_cookie_le : ∀ {l : List (List Char)}, Distinct l →
+    l.countP (eqIgnoreCase · nCookie) ≤ 1
+  | [], _ => by simp
+  | x :: xs, h => by
+    unfold Distinct at h
+    rw [List.pairwise_cons] at h
+    obtain ⟨hx, hxs⟩ := h
+    rw [List.countP_cons]
+    by_cases hc : eqIgnoreCase x nCookie = true
+    · have : xs.countP (eqIgnoreCase · nCookie) = 0 := by
+        rw [List.countP_eq_zero]
+        intro y hy hy'
+        have := hx y hy
+        rw [eqIgnoreCase_iff] at hc hy'
+        have : eqIgnoreCase x y = true := by rw [eqIgnoreCase_iff, hc, hy']
+        simp_all
+      simp [this, hc]
+    · have := countP_cookie_le hxs
+      simp [hc]; omega
+
+theorem nCookie_good : Good nCookie := by
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- `merge_vary_cookie`: every member kept (up to case), and `Cookie` exactly
+once. -/
+theorem mergeVary_spec (lines : List (List Char)) :
+    (∀ p ∈ members lines, ∃ q ∈ members (mergeVary lines), eqIgnoreCase q p = true) ∧
+    (members (mergeVary lines)).countP (eqIgnoreCase · nCookie) = 1 := by
+  unfold mergeVary
+  generalize hv : dedupe [] (members lines) = vs
+  have hgood : ∀ w ∈ vs, Good w := by
+    intro w hw
+    rw [← hv] at hw
+    rcases dedupe_sub hw with h | h
+    · simp at h
+    · exact members_good w h
+  have hdist : Distinct vs := hv ▸ dedupe_distinct (by simp [Distinct])
+  have hcov : ∀ p ∈ members lines, ∃ q ∈ vs, eqIgnoreCase q p = true :=
+    fun p hp => hv ▸ dedupe_covers hp
+  dsimp only
+  split
+  · rename_i hany
+    rw [members_joinComma hgood]
+    refine ⟨hcov, ?_⟩
+    have hle := countP_cookie_le hdist
+    have hpos : 0 < vs.countP (eqIgnoreCase · nCookie) := by
+      rw [List.countP_pos_iff]
+      obtain ⟨q, hq, hq'⟩ := List.any_eq_true.mp hany
+      exact ⟨q, hq, hq'⟩
+    omega
+  · rename_i hany
+    rw [members_joinComma (by
+      intro w hw
+      simp only [List.mem_append, List.mem_singleton] at hw
+      rcases hw with hw | rfl
+      · exact hgood w hw
+      · exact nCookie_good)]
+    refine ⟨fun p hp => ?_, ?_⟩
+    · obtain ⟨q, hq, hq'⟩ := hcov p hp
+      exact ⟨q, by simp [hq], hq'⟩
+    · have : vs.countP (eqIgnoreCase · nCookie) = 0 := by
+        rw [List.countP_eq_zero]
+        intro y hy hy'
+        exact hany (List.any_eq_true.mpr ⟨y, hy, hy'⟩)
+      rw [List.countP_append, this]
+      simp [eqIgnoreCase]
+
 end Trovato.EdgeCache
