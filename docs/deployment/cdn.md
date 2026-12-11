@@ -83,7 +83,11 @@ only tightens:
   `stale-while-revalidate=<digits>` and `stale-if-error=<digits>`, names in any
   case. Anything else, and anything that does not parse (`max-age=6x0`,
   `max-age="60"`, a number past `u64`), is dropped, never passed through.
-  Every value the plugin gave under any casing of the name is read.
+  `private="Set-Cookie"` and `no-cache="Set-Cookie"` are read as `private` and
+  `no-cache` for the whole response, which is stricter. A comma inside a
+  quoted value belongs to that value: `x="a, public"` is one unknown member,
+  not a `public`. Every value the plugin gave under any casing of the name is
+  read.
 - A request carrying the session cookie or `Authorization`, a method other
   than `GET` or `HEAD`, or a response that sets a cookie gets exactly
   `private, no-store`, whatever the plugin said.
@@ -98,7 +102,8 @@ only tightens:
 
 These rules are proven in Lean over a model of this layer
 (`verification/README.md`, "The edge cache headers"), and a differential test
-holds the Rust to the model:
+holds the Rust to the model. Theorems 1 to 5 are about responses whose
+`Cache-Control` no kernel handler set; a kernel handler's header is theorem 6's.
 
 1. Privacy: a session cookie, `Authorization`, a method other than `GET` or
    `HEAD`, or a response that sets a cookie means `private, no-store`, with no

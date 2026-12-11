@@ -172,8 +172,11 @@ against the allowlist), `CacheControl::with`, `CacheControl::tightened` and
 `merge_plugin_cache_control` (the merge), `render_cache_control`,
 `merge_vary_cookie`, `decide`, and the layer's two halves `prepare_headers` and
 `write_decision`, composed as `cache_layer_headers` composes them (`layer`).
-Header values are their characters, read the way the Rust reads them: split
-on commas, trimmed of space and tab, names compared with ASCII case folding.
+Header values are their characters, read the way the Rust reads them:
+`Cache-Control` split on the commas outside quoted strings (`splitQuoted`, for
+`split_members`), `Vary` on every comma, members trimmed of space and tab,
+names compared with ASCII case folding. A qualified `private="..."` or
+`no-cache="..."` reads as the unqualified directive.
 
 The input is what the layer reads: the request's method (GET or HEAD or not),
 session cookie and `Authorization`; the response's status (200 or not), HTML or
@@ -229,8 +232,6 @@ The stated assumptions:
   (`tla/EdgeCacheDrain.tla`) and cache generations are not modeled.
 - The two settings are `u64` in the Rust; theorems 3 and 5 assume
   `EDGE_CACHE_MAX_AGE` and `EDGE_CACHE_S_MAXAGE` at most `u64::MAX`.
-- `Vary` values are ASCII, as every real one is (the Rust reads a value that is
-  not as absent).
 - Theorems 1, 3 and 5 are about responses whose `Cache-Control` no kernel
   handler set; a kernel handler's header is left as it answered (theorem 6),
   as before B400h.
@@ -243,7 +244,8 @@ The stated assumptions:
 (methods, `Cookie` lines with the session cookie sometimes in a second line,
 `Authorization`) and responses (status, content type, `Set-Cookie`, language,
 a kernel handler's lines or a plugin's header map with names in mixed case and
-values valid, contradicting, malformed, unknown, out of range and repeated),
+values valid, qualified, contradicting, malformed, unknown, out of range,
+quoted with commas inside and repeated; `Vary` values with bytes past ASCII),
 runs the Rust `cache_layer_headers` (and `apply_plugin_headers` for a plugin),
 and compares its headers with the oracle's. The model is given the facts the
 generator knows it built, so the Rust's own reading of the raw headers is

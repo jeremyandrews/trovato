@@ -35,7 +35,7 @@ pub const PAGE_CACHE_HEADER: HeaderName = HeaderName::from_static("x-trovato-pag
 
 /// Response extension: this response came from the page cache.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PageCacheHit;
+pub struct PageCacheHit;
 
 /// Response extension a miss carries to the `edge_cache` layer.
 #[derive(Debug, Clone)]

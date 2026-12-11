@@ -40,8 +40,11 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::json;
 use trovato_kernel::middleware::edge_cache::{
-    CacheControl, ResponseFacts, cache_layer_headers, parse_directives, render_cache_control,
+    CacheControl, CacheControlIfSetsCookie, LayerSettings, cache_layer_headers,
+    merge_plugin_cache_control, parse_directives, render_cache_control,
 };
+use trovato_kernel::middleware::page_cache::PageCacheHit;
+use trovato_kernel::middleware::{LanguageSource, PluginBody, ResolvedLanguageSource};
 use trovato_kernel::routes::plugin_api::apply_plugin_headers;
 use trovato_kernel::session::SESSION_COOKIE_NAME;
 
@@ -131,10 +134,11 @@ const CONTRADICTING: [&str; 6] = [
 ];
 
 /// How many of `MEMBERS`, from the first, are on the allowlist.
-const VALID_MEMBERS: usize = 17;
+const VALID_MEMBERS: usize = 20;
 
-/// `Cache-Control` members: valid, then malformed, unknown and out of range.
-const MEMBERS: [&str; 40] = [
+/// `Cache-Control` members: valid, then malformed, unknown, out of range and
+/// quoted values holding commas.
+const MEMBERS: [&str; 44] = [
     "public",
     "private",
     "no-store",
@@ -152,6 +156,9 @@ const MEMBERS: [&str; 40] = [
     "stale-while-revalidate=30",
     "stale-if-error=86400",
     "max-age=18446744073709551615",
+    "private=\"set-cookie\"",
+    "no-cache=\"x\"",
+    "private=\"Content-Disposition, Set-Cookie\"",
     "max-age=18446744073709551616",
     "s-maxage=99999999999999999999",
     "max-age",
@@ -163,8 +170,9 @@ const MEMBERS: [&str; 40] = [
     "s-maxage=-1",
     "max-age=+5",
     "public=1",
-    "private=\"set-cookie\"",
-    "no-cache=\"x\"",
+    "x=\"a, public, s-maxage=600, b\"",
+    "x=\"esc\\\", public\"",
+    "\"unterminated, public",
     "foo",
     "foo=bar",
     "privat",
@@ -177,8 +185,8 @@ const MEMBERS: [&str; 40] = [
     "immutable=0",
 ];
 
-/// `Vary` members, ASCII as every real one is.
-const VARY_MEMBERS: [&str; 8] = [
+/// `Vary` members, some not ASCII.
+const VARY_MEMBERS: [&str; 10] = [
     "Accept-Language",
     "Accept",
     "Origin",
@@ -186,6 +194,8 @@ const VARY_MEMBERS: [&str; 8] = [
     "cookie",
     "COOKIE",
     "accept",
+    "X-\u{e9}t\u{e9}",
+    "\u{a0}Accept",
     "",
 ];
 
@@ -260,7 +270,10 @@ struct Case {
     status: u16,
     content_type: (Option<&'static str>, bool),
     sets_cookie: bool,
-    language_publicly_cacheable: bool,
+    /// The `ResolvedLanguageSource` extension, if any.
+    language: Option<LanguageSource>,
+    single_language_site: bool,
+    page_cache_hit: bool,
     max_age: u64,
     s_maxage: u64,
     plugin_body: bool,
@@ -289,7 +302,17 @@ fn case() -> impl Strategy<Value = Case> {
         prop::sample::select(&STATUSES[..]),
         prop::sample::select(&CONTENT_TYPES[..]),
         prop::bool::weighted(0.2),
-        any::<bool>(),
+        (
+            prop::sample::select(vec![
+                Some(LanguageSource::UrlPrefix),
+                Some(LanguageSource::Default),
+                Some(LanguageSource::Session),
+                Some(LanguageSource::Header),
+                None,
+            ]),
+            any::<bool>(),
+            prop::bool::weighted(0.1),
+        ),
         prop::sample::select(&SETTINGS[..]),
         prop::sample::select(&SETTINGS[..]),
     );
@@ -322,7 +345,9 @@ fn case() -> impl Strategy<Value = Case> {
             status,
             content_type,
             sets_cookie,
-            language_publicly_cacheable: language,
+            language: language.0,
+            single_language_site: language.1,
+            page_cache_hit: language.2,
             max_age,
             s_maxage,
             plugin_body,
@@ -365,6 +390,15 @@ fn plugin_map(case: &Case) -> HashMap<String, String> {
         .collect()
 }
 
+/// Whether the language is the same for every visitor of the URL, from what
+/// the generator chose: a page cache hit, a URL prefix, or the default
+/// language on a single language site.
+fn language_publicly_cacheable(case: &Case) -> bool {
+    case.page_cache_hit
+        || case.language == Some(LanguageSource::UrlPrefix)
+        || (case.language == Some(LanguageSource::Default) && case.single_language_site)
+}
+
 /// What the generator knows about the request, as the model reads it.
 fn model_input(case: &Case) -> serde_json::Value {
     let has_session_cookie = case
@@ -381,7 +415,7 @@ fn model_input(case: &Case) -> serde_json::Value {
         "status_is_200": case.status == 200,
         "is_html": case.content_type.1,
         "sets_cookie": case.sets_cookie,
-        "language_publicly_cacheable": case.language_publicly_cacheable,
+        "language_publicly_cacheable": language_publicly_cacheable(case),
         "plugin_body": case.plugin_body,
         "cache_control": expected_lines(case),
         "cache_control_if_sets_cookie": case.if_sets_cookie,
@@ -405,8 +439,14 @@ fn rust_output(case: &Case) -> serde_json::Value {
         request.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer t"));
     }
 
-    let mut response = ().into_response();
+    let mut response = (
+        axum::http::StatusCode::from_u16(case.status).unwrap(),
+        "body",
+    )
+        .into_response();
+    response.headers_mut().remove(header::CONTENT_TYPE);
     if case.plugin_body {
+        response.extensions_mut().insert(PluginBody);
         apply_plugin_headers("p", &plugin_map(case), false, &mut response);
     } else {
         for (_, line) in &case.cache_control {
@@ -425,20 +465,28 @@ fn rust_output(case: &Case) -> serde_json::Value {
     for line in &case.vary {
         headers.append(header::VARY, HeaderValue::from_str(line).unwrap());
     }
+    let extensions = response.extensions_mut();
+    if let Some(value) = case.if_sets_cookie {
+        extensions.insert(CacheControlIfSetsCookie(value));
+    }
+    if let Some(source) = case.language {
+        extensions.insert(ResolvedLanguageSource(source));
+    }
+    if case.page_cache_hit {
+        extensions.insert(PageCacheHit);
+    }
 
     cache_layer_headers(
         &method,
         &request,
-        &ResponseFacts {
+        &LayerSettings {
             max_age: case.max_age,
             s_maxage: case.s_maxage,
-            status_is_200: case.status == 200,
-            language_publicly_cacheable: case.language_publicly_cacheable,
-            plugin_body: case.plugin_body,
-            cache_control_if_sets_cookie: case.if_sets_cookie,
+            single_language_site: case.single_language_site,
         },
-        headers,
+        &mut response,
     );
+    let headers = response.headers();
     let values = |name| {
         headers
             .get_all(name)
@@ -480,7 +528,7 @@ impl Counts {
             let joined: Vec<&str> = lines.iter().map(|v| v.as_str().unwrap()).collect();
             if private_out {
                 self.plugin_private += 1;
-            } else if out_cc.is_empty() || out_cc[0].starts_with("public, max-age=") {
+            } else if merge_plugin_cache_control(joined.iter().copied()).is_empty() {
                 self.plugin_dropped_all += 1;
             } else if out_cc
                 == [render_cache_control(
@@ -593,7 +641,9 @@ fn the_lean_model_and_the_rust_agree_on_the_b489_counterexamples() {
         status: 200,
         content_type: (Some("text/html"), true),
         sets_cookie: false,
-        language_publicly_cacheable: true,
+        language: Some(LanguageSource::UrlPrefix),
+        single_language_site: false,
+        page_cache_hit: false,
         max_age: 0,
         s_maxage: 600,
         plugin_body: true,

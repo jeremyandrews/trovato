@@ -194,17 +194,18 @@ theorem parseSeconds_natDigits {n : Nat} (h : n ≤ U64_MAX) : parseSeconds (nat
   simp [parseSeconds, h1, h2, h3, h]
 
 theorem natDigits_chars {n : Nat} {c : Char} (h : c ∈ natDigits n) :
-    c ≠ ',' ∧ c ≠ '=' ∧ isOws c = false := by
+    c ≠ ',' ∧ c ≠ '=' ∧ isOws c = false ∧ c ≠ '"' := by
   have h2 := (natDigits_spec n).2.1
   rw [List.all_eq_true] at h2
   have hc := h2 c h
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · rintro rfl; revert hc; decide
   · rintro rfl; revert hc; decide
   · cases ho : isOws c
     · rfl
     · simp [isOws] at ho
       rcases ho with rfl | rfl <;> revert hc <;> decide
+  · rintro rfl; revert hc; decide
 
 /-- A directive whose duration, if it has one, fits a `u64`. -/
 def Directive.Bounded : Directive → Prop
@@ -228,8 +229,8 @@ theorem parseDirective_render : ∀ d : Directive, d.Bounded →
     | (rename_i n
        simp only [parseDirective]
        rw [splitEq_name_eq _ _ (by decide)]
-       simp [lower, parseSeconds_natDigits hb, nMaxAge, nSMaxAge, nStaleWhileRevalidate,
-         nStaleIfError])
+       simp [lower, parseSeconds_natDigits hb, nPrivate, nNoCache, nMaxAge, nSMaxAge,
+         nStaleWhileRevalidate, nStaleIfError])
 
 theorem renderDirective_good (d : Directive) : Good (renderDirective d) := by
   have name : ∀ name : List Char, name ≠ [] → (∀ c ∈ name, c ≠ ',' ∧ isOws c = false) →
@@ -241,7 +242,7 @@ theorem renderDirective_good (d : Directive) : Good (renderDirective d) := by
       rcases hc with hc | rfl | hc
       · exact hname c hc
       · decide
-      · exact ⟨(natDigits_chars hc).1, (natDigits_chars hc).2.2⟩
+      · exact ⟨(natDigits_chars hc).1, (natDigits_chars hc).2.2.1⟩
     exact ⟨by simp, fun c hc => (hall c hc).1, by
       have hd : ∀ l : List Char, (∀ c ∈ l, isOws c = false) → l.dropWhile isOws = l := by
         intro l hl
@@ -267,15 +268,72 @@ theorem renderDirective_good (d : Directive) : Good (renderDirective d) := by
     | exact flag _ (by decide) (by decide)
     | exact name _ (by decide) (by decide) _
 
+theorem render_good_all (c : CacheControl) :
+    ∀ w ∈ (toDirectives c).map renderDirective, Good w := by
+  intro w hw
+  obtain ⟨d, -, rfl⟩ := List.mem_map.mp hw
+  exact renderDirective_good d
+
+theorem members_render (c : CacheControl) :
+    members [render c] = (toDirectives c).map renderDirective :=
+  members_joinComma (render_good_all c)
+
+theorem splitQuoted_of_no_quote :
+    ∀ {l : List Char}, (∀ c ∈ l, c ≠ '"') → splitQuoted false false l = splitComma l
+  | [], _ => rfl
+  | x :: xs, h => by
+    have hx : x ≠ '"' := h x (by simp)
+    have ih := splitQuoted_of_no_quote (l := xs) (fun c hc => h c (by simp [hc]))
+    simp only [splitQuoted, splitComma, hx, ih, Bool.false_eq_true, ↓reduceIte]
+    split
+    · rfl
+    · cases splitComma xs <;> rfl
+
+theorem renderDirective_no_quote (d : Directive) : ∀ c ∈ renderDirective d, c ≠ '"' := by
+  have name : ∀ name : List Char, (∀ c ∈ name, c ≠ '"') →
+      ∀ n, ∀ c ∈ name ++ '=' :: natDigits n, c ≠ '"' := by
+    intro name hname n c hc
+    simp only [List.mem_append, List.mem_cons] at hc
+    rcases hc with hc | rfl | hc
+    · exact hname c hc
+    · decide
+    · exact (natDigits_chars hc).2.2.2
+  cases d <;> simp only [renderDirective]
+  all_goals first
+    | exact name _ (by decide) _
+    | decide
+
+theorem joinComma_no_quote :
+    ∀ {ws : List (List Char)}, (∀ w ∈ ws, ∀ c ∈ w, c ≠ '"') → ∀ c ∈ joinComma ws, c ≠ '"'
+  | [], _ => by simp [joinComma]
+  | [w], h => by simpa [joinComma] using h w (by simp)
+  | w :: v :: vs, h => by
+    intro c hc
+    simp only [joinComma, List.mem_append, List.mem_cons] at hc
+    rcases hc with hc | rfl | rfl | hc
+    · exact h w (by simp) c hc
+    · decide
+    · decide
+    · exact joinComma_no_quote (ws := v :: vs) (fun x hx => h x (by simp [hx])) c hc
+
+/-- `render` holds no quote, so the quote aware split reads it as the plain
+one does. -/
+theorem ccMembers_render (c : CacheControl) :
+    ccMembers [render c] = (toDirectives c).map renderDirective := by
+  rw [← members_render]
+  have hq : ∀ ch ∈ render c, ch ≠ '"' := by
+    unfold render
+    apply joinComma_no_quote
+    intro w hw
+    obtain ⟨d, -, rfl⟩ := List.mem_map.mp hw
+    exact renderDirective_no_quote d
+  simp [ccMembers, members, splitQuoted_of_no_quote hq]
+
 /-- `render` parses back to exactly the directives it wrote. -/
 theorem parseDirectives_render (c : CacheControl) (hb : ∀ d ∈ toDirectives c, d.Bounded) :
     parseDirectives [render c] = toDirectives c := by
-  unfold parseDirectives render
-  rw [members_joinComma (by
-    intro w hw
-    obtain ⟨d, -, rfl⟩ := List.mem_map.mp hw
-    exact renderDirective_good d)]
-  rw [List.filterMap_map]
+  unfold parseDirectives
+  rw [ccMembers_render, List.filterMap_map]
   have : ∀ l : List Directive, (∀ d ∈ l, d.Bounded) →
       l.filterMap (parseDirective ∘ renderDirective) = l := by
     intro l hl
@@ -312,8 +370,8 @@ theorem parseDirective_bounded {m : List Char} {d : Directive} (h : parseDirecti
     simp only [hv] at h
     repeat' split at h
     all_goals first
-      | cases h
       | (obtain ⟨n, hn, rfl⟩ := Option.map_eq_some_iff.mp h; exact parseSeconds_le hn)
+      | (cases h <;> exact True.intro)
 
 theorem parseDirectives_bounded {lines : List (List Char)} {d : Directive}
     (h : d ∈ parseDirectives lines) : d.Bounded := by
@@ -560,16 +618,6 @@ theorem tightened_of_coherent {c : CacheControl}
   cases c with
   | mk pu pr ns nc ma sm mr pv nt im swr sie =>
     cases pu <;> cases pr <;> cases ns <;> cases sm <;> simp_all
-
-theorem render_good_all (c : CacheControl) :
-    ∀ w ∈ (toDirectives c).map renderDirective, Good w := by
-  intro w hw
-  obtain ⟨d, -, rfl⟩ := List.mem_map.mp hw
-  exact renderDirective_good d
-
-theorem members_render (c : CacheControl) :
-    members [render c] = (toDirectives c).map renderDirective :=
-  members_joinComma (render_good_all c)
 
 theorem privateNoStore_directives : parseDirectives [render privateNoStore] = [.Private, .NoStore] := by
   rw [parseDirectives_render _ (toDirectives_bounded (by simp [CacheControl.Bounded, privateNoStore]))]
@@ -908,7 +956,7 @@ def rank (ds : List Directive) : Nat :=
   if .NoStore ∈ ds then 2 else if .Private ∈ ds then 1 else 0
 
 /-- Every member of the lines parses and is on the allowlist. -/
-def AllParse (lines : List (List Char)) : Prop := ∀ m ∈ members lines, parseDirective m ≠ none
+def AllParse (lines : List (List Char)) : Prop := ∀ m ∈ ccMembers lines, parseDirective m ≠ none
 
 /-- Theorem 1, privacy: when the request carries a session cookie or
 `Authorization`, its method is not GET or HEAD, or the response sets a cookie,
@@ -1080,16 +1128,16 @@ theorem preservation (i : Input) (hp : i.plugin_body = true)
 allowlist never appears in a `Cache-Control` this layer writes. -/
 theorem malformed_dropped (i : Input) (h : fromKernelHandler i = false)
     (hb : i.max_age ≤ U64_MAX ∧ i.s_maxage ≤ U64_MAX) (m : List Char)
-    (hm : parseDirective m = none) : m ∉ members (layer i).cache_control := by
+    (hm : parseDirective m = none) : m ∉ ccMembers (layer i).cache_control := by
   intro hin
-  have key : ∀ c : CacheControl, c.Bounded → m ∈ members [render c] → False := by
+  have key : ∀ c : CacheControl, c.Bounded → m ∈ ccMembers [render c] → False := by
     intro c hc hmem
-    rw [members_render] at hmem
+    rw [ccMembers_render] at hmem
     obtain ⟨d, hd, rfl⟩ := List.mem_map.mp hmem
     rw [parseDirective_render d (toDirectives_bounded hc d hd)] at hm
     cases hm
   rcases out_cases h with hc | hc | hc | ⟨-, -, -, hc⟩ <;> rw [hc] at hin
-  · simp [members] at hin
+  · simp [ccMembers] at hin
   · exact key _ (by simp [CacheControl.Bounded, privateNoStore]) hin
   · exact key _ (kernelPublic_bounded hb) hin
   · exact key _ (mergePlugin_bounded _) hin

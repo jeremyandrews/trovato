@@ -13,8 +13,12 @@ allowlist of directives and drops anything else; a session cookie,
 `Authorization`, a method other than `GET` or `HEAD`, or a response that sets a
 cookie gives exactly `private, no-store`; otherwise `no-store` beats `private`,
 which beats `public`, the smaller `max-age` or `s-maxage` wins, and one header
-goes out. A plugin header a shared cache may store gains `Vary: Cookie`. Kernel
-handler responses are unchanged.
+goes out. A comma inside a quoted value no longer splits it, so
+`x="a, public"` is one unknown member, and `private="Set-Cookie"` and
+`no-cache="Set-Cookie"` read as `private` and `no-cache`. A plugin header a
+shared cache may store gains `Vary: Cookie`, and a `Vary` value with bytes past
+ASCII keeps its dimensions instead of being replaced by `Cookie`. Kernel
+handler responses are otherwise unchanged.
 
 `verification/Trovato/EdgeCache.lean` models the edge cache header decision
 and `EdgeCacheTheorems.lean` proves six properties of it: privacy, only

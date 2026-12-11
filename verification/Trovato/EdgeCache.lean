@@ -129,20 +129,49 @@ def parseDirective (member : List Char) : Option Directive :=
     else if name = nImmutable then some .Immutable
     else none
   | some v =>
-    if name = nMaxAge then (parseSeconds v).map .MaxAge
+    -- `private="field"` and `no-cache="field"` read as the unqualified
+    -- directive, which restricts the whole response: stricter, never looser.
+    if name = nPrivate then some .Private
+    else if name = nNoCache then some .NoCache
+    else if name = nMaxAge then (parseSeconds v).map .MaxAge
     else if name = nSMaxAge then (parseSeconds v).map .SMaxAge
     else if name = nStaleWhileRevalidate then (parseSeconds v).map .StaleWhileRevalidate
     else if name = nStaleIfError then (parseSeconds v).map .StaleIfError
     else none
 
-/-- The trimmed, non empty members of some header lines, in order: what
-`parse_directives` reads and `merge_vary_cookie` reads. -/
+/-- The trimmed, non empty members of some `Vary` lines, in order: what
+`merge_vary_cookie` reads. -/
 def members (lines : List (List Char)) : List (List Char) :=
   ((lines.map splitComma).flatten.map trim).filter (· ≠ [])
 
+/-- Put a character at the front of the first member. -/
+def consFirst (c : Char) : List (List Char) → List (List Char)
+  | [] => [[c]]
+  | w :: ws => (c :: w) :: ws
+
+/-- `split_members`: split on the commas outside quoted strings, where a
+backslash inside quotes escapes the next character. The flags are the
+state: inside quotes, and just after a backslash there. -/
+def splitQuoted (quoted escaped : Bool) : List Char → List (List Char)
+  | [] => [[]]
+  | c :: cs =>
+    if quoted then
+      if escaped then consFirst c (splitQuoted true false cs)
+      else if c = '\\' then consFirst c (splitQuoted true true cs)
+      else if c = '"' then consFirst c (splitQuoted false false cs)
+      else consFirst c (splitQuoted true false cs)
+    else if c = '"' then consFirst c (splitQuoted true false cs)
+    else if c = ',' then [] :: splitQuoted false false cs
+    else consFirst c (splitQuoted false false cs)
+
+/-- The trimmed, non empty members of some `Cache-Control` lines, in order,
+split outside quoted strings: what `parse_directives` reads. -/
+def ccMembers (lines : List (List Char)) : List (List Char) :=
+  ((lines.map (splitQuoted false false)).flatten.map trim).filter (· ≠ [])
+
 /-- `parse_directives`. -/
 def parseDirectives (lines : List (List Char)) : List Directive :=
-  (members lines).filterMap parseDirective
+  (ccMembers lines).filterMap parseDirective
 
 /-- `CacheControl`. (`private` is a Lean keyword, hence `«private»`.) -/
 structure CacheControl where

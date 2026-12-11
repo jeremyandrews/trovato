@@ -1640,7 +1640,7 @@ pub fn apply_plugin_headers(
     // reaches the cache layer as its own line, sorted by name then value so
     // the order never depends on the map's: the cache layer merges them
     // (`edge_cache::merge_plugin_cache_control`, B400h).
-    let mut cache_control: Vec<(&str, &str)> = Vec::new();
+    let mut cache_control: Vec<(&str, &str, HeaderValue)> = Vec::new();
     for (name, value) in headers {
         let original = name.as_str();
         let name = name.to_ascii_lowercase();
@@ -1659,8 +1659,10 @@ pub fn apply_plugin_headers(
             continue;
         }
         match HeaderValue::from_str(value) {
-            Ok(_) if allowed == "cache-control" && !value.chars().any(char::is_control) => {
-                cache_control.push((original, value));
+            Ok(header_value)
+                if allowed == "cache-control" && !value.chars().any(char::is_control) =>
+            {
+                cache_control.push((original, value, header_value));
             }
             Ok(header_value) if !value.chars().any(char::is_control) => {
                 response
@@ -1674,13 +1676,11 @@ pub fn apply_plugin_headers(
             ),
         }
     }
-    cache_control.sort_unstable();
-    for (_, value) in cache_control {
-        if let Ok(header_value) = HeaderValue::from_str(value) {
-            response
-                .headers_mut()
-                .append(header::CACHE_CONTROL, header_value);
-        }
+    cache_control.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, header_value) in cache_control {
+        response
+            .headers_mut()
+            .append(header::CACHE_CONTROL, header_value);
     }
 }
 
