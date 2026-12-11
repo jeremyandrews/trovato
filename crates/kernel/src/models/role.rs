@@ -95,6 +95,10 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // Delete a past revision of an item the user may delete. The current
     // revision is never deleted. Granted by no migration.
     "delete revisions",
+    // How long an item is kept: it is deleted that many days after it was
+    // created (B385b). Granted by no migration; an administrator holds it
+    // implicitly. A member's own default needs no permission.
+    "set item retention",
     // See an item's view count ("N reads") when the site counts views
     // (B160, `content::view_counter`). Drupal's statistics permission of the
     // same name. Granted by no migration.
@@ -121,15 +125,14 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // no migration but the blog owner seeding.
     "administer blog plugins",
     // Content moderation (B158, `content::moderation`): one permission per
-    // transition of the Editorial workflow, named as Drupal names them, and
-    // the latest (draft) revision of an item ahead of its published one, with
-    // the moderated content list. Granted by no migration; an administrator
-    // holds them implicitly.
-    "use editorial transition create_new_draft",
-    "use editorial transition publish",
-    "use editorial transition archive",
-    "use editorial transition archived_draft",
-    "use editorial transition archived_published",
+    // Content moderation (B158, B301, `content::moderation`): the latest
+    // moderated content list. Granted by no migration; an administrator
+    // holds it implicitly. The transition permissions themselves
+    // (`use <workflow> transition <id>`) are not here: they are derived from
+    // the stored `moderation.workflows` variable, one per transition of every
+    // workflow a site has defined, the same way a text format's `use
+    // <format>` permission is (`routes::admin_user::grid_permissions`,
+    // `config_storage::yaml::known_permissions`).
     "view latest version",
     // `/admin/content` without `edit any content`: the list of what the viewer
     // may see, with Edit and Delete where the item allows them. Drupal's

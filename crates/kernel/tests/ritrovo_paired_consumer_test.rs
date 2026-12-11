@@ -124,7 +124,7 @@ default_enabled = false
 dependencies = []
 
 [taps]
-implements = ["tap_api", "tap_cron", "tap_queue_info", "tap_queue_worker"]
+implements = ["tap_page", "tap_cron", "tap_queue_info", "tap_queue_worker"]
 weight = 0
 
 [capabilities]

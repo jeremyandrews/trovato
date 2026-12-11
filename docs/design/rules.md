@@ -189,10 +189,12 @@ every time a forty-sixth is added.
 Two events are not already tap-dispatched and need one new call each, both
 small:
 
-- **`moderation.transition`**: `content/moderation.rs`'s `TRANSITIONS` table
-  (Draft/Published/Archived, B158) is consulted by whatever write path moves
-  `item_revision.moderation_state`, which today fires no tap at all. That call
-  site gains one `dispatcher.dispatch("tap_item_update", envelope)` call,
+- **`moderation.transition`**: `content/moderation.rs`'s `ModerationWorkflow`
+  (B158, configurable per site since B301: the shipped `editorial` workflow is
+  Draft/Published/Archived, but a site may define others) is consulted by
+  whatever write path moves `item_revision.moderation_state`, which today
+  fires no tap at all. That call site gains one
+  `dispatcher.dispatch("tap_item_update", envelope)` call,
   enriched with `moderation_from`/`moderation_to`, mirroring exactly how the
   stage selector already rides `Item::update`'s own transaction and its
   existing tap dispatch (`docs/design/stage-workflow.md` section 6).
@@ -247,7 +249,7 @@ made (depth 0), so the depth check has no special case to get wrong.
 | `stage.transition` | `tap_item_update` (enriched) | `item_id, stage_before, stage_after` | workflow stages |
 | `moderation.transition` | `tap_item_update` (enriched, new call site) | `item_id, revision_id, moderation_from, moderation_to` | moderation |
 | `import.completed` | new call site in `config_storage/yaml.rs` | `entity_counts: {type: count}, item_ids: [uuid]` | imports |
-| `assistant.tool_call` | `tap_assistant_tool` | `tool_name, scope` | AI/assistant |
+| `assistant.tool_call` | the tool invoker, on channel `assistant` | `tool_name, scope` | AI/assistant |
 
 **Events with no single item** (`cron.tick` above all) still need to hand an
 action an item to act on, for cases like "publish whatever is due." The fix
@@ -390,7 +392,7 @@ underneath it:
 | Action | Calls | Inline-safe (sync events)? |
 |---|---|---|
 | Set a field | `ItemService::update` | yes from presave, no otherwise |
-| Publish / unpublish | the moderation transition table (`content/moderation.rs`) | no (queued) |
+| Publish / unpublish | the moderation workflow's transitions (`content/moderation.rs`) | no (queued) |
 | Move a stage | `ItemService::update` with `stage_id` | yes from presave, no otherwise |
 | Create an item (incl. from a form submission) | `ItemService::create` | no |
 | Send an email | `mail.send-to-user` / `send-to-site-contacts` host functions | no |

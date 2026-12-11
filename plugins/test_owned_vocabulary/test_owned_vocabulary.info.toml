@@ -6,7 +6,7 @@ default_enabled = false
 dependencies = []
 
 [taps]
-implements = ["tap_menu", "tap_perm", "tap_api", "tap_vocabulary_owner_access"]
+implements = ["tap_perm", "tap_tools", "tap_tool", "tap_vocabulary_owner_access"]
 weight = 0
 
 # `vocabulary` to create and list the clubs' vocabularies; `db` + `raw_sql`

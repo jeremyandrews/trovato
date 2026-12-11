@@ -14,6 +14,7 @@ pub(crate) mod http;
 pub mod item;
 mod logging;
 mod mail;
+mod message;
 mod plugin_api;
 pub mod query;
 mod queue;
@@ -44,6 +45,7 @@ pub use http::register_http_functions;
 pub use item::register_item_functions;
 pub use logging::register_logging_functions;
 pub use mail::register_mail_functions;
+pub use message::register_message_functions;
 pub use plugin_api::register_plugin_api_functions;
 pub use query::register_query_functions;
 /// Kernel-internal queue producer (P11f / D-52): enqueue a job the kernel owns
@@ -92,6 +94,7 @@ pub const HOST_INTERFACE_REGISTRARS: &[(&str, HostInterfaceRegistrar)] = &[
     ("vocabulary", register_vocabulary_functions),
     ("timer", register_timer_functions),
     ("group-api", register_group_functions),
+    ("message", register_message_functions),
     ("geo", register_geo_functions),
     ("doc-convert", register_doc_convert_functions),
 ];

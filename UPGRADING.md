@@ -513,6 +513,27 @@ offer the slot or does not implement its tap, and the plugin cannot be disabled
 until the setting is changed. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md)
 and [docs/design/slots.md](docs/design/slots.md).
 
+### Text messages: the `message.send` slot
+
+Nothing changes unless `SLOT_MESSAGE_SEND` is set: with it unset or `builtin`, no
+message is queued or sent, no message worker starts, and every send (the new
+`trovato message send` command, or a plugin's `message-send`) is refused with "no
+message provider configured".
+
+What is new, all additive: one new tap, `tap_slot_message_send`, which the kernel
+calls only on a plugin the operator chose; a new host interface, `message`, a
+plugin must declare; six new error codes (-120 to -125); a new table,
+`message_outbox`, that the previous release neither reads nor writes (so a
+rollback is safe); the settings `MESSAGE_DAILY_LIMIT` (200), `MESSAGE_RECIPIENT_HOURLY_LIMIT`
+(5), `MESSAGE_SENDER` and `MESSAGE_MAX_ATTEMPTS`; and the `trovato_message_twilio`
+plugin, disabled by default.
+
+Who is affected: only a site that chooses a plugin for the slot, under the rules of
+the mail slot (the server refuses to start if the plugin is missing or does not fit,
+and it cannot be disabled until the setting is changed). The recipient's number and
+the message go to the vendor chosen. See [docs/deployment/message-slot.md](docs/deployment/message-slot.md)
+and [docs/design/slots.md](docs/design/slots.md).
+
 ### MCP and API token writes now return a proposal a person applies
 
 **Affects** anyone whose agent or script writes through MCP (`item_create`,
@@ -944,6 +965,38 @@ nullable with no default read by any released code, so every existing item
 answers `inherit` and behaves exactly as it did. After upgrading, grant
 `set item comment status` to any role other than an administrator that should
 be able to use the new control.
+
+### Moderation states and transitions are site configuration (B301)
+
+**Who is affected:** nobody who keeps the three states Draft, Published and
+Archived. A site that wants another state or transition.
+
+**What changed.** The states and transitions a moderated content type's items
+move through used to be three compiled-in constants and a database check
+constraint; they are now one site configuration variable,
+`moderation.workflows`, parsed into a typed workflow a type names in its
+settings (`moderation_workflow`, defaulting to the shipped `editorial`
+workflow). The migration drops the check constraint and seeds the variable
+with exactly the old three states and five transitions under their old
+permission names (`use editorial transition publish`, and so on), so an
+existing site's roles, items and revisions are unaffected: nothing to do.
+One behaviour change: a save that asks for a stage move together with a draft
+over a published item used to be accepted with the move silently dropped; it is
+now refused with a message to save the move separately.
+
+See [docs/design/moderation-workflows.md](docs/design/moderation-workflows.md).
+
+To add a workflow, write a `variable.moderation_workflows.yml` naming
+`moderation.workflows` with the existing workflows plus the new one (`config
+export` gives you the existing ones), and a content type's YAML names it in
+`settings.moderation_workflow`; `config import` validates both. A
+transition's permission is derived the same way a stored text format's `use
+<format>` permission is, so it shows up on the permission grid and in a role
+file's accepted permissions as soon as the workflow is imported.
+
+**How to find out.** Nothing to grep for on a site that only uses
+`editorial`; `config export` on a site that already has a custom
+`moderation.workflows` value shows what it has.
 
 ### Search needs `access content` and counts only what it shows
 
@@ -2716,3 +2769,51 @@ the stage routes under `/api/v1/stages`.
 **To find out before upgrading** whether a client is affected, look in the web
 server's access log for `/api/` paths that do not start with `/api/v1/`; the
 responses to them already carry the `Deprecation` header.
+
+## A plugin exposes an operation as a tool, and `tap_api` is gone
+
+**Who this affects:** every plugin that implements `tap_api` or
+`tap_assistant_tool`, uses `MenuRoute::api`, or builds an `AssistantTool`, and
+every client of a plugin's JSON route. A site that runs only the plugins in this
+repository needs nothing: they are migrated.
+
+**What changed, and the replacement for each:**
+
+- The tap `tap_api` is removed from the SDK, the WIT and the dispatcher. A
+  page for a browser (HTML, a form, a redirect, a download) is a plugin page
+  route: declare it with `MenuRoute::route(method, path, callback)` (what
+  `MenuRoute::api` was, with `handler_type = "route"`) and answer it in the new
+  tap `tap_page`, whose input and output are the unchanged `ApiRequest` and
+  `ApiResponse`. List `tap_page` in `[taps] implements` instead of `tap_api`.
+- A route that served JSON is a tool. Declare it in the new tap `tap_tools`
+  (`ToolDeclaration`) and answer it in the new tap `tap_tool` (`ToolRequest`,
+  `ToolResponse`). It is then on `GET /api/v1/tools`, `POST /api/v1/tools/{name}`,
+  MCP and the AI Assistant, through one invoker. Its old path is gone; the
+  tool name is `<plugin>_<action>`.
+- A menu entry with `handler_type = "api"` is dropped at startup, with the
+  reason shown on `/admin/plugins` (the site still boots). Use
+  `handler_type = "route"` for a page, a tool for JSON.
+- `tap_assistant_tool` is removed, with the types `AssistantTool`,
+  `AssistantToolKind`, `AssistantToolMode`, `AssistantToolCall`,
+  `AssistantToolResult` and `AssistantRisk`, and `RegisteredScope::tool` and
+  `write_tool_count`. `AssistantScope::tools` is now a list of registered tool
+  names (`AssistantScope::tool(name)` and `tools([...])` take names); a scope
+  naming an unknown tool is dropped at boot with a reason. Declare each tool in
+  `tap_tools`, with its effect (`read`, `write` or `destructive`) in place of
+  the old kind and risk: a write becomes a proposal on the Assistant as before,
+  and a `destructive` tool is high risk on the card.
+- `AssistantRegistry::from_tap_results` and `register` take a second argument,
+  the check that a tool name is registered, for a plugin workspace that
+  validates its own scopes.
+- Over the JSON API a plugin's write is now a tool call: a person in a browser
+  session or a token holding the `apply` grant runs it directly; any other
+  caller gets a proposal (`202`). The legacy `error` key the old plugin routes
+  added to their error bodies is not on the tools surface.
+- The plugin API version is unchanged (`0.107`, not yet released); a plugin
+  built for `0.107` before this change must be rebuilt.
+
+**To find out before upgrading** whether a plugin is affected, search its source
+for `tap_api`, `tap_assistant_tool`, `MenuRoute::api` and `AssistantTool`, and
+its `.info.toml` for `tap_api` or `tap_assistant_tool` in `implements`. A
+plugin whose manifest still lists a removed tap fails to load with an unknown
+tap error.

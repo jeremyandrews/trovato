@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use super::field_value;
 use super::file_refs::{self, FileReferences};
-use super::item_checks::LockedCheck;
-use super::moderation;
+use super::item_checks::{LockedCheck, Titles};
+use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
@@ -508,11 +508,35 @@ pub const VIEW_OWN_UNPUBLISHED: &str = crate::access::decide::VIEW_OWN_UNPUBLISH
 /// migration; an administrator holds it implicitly.
 pub const SET_ITEM_COMMENT_STATUS: &str = "set item comment status";
 
+/// The permission that lets a user set how long an item is kept: it is deleted
+/// that many days after it was created. Granted by no migration; an
+/// administrator holds it implicitly. A member's own default
+/// (`users.data_retention_days`) needs no permission.
+pub const SET_ITEM_RETENTION: &str = "set item retention";
+
+/// The longest retention window an item may carry, in days (a hundred years).
+pub const MAX_RETENTION_DAYS: i32 = 36_500;
+
 /// The permission [`ItemService::check_access`]'s published fast-path reads:
 /// without it, nothing is shown to a viewer by that path at all. Named here so
 /// [`ItemService::search_visibility`] can ask for it under its own name rather
 /// than a repeated string literal.
 pub const ACCESS_CONTENT: &str = "access content";
+
+/// Items and revisions one retention run deletes at most, each.
+pub const RETENTION_BATCH: i64 = 200;
+
+/// Batches of items one retention run deletes at most.
+pub const RETENTION_ROUNDS: usize = 10;
+
+/// What one [`ItemService::enforce_retention`] run deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetentionOutcome {
+    /// Items deleted because their window passed.
+    pub items: u64,
+    /// Past revisions deleted because their window passed.
+    pub revisions: u64,
+}
 
 /// A write refused by one of the two item write gates.
 ///
@@ -553,11 +577,19 @@ pub enum WriteDenied {
     /// The write would change the item's own comment override, and the user
     /// does not hold [`SET_ITEM_COMMENT_STATUS`].
     CommentMode,
+    /// The write would change the item's retention window, and the user does
+    /// not hold [`SET_ITEM_RETENTION`].
+    Retention,
     /// An edit in a stage would change what a revision does not hold: the
     /// item's promotion, sticky placement, author or authored on time. A
     /// stage's pending revision carries title, fields and status, so the
     /// change could never reach Live; it is made on Live instead (B441).
     LiveOnlyInStage,
+    /// The write asked for a stage move together with a draft saved over a
+    /// published item (a forward revision): the move has no item row to land
+    /// on until the draft is published, so it is refused rather than silently
+    /// dropped.
+    ForwardWithMove,
 }
 
 impl std::fmt::Display for WriteDenied {
@@ -580,15 +612,37 @@ impl std::fmt::Display for WriteDenied {
                 f,
                 "changing an item's author or authored on time requires `{ADMINISTER_CONTENT}`"
             ),
-            Self::Transition { from, to } => write!(
+            Self::Transition { from, to } => {
+                // The label is looked up against the built-in workflow: the
+                // display of this error has no workflow context of its own
+                // (its two fields are the raw state ids, which the existing
+                // integration test constructs directly), and every shipped
+                // site uses it, so the common case still reads with a
+                // friendly label; a custom workflow's state falls back to its
+                // raw id.
+                let label = |s: &str| moderation::builtin_editorial().label(s);
+                let label = |s: &str| {
+                    let l = label(s);
+                    if l == "Unknown" { s.to_string() } else { l }
+                };
+                write!(
+                    f,
+                    "you may not move this item from {} to {}",
+                    label(from),
+                    label(to)
+                )
+            }
+            Self::ForwardWithMove => write!(
                 f,
-                "you may not move this item from {} to {}",
-                moderation::label(from),
-                moderation::label(to)
+                "save the stage move separately from a draft saved over a published item"
             ),
             Self::CommentMode => write!(
                 f,
                 "changing this item's comment status requires `{SET_ITEM_COMMENT_STATUS}`"
+            ),
+            Self::Retention => write!(
+                f,
+                "changing how long an item is kept requires `{SET_ITEM_RETENTION}`"
             ),
             Self::LiveOnlyInStage => write!(
                 f,
@@ -1087,7 +1141,7 @@ impl ItemService {
         moderation_state: Option<&str>,
         user: &UserContext,
     ) -> Result<Item> {
-        self.create_inner(input, created, moderation_state, user, None)
+        self.create_inner(input, created, moderation_state, user, None, None)
             .await
     }
 
@@ -1100,7 +1154,7 @@ impl ItemService {
         user: &UserContext,
         group: &crate::group::GroupSeed,
     ) -> Result<Item> {
-        self.create_inner(input, None, None, user, Some(group))
+        self.create_inner(input, None, None, user, Some(group), None)
             .await
     }
 
@@ -1111,8 +1165,10 @@ impl ItemService {
         moderation_state: Option<&str>,
         user: &UserContext,
         group: Option<&crate::group::GroupSeed>,
+        retention_days: Option<i32>,
     ) -> Result<Item> {
         Self::refuse_if_too_deep()?;
+        Self::gate_retention(user, retention_days, None)?;
         // An item that names no language is in the site's default language,
         // not a hard-coded one: its alias and its translations are keyed on it.
         if input.language.is_none() {
@@ -1134,19 +1190,24 @@ impl ItemService {
         // The two write gates, on the client's own submission and before the
         // presave tap: a plugin's presave edits are trusted code, not user
         // input. Both return `WriteDenied`, which every caller maps to 403.
-        let moderated_state = if self.is_moderated(&input.item_type).await {
-            let requested = match (moderation_state, input.status) {
-                (Some(name), _) => name,
-                (None, Some(1)) => moderation::PUBLISHED,
-                (None, _) => moderation::DRAFT,
+        let moderated_state =
+            if let Some(workflow) = self.moderation_workflow(&input.item_type).await {
+                let default_state = workflow.default_state.clone();
+                let requested = match (moderation_state, input.status) {
+                    (Some(name), _) => name.to_string(),
+                    (None, Some(1)) => workflow
+                        .first_published_target(&default_state)
+                        .or_else(|| workflow.first_published_state())
+                        .unwrap_or_else(|| default_state.clone()),
+                    (None, _) => default_state.clone(),
+                };
+                let to = Self::gate_transition(&workflow, user, &default_state, &requested)?;
+                input.status = Some(workflow.status_of(&to));
+                Some(to)
+            } else {
+                input.status = Self::gate_publish(user, input.status, None)?;
+                None
             };
-            let to = Self::gate_transition(user, moderation::DRAFT, requested)?;
-            input.status = Some(moderation::status_of(to));
-            Some(to)
-        } else {
-            input.status = Self::gate_publish(user, input.status, None)?;
-            None
-        };
         Self::gate_promotion(user, input.promote, input.sticky, None)?;
         // A new item's author is its creator unless they hold the authority to
         // say otherwise, as is its authored on time.
@@ -1229,7 +1290,15 @@ impl ItemService {
         // judged as an empty map: a required field refuses it.
         let fields = input.fields.get_or_insert_with(|| serde_json::json!({}));
         let (refs, _) = self
-            .checked_file_references(&input.item_type, Some(fields), None)
+            .checked_file_references(
+                &input.item_type,
+                Some(fields),
+                None,
+                Titles {
+                    input: &input.title,
+                    stored: None,
+                },
+            )
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -1240,8 +1309,9 @@ impl ItemService {
             input,
             Some(&refs),
             created,
-            moderated_state,
+            moderated_state.as_deref(),
             group,
+            retention_days,
         )
         .await?;
 
@@ -1280,12 +1350,14 @@ impl ItemService {
     /// id and dates its file gives, inside its own transaction, and so cannot
     /// go through [`Self::create`]. `previous` is the stored fields on a
     /// change, as on an update: a value the write leaves as it was is not
-    /// judged again.
+    /// judged again. `titles` are the title written and the stored one, for
+    /// the type's rules and title constraints.
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
         fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
+        titles: Titles<'_>,
     ) -> Result<FileReferences> {
         self.validate_page_builder_fields(
             item_type,
@@ -1297,7 +1369,7 @@ impl ItemService {
         .await?;
         self.validate_owned_terms(item_type, Some(fields), previous)
             .await?;
-        self.checked_file_references(item_type, Some(fields), previous)
+        self.checked_file_references(item_type, Some(fields), previous, titles)
             .await
             .map(|(refs, _)| refs)
     }
@@ -1393,16 +1465,93 @@ impl ItemService {
         }
     }
 
+    /// The workflow `item_type` moderates its items with, `None` when the
+    /// type is not moderated or cannot be read.
+    ///
+    /// Reads the type's settings and the [`moderation::WORKFLOWS_KEY`]
+    /// variable each time, like [`Self::stage_view`] reads the stage
+    /// workflow: a change to either is seen at once by every server.
+    pub async fn moderation_workflow(&self, item_type: &str) -> Option<ModerationWorkflow> {
+        let row = match crate::models::ItemType::find_by_type(&self.inner.pool, item_type).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(e) => {
+                warn!(error = %e, item_type, "reading the moderated type's settings failed");
+                return None;
+            }
+        };
+        if !moderation::is_moderated(&row.settings) {
+            return None;
+        }
+        let workflow_id = moderation::workflow_of(&row.settings);
+        let value = match SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await {
+            Ok(value) => value,
+            Err(e) => {
+                warn!(error = %e, "reading `moderation.workflows` failed; using the built-in editorial workflow");
+                None
+            }
+        };
+        Some(moderation::resolve(value.as_ref(), &workflow_id))
+    }
+
+    /// Every workflow stored in `moderation.workflows`, for the content type
+    /// form's workflow select ([`moderation::all_stored`]).
+    pub async fn list_moderation_workflows(&self) -> Result<Vec<ModerationWorkflow>> {
+        let value = SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await?;
+        Ok(moderation::all_stored(value.as_ref()))
+    }
+
+    /// The resolved workflow of every moderated type, as `(type, workflow)`
+    /// pairs: one read of the types and one of the variable, each workflow
+    /// parsed once however many types share it. What the moderated list and
+    /// the dashboard build from, so a request never reads per result type.
+    pub async fn moderation_type_workflows(&self) -> Result<Vec<(String, ModerationWorkflow)>> {
+        let types = crate::models::ItemType::list(&self.inner.pool).await?;
+        let value = SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await?;
+        let mut by_id: std::collections::HashMap<String, ModerationWorkflow> =
+            std::collections::HashMap::new();
+        let mut pairs = Vec::new();
+        for t in types
+            .iter()
+            .filter(|t| moderation::is_moderated(&t.settings))
+        {
+            let id = moderation::workflow_of(&t.settings);
+            let workflow = by_id
+                .entry(id.clone())
+                .or_insert_with(|| moderation::resolve(value.as_ref(), &id))
+                .clone();
+            pairs.push((t.type_name.clone(), workflow));
+        }
+        Ok(pairs)
+    }
+
+    /// The distinct workflows [`Self::moderation_type_workflows`] finds, by
+    /// workflow id: what the moderated content list's filter and the
+    /// dashboard's review panel draw their states from, so a site with more
+    /// than one workflow in use sees every one of its non-published states.
+    pub async fn moderation_workflows_in_use(&self) -> Result<Vec<ModerationWorkflow>> {
+        let mut by_id: std::collections::BTreeMap<String, ModerationWorkflow> =
+            std::collections::BTreeMap::new();
+        for (_, workflow) in self.moderation_type_workflows().await? {
+            by_id.entry(workflow.id.clone()).or_insert(workflow);
+        }
+        Ok(by_id.into_values().collect())
+    }
+
     /// The moderation state of `item`: the state of its latest revision
     /// (`latest`, which may be ahead of the current one), read from its
     /// status when the revision has none.
-    pub fn moderation_state_of(item: &Item, latest: Option<&ItemRevision>) -> &'static str {
+    pub fn moderation_state_of(
+        workflow: &ModerationWorkflow,
+        item: &Item,
+        latest: Option<&ItemRevision>,
+    ) -> String {
         match latest {
             Some(r) if Some(r.id) != item.current_revision_id => {
-                moderation::state_of(r.moderation_state.as_deref(), r.status)
+                workflow.state_of(r.moderation_state.as_deref(), r.status)
             }
-            Some(r) => moderation::state_of(r.moderation_state.as_deref(), item.status),
-            None => moderation::state_of(None, item.status),
+            Some(r) => workflow.state_of(r.moderation_state.as_deref(), item.status),
+            None => workflow.state_of(None, item.status),
         }
     }
 
@@ -1416,21 +1565,34 @@ impl ItemService {
         &self,
         item: &Item,
         stage: Option<Uuid>,
-    ) -> Result<Option<(&'static str, Item)>> {
-        if !self.is_moderated(&item.item_type).await {
+    ) -> Result<Option<(String, Item)>> {
+        Ok(self
+            .load_for_moderation_with_workflow(item, stage)
+            .await?
+            .map(|(state, working, _)| (state, working)))
+    }
+
+    /// [`Self::load_for_moderation`] together with the workflow that read the
+    /// state, so a form labels and offers targets from the same snapshot.
+    pub async fn load_for_moderation_with_workflow(
+        &self,
+        item: &Item,
+        stage: Option<Uuid>,
+    ) -> Result<Option<(String, Item, ModerationWorkflow)>> {
+        let Some(workflow) = self.moderation_workflow(&item.item_type).await else {
             return Ok(None);
-        }
+        };
         let latest = match Self::revision_stage(item, stage, false) {
             Some(stage) => Item::pending_revision(&self.inner.pool, stage, item.id).await?,
             None => Item::latest_revision(&self.inner.pool, item.id).await?,
         };
-        let state = Self::moderation_state_of(item, latest.as_ref());
+        let state = Self::moderation_state_of(&workflow, item, latest.as_ref());
         let mut working = item.clone();
         if let Some(latest) = latest.filter(|r| Some(r.id) != item.current_revision_id) {
             working.title = latest.title;
             working.fields = latest.fields;
         }
-        Ok(Some((state, working)))
+        Ok(Some((state, working, workflow)))
     }
 
     /// The latest revision of `item` when it is a draft ahead of the published
@@ -1455,21 +1617,22 @@ impl ItemService {
             .filter(|r| Some(r.id) != item.current_revision_id))
     }
 
-    /// Decide a moderation transition: `to` must be a state, and the user
-    /// must hold the transition from `from` to it.
+    /// Decide a moderation transition: `to` must be a state of `workflow`,
+    /// and the user must hold the transition from `from` to it.
     fn gate_transition(
+        workflow: &ModerationWorkflow,
         user: &UserContext,
         from: &str,
         to: &str,
-    ) -> Result<&'static str, WriteDenied> {
-        let Some(to) = moderation::state(to) else {
+    ) -> Result<String, WriteDenied> {
+        let Some(state) = workflow.state(to) else {
             return Err(WriteDenied::Transition {
                 from: from.to_string(),
                 to: to.to_string(),
             });
         };
-        if moderation::may(from, to, user) {
-            Ok(to)
+        if workflow.may(from, &state.id, user) {
+            Ok(state.id.clone())
         } else {
             Err(WriteDenied::Transition {
                 from: from.to_string(),
@@ -2275,6 +2438,8 @@ impl ItemService {
         // presave tap. A denied field the submission left out is copied back
         // here, so a partial `fields` object cannot erase it.
         let mut draft_fields = None;
+        // The title of that latest revision, when the save continues it.
+        let mut prior_title: Option<String> = None;
         // What the fill below took from the latest revision, as read before
         // the save's transaction: a stage or forward save that still carries
         // it unchanged builds on the revision read under the row lock instead.
@@ -2282,26 +2447,32 @@ impl ItemService {
         let mut filled_fields = None;
         let mut moderated_state = None;
         let mut forward = false;
-        if self.is_moderated(&existing.item_type).await {
+        if let Some(workflow) = self.moderation_workflow(&existing.item_type).await {
             // In a stage the edit continues the stage's own revision (none
             // yet: the Live item as it is), never a draft on Live.
             let latest = match in_stage {
                 Some(stage) => Item::pending_revision(&self.inner.pool, stage, id).await?,
                 None => Item::latest_revision(&self.inner.pool, id).await?,
             };
-            let from = Self::moderation_state_of(&existing, latest.as_ref());
+            let from = Self::moderation_state_of(&workflow, &existing, latest.as_ref());
             let requested = match (moderation_state, input.status) {
-                (Some(name), _) => Some(name),
+                (Some(name), _) => Some(name.to_string()),
                 (None, Some(status)) if status != existing.status => Some(if status == 1 {
-                    moderation::PUBLISHED
-                } else if from == moderation::PUBLISHED {
-                    moderation::ARCHIVED
+                    workflow
+                        .first_published_target(&from)
+                        .or_else(|| workflow.first_published_state())
+                        .unwrap_or_else(|| workflow.default_state.clone())
+                } else if workflow.is_published(&from) {
+                    workflow
+                        .first_archival_target(&from)
+                        .unwrap_or_else(|| workflow.default_state.clone())
                 } else {
-                    moderation::DRAFT
+                    workflow.default_state.clone()
                 }),
-                (None, _) => moderation::default_target(from, user),
+                (None, _) => workflow.default_target(&from, user),
             };
-            let to = Self::gate_transition(user, from, requested.unwrap_or(from))?;
+            let requested = requested.unwrap_or_else(|| from.clone());
+            let to = Self::gate_transition(&workflow, user, &from, &requested)?;
             // A save starts from the latest revision: a draft ahead of the
             // published one is what the user is working on.
             if let Some(latest) = latest
@@ -2317,12 +2488,17 @@ impl ItemService {
                     filled_fields = Some(latest.fields.clone());
                 }
                 draft_fields = Some(latest.fields.clone());
+                prior_title = Some(latest.title.clone());
             }
-            forward = to == moderation::DRAFT && existing.is_published();
+            forward =
+                !workflow.state(&to).is_some_and(|s| s.default_revision) && existing.is_published();
+            if forward && input.stage_id.is_some() {
+                return Err(WriteDenied::ForwardWithMove.into());
+            }
             input.status = Some(if forward {
                 existing.status
             } else {
-                moderation::status_of(to)
+                workflow.status_of(&to)
             });
             // In a stage, a draft over a published item is the stage's
             // revision, kept published as it is: the stage holds it until
@@ -2416,22 +2592,55 @@ impl ItemService {
         //
         // A forward save continues the draft ahead of the published revision,
         // so a field it leaves as the draft has it is the one not judged again.
-        let stored = if forward {
-            prior_fields
+        //
+        // The type's rules and title constraints are judged on the title and
+        // fields the save stores, so a save that changes the title alone is
+        // judged too.
+        let (stored, stored_title) = if forward {
+            (
+                prior_fields,
+                prior_title.as_deref().unwrap_or(&existing.title),
+            )
         } else {
-            &existing.fields
+            (&existing.fields, existing.title.as_str())
+        };
+        let titles = Titles {
+            input: input.title.as_deref().unwrap_or(stored_title),
+            stored: Some(stored_title),
         };
         let (refs, locked) = match input.fields.as_mut() {
             Some(fields) => {
                 let (refs, locked) = self
-                    .checked_file_references(&existing.item_type, Some(fields), Some(stored))
+                    .checked_file_references(
+                        &existing.item_type,
+                        Some(fields),
+                        Some(stored),
+                        titles,
+                    )
                     .await?;
                 self.authorize_new_file_references(Some(id), &refs, user)
                     .await?;
                 (Some(refs), Some(locked))
             }
+            // A save that gives a title writes it, even one equal to the
+            // title it read: judged again under the row lock, it cannot put
+            // back a title a concurrent save changed and break a rule.
+            None if input.title.is_some() => {
+                let mut conn = self.inner.pool.acquire().await?;
+                let (definitions, type_rules) =
+                    file_refs::load_type_checks(&mut conn, &existing.item_type).await?;
+                drop(conn);
+                let locked = crate::content::item_checks::check_title_change(
+                    definitions,
+                    std::sync::Arc::new(type_rules),
+                    stored,
+                    titles,
+                )?;
+                (None, locked)
+            }
             None => (None, None),
         };
+        crate::content::item_checks::test_hooks::after_first_check().await;
 
         // A stage or forward save given back only what the fill read leaves
         // those to the revision it reads under the row lock, which may be newer.
@@ -2455,7 +2664,7 @@ impl ItemService {
                 status,
                 input.fields,
                 input.log.as_deref(),
-                moderated_state,
+                moderated_state.as_deref(),
                 base,
                 locked.as_ref(),
             )
@@ -2481,6 +2690,9 @@ impl ItemService {
         // the published revision; the taps that announce a change to the item
         // do not fire, because visitors see none.
         if forward {
+            // `forward` is only set inside the moderated branch above, which
+            // always assigns `moderated_state` before setting it.
+            let state = moderated_state.clone().unwrap_or_default();
             let revision_id = Item::insert_forward_revision_checked(
                 &self.inner.pool,
                 id,
@@ -2488,13 +2700,13 @@ impl ItemService {
                 input.title.as_deref(),
                 input.fields,
                 input.log.as_deref(),
-                moderation::DRAFT,
+                &state,
                 locked.as_ref(),
             )
             .await?;
-            info!(item_id = %id, revision_id = %revision_id, "draft saved ahead of the published revision");
+            info!(item_id = %id, revision_id = %revision_id, "a forward revision was saved ahead of the published revision");
             let mut details = Self::audit_details(&existing);
-            details["moderation_state"] = serde_json::Value::from(moderation::DRAFT);
+            details["moderation_state"] = serde_json::Value::from(state);
             details["revision_id"] = serde_json::Value::from(revision_id.to_string());
             self.audit("update", id, Some(user), details).await;
             return Ok(Some(existing));
@@ -2507,7 +2719,7 @@ impl ItemService {
             user.id,
             input,
             refs.as_ref(),
-            moderated_state,
+            moderated_state.as_deref(),
             locked.as_ref(),
         )
         .await?;
@@ -2840,7 +3052,9 @@ impl ItemService {
     /// ([`crate::content::item_checks::check_item`]: constraints, shape,
     /// cardinality, categories, plugin kinds): `Err` carrying
     /// [`super::InvalidFieldValues`] when they do not. Returned with
-    /// them is the check an update runs again under its row lock. `previous` is the stored field map on an update or
+    /// them is the check an update runs again under its row lock. `titles`
+    /// are the title the write stores and the stored one, which the type's
+    /// rules and title constraints judge. `previous` is the stored field map on an update or
     /// revert; a field the write leaves as it was is not judged again. One
     /// read of the type's field definitions serves all three, and the tags the
     /// write names are looked up in one query. See [`file_refs`].
@@ -2849,12 +3063,13 @@ impl ItemService {
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
+        titles: Titles<'_>,
     ) -> Result<(FileReferences, LockedCheck)> {
         let Some(fields) = fields else {
             return Ok((FileReferences::default(), LockedCheck::default()));
         };
         let mut conn = self.inner.pool.acquire().await?;
-        let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
+        let (definitions, type_rules) = file_refs::load_type_checks(&mut conn, item_type).await?;
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         let locked = crate::content::item_checks::check_item(
@@ -2864,8 +3079,10 @@ impl ItemService {
             &self.inner.tap_services,
             &kinds,
             definitions,
+            std::sync::Arc::new(type_rules),
             fields,
             previous,
+            titles,
         )
         .await?;
         Ok((
@@ -4617,6 +4834,172 @@ impl ItemService {
         } else {
             Ok(())
         }
+    }
+
+    /// Decide whether a write may set an item's retention window: `requested`
+    /// is what the caller asks for, `stored` the item's current window
+    /// (`None` on a create, where nothing is stored). Asking for what is
+    /// already stored is no change. A holder of [`SET_ITEM_RETENTION`] (or the
+    /// background principal) may set it; anyone else is refused any change.
+    /// A window outside `1..=`[`MAX_RETENTION_DAYS`] is refused for all.
+    pub fn gate_retention(
+        user: &UserContext,
+        requested: Option<i32>,
+        stored: Option<i32>,
+    ) -> Result<(), anyhow::Error> {
+        let Some(days) = requested else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            (1..=MAX_RETENTION_DAYS).contains(&days),
+            "retention must be between 1 and {MAX_RETENTION_DAYS} days"
+        );
+        if Some(days) == stored || user.is_background() || user.can(SET_ITEM_RETENTION) {
+            Ok(())
+        } else {
+            Err(WriteDenied::Retention.into())
+        }
+    }
+
+    /// [`Self::create_moderated`], with an item retention window: the item is
+    /// deleted `retention_days` after it was created. `None` takes the
+    /// author's own default (`users.data_retention_days`), if they set one.
+    /// Asking for a window is decided by [`Self::gate_retention`].
+    pub async fn create_retained(
+        &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        retention_days: Option<i32>,
+        user: &UserContext,
+    ) -> Result<Item> {
+        self.create_inner(input, created, moderation_state, user, None, retention_days)
+            .await
+    }
+
+    /// Set `id`'s retention window (`None` keeps it indefinitely), as
+    /// [`Self::set_comment_mode`] sets its override: after the edit access
+    /// check, gated by [`Self::gate_retention`], not a revision of its own.
+    /// Revisions made afterwards copy the window; one already made keeps what
+    /// it was written with, as revisions are immutable. `Ok(None)` when no
+    /// item answers `id`. A save that also changes the item should call this
+    /// first, so its new revision carries the new window.
+    pub async fn set_retention(
+        &self,
+        id: Uuid,
+        retention_days: Option<i32>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        let Some(existing) = self.load(id).await? else {
+            return Ok(None);
+        };
+        if !self.check_access(&existing, "edit", user).await? {
+            anyhow::bail!("access denied");
+        }
+        if retention_days == existing.retention_days {
+            return Ok(Some(existing));
+        }
+        match retention_days {
+            Some(_) => Self::gate_retention(user, retention_days, existing.retention_days)?,
+            None if user.is_background() || user.can(SET_ITEM_RETENTION) => {}
+            None => return Err(WriteDenied::Retention.into()),
+        }
+        Item::set_retention(&self.inner.pool, id, retention_days).await?;
+        self.invalidate(id);
+        self.audit(
+            "update",
+            id,
+            Some(user),
+            serde_json::json!({ "retention_days": retention_days }),
+        )
+        .await;
+        self.load(id).await
+    }
+
+    /// Delete what has outlived its retention window at `now` (a Unix
+    /// timestamp): expired items, each through [`Self::delete`] as the
+    /// background principal so taps, aliases, the search index, embeddings and
+    /// caches behave as for a manual delete, then expired past revisions. An
+    /// item's current revision is never deleted by this. At most
+    /// `RETENTION_ROUNDS` batches of `RETENTION_BATCH` items and as many batches of
+    /// revisions per call; the cron task runs again.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the expiry cannot be read. An item that cannot be deleted is
+    /// logged and left for the next run.
+    pub async fn enforce_retention(&self, now: i64) -> Result<RetentionOutcome> {
+        let background = UserContext::background();
+        let mut outcome = RetentionOutcome::default();
+        // A few batches a run. What could not be deleted is left out of the
+        // next batch, so an item that cannot be deleted does not hold the
+        // rest back.
+        let mut failed: Vec<Uuid> = Vec::new();
+        for _ in 0..RETENTION_ROUNDS {
+            let batch = Item::expired_ids(&self.inner.pool, now, RETENTION_BATCH, &failed).await?;
+            if batch.is_empty() {
+                break;
+            }
+            for (id, tenant) in batch {
+                // Read the expiry again: an edit since the batch was chosen
+                // may have cleared or extended the window.
+                match Item::is_expired(&self.inner.pool, id, now).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        failed.push(id);
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(item_id = %id, %error, "retention: item not rechecked");
+                        failed.push(id);
+                        continue;
+                    }
+                }
+                // In the item's own blog, so what the delete takes with it
+                // (menu links by path) stays that blog's.
+                let blog = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+                let deleted =
+                    crate::tenant_scope::for_job(blog, self.delete(id, &background)).await;
+                match deleted {
+                    Ok(true) => outcome.items += 1,
+                    Ok(false) => failed.push(id),
+                    Err(error) => {
+                        warn!(item_id = %id, %error, "retention: item not deleted");
+                        failed.push(id);
+                    }
+                }
+            }
+        }
+        let mut failed_revisions: Vec<Uuid> = Vec::new();
+        for _ in 0..RETENTION_ROUNDS {
+            let batch =
+                Item::expired_revisions(&self.inner.pool, now, RETENTION_BATCH, &failed_revisions)
+                    .await?;
+            if batch.is_empty() {
+                break;
+            }
+            for (item_id, revision_id) in batch {
+                match Item::delete_revision(&self.inner.pool, item_id, revision_id).await {
+                    Ok(true) => {
+                        outcome.revisions += 1;
+                        self.invalidate(item_id);
+                        self.audit(
+                            "delete_revision",
+                            item_id,
+                            Some(&background),
+                            serde_json::json!({ "revision_id": revision_id, "reason": "retention" }),
+                        )
+                        .await;
+                    }
+                    Ok(false) => failed_revisions.push(revision_id),
+                    Err(error) => {
+                        warn!(%item_id, %revision_id, %error, "retention: revision not deleted");
+                        failed_revisions.push(revision_id);
+                    }
+                }
+            }
+        }
+        Ok(outcome)
     }
 
     /// Decide whether a write may set an item's own comment override

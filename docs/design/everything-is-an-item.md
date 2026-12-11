@@ -1351,6 +1351,19 @@ every kind is an item.
    exactly one refused; with the locked recheck disabled the same test fails
    every time. All fail on `main`, which has no rules.
    Depends on: 1.
+   Done (BG11p2, #586). The rules are judged in `content::rules`
+   (`crates/kernel/src/content/rules.rs`), called beside
+   `content::constraints::check` from `check_item`, its locked recheck,
+   `trovato import` and config import; a save that changes only the title is
+   judged too. The title's constraints live in
+   `item_type.settings.title_constraints`. A type whose `at_least_one` rule
+   names the title lets the form and the JSON API leave the title empty. The
+   test barrier and the locked recheck switch are in
+   `content::item_checks::test_hooks`, compiled with the kernel's
+   `test-hooks` feature, which only its dev dependency
+   `trovato-kernel-test-common` enables. Rule messages, like part 1's, are
+   built in English by one function per code; they do not yet go through
+   the translation layer.
 
 3. **Constraints in the field UI and config; editable types (BG11d).**
    Scope: the field edit form gains the constraints (per field type), the

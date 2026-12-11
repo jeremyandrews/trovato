@@ -739,6 +739,11 @@ fn read_query(
             .into_iter()
             .map(ValidationError::form),
     );
+    errors.extend(
+        GatherService::ranked_provider_errors(&definition)
+            .into_iter()
+            .map(ValidationError::form),
+    );
     // The stored definition counts too: the builder dropped what it could not
     // show before posting, so the submitted one alone would look fine.
     if stored.is_some_and(|q| builder_cannot_show(&q.definition))

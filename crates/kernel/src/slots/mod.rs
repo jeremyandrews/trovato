@@ -56,6 +56,8 @@ pub struct SlotDef {
 pub const MAIL_TRANSPORT: &str = "mail.transport";
 /// The transport for bulk mail (a message with an unsubscribe address).
 pub const MAIL_TRANSPORT_BULK: &str = "mail.transport.bulk";
+/// Short text messages (SMS, or a chat gateway).
+pub const MESSAGE_SEND: &str = "message.send";
 
 /// The geocoding slot: address to coordinates.
 pub const GEO_GEOCODE: &str = "geo.geocode";
@@ -63,6 +65,10 @@ pub const GEO_GEOCODE: &str = "geo.geocode";
 /// The mail slots' failure rule: fall over only when the provider is certain it
 /// did not accept the message.
 const MAIL_FAILURE_RULE: &str = "services::mail_slot::ChainMailTransport::deliver";
+
+/// The message slot's failure rule, the same one: fall over only when the
+/// provider is certain it did not accept the message.
+const MESSAGE_FAILURE_RULE: &str = "services::message::ChainMessageTransport::deliver";
 
 /// Every slot the kernel has.
 pub const SLOTS: &[SlotDef] = &[
@@ -85,6 +91,18 @@ pub const SLOTS: &[SlotDef] = &[
         failure_rule: MAIL_FAILURE_RULE,
         forbidden_interfaces: &["mail"],
         default_from: Some(MAIL_TRANSPORT),
+    },
+    SlotDef {
+        id: MESSAGE_SEND,
+        tap: "tap_slot_message_send",
+        builtin: "builtin",
+        mode: Mode::Chain,
+        failure_rule: MESSAGE_FAILURE_RULE,
+        // A provider that could query the database directly, or send mail or
+        // another message through the kernel, could loop or read what it
+        // should not: it gets the message and the vendor's API, nothing else.
+        forbidden_interfaces: &["db", "mail", "message"],
+        default_from: None,
     },
     SlotDef {
         id: GEO_GEOCODE,

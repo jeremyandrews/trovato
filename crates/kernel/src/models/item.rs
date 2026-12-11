@@ -138,8 +138,14 @@ pub struct ModeratedItem {
     pub author_id: Uuid,
     /// When the latest revision was saved, a Unix timestamp.
     pub changed: i64,
-    /// The latest revision's state: `draft` or `archived`.
+    /// The latest revision's state: a state id of the workflow the item's
+    /// type uses, never a published one (`Item::list_moderated` excludes
+    /// those). Look it up in that type's workflow for a label; the id alone
+    /// does not say which workflow produced it.
     pub state: String,
+    /// The id of the workflow that read `state`; `None` when the caller named
+    /// no workflows (the legacy [`Item::list_moderated`]).
+    pub workflow: Option<String>,
     /// Whether the latest revision is a draft ahead of the published one.
     pub ahead: bool,
 }
@@ -430,7 +436,7 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None, None).await
+        Self::create_with_file_refs(pool, input, None, None, None, None, None).await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
@@ -452,6 +458,7 @@ impl Item {
         created: Option<i64>,
         moderation_state: Option<&str>,
         group: Option<&crate::group::GroupSeed>,
+        retention_days: Option<i32>,
     ) -> Result<Self> {
         let now = chrono::Utc::now().timestamp();
         let item_id = Uuid::now_v7();
@@ -463,10 +470,11 @@ impl Item {
         // Insert item (without current_revision_id first)
         sqlx::query(
             r#"
-            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id)
+            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                     COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
-                    $12, $13, $15)
+                    $12, $13, $15,
+                    COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4)))
             "#,
         )
         .bind(item_id)
@@ -490,6 +498,8 @@ impl Item {
         .bind(LIVE_STAGE_ID)
         // The request's blog, or the default tenant outside a `host` request.
         .bind(crate::tenant_scope::write_tenant())
+        // `None` takes the author's own default, `users.data_retention_days`.
+        .bind(retention_days)
         .execute(&mut *tx)
         .await
         .context("failed to insert item")?;
@@ -497,8 +507,9 @@ impl Item {
         // Insert initial revision
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2))
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
+                    (SELECT retention_days FROM item WHERE id = $2))
             "#,
         )
         .bind(revision_id)
@@ -585,9 +596,9 @@ impl Item {
     ///
     /// The item row is locked as the transaction's first statement and the
     /// update is built over it, not over a copy read earlier. With `check`,
-    /// a write that replaces `fields` is judged again against the locked
-    /// row's fields ([`crate::content::item_checks::LockedCheck::run`]) and
-    /// rolled back on a refusal.
+    /// the write is judged again over the locked row's title and fields
+    /// ([`crate::content::item_checks::LockedCheck::run`]) and rolled back on
+    /// a refusal.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
         id: Uuid,
@@ -604,8 +615,16 @@ impl Item {
         let Some(current) = Self::lock_row(&mut tx, id).await? else {
             return Ok(None);
         };
-        if let (Some(check), Some(fields)) = (check, input.fields.as_ref()) {
-            check.run(&mut tx, fields, &current.fields).await?;
+        if let Some(check) = check {
+            check
+                .run(
+                    &mut tx,
+                    input.fields.as_ref(),
+                    input.title.as_deref(),
+                    &current.fields,
+                    &current.title,
+                )
+                .await?;
         }
 
         // Each top level value the input leaves `None` keeps the stored one.
@@ -631,8 +650,9 @@ impl Item {
         // Create new revision FIRST (before updating item to point to it)
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2))
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
+                    (SELECT retention_days FROM item WHERE id = $2))
             "#,
         )
         .bind(revision_id)
@@ -732,6 +752,94 @@ impl Item {
         .await
         .context("failed to set the item's comment mode")?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Set the item's retention window: it is deleted that many days after
+    /// its `created` time. `None` clears it (kept indefinitely). Not
+    /// revisioned: revisions made later copy it, ones already made keep what
+    /// they were written with. `false` when no row matched.
+    pub async fn set_retention(pool: &PgPool, id: Uuid, days: Option<i32>) -> Result<bool> {
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE item SET retention_days = $1 WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(days)
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to set the item's retention")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Whether `id` is still past its retention window at `now`: read again
+    /// just before a delete, so an edit that cleared or extended the window
+    /// since the batch was selected keeps the item.
+    pub async fn is_expired(pool: &PgPool, id: Uuid, now: i64) -> Result<bool> {
+        let expired: Option<bool> = sqlx::query_scalar(
+            "SELECT retention_days IS NOT NULL \
+                    AND created + retention_days::bigint * 86400 <= $2 \
+             FROM item WHERE id = $1",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_optional(pool)
+        .await
+        .context("failed to recheck the item's expiry")?;
+        Ok(expired.unwrap_or(false))
+    }
+
+    /// `(id, tenant id)` of items whose retention window has passed at `now`
+    /// (a Unix timestamp), oldest expiry first, at most `limit`, leaving out
+    /// the ids in `skip` (ones this run could not delete). An item with no
+    /// `retention_days` is never listed. Reads the partial index on the expiry.
+    pub async fn expired_ids(
+        pool: &PgPool,
+        now: i64,
+        limit: i64,
+        skip: &[Uuid],
+    ) -> Result<Vec<(Uuid, Uuid)>> {
+        sqlx::query_as(
+            "SELECT id, tenant_id FROM item \
+             WHERE retention_days IS NOT NULL \
+               AND created + retention_days::bigint * 86400 <= $1 \
+               AND id <> ALL($3) \
+             ORDER BY created + retention_days::bigint * 86400, id \
+             LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .bind(skip)
+        .fetch_all(pool)
+        .await
+        .context("failed to find expired items")
+    }
+
+    /// `(item id, revision id)` of past revisions whose own retention window
+    /// has passed at `now`, at most `limit`, leaving out `skip`. A revision that is its item's
+    /// current one, or a stage's pending one, is never listed.
+    pub async fn expired_revisions(
+        pool: &PgPool,
+        now: i64,
+        limit: i64,
+        skip: &[Uuid],
+    ) -> Result<Vec<(Uuid, Uuid)>> {
+        sqlx::query_as(
+            "SELECT r.item_id, r.id FROM item_revision r \
+             JOIN item i ON i.id = r.item_id \
+             WHERE r.retention_days IS NOT NULL \
+               AND r.created + r.retention_days::bigint * 86400 <= $1 \
+               AND r.id IS DISTINCT FROM i.current_revision_id \
+               AND NOT EXISTS (SELECT 1 FROM stage_item_revision s WHERE s.revision_id = r.id) \
+               AND r.id <> ALL($3) \
+             ORDER BY r.created + r.retention_days::bigint * 86400, r.id \
+             LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .bind(skip)
+        .fetch_all(pool)
+        .await
+        .context("failed to find expired revisions")
     }
 
     /// Delete an item and all its revisions.
@@ -929,8 +1037,8 @@ impl Item {
     /// [`Self::insert_forward_revision`] built over the revision it continues
     /// as read under the item's row lock: the latest revision of its Live
     /// history (the item row when it has none). `title` and `fields` the write
-    /// leaves `None` are that revision's; with `check`, given `fields` are
-    /// judged again against its fields, and nothing is written on a refusal.
+    /// leaves `None` are that revision's; with `check`, the write is judged
+    /// again over its title and fields, and nothing is written on a refusal.
     /// Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_forward_revision_checked(
@@ -968,8 +1076,10 @@ impl Item {
         } else {
             None
         };
-        if let (Some(check), Some(fields), Some((_, previous))) = (check, &fields, &continued) {
-            check.run(&mut tx, fields, previous).await?;
+        if let (Some(check), Some((locked_title, locked_fields))) = (check, &continued) {
+            check
+                .run(&mut tx, fields.as_ref(), title, locked_fields, locked_title)
+                .await?;
         }
         let (title, fields) = match continued {
             Some((latest_title, latest_fields)) => (
@@ -982,8 +1092,8 @@ impl Item {
             ),
         };
         let inserted = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id) \
-             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id FROM item WHERE id = $2{}",
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
+             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -1044,8 +1154,8 @@ impl Item {
     /// [`Self::insert_stage_revision`] built over the version it continues as
     /// read under the item's row lock: the stage's pending revision, or the
     /// item as it is when the stage has none. `title` and `fields` the write
-    /// leaves `None` are that version's; with `check`, given `fields` are
-    /// judged again against its fields, and nothing is written on a refusal.
+    /// leaves `None` are that version's; with `check`, the write is judged
+    /// again over its title and fields, and nothing is written on a refusal.
     /// The revision's unique values are claimed for the stage
     /// ([`crate::content::item_write::apply_row_effects`]) in the same
     /// transaction. Returns the revision's id, title and fields.
@@ -1085,8 +1195,10 @@ impl Item {
             .fetch_one(&mut *tx)
             .await
             .context("failed to read the version a stage save continues")?;
-        if let (Some(check), Some(fields)) = (check, &fields) {
-            check.run(&mut tx, fields, &previous).await?;
+        if let Some(check) = check {
+            check
+                .run(&mut tx, fields.as_ref(), title, &previous, &pending_title)
+                .await?;
         }
         let title = title.map_or(pending_title, str::to_string);
         // What the stage held, kept apart only when the save replaces it.
@@ -1096,8 +1208,8 @@ impl Item {
         };
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
-             log, moderation_state, tenant_id, stage_id) \
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10 FROM item WHERE id = $2{}",
+             log, moderation_state, tenant_id, stage_id, retention_days) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10, retention_days FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -1200,19 +1312,70 @@ impl Item {
     }
 
     /// The items of moderated types whose latest revision is not published,
-    /// newest change first: the moderated content list. `state` narrows it to
-    /// one state. A revision saved before its type was moderated reads its
-    /// state from its status, as `content::moderation::state_of` does.
+    /// newest change first: the moderated content list, for a caller that only
+    /// ever deals with the shipped editorial workflow's `published` state.
+    /// `state` narrows it to one state. A revision saved before its type was
+    /// moderated reads its state from its status, as
+    /// `content::moderation::ModerationWorkflow::state_of` does.
+    ///
+    /// A thin wrapper over [`Self::list_moderated_for_workflows`], which a
+    /// caller juggling more than one workflow's published states needs.
     pub async fn list_moderated(
         pool: &PgPool,
         state: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ModeratedItem>> {
+        let only = state.map(|s| vec![s.to_string()]);
+        Self::list_moderated_for_workflows(
+            pool,
+            &[],
+            &["published".to_string()],
+            only.as_deref(),
+            None,
+            limit,
+        )
+        .await
+    }
+
+    /// [`Self::list_moderated`], excluding every state in `published_states`
+    /// rather than the literal `published`, and narrowed to `only` when given
+    /// (a single-state filter, or the dashboard's set of states a reviewer
+    /// should see): what a site with more than one moderation workflow in use
+    /// needs, since a workflow may name its published state something other
+    /// than `published`.
+    pub async fn list_moderated_for_workflows(
+        pool: &PgPool,
+        types: &[(String, crate::content::moderation::ModerationWorkflow)],
+        published_states: &[String],
+        only: Option<&[String]>,
+        workflow: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ModeratedItem>> {
+        // Each moderated type's workflow, so a stored state its workflow no
+        // longer names (or none, from before the type was moderated) is read
+        // as the write path reads it: from the revision's status.
+        let resolved = serde_json::Value::Array(
+            types
+                .iter()
+                .map(|(item_type, w)| {
+                    serde_json::json!({
+                        "type": item_type,
+                        "wf": w.id,
+                        "known": w.states.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                        "pub": w.state_of(None, 1),
+                        "def": w.state_of(None, 0),
+                    })
+                })
+                .collect(),
+        );
         sqlx::query_as::<_, ModeratedItem>(AssertSqlSafe(format!(
-            "SELECT id, item_type, title, author_id, changed, state, ahead FROM ( \
+            "SELECT id, item_type, title, author_id, changed, state, workflow, ahead FROM ( \
                  SELECT i.id, i.type AS item_type, r.title, r.author_id, r.created AS changed, \
-                        COALESCE(r.moderation_state, \
-                                 CASE WHEN r.status = 1 THEN 'published' ELSE 'draft' END) AS state, \
+                        CASE WHEN m.type IS NULL THEN COALESCE(r.moderation_state, \
+                                 CASE WHEN r.status = 1 THEN 'published' ELSE 'draft' END) \
+                             WHEN r.moderation_state = ANY(m.known) THEN r.moderation_state \
+                             WHEN r.status = 1 THEN m.pub ELSE m.def END AS state, \
+                        m.wf AS workflow, \
                         (r.id IS DISTINCT FROM i.current_revision_id) AS ahead \
                  FROM item i \
                  JOIN item_type t ON t.type = i.type AND t.settings -> 'moderation' = 'true'::jsonb{tenant} \
@@ -1221,14 +1384,20 @@ impl Item {
                      FROM ({newest}) w JOIN item_revision ir ON ir.id = w.rid \
                      ORDER BY w.at DESC, w.ord DESC LIMIT 1 \
                  ) r ON true \
+                 LEFT JOIN jsonb_to_recordset($4::jsonb) \
+                     AS m(type text, wf text, known text[], pub text, def text) ON m.type = i.type \
              ) latest \
-             WHERE state <> 'published' AND ($1::text IS NULL OR state = $1) \
-             ORDER BY changed DESC, id DESC LIMIT $2",
+             WHERE NOT (state = ANY($1)) AND ($2::text[] IS NULL OR state = ANY($2)) \
+             AND ($5::text IS NULL OR workflow = $5) \
+             ORDER BY changed DESC, id DESC LIMIT $3",
             newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
             tenant = crate::tenant_scope::sql_filter("i.tenant_id")
         )))
-        .bind(state)
+        .bind(published_states)
+        .bind(only)
         .bind(limit)
+        .bind(resolved)
+        .bind(workflow)
         .fetch_all(pool)
         .await
         .context("failed to list moderated items")

@@ -184,6 +184,59 @@ pub(crate) async fn load_field_definitions(
     })
 }
 
+/// The field definitions of `item_type` with its rules across fields (field
+/// anchored ones lifted) and title constraints, read in one statement inside
+/// the caller's transaction: what a write of one of its items is judged
+/// against. A type with no row has none of either.
+pub(crate) async fn load_type_checks(
+    conn: &mut PgConnection,
+    item_type: &str,
+) -> Result<(Vec<FieldDefinition>, crate::content::rules::TypeRules)> {
+    type Row = (
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+        Option<serde_json::Value>,
+        Option<String>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT settings -> 'fields', settings -> 'rules', settings -> 'title_constraints', \
+                title_label FROM (\
+                SELECT type, settings, title_label, 0 AS rank FROM blog_item_type \
+                WHERE tenant_id = $2 \
+                UNION ALL SELECT type, settings, title_label, 1 FROM item_type) t \
+             WHERE type = $1 ORDER BY rank LIMIT 1",
+    )
+    .bind(item_type)
+    .bind(crate::tenant_scope::blog_host_tenant())
+    .fetch_optional(&mut *conn)
+    .await
+    .context("failed to read the item type's fields and rules")?;
+    let Some((fields, rules, title_constraints, title_label)) = row else {
+        return Ok((Vec::new(), crate::content::rules::TypeRules::default()));
+    };
+    let definitions: Vec<FieldDefinition> = match fields {
+        Some(serde_json::Value::Array(defs)) => defs
+            .into_iter()
+            .filter_map(|d| serde_json::from_value(d).ok())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut settings = serde_json::Map::new();
+    if let Some(rules) = rules {
+        settings.insert("rules".to_string(), rules);
+    }
+    if let Some(title) = title_constraints {
+        settings.insert("title_constraints".to_string(), title);
+    }
+    let type_rules = crate::content::rules::TypeRules::from_settings(
+        item_type,
+        &serde_json::Value::Object(settings),
+        &definitions,
+        title_label.as_deref(),
+    );
+    Ok((definitions, type_rules))
+}
+
 /// Rebuild `item_id`'s `file_reference` rows from `refs` and promote every file
 /// the item now references out of `Temporary`, on the caller's connection, so
 /// it commits or rolls back with the item write it belongs to.

@@ -85,10 +85,10 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     vec![
-        MenuRoute::api("GET", PATH, "show")
+        MenuRoute::route("GET", PATH, "show")
             .title("Contact")
             .permission(PERMISSION),
-        MenuRoute::api("POST", PATH, "submit")
+        MenuRoute::route("POST", PATH, "submit")
             .title("Contact")
             .permission(PERMISSION),
     ]
@@ -96,7 +96,7 @@ pub fn tap_menu() -> Vec<MenuRoute> {
 
 /// Serve one request.
 #[plugin_tap]
-pub fn tap_api(request: ApiRequest) -> ApiResponse {
+pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
         "show" => show(),
         "submit" => submit(&request),
@@ -367,7 +367,7 @@ mod tests {
         let menus = __inner_tap_menu();
         assert_eq!(menus.len(), 2);
         assert!(menus.iter().all(|m| m.path == PATH));
-        assert!(menus.iter().all(|m| m.handler_type == "api"));
+        assert!(menus.iter().all(|m| m.handler_type == "route"));
         assert!(
             menus.iter().all(|m| m.permission == PERMISSION),
             "both routes ask the one permission a site can take away"
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn the_page_is_themed_and_hands_the_kernel_its_form() {
-        let response = __inner_tap_api(ApiRequest::new("show", "GET", PATH, "", false));
+        let response = __inner_tap_page(ApiRequest::new("show", "GET", PATH, "", false));
 
         assert_eq!(response.status, 200);
         assert!(response.theme, "a public page must be themed");
@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn a_checked_submission_is_sent_and_confirmed() {
-        let response = __inner_tap_api(submit_request(&[
+        let response = __inner_tap_page(submit_request(&[
             ("name", "Ada Lovelace"),
             ("email", "ada@example.test"),
             ("subject", "Hello"),
@@ -424,7 +424,7 @@ mod tests {
         let mut request = ApiRequest::new("submit", "POST", PATH, "", false);
         request.body = "name=Ada&message=hi".to_string();
 
-        let response = __inner_tap_api(request);
+        let response = __inner_tap_page(request);
 
         assert_eq!(response.title, "Contact");
         assert!(
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn the_confirmation_escapes_the_name() {
-        let response = __inner_tap_api(submit_request(&[
+        let response = __inner_tap_page(submit_request(&[
             ("name", "\"><script>alert(1)</script>"),
             ("email", "ada@example.test"),
             ("message", "hi"),

@@ -14,9 +14,9 @@
 //!
 //! The rules, all of them structural rather than stylistic:
 //!
-//! - `name` and every tool `name` match `[a-z0-9_]+`. The scope name is a path
-//!   segment and the tool name is what a model emits, so both have to be free of
-//!   anything that would need escaping in either place.
+//! - The scope `name` matches `[a-z0-9_]+`: it is a path segment, so it has to be
+//!   free of anything that would need escaping. Every tool a scope names is a
+//!   registered tool (the kernel's or an enabled plugin's), and appears once.
 //! - A scope name is unique across **all** plugins. Two plugins claiming the
 //!   same name would make `/ai/assistant/<name>` ambiguous; the second one loses
 //!   and the warning names both.
@@ -38,7 +38,7 @@
 use std::collections::HashMap;
 
 use tracing::warn;
-use trovato_sdk::types::{AssistantIdKind, AssistantScope, AssistantToolKind};
+use trovato_sdk::types::{AssistantIdKind, AssistantScope};
 
 /// Largest number of tools one scope may declare.
 pub const MAX_TOOLS_PER_SCOPE: usize = 32;
@@ -57,27 +57,18 @@ pub struct RegisteredScope {
 }
 
 impl RegisteredScope {
-    /// The tool by that name, if this scope declared one.
+    /// Whether this scope offers the tool called `name`.
     ///
-    /// The kernel dispatches only what this returns: a name the scope did not
-    /// declare is reported to the model as an error and never reaches the plugin.
-    pub fn tool(&self, name: &str) -> Option<&trovato_sdk::types::AssistantTool> {
-        self.scope.tools.iter().find(|tool| tool.name == name)
+    /// A scope offers only the registered tools it names: a call to any other
+    /// is reported to the model as an error and never reaches the invoker.
+    pub fn offers(&self, name: &str) -> bool {
+        self.scope.tools.iter().any(|tool| tool == name)
     }
 
     /// Whether this scope applies to items of the given content type.
     pub fn applies_to_item_type(&self, item_type: &str) -> bool {
         self.scope.id_kind == AssistantIdKind::Item
             && self.scope.item_types.iter().any(|t| t == item_type)
-    }
-
-    /// How many write tools this scope declares.
-    pub fn write_tool_count(&self) -> usize {
-        self.scope
-            .tools
-            .iter()
-            .filter(|tool| tool.kind == AssistantToolKind::Write)
-            .count()
     }
 }
 
@@ -112,7 +103,10 @@ impl AssistantRegistry {
     /// Each element is a `(plugin_name, json_array)` pair, in the order the taps
     /// were dispatched. A plugin whose output does not parse contributes one
     /// rejection and no scopes.
-    pub fn from_tap_results(results: Vec<(String, String)>) -> Self {
+    pub fn from_tap_results(
+        results: Vec<(String, String)>,
+        is_tool: &dyn Fn(&str) -> bool,
+    ) -> Self {
         let mut registry = Self::new();
 
         for (plugin, json) in results {
@@ -132,7 +126,7 @@ impl AssistantRegistry {
             match parsed {
                 Ok(scopes) => {
                     for scope in scopes {
-                        registry.register(&plugin, scope);
+                        registry.register(&plugin, scope, is_tool);
                     }
                 }
                 Err(e) => {
@@ -154,7 +148,12 @@ impl AssistantRegistry {
     }
 
     /// Validate and add one scope, or record why it was dropped.
-    pub fn register(&mut self, plugin: &str, scope: AssistantScope) {
+    pub fn register(
+        &mut self,
+        plugin: &str,
+        scope: AssistantScope,
+        is_tool: &dyn Fn(&str) -> bool,
+    ) {
         let name = scope.name.clone();
         let display = if name.is_empty() {
             "<unnamed>".to_string()
@@ -162,7 +161,7 @@ impl AssistantRegistry {
             name.clone()
         };
 
-        if let Err(reason) = validate(&scope) {
+        if let Err(reason) = validate(&scope, is_tool) {
             self.reject(plugin, &display, reason);
             return;
         }
@@ -243,7 +242,7 @@ fn is_machine_name(name: &str) -> bool {
 }
 
 /// Check one scope, returning the reason it cannot be registered.
-fn validate(scope: &AssistantScope) -> Result<(), String> {
+fn validate(scope: &AssistantScope, is_tool: &dyn Fn(&str) -> bool) -> Result<(), String> {
     if !is_machine_name(&scope.name) {
         return Err(format!(
             "scope name '{}' must be one or more of [a-z0-9_]",
@@ -277,32 +276,14 @@ fn validate(scope: &AssistantScope) -> Result<(), String> {
 
     let mut seen: Vec<&str> = Vec::with_capacity(scope.tools.len());
     for tool in &scope.tools {
-        if !is_machine_name(&tool.name) {
+        if seen.contains(&tool.as_str()) {
+            return Err(format!("tool '{tool}' is named twice"));
+        }
+        seen.push(tool);
+        if !is_tool(tool) {
             return Err(format!(
-                "tool name '{}' must be one or more of [a-z0-9_]",
-                tool.name
+                "tool '{tool}' is not a registered tool: a scope names tools of the kernel or of an enabled plugin"
             ));
-        }
-        if seen.contains(&tool.name.as_str()) {
-            return Err(format!("tool '{}' is declared twice", tool.name));
-        }
-        seen.push(&tool.name);
-
-        match tool.parameters.as_object() {
-            Some(object) => {
-                if object.get("type").and_then(serde_json::Value::as_str) != Some("object") {
-                    return Err(format!(
-                        "tool '{}' parameters must be a JSON Schema object with \"type\": \"object\"",
-                        tool.name
-                    ));
-                }
-            }
-            None => {
-                return Err(format!(
-                    "tool '{}' parameters must be a JSON object",
-                    tool.name
-                ));
-            }
         }
     }
 
@@ -314,7 +295,6 @@ fn validate(scope: &AssistantScope) -> Result<(), String> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use trovato_sdk::types::{AssistantRisk, AssistantTool};
 
     fn scope(name: &str) -> AssistantScope {
         AssistantScope::new(name, "A scope", "administer site", AssistantIdKind::None)
@@ -325,28 +305,36 @@ mod tests {
         vec![(plugin.to_string(), serde_json::to_string(scopes).unwrap())]
     }
 
+    fn known(name: &str) -> bool {
+        name.starts_with("widgets_") || name == "item_list"
+    }
+
+    fn build(results: Vec<(String, String)>) -> AssistantRegistry {
+        AssistantRegistry::from_tap_results(results, &known)
+    }
+
     #[test]
     fn a_valid_scope_registers_and_is_retrievable() {
-        let registry = AssistantRegistry::from_tap_results(as_results(
+        let registry = build(as_results(
             "widgets",
-            &[scope("test_widget").tool(AssistantTool::read("read_widget", "Read it"))],
+            &[scope("test_widget").tool("widgets_read")],
         ));
 
         assert_eq!(registry.len(), 1);
         let registered = registry.get("test_widget").expect("registered");
         assert_eq!(registered.plugin, "widgets");
-        assert!(registered.tool("read_widget").is_some());
-        assert!(registered.tool("nope").is_none());
+        assert!(registered.offers("widgets_read"));
+        assert!(!registered.offers("nope"));
         assert!(registry.rejections().is_empty());
     }
 
     #[test]
-    fn a_tool_name_with_a_space_drops_the_scope_and_names_the_reason() {
-        let registry = AssistantRegistry::from_tap_results(as_results(
+    fn a_tool_that_is_not_registered_drops_the_scope_and_names_the_reason() {
+        let registry = build(as_results(
             "widgets",
             &[
-                scope("good_scope"),
-                scope("bad_scope").tool(AssistantTool::read("read widget", "Read it")),
+                scope("good_scope").tool("item_list"),
+                scope("bad_scope").tool("read widget"),
             ],
         ));
 
@@ -362,10 +350,20 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_named_twice_drops_the_scope() {
+        let registry = build(as_results(
+            "widgets",
+            &[scope("s").tool("widgets_a").tool("widgets_a")],
+        ));
+        assert!(registry.is_empty());
+        assert!(registry.rejections()[0].reason.contains("twice"));
+    }
+
+    #[test]
     fn a_duplicate_scope_name_loses_and_the_warning_names_both_plugins() {
         let mut results = as_results("first", &[scope("shared")]);
         results.extend(as_results("second", &[scope("shared")]));
-        let registry = AssistantRegistry::from_tap_results(results);
+        let registry = build(results);
 
         assert_eq!(registry.len(), 1);
         assert_eq!(registry.get("shared").unwrap().plugin, "first");
@@ -377,7 +375,7 @@ mod tests {
     #[test]
     fn caps_on_tools_suggestions_and_prompt_are_enforced() {
         let too_many_tools = (0..MAX_TOOLS_PER_SCOPE + 1)
-            .map(|i| AssistantTool::read(format!("t{i}"), "x"))
+            .map(|i| format!("widgets_t{i}"))
             .collect::<Vec<_>>();
         let cases = vec![
             ("many_tools", scope("many_tools").tools(too_many_tools)),
@@ -393,47 +391,28 @@ mod tests {
         ];
 
         for (name, declared) in cases {
-            let registry = AssistantRegistry::from_tap_results(as_results("p", &[declared]));
+            let registry = build(as_results("p", &[declared]));
             assert!(registry.get(name).is_none(), "{name} should be dropped");
             assert_eq!(registry.rejections().len(), 1, "{name}");
         }
     }
 
     #[test]
-    fn tool_parameters_must_be_a_json_schema_object() {
-        for bad in [
-            serde_json::json!("not an object"),
-            serde_json::json!({"type": "string"}),
-            serde_json::json!([]),
-        ] {
-            let registry = AssistantRegistry::from_tap_results(as_results(
-                "p",
-                &[scope("s").tool(
-                    AssistantTool::write("w", "Write", AssistantRisk::Normal).parameters(bad),
-                )],
-            ));
-            assert!(registry.is_empty());
-            assert!(registry.rejections()[0].reason.contains("parameters"));
-        }
-    }
-
-    #[test]
     fn an_item_scope_must_name_a_content_type() {
         let without = AssistantScope::new("s", "S", "p", AssistantIdKind::Item);
-        let registry = AssistantRegistry::from_tap_results(as_results("p", &[without]));
+        let registry = build(as_results("p", &[without]));
         assert!(registry.is_empty());
 
         let with =
             AssistantScope::new("s", "S", "p", AssistantIdKind::Item).item_types(["ng_device"]);
-        let registry = AssistantRegistry::from_tap_results(as_results("p", &[with]));
+        let registry = build(as_results("p", &[with]));
         assert_eq!(registry.scopes_for_item_type("ng_device").len(), 1);
         assert!(registry.scopes_for_item_type("ng_person").is_empty());
     }
 
     #[test]
     fn unparseable_tap_output_is_a_rejection_not_a_panic() {
-        let registry =
-            AssistantRegistry::from_tap_results(vec![("p".to_string(), "not json".to_string())]);
+        let registry = build(vec![("p".to_string(), "not json".to_string())]);
         assert!(registry.is_empty());
         assert_eq!(registry.rejections()[0].scope, "<unparsed>");
     }
@@ -443,28 +422,17 @@ mod tests {
         let scopes = vec![scope("wrapped")];
         let inner = serde_json::to_string(&scopes).unwrap();
         let wrapped = serde_json::to_string(&inner).unwrap();
-        let registry = AssistantRegistry::from_tap_results(vec![("p".to_string(), wrapped)]);
+        let registry = build(vec![("p".to_string(), wrapped)]);
         assert!(registry.get("wrapped").is_some());
     }
 
     #[test]
     fn scopes_are_listed_in_declaration_order() {
-        let registry = AssistantRegistry::from_tap_results(as_results(
+        let registry = build(as_results(
             "p",
             &[scope("b_scope"), scope("a_scope"), scope("c_scope")],
         ));
         let names: Vec<&str> = registry.scopes().map(|s| s.scope.name.as_str()).collect();
         assert_eq!(names, ["b_scope", "a_scope", "c_scope"]);
-    }
-
-    #[test]
-    fn write_tools_are_counted_separately_from_reads() {
-        let registered = RegisteredScope {
-            plugin: "p".to_string(),
-            scope: scope("s")
-                .tool(AssistantTool::read("r", "Read"))
-                .tool(AssistantTool::write("w", "Write", AssistantRisk::High)),
-        };
-        assert_eq!(registered.write_tool_count(), 1);
     }
 }

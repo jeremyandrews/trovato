@@ -122,13 +122,14 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `trovato item`: `delete`, `revision-delete`
   - `trovato locale`: `import`
   - `trovato mail`: `limits`, `suppress`, `suppressed`, `unsuppress`
+  - `trovato message`: `send`
   - `trovato migrate`
   - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`
   - `trovato queue-runner`: `disable`, `enable`, `show`
   - `trovato search`: `rebuild`
   - `trovato serve`
   - `trovato stage`: `discard`, `list`, `publish`, `publishes`, `review`
-  - `trovato user`: `create`, `reset-password`, `role-add`, `role-remove`, `roles`
+  - `trovato user`: `create`, `replay-erasures`, `reset-password`, `role-add`, `role-remove`, `roles`
 - Host interfaces a manifest may list in `host_interfaces`, with their functions, from `crates/wit/kernel.wit`:
   - `ai-api`: `ai-request`
   - `cache-api`: `get`, `invalidate-tag`, `set`
@@ -141,6 +142,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `item-api`: `delete-item`, `delete-translation`, `get-item`, `list-translations`, `query-items`, `save-item`, `save-translation`, `search-items`
   - `logging`: `log`
   - `mail`: `send-to-address`, `send-to-site-contacts`, `send-to-user`
+  - `message`: `message-send`
   - `plugin-api`: `caller`, `invoke`, `plugin-exists`
   - `query`: `run`
   - `queue`: `enqueue`, `push`, `push-to`
@@ -150,7 +152,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `user-api`: `current-user-has-permission`, `current-user-id`, `find-user-by-name`, `find-users-by-name-prefix`, `load-users`
   - `variables`: `get`, `set`
   - `vocabulary`: `create-owned`, `list-owned`
-- Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-api`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-assistant-tool`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-theme`, `tap-timer`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`, `tap-vote`
+- Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-page`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-slot-message-send`, `tap-theme`, `tap-timer`, `tap-tool`, `tap-tools`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`, `tap-vote`
 - Manifest `[capabilities]` keys, from `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs`: `ai_background`, `db_tables`, `host_interfaces`, `http_max_transfer`, `item_background`, `mail_addresses`, `mail_users`, `public_functions`, `raw_sql`, `user_directory`
 - Plugin error codes, from `crates/plugin-sdk/src/host_errors.rs` (meanings in `docs/plugin-error-codes.md`):
   - `ERR_MEMORY_MISSING = -1`, `ERR_PARAM1_READ = -2`, `ERR_PARAM2_OR_OUTPUT = -3`, `ERR_PARAM3_READ = -4`
@@ -166,4 +168,5 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `ERR_SDK_SERIALIZE = -100`, `ERR_SDK_UTF8 = -101`, `ERR_SDK_DESERIALIZE = -102`, `ERR_SDK_OUTPUT_BUFFER_EXCEEDED = -103`
   - `ERR_GROUP_INVALID = -110`, `ERR_GROUP_NOT_FOUND = -111`, `ERR_GROUP_DENIED = -112`, `ERR_GROUP_CONFLICT = -113`, `ERR_GROUP_LIMIT = -114`
   - `ERR_DOC_NOT_FOUND = -120`, `ERR_DOC_TOO_LARGE = -121`, `ERR_DOC_NEEDS_OCR = -122`, `ERR_DOC_MALFORMED = -123`, `ERR_DOC_UNSUPPORTED = -124`, `ERR_DOC_TIMED_OUT = -125`, `ERR_DOC_DENIED = -126`
+  - `ERR_MESSAGE_NOT_CONFIGURED = -130`, `ERR_MESSAGE_INVALID_RECIPIENT = -131`, `ERR_MESSAGE_INVALID_BODY = -132`, `ERR_MESSAGE_DAILY_LIMIT = -133`, `ERR_MESSAGE_RECIPIENT_LIMIT = -134`, `ERR_MESSAGE_QUEUE_FAILED = -135`
 <!-- END GENERATED: agent facts -->

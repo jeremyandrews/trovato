@@ -20,7 +20,7 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{
-    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template,
+    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template, render_error,
     render_not_found, render_server_error, require_permission,
 };
 
@@ -171,6 +171,7 @@ struct ContentTypeFormData {
     promote_default: Option<String>,
     sticky_default: Option<String>,
     moderation: Option<String>,
+    moderation_workflow: Option<String>,
     sitemap: Option<String>,
     sitemap_exclude_field: Option<String>,
     preview_mode: Option<String>,
@@ -207,6 +208,7 @@ impl ContentTypeFormData {
             promote_default: get("promote_default"),
             sticky_default: get("sticky_default"),
             moderation: get("moderation"),
+            moderation_workflow: get("moderation_workflow"),
             sitemap: get("sitemap"),
             sitemap_exclude_field: get("sitemap_exclude_field"),
             preview_mode: get("preview_mode"),
@@ -257,6 +259,10 @@ impl ContentTypeFormData {
             serde_json::Value::Bool(self.allow_anonymous_release.is_some()),
         );
         settings.insert(
+            crate::content::moderation::WORKFLOW_SETTING.to_string(),
+            serde_json::Value::from(self.moderation_workflow()),
+        );
+        settings.insert(
             crate::content::preview::SETTING.to_string(),
             serde_json::Value::from(self.preview_mode().as_str()),
         );
@@ -278,6 +284,15 @@ impl ContentTypeFormData {
     /// default.
     fn preview_mode(&self) -> crate::content::preview::PreviewMode {
         crate::content::preview::PreviewMode::parse(self.preview_mode.as_deref())
+    }
+
+    /// The moderation workflow this submission asks for; an empty or absent
+    /// value is [`crate::content::moderation::EDITORIAL`].
+    fn moderation_workflow(&self) -> String {
+        self.moderation_workflow
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::content::moderation::EDITORIAL.to_string())
     }
 
     /// The comment settings this submission asks for; anything unrecognised
@@ -307,6 +322,7 @@ impl ContentTypeFormData {
         for key in DEFAULT_SWITCHES {
             values[*key] = serde_json::Value::Bool(self.switch(key));
         }
+        values["moderation_workflow"] = serde_json::Value::from(self.moderation_workflow());
         values[crate::services::anonymous_release::SETTING] =
             serde_json::Value::Bool(self.allow_anonymous_release.is_some());
         values["sitemap"] = self.sitemap.is_some().into();
@@ -371,6 +387,7 @@ fn content_type_form(
     values: &serde_json::Value,
     boolean_fields: &[(String, String)],
     cancel: String,
+    workflows: &[crate::content::moderation::ModerationWorkflow],
 ) -> crate::form::Form {
     let mut machine_name = FormElement::textfield()
         .title("Machine name")
@@ -541,13 +558,34 @@ fn content_type_form(
                     FormElement::checkbox()
                         .title("Moderate content of this type")
                         .description(
-                            "Items move between Draft, Published and Archived by transitions \
-                             each role is granted (use editorial transition …). A draft saved \
-                             over a published item waits beside it: visitors keep seeing the \
-                             published version until the draft is published.",
+                            "Items move between the chosen workflow's states by transitions \
+                             each role is granted (use <workflow> transition …). A save into a \
+                             state that is not the default revision, over a published item, \
+                             waits beside it: visitors keep seeing the published version until \
+                             a later transition publishes it.",
                         )
                         .default_value(switch("moderation"))
                         .weight(4),
+                )
+                .child(
+                    "moderation_workflow",
+                    FormElement::select(
+                        workflows
+                            .iter()
+                            .map(|w| (w.id.clone(), w.label.clone()))
+                            .collect(),
+                    )
+                    .title("Moderation workflow")
+                    .description(
+                        "Which workflow's states and transitions this type's items move \
+                         through. Workflows are defined through config import.",
+                    )
+                    .default_value(value_or(
+                        values,
+                        crate::content::moderation::WORKFLOW_SETTING,
+                        crate::content::moderation::EDITORIAL,
+                    ))
+                    .weight(5),
                 )
                 .child(
                     "allow_anonymous_release",
@@ -644,11 +682,23 @@ async fn render_content_type_form(
     };
     let boolean_fields = boolean_fields_of(state, editing);
     let cancel = cancel_link(state, user, "/admin/structure/types").await;
+    let workflows = state
+        .items()
+        .list_moderation_workflows()
+        .await
+        .unwrap_or_else(|_| vec![crate::content::moderation::builtin_editorial()]);
     let form_html = match admin_form::render(
         state,
         session,
         user,
-        content_type_form(&action, editing.is_some(), values, &boolean_fields, cancel),
+        content_type_form(
+            &action,
+            editing.is_some(),
+            values,
+            &boolean_fields,
+            cancel,
+            &workflows,
+        ),
         errors,
     )
     .await
@@ -774,6 +824,17 @@ async fn add_content_type_submit(
             )
             .await
         }
+        Err(e @ CreateContentTypeError::InvalidRules { .. }) => {
+            render_content_type_form(
+                &state,
+                &session,
+                &user,
+                None,
+                &form.values(),
+                &[ValidationError::form(e.to_string())],
+            )
+            .await
+        }
         Err(CreateContentTypeError::Other(e)) => {
             tracing::error!(error = %e, "failed to create content type");
             render_server_error("Failed to create content type.")
@@ -846,6 +907,12 @@ async fn edit_content_type_form(
     {
         values[key] = value;
     }
+    values[crate::content::moderation::WORKFLOW_SETTING] = serde_json::Value::from(
+        db_type
+            .as_ref()
+            .map(|it| crate::content::moderation::workflow_of(&it.settings))
+            .unwrap_or_else(|| crate::content::moderation::EDITORIAL.to_string()),
+    );
 
     render_content_type_form(&state, &session, &user, Some(&type_name), &values, &[]).await
 }
@@ -929,6 +996,21 @@ async fn edit_content_type_submit(
             Redirect::to("/admin/structure/types").into_response()
         }
         Err(e) => {
+            if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
+                e.downcast_ref::<CreateContentTypeError>()
+            {
+                let mut values = form.values();
+                values["machine_name"] = serde_json::Value::from(type_name.as_str());
+                return render_content_type_form(
+                    &state,
+                    &session,
+                    &user,
+                    Some(&type_name),
+                    &values,
+                    &[ValidationError::form(refused.to_string())],
+                )
+                .await;
+            }
             tracing::error!(error = %e, "failed to update content type");
             render_server_error("Failed to update content type.")
         }
@@ -1998,6 +2080,12 @@ async fn delete_field_submit(
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()
         }
         Err(e) => {
+            // A rule across fields still names the field: say so.
+            if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
+                e.downcast_ref::<CreateContentTypeError>()
+            {
+                return render_error(&refused.to_string());
+            }
             tracing::error!(error = %e, "failed to delete field");
             render_server_error("Failed to delete field.")
         }

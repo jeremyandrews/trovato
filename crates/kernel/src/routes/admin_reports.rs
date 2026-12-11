@@ -1163,11 +1163,12 @@ async fn tools_report(
             .find(|a| **a == wanted)
             .map(|a| (*a).to_string())
     };
-    let tool_names: Vec<String> = crate::tools::registry()
+    let mut tool_names: Vec<String> = crate::tools::registry()
         .names()
         .into_iter()
         .map(str::to_string)
         .collect();
+    tool_names.extend(state.plugin_tools().declared_names());
     let filter = crate::tools::audit::Filter {
         tool: params
             .get("tool")

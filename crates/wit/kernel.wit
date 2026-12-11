@@ -633,6 +633,24 @@ interface timer {
     get: func(name: string) -> result<option<string>, string>;
 }
 
+/// Queue one text message (SMS or a chat gateway), added by B318, after
+/// 0.106.0: a new interface; no existing signature changed.
+///
+/// `message-send(to, body)` returns the message id. The kernel normalises `to`
+/// to E.164 (a leading `+` or `00` and 7 to 15 digits), refuses an empty body
+/// or one over 1600 characters, enforces the site's daily cap
+/// (`MESSAGE_DAILY_LIMIT`) and the per recipient hourly cap
+/// (`MESSAGE_RECIPIENT_HOURLY_LIMIT`), and refuses the send when no provider is
+/// configured (`SLOT_MESSAGE_SEND` is `builtin`). Success means queued, not
+/// delivered: the kernel's message worker sends it through the site's
+/// `message.send` provider with retries. Errors: -130 no provider, -131 invalid
+/// recipient, -132 invalid body, -133 daily cap, -134 recipient cap, -135
+/// storage. A plugin that is itself a `message.send` provider must not declare
+/// this interface, so a provider cannot loop.
+interface message {
+    message-send: func(to: string, body: string) -> result<string, string>;
+}
+
 /// Group membership as the acting user (B298c). Every call is decided by the
 /// group's rules for the user the request is for, never by the plugin's own
 /// authority.
@@ -718,6 +736,7 @@ world plugin {
     import vocabulary;
     import timer;
     import group-api;
+    import message;
     import geo;
     import doc-convert;
 
@@ -812,8 +831,9 @@ world plugin {
     export tap-admin-nav: func() -> string;
 
     // Serves one HTTP request for a `tap-menu` entry whose handler-type is
-    // "api" and which names a callback (G-NO-PLUGIN-HTTP; added in the 0.99
-    // series). Input is an ApiRequest JSON object
+    // "route" and which names a callback: a page for a browser (G-NO-PLUGIN-HTTP;
+    // added in the 0.99 series as `tap-api`, renamed `tap-page` and limited to
+    // pages by B419e; a JSON operation is a tool, `tap-tools` below). Input is an ApiRequest JSON object
     // {callback, method, path, params, query, body, user_id, authenticated,
     // csrf_token}; output is an ApiResponse
     // {status, body, content_type, theme, title}. Dispatched by
@@ -835,11 +855,11 @@ world plugin {
     // does not want a theme. `content_type` is ignored when `theme` is true,
     // because a themed page is HTML. The body is still never sanitized by the
     // kernel; theming changes what surrounds a plugin's HTML, not what it is.
-    export tap-api: func(request-json: string) -> string;
+    export tap-page: func(request-json: string) -> string;
 
     // Theme (dispatch pending). Neither is dispatched, and neither is what a
     // plugin-served page uses to reach the theme — that is the `theme` field on
-    // the `tap-api` response above, added at 0.101.
+    // the `tap-page` response above, added at 0.101.
     //
     // `tap-theme`'s no-input `() -> string` shape has nothing to guess, and
     // nothing consumes what it would return: a tap that registered templates
@@ -915,6 +935,18 @@ world plugin {
     // without falling over, so one attempt never reaches two providers.
     export tap-slot-mail-transport: func(message-json: string) -> string;
 
+    // Provider slot `message.send` (B318). Called only on a plugin the operator
+    // chose for the slot (`SLOT_MESSAGE_SEND`), never on any other. The input
+    // is a JSON object with `"v": 1`, `message_id` (stable across retries, so a
+    // provider can deduplicate), `to` (E.164), `body` (plain text, at most 1600
+    // characters) and `sender` (optional, the operator's sender id). The output
+    // is `{"result":"accepted","reference":...}` (reference optional),
+    // `{"result":"temporary","message":...}` or `{"result":"permanent","message":...}`.
+    // `temporary` means the message was NOT accepted: the kernel may offer it to
+    // the next provider and retries it later. A provider unsure whether the far
+    // end took it must fail (trap or unreadable output), which is retried
+    // without falling over, so one attempt never reaches two providers.
+    export tap-slot-message-send: func(message-json: string) -> string;
     // Provider slot `geo.geocode` (B320). Called only on a plugin the operator
     // chose for the slot (`SLOT_GEO_GEOCODE`). The input is `{"v": 1, "address",
     // "country"?, "language"?}`; the output is `{"result":"found","latitude",
@@ -994,11 +1026,12 @@ world plugin {
     // `tap-assistant-scopes` is dispatched once at boot, without services, into
     // the kernel's assistant registry: it returns a JSON array of AssistantScope
     // {name, label, description, permission, id_kind, item_types, prompt,
-    // suggestions, tools[]}, where each tool is {name, description, parameters
-    // (a JSON Schema object), kind ("read"|"write"), risk}. The registry
-    // validates names against [a-z0-9_]+, rejects a scope name a another plugin
-    // already claimed, and caps tools at 32, suggestions at 6 and the prompt at
-    // 8 KiB. An invalid scope is dropped with a warning; boot is never failed.
+    // suggestions, tools[]}, where each tool is the name of a tool in the
+    // kernel's tool registry (a kernel tool or any plugin's, B419e). The
+    // registry validates names against [a-z0-9_]+, rejects a scope name another
+    // plugin already claimed, rejects a tool name that is not registered, and
+    // caps tools at 32, suggestions at 6 and the prompt at 8 KiB. An invalid
+    // scope is dropped with a warning; boot is never failed.
     //
     // `tap-assistant-context` is dispatched with services and the caller's real
     // user when a conversation opens or is reset. Input is an
@@ -1006,20 +1039,30 @@ world plugin {
     // AssistantContext {title, snapshot, links[]}. The snapshot is the model's
     // whole view of the domain, in plain text; the kernel truncates it at a line
     // boundary to the site's cap and appends "[snapshot truncated]".
-    //
-    // `tap-assistant-tool` is dispatched with services and the caller's real
-    // user. Input is an AssistantToolCall {scope, scope_id, tool, arguments,
-    // mode ("describe"|"execute"), user_id, proposal_id}; output is an
-    // AssistantToolResult {ok, content, summary}. A read tool is dispatched with
-    // mode "execute" as soon as the model calls it. A write tool is dispatched
-    // with "describe" first, changes nothing, and must set `summary`: that
-    // becomes the proposal the person reads and applies. Only an applied
-    // proposal is dispatched with "execute". A tool the scope did not declare is
-    // never dispatched.
     export tap-assistant-scopes: func() -> string;
     export tap-assistant-context: func(request-json: string) -> string;
-    export tap-assistant-tool: func(call-json: string) -> string;
 
+    // Tools (added at 0.107, B419e): the one way a plugin exposes an operation
+    // to machines, through the JSON API, MCP and the AI Assistant alike.
+    //
+    // `tap-tools` is dispatched once at boot, without services: it returns a
+    // JSON array of ToolDeclaration {name, title, description, input_schema,
+    // output_schema, effect ("read"|"write"|"destructive"), idempotent,
+    // permission, describe}. A name must be `<plugin>_<action>`; a declaration
+    // with another prefix, a name a kernel tool or another plugin holds, a
+    // schema that does not compile, or an effect other than "read" with
+    // `describe` false is dropped, with the reason shown on the plugins admin
+    // page, and boot never fails. Enabling or disabling a plugin adds or removes
+    // its tools without a restart.
+    //
+    // `tap-tool` answers one call and is dispatched only by the kernel's
+    // invoker, with services and the caller's real permissions. Input is a
+    // ToolRequest {tool, input, mode ("describe"|"execute"), user_id, channel,
+    // proposal_id}; output is a ToolResponse {ok, output, summary, error}. A
+    // "write" or "destructive" tool must answer mode "describe" with a summary
+    // and change nothing.
+    export tap-tools: func() -> string;
+    export tap-tool: func(request-json: string) -> string;
     // NOTE: a CSP-alteration tap was removed pre-1.0 (PF-4.1). It had zero
     // implementation and zero dispatch, and its `(csp-json) -> string`
     // signature was inferred rather than derived from a real call site —

@@ -125,6 +125,10 @@ struct AppStateInner {
 
     /// Assistant scope registry, built once at boot from `tap_assistant_scopes`.
     assistant_scopes: Arc<AssistantRegistry>,
+
+    /// The tools plugins declared from `tap_tools`, live while their plugin is
+    /// enabled (B419e).
+    plugin_tools: Arc<crate::tools::PluginTools>,
     /// Permissions plugins declared through `tap_perm`, collected once at boot.
     plugin_permissions: Arc<crate::plugin::permission_registry::PluginPermissionRegistry>,
 
@@ -273,6 +277,8 @@ struct AppStateInner {
     /// Email delivery service (available when SMTP_HOST is configured).
     email: Option<Arc<services::email::EmailService>>,
 
+    /// Text message queue and the providers chosen for `message.send` (B318).
+    message: Arc<services::message::MessageService>,
     /// What is wrong with the startup settings (`crate::site_problems`).
     site_problems: crate::site_problems::SiteProblems,
     /// When account mail last logged that it was withheld (Unix seconds).
@@ -782,6 +788,14 @@ impl AppState {
             ))
         });
 
+        // The text message queue (B318): the providers the operator chose for
+        // `message.send`, none by default, which refuses every send.
+        let message = Arc::new(services::message::MessageService::new(
+            db.clone(),
+            services::message::build_transport(&config.slots, &tap_dispatcher, &slot_services),
+            config.message.clone(),
+        ));
+
         // The geocoding service (`geo.geocode` slot, `SLOT_GEO_GEOCODE`). The
         // providers are the operator's choice, each with the minimum interval
         // its manifest declared; the cache and the pace live in the service.
@@ -839,6 +853,7 @@ impl AppState {
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
             let tap_install_email = email.clone();
+            let tap_install_message = message.clone();
             let tap_install_http_allow = plugin_http_allow.clone();
             let tap_install_mail_allow = plugin_mail_allow.clone();
             tokio::spawn(async move {
@@ -886,6 +901,7 @@ impl AppState {
                     if let Some(ref email) = tap_install_email {
                         install_services = install_services.with_email(email.clone());
                     }
+                    install_services = install_services.with_message(tap_install_message.clone());
                     install_services.set_item_service(&items);
                     install_services.set_gather_service(&gather);
                     let install_state =
@@ -1003,6 +1019,39 @@ impl AppState {
             Arc::new(registry)
         };
 
+        // Tools plugins declare (B419e), collected the same way: a declaration
+        // is a constant, so it is gathered once here and checked against the
+        // kernel's tools and the permissions that exist. Dispatched without
+        // services. A bad declaration is dropped with a reason, never a failed
+        // boot.
+        let plugin_tools = {
+            let tools_state = RequestState::without_services(UserContext::anonymous());
+            let results = tap_dispatcher
+                .dispatch("tap_tools", "{}", tools_state)
+                .await;
+            let declared: std::collections::HashSet<(String, String)> = plugin_permissions
+                .permissions()
+                .iter()
+                .map(|p| (p.plugin.clone(), p.name.clone()))
+                .collect();
+            let tools = crate::tools::PluginTools::from_tap_results_checked(
+                results
+                    .into_iter()
+                    .map(|r| (r.plugin_name, r.output))
+                    .collect(),
+                &|plugin, permission| {
+                    crate::models::role::KERNEL_PERMISSIONS.contains(&permission)
+                        || declared.contains(&(plugin.to_string(), permission.to_string()))
+                },
+            );
+            // Only the enabled plugins are loaded, so every one that answered is
+            // enabled; keep the live set equal to the enabled set from here on.
+            if !tools.names().is_empty() {
+                info!(count = tools.names().len(), "registered plugin tools");
+            }
+            Arc::new(tools)
+        };
+
         // Assistant scopes, collected the same way and for the same reason: a
         // scope names a route the kernel has to serve and a permission it has to
         // check, so it must be known before the first request. Dispatched
@@ -1018,6 +1067,9 @@ impl AppState {
                     .into_iter()
                     .map(|r| (r.plugin_name, r.output))
                     .collect(),
+                &|name| {
+                    crate::tools::registry().get(name).is_some() || plugin_tools.get(name).is_some()
+                },
             );
             if !registry.is_empty() {
                 info!(count = registry.len(), "registered assistant scopes");
@@ -1311,6 +1363,7 @@ impl AppState {
         if let Some(ref email) = email {
             tap_services = tap_services.with_email(email.clone());
         }
+        tap_services = tap_services.with_message(message.clone());
         let tap_services = tap_services;
 
         // Create item service (needs tap_services for presave/insert/update taps;
@@ -1613,6 +1666,7 @@ impl AppState {
             audit.clone(),
         );
         cron.set_email_service(email.clone());
+        cron.set_message_service(message.clone());
         cron.set_archive_worker(services::data_export::ArchiveWorker {
             pool: db.clone(),
             storage: files.storage().clone(),
@@ -1727,6 +1781,7 @@ impl AppState {
                 plugin_permissions,
                 plugin_admin_nav,
                 assistant_scopes,
+                plugin_tools,
                 content_types,
                 field_kinds,
                 record_types,
@@ -1770,6 +1825,7 @@ impl AppState {
                     &config.smtp_from_email,
                 ),
                 email,
+                message: message.clone(),
                 smtp_summary: config.smtp_summary(),
                 slots: config.slots.clone(),
                 geo,
@@ -2111,6 +2167,7 @@ impl AppState {
     /// When enabling `"comments"`, this also late-initializes the
     /// `CommentService` if it wasn't created at startup.
     pub fn set_plugin_enabled(&self, plugin: &str, enabled: bool) {
+        self.inner.plugin_tools.set_plugin_live(plugin, enabled);
         let mut set = self.inner.enabled_plugins.write();
         if enabled {
             set.insert(plugin.to_string());
@@ -2166,6 +2223,11 @@ impl AppState {
     /// The serialized `/api/openapi.json` document.
     pub fn openapi(&self) -> &Arc<str> {
         &self.inner.openapi
+    }
+
+    /// The tools plugins declared, live while their plugin is enabled.
+    pub fn plugin_tools(&self) -> &Arc<crate::tools::PluginTools> {
+        &self.inner.plugin_tools
     }
 
     /// Get the assistant scope registry.
@@ -2417,6 +2479,11 @@ impl AppState {
     /// Get the email service (if SMTP is configured).
     pub fn email(&self) -> Option<&Arc<services::email::EmailService>> {
         self.inner.email.as_ref()
+    }
+
+    /// The text message queue (B318).
+    pub fn message(&self) -> &Arc<services::message::MessageService> {
+        &self.inner.message
     }
 
     /// What is wrong with the startup settings.
@@ -2735,6 +2802,15 @@ impl AppState {
         {
             circuit_breakers.push((
                 "email_smtp".to_string(),
+                CircuitBreakerHealth {
+                    state: state.to_string(),
+                },
+            ));
+        }
+
+        if let Some(state) = self.inner.message.breaker_state() {
+            circuit_breakers.push((
+                "message_send".to_string(),
                 CircuitBreakerHealth {
                     state: state.to_string(),
                 },

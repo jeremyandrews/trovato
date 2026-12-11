@@ -1941,7 +1941,7 @@ impl ThemeEngine {
     /// `#type`, what the SDK's `render` builders produce) drawn through
     /// [`Self::render_element`], anything else returned as it is.
     ///
-    /// Used for a themed `tap_api` body and for `tap_item_view` output, which
+    /// Used for a themed `tap_page` body and for `tap_item_view` output, which
     /// before this showed a render tree as its JSON text. A tree that fails to
     /// render is logged and left out rather than shown as JSON.
     pub fn render_plugin_output(&self, raw: &str) -> String {

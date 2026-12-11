@@ -23,7 +23,9 @@ doctest = false
 workspace = true
 
 [dependencies]
-trovato-kernel = { path = "../kernel" }
+# `test-hooks`: the item update path's test only switches, which this crate
+# exists to hand the kernel's own tests.
+trovato-kernel = { path = "../kernel", features = ["test-hooks"] }
 trovato-sdk = { path = "../plugin-sdk" }
 trovato-search-index = { path = "../search-index" }
 trovato-test-utils = { path = "../test-utils" }
