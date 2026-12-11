@@ -1613,7 +1613,7 @@ fn is_safe_location(location: &str, allow_http: bool) -> bool {
         && url::Url::parse(location).is_ok_and(|url| url.host_str().is_some_and(|h| !h.is_empty()))
 }
 
-/// Set the headers a plugin asked for that are on [`PLUGIN_RESPONSE_HEADERS`]
+/// Set the headers a plugin asked for that are on `PLUGIN_RESPONSE_HEADERS`
 /// and hold no control character. A themed page is not a download, so it
 /// takes no `content-disposition`.
 ///
