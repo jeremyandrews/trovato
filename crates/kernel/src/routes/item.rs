@@ -1028,9 +1028,15 @@ pub(crate) async fn resolve_page(
     let reference_fields: Vec<(String, Vec<Uuid>)> = content_type_fields
         .iter()
         .filter(|d| {
+            // A reference to a category term names a row of `category_tag`,
+            // never an item: asking the item cache and then the database for
+            // it finds nothing, so it missed on every view and cost a
+            // statement each time. The page shows terms through its category
+            // fields, not here.
             matches!(
-                d.field_type,
-                trovato_sdk::types::FieldType::RecordReference(_)
+                &d.field_type,
+                trovato_sdk::types::FieldType::RecordReference(target)
+                    if target != crate::content::CATEGORY_TERM_RECORD_TYPE
             )
         })
         .filter_map(|d| {

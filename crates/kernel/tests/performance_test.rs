@@ -171,6 +171,37 @@ fn item_page_with_comments() {
     });
 }
 
+/// A post's tags are `RecordReference` fields whose target is a category
+/// term, a row of `category_tag` and never an item. The page used to ask the
+/// item cache, and then the database, for the term ids on every view: a miss
+/// that could never turn into a hit and a statement for nothing. A warm view
+/// makes neither.
+#[test]
+fn item_page_does_not_look_terms_up_as_items() {
+    run_test(async {
+        let site = shared_site();
+        let path = site.item_path.clone();
+        let visit = site
+            .visit("item", Visitor::Anonymous, Caches::Warm, &path)
+            .await;
+        assert_eq!(visit.status, 200, "{}", visit.key);
+        assert_eq!(
+            visit.counts.cache_misses, 0,
+            "{} missed a cache on a warm view",
+            visit.key
+        );
+        assert!(
+            !visit
+                .counts
+                .statements
+                .values()
+                .any(|s| s.sql.contains("from item where id = any")),
+            "{} loaded items by id for a post that references only terms",
+            visit.key
+        );
+    });
+}
+
 /// A small but real PNG: 8x8 pixels.
 fn small_png() -> Vec<u8> {
     let img = image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([x as u8 * 30, y as u8 * 30, 90]));
