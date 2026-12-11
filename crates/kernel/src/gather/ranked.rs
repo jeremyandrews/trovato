@@ -6,27 +6,38 @@
 //! filter and applies item access to the rows exactly as it does for any other
 //! gather, so a provider can only narrow a result, never reveal a row.
 //!
-//! The kernel registers one provider, [`SEMANTIC_PROVIDER`], which embeds the
-//! filter's text and searches the vector store. A filter reaches it by the
-//! `semantic_similarity` operator or by `{"ranked": "trovato_semantic"}`.
+//! There is one provider, [`SEMANTIC_PROVIDER`], and it is a plugin. The kernel
+//! embeds the filter's text and asks the plugin's `tap_ranked_candidates` to rank
+//! the items; the plugin owns the embedding tables and runs the similarity query
+//! through the `db.similarity-search` host call. A filter reaches it by the
+//! `semantic_similarity` operator or by `{"ranked": "trovato_semantic"}`. With
+//! the plugin disabled the provider is not there, and the filter fails loudly.
 
 use super::types::{FilterOperator, QueryDefinition, QueryFilter};
 use crate::services::ai_provider::{AiCaller, AiProviderService, KernelAiSource};
 use crate::services::vector_store::{PgVectorStore, VectorStore};
-use std::collections::HashMap;
+use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use trovato_sdk::types::{
+    RANKED_CANDIDATES_REQUEST_VERSION, RankedCandidatesRequest, RankedCandidatesResponse,
+};
 use uuid::Uuid;
 
-/// The name of the kernel's semantic provider, and of the plugin that will
-/// supply it once the vector code leaves the kernel.
+/// The name of the semantic provider, which is the name of the plugin that
+/// supplies it.
 pub const SEMANTIC_PROVIDER: &str = "trovato_semantic";
 
 /// What the usage log records a semantic filter's query embedding as.
 const SEMANTIC_SEARCH_USAGE_SOURCE: &str = KernelAiSource::SemanticFilter.entry().0;
 
-/// Every provider name the kernel registers.
+/// The tap a provider plugin implements.
+pub const RANKED_CANDIDATES_TAP: &str = "tap_ranked_candidates";
+
+/// Every provider name a filter may name. Whether its plugin is enabled is a
+/// run time fact, which [`RankedProviders::get`] answers.
 const KERNEL_PROVIDERS: &[&str] = &[SEMANTIC_PROVIDER];
 
 /// What a provider made of one filter.
@@ -38,6 +49,9 @@ pub enum Candidates {
     NoMatch,
     /// The provider stands aside and the gather applies this filter instead.
     Replace(Box<QueryFilter>),
+    /// The provider's plugin is not enabled: the gather fails loudly, as for a
+    /// name nobody registered.
+    Unregistered,
 }
 
 /// A boxed future, so the trait stays object safe.
@@ -58,7 +72,8 @@ pub fn provider_name(filter: &QueryFilter) -> Option<&str> {
     }
 }
 
-/// Whether the kernel registers a provider of this name.
+/// Whether this is a provider name a filter may use (the plugin may still be
+/// disabled, which fails the gather when it runs).
 pub fn is_registered(name: &str) -> bool {
     KERNEL_PROVIDERS.contains(&name)
 }
@@ -93,61 +108,104 @@ pub fn unregistered_message(field: &str, name: &str) -> String {
 }
 
 /// The providers a gather service resolves filters with.
+///
+/// The one provider, `trovato_semantic`, is a plugin: the kernel embeds the
+/// filter's text and hands the vector to the plugin's `tap_ranked_candidates`,
+/// which ranks the items from the tables it owns. A plugin that is not
+/// enabled has no handler, so the provider is absent and the filter fails the
+/// way an unknown provider does.
 #[derive(Clone, Default)]
 pub struct RankedProviders {
-    providers: HashMap<&'static str, Arc<dyn RankedCandidateProvider>>,
+    ai: Option<Arc<AiProviderService>>,
+    store: Option<Arc<PgVectorStore>>,
+    search_max: u32,
+    plugins: Arc<OnceLock<PluginSide>>,
+}
+
+/// What reaching a provider plugin takes.
+struct PluginSide {
+    dispatcher: Arc<TapDispatcher>,
+    services: RequestServices,
 }
 
 impl RankedProviders {
-    /// The kernel's providers: the semantic one, which degrades to no match
-    /// when `ai` or `store` is absent.
-    pub fn kernel(
+    /// The providers: the semantic one, which degrades to no match when `ai`
+    /// or `store` is absent. `store` is asked only whether pgvector is there.
+    pub fn new(
         ai: Option<Arc<AiProviderService>>,
         store: Option<Arc<PgVectorStore>>,
         search_max: u32,
     ) -> Self {
-        let mut providers: HashMap<&'static str, Arc<dyn RankedCandidateProvider>> = HashMap::new();
-        providers.insert(
-            SEMANTIC_PROVIDER,
-            Arc::new(SemanticProvider {
-                ai,
-                store,
-                search_max,
-            }),
-        );
-        Self { providers }
+        Self {
+            ai,
+            store,
+            search_max,
+            plugins: Arc::default(),
+        }
     }
 
-    /// Every registered provider name.
-    #[cfg(test)]
-    fn names(&self) -> Vec<&'static str> {
-        let mut names: Vec<&'static str> = self.providers.keys().copied().collect();
-        names.sort_unstable();
-        names
+    /// Bind the tap dispatcher and the request services the provider plugins
+    /// are called with. Done once, after the plugins are loaded.
+    pub fn bind_plugins(&self, dispatcher: Arc<TapDispatcher>, services: RequestServices) {
+        let _ = self.plugins.set(PluginSide {
+            dispatcher,
+            services,
+        });
     }
 
-    /// The provider registered under `name`.
-    pub fn get(&self, name: &str) -> Option<&Arc<dyn RankedCandidateProvider>> {
-        self.providers.get(name)
+    /// The provider for `name`, or `None` for a name no filter may use. The
+    /// provider answers [`Candidates::Unregistered`] when its plugin is not
+    /// enabled in the current scope or does not implement the tap.
+    pub fn get(&self, name: &str) -> Option<Arc<dyn RankedCandidateProvider>> {
+        if !is_registered(name) {
+            return None;
+        }
+        let plugin = self.plugins.get().and_then(|side| {
+            let implemented = side
+                .dispatcher
+                .registry()
+                .get_handlers(RANKED_CANDIDATES_TAP)
+                .iter()
+                .any(|handler| handler.plugin.info.name == name);
+            implemented.then(|| (side.dispatcher.clone(), side.services.clone()))
+        });
+        Some(Arc::new(SemanticProvider {
+            name: name.to_string(),
+            ai: self.ai.clone(),
+            store: self.store.clone(),
+            search_max: self.search_max,
+            plugin,
+        }))
     }
 }
 
-/// The semantic filter: embed the text, search the vector store.
+/// The semantic filter: embed the text, ask the plugin to rank.
 struct SemanticProvider {
+    name: String,
     ai: Option<Arc<AiProviderService>>,
     store: Option<Arc<PgVectorStore>>,
     search_max: u32,
+    /// The plugin's dispatcher and services, `None` when the plugin is not
+    /// there to ask.
+    plugin: Option<(Arc<TapDispatcher>, RequestServices)>,
 }
 
 impl SemanticProvider {
     /// Embed the filter's query text and return the ranked candidate item ids
-    /// from pgvector, or `None` on any degradation path (no wiring, pgvector
+    /// from the plugin, or `None` on any degradation path (no wiring, pgvector
     /// unavailable, no provider, empty text, an error).
     ///
     /// The candidates are the request's blog's items in a `host` scope, and
     /// every blog's for a `network_wide` gather on the network host (hosted
-    /// tenancy part 6), the rows the gather itself may show.
-    async fn ids(&self, filter: &QueryFilter, network_wide: bool) -> Option<Vec<Uuid>> {
+    /// tenancy part 6), the rows the gather itself may show. The kernel's host
+    /// call applies that scope, so the plugin cannot widen it.
+    async fn ids(
+        &self,
+        plugin: &(Arc<TapDispatcher>, RequestServices),
+        filter: &QueryFilter,
+        network_wide: bool,
+    ) -> Option<Vec<Uuid>> {
+        let (dispatcher, services) = plugin;
         let (Some(ai), Some(store)) = (&self.ai, &self.store) else {
             return None;
         };
@@ -176,19 +234,50 @@ impl SemanticProvider {
         // Over-fetch the candidate pool (Story 3.4 / D-26): access filtering runs
         // after this cap, so a restricted viewer needs a deeper pool than the
         // historical top-100 to avoid starvation. Bounded by `semantic_search_max`.
-        let tenant = crate::tenant_scope::current()
-            .filter(|scope| !(network_wide && scope.network_host))
-            .map(|scope| scope.tenant);
-        match store
-            .similarity_search_for(&embedding.vector, &embedding.model, self.search_max, tenant)
+        let request = serde_json::to_string(&RankedCandidatesRequest {
+            v: RANKED_CANDIDATES_REQUEST_VERSION,
+            provider: self.name.clone(),
+            vector: embedding.vector,
+            model: embedding.model,
+            limit: self.search_max,
+            network_wide,
+        })
+        .ok()?;
+        let state = RequestState::new(UserContext::background(), services.clone());
+        let output = match dispatcher
+            .dispatch_to_plugin_outcome(RANKED_CANDIDATES_TAP, &request, &self.name, state)
             .await
         {
-            Ok(results) => Some(results.into_iter().map(|r| r.item_id).collect()),
-            Err(e) => {
-                tracing::warn!(error = %e, "semantic similarity_search failed; returning no-match");
-                None
+            DispatchOutcome::Ok(result) => result.output,
+            other => {
+                tracing::warn!(
+                    provider = %self.name,
+                    outcome = ?other,
+                    "ranked candidate provider failed; returning no-match"
+                );
+                return None;
             }
-        }
+        };
+        let answer: RankedCandidatesResponse = match serde_json::from_str(&output) {
+            Ok(answer) => answer,
+            Err(e) => {
+                tracing::warn!(
+                    provider = %self.name,
+                    error = %e,
+                    "ranked candidate provider gave an unreadable answer; returning no-match"
+                );
+                return None;
+            }
+        };
+        // Ids the plugin made up are only ever ids to narrow by: item access
+        // still judges every row the gather lists.
+        Some(
+            answer
+                .ids
+                .iter()
+                .filter_map(|id| Uuid::parse_str(id).ok())
+                .collect(),
+        )
     }
 }
 
@@ -213,7 +302,13 @@ impl RankedCandidateProvider for SemanticProvider {
                 }
                 return Candidates::Replace(Box::new(keyword));
             }
-            match self.ids(filter, network_wide).await {
+            // Past the switch, a provider whose plugin is not there is not
+            // registered: the gather fails for an administrator and lists
+            // nothing for anyone else.
+            let Some(plugin) = &self.plugin else {
+                return Candidates::Unregistered;
+            };
+            match self.ids(plugin, filter, network_wide).await {
                 Some(ids) if !ids.is_empty() => Candidates::Ranked(ids),
                 _ => Candidates::NoMatch,
             }
@@ -225,11 +320,25 @@ impl RankedCandidateProvider for SemanticProvider {
 mod tests {
     use super::*;
 
-    /// The names validation accepts and the providers that can run are one set.
-    #[test]
-    fn registered_names_match_the_runtime_registry() {
-        let mut declared: Vec<&str> = KERNEL_PROVIDERS.to_vec();
-        declared.sort_unstable();
-        assert_eq!(declared, RankedProviders::kernel(None, None, 1).names());
+    /// A name no filter may use has no provider; a known name always has one,
+    /// which answers `Unregistered` while its plugin is not bound.
+    #[tokio::test]
+    async fn a_known_name_without_its_plugin_is_unregistered() {
+        let providers = RankedProviders::new(None, None, 1);
+        assert!(providers.get("trovato_no_such_provider").is_none());
+        let provider = providers.get(SEMANTIC_PROVIDER).expect("a known name");
+        let filter = QueryFilter {
+            table_alias: None,
+            field: "id".into(),
+            operator: FilterOperator::SemanticSimilarity,
+            value: super::super::types::FilterValue::String("rust".into()),
+            exposed: false,
+            exposed_label: None,
+            widget: Default::default(),
+        };
+        assert!(matches!(
+            provider.candidates(&filter, false).await,
+            Candidates::Unregistered
+        ));
     }
 }

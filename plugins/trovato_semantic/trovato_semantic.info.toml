@@ -1,0 +1,32 @@
+name = "trovato_semantic"
+description = "Semantic search: answers semantic Gather filters from the embedding tables it owns"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = [
+    "tap_ranked_candidates",
+    "tap_menu",
+    "tap_api",
+]
+weight = 0
+
+# The embedding tables. Both are created only if absent, and `item_embeddings`
+# only where pgvector is installed, so a site that already has embeddings keeps
+# them and they work as soon as this plugin is enabled. Disabling or removing
+# the plugin never drops either table.
+[migrations]
+files = [
+    "migrations/001_item_embeddings.sql",
+    "migrations/002_item_embed_status.sql",
+]
+
+# `db` reads the plugin's own tables and runs the similarity query
+# (`db.similarity-search`, which refuses a table this plugin does not own);
+# `logging` is the failure trail. No `http`, no `ai-api`: the kernel embeds the
+# filter's text and hands this plugin the vector. No `raw_sql`.
+[capabilities]
+host_interfaces = ["db", "logging"]
+db_tables = ["item_embeddings", "item_embed_status"]

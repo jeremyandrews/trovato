@@ -2460,6 +2460,9 @@ pub mod db {
 
         #[link_name = "batch"]
         fn __db_batch(o_ptr: i32, o_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+
+        #[link_name = "similarity-search"]
+        fn __db_similarity_search(r_ptr: i32, r_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2624,6 +2627,29 @@ pub mod db {
         super::item_call(|out, max| unsafe {
             __db_batch(o.as_ptr() as i32, o.len() as i32, out, max)
         })
+    }
+
+    /// Rank the rows of an embedding table this plugin owns by cosine distance
+    /// to `vector`: `{"table", "vector", "model", "limit", "network_wide"?}`.
+    /// Returns `{item_id, distance, field_name}` objects, nearest first, scoped
+    /// by the kernel to the request's blog.
+    ///
+    /// # Errors
+    ///
+    /// A host error code; see [`crate::host_errors`], "Database":
+    /// `ERR_TABLE_NOT_DECLARED` for a table this plugin does not own.
+    #[cfg(target_arch = "wasm32")]
+    pub fn similarity_search(request: &serde_json::Value) -> Result<Vec<serde_json::Value>, i32> {
+        let q = json(request)?;
+        super::item_call(|out, max| unsafe {
+            __db_similarity_search(q.as_ptr() as i32, q.len() as i32, out, max)
+        })
+    }
+
+    /// Similarity search (stub for native testing, always no rows).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn similarity_search(_request: &serde_json::Value) -> Result<Vec<serde_json::Value>, i32> {
+        Ok(Vec::new())
     }
 
     /// Batch (stub for native testing, answers one empty row per op).

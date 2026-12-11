@@ -154,6 +154,18 @@ interface db {
     /// entry per op: the row for insert and upsert, `{"rows": n}` for update
     /// and delete. Added by B491: a new function, no signature changed.
     batch: func(ops-json: string) -> result<string, string>;
+
+    /// Rank the rows of an embedding table the plugin owns by cosine distance
+    /// to a vector (pgvector `<=>`). `request-json` is `{"table", "vector":
+    /// [f32], "model", "limit", "network_wide"?}` and the answer a JSON array of
+    /// `{item_id, distance, field_name}`, nearest first. The table must be in
+    /// the plugin's own allowlist (-16 otherwise) and carry the columns
+    /// `item_id`, `field_name`, `model`, `embedding` and `tenant_id`, which are
+    /// the only ones read. Every value is a bound parameter. The kernel scopes
+    /// the search to the request's blog; `network_wide` spans every blog on the
+    /// network host only. A bad request is -14. Added by B359d: a new function,
+    /// no signature changed.
+    similarity-search: func(request-json: string) -> result<string, string>;
     query-raw: func(sql: string, params-json: string) -> result<string, string>;
     execute-raw: func(sql: string, params-json: string) -> result<u64, string>;
 
@@ -988,6 +1000,15 @@ world plugin {
     // Gather extensions — plugins declare extra filters/relationships/sorts
     // (returns a JSON GatherExtensionDeclaration; no input).
     export tap-gather-extend: func() -> string;
+
+    // Ranked candidate provider (B359d). Dispatched only to the plugin a Gather
+    // filter names (`{"ranked": "<plugin>"}`, or `semantic_similarity` for
+    // `trovato_semantic`), never to any other. Input is `{"v": 1, "provider",
+    // "vector": [f32], "model", "limit", "network_wide"}`: the kernel has
+    // embedded the filter's text. Output is `{"ids": [uuid, ...]}`, best first.
+    // The ids narrow the gather and never widen it: item access still applies to
+    // every row.
+    export tap-ranked-candidates: func(request-json: string) -> string;
 
     // Owned vocabularies (B108): `{owner_type, owner_key, operation, user_id,
     // authenticated}` in, `{owner_id, access}` out, `access` one of grant,
