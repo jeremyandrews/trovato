@@ -552,12 +552,16 @@ jobs:
     if: github.event_name != 'schedule'
     name: Test (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
-    # BUDGET: expected time plus half, to catch a hang, not to time a run.
-    # Expected 19 minutes at six shards (B219): about two of setup, the
-    # rest of Build tests' eight waiting for its artifact, then the two
-    # integration passes. Before B219 each shard built its own binaries and
-    # took 17 to 27.
-    timeout-minutes: 30
+    # BUDGET: expected time plus half, to catch a hang, not to time a run,
+    # in two parts since B219. The wait for Build tests' artifact has its
+    # own 20 minutes (its step below): Build tests takes about eight and
+    # was queued up to five more behind other runs' jobs (run 48730882859).
+    # The 30 after it are the cancel the shard budgets were always set
+    # against: setup, download and unpacking (about three minutes) and the
+    # two integration passes (`shard_wall` in .config/ci-budgets.txt keeps
+    # them inside it). Before B219 each shard built its own binaries and
+    # took 17 to 27 minutes under a 30 minute cancel.
+    timeout-minutes: 50
     outputs:
       # The shard count, for the Test time budgets job.
       count: ${{ steps.count.outputs.count }}
@@ -570,7 +574,7 @@ jobs:
         # all read it as `strategy.job-total`. Chosen by measurement
         # (docs/testing-ci.md, "Compile once"); to try another count, change
         # this list and nothing else.
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:16
@@ -657,6 +661,7 @@ jobs:
       # poll, and the job list every fourth: six shards for eight minutes stay
       # far inside the token's API limit.
       - name: Wait for Build tests
+        timeout-minutes: 20
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

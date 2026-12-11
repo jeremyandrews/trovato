@@ -10,7 +10,7 @@ unit tests or the doc tests: five to ten minutes of each shard's 17 to 27.
 it and runs its share from those binaries (`PREBUILT`), with the two passes
 on one database, the fixture guards and the time budgets as before. The unit
 tests and the doc tests run in jobs of their own beside the build. The shard
-count is one value, `TEST_SHARDS` in `ci.yml`, which the partition, the job
-names and the budgets read. `scripts/ci-test-shard.sh` still builds and runs
+count is one value, the Test job's matrix in `ci.yml`, which the partition,
+the job names and the budgets job read. `scripts/ci-test-shard.sh` still builds and runs
 a shard by itself when neither variable is set, which is what a local run
 does.
