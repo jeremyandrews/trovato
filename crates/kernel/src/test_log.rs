@@ -137,9 +137,36 @@ pub(crate) fn capture_logs<R>(level: Level, f: impl FnOnce() -> R) -> (R, String
 mod tests {
     use super::*;
 
-    /// Set in the child process [`a_callsite_first_reached_on_another_thread_is_captured`]
-    /// starts, so the child runs the scenario instead of starting another.
-    const CHILD: &str = "TROVATO_TEST_LOG_FORCING_CHILD";
+    /// Set in the child process [`run_alone`] starts, so the test it names runs
+    /// its scenario instead of starting another child.
+    const CHILD: &str = "TROVATO_TEST_LOG_CHILD";
+
+    /// Whether this process is the child [`run_alone`] started.
+    fn in_child() -> bool {
+        std::env::var_os(CHILD).is_some()
+    }
+
+    /// Runs the test `name` (in this module) alone in a new process of this
+    /// test binary, so no other test has touched `tracing`'s process wide
+    /// state, and asserts it passed.
+    fn run_alone(name: &str) {
+        let module = module_path!()
+            .split_once("::")
+            .map(|(_, rest)| rest)
+            .unwrap();
+        let name = format!("{module}::{name}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name} failed when run alone:\n{stdout}\n{stderr}"
+        );
+    }
 
     /// One `error!` callsite, reached from two threads.
     fn reach_the_callsite(who: &str) {
@@ -157,41 +184,46 @@ mod tests {
     /// process of its own so no other test's dispatcher is alive.
     #[test]
     fn a_callsite_first_reached_on_another_thread_is_captured() {
-        if std::env::var_os(CHILD).is_some() {
-            let ((), log) = capture_logs(Level::TRACE, || {
-                std::thread::spawn(|| reach_the_callsite("elsewhere"))
-                    .join()
-                    .expect("the other thread does not panic");
-                reach_the_callsite("capturing");
-            });
-            assert!(
-                log.lines().any(|l| l.contains("ERROR")
-                    && l.contains("the b575c forcing callsite")
-                    && l.contains("capturing")),
-                "the capturing thread's event is captured, log was:\n{log}"
-            );
-            assert!(
-                !log.contains("elsewhere"),
-                "another thread's event is not, log was:\n{log}"
-            );
+        if !in_child() {
+            run_alone("a_callsite_first_reached_on_another_thread_is_captured");
             return;
         }
-
-        let module = module_path!()
-            .split_once("::")
-            .map(|(_, rest)| rest)
-            .unwrap();
-        let name = format!("{module}::a_callsite_first_reached_on_another_thread_is_captured");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let ((), log) = capture_logs(Level::TRACE, || {
+            std::thread::spawn(|| reach_the_callsite("elsewhere"))
+                .join()
+                .expect("the other thread does not panic");
+            reach_the_callsite("capturing");
+        });
         assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "the forced interleaving lost the event:\n{stdout}\n{stderr}"
+            log.lines().any(|l| l.contains("ERROR")
+                && l.contains("the b575c forcing callsite")
+                && l.contains("capturing")),
+            "the capturing thread's event is captured, log was:\n{log}"
+        );
+        assert!(
+            !log.contains("elsewhere"),
+            "another thread's event is not, log was:\n{log}"
+        );
+    }
+
+    /// The capturing subscriber is the process default before any test runs.
+    ///
+    /// Installed lazily, by the first capture, it would leave a window: a
+    /// thread that began registering a callsite before the installation
+    /// computes `never` from its own empty default and can store it after the
+    /// installation's rebuild of every callsite, so a capture of that callsite
+    /// would still lose its event. Installed before `main`, no thread can have
+    /// reached a callsite yet. Run alone, so no other test can have captured
+    /// (and installed it) first.
+    #[test]
+    fn the_capture_is_installed_before_any_test_runs() {
+        if !in_child() {
+            run_alone("the_capture_is_installed_before_any_test_runs");
+            return;
+        }
+        assert!(
+            tracing::dispatcher::has_been_set(),
+            "no process wide subscriber before the first capture"
         );
     }
 }
