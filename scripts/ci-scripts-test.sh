@@ -586,12 +586,17 @@ expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-suc
 real() { BUDGETS="$ROOT/.config/ci-budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
 expect "budgets: the repository's file has a target budget" 0 real target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
 expect "budgets: the repository's file has a shard budget" 0 real shard "$WORK/s/under" 1
+# Since B219 no shard builds anything, so none has a `shard<N>` line of its
+# own (shard 4's 1300 s was for building the kernel library): every shard
+# reads the one `shard` budget.
 expect "budgets: the repository's file has shard 4's budget" 0 real shard "$WORK/s/under" 4
-if grep -q "against shard 4's 1300 s budget" "$WORK/out"; then pass "budgets: shard 4's is its own line"; else fail "budgets: shard 4's is its own line"; sed 's/^/     /' "$WORK/out"; fi
+repo_shard=$(awk '{ sub(/#.*/, "") } $1 == "shard" { v = $2 } END { print v }' "$ROOT/.config/ci-budgets.txt")
+if grep -q "against shard 4's ${repo_shard} s budget" "$WORK/out"; then pass "budgets: shard 4 reads the one shard budget"; else fail "budgets: shard 4 reads the one shard budget (${repo_shard} s)"; sed 's/^/     /' "$WORK/out"; fi
+if grep -Eq '^shard[0-9]+[[:space:]]' "$ROOT/.config/ci-budgets.txt"; then fail "budgets: no shard has a budget line of its own"; else pass "budgets: no shard has a budget line of its own"; fi
 expect "budgets: the repository's file has a drift factor" 0 real drift "$WORK/d/1"
 expect "budgets: the repository's file has a suite baseline, tolerance and index_min" 0 real suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
 expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
-for key in target shard shard4 drift suite_tolerance index_min; do
+for key in target shard drift suite_tolerance index_min; do
   grep -v "^$key " "$ROOT/.config/ci-budgets.txt" > "$WORK/missing-$key.txt"
 done
 expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$WORK/missing-target.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
