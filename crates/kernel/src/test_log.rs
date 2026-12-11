@@ -3,19 +3,22 @@
 //! A test that asserts on a log line calls [`capture_logs`] and reads back the
 //! text the `fmt` layer wrote for the events its own thread emitted.
 //!
-//! The capture is one subscriber installed as the process wide default the
-//! first time any test captures, not a subscriber scoped to the test's thread
-//! with `tracing::subscriber::with_default`. `tracing` caches each callsite's
+//! The capture is one subscriber installed as the process wide default before
+//! `main` runs, not a subscriber scoped to the test's thread with
+//! `tracing::subscriber::with_default`. `tracing` caches each callsite's
 //! interest process wide, and while a thread scoped subscriber is the only
 //! live one, a callsite first reached on another thread (one with no
 //! subscriber of its own, as most test threads are) is cached as never
 //! enabled, which hid the event from the capturing test. The global capture
-//! answers every callsite with "sometimes", so once it is installed no
-//! callsite can be cached as never, and decides per event, on the emitting
-//! thread, whether that thread is capturing. The integration tests remove the
-//! same cause the same way, with a global `NoSubscriber`
-//! (`kernel-test-common`'s `scoped_subscribers_see_every_callsite`); the unit
-//! tests need a global subscriber that also captures.
+//! answers every callsite with "sometimes", so no callsite can be cached as
+//! never, and decides per event, on the emitting thread, whether that thread
+//! is capturing. It is installed before `main` because installing it later,
+//! on the first capture, leaves a window: a thread that began registering a
+//! callsite before then can store its `never` after the installation's
+//! rebuild. The integration tests remove the same cause the same way, with a
+//! global `NoSubscriber` (`kernel-test-common`'s
+//! `scoped_subscribers_see_every_callsite`); the unit tests need a global
+//! subscriber that also captures.
 
 use std::cell::RefCell;
 
@@ -67,28 +70,31 @@ impl std::io::Write for ThreadWriter {
     }
 }
 
-/// Installs the capturing subscriber as the process default, once.
+/// Installs the capturing subscriber as the process default, before `main`
+/// and so before any test thread exists.
 ///
 /// # Panics
 ///
-/// If another subscriber was installed as the process default first; no unit
-/// test may do that.
+/// If another subscriber was installed as the process default first, which
+/// nothing does before `main`.
 // Test support only (the module is `#[cfg(test)]`): a second process wide
 // subscriber is a broken test binary, and failing loudly is what a test wants.
 #[allow(clippy::expect_used)]
+// SAFETY: runs before `main`, where only what needs no runtime set up by
+// `main` is sound. Building the subscriber allocates and
+// `set_global_default` takes a lock and stores atomics; neither uses threads,
+// thread locals, I/O or anything else `main` initialises.
+#[ctor::ctor(unsafe)]
 fn install() {
-    static INSTALLED: std::sync::Once = std::sync::Once::new();
-    INSTALLED.call_once(|| {
-        let subscriber = tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_ansi(false)
-                    .with_writer(|| ThreadWriter),
-            )
-            .with(ThreadGate);
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("no unit test installs a process wide subscriber but this one");
-    });
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(|| ThreadWriter),
+        )
+        .with(ThreadGate);
+    tracing::subscriber::set_global_default(subscriber)
+        .expect("nothing installs a process wide subscriber before main");
 }
 
 /// Runs `f` and returns its result with what it logged at `level` or more
@@ -102,11 +108,6 @@ fn install() {
 ///
 /// If called inside another `capture_logs` on the same thread.
 pub(crate) fn capture_logs<R>(level: Level, f: impl FnOnce() -> R) -> (R, String) {
-    install();
-    // A thread that began registering a callsite before the global subscriber
-    // existed may have stored its `never` after the rebuild installing it ran.
-    // Rebuilding again, now that the global subscriber is live, corrects it.
-    tracing::callsite::rebuild_interest_cache();
     CAPTURE.with(|capture| {
         let mut capture = capture.borrow_mut();
         assert!(capture.is_none(), "capture_logs does not nest");
