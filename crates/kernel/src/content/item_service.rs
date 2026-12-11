@@ -2459,7 +2459,10 @@ impl ItemService {
                     .await?;
                 (Some(refs), Some(locked))
             }
-            None if input.title.as_deref().is_some_and(|t| t != stored_title) => {
+            // A save that gives a title writes it, even one equal to the
+            // title it read: judged again under the row lock, it cannot put
+            // back a title a concurrent save changed and break a rule.
+            None if input.title.is_some() => {
                 let mut conn = self.inner.pool.acquire().await?;
                 let (definitions, type_rules) =
                     file_refs::load_type_checks(&mut conn, &existing.item_type).await?;

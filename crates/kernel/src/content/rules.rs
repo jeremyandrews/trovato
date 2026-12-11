@@ -103,7 +103,16 @@ impl TitleConstraints {
                     .as_bool()
                     .map(|b| title.required = b)
                     .ok_or_else(|| "must be true or false".to_string()),
-                "min_length" => length(value).map(|n| title.min_length = Some(n)),
+                "min_length" => length(value).and_then(|n| {
+                    if n > TITLE_COLUMN_LENGTH {
+                        Err(format!(
+                            "is above {TITLE_COLUMN_LENGTH}, the most a title holds"
+                        ))
+                    } else {
+                        title.min_length = Some(n);
+                        Ok(())
+                    }
+                }),
                 "max_length" => length(value).and_then(|n| {
                     if n > TITLE_COLUMN_LENGTH {
                         Err(format!(
@@ -203,6 +212,14 @@ impl TypeRules {
                 .iter()
                 .any(|r| matches!(r, Rule::AtLeastOne(names) if names.iter().any(|n| n == TITLE)))
     }
+
+    /// Whether the kernel's judgement decides an empty title: a title
+    /// constraint requires it, or an `at_least_one` rule names it. The forms
+    /// and the JSON API then leave an empty title to it, so it is refused
+    /// with the same field, code and message on every path.
+    pub fn judges_empty_title(&self) -> bool {
+        self.title.required || self.title_optional()
+    }
 }
 
 /// Read a list of rules from `raw` (labelled `at` in a problem): the rules
@@ -228,16 +245,13 @@ fn read_rules(raw: Option<&Value>, at: &str) -> (Vec<Rule>, Vec<String>) {
 /// The rules `field` anchors in its `settings.rules`, and the problems of
 /// those that do not parse.
 fn anchored(field: &FieldDefinition) -> (Vec<Rule>, Vec<String>) {
+    if field.settings.get("rules").is_none() {
+        return (Vec::new(), Vec::new());
+    }
     read_rules(
         field.settings.get("rules"),
         &format!("field '{}' rules", field.field_name),
     )
-}
-
-/// The rules the fields of a type anchor, in field order: what the type
-/// registry lifts into the type's rules.
-pub fn lift(fields: &[FieldDefinition]) -> Vec<Rule> {
-    fields.iter().flat_map(|f| anchored(f).0).collect()
 }
 
 /// The field names `rule` names, in order.
@@ -348,7 +362,7 @@ fn rule_problems(rule: &Rule, fields: &[FieldDefinition], known: &HashSet<&str>)
         Rule::RequiredWhen(r) => {
             if fields
                 .iter()
-                .any(|f| f.field_name == r.field && f.settings.get("visible_when").is_some())
+                .any(|f| f.field_name == r.field && f.visible_when_condition().is_some())
             {
                 problems.push(format!(
                     "required_when: '{}' has a visible_when that can hide it",
@@ -410,9 +424,15 @@ fn condition_text(value: Option<&Value>) -> String {
 /// a value of that kind (its shape is another check's to refuse).
 fn order(kind: Comparable, left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
     match kind {
-        Comparable::Number => {
-            constraints::number_of(left)?.partial_cmp(&constraints::number_of(right)?)
-        }
+        // Two whole numbers compare exactly, at any magnitude; a number
+        // with a fraction compares as a float.
+        Comparable::Number => match (
+            constraints::integer_of(left),
+            constraints::integer_of(right),
+        ) {
+            (Some(a), Some(b)) => Some(a.cmp(&b)),
+            _ => constraints::number_of(left)?.partial_cmp(&constraints::number_of(right)?),
+        },
         Comparable::Date => Some(constraints::date_of(left)?.cmp(&constraints::date_of(right)?)),
         Comparable::Text => {
             let text = |v: &Value| match v.get("value").unwrap_or(v) {
@@ -716,6 +736,10 @@ mod tests {
                 json!({ "title_constraints": { "unique": true } }),
                 "is not a constraint",
             ),
+            (
+                json!({ "title_constraints": { "required": true, "min_length": 256 } }),
+                "title 'min_length' is above 255",
+            ),
         ];
         for (settings, expected) in cases {
             let found = problems(settings.clone());
@@ -724,6 +748,17 @@ mod tests {
                 "{settings}: {found:?}"
             );
         }
+        // A `visible_when` of null hides nothing, so its field may be required.
+        let mut shown = defs();
+        shown[5].settings = json!({ "visible_when": null });
+        assert!(
+            type_problems(
+                &shown,
+                &json!({ "rules": [{ "required_when": { "field": "url",
+                    "when": { "field": "online", "equals": "1" } } }] })
+            )
+            .is_empty()
+        );
         let mut anchored = defs();
         anchored[3].settings = json!({ "rules": [{ "at_least_one": ["body", "nothing"] }] });
         assert!(
@@ -755,7 +790,6 @@ mod tests {
         assert_eq!(rules.rules[0], own);
         assert_eq!(rules.title_label, "Name");
         assert!(rules.title_optional());
-        assert_eq!(lift(&fields).len(), 2);
     }
 
     #[test]
@@ -822,6 +856,29 @@ mod tests {
             judge("a", json!({ "code": "Z" })),
             vec!["code"],
             "code points"
+        );
+        // Whole numbers beyond a float's 2^53 compare exactly.
+        let big = json!({ "low": 9_007_199_254_740_992_i64, "high": 9_007_199_254_740_993_i64 });
+        assert!(judge("a", big.clone()).is_empty());
+        let exact = TypeRules::from_settings(
+            "t",
+            &json!({ "rules": [{ "compare": { "left": "high", "op": "eq", "right": "low" } }] }),
+            &fields,
+            None,
+        );
+        assert_eq!(
+            check(
+                &exact,
+                &fields,
+                Values {
+                    title: "a",
+                    fields: &big
+                },
+                None
+            )
+            .len(),
+            1,
+            "two different whole numbers are not equal"
         );
     }
 

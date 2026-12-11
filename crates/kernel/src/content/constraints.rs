@@ -473,7 +473,7 @@ fn text_of<'v>(field_type: &FieldType, value: &'v Value) -> Option<Cow<'v, str>>
 
 /// The whole number one value (or one allowed value) of an `Integer` field
 /// holds: a number without a fraction, or one written as text.
-fn integer_of(value: &Value) -> Option<i64> {
+pub(crate) fn integer_of(value: &Value) -> Option<i64> {
     let inner = value.get("value").unwrap_or(value);
     match inner {
         Value::Number(n) => n.as_i64(),

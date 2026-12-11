@@ -75,7 +75,7 @@ pub(crate) async fn build(
         .with_field_modes(modes)
         .with_layout_access(user)
         .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none())
-        .with_title_optional(title_optional(state, type_name).await);
+        .with_title_optional(type_rules(state, type_name).await.title_optional());
     // A failure to read the limits leaves the size off the widget; the server
     // still enforces the limit on the upload.
     // Only a form with a file field has anywhere to show it.
@@ -492,19 +492,17 @@ pub(crate) async fn stage_element(
     vec![("_stage".to_string(), select)]
 }
 
-/// Whether the item form of `type_name` lets the title be empty: an
-/// `at_least_one` rule of the type names it, so the rule, judged on every
-/// write, decides ([`crate::content::rules::TypeRules::title_optional`]).
-pub(crate) async fn title_optional(state: &AppState, type_name: &str) -> bool {
-    match state.content_types().get_or_load(type_name).await {
-        Ok(None) => false,
-        Ok(Some(_)) => state
-            .content_types()
-            .cached_rules(type_name)
-            .title_optional(),
+/// The rules across fields and title constraints of `type_name`
+/// ([`crate::content::rules::TypeRules`]); none when the type cannot be read.
+pub(crate) async fn type_rules(
+    state: &AppState,
+    type_name: &str,
+) -> std::sync::Arc<crate::content::rules::TypeRules> {
+    match state.content_types().rules_of(type_name).await {
+        Ok(rules) => rules,
         Err(e) => {
             tracing::warn!(error = %e, type_name, "reading the type's rules failed");
-            false
+            Default::default()
         }
     }
 }
@@ -522,7 +520,11 @@ pub(crate) async fn process(
 ) -> Result<(FormState, Map<String, Value>), ProcessError> {
     let build_id = posted.get("_form_build_id").unwrap_or("").to_string();
     let formats = permitted_text_formats(user);
-    let title_optional = title_optional(state, &content_type.machine_name).await;
+    // An empty title the type's rules or title constraints judge is left to
+    // that judgement, which every write path runs.
+    let title_judged = type_rules(state, &content_type.machine_name)
+        .await
+        .judges_empty_title();
     // A save builds on what the form showed: on a moderated type, the latest
     // revision.
     let working = match item {
@@ -561,7 +563,7 @@ pub(crate) async fn process(
                 {
                     errors.push(ValidationError::form("Preview this item before saving it."));
                 }
-                if !title_optional && posted.get("title").is_none_or(|t| t.trim().is_empty()) {
+                if !title_judged && posted.get("title").is_none_or(|t| t.trim().is_empty()) {
                     errors.push(ValidationError::field("title", "Title is required."));
                 }
                 let built = build_item_fields_with_kinds(

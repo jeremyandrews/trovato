@@ -128,16 +128,16 @@ It runs, in order:
 2. **Constraints.** `content::constraints::check`
    (`crates/kernel/src/content/constraints.rs`), the only place a field's
    declared constraints are judged (below).
-3. **Rules across fields.** `content::rules::check`
-   (`crates/kernel/src/content/rules.rs`): the type's rules and the title's
-   constraints (below), on the title and fields the write stores.
-4. **Shape, counts and references.** `check_field_values`
+3. **Shape, counts and references.** `check_field_values`
    (`crates/kernel/src/content/field_values.rs`) checks each value's shape
    (`check_value_shape`: a valid address for `Link`, an allowed key for
    `List`, digits and separators for `Telephone`), the number of values
    against the field's `cardinality`, and that every value of a
    `CategoryReference` names a tag of that field's category. One query
    answers the tag lookup for the whole set.
+4. **Rules across fields.** `content::rules::check`
+   (`crates/kernel/src/content/rules.rs`): the type's rules and the title's
+   constraints (below), on the title and fields the write stores.
 
 File references are checked and recorded in the same transaction as the save,
 and page builder content is validated against its component registry. The
@@ -187,14 +187,16 @@ have, a `compare` across kinds or on a field of no comparable kind, a
 `required_when` on a field with a `visible_when` (a form would demand a field
 it can hide) and an unusable title constraint (`rules::type_problems`): the
 registry's create, replace, update and field edit, a plugin's declaration
-(refused at boot, logged with the plugin) and config import. A type whose
-`at_least_one` rule names the title lets the item form and the JSON API leave
-the title empty; the rule decides.
+(refused at boot, logged with the plugin) and config import. Deleting a field
+a rule names is refused until the rule is changed. A type whose
+`at_least_one` rule names the title, or whose title constraints are set, lets
+the item form, the JSON API and `trovato import` leave the title empty; the
+rules decide.
 
 **What is judged.** Every write path reaches `check_item`: `ItemService`
 create and update (the admin and item forms, the item JSON API, MCP, plugin
 `save-item`), `trovato import` (`ItemService::check_imported_fields`) and
-config import of items (the pure part, `check_values`, with the categories of
+config import of items (the pure part, `check_write`, with the categories of
 the set it imports). On a create every field is judged. On an update a field
 the write leaves as it was is not judged again, so an item saved before a
 field became required or got a shorter `max_length` stays editable while the

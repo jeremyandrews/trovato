@@ -935,7 +935,8 @@ A type whose rule names a field it does not have, compares fields of
 different kinds, or requires a field that has a `visible_when` is refused when
 it is registered, with the plugin named in the log. On an update a rule is
 judged only when the save changes a field it names. A type whose
-`at_least_one` rule names the title lets the form leave the title empty.
+`at_least_one` rule names the title lets the form leave the title empty. A
+field a rule names cannot be deleted from the type until the rule is changed.
 
 ```rust
 use trovato_sdk::types::{CompareOp, CompareRule, Rule};

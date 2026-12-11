@@ -63,10 +63,20 @@ async fn revision_exists(run: &mut Run<'_>, id: Uuid) -> Result<bool> {
     Ok(found.is_some())
 }
 
-/// Check a title as the item forms do.
-fn check_title(title: &str) -> Result<()> {
+/// Check a title as the item forms do. A blank title is left to the type's
+/// rules when they judge one (an `at_least_one` naming the title, or title
+/// constraints), so an import refuses and allows what `ItemService` does.
+async fn check_title(run: &Run<'_>, item_type: &str, title: &str) -> Result<()> {
     if title.trim().is_empty() {
-        anyhow::bail!("title is required");
+        let judged = run
+            .state
+            .content_types()
+            .rules_of(item_type)
+            .await
+            .is_ok_and(|rules| rules.judges_empty_title());
+        if !judged {
+            anyhow::bail!("title is required");
+        }
     }
     if title.len() > crate::content::MAX_TITLE_LENGTH {
         anyhow::bail!(
@@ -122,7 +132,7 @@ async fn check_fields(
 /// find it as the record says and leave it.
 pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
-    check_title(&r.title)?;
+    check_title(run, &r.item_type, &r.title).await?;
     require_order(r.created, r.changed)?;
     let status = r.status.unwrap_or(1);
     require_flag(status, "status")?;
@@ -474,7 +484,6 @@ struct StoredRevision {
 /// and never rewritten.
 pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
-    check_title(&r.title)?;
     let status = r.status.unwrap_or(1);
     require_flag(status, "status")?;
     let mut fields = r
@@ -520,6 +529,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
             r.item_id
         );
     };
+    check_title(run, &item.item_type, &r.title).await?;
     let current: Option<i64> =
         sqlx::query_scalar("SELECT created FROM item_revision WHERE id = $1")
             .bind(item.current_revision_id)

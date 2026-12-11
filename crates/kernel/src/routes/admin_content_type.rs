@@ -20,7 +20,7 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{
-    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template,
+    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template, render_error,
     render_not_found, render_server_error, require_permission,
 };
 
@@ -2024,6 +2024,12 @@ async fn delete_field_submit(
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()
         }
         Err(e) => {
+            // A rule across fields still names the field: say so.
+            if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
+                e.downcast_ref::<CreateContentTypeError>()
+            {
+                return render_error(&refused.to_string());
+            }
             tracing::error!(error = %e, "failed to delete field");
             render_server_error("Failed to delete field.")
         }

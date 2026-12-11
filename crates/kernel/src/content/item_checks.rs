@@ -7,7 +7,7 @@
 //! Every write path calls it: `ItemService` create and update (the admin and
 //! item forms, the JSON API, MCP, plugin `save-item`), `trovato import`
 //! (through `ItemService::check_imported_fields`) and config import of items
-//! (the pure [`check_values`], with the category map of the set it imports).
+//! (the pure [`check_write`], with the category map of the set it imports).
 //!
 //! The type's rules across fields and the title's constraints
 //! ([`crate::content::rules::check`]) are judged with them, on the title and
@@ -40,14 +40,46 @@ use crate::content::field_values::{self, FieldValueError, InvalidFieldValues};
 use crate::content::rules::{self, TypeRules, Values};
 use crate::tap::{RequestServices, TapDispatcher};
 
-/// Judge `fields` against `definitions`: every refusal, or none.
+/// Judge one write against its type: every refusal, or none. The pure part
+/// of the check, and the one every caller runs (the first judgement, the
+/// locked recheck, config import of items).
 ///
-/// The pure part of the check: constraints first, then the shape,
-/// cardinality, category and plugin kind structure checks. `previous` is the
-/// stored field map on an update (a field the write leaves as it was is not
-/// judged again); `tag_categories` maps each tag uuid the write names to its
-/// category, as for [`field_values::check_field_values`].
-pub fn check_values(
+/// Given `fields` are judged against `definitions`: constraints first, then
+/// the shape, cardinality, category and plugin kind structure checks. Then
+/// the type's rules across fields and its title constraints are judged on
+/// what the write stores: `fields` (or, when the write gives none, the stored
+/// `previous`) with `titles.input`. `previous` and `titles.stored` are the
+/// item as stored on an update (a value the write leaves as it was is not
+/// judged again, nor a rule whose fields it leaves alone); `tag_categories`
+/// maps each tag uuid the write names to its category, as for
+/// [`field_values::check_field_values`].
+pub fn check_write(
+    definitions: &[FieldDefinition],
+    type_rules: &TypeRules,
+    fields: Option<&Value>,
+    previous: Option<&Value>,
+    titles: Titles<'_>,
+    tag_categories: &HashMap<Uuid, String>,
+    kinds: &FieldKinds,
+) -> Vec<FieldValueError> {
+    let mut errors = match fields {
+        Some(fields) => check_values(fields, definitions, previous, tag_categories, kinds),
+        None => Vec::new(),
+    };
+    let empty = Value::Object(Default::default());
+    errors.extend(check_rules(
+        type_rules,
+        definitions,
+        fields.or(previous).unwrap_or(&empty),
+        previous,
+        titles,
+    ));
+    errors
+}
+
+/// The field checks of [`check_write`]: constraints, then shape,
+/// cardinality, categories and plugin kind structure.
+fn check_values(
     fields: &Value,
     definitions: &[FieldDefinition],
     previous: Option<&Value>,
@@ -77,11 +109,10 @@ pub struct Titles<'a> {
     pub stored: Option<&'a str>,
 }
 
-/// Judge one write against its type's rules and title constraints
-/// ([`rules::check`]): `fields` and `titles.input` are what the write stores,
-/// `previous` and `titles.stored` the item as stored (both `None` on a
-/// create).
-pub fn check_rules(
+/// The rule checks of [`check_write`] ([`rules::check`]): `fields` and
+/// `titles.input` are what the write stores, `previous` and `titles.stored`
+/// the item as stored (both `None` on a create).
+fn check_rules(
     type_rules: &TypeRules,
     definitions: &[FieldDefinition],
     fields: &Value,
@@ -103,7 +134,7 @@ pub fn check_rules(
     )
 }
 
-/// [`check_values`] for one write, with the tags it names looked up on
+/// [`check_write`] for one write, with the tags it names looked up on
 /// `conn`: the categories it read, or `Err` carrying [`InvalidFieldValues`].
 async fn check_values_in(
     conn: &mut PgConnection,
@@ -116,14 +147,15 @@ async fn check_values_in(
 ) -> Result<HashMap<Uuid, String>> {
     let ids = field_values::category_tag_ids(fields, definitions, previous);
     let categories = field_values::tag_categories(conn, &ids).await?;
-    let mut errors = check_values(fields, definitions, previous, &categories, kinds);
-    errors.extend(check_rules(
-        type_rules,
+    let errors = check_write(
         definitions,
-        fields,
+        type_rules,
+        Some(fields),
         previous,
         titles,
-    ));
+        &categories,
+        kinds,
+    );
     if errors.is_empty() {
         Ok(categories)
     } else {
@@ -133,7 +165,7 @@ async fn check_values_in(
 
 /// The whole judgement of one write's `fields`, already in their canonical
 /// shape: the plugin kinds' `tap_field_validate` (which may normalise the
-/// values it accepts), then [`check_values`] with the tags looked up.
+/// values it accepts), then [`check_write`] with the tags looked up.
 ///
 /// `conn` is the connection the caller read the definitions on: kept for the
 /// tag lookup when no plugin declares a kind, let go across the plugin calls
@@ -209,7 +241,15 @@ pub(crate) fn check_title_change(
     if type_rules.is_empty() {
         return Ok(None);
     }
-    let errors = check_rules(&type_rules, &definitions, fields, Some(fields), titles);
+    let errors = check_write(
+        &definitions,
+        &type_rules,
+        None,
+        Some(fields),
+        titles,
+        &HashMap::new(),
+        &FieldKinds::default(),
+    );
     if !errors.is_empty() {
         return Err(InvalidFieldValues(errors).into());
     }
@@ -266,40 +306,30 @@ impl LockedCheck {
         if test_hooks::locked_recheck_disabled() {
             return Ok(());
         }
-        let mut errors = Vec::new();
+        let mut categories = std::borrow::Cow::Borrowed(&self.categories);
         if let Some(fields) = fields {
             let missing: Vec<Uuid> =
                 field_values::category_tag_ids(fields, &self.definitions, Some(locked_fields))
                     .into_iter()
                     .filter(|id| !self.categories.contains_key(id))
                     .collect();
-            let fetched;
-            let categories = if missing.is_empty() {
-                &self.categories
-            } else {
-                let mut all = self.categories.clone();
-                all.extend(field_values::tag_categories(conn, &missing).await?);
-                fetched = all;
-                &fetched
-            };
-            errors = check_values(
-                fields,
-                &self.definitions,
-                Some(locked_fields),
-                categories,
-                &self.kinds,
-            );
+            if !missing.is_empty() {
+                let found = field_values::tag_categories(conn, &missing).await?;
+                categories.to_mut().extend(found);
+            }
         }
-        errors.extend(check_rules(
-            &self.type_rules,
+        let errors = check_write(
             &self.definitions,
-            fields.unwrap_or(locked_fields),
+            &self.type_rules,
+            fields,
             Some(locked_fields),
             Titles {
                 input: title.unwrap_or(locked_title),
                 stored: Some(locked_title),
             },
-        ));
+            &categories,
+            &self.kinds,
+        );
         if errors.is_empty() {
             Ok(())
         } else {

@@ -521,15 +521,16 @@ async fn plugin_round_trip(app: &TestApp, item_type: &str, title: &str) -> Value
     ));
     services.set_item_service(&items);
     // The fixture logs every write tap to `tiw_log` when another target has
-    // made it; the presave of the refused create is this test's row.
-    let pool = app.db.clone();
-    let logged = title.to_string();
-    common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM tiw_log WHERE item_id = '' AND title = $1")
-            .bind(&logged)
-            .execute(&pool)
-            .await;
-    });
+    // made it; the presave of the refused create is this test's row, the one
+    // logged with this title while the dispatch below ran.
+    let newest = || async {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(id) FROM tiw_log")
+            .fetch_one(&app.db)
+            .await
+            .ok()
+            .flatten()
+    };
+    let before = newest().await.unwrap_or(0);
     let result = dispatcher
         .dispatch_to_plugin(
             "tap_queue_worker",
@@ -539,6 +540,21 @@ async fn plugin_round_trip(app: &TestApp, item_type: &str, title: &str) -> Value
         )
         .await
         .expect("the fixture's round trip ran");
+    if let Some(after) = newest().await {
+        let pool = app.db.clone();
+        let logged = title.to_string();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query(
+                "DELETE FROM tiw_log WHERE id > $1 AND id <= $2 AND tap = 'presave' \
+                 AND item_id = '' AND title = $3",
+            )
+            .bind(before)
+            .bind(after)
+            .bind(&logged)
+            .execute(&pool)
+            .await;
+        });
+    }
     serde_json::from_str(&result.output).unwrap()
 }
 
@@ -664,6 +680,39 @@ fn at_least_one_of_title_or_body_is_refused_on_every_path() {
     });
 }
 
+/// `trovato import` judges a blank title by the type's rules, as the service
+/// does: a body-only item of a title-or-body type is imported, one with
+/// neither is refused with `at_least_one`'s message.
+#[test]
+fn import_judges_a_blank_title_by_the_types_rules() {
+    run_test(async {
+        let app = shared_app().await;
+        let note = rules_type(app, "fr_imp", note_fields(), title_or_body()).await;
+        let (admin_id, _, _) = admin_session(app, "fr-import").await;
+        let line = |fields: Value| {
+            json!({
+                "type": "item", "id": Uuid::now_v7(), "item_type": note, "title": "",
+                "author_id": admin_id, "created": 1_700_000_000, "changed": 1_700_000_000,
+                "fields": fields
+            })
+        };
+
+        let said = line(json!({ "body": { "value": "Said", "format": "plain_text" } }));
+        trovato_kernel::import::import(&app.state, format!("{said}\n").as_bytes(), false)
+            .await
+            .unwrap_or_else(|e| panic!("a body-only item must import: {e:#}"));
+        assert_eq!(count_of_type(app, &note).await, 1, "the body-only item");
+
+        let neither = line(json!({}));
+        let result =
+            trovato_kernel::import::import(&app.state, format!("{neither}\n").as_bytes(), false)
+                .await;
+        assert_eq!(count_of_type(app, &note).await, 1, "import stored neither");
+        let err = result.expect_err("import must refuse neither");
+        assert!(format!("{err:#}").contains(NEITHER), "{err:#}");
+    });
+}
+
 // =============================================================================
 // required_when
 // =============================================================================
@@ -776,6 +825,37 @@ fn a_title_longer_than_its_max_length_is_refused() {
     });
 }
 
+/// `title_constraints.required` refuses a blank title with one `required`
+/// refusal on the title, from the service and from the JSON API alike.
+#[test]
+fn a_required_title_is_refused_once_with_the_same_refusal() {
+    run_test(async {
+        let app = shared_app().await;
+        let titled = rules_type(
+            app,
+            "fr_req",
+            note_fields(),
+            json!({ "title_constraints": { "required": true } }),
+        )
+        .await;
+        let (_, admin_name, cookies) = admin_session(app, "fr-req").await;
+        let required = vec![refusal("title", "required", "Title is required.")];
+
+        assert_eq!(create_refused(app, &titled, " ", json!({})).await, required);
+        let (status, body) = json_write(
+            app,
+            &cookies,
+            &admin_name,
+            &format!("/item/add/{titled}"),
+            json!({ "title": "", "status": 1, "fields": {} }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(details(&body), required);
+        assert_eq!(count_of_type(app, &titled).await, 0, "the API stored it");
+    });
+}
+
 // =============================================================================
 // Type saves
 // =============================================================================
@@ -851,6 +931,59 @@ fn a_type_save_refuses_rules_it_cannot_hold() {
             assert!(kept.get("rules").is_none(), "{case}: {kept}");
             assert!(kept.get("title_constraints").is_none(), "{case}: {kept}");
         }
+    });
+}
+
+/// Deleting a field a rule names is refused and the field stays; deleting a
+/// field no rule names still works.
+#[test]
+fn deleting_a_field_a_rule_names_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        let fields = json!([
+            { "field_name": "body", "field_type": "TextLong", "label": "Body" },
+            { "field_name": "extra", "field_type": "TextLong", "label": "Extra" }
+        ]);
+        let note = rules_type(app, "fr_del", fields, title_or_body()).await;
+        let names = |app: &'static TestApp, note: String| async move {
+            let settings: Value =
+                sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+                    .bind(&note)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            settings["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["field_name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let refused = app.state.content_types().delete_field(&note, "body").await;
+        let err = refused.expect_err("deleting body must be refused");
+        assert!(
+            format!("{err:#}").contains("'body' is not a field of this type"),
+            "{err:#}"
+        );
+        assert_eq!(names(app, note.clone()).await, ["body", "extra"]);
+        assert!(
+            app.state
+                .content_types()
+                .get(&note)
+                .unwrap()
+                .fields
+                .iter()
+                .any(|f| f.field_name == "body"),
+            "the cache dropped body"
+        );
+
+        app.state
+            .content_types()
+            .delete_field(&note, "extra")
+            .await
+            .expect("a field no rule names deletes");
+        assert_eq!(names(app, note.clone()).await, ["body"]);
     });
 }
 
@@ -987,6 +1120,70 @@ fn two_concurrent_updates_cannot_together_break_at_least_one() {
                 "round {round}: the item holds neither a title nor a body"
             );
         }
+    });
+}
+
+/// An update that sends back the title it read and leaves the fields alone
+/// still writes that title, so it is judged under the row lock too: when a
+/// concurrent save has meanwhile given the item a title and cleared its body,
+/// putting the empty title back would leave neither, and is refused. Run in
+/// both lock orders over the rounds; the item never holds neither.
+#[test]
+fn an_unchanged_title_written_back_is_judged_under_the_row_lock() {
+    use trovato_kernel::content::item_checks::test_hooks;
+
+    run_test(async {
+        let app = shared_app().await;
+        let note = rules_type(app, "fr_back", note_fields(), title_or_body()).await;
+
+        let mut refused_rounds = 0;
+        for round in 0..8 {
+            let id = create_ok(
+                app,
+                &note,
+                "",
+                json!({ "body": { "value": "Said", "format": "plain_text" } }),
+            )
+            .await;
+            let items = Arc::clone(app.state.items());
+            items.load(id).await.unwrap().expect("the item loads");
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let write_back = {
+                let (items, barrier) = (Arc::clone(&items), Arc::clone(&barrier));
+                tokio::spawn(async move {
+                    let user = admin();
+                    let save = items.update(id, edit(Some(""), None), &user);
+                    test_hooks::hold_after_first_check(barrier, save).await
+                })
+            };
+            let retitle = {
+                let (items, barrier) = (Arc::clone(&items), Arc::clone(&barrier));
+                tokio::spawn(async move {
+                    let user = admin();
+                    let save = items.update(id, edit(Some("Titled"), Some(json!({}))), &user);
+                    test_hooks::hold_after_first_check(barrier, save).await
+                })
+            };
+            let results = [write_back.await.unwrap(), retitle.await.unwrap()];
+            items.invalidate(id);
+
+            let (title, fields) = stored(app, id).await;
+            let body = fields["body"]["value"].as_str().unwrap_or_default();
+            assert!(
+                !title.trim().is_empty() || !body.trim().is_empty(),
+                "round {round}: the item holds neither a title nor a body"
+            );
+            if let Some(err) = results[0].as_ref().err() {
+                assert_eq!(
+                    refusals(err),
+                    vec![refusal("title", "at_least_one", NEITHER)]
+                );
+                refused_rounds += 1;
+            }
+            assert!(results[1].is_ok(), "round {round}: the retitle saves");
+        }
+        eprintln!("the written back title was refused in {refused_rounds} of 8 rounds");
     });
 }
 

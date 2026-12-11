@@ -1301,7 +1301,7 @@ fn validate_item_type_fields(
 /// ([`crate::content::field_value::canonicalize_field_values`]: a
 /// Telephone's `e164`, a Link without its empty members), as every other
 /// write path does, then run them through the judgement every item write
-/// gets ([`crate::content::item_checks::check_values`]): constraints, shape,
+/// gets ([`crate::content::item_checks::check_write`]): constraints, shape,
 /// cardinality, and that a `CategoryReference` field holds tags of its
 /// category. Before the first write, so a refused value imports nothing, and
 /// what is written is what passed. An item the database already holds is
@@ -1491,23 +1491,18 @@ async fn validate_item_field_values(
         // The one judgement every item write runs: constraints, then shape,
         // cardinality and categories, then the type's rules and title
         // constraints.
-        let mut errors = crate::content::item_checks::check_values(
-            &item.fields,
+        let errors = crate::content::item_checks::check_write(
             defs,
-            stored.map(|(_, fields)| fields),
-            &categories,
-            kinds,
-        );
-        errors.extend(crate::content::item_checks::check_rules(
             type_rules,
-            defs,
-            &item.fields,
+            Some(&item.fields),
             stored.map(|(_, fields)| fields),
             crate::content::item_checks::Titles {
                 input: &item.title,
                 stored: stored.map(|(title, _)| title.as_str()),
             },
-        ));
+            &categories,
+            kinds,
+        );
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),

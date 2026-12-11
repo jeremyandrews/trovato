@@ -889,18 +889,21 @@ impl ContentTypeRegistry {
         };
         patch.remove("fields");
 
+        // Held from the check to the cache update; see `writes`.
+        let _write = self.inner.writes.lock().await;
+
         // New rules or title constraints are checked against the type's
-        // fields as they stand.
+        // fields as the database holds them, under `writes`, so a field
+        // deleted meanwhile cannot leave a rule naming it.
         if patch.contains_key("rules") || patch.contains_key("title_constraints") {
-            let current = self
-                .get_or_load(machine_name)
+            let (_, row) = ItemType::find_visible(&self.inner.pool, machine_name)
                 .await?
                 .with_context(|| format!("content type '{machine_name}' not found"))?;
             let given = serde_json::json!({
                 "rules": patch.get("rules"),
                 "title_constraints": patch.get("title_constraints"),
             });
-            refuse_invalid_rules(&current.fields, &given)?;
+            refuse_invalid_rules(&self.definition_from_row(&row).fields, &given)?;
         }
 
         let title_label = patch
@@ -926,8 +929,6 @@ impl ContentTypeRegistry {
             filter = target.filter(5),
             returning = target.returning,
         );
-        // Held from the write to the cache update; see `writes`.
-        let _write = self.inner.writes.lock().await;
         let mut query = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(machine_name)
             .bind(label)
@@ -1246,19 +1247,36 @@ impl ContentTypeRegistry {
     }
 
     /// Remove a field from a content type.
+    ///
+    /// Refused with [`CreateContentTypeError::InvalidRules`] when the type's
+    /// rules across fields would then name a field it no longer has: the
+    /// rule is changed or removed first.
     pub async fn delete_field(&self, type_name: &str, field_name: &str) -> Result<()> {
-        let mut def = self
-            .get_or_load(type_name)
+        // Held from the read to the cache update; see `writes`.
+        let _write = self.inner.writes.lock().await;
+        let (_, row) = ItemType::find_visible(&self.inner.pool, type_name)
             .await?
             .context("content type not found")?;
+        let mut def = self.definition_from_row(&row);
 
         let before = def.fields.len();
+        let problems_before = rules::type_problems(&def.fields, &row.settings);
         def.fields.retain(|f| f.field_name != field_name);
         if def.fields.len() == before {
             anyhow::bail!("field '{field_name}' not found on type '{type_name}'");
         }
+        let introduced: Vec<String> = rules::type_problems(&def.fields, &row.settings)
+            .into_iter()
+            .filter(|p| !problems_before.contains(p))
+            .collect();
+        if !introduced.is_empty() {
+            return Err(CreateContentTypeError::InvalidRules {
+                problem: format!("rules: {}.", introduced.join("; ")),
+            }
+            .into());
+        }
 
-        self.persist_fields(type_name, &def).await?;
+        self.persist_fields_locked(type_name, &def).await?;
         info!(type_name = %type_name, field = %field_name, "field deleted");
         Ok(())
     }
