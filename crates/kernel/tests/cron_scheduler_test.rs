@@ -133,7 +133,12 @@ async fn wait_for_runs_past(cron: &CronService, count: u64, limit: Duration) -> 
 }
 
 async fn post_cron(app: &common::TestApp) -> (StatusCode, serde_json::Value) {
-    let key = app.state.runtime().cron_key.clone();
+    let key = app
+        .state
+        .runtime()
+        .cron_key
+        .clone()
+        .expect("the test app has a cron key");
     let response = app
         .request(
             Request::builder()

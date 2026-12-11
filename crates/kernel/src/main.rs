@@ -1322,6 +1322,22 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             source = ?scheduler_config.source,
             "Built-in cron scheduler starting"
         );
+        // HTTP cron needs a `CRON_KEY` (B376). Without one `POST /cron/{key}`
+        // refuses every key, so say so once: loudly when the built-in scheduler is
+        // also off, because then cron never runs at all.
+        if state.runtime().cron_key.is_none() {
+            if scheduler_config.enabled() {
+                info!(
+                    "CRON_KEY has no usable value: HTTP cron is disabled; the built-in scheduler runs cron"
+                );
+            } else {
+                tracing::warn!(
+                    "CRON_KEY is unset, empty or the retired example value: HTTP cron is disabled, \
+                     and the built-in cron scheduler is off too, so cron only runs from the admin \
+                     reports page. Set CRON_KEY or CRON_INTERVAL_SECS"
+                );
+            }
+        }
         tokio::spawn(async move { cron.run_scheduler(token).await })
     };
 
