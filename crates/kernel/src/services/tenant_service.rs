@@ -39,6 +39,32 @@ pub async fn create_blog(
     network_host: Option<&str>,
     custom_domain: Option<&str>,
 ) -> Result<CreatedBlog> {
+    create_blog_with_id(
+        pool,
+        None,
+        name,
+        machine_name,
+        owner_user_id,
+        base_domain,
+        network_host,
+        custom_domain,
+    )
+    .await
+}
+
+/// [`create_blog`], with the tenant id `id` when one is given, a random one
+/// otherwise: `trovato generate --demo` writes the same ids on every run.
+#[allow(clippy::too_many_arguments)] // create_blog's arguments plus the id
+pub async fn create_blog_with_id(
+    pool: &PgPool,
+    id: Option<Uuid>,
+    name: &str,
+    machine_name: &str,
+    owner_user_id: Uuid,
+    base_domain: Option<&str>,
+    network_host: Option<&str>,
+    custom_domain: Option<&str>,
+) -> Result<CreatedBlog> {
     if !is_valid_machine_name(machine_name) {
         bail!(
             "machine_name must be lowercase letters, digits, `-` or `_` \
@@ -87,12 +113,13 @@ pub async fn create_blog(
     let tenant = sqlx::query_as::<_, Tenant>(
         r#"
         INSERT INTO tenant (id, name, machine_name, status, created)
-        VALUES (gen_random_uuid(), $1, $2, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT)
+        VALUES (COALESCE($3, gen_random_uuid()), $1, $2, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT)
         RETURNING id, name, machine_name, status, created, data
         "#,
     )
     .bind(name)
     .bind(machine_name)
+    .bind(id)
     .fetch_one(&mut *tx)
     .await
     .context("failed to create tenant (machine_name already taken?)")?;

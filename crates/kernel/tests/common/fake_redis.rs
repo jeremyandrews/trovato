@@ -23,6 +23,12 @@ pub enum Mode {
     SilentOnCommand,
     /// Answer the setup, then reset the connection mid-command.
     ResetOnCommand,
+    /// The first connection is [`Mode::SilentOnCommand`]; every later one
+    /// answers every command with a nil. A peer that came back after a black
+    /// hole.
+    SilentThenHealthy,
+    /// Answer every command with a nil.
+    Healthy,
 }
 
 /// Start the fake Redis and return its URL.
@@ -33,8 +39,18 @@ pub async fn fake_redis(mode: Mode) -> String {
         // Every accepted socket is kept until the runtime shuts down, so a
         // silent peer stays silent rather than closing.
         let mut held = Vec::new();
+        let mut accepted = 0u32;
         while let Ok((socket, _)) = listener.accept().await {
+            accepted += 1;
             match mode {
+                Mode::SilentThenHealthy => {
+                    let first = if accepted == 1 {
+                        Mode::SilentOnCommand
+                    } else {
+                        Mode::Healthy
+                    };
+                    tokio::spawn(serve(socket, first));
+                }
                 Mode::Silent => held.push(socket),
                 _ => {
                     tokio::spawn(serve(socket, mode));
@@ -60,6 +76,11 @@ async fn serve(mut socket: TcpStream, mode: Mode) {
                 continue;
             }
             match mode {
+                Mode::Healthy => {
+                    if socket.write_all(b"$-1\r\n").await.is_err() {
+                        return;
+                    }
+                }
                 Mode::ResetOnCommand => {
                     // Linger zero turns the close into a reset.
                     let _ = socket.set_zero_linger();

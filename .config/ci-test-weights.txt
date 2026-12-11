@@ -176,6 +176,7 @@ trovato-kernel::front_end_forms_unchanged_test 9.3
 trovato-kernel::front_end_language_test 7.1
 trovato-kernel::front_page_test 9.6
 trovato-kernel::full_html_trusted_render_test 4.2
+trovato-kernel::generate_demo_test 12.0
 trovato-kernel::gather_access_test 8.7
 trovato-kernel::gather_builder_shapes_test 4.5
 trovato-kernel::gather_builder_value_roundtrip_test 4.9
@@ -268,7 +269,7 @@ trovato-kernel::pagefind_fragment_test 4.2
 trovato-kernel::password_policy_test 8.8
 trovato-kernel::password_reset_pages_test 5.7
 trovato-kernel::password_reset_test 4.2
-trovato-kernel::performance_test 224.8 0.0
+trovato-kernel::performance_test 219.4 0.0
 trovato-kernel::permission_grid_save_test 5.9
 trovato-kernel::plugin_access_input_test 7.5
 trovato-kernel::plugin_admin_nav_test 6.4
@@ -310,7 +311,7 @@ trovato-kernel::redirect_query_match_test 7.8
 trovato-kernel::redirect_query_test 7.1
 trovato-kernel::redirect_under_user_test 17.7
 trovato-kernel::redirect_writes_test 4.6
-trovato-kernel::redis_stuck_test 42.7 0.0
+trovato-kernel::redis_stuck_test 88.9 0.0
 trovato-kernel::referenced_files_test 4.0
 trovato-kernel::referenced_media_render_test 4.7
 trovato-kernel::refusal_rule_test 4.2
