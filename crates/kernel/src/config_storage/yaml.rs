@@ -2240,6 +2240,15 @@ async fn known_permissions(pool: &PgPool) -> std::result::Result<HashSet<String>
             .iter()
             .map(|t| format!("clone {} content", t.type_name)),
     );
+    // `vote <kind>` and `view <kind> results` for every stored vote kind.
+    let kinds = crate::votes::kinds::list(pool)
+        .await
+        .map_err(|e| format!("failed to read the vote kinds: {e:#}"))?;
+    known.extend(
+        kinds
+            .iter()
+            .flat_map(|k| [k.vote_permission(), k.results_permission()]),
+    );
     Ok(known)
 }
 

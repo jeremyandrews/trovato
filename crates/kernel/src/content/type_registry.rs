@@ -64,6 +64,14 @@ struct ContentTypeRegistryInner {
     /// other way out is `MAX_CAPACITY` eviction, which no real site reaches.
     types: Cache<String, CachedType>,
 
+    /// The types whose items have no page of their own: they do not answer at
+    /// their own URL, and are left out of the sitemap and of search (B306).
+    /// Kept apart from `types` rather than on [`ContentTypeDefinition`], which
+    /// is the plugin-facing SDK type this registry caches verbatim; updated at
+    /// the same points `types` is. A plain set, never a bounded cache: an
+    /// evicted entry would read as "has a page" and fail open.
+    no_page: parking_lot::RwLock<std::collections::HashSet<String>>,
+
     /// Every blog's own content types, by (blog, machine name) (hosted
     /// tenancy part 9). A request on a blog's own host reads its blog's
     /// entries first and the network's `types` after, from memory, with no
@@ -394,6 +402,15 @@ fn normalize_label(s: &str) -> Option<String> {
     }
 }
 
+/// Read a type's `has_page` setting out of its stored row. A missing key, or
+/// one that is not a boolean, reads as `true`.
+fn has_page_of(row: &ItemType) -> bool {
+    row.settings
+        .get("has_page")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+}
+
 impl ContentTypeRegistry {
     /// Create a new content type registry.
     ///
@@ -404,6 +421,7 @@ impl ContentTypeRegistry {
         Self {
             inner: Arc::new(ContentTypeRegistryInner {
                 pool,
+                no_page: parking_lot::RwLock::new(std::collections::HashSet::new()),
                 // No `time_to_live` here (deliberately, see the field doc): a
                 // time to live on this cache raced the very reload meant to
                 // refresh it (B332).
@@ -635,6 +653,7 @@ impl ContentTypeRegistry {
         for name in cached {
             if !stored.contains(&name) {
                 self.inner.types.invalidate(&name);
+                self.inner.no_page.write().remove(&name);
             }
         }
         let cached_blog: Vec<(Uuid, String)> = self
@@ -649,6 +668,30 @@ impl ContentTypeRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Whether items of `type_name` answer at their own URL, are in the
+    /// sitemap and in search. A type not cached (a name nobody asked about
+    /// yet, or one that does not exist) reads as `true`: a missing key is "on"
+    /// (B306).
+    pub fn has_page(&self, type_name: &str) -> bool {
+        !self.inner.no_page.read().contains(type_name)
+    }
+
+    /// The types whose items have no page of their own, for a query that
+    /// leaves them out.
+    pub fn no_page_types(&self) -> Vec<String> {
+        self.inner.no_page.read().iter().cloned().collect()
+    }
+
+    /// Record `row`'s `has_page` setting.
+    fn remember_has_page(&self, row: &ItemType) {
+        let mut no_page = self.inner.no_page.write();
+        if has_page_of(row) {
+            no_page.remove(&row.type_name);
+        } else {
+            no_page.insert(row.type_name.clone());
+        }
     }
 
     /// Get a content type by machine name (sync, cache-only).
@@ -763,6 +806,7 @@ impl ContentTypeRegistry {
 
     /// Cache the definition a write just returned.
     fn cache_row(&self, row: &ItemType, owner: Option<Uuid>) {
+        self.remember_has_page(row);
         let def = self.definition_from_row(row);
         let rules = Arc::new(TypeRules::from_settings(
             &row.type_name,
