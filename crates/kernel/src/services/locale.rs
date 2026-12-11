@@ -20,11 +20,12 @@ pub struct LocaleService {
     /// In-memory translation cache: key = "language:context:source" → translation.
     cache: DashMap<String, String>,
     /// The languages loaded into the cache, which [`Self::reload`] reads again.
-    languages: Arc<parking_lot::Mutex<BTreeSet<String>>>,
+    languages: Arc<parking_lot::RwLock<BTreeSet<String>>>,
     /// Serializes imports with reloads, so a reload that read the rows just
     /// before an import cannot put the old strings back over the new ones.
     writes: Arc<tokio::sync::Mutex<()>>,
-    /// Counts translation lookups: a hit when either key finds a translation.
+    /// Counts translation lookups: a hit when either key finds a translation,
+    /// or when the language is loaded and holds none.
     metrics: Arc<Metrics>,
     /// The site's default language: what a string with no translation in the
     /// language asked for is shown in, before the English source.
@@ -57,14 +58,16 @@ impl LocaleService {
 
     /// Load all translations for a language into the cache.
     pub async fn load_language(&self, language: &str) -> Result<usize> {
-        self.languages.lock().insert(language.to_string());
-        let rows = self.fetch(language).await.unwrap_or_default();
+        // The language counts as loaded only once every row is in the cache:
+        // from then on a string it lacks is a known absence, not a gap.
+        let rows = self.fetch(language).await?;
 
         let count = rows.len();
         for (source, translation, context) in rows {
             let key = cache_key(language, &context, &source);
             self.cache.insert(key, translation);
         }
+        self.languages.write().insert(language.to_string());
 
         info!(language = %language, count = count, "loaded locale translations");
         Ok(count)
@@ -76,7 +79,7 @@ impl LocaleService {
     /// throughout. On a database error the cache is left as it was.
     pub async fn reload(&self) -> Result<()> {
         let _reload = self.writes.lock().await;
-        let languages: Vec<String> = self.languages.lock().iter().cloned().collect();
+        let languages: Vec<String> = self.languages.read().iter().cloned().collect();
         let mut fresh = HashMap::new();
         for language in &languages {
             for (source, translation, context) in self.fetch(language).await? {
@@ -103,7 +106,7 @@ impl LocaleService {
     /// viewer's chosen language, which need not be the site default the
     /// server loaded at start.
     pub async fn ensure_loaded(&self, language: &str) {
-        if self.languages.lock().contains(language) {
+        if self.languages.read().contains(language) {
             return;
         }
         if let Err(e) = self.load_language(language).await {
@@ -139,11 +142,9 @@ impl LocaleService {
     /// translated, asks it a couple of hundred times a page. That counts as a
     /// hit. Only a language not loaded yet cannot be answered, a miss.
     fn count_lookup(&self, found: Option<String>, language: &str) -> Option<String> {
-        if found.is_none() && self.languages.lock().contains(language) {
-            self.metrics.count_cache(CacheName::Locale, true);
-            return None;
-        }
-        self.metrics.cache_lookup(CacheName::Locale, found)
+        let hit = found.is_some() || self.languages.read().contains(language);
+        self.metrics.count_cache(CacheName::Locale, hit);
+        found
     }
 
     /// The translation of `source` in `context`, or without a context.
@@ -202,6 +203,7 @@ impl LocaleService {
     /// Clear the translation cache.
     pub fn clear_cache(&self) {
         self.cache.clear();
+        self.languages.write().clear();
     }
 }
 
@@ -309,7 +311,7 @@ mod tests {
     #[tokio::test]
     async fn no_translation_in_a_loaded_language_is_a_hit() {
         let (service, metrics) = service();
-        service.languages.lock().insert("en".to_string());
+        service.languages.write().insert("en".to_string());
 
         assert_eq!(service.translate("Search", "", "en"), "Search");
         assert_eq!(service.lookup_translation("Search", "form", "en"), None);
@@ -324,11 +326,28 @@ mod tests {
         assert_eq!(service.translate("Search", "", "fr"), "Search");
         assert_eq!(locale_counts(&metrics), (0, 1));
 
-        service.languages.lock().insert("fr".to_string());
+        service.languages.write().insert("fr".to_string());
         service
             .cache
             .insert(cache_key("fr", "", "Search"), "Chercher".to_string());
         assert_eq!(service.translate("Search", "", "fr"), "Chercher");
         assert_eq!(locale_counts(&metrics), (1, 1));
+    }
+
+    /// A load that fails leaves the language unloaded, so a string the cache
+    /// lacks stays a miss and the next request retries; clearing the cache
+    /// forgets the languages with the strings.
+    #[tokio::test]
+    async fn a_failed_load_or_a_cleared_cache_does_not_count_absence_as_a_hit() {
+        let (service, metrics) = service();
+        assert!(service.load_language("en").await.is_err());
+        assert!(!service.languages.read().contains("en"));
+        assert_eq!(service.translate("Search", "", "en"), "Search");
+        assert_eq!(locale_counts(&metrics), (0, 1));
+
+        service.languages.write().insert("en".to_string());
+        service.clear_cache();
+        assert_eq!(service.translate("Search", "", "en"), "Search");
+        assert_eq!(locale_counts(&metrics), (0, 2));
     }
 }
