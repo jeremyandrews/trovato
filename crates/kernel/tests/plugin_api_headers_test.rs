@@ -379,7 +379,7 @@ async fn plugin_cache_headers(
             .headers()
             .get_all(name)
             .iter()
-            .map(|v| v.to_str().unwrap().to_string())
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
             .collect::<Vec<_>>()
     };
     (values(header::CACHE_CONTROL), values(header::VARY))
@@ -452,6 +452,54 @@ fn a_shared_cacheable_plugin_response_varies_on_cookie() {
         let (_, vary) =
             plugin_cache_headers("GET", &["s-maxage=600"], Some("cookie, Accept")).await;
         assert_eq!(vary, ["cookie, Accept"]);
+    });
+}
+
+/// A comma inside a quoted value is part of that value: directives written
+/// inside an unknown extension's quotes are not read as directives.
+#[test]
+fn directives_inside_a_quoted_value_are_not_read() {
+    common::run_test(async {
+        let (cache_control, vary) = plugin_cache_headers(
+            "GET",
+            &["x=\"a, public, s-maxage=600, b\", no-transform"],
+            None,
+        )
+        .await;
+        assert_eq!(cache_control, ["no-transform"]);
+        assert_eq!(vary, ["Cookie"]);
+    });
+}
+
+/// A qualified `private="field"` or `no-cache="field"` is kept as the
+/// stricter unqualified directive, never dropped.
+#[test]
+fn a_qualified_private_is_kept_as_private() {
+    common::run_test(async {
+        let (cache_control, vary) = plugin_cache_headers(
+            "GET",
+            &["private=\"Content-Disposition, Set-Cookie\", s-maxage=600"],
+            None,
+        )
+        .await;
+        assert_eq!(cache_control, ["private, s-maxage=600"]);
+        assert!(
+            vary.is_empty(),
+            "a private response needs no Vary: {vary:?}"
+        );
+        let (cache_control, _) =
+            plugin_cache_headers("GET", &["public, no-cache=\"Set-Cookie\""], None).await;
+        assert_eq!(cache_control, ["public, no-cache"]);
+    });
+}
+
+/// A `Vary` value that is not ASCII keeps every dimension it names.
+#[test]
+fn a_vary_value_that_is_not_ascii_keeps_every_dimension() {
+    common::run_test(async {
+        let (_, vary) =
+            plugin_cache_headers("GET", &["public"], Some("Origin, X-\u{e9}t\u{e9}")).await;
+        assert_eq!(vary, ["Origin, X-\u{e9}t\u{e9}, Cookie"]);
     });
 }
 
