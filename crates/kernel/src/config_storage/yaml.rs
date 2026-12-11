@@ -1100,8 +1100,13 @@ async fn drop_unchanged(
         let mut kept = Vec::new();
         for pe in std::mem::take(entities) {
             let same = match storage.load(entity_type, &pe.entity.id()).await? {
+                // Compared as an export writes them, which leaves out what
+                // the store keeps for itself (a gather's timestamps).
                 Some(stored) => {
-                    serde_json::to_value(&stored)? == serde_json::to_value(&pe.entity)?
+                    let written = entity_yaml(&stored);
+                    written.is_some()
+                        && written == entity_yaml(&pe.entity)
+                        && same_bytes(&stored, &pe.entity)
                         && same_parents(pool, &pe).await?
                 }
                 None => false,
@@ -1115,6 +1120,24 @@ async fn drop_unchanged(
         *entities = kept;
     }
     Ok(())
+}
+
+/// An entity as its export file holds it (a tag without its parents, which
+/// [`same_parents`] compares).
+fn entity_yaml(entity: &ConfigEntity) -> Option<String> {
+    let mut ignored = Vec::new();
+    match entity {
+        ConfigEntity::Tag(tag) => serialize_tag_entity(tag, Vec::new(), &mut ignored),
+        other => serialize_entity(other, &mut ignored),
+    }
+}
+
+/// Whether a file's stored bytes are the set's.
+fn same_bytes(stored: &ConfigEntity, incoming: &ConfigEntity) -> bool {
+    match (stored, incoming) {
+        (ConfigEntity::File(a), ConfigEntity::File(b)) => a.data == b.data,
+        _ => true,
+    }
 }
 
 /// Whether a tag's stored parents are the ones its file names (a file naming
