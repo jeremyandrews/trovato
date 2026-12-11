@@ -56,6 +56,9 @@
                     {% else %}
                     <span class="plugin-install-hint operations__note">{{ t(s="Use CLI to install") }}</span>
                     {% endif %}
+                    {% if plugin.has_settings %}
+                    <a href="/admin/plugins/{{ plugin.name }}/settings">{{ t(s="Settings") }}</a>
+                    {% endif %}
                 </td>
             </tr>
             {% endfor %}

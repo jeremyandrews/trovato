@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 /// The longest minimum interval a provider may declare: one hour.
 pub const MAX_SLOT_MIN_INTERVAL_MS: u64 = 3_600_000;
+use crate::settings_schema::kind::{RawField, check_fields};
+use crate::settings_schema::{Constraint, SettingsSchema, Surface};
 
 /// The `[slots]` table of a plugin manifest.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -204,7 +206,7 @@ pub struct VocabularyOwnerDecl {
 /// named environment variable, or refuses the row. A column whose name ends in
 /// `_hash` stores an Argon2id hash, and its variable holds the plaintext. See
 /// `config_storage::plugin_config`. Additive: absent means no secret columns.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PluginConfigDecl {
     /// The plugin's configuration tables, in import order.
     #[serde(default)]
@@ -212,6 +214,163 @@ pub struct PluginConfigDecl {
     /// Per config table, the columns that hold a secret.
     #[serde(default)]
     pub secret_columns: std::collections::BTreeMap<String, Vec<String>>,
+    /// The settings an operator sets on this plugin's own admin settings
+    /// screen, as written: each `[config.settings.<name>]` table, in manifest
+    /// order. Read into [`PluginConfigDecl::settings`] by
+    /// [`PluginInfo::parse_str`]; see there for the grammar.
+    #[serde(default, rename = "settings", deserialize_with = "ordered_settings")]
+    #[doc(hidden)]
+    pub raw_settings: Vec<RawField>,
+    /// Rules between the declared settings, `[[config.settings_constraints]]`.
+    #[serde(default)]
+    #[doc(hidden)]
+    pub settings_constraints: Vec<Constraint>,
+    /// A sentence shown above Save on the settings screen, led by
+    /// "What this changes:".
+    #[serde(default)]
+    pub settings_summary: Option<String>,
+    /// The declared settings, checked by the shared settings schema on the
+    /// plugin surface ([`Surface::PluginSettings`]). Empty for a manifest
+    /// that declares none.
+    #[serde(skip, default = "empty_settings")]
+    pub settings: SettingsSchema,
+}
+
+impl Default for PluginConfigDecl {
+    fn default() -> Self {
+        Self {
+            tables: Vec::new(),
+            secret_columns: Default::default(),
+            raw_settings: Vec::new(),
+            settings_constraints: Vec::new(),
+            settings_summary: None,
+            settings: empty_settings(),
+        }
+    }
+}
+
+/// What a manifest that declares no settings holds.
+fn empty_settings() -> SettingsSchema {
+    SettingsSchema::default()
+}
+
+/// Read a `[config.settings]` table keeping the order it is written in: one
+/// [`RawField`] per entry, named by its key.
+fn ordered_settings<'de, D>(deserializer: D) -> std::result::Result<Vec<RawField>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Ordered;
+    impl<'de> serde::de::Visitor<'de> for Ordered {
+        type Value = Vec<RawField>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a table of settings")
+        }
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = Vec::new();
+            while let Some((name, mut table)) = map.next_entry::<String, toml::Table>()? {
+                if table.contains_key("name") {
+                    return Err(serde::de::Error::custom(format!(
+                        "setting '{name}': 'name' is the table's own key, not a field"
+                    )));
+                }
+                table.insert("name".into(), toml::Value::String(name.clone()));
+                let field = RawField::deserialize(toml::Value::Table(table))
+                    .map_err(|e| serde::de::Error::custom(format!("setting '{name}': {e}")))?;
+                out.push(field);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_map(Ordered)
+}
+
+/// The most settings a plugin may declare outside `advanced`: a longer list
+/// is a screen nobody reads, so the rest belong in the advanced group.
+pub const MAX_PLAIN_SETTINGS: usize = 12;
+
+impl PluginConfigDecl {
+    /// Whether the manifest declares at least one setting.
+    pub fn declares_settings(&self) -> bool {
+        !self.settings.settings().is_empty()
+    }
+
+    /// Check the declared settings through the shared settings schema on the
+    /// plugin surface and keep the result in [`Self::settings`]. Every
+    /// refusal names the plugin and the setting.
+    fn build_settings(&mut self, plugin: &str) -> Result<()> {
+        if self.raw_settings.is_empty() {
+            if !self.settings_constraints.is_empty() || self.settings_summary.is_some() {
+                anyhow::bail!(
+                    "plugin '{plugin}': settings_constraints and settings_summary need at least \
+                     one [config.settings.<name>] table"
+                );
+            }
+            return Ok(());
+        }
+        let fields = check_fields(
+            std::mem::take(&mut self.raw_settings),
+            &[],
+            0,
+            Surface::PluginSettings,
+        )
+        .map_err(|e| anyhow::anyhow!("plugin '{plugin}': {e:#}"))?;
+        for field in &fields {
+            if field.label.as_deref().is_none_or(str::is_empty) {
+                anyhow::bail!("plugin '{plugin}': setting '{}' needs a label", field.name);
+            }
+            if !is_valid_setting_name(&field.name) {
+                anyhow::bail!(
+                    "plugin '{plugin}': setting '{}' is not a valid name (lowercase letters, \
+                     digits and underscores only, at most 64 bytes)",
+                    field.name
+                );
+            }
+            // `site_config.key` is VARCHAR(64) and holds the whole
+            // `plugin.{plugin}.{setting}`, so the name alone fitting is not enough.
+            if format!("plugin.{plugin}.{}", field.name).len() > 64 {
+                anyhow::bail!(
+                    "plugin '{plugin}': setting '{}' is too long: its stored key \
+                     'plugin.{plugin}.{}' may be at most 64 bytes",
+                    field.name,
+                    field.name
+                );
+            }
+        }
+        let plain = fields.iter().filter(|f| !f.advanced).count();
+        if plain > MAX_PLAIN_SETTINGS {
+            anyhow::bail!(
+                "plugin '{plugin}': declares {plain} settings that are not advanced; at most \
+                 {MAX_PLAIN_SETTINGS} are allowed, so mark the rest `advanced = true`"
+            );
+        }
+        if let Some(summary) = &self.settings_summary
+            && !summary.starts_with("What this changes:")
+        {
+            anyhow::bail!(
+                "plugin '{plugin}': settings_summary must start with \"What this changes:\""
+            );
+        }
+        self.settings = SettingsSchema::new(fields, std::mem::take(&mut self.settings_constraints))
+            .map_err(|e| anyhow::anyhow!("plugin '{plugin}': {e}"))?;
+        Ok(())
+    }
+}
+
+/// Whether `name` is a valid `[config.settings]` key: lowercase letters,
+/// digits and underscores only, matching the `plugin.{plugin}.{name}`
+/// `site_config` key it becomes, and not `op`, the settings form's submit
+/// button.
+fn is_valid_setting_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "op"
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// A lightweight-record type declaration (P11g / D-53) — the manifest surface
@@ -720,9 +879,22 @@ impl PluginInfo {
 
     /// Parse plugin info from a TOML string.
     pub fn parse_str(content: &str, path: &Path) -> Result<Self> {
-        let info: PluginInfo = toml::from_str(content)
-            .with_context(|| format!("failed to parse plugin info TOML at {}", path.display()))?;
+        let mut info: PluginInfo = toml::from_str(content).with_context(|| {
+            // The name the file declares, so a refused setting says whose it is.
+            let plugin = content
+                .parse::<toml::Table>()
+                .ok()
+                .and_then(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_owned));
+            match plugin {
+                Some(plugin) => format!(
+                    "plugin '{plugin}': failed to parse plugin info TOML at {}",
+                    path.display()
+                ),
+                None => format!("failed to parse plugin info TOML at {}", path.display()),
+            }
+        })?;
 
+        info.config.build_settings(&info.name)?;
         info.validate(path)?;
         Ok(info)
     }
@@ -1234,6 +1406,267 @@ secret_columns = { webhook = ["secret"] }
                 "secret_columns = {bad} must be refused"
             );
         }
+    }
+
+    fn wrap_settings(body: &str) -> String {
+        format!("name = \"m\"\ndescription = \"m\"\nversion = \"0.1.0\"\n{body}")
+    }
+
+    #[test]
+    fn parse_each_allowed_setting_kind_in_manifest_order() {
+        use crate::settings_schema::FieldKind;
+        let toml = r#"
+name = "settings_fixture"
+description = "Settings"
+version = "1.0.0"
+
+[config]
+settings_summary = "What this changes: how the fixture behaves."
+
+[config.settings.zeta]
+label = "A text"
+type = "text"
+max_length = 40
+min_length = 2
+default = "hello"
+section = "Basics"
+
+[config.settings.notes]
+label = "Notes"
+type = "text"
+multiline = true
+
+[config.settings.an_integer]
+label = "An integer"
+type = "integer"
+min = 1
+max = 10
+default = 5
+
+[config.settings.a_number]
+label = "A number"
+type = "number"
+min = 0.5
+
+[config.settings.a_flag]
+label = "A flag"
+type = "boolean"
+default = true
+
+[config.settings.mode]
+label = "Mode"
+type = "select"
+options = [{ value = "a", label = "A" }, { value = "b" }]
+default = "a"
+
+[config.settings.endpoint]
+label = "Endpoint"
+type = "url"
+
+[config.settings.timeout]
+label = "Timeout"
+type = "duration"
+max = 60000
+advanced = true
+
+[config.settings.contact]
+label = "Contact"
+type = "email"
+
+[config.settings.a_secret]
+label = "A secret"
+type = "secret"
+"#;
+        let info = PluginInfo::parse_str(toml, Path::new("test.toml")).unwrap();
+        let schema = &info.config.settings;
+        let names: Vec<&str> = schema.settings().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "zeta",
+                "notes",
+                "an_integer",
+                "a_number",
+                "a_flag",
+                "mode",
+                "endpoint",
+                "timeout",
+                "contact",
+                "a_secret"
+            ],
+            "manifest order, not alphabetical"
+        );
+        assert!(info.config.declares_settings());
+        assert!(info.config.settings_summary.is_some());
+        assert_eq!(
+            schema.setting("zeta").unwrap().section.as_deref(),
+            Some("Basics")
+        );
+        assert!(schema.setting("timeout").unwrap().advanced);
+        assert!(matches!(
+            schema.setting("notes").unwrap().kind,
+            FieldKind::Text {
+                multiline: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            schema.setting("a_secret").unwrap().kind,
+            FieldKind::Secret { max_length: 512 }
+        ));
+        assert!(matches!(
+            schema.setting("contact").unwrap().kind,
+            FieldKind::Email
+        ));
+
+        let minimal = PluginInfo::parse_str(
+            "name = \"m\"\ndescription = \"m\"\nversion = \"0.1.0\"\n",
+            Path::new("test.toml"),
+        )
+        .unwrap();
+        assert!(
+            !minimal.config.declares_settings(),
+            "absent [config.settings] declares nothing"
+        );
+    }
+
+    #[test]
+    fn reject_bad_settings_naming_plugin_and_setting() {
+        let cases = [
+            // Kinds a plugin setting cannot use.
+            (
+                "image",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"image\"\n",
+            ),
+            (
+                "reference",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"reference\"\ntarget = \"item\"\n",
+            ),
+            (
+                "rich_text",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"rich_text\"\n",
+            ),
+            (
+                "json",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"json\"\n",
+            ),
+            // The old names this schema replaced.
+            (
+                "string",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"string\"\n",
+            ),
+            (
+                "bool",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"bool\"\n",
+            ),
+            // Name outside [a-z0-9_].
+            (
+                "Bad-Name",
+                "[config.settings.\"Bad-Name\"]\nlabel = \"X\"\ntype = \"text\"\n",
+            ),
+            (
+                "Upper",
+                "[config.settings.Upper]\nlabel = \"X\"\ntype = \"text\"\n",
+            ),
+            // The settings form's own submit button.
+            (
+                "op",
+                "[config.settings.op]\nlabel = \"X\"\ntype = \"text\"\n",
+            ),
+            // A key that does not apply to the type, and a misspelled one.
+            (
+                "x",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"text\"\nmin = 1\n",
+            ),
+            (
+                "x",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"text\"\nmax_lenght = 10\n",
+            ),
+            (
+                "x",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"boolean\"\nmax_length = 10\n",
+            ),
+            // min above max.
+            (
+                "x",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"integer\"\nmin = 10\nmax = 1\n",
+            ),
+            // A default of the wrong type, or outside its range.
+            (
+                "x",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"integer\"\ndefault = \"nope\"\n",
+            ),
+            (
+                "x",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"integer\"\nmin = 1\nmax = 5\ndefault = 9\n",
+            ),
+            // A default on a secret.
+            (
+                "x",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"secret\"\ndefault = \"shh\"\n",
+            ),
+            // A stored key over the 64 byte site_config.key limit.
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "[config.settings.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\nlabel = \"X\"\ntype = \"text\"\n",
+            ),
+            // A constraint naming a setting that is not declared.
+            (
+                "y",
+                "[config.settings.x]\nlabel = \"X\"\ntype = \"boolean\"\n\
+                 [[config.settings_constraints]]\nrule = \"requires\"\nwhen = \"x\"\nthen = \"y\"\n",
+            ),
+            // A summary that does not lead with the fixed words.
+            (
+                "settings_summary",
+                "[config]\nsettings_summary = \"Changes things.\"\n\
+                 [config.settings.x]\nlabel = \"X\"\ntype = \"text\"\n",
+            ),
+        ];
+        for (needle, body) in cases {
+            let err = PluginInfo::parse_str(&wrap_settings(body), Path::new("test.toml"))
+                .expect_err(&format!("must be refused: {body}"));
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("'m'") || message.contains("m:"),
+                "names the plugin: {message}"
+            );
+            assert!(message.contains(needle), "names {needle}: {message}");
+        }
+    }
+
+    #[test]
+    fn more_than_twelve_plain_settings_are_refused_but_advanced_ones_do_not_count() {
+        let many = |plain: usize, advanced: usize| {
+            let mut body = String::new();
+            for i in 0..plain {
+                body += &format!("[config.settings.p{i}]\nlabel = \"P\"\ntype = \"text\"\n");
+            }
+            for i in 0..advanced {
+                body += &format!(
+                    "[config.settings.a{i}]\nlabel = \"A\"\ntype = \"text\"\nadvanced = true\n"
+                );
+            }
+            wrap_settings(&body)
+        };
+        assert!(PluginInfo::parse_str(&many(12, 5), Path::new("t.toml")).is_ok());
+        let err = PluginInfo::parse_str(&many(13, 0), Path::new("t.toml")).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("'m'") && message.contains("13"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn settings_constraints_are_read_and_checked() {
+        let ok = "[config.settings.low]\nlabel = \"Low\"\ntype = \"integer\"\n\
+                  [config.settings.high]\nlabel = \"High\"\ntype = \"integer\"\n\
+                  [[config.settings_constraints]]\nrule = \"min_le_max\"\nmin = \"low\"\nmax = \"high\"\n";
+        let info = PluginInfo::parse_str(&wrap_settings(ok), Path::new("t.toml")).unwrap();
+        assert_eq!(info.config.settings.constraints().len(), 1);
+        let bad = ok.replace("max = \"high\"", "max = \"nowhere\"");
+        assert!(PluginInfo::parse_str(&wrap_settings(&bad), Path::new("t.toml")).is_err());
     }
 
     #[test]

@@ -403,14 +403,27 @@ impl SiteConfig {
     /// Used when one key supersedes another, so a site is not left with two
     /// settings that can disagree.
     pub async fn delete(pool: &PgPool, key: &str) -> Result<bool> {
+        let deleted = Self::delete_in(pool, key).await?;
+        bump_for_key(key);
+        purge_for_key(key);
+
+        Ok(deleted)
+    }
+
+    /// [`Self::delete`] on `executor` (a transaction the caller commits),
+    /// without telling the other servers: the caller bumps
+    /// `CacheKind::SiteConfig` and purges once the write has committed, as
+    /// [`Self::set_in`] documents.
+    pub(crate) async fn delete_in<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        key: &str,
+    ) -> Result<bool> {
         let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
             .bind(key)
             .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-            .execute(pool)
+            .execute(executor)
             .await
             .context("failed to delete site config")?;
-        bump_for_key(key);
-        purge_for_key(key);
 
         Ok(result.rows_affected() > 0)
     }
@@ -477,6 +490,30 @@ impl SiteConfig {
     /// Set the front page path (e.g., "/item/{uuid}").
     pub async fn set_front_page(pool: &PgPool, path: &str) -> Result<()> {
         Self::set(pool, "site_front_page", serde_json::json!(path)).await
+    }
+
+    /// Get several configuration values by key, in one query (default tenant).
+    ///
+    /// A key with no stored value is simply absent from the map: the caller
+    /// applies its own default, as [`Self::get`] callers do. Built for a
+    /// handler that used to call [`Self::get`] once per key on every request
+    /// (`/robots.txt` and its nine keys): one round trip rather than nine.
+    pub async fn get_many(
+        pool: &PgPool,
+        keys: &[&str],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT key, value FROM site_config WHERE key = ANY($1) AND tenant_id = $2",
+        )
+        .bind(keys)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_all(pool)
+        .await
+        .context("failed to get several site configs")?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Get all configuration as a map (default tenant).

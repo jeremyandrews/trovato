@@ -324,8 +324,9 @@ form lets the bad date through.
 The submission form is open to every account, and right now anyone can register
 one (Part 6 adds approval). The kernel ships `trovato_captcha` for this, and
 Ritrovo leaves it off. It checks a Cloudflare Turnstile answer, so it needs a
-Turnstile secret key in the plugin's `turnstile_secret_key` variable and an
-outbound HTTPS connection to Cloudflare. It does not draw the Turnstile widget
+Turnstile secret key, set on `/admin/plugins/trovato_captcha/settings` once the
+plugin is enabled, and an outbound HTTPS connection to Cloudflare. It does not
+draw the Turnstile widget
 on any page; your theme would have to. With no key or no answer it lets the form
 through. And it runs only on forms built with the kernel's form pipeline: the
 submission form is a plugin route, and comments are posted outside the pipeline

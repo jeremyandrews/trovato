@@ -596,6 +596,26 @@ fn check_kind(
                 }
             }
         }
+        FieldKind::Email => match value.as_str() {
+            Some(address) if is_one_email(address) => {}
+            Some(_) => push(out, path, "must be one email address"),
+            None => push(out, path, "must be text"),
+        },
+        FieldKind::Secret { max_length } => {
+            let Some(text) = value.as_str() else {
+                return push(out, path, "must be text");
+            };
+            if text.chars().count() > *max_length {
+                push(
+                    out,
+                    path,
+                    format!("must be at most {max_length} characters"),
+                );
+            }
+            if text.chars().any(char::is_control) {
+                push(out, path, "must not contain control characters");
+            }
+        }
         FieldKind::Lens => check_registered(value, "lens", ctx.lenses, path, out),
         FieldKind::ImageSet => check_registered(value, "image set", ctx.image_sets, path, out),
         FieldKind::Look => {
@@ -689,6 +709,13 @@ pub(crate) fn seconds(ms: u64) -> String {
     } else {
         format!("{whole}.{}", format!("{frac:03}").trim_end_matches('0'))
     }
+}
+
+/// One email address as the kernel checks an account's, and no list of them:
+/// no whitespace, comma or semicolon.
+pub(crate) fn is_one_email(address: &str) -> bool {
+    !address.contains(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        && crate::routes::helpers::is_valid_email(address)
 }
 
 #[cfg(test)]

@@ -61,6 +61,7 @@ pub fn build_form(
     action: &str,
 ) -> Form {
     let mut form = Form::new(form_id).action(action);
+    let mut items: Vec<(&FieldDefinition, FormElement)> = Vec::new();
     for (weight, setting) in schema.settings().iter().enumerate() {
         if setting.hidden {
             continue;
@@ -102,9 +103,51 @@ pub fn build_form(
                 element.weight = i32::try_from(weight).unwrap_or(i32::MAX);
             }
         }
-        form = form.element(setting.name.clone(), element);
+        items.push((setting, element));
+    }
+    let (advanced, plain): (Vec<_>, Vec<_>) = items.into_iter().partition(|(s, _)| s.advanced);
+    let mut weight = 0;
+    for (name, element) in group_by_section(plain) {
+        form = form.element(name, element.weight(weight));
+        weight += 1;
+    }
+    if !advanced.is_empty() {
+        let mut details = FormElement::fieldset_collapsible(true).title("Advanced settings");
+        for (i, (name, element)) in group_by_section(advanced).into_iter().enumerate() {
+            details = details.child(name, element.weight(i32::try_from(i).unwrap_or(i32::MAX)));
+        }
+        form = form.element("advanced.group", details.weight(weight));
     }
     form
+}
+
+/// `items` in order, the ones that share a `section` drawn in one fieldset
+/// whose legend is the section label, placed where the section first appears.
+fn group_by_section(items: Vec<(&FieldDefinition, FormElement)>) -> Vec<(String, FormElement)> {
+    let mut out: Vec<(String, FormElement)> = Vec::new();
+    let mut sections: Vec<(String, usize)> = Vec::new();
+    for (setting, element) in items {
+        let Some(label) = &setting.section else {
+            out.push((setting.name.clone(), element));
+            continue;
+        };
+        let at = match sections.iter().find(|(l, _)| l == label) {
+            Some((_, at)) => *at,
+            None => {
+                // A key no setting name can have, so it never collides.
+                let key = format!("section.{}", sections.len());
+                out.push((key, FormElement::fieldset().title(label.clone())));
+                sections.push((label.clone(), out.len() - 1));
+                out.len() - 1
+            }
+        };
+        let group = &mut out[at].1;
+        let weight = i32::try_from(group.children.len()).unwrap_or(i32::MAX);
+        group
+            .children
+            .insert(setting.name.clone(), element.weight(weight));
+    }
+    out
 }
 
 /// The title a setting's control shows: its label, or its name.
@@ -183,6 +226,35 @@ fn element_for(
                 .collect(),
         ),
         FieldKind::Url | FieldKind::Reference { .. } => FormElement::textfield(),
+        FieldKind::Email => FormElement::input("email"),
+        FieldKind::Secret { max_length } => {
+            // Only whether a value is stored, never the value.
+            let set = value
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty());
+            FormElement::fieldset()
+                .child(
+                    format!("{name}.status"),
+                    FormElement::markup(format!(
+                        r#"<p class="description">{}</p>"#,
+                        if set { "Set" } else { "Not set" }
+                    )),
+                )
+                .child(
+                    name,
+                    FormElement::password()
+                        .title("New value")
+                        .description("Leave blank to keep the current value.")
+                        .attribute("maxlength", max_length.to_string())
+                        .attribute("autocomplete", "new-password"),
+                )
+                .child(
+                    format!("{name}.clear"),
+                    FormElement::checkbox()
+                        .title("Clear")
+                        .description("Remove the stored value."),
+                )
+        }
         FieldKind::Image { .. } => {
             let part = |key: &str| value.and_then(|v| v.get(key));
             FormElement::fieldset()
@@ -378,6 +450,7 @@ fn element_for(
         FieldKind::Image { .. }
             | FieldKind::Link { .. }
             | FieldKind::List { .. }
+            | FieldKind::Secret { .. }
             | FieldKind::Responsive { .. }
     ) {
         element = match kind {
@@ -457,7 +530,19 @@ pub fn values_from_post(
     }
     let mut values = Map::new();
     for setting in schema.settings() {
-        let value = if setting.hidden {
+        let value = if let FieldKind::Secret { .. } = setting.kind {
+            // Cleared on request, replaced when something is typed, and
+            // otherwise kept: the form never shows the stored value, so an
+            // empty field means no change.
+            if posted.contains(&format!("{}.clear", setting.name)) {
+                Value::Null
+            } else {
+                match decode(&setting.kind, &setting.name, posted, false) {
+                    Value::Null => current.get(&setting.name).cloned().unwrap_or(Value::Null),
+                    typed => typed,
+                }
+            }
+        } else if setting.hidden {
             current.get(&setting.name).cloned().unwrap_or(Value::Null)
         } else {
             decode(&setting.kind, &setting.name, posted, false)
@@ -476,6 +561,33 @@ pub fn values_from_post(
     }
 }
 
+/// What a submission shows when its form is drawn again with errors: each
+/// shown setting as it was entered, unchecked, so a refused value stays in
+/// its control for the person to correct. A secret is never taken from the
+/// submission, so a typed secret is not echoed back: it shows `current`'s
+/// state, or "Not set" when Clear was ticked. Hidden settings show `current`.
+pub fn posted_values(
+    schema: &SettingsSchema,
+    posted: &PostedForm,
+    current: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut values = Map::new();
+    for setting in schema.settings() {
+        let value = match setting.kind {
+            FieldKind::Secret { .. } if posted.contains(&format!("{}.clear", setting.name)) => {
+                Value::Null
+            }
+            FieldKind::Secret { .. } => current.get(&setting.name).cloned().unwrap_or(Value::Null),
+            _ if setting.hidden => current.get(&setting.name).cloned().unwrap_or(Value::Null),
+            _ => decode(&setting.kind, &setting.name, posted, false),
+        };
+        if !value.is_null() {
+            values.insert(setting.name.clone(), value);
+        }
+    }
+    values
+}
+
 /// The hidden input that marks a list row as a stored entry.
 const ENTRY_MARK: &str = "_entry";
 
@@ -485,6 +597,7 @@ const ENTRY_MARK: &str = "_entry";
 /// or mark.
 fn is_input_of(kind: &FieldKind, rest: &[&str]) -> bool {
     match kind {
+        FieldKind::Secret { .. } => matches!(rest, [] | ["clear"]),
         FieldKind::Image { .. } => matches!(rest, ["src" | "alt" | "decorative"]),
         FieldKind::Link { .. } => matches!(rest, ["url" | "label" | "new_tab"]),
         FieldKind::Responsive { .. } => {
@@ -558,6 +671,7 @@ fn decode(kind: &FieldKind, name: &str, posted: &PostedForm, optional_choice: bo
             other => Value::String(other.to_string()),
         },
         FieldKind::Boolean => Value::Bool(posted.contains(name)),
+        FieldKind::Email | FieldKind::Secret { .. } => string_or_null(text()),
         FieldKind::Url
         | FieldKind::Reference { .. }
         | FieldKind::Select { .. }

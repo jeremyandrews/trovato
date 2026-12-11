@@ -173,7 +173,7 @@ from the plugin admin.
 A plain HTTP POST, for anything that accepts one (Varnish behind a small
 script, a Fastly purge-by-tag webhook, an internal cache).
 
-Variables (`/admin/extend` → the plugin's settings):
+Settings, on `/admin/plugins/trovato_cdn_purge_http/settings` once the plugin is enabled:
 
 - `url` (required): where the purge is POSTed. Unset: the purge is dropped
   with a warning in the log, not retried.
@@ -187,14 +187,13 @@ The POST body is the same JSON the tap received:
 
 Calls Cloudflare's `purge_cache` API directly.
 
-Variables:
+Settings, on `/admin/plugins/trovato_cdn_purge_cloudflare/settings` once the plugin is enabled:
 
 - `zone_id` (required): the zone to purge.
 - `api_token` (required): a token scoped to `Cache Purge` on that zone,
-  sent as `Authorization: Bearer <api_token>`. Stored like any other secret
-  variable: config export writes `env:TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_CDN_PURGE_CLOUDFLARE_API_TOKEN_VALUE`
-  in its place (see `SECRET_VARIABLE_KEYS`), so the token never sits in a
-  config file.
+  sent as `Authorization: Bearer <api_token>`. The plugin declares it as a secret: the settings screen never shows the stored
+  value, and config export writes `env:TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_CDN_PURGE_CLOUDFLARE_API_TOKEN_VALUE`
+  in its place, so the token never sits in a config file.
 
 Named tags become `{"tags": [...]}` requests, chunked at 30 tags each (the
 API's own limit); `all: true` becomes one `{"purge_everything": true}`
@@ -219,7 +218,7 @@ request. A response whose body is not `{"success": true, ...}` (including a
    own header name, so `trovato_cdn_purge_cloudflare`'s purges name exactly
    what the edge cached under.
 5. **Enable `trovato_cdn_purge_cloudflare`** and set its `zone_id` and
-   `api_token` variables.
+   `api_token` on its settings screen.
 
 ## Page cache (B313)
 

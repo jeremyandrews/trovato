@@ -124,7 +124,7 @@ pub struct RawSettingsSchema {
 /// A checked settings schema: ordered named settings and the rules between
 /// them. Built only through [`SettingsSchema::new`], so every schema in hand
 /// has defaults that validate.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct SettingsSchema {
     settings: Vec<FieldDefinition>,
     constraints: Vec<Constraint>,

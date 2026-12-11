@@ -850,6 +850,8 @@ fn normalize_props(
             | FieldKind::Field { .. }
             | FieldKind::Lens
             | FieldKind::Look
+            | FieldKind::Email
+            | FieldKind::Secret { .. }
             | FieldKind::ImageSet
             | FieldKind::Responsive { .. } => crate::settings_schema::validate::is_valid(
                 &field.kind,

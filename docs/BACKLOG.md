@@ -15,7 +15,7 @@ Trovato.
 A line number is where the thing is at `d3f4cd7`; the source documents' own line
 numbers are often stale and are not repeated.
 
-In short: 123 distinct findings, 91 of them open, and 23 proposed as blocking the
+In short: 123 distinct findings, 89 of them open, and 23 proposed as blocking the
 1.0 tag, plus 25 marked as a Ritrovo gate by the ruling of 2026-09-17. The [Tally](#tally) lists them and [Why these block 1.0](#why-these-block-10)
 argues each.
 
@@ -209,8 +209,8 @@ the local test run is a stronger gate than CI, which is advice rather than a def
 | BL-79 (vector index) | Semantic similarity is exact; the ivfflat index is commented out. | `crates/kernel/migrations/20260402000001_create_item_embeddings.sql:42-43` | open | post | additive |
 | BL-80 (forward-only migrations) | No down migrations and no rollback. | `crates/kernel/migrations/`; `crates/kernel/src/migrate.rs`; `UPGRADING.md` "Rolling back" | open, narrowed (BG10): a release is rolled back by redeploying the previous image or binary, which runs on the newer schema because every migration keeps the previous release working (expand, then contract, checked by `migration_rule`) and unknown newer migrations are accepted unless named incompatible. Rolling back the schema itself, and down migrations, stay out of scope | post | additive |
 | BL-81 (template reload) | KNOWN-ISSUES.md described a development-only filesystem watch. There is none: `ThemeEngine::reload` has no caller, so every template change needs a restart in every mode. | `crates/kernel/src/theme/engine.rs:871` | open | post | additive |
-| BL-82 (`robots_txt_custom`) | The one kernel variable with no screen and no recorded reason; it is settable only by config import. | `crates/kernel/src/routes/sitemap.rs:132`; `KNOWN-ISSUES.md` "What is configuration import only, in full" | open | 1.0.x | additive |
-| BL-83 (plugin variables) | A plugin's variables have no admin screen, by the recorded decision against a generic variable editor. | `crates/kernel/tests/config_admin_coverage_test.rs:48` | open | post | additive |
+| BL-82 (`robots_txt_custom`) | The one kernel variable with no screen and no recorded reason; it is settable only by config import. | `crates/kernel/src/routes/sitemap.rs:132`; `KNOWN-ISSUES.md` "What is configuration import only, in full" | fixed in #471 (B358): a "Search engines" section on `/admin/config/site` sets `robots_txt_custom` and the `AI_CRAWLERS` toggles | closed | additive |
+| BL-83 (plugin variables) | A plugin's variables have no admin screen, by the recorded decision against a generic variable editor. | `crates/kernel/tests/config_admin_coverage_test.rs:48` | fixed in #471 (B358): a plugin declares a setting under `[config.settings]` in its manifest (label, type, optional help, range and length) and gets a screen at `/admin/plugins/{plugin}/settings` that renders and validates only what it declared; an undeclared `plugin.*` key is still the plugin's own state, with no screen, by the same decision this row recorded | closed | additive |
 | BL-84 (freeze held by policy) | Under 0.x SemVer rules `cargo-semver-checks` cannot fail a contract break, so the freeze is held by review. It ends at the 1.0.0 tag with no work. | `.github/workflows/ci.yml:499`; `docs/design/Versioning.md` | open | post | n/a |
 
 ## From the AI assistant work
@@ -611,16 +611,28 @@ the [Tally](#tally) counts from and are not folded into it.
 | BL-170 (G-SQLX-EVENT-BUILT-PER-STATEMENT) | With the query listener installed, sqlx builds its statement event (the summary and a copy of the SQL) for every statement, in a request or not, whenever `RUST_LOG` has no DEBUG directive: `tracing-subscriber`'s per-layer filters cannot make `enabled!` say no for one layer. Under the default `RUST_LOG` of the time (`tower_http=debug`, until B428) sqlx already did this before BG14 through the `log` bridge. A listener that is a whole subscriber of its own, or an upstream change, would remove it. | `crates/kernel/src/telemetry/query_listener.rs` (module docs) | open | post | n/a |
 | BL-171 (G-PER-REQUEST-SMALL-ALLOCATIONS) | Two small costs on every request: the `Server-Timing` detail check clones the signed-in `User` out of the cache to read one flag, and recording a tap's duration allocates two label strings per plugin call. Neither shows in the benchmarks. | `crates/kernel/src/middleware/query_profiler.rs` (`shows_detail`); `crates/kernel/src/metrics/mod.rs` (`record_tap`) | open | post | n/a |
 
+## From the admin screens pass (B358)
+
+Closing BL-82 and BL-83 (above) by moving `robots_txt_custom`, the AI crawler
+toggles and a declared plugin setting onto an admin screen turned up one more
+variable in the same shape, left open rather than folded into either closed
+row.
+
+| ID | Finding | Where | Status | Class | Surface |
+|---|---|---|---|---|---|
+| BL-175 (`trovato_ai.field_rules`) | A structured list of AI field rules, settable only by config import, like `robots_txt_custom` was. It does not fit `[config.settings]`: that declares one scalar value per key, and a rule list is neither scalar nor one value. A screen for it is its own piece of work (an editor for the rule list, not a declared setting), out of scope here. | `plugins/trovato_ai/src/lib.rs:22` (`load_field_rules`); `KNOWN-ISSUES.md` "What is configuration import only, in full" | open | post | additive |
+
 ## Tally
 
-123 distinct findings after merging duplicates. By status: 84 open, 5 partly fixed
-(BL-03, BL-06, BL-07, BL-21, BL-25), 31 fixed, 2 that do not reproduce, and 1 decided
-(BL-109). By class: 23 proposed to block 1.0, 34 to ship in 1.0.x, 33 to wait until
-after 1.0, and 32 closed. The two partitions cross at three rows: of the two that do
+123 distinct findings after merging duplicates. By status: 82 open, 5 partly fixed
+(BL-03, BL-06, BL-07, BL-21, BL-25), 33 fixed, 2 that do not reproduce, and 1 decided
+(BL-109). By class: 23 proposed to block 1.0, 33 to ship in 1.0.x, 32 to wait until
+after 1.0, and 34 closed. The two partitions cross at three rows: of the two that do
 not reproduce, BL-14 is closed and BL-71 stays in 1.0.x until two consecutive runs
 on one database confirm it; and BL-02 is fixed in the kernel and stays in 1.0 for
-the SDK half its row names. So the 32 closed are 30 of the 31 fixed, plus BL-14 and
-BL-109. Everything not closed — 91 rows — is what "open" means in the paragraph
+the SDK half its row names. So the 34 closed are 30 of the first 31 fixed, BL-14,
+BL-109, BL-82 and BL-83 (the two latter fixed by B358, see below). Everything not
+closed — 89 rows — is what "open" means in the paragraph
 above, and the five partly fixed rows are inside it, each one open on the half its
 row names.
 
@@ -646,6 +658,12 @@ The tag1.com relaunch audit added six rows, BL-118 to BL-123: two to the 1.0 lis
 above and four to 1.0.x, which is why the total is 123. BL-06 moved from open to
 partly fixed in the same pass, because #84 had made the sitemap and robots.txt
 absolute without the row saying so. Recomputed from the rows at `3c0c0d9`.
+
+B358 closed BL-82 and BL-83, moving each from open to fixed and from its class
+(1.0.x and post respectively) to closed: 84 open becomes 82, 31 fixed becomes
+33, and the 32 closed becomes 34. It also added BL-175, left open and post like
+the rows this page's later sections add, so it is not folded into the 123
+here.
 
 The eight Ritrovo added to that list are argued in
 [Why these block 1.0](#why-these-block-10) with the rest. Twenty-five findings
@@ -848,7 +866,8 @@ small; building it is BL-130 and is not required for 1.0.
 - **BL-61**, `query-raw` accepting writing CTEs: not an escalation, because `raw_sql`
   grants `execute-raw` anyway. Documenting it is 1.0.x; tightening it is a 2.0
   question.
-- **BL-82**, `robots_txt_custom` without a screen: config import sets it. 1.0.x.
+- **BL-82**, `robots_txt_custom` without a screen: was settable only by config
+  import, closed by B358, which added a screen. No longer 1.0.x; see the row.
 - **BL-119**, two plugins declaring one content type: only a site that redeclares a
   stock plugin's type meets it, and the outcome is muddled metadata, not lost data.
   1.0.x.
