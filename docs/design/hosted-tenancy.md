@@ -1579,7 +1579,7 @@ string, a module constant or a `format!` of constants, the methods those
 its method router chains) and from the account tables; a `.route(` whose
 path the scan cannot read fails the test until it is listed with where its
 routes come from instead: the API routes from `kernel_api()`, the admin
-shell from `admin_nav`, plugin routes from the `api` menu entries and owned
+shell from `admin_nav`, plugin routes from the routed menu entries and owned
 vocabularies of every plugin `ci-build-plugins.sh` builds, each loaded on a
 runtime of its own whether this app enables it or not, gather routes and
 feeds (with their arguments) from the gathers. It found 280 of 344 paths
