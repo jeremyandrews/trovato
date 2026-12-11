@@ -70,6 +70,8 @@ pub mod votes;
 mod style_src_guard_tests;
 #[cfg(test)]
 mod style_src_scan;
+#[cfg(test)]
+pub(crate) mod test_log;
 
 // Re-export key types for testing
 pub use config::Config;
