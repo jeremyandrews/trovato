@@ -36,6 +36,11 @@ const SEMANTIC_SEARCH_USAGE_SOURCE: &str = KernelAiSource::SemanticFilter.entry(
 /// The tap a provider plugin implements.
 pub const RANKED_CANDIDATES_TAP: &str = "tap_ranked_candidates";
 
+/// The most candidates a provider is asked for. The host call that answers them
+/// reads its rows into the SDK's 256 KiB output buffer, so a larger pool of
+/// `GATHER_SEMANTIC_SEARCH_MAX` is capped here.
+pub const CANDIDATE_POOL_MAX: u32 = 4_000;
+
 /// Every provider name a filter may name. Whether its plugin is enabled is a
 /// run time fact, which [`RankedProviders::get`] answers.
 const KERNEL_PROVIDERS: &[&str] = &[SEMANTIC_PROVIDER];
@@ -239,7 +244,7 @@ impl SemanticProvider {
             provider: self.name.clone(),
             vector: embedding.vector,
             model: embedding.model,
-            limit: self.search_max,
+            limit: self.search_max.min(CANDIDATE_POOL_MAX),
             network_wide,
         })
         .ok()?;
@@ -317,6 +322,8 @@ impl RankedCandidateProvider for SemanticProvider {
 }
 
 #[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

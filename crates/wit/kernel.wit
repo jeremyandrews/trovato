@@ -157,13 +157,15 @@ interface db {
 
     /// Rank the rows of an embedding table the plugin owns by cosine distance
     /// to a vector (pgvector `<=>`). `request-json` is `{"table", "vector":
-    /// [f32], "model", "limit", "network_wide"?}` and the answer a JSON array of
-    /// `{item_id, distance, field_name}`, nearest first. The table must be in
+    /// [f32], "model", "limit" (1 to 4000), "network_wide"?}` and the answer a JSON array of
+    /// `{item_id}`, nearest first, once per embedding row. The table must be in
     /// the plugin's own allowlist (-16 otherwise) and carry the columns
-    /// `item_id`, `field_name`, `model`, `embedding` and `tenant_id`, which are
+    /// `item_id`, `model`, `embedding` and `tenant_id`, which are
     /// the only ones read. Every value is a bound parameter. The kernel scopes
     /// the search to the request's blog; `network_wide` spans every blog on the
-    /// network host only. A bad request is -14. Added by B359d: a new function,
+    /// network host, for the `trovato_semantic` plugin only. On a blog host any
+    /// other plugin that declares the table is refused (-16). A bad request is
+    /// -14. Added by B359d: a new function,
     /// no signature changed.
     similarity-search: func(request-json: string) -> result<string, string>;
     query-raw: func(sql: string, params-json: string) -> result<string, string>;

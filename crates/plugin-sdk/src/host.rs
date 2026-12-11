@@ -2631,7 +2631,7 @@ pub mod db {
 
     /// Rank the rows of an embedding table this plugin owns by cosine distance
     /// to `vector`: `{"table", "vector", "model", "limit", "network_wide"?}`.
-    /// Returns `{item_id, distance, field_name}` objects, nearest first, scoped
+    /// Returns `{item_id}` objects, nearest first (`limit` at most 4000), scoped
     /// by the kernel to the request's blog.
     ///
     /// # Errors

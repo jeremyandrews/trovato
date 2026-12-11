@@ -236,6 +236,17 @@ async fn fetch_rows(
     params: &[serde_json::Value],
     access: Access,
 ) -> std::result::Result<String, i32> {
+    fetch_rows_within(pool, sql, params, access, PLUGIN_QUERY_TIMEOUT_MS).await
+}
+
+/// [`fetch_rows`] under a statement timeout of `timeout_ms`.
+async fn fetch_rows_within(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+    access: Access,
+    timeout_ms: u32,
+) -> std::result::Result<String, i32> {
     let mut conn = pool.acquire().await.map_err(|e| {
         warn!(error = %e, "failed to acquire DB connection for plugin query");
         host_errors::ERR_SQL_FAILED
@@ -252,7 +263,7 @@ async fn fetch_rows(
     // Set statement timeout scoped to this transaction.
     let timeout_result = conn
         .execute(AssertSqlSafe(format!(
-            "SET LOCAL statement_timeout = '{PLUGIN_QUERY_TIMEOUT_MS}'"
+            "SET LOCAL statement_timeout = '{timeout_ms}'"
         )))
         .await;
     if let Err(e) = timeout_result {
@@ -505,8 +516,14 @@ async fn do_select(
     do_query_structured(pool, &sql, &params).await
 }
 
-/// The most results one similarity search may return.
-const SIMILARITY_MAX_LIMIT: u32 = 10_000;
+/// The most results one similarity search may return. The answer is read into
+/// the SDK's 256 KiB output buffer, and each row is about 54 bytes, so more
+/// would come back as an error rather than as results.
+const SIMILARITY_MAX_LIMIT: u32 = crate::gather::ranked::CANDIDATE_POOL_MAX;
+
+/// How long a similarity search may run. A scan of a large embedding table with
+/// no index takes longer than an ordinary plugin query is allowed.
+const SIMILARITY_TIMEOUT_MS: u32 = 30_000;
 
 /// The most dimensions a query vector may have (pgvector's own ceiling).
 const SIMILARITY_MAX_DIMENSIONS: usize = 16_000;
@@ -531,14 +548,16 @@ struct SimilarityRequest {
 /// A cosine distance search over an embedding table the plugin owns.
 ///
 /// The table must pass the plugin's allowlist and the protected floor, as every
-/// structured call does, and must have the columns `item_id`, `field_name`,
+/// structured call does, and must have the columns `item_id`,
 /// `model`, `embedding` and `tenant_id`; no other column is read. Everything a
 /// request supplies is a bound parameter. The blog scope is applied here, not
 /// by the plugin: a request on a blog's host ranks that blog's items only, and
-/// only a network wide search on the network host spans every blog, so a plugin
-/// cannot widen it. That is also why the blog host refusal of
-/// [`enforce_table`] is not asked: it exists because plugin SQL names no blog,
-/// and this statement always does.
+/// only a network wide search on the network host spans every blog. The blog
+/// host refusal of [`enforce_table`] is not asked of the semantic provider
+/// (it exists because plugin SQL names no blog, and this statement always
+/// does), and `network_wide` is honoured for that provider only; any other
+/// plugin that declares such a table is refused on a blog host and kept to its
+/// own blog, as a structured read of it would be.
 async fn do_similarity_search(
     policy: &DbPolicy,
     pool: &PgPool,
@@ -553,6 +572,13 @@ async fn do_similarity_search(
         warn!(denied = %msg, "plugin similarity search rejected: table outside allowlist");
         host_errors::ERR_TABLE_NOT_DECLARED
     })?;
+    // Only the semantic provider may read a per blog embedding table across the
+    // blog host refusal and span blogs; a plugin that merely declares the table
+    // is held to what a structured read of it would be.
+    let provider = policy.plugin_name() == crate::gather::ranked::SEMANTIC_PROVIDER;
+    if !provider {
+        refuse_per_blog_on_blog_host([request.table.as_str()])?;
+    }
     if request.vector.is_empty()
         || request.vector.len() > SIMILARITY_MAX_DIMENSIONS
         || request.vector.iter().any(|f| !f.is_finite())
@@ -571,7 +597,7 @@ async fn do_similarity_search(
             .join(",")
     );
     let tenant = crate::tenant_scope::current()
-        .filter(|scope| !(request.network_wide && scope.network_host))
+        .filter(|scope| !(provider && request.network_wide && scope.network_host))
         .map(|scope| scope.tenant);
 
     let table = &request.table;
@@ -587,11 +613,11 @@ async fn do_similarity_search(
     let limit_slot = params.len() + 1;
     params.push(serde_json::json!(request.limit));
     let sql = format!(
-        "SELECT item_id, (embedding <=> $1::vector) AS distance, field_name \
+        "SELECT item_id \
          FROM {table} WHERE model = $2{filter} \
          ORDER BY embedding <=> $1::vector LIMIT ${limit_slot}"
     );
-    fetch_rows(pool, &sql, &params, Access::ReadOnly).await
+    fetch_rows_within(pool, &sql, &params, Access::ReadOnly, SIMILARITY_TIMEOUT_MS).await
 }
 
 /// One statement a structured call builds: SQL over placeholders, the values
@@ -2109,6 +2135,35 @@ mod tests {
         })
         .await;
         assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
+    }
+
+    /// A plugin that merely declares `item_embeddings` gets no similarity search
+    /// of it on a blog host; the semantic provider is the one that does (its
+    /// statement names the blog), so it gets as far as the database.
+    #[tokio::test]
+    async fn only_the_semantic_provider_searches_embeddings_on_a_blog_host() {
+        let request = r#"{"table":"item_embeddings","vector":[0.1],"model":"m","limit":5}"#;
+        let other = DbPolicy::from_parts("probe", ["item_embeddings".to_string()], false);
+        let refused = crate::tenant_scope::scope(on_blog(), async {
+            do_similarity_search(&other, &lazy_pool(), request)
+                .await
+                .unwrap_err()
+        })
+        .await;
+        assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
+
+        let provider = DbPolicy::from_parts(
+            crate::gather::ranked::SEMANTIC_PROVIDER,
+            ["item_embeddings".to_string()],
+            false,
+        );
+        let reached_the_database = crate::tenant_scope::scope(on_blog(), async {
+            do_similarity_search(&provider, &lazy_pool(), request)
+                .await
+                .unwrap_err()
+        })
+        .await;
+        assert_eq!(reached_the_database, host_errors::ERR_SQL_FAILED);
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ mod common;
 
 use common::{run_test, shared_app};
 use std::collections::HashMap;
-use trovato_kernel::gather::ranked::{Candidates, RankedCandidateProvider, RankedProviders};
+use trovato_kernel::gather::ranked::{Candidates, RankedProviders};
 use trovato_kernel::gather::{
     FilterOperator, FilterValue, QueryContext, QueryDefinition, QueryDisplay, QueryFilter,
 };
