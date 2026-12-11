@@ -79,10 +79,18 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3006 filtered ou
 
 `crate::test_log::capture_logs(level, f)` captures through one subscriber
 installed as the process default, once, the first time any test captures.
-Its outer layer answers every callsite with `Interest::sometimes()`, so no
-callsite can be cached as never (`Interest::and` of `sometimes` with anything
-is `sometimes`, and with a global dispatcher always live, `has_just_one` can
-only hold when it is the only one). It then decides per event, on the
+Its outer layer answers every callsite with `Interest::sometimes()`, so once
+it is installed no callsite can be cached as never (`Interest::and` of
+`sometimes` with anything is `sometimes`, and with a global dispatcher always
+live, `has_just_one` can only hold when it is the only one). One window is
+left at installation: a thread that began registering a callsite before the
+global subscriber existed can store its `never` after the installing rebuild.
+So `capture_logs` calls `tracing::callsite::rebuild_interest_cache()` after
+installing, at the start of every capture, which recomputes every callsite
+with the global subscriber live. The integration tests remove the same cause
+the same way, with a global `NoSubscriber`
+(`kernel-test-common`'s `scoped_subscribers_see_every_callsite`); the unit
+tests need a global subscriber that also captures, so they cannot share it. It then decides per event, on the
 emitting thread, whether that thread is inside `capture_logs` and at what
 level; a `fmt` layer writes the event into that thread's buffer. A thread
 that is not capturing gets nothing written and other tests' scoped

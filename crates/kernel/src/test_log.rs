@@ -10,9 +10,12 @@
 //! live one, a callsite first reached on another thread (one with no
 //! subscriber of its own, as most test threads are) is cached as never
 //! enabled, which hid the event from the capturing test. The global capture
-//! answers every callsite with "sometimes", so no callsite can be cached as
-//! never, and decides per event, on the emitting thread, whether that thread
-//! is capturing.
+//! answers every callsite with "sometimes", so once it is installed no
+//! callsite can be cached as never, and decides per event, on the emitting
+//! thread, whether that thread is capturing. The integration tests remove the
+//! same cause the same way, with a global `NoSubscriber`
+//! (`kernel-test-common`'s `scoped_subscribers_see_every_callsite`); the unit
+//! tests need a global subscriber that also captures.
 
 use std::cell::RefCell;
 
@@ -100,6 +103,10 @@ fn install() {
 /// If called inside another `capture_logs` on the same thread.
 pub(crate) fn capture_logs<R>(level: Level, f: impl FnOnce() -> R) -> (R, String) {
     install();
+    // A thread that began registering a callsite before the global subscriber
+    // existed may have stored its `never` after the rebuild installing it ran.
+    // Rebuilding again, now that the global subscriber is live, corrects it.
+    tracing::callsite::rebuild_interest_cache();
     CAPTURE.with(|capture| {
         let mut capture = capture.borrow_mut();
         assert!(capture.is_none(), "capture_logs does not nest");
