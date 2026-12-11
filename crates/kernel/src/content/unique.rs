@@ -6,7 +6,7 @@
 //! kinds of field take it ([`takes_unique`]): `Text`, `Email`, `Integer`,
 //! `Link`, `Telephone` and `Date`.
 //!
-//! A value's key ([`value_key`]) is its normalized form: trimmed, Unicode
+//! A value's key ([`UniqueField::value_key`]) is its normalized form: trimmed, Unicode
 //! NFC, lower cased for an `Email` (and for a `Text` whose `unique` says
 //! `case_insensitive`), the whole number of an `Integer`, the date of a
 //! `Date`, the URI of a `Link` and the E.164 form of a `Telephone` (its

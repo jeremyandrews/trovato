@@ -1,7 +1,7 @@
 -- BG11 part 4a: unique fields.
 --
 -- `item_unique` holds one claim per value of a unique field: the blog, the
--- item type, the field and the value's key (`content::unique::value_key`:
+-- item type, the field and the value's key (`content::unique::UniqueField::value_key`:
 -- `v:` and the normalized value, or `h:` and its SHA-256 hex when it is longer
 -- than 256 bytes). The primary key is what makes a field unique: a second
 -- item of the type on the blog cannot claim a key another holds, whatever
