@@ -7,10 +7,11 @@
 //! `Link`, `Telephone` and `Date`.
 //!
 //! A value's key ([`UniqueField::value_key`]) is its normalized form: trimmed, Unicode
-//! NFC, lower cased for an `Email` (and for a `Text` whose `unique` says
+//! NFC, lower cased (and in NFC again) for an `Email` (and for a `Text` whose `unique` says
 //! `case_insensitive`), the whole number of an `Integer`, the date of a
-//! `Date`, the URI of a `Link` and the E.164 form of a `Telephone` (its
-//! entered text when it has none). The stored key is `v:` and that form when
+//! `Date`, the URI of a `Link` and the E.164 form of a `Telephone`'s entered
+//! text ([`crate::content::field_value::telephone_e164`]; the text itself
+//! when it has none). The stored key is `v:` and that form when
 //! it is at most [`MAX_PLAIN_KEY_BYTES`] bytes, otherwise `h:` and the
 //! SHA-256 hex of it: the prefixes are disjoint, so a short value that reads
 //! like a digest never equals a long value's key.
@@ -157,6 +158,13 @@ fn text_form(text: &str) -> String {
     text.trim().nfc().collect()
 }
 
+/// Lower cased and in Unicode NFC again: lower casing can leave a
+/// decomposed sequence (`J` and a combining caron lower case to `j` and the
+/// caron, where `ǰ` is one code point).
+fn lower_form(text: &str) -> String {
+    text.to_lowercase().nfc().collect()
+}
+
 /// The normalized form of one value of a field of `field_type`, or `None`
 /// when it holds nothing.
 fn normalized(field_type: &FieldType, case_insensitive: bool, value: &Value) -> Option<String> {
@@ -169,14 +177,15 @@ fn normalized(field_type: &FieldType, case_insensitive: bool, value: &Value) -> 
         FieldType::Date => crate::content::constraints::date_of(value)?
             .format("%Y-%m-%d")
             .to_string(),
+        // From the entered text, whatever `e164` the value carries: a writer
+        // that stores a value as given (config import) has none, and the
+        // write check refuses one that disagrees with the text.
         FieldType::Telephone => {
-            let e164 = value.get("e164").and_then(Value::as_str);
-            match e164 {
-                Some(e164) => text_form(e164),
-                None => text_form(inner.as_str()?),
-            }
+            let entered = inner.as_str()?;
+            crate::content::field_value::telephone_e164(entered)
+                .unwrap_or_else(|| text_form(entered))
         }
-        FieldType::Email => text_form(inner.as_str()?).to_lowercase(),
+        FieldType::Email => lower_form(&text_form(inner.as_str()?)),
         FieldType::Text { .. } => {
             let text = match inner {
                 Value::String(s) => text_form(s),
@@ -184,7 +193,7 @@ fn normalized(field_type: &FieldType, case_insensitive: bool, value: &Value) -> 
                 _ => return None,
             };
             if case_insensitive {
-                text.to_lowercase()
+                lower_form(&text)
             } else {
                 text
             }
@@ -272,6 +281,42 @@ mod tests {
         assert_eq!(
             key(FieldType::Telephone, json!(true), json!("044 668 18 00")).as_deref(),
             Some("v:044 668 18 00")
+        );
+    }
+
+    #[test]
+    fn a_telephone_stored_without_its_e164_has_the_key_of_one_stored_with_it() {
+        let canonical = key(
+            FieldType::Telephone,
+            json!(true),
+            json!({ "value": "+41 44 668 18 00", "e164": "+41446681800" }),
+        );
+        assert_eq!(
+            key(FieldType::Telephone, json!(true), json!("+41 44 668 18 00")),
+            canonical
+        );
+        assert_eq!(
+            key(
+                FieldType::Telephone,
+                json!(true),
+                json!({ "value": "0041 44 668 18 00" })
+            ),
+            canonical
+        );
+    }
+
+    #[test]
+    fn a_lower_cased_value_is_nfc_again() {
+        // `J` and a combining caron has no composed form; lower cased it is
+        // `j` and the caron, which composes to `ǰ`.
+        let ci = json!({ "case_insensitive": true });
+        assert_eq!(
+            key(text(), ci.clone(), json!("J\u{30C}")),
+            key(text(), ci, json!("\u{1F0}"))
+        );
+        assert_eq!(
+            key(FieldType::Email, json!(true), json!("J\u{30C}@example.com")),
+            key(FieldType::Email, json!(true), json!("\u{1F0}@example.com"))
         );
     }
 

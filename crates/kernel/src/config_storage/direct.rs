@@ -1190,7 +1190,18 @@ impl DirectConfigStorage {
             );
         }
         // The row as it was, locked, for the upsert's side effects: the
-        // unique values it held and may release.
+        // unique values it held and may release. An id no row has yet has
+        // nothing to lock, so imports of one id first take a lock of their
+        // own: two that both found no row would otherwise each claim as a
+        // create, and the second, an update of the first, would keep the
+        // first's claims beside its own.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('config_item:' || $1::text, 0))",
+        )
+        .bind(item.id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to lock the item's id")?;
         let stored: Option<(String, serde_json::Value)> =
             sqlx::query_as("SELECT type, fields FROM item WHERE id = $1 FOR UPDATE")
                 .bind(item.id)
@@ -1263,7 +1274,6 @@ impl DirectConfigStorage {
                 fields: &item.fields,
             }),
             crate::content::item_write::WriteStage::Row,
-            None,
         )
         .await?;
         tx.commit().await.context("failed to commit item import")?;

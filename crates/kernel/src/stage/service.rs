@@ -374,6 +374,17 @@ impl StageService {
             .begin()
             .await
             .context("failed to start the discard")?;
+        // A pending revision's item row first, as a stage or Live save of it
+        // locks it: the release of what the revision alone held reads what
+        // the item's other holders hold, and a save of the item must not
+        // commit a claim between that read and the release.
+        if let DiscardTarget::Revision(id) = &target {
+            sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .context("failed to lock the revision's item")?;
+        }
         let removed = discard_set(&mut tx, stage_id, entity_key, &target, true).await?;
 
         for id in &removed.menu_links {
@@ -464,7 +475,6 @@ impl StageService {
                     }),
                     None,
                     crate::content::item_write::WriteStage::Pending(stage_id),
-                    None,
                 )
                 .await?;
             }

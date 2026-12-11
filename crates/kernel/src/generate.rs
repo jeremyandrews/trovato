@@ -485,7 +485,6 @@ async fn claim_unique_values(
                     fields,
                 }),
                 crate::content::item_write::WriteStage::Row,
-                Some(&definitions),
             )
             .await
             .context("claiming the generated posts' unique values")?;

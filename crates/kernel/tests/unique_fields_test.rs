@@ -655,6 +655,64 @@ fn a_discard_frees_the_value_the_stage_added() {
     });
 }
 
+/// A discard of a pending revision waits for a save of the item in progress
+/// (which holds the item's row lock): the release reads what the item's
+/// other holders hold only once that save's claims are committed.
+#[test]
+fn a_discard_waits_for_a_save_of_the_item_in_progress() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = content_type(app, "discard_lock", unique_fields()).await;
+        let s = stage(app, "bg11uw").await;
+        let marker = suffix();
+        let (live, added) = (email("live", &marker), email("added", &marker));
+        let item = create(app, &t, json!({ "field_email": live }))
+            .await
+            .unwrap();
+        app.state
+            .items()
+            .update_in_stage(
+                item.id,
+                set_fields(json!({ "field_email": added })),
+                s,
+                &admin(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut save = app.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+            .bind(item.id)
+            .execute(&mut *save)
+            .await
+            .unwrap();
+        let key = format!("revision:{}", item.id);
+        let user = admin();
+        let stages = app.stage();
+        let mut discard = Box::pin(stages.discard(s, &user, &key));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(400), &mut discard)
+                .await
+                .is_err(),
+            "the discard waits for the save holding the item's row"
+        );
+        save.commit().await.unwrap();
+        discard
+            .await
+            .expect("the discard runs once the save is done");
+        assert_eq!(
+            claims(app, &t).await,
+            vec![(
+                "field_email".to_string(),
+                format!("v:{live}"),
+                item.id,
+                None
+            )]
+        );
+    });
+}
+
 // =============================================================================
 // The other writers
 // =============================================================================
@@ -710,6 +768,111 @@ fn two_rows_of_one_import_file_with_one_value_are_refused() {
         import(app, &[import_line(b, &t, json!({ "field_email": value }))])
             .await
             .expect_err("a value a stored item holds is refused");
+    });
+}
+
+/// A type change by `trovato import` claims, in the new type, what the item's
+/// row and its open stage revisions hold, and the old type's claims go.
+#[test]
+fn a_type_change_claims_what_the_items_stage_revisions_hold() {
+    run_test(async {
+        let app = shared_app().await;
+        let from = content_type(app, "retype_from", unique_fields()).await;
+        let to = content_type(app, "retype_to", unique_fields()).await;
+        let s = stage(app, "bg11ur").await;
+        let marker = suffix();
+        let (live, pending) = (email("live", &marker), email("pending", &marker));
+        let id = Uuid::now_v7();
+        import(
+            app,
+            &[import_line(id, &from, json!({ "field_email": live }))],
+        )
+        .await
+        .expect("the item imports");
+        app.state
+            .items()
+            .update_in_stage(
+                id,
+                set_fields(json!({ "field_email": pending })),
+                s,
+                &admin(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        import(app, &[import_line(id, &to, json!({ "field_email": live }))])
+            .await
+            .expect("the type changes");
+        assert!(
+            claims(app, &from).await.is_empty(),
+            "the old type's claims go"
+        );
+        assert_eq!(
+            claims(app, &to).await,
+            vec![
+                ("field_email".to_string(), format!("v:{live}"), id, None),
+                (
+                    "field_email".to_string(),
+                    format!("v:{pending}"),
+                    id,
+                    Some(s)
+                ),
+            ],
+            "the row's value and the stage revision's, each where it is held"
+        );
+        let refused = create(app, &to, json!({ "field_email": pending }))
+            .await
+            .expect_err("the stage revision's value is held in the new type");
+        assert_eq!(refusals(&refused), unique_on("field_email"));
+    });
+}
+
+/// Two config imports of one item id no row has yet, at once: the item
+/// holds the claims of what is stored, not also those of the import it
+/// replaced.
+#[test]
+fn concurrent_config_imports_of_one_new_item_leave_the_claims_of_what_is_stored() {
+    run_test(async {
+        let app = shared_app().await;
+        let t = content_type(app, "config_race", unique_fields()).await;
+        let marker = suffix();
+        for round in 0..5 {
+            let id = Uuid::now_v7();
+            let item = |value: String| {
+                let item: trovato_kernel::config_storage::ConfigItem =
+                    serde_json::from_value(json!({
+                        "id": id, "type": t, "title": format!("bg11u {id}"),
+                        "fields": { "field_email": value },
+                    }))
+                    .expect("a config item");
+                trovato_kernel::config_storage::ConfigEntity::Item(item)
+            };
+            let (a, b) = (
+                item(email(&format!("a{round}"), &marker)),
+                item(email(&format!("b{round}"), &marker)),
+            );
+            let (saved_a, saved_b) =
+                tokio::join!(app.config_storage().save(&a), app.config_storage().save(&b));
+            saved_a.expect("the first import saves");
+            saved_b.expect("the second import saves");
+            let stored: Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            let held: Vec<String> = claims(app, &t)
+                .await
+                .into_iter()
+                .filter(|c| c.2 == id)
+                .map(|c| c.1)
+                .collect();
+            assert_eq!(
+                held,
+                vec![format!("v:{}", stored["field_email"].as_str().unwrap())],
+                "round {round}: the claims are the stored value's"
+            );
+        }
     });
 }
 
@@ -962,6 +1125,26 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
             .expect_err("a settings write refuses it too");
         assert!(claims(app, &held).await.is_empty());
 
+        // Changing the rule of a unique field with values changes their keys:
+        // refused the same way, and its claims stay as they were.
+        let rule = content_type(app, "rule", unique_fields()).await;
+        create(app, &rule, json!({ "field_code": "ABC" }))
+            .await
+            .unwrap();
+        let error = import_type_with_unique(
+            app,
+            &rule,
+            "field_code",
+            Some(json!({ "case_insensitive": true })),
+        )
+        .await
+        .expect_err("a rule change on a field with values is refused");
+        assert!(
+            format!("{error:#}").contains("backfill"),
+            "the refusal says the backfill comes later: {error:#}"
+        );
+        assert_eq!(keys(app, &rule, "field_code").await, vec!["v:ABC"]);
+
         // A type with no items: it saves, and from then on writes claim.
         let empty = content_type(app, "empty", plain.clone()).await;
         import_type_with_unique(app, &empty, "field_email", Some(json!(true)))
@@ -1033,23 +1216,56 @@ fn unique_is_refused_on_a_field_with_values_and_turning_it_off_deletes_the_claim
     });
 }
 
-/// The claims an item holds never outlive it: after a test's items are
-/// deleted, its type holds none. (Run on the claims of this test's own type.)
+/// A create that read the type's definitions before `unique` was turned on,
+/// and writes while the change is still open, waits for it and claims: the
+/// write judges against the definitions as they are once it holds the type's
+/// unique lock, not as it read them before its transaction.
 #[test]
-fn an_items_claims_go_when_it_is_deleted() {
+fn a_create_racing_unique_being_turned_on_claims_its_value() {
     run_test(async {
         let app = shared_app().await;
-        let t = content_type(app, "gone", unique_fields()).await;
-        let marker = suffix();
-        let item = create(
-            app,
-            &t,
-            json!({ "field_email": email("gone", &marker), "field_many": ["a", "b"] }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(claims(app, &t).await.len(), 3);
-        assert!(app.state.items().delete(item.id, &admin()).await.unwrap());
-        assert!(claims(app, &t).await.is_empty());
+        let plain = json!([
+            { "field_name": "field_email", "field_type": "Email", "label": "Email" }
+        ]);
+        let t = content_type(app, "turn_on", plain).await;
+        let mut settings: Value =
+            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+                .bind(&t)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        settings["fields"][0]["settings"] = json!({ "constraints": { "unique": true } });
+        let value = email("turn-on", &suffix());
+
+        let mut change = app.db.begin().await.unwrap();
+        sqlx::query("UPDATE item_type SET settings = $2 WHERE type = $1")
+            .bind(&t)
+            .bind(&settings)
+            .execute(&mut *change)
+            .await
+            .expect("unique turns on: the field holds no value yet");
+        let mut write = Box::pin(create(app, &t, json!({ "field_email": value })));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(400), &mut write)
+                .await
+                .is_err(),
+            "the create waits for the open definition change"
+        );
+        change.commit().await.unwrap();
+        let item = write.await.expect("the create saves");
+        assert_eq!(
+            claims(app, &t).await,
+            vec![(
+                "field_email".to_string(),
+                format!("v:{value}"),
+                item.id,
+                None
+            )],
+            "its value is claimed"
+        );
+        let refused = create(app, &t, json!({ "field_email": value }))
+            .await
+            .expect_err("the value is held");
+        assert_eq!(refusals(&refused), unique_on("field_email"));
     });
 }

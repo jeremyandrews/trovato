@@ -29,24 +29,52 @@ CREATE INDEX IF NOT EXISTS item_unique_item ON item_unique (item_id);
 -- declaration, a config import, plain SQL), two rules hold, here where every
 -- writer passes:
 --
--- * `unique` is turned on only for a field that holds no value yet, on any
---   item of the type or any stage's pending revision of one. The backfill
---   that claims existing values comes later (BG11p4b); until then such a
---   definition is refused.
--- * A field whose `unique` is turned off, or that is removed, loses its
---   claims.
+-- * `unique` is turned on, or its rule changed (`case_insensitive`, or the
+--   field's kind, which decide its keys), only for a field that holds no
+--   value yet, on any item of the type or any stage's pending revision of
+--   one. The backfill that claims existing values comes later (BG11p4b);
+--   until then such a definition is refused.
+-- * A field whose `unique` is turned off, or whose rule changed, or that is
+--   removed, loses its claims.
 --
--- A blog's own copy of a type (`blog_item_type`) judges that blog's items
--- and claims only.
+-- A blog's own type (`blog_item_type`) judges that blog's items and claims
+-- only; its name is never a network type's.
+--
+-- The first rule takes `hashtext('item_unique:' || type)` exclusively before
+-- it looks for values. An item write that changes values takes it shared and
+-- then reads the type's definitions, so a write that read the definitions
+-- before the change either sees the change, or holds the lock until its
+-- values are committed and found here.
+CREATE OR REPLACE FUNCTION item_unique_rules(settings JSONB) RETURNS JSONB
+LANGUAGE sql IMMUTABLE AS $$
+    -- Each unique field's name, with what decides its keys: its kind and
+    -- whether a Text field compares lower cased.
+    SELECT COALESCE(jsonb_object_agg(f ->> 'field_name', jsonb_build_object(
+               'kind', CASE jsonb_typeof(f -> 'field_type')
+                           WHEN 'string' THEN f ->> 'field_type'
+                           WHEN 'object' THEN (SELECT min(k) FROM jsonb_object_keys(f -> 'field_type') k)
+                       END,
+               'case_insensitive', COALESCE(
+                   f -> 'settings' -> 'constraints' -> 'unique' -> 'case_insensitive' = 'true'::jsonb,
+                   false))), '{}'::jsonb)
+    FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(settings -> 'fields') = 'array'
+             THEN settings -> 'fields' ELSE '[]'::jsonb END) AS f
+    WHERE COALESCE(f -> 'settings' -> 'constraints' -> 'unique', 'false'::jsonb)
+          NOT IN ('false'::jsonb, 'null'::jsonb)
+$$;
+
 CREATE OR REPLACE FUNCTION item_unique_definition_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
     blog UUID;
     old_settings JSONB;
     old_type TEXT;
-    new_unique TEXT[];
-    old_unique TEXT[] := ARRAY[]::TEXT[];
-    turned_on TEXT;
+    new_rules JSONB;
+    old_rules JSONB;
+    stored_rules JSONB;
+    field TEXT;
+    locked BOOLEAN := false;
 BEGIN
     IF TG_TABLE_NAME = 'blog_item_type' THEN
         blog := NEW.tenant_id;
@@ -64,37 +92,32 @@ BEGIN
         SELECT t.settings, t.type INTO old_settings, old_type
         FROM blog_item_type t WHERE t.tenant_id = blog AND t.type = NEW.type;
     END IF;
-    SELECT COALESCE(array_agg(f ->> 'field_name'), ARRAY[]::TEXT[]) INTO new_unique
-    FROM jsonb_array_elements(
-        CASE WHEN jsonb_typeof(NEW.settings -> 'fields') = 'array'
-             THEN NEW.settings -> 'fields' ELSE '[]'::jsonb END) AS f
-    WHERE COALESCE(f -> 'settings' -> 'constraints' -> 'unique', 'false'::jsonb)
-          NOT IN ('false'::jsonb, 'null'::jsonb);
-    SELECT COALESCE(array_agg(f ->> 'field_name'), ARRAY[]::TEXT[]) INTO old_unique
-    FROM jsonb_array_elements(
-        CASE WHEN jsonb_typeof(old_settings -> 'fields') = 'array'
-             THEN old_settings -> 'fields' ELSE '[]'::jsonb END) AS f
-    WHERE COALESCE(f -> 'settings' -> 'constraints' -> 'unique', 'false'::jsonb)
-          NOT IN ('false'::jsonb, 'null'::jsonb);
+    new_rules := item_unique_rules(NEW.settings);
+    old_rules := CASE WHEN old_type = NEW.type THEN item_unique_rules(old_settings)
+                      ELSE '{}'::jsonb END;
 
-    FOREACH turned_on IN ARRAY new_unique LOOP
-        CONTINUE WHEN turned_on = ANY(old_unique) AND old_type = NEW.type;
+    FOR field IN SELECT jsonb_object_keys(new_rules) LOOP
+        CONTINUE WHEN old_rules -> field = new_rules -> field;
+        IF NOT locked THEN
+            PERFORM pg_advisory_xact_lock(hashtext('item_unique:' || NEW.type));
+            locked := true;
+        END IF;
         IF EXISTS (
             SELECT 1 FROM item i
             WHERE i.type = NEW.type AND (blog IS NULL OR i.tenant_id = blog)
-              AND COALESCE(i.fields -> turned_on, 'null'::jsonb)
+              AND COALESCE(i.fields -> field, 'null'::jsonb)
                   NOT IN ('null'::jsonb, '""'::jsonb, '[]'::jsonb)
         ) OR EXISTS (
             SELECT 1 FROM stage_item_revision p
             JOIN item i ON i.id = p.item_id
             JOIN item_revision r ON r.id = p.revision_id
             WHERE i.type = NEW.type AND (blog IS NULL OR i.tenant_id = blog)
-              AND COALESCE(r.fields -> turned_on, 'null'::jsonb)
+              AND COALESCE(r.fields -> field, 'null'::jsonb)
                   NOT IN ('null'::jsonb, '""'::jsonb, '[]'::jsonb)
         ) THEN
             RAISE EXCEPTION
-                'field ''%'' of type ''%'' already holds values: unique can be turned on only for a field with none until the backfill that checks existing values comes (BG11p4b)',
-                turned_on, NEW.type
+                'field ''%'' of type ''%'' already holds values: unique can be turned on, or its rule changed, only for a field with none until the backfill that checks existing values comes (BG11p4b)',
+                field, NEW.type
                 USING ERRCODE = 'check_violation';
         END IF;
     END LOOP;
@@ -102,11 +125,13 @@ BEGIN
     -- On the insert half of an upsert the update half follows and does this
     -- with the same rows; a plain insert of a new type has nothing to delete.
     IF TG_OP = 'UPDATE' THEN
+        stored_rules := item_unique_rules(OLD.settings);
         DELETE FROM item_unique u
         WHERE u.item_type = OLD.type
           AND (blog IS NULL OR u.tenant_id = blog)
-          AND u.field = ANY(old_unique)
-          AND NOT (u.field = ANY(new_unique) AND OLD.type = NEW.type);
+          AND stored_rules ? u.field
+          AND (OLD.type IS DISTINCT FROM NEW.type
+               OR (new_rules -> u.field) IS DISTINCT FROM (stored_rules -> u.field));
     END IF;
     RETURN NEW;
 END;

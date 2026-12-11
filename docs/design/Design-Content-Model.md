@@ -210,13 +210,13 @@ within one type on one blog, and the database decides it, for every writer.
 not part of the key). `value_key` (`content::unique`) is the normalized value:
 trimmed and in Unicode NFC, lower cased for `Email` and for a
 `case_insensitive` `Text`, the whole number of an `Integer`, the date of a
-`Date`, the URI of a `Link`, the E.164 form of a `Telephone` (its entered text
-when it has none); stored as `v:` and that value when it is at most 256 bytes,
+`Date`, the URI of a `Link`, the E.164 form of a `Telephone`'s entered text
+(the text itself when it has none), and in NFC again after lower casing; stored as `v:` and that value when it is at most 256 bytes,
 otherwise `h:` and its SHA-256 hex, so the two never meet. Each value of a
 multi value field is a claim; a value repeated within one item is one.
 
 **`apply_row_effects`.** The claims are written by
-`content::item_write::apply_row_effects(tx, old, new, stage, definitions)`,
+`content::item_write::apply_row_effects(tx, old, new, stage)`,
 the one function for an item row's side effects, called in the write's own
 transaction by every writer: `ItemService` creates, updates and stage saves
 (through `Item::create_with_file_refs`, `Item::update_with_file_refs` and
@@ -225,8 +225,14 @@ items, `trovato generate`, a stage publish and a stage discard. It inserts the
 keys the write adds with `INSERT ... ON CONFLICT DO NOTHING RETURNING`; a key
 another item holds is the `unique` refusal of its field, and the transaction
 rolls back, so two concurrent creates of one value give one item and one
-refusal. A write of a type with no unique field, or one that leaves the fields
-as they were, runs no statement for it. Later parts add their effects
+refusal. A key that was held when the insert ran but is free when its holder
+is read is claimed again. A write that leaves the type and fields as they
+were runs no statement for it; any other takes the type's shared unique lock
+and reads the type's definitions (two statements), so it judges against the
+definitions as they are, not as the writer read them before its transaction.
+The caller holds the item's row lock, so two writes of one item's claims never
+interleave. A type change claims, in the new type, what the row and each open
+stage revision of the item hold. Later parts add their effects
 (aggregate deltas, tag parent edges, item references) to the same function.
 
 **Stages.** An item holds the keys of its row's values and of each open stage
@@ -238,11 +244,14 @@ uniqueness, because the stage's values were claimed when they were saved. A
 discard releases what only the discarded revision held.
 
 **Turning it on and off.** Until the backfill that claims existing values
-lands (BG11p4b), `unique` can be turned on only for a field that holds no
+lands (BG11p4b), `unique` can be turned on, or its rule changed (its
+`case_insensitive`, or the field's kind), only for a field that holds no
 value on any item of the type (or any stage revision of one); a trigger on
 `item_type` and `blog_item_type` refuses it otherwise, whatever writes the
-definition (the admin, a plugin's declaration, a config import). Turning it
-off, or removing the field, deletes the field's claims in the same statement.
+definition (the admin, a plugin's declaration, a config import). It takes the
+type's unique lock exclusively first, so an item write that read the
+definitions before the change waits or is waited for. Turning it off, or
+removing the field, deletes the field's claims in the same statement.
 
 ### Saving an item
 

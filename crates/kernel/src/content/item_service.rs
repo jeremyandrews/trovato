@@ -1228,14 +1228,13 @@ impl ItemService {
         // An item created without `fields` is stored with none, so it is
         // judged as an empty map: a required field refuses it.
         let fields = input.fields.get_or_insert_with(|| serde_json::json!({}));
-        let (refs, locked) = self
+        let (refs, _) = self
             .checked_file_references(&input.item_type, Some(fields), None)
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
 
-        // Create the item in the database, with its row's side effects (its
-        // unique claims) judged against the definitions just read.
+        // Create the item in the database
         let item = Item::create_with_file_refs(
             &self.inner.pool,
             input,
@@ -1243,7 +1242,6 @@ impl ItemService {
             created,
             moderated_state,
             group,
-            Some(locked.definitions()),
         )
         .await?;
 
@@ -1282,15 +1280,13 @@ impl ItemService {
     /// id and dates its file gives, inside its own transaction, and so cannot
     /// go through [`Self::create`]. `previous` is the stored fields on a
     /// change, as on an update: a value the write leaves as it was is not
-    /// judged again. Returned with the file references are the type's field
-    /// definitions the check read, for the write's row effects
-    /// ([`crate::content::item_write::apply_row_effects`]).
+    /// judged again.
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
         fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
-    ) -> Result<(FileReferences, Vec<trovato_sdk::types::FieldDefinition>)> {
+    ) -> Result<FileReferences> {
         self.validate_page_builder_fields(
             item_type,
             Some(fields),
@@ -1303,7 +1299,7 @@ impl ItemService {
             .await?;
         self.checked_file_references(item_type, Some(fields), previous)
             .await
-            .map(|(refs, locked)| (refs, locked.definitions().to_vec()))
+            .map(|(refs, _)| refs)
     }
 
     /// Change a stored item from type `from` to type `to` inside the

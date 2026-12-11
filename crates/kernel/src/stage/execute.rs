@@ -873,7 +873,6 @@ async fn publish_revisions(
                 fields: &fields,
             }),
             crate::content::item_write::WriteStage::Row,
-            definitions.get(&item_type).map(Vec::as_slice),
         )
         .await?;
     }
