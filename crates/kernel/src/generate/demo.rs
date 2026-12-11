@@ -415,7 +415,6 @@ pub async fn seed(
                     id: item,
                     item_type: ITEM_TYPE,
                     fields: &fields,
-                    status: 1,
                 }),
                 crate::content::item_write::WriteStage::Row,
             )

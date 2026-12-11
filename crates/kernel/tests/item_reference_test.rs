@@ -324,6 +324,32 @@ fn trovato_import_writes_a_row_per_reference() {
     });
 }
 
+/// `trovato import` of a source whose line comes before the line that
+/// creates its target: the target's row is written all the same.
+#[test]
+fn an_import_naming_an_item_a_later_line_creates_writes_its_row() {
+    run_test(async {
+        let app = shared_app().await;
+        let (target, source) = types(app, "order").await;
+        let (a, _) = targets(app, &target).await;
+        let id = Uuid::now_v7();
+        let later = Uuid::now_v7();
+        import(
+            app,
+            &[
+                import_line(
+                    id,
+                    &source,
+                    json!({ "field_ref": later.to_string(), "field_refs": [a.to_string()] }),
+                ),
+                import_line(later, &target, json!({})),
+            ],
+        )
+        .await;
+        assert_eq!(rows_of(app, &[id]).await, two_rows(later, a, id));
+    });
+}
+
 fn config_item(
     id: Uuid,
     item_type: &str,
@@ -363,6 +389,49 @@ fn config_import_of_an_item_writes_a_row_per_reference() {
             rows_of(app, &[id]).await,
             vec![row(b, id, "field_refs", LIVE, true)]
         );
+    });
+}
+
+/// The YAML of a config item file (its fields in flow style, as JSON).
+fn config_item_yaml(id: Uuid, item_type: &str, fields: &Value) -> String {
+    format!("id: {id}\ntype: {item_type}\ntitle: bg15b {id}\nstatus: 1\nfields: {fields}\n")
+}
+
+/// `trovato config import` of a source whose file sorts before the file of
+/// its target: the target's row is written all the same.
+#[test]
+fn a_config_import_naming_an_item_a_later_file_holds_writes_its_row() {
+    run_test(async {
+        let app = shared_app().await;
+        let (target, source) = types(app, "cfgorder").await;
+        let (a, _) = targets(app, &target).await;
+        // Ids in time order, so the source's file sorts first.
+        let id = Uuid::now_v7();
+        let later = Uuid::now_v7();
+        let dir = tempfile::tempdir().expect("a config directory");
+        std::fs::write(
+            dir.path().join(format!("item.{id}.yml")),
+            config_item_yaml(
+                id,
+                &source,
+                &json!({ "field_ref": later.to_string(), "field_refs": [a.to_string()] }),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(format!("item.{later}.yml")),
+            config_item_yaml(later, &target, &json!({})),
+        )
+        .unwrap();
+        trovato_kernel::config_storage::yaml::import_config(
+            app.config_storage().as_ref(),
+            &app.db,
+            dir.path(),
+            false,
+        )
+        .await
+        .expect("the config import");
+        assert_eq!(rows_of(app, &[id]).await, two_rows(later, a, id));
     });
 }
 
@@ -525,6 +594,90 @@ fn a_self_reference_writes_no_row() {
             rows_of(app, &[item.id]).await,
             vec![row(a, item.id, "field_refs", LIVE, true)],
             "no row for the item itself, nor for an id that is no item"
+        );
+    });
+}
+
+/// A reference to an item of another blog writes no row, written or
+/// rebuilt.
+#[test]
+fn a_reference_to_another_blogs_item_writes_no_row() {
+    run_test(async {
+        let app = shared_app().await;
+        let (mine, machine) = blog(app, "mine").await;
+        let (theirs, _) = blog(app, "theirs").await;
+        let (target, source) = types(app, "foreign").await;
+        let (foreign, _) = on_blog(theirs, targets(app, &target)).await;
+        let (own, _) = on_blog(mine, targets(app, &target)).await;
+        let item = on_blog(mine, create(app, &source, two_references(foreign, own))).await;
+        let only_own = vec![row(own, item.id, "field_refs", LIVE, true)];
+        assert_eq!(
+            rows_of(app, &[item.id]).await,
+            only_own,
+            "no row names another blog's item"
+        );
+        rebuild_blog(&machine).await;
+        assert_eq!(
+            rows_of(app, &[item.id]).await,
+            only_own,
+            "nor after a rebuild"
+        );
+    });
+}
+
+/// A network wide write of a blog's item (a job or command, outside any
+/// blog's scope) judges it by the blog's own type: a type only that blog
+/// has, whose field names items.
+#[test]
+fn a_network_wide_write_of_a_blogs_item_uses_the_blogs_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let (tenant, _) = blog(app, "owntype").await;
+        let target = content_type(app, "owntype_t", json!([])).await;
+        let source = format!("bg15b_own_{}", &suffix()[8..]);
+        forget_items_of(app, &source);
+        sqlx::query(
+            "INSERT INTO blog_item_type (tenant_id, type, label, settings) \
+             VALUES ($1, $2, $2, $3)",
+        )
+        .bind(tenant)
+        .bind(&source)
+        .bind(json!({ "fields": source_fields(&target) }))
+        .execute(&app.db)
+        .await
+        .expect("the blog's own type");
+        let (a, b) = on_blog(tenant, targets(app, &target)).await;
+        let id = Uuid::now_v7();
+        on_blog(
+            tenant,
+            app.config_storage().save(&config_item(
+                id,
+                &source,
+                json!({ "field_ref": a.to_string() }),
+            )),
+        )
+        .await
+        .expect("the blog's save");
+        assert_eq!(
+            rows_of(app, &[id]).await,
+            vec![row(a, id, "field_ref", LIVE, true)]
+        );
+
+        // Outside any scope, as a network wide job or a command runs.
+        app.state
+            .items()
+            .update(
+                id,
+                set_fields(json!({ "field_refs": [b.to_string()] })),
+                &admin(),
+            )
+            .await
+            .expect("the network wide update")
+            .expect("the item");
+        assert_eq!(
+            rows_of(app, &[id]).await,
+            vec![row(b, id, "field_refs", LIVE, true)],
+            "the network wide write rewrote the rows by the blog's type"
         );
     });
 }
@@ -788,6 +941,68 @@ fn the_rebuild_yields_exactly_the_incremental_rows() {
             before,
             "a second run changes nothing"
         );
+    });
+}
+
+/// The rebuild writes the rows of an item whose id is the nil uuid (config
+/// import accepts one), on a scratch database of its own.
+#[test]
+fn the_rebuild_writes_the_rows_of_the_nil_id() {
+    run_test(async {
+        let db = trovato_test_utils::ScratchDb::create("bg15b_nil").await;
+        trovato_kernel::db::run_migrations(db.pool())
+            .await
+            .expect("migrate");
+        let pool = db.pool();
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, settings) VALUES ($1, $1, 'core', $2)",
+        )
+        .bind("bg15b_nil")
+        .bind(json!({ "fields": source_fields("page") }))
+        .execute(pool)
+        .await
+        .expect("the source type");
+        let target = Uuid::now_v7();
+        for (id, item_type, fields) in [
+            (target, "page", json!({})),
+            (
+                Uuid::nil(),
+                "bg15b_nil",
+                json!({ "field_ref": target.to_string() }),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, \
+                                   promote, sticky, fields, language, item_group_id) \
+                 VALUES ($1, $2, 'bg15b', $3, 1, 1, 1, 0, 0, $4, 'en', $1)",
+            )
+            .bind(id)
+            .bind(item_type)
+            .bind(Uuid::nil())
+            .bind(fields)
+            .execute(pool)
+            .await
+            .expect("an item");
+        }
+        let report = trovato_kernel::content::references::rebuild(
+            pool,
+            trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+        )
+        .await
+        .expect("the rebuild");
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT target_id, source_id, field, stage_id, source_live_published \
+             FROM item_reference",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![row(target, Uuid::nil(), "field_ref", LIVE, true)],
+            "the nil id's row is written"
+        );
+        assert_eq!(report.references, 1);
     });
 }
 

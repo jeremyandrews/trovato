@@ -13,15 +13,19 @@
 //!   after the Live row takes the revision's values, `move_rows` for an
 //!   item made in the stage); a discard deletes them.
 //! - `source_live_published` is true on the Live rows of a source that is
-//!   Live and published, and is kept so when its status or stage changes
-//!   (`sync_published`, `move_rows`).
+//!   Live and published. The `item_reference_published` trigger keeps it
+//!   when the source's status changes, whatever writes it; `move_rows` when
+//!   its stage does.
 //! - No row names its own source, nor an id that is not an item of the
-//!   source's blog; `tenant_id` is the source's blog.
+//!   source's blog; `tenant_id` is the source's blog. A source written before
+//!   its target exists (an import, where records keep their ids and come in
+//!   any order) has its rows written again once the import's items are all
+//!   stored ([`refresh`]).
 //!
 //! [`rebuild`] rewrites every item's rows, a batch of items per transaction:
 //! `trovato references rebuild`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -54,7 +58,7 @@ pub(crate) fn references_in(
 ) -> BTreeSet<Reference> {
     let mut out = BTreeSet::new();
     for definition in definitions.iter().filter(|d| names_items(d)) {
-        let mut ids = Vec::new();
+        let mut ids = BTreeSet::new();
         if let Some(value) = fields.get(&definition.field_name) {
             ids_in(value, &mut ids);
         }
@@ -66,12 +70,12 @@ pub(crate) fn references_in(
     out
 }
 
-/// Push each id `value` names onto `out`.
-fn ids_in(value: &Value, out: &mut Vec<Uuid>) {
+/// Add each id `value` names to `out`.
+fn ids_in(value: &Value, out: &mut BTreeSet<Uuid>) {
     match value {
         Value::String(s) => {
             if let Ok(id) = s.trim().parse::<Uuid>() {
-                out.push(id);
+                out.insert(id);
             }
         }
         Value::Array(values) => values.iter().for_each(|v| ids_in(v, out)),
@@ -137,29 +141,6 @@ pub(crate) async fn write(
     .execute(conn)
     .await
     .context("failed to write the item's references")?;
-    Ok(())
-}
-
-/// Set `source_live_published` on the Live rows of `sources` from each
-/// source's status and stage as they are now: after a write that changed a
-/// status and not the references.
-///
-/// # Errors
-///
-/// The statement's failure.
-pub(crate) async fn sync_published(conn: &mut PgConnection, sources: &[Uuid]) -> Result<()> {
-    sqlx::query(
-        "UPDATE item_reference r SET source_live_published = (i.stage_id = $2 AND i.status = 1) \
-         FROM item i \
-         WHERE r.source_id = ANY($1) AND i.id = r.source_id AND r.tenant_id = i.tenant_id \
-           AND r.stage_id = $2 \
-           AND r.source_live_published IS DISTINCT FROM (i.stage_id = $2 AND i.status = 1)",
-    )
-    .bind(sources)
-    .bind(LIVE_STAGE_ID)
-    .execute(conn)
-    .await
-    .context("failed to update whether the items' references are published")?;
     Ok(())
 }
 
@@ -253,30 +234,135 @@ pub struct RebuildReport {
     pub references: u64,
 }
 
+/// Rewrite the `item_reference` rows of items `ids`, inside the caller's
+/// transaction on `conn`: each item's row references and each open stage
+/// revision's, with the field definitions of its own blog, and none on a
+/// stage it has no open revision on. The items' rows are locked first.
+/// With `reference_types_only`, an item whose type has no field that names
+/// items is left as it is (an import's second pass); otherwise its rows are
+/// rewritten too, so the rows of a field that no longer names items go.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn rewrite(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+    reference_types_only: bool,
+) -> Result<()> {
+    use crate::models::tenant::DEFAULT_TENANT_ID;
+    let items: Vec<(Uuid, String, Value, Uuid)> = sqlx::query_as(
+        "SELECT id, type, fields, tenant_id FROM item WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read the items to rewrite")?;
+    let mut definitions: HashMap<(Uuid, String), Vec<FieldDefinition>> = HashMap::new();
+    for (_, item_type, _, tenant) in &items {
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            definitions.entry((*tenant, item_type.clone()))
+        {
+            let blog = (*tenant != DEFAULT_TENANT_ID).then_some(*tenant);
+            slot.insert(
+                crate::content::file_refs::load_field_definitions_on(conn, item_type, blog).await?,
+            );
+        }
+    }
+    let items: Vec<&(Uuid, String, Value, Uuid)> = items
+        .iter()
+        .filter(|(_, item_type, _, tenant)| {
+            !reference_types_only
+                || has_reference_fields(&definitions[&(*tenant, item_type.clone())])
+        })
+        .collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = items.iter().map(|i| i.0).collect();
+    let mut pending: HashMap<Uuid, Vec<(Uuid, Value)>> = HashMap::new();
+    let revisions: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
+        "SELECT p.item_id, p.stage_id, r.fields FROM stage_item_revision p \
+         JOIN item_revision r ON r.id = p.revision_id WHERE p.item_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read the items' stage revisions")?;
+    for (item, stage, fields) in revisions {
+        pending.entry(item).or_default().push((stage, fields));
+    }
+    for (id, item_type, fields, tenant) in items {
+        let defs = &definitions[&(*tenant, item_type.clone())];
+        let held = pending.remove(id).unwrap_or_default();
+        // Rows of a stage the item has no open revision on go.
+        let stages: Vec<Uuid> = held.iter().map(|(stage, _)| *stage).collect();
+        sqlx::query(
+            "DELETE FROM item_reference r USING item i \
+             WHERE r.source_id = $1 AND i.id = r.source_id \
+               AND r.stage_id <> i.stage_id AND NOT r.stage_id = ANY($2)",
+        )
+        .bind(id)
+        .bind(&stages)
+        .execute(&mut *conn)
+        .await
+        .context("failed to delete the item's stale references")?;
+        write(conn, *id, None, &references_in(fields, defs)).await?;
+        for (stage, revision_fields) in &held {
+            write(
+                conn,
+                *id,
+                Some(*stage),
+                &references_in(revision_fields, defs),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Write again the references of the items `ids` a run of writes stored
+/// (an import), [`REBUILD_BATCH`] items per transaction, once all of them
+/// are: a reference to an item the run stored later than its source writes
+/// its row now. Only items of types with a field that names items are read
+/// twice.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub async fn refresh(pool: &PgPool, ids: &[Uuid]) -> Result<()> {
+    for chunk in ids.chunks(REBUILD_BATCH_SIZE) {
+        let mut tx = pool.begin().await.context("failed to start a refresh")?;
+        rewrite(&mut tx, chunk, true).await?;
+        tx.commit().await.context("failed to commit a refresh")?;
+    }
+    Ok(())
+}
+
+/// [`REBUILD_BATCH`] as a slice length: how many items one [`rewrite`]
+/// reads at most.
+pub(crate) const REBUILD_BATCH_SIZE: usize = 1_000;
+
 /// Rewrite the `item_reference` rows of every item of the blog `tenant`,
 /// walking its items by id ([`REBUILD_BATCH`] per transaction, each item's
 /// row locked while its rows are written): its row's references, and each
-/// open stage revision's. Idempotent; runs online, beside writes.
-///
-/// Run inside the blog's scope ([`crate::tenant_scope::scope`]), so each
-/// type's field definitions are the ones its items are judged with there.
+/// open stage revision's (`rewrite`). Idempotent; runs online, beside
+/// writes.
 ///
 /// # Errors
 ///
 /// A statement's failure; the batches before it stay written.
 pub async fn rebuild(pool: &PgPool, tenant: Uuid) -> Result<RebuildReport> {
     let mut report = RebuildReport::default();
-    let mut after = Uuid::nil();
-    let mut definitions: std::collections::HashMap<String, Vec<FieldDefinition>> =
-        std::collections::HashMap::new();
+    let mut after: Option<Uuid> = None;
     loop {
         let mut tx = pool
             .begin()
             .await
             .context("failed to start a rebuild batch")?;
-        let items: Vec<(Uuid, String, Value)> = sqlx::query_as(
-            "SELECT id, type, fields FROM item WHERE tenant_id = $1 AND id > $2 \
-             ORDER BY id LIMIT $3 FOR UPDATE",
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM item WHERE tenant_id = $1 AND ($2::uuid IS NULL OR id > $2) \
+             ORDER BY id LIMIT $3",
         )
         .bind(tenant)
         .bind(after)
@@ -284,48 +370,10 @@ pub async fn rebuild(pool: &PgPool, tenant: Uuid) -> Result<RebuildReport> {
         .fetch_all(&mut *tx)
         .await
         .context("failed to read a batch of items")?;
-        let Some(last) = items.last().map(|i| i.0) else {
+        let Some(last) = ids.last().copied() else {
             break;
         };
-        let ids: Vec<Uuid> = items.iter().map(|i| i.0).collect();
-        let pending: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
-            "SELECT p.item_id, p.stage_id, r.fields FROM stage_item_revision p \
-             JOIN item_revision r ON r.id = p.revision_id WHERE p.item_id = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *tx)
-        .await
-        .context("failed to read the items' stage revisions")?;
-        for (id, item_type, fields) in &items {
-            if !definitions.contains_key(item_type) {
-                let loaded =
-                    crate::content::file_refs::load_field_definitions(&mut tx, item_type).await?;
-                definitions.insert(item_type.clone(), loaded);
-            }
-            let defs = &definitions[item_type];
-            // Rows of a stage the item has no open revision on go.
-            let stages: Vec<Uuid> = pending.iter().filter(|p| p.0 == *id).map(|p| p.1).collect();
-            sqlx::query(
-                "DELETE FROM item_reference r USING item i \
-                 WHERE r.source_id = $1 AND i.id = r.source_id \
-                   AND r.stage_id <> i.stage_id AND NOT r.stage_id = ANY($2)",
-            )
-            .bind(id)
-            .bind(&stages)
-            .execute(&mut *tx)
-            .await
-            .context("failed to delete the item's stale references")?;
-            write(&mut tx, *id, None, &references_in(fields, defs)).await?;
-            for (_, stage, revision_fields) in pending.iter().filter(|p| p.0 == *id) {
-                write(
-                    &mut tx,
-                    *id,
-                    Some(*stage),
-                    &references_in(revision_fields, defs),
-                )
-                .await?;
-            }
-        }
+        rewrite(&mut tx, &ids, false).await?;
         let written: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM item_reference WHERE source_id = ANY($1)")
                 .bind(&ids)
@@ -337,14 +385,14 @@ pub async fn rebuild(pool: &PgPool, tenant: Uuid) -> Result<RebuildReport> {
             .context("failed to commit a rebuild batch")?;
         report.items += ids.len() as u64;
         report.references += u64::try_from(written).unwrap_or_default();
-        after = last;
+        after = Some(last);
     }
     Ok(report)
 }
 
 /// [`rebuild`] for the blog named `machine_name`, or for every blog (the
-/// network's own site first) when `None`, each inside its own scope. Returns
-/// each blog's machine name with what was rebuilt on it.
+/// network's own site first) when `None`. Returns each blog's machine name
+/// with what was rebuilt on it.
 ///
 /// # Errors
 ///
@@ -369,11 +417,7 @@ pub async fn rebuild_blogs(
     };
     let mut reports = Vec::with_capacity(blogs.len());
     for (tenant, name) in blogs {
-        let scope = crate::tenant_scope::Scope {
-            tenant,
-            network_host: tenant == DEFAULT_TENANT_ID,
-        };
-        let report = crate::tenant_scope::scope(scope, Box::pin(rebuild(pool, tenant)))
+        let report = rebuild(pool, tenant)
             .await
             .with_context(|| format!("failed to rebuild the references of blog '{name}'"))?;
         reports.push((name, report));

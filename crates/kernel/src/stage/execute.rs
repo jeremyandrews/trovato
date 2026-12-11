@@ -788,25 +788,23 @@ async fn publish_revisions(
         .unzip();
     // The rows as they are, for the side effects of what they become. Already
     // locked `FOR SHARE` by the snapshot; the update below takes them.
-    let before: HashMap<Uuid, (serde_json::Value, i16)> =
-        sqlx::query_as::<_, (Uuid, serde_json::Value, i16)>(
-            "SELECT id, fields, status FROM item WHERE id = ANY($1) AND stage_id = $2",
-        )
-        .bind(&items)
-        .bind(target)
-        .fetch_all(&mut **tx)
-        .await
-        .context("failed to read the items the revisions replace")?
-        .into_iter()
-        .map(|(id, fields, status)| (id, (fields, status)))
-        .collect();
+    let before: HashMap<Uuid, serde_json::Value> = sqlx::query_as::<_, (Uuid, serde_json::Value)>(
+        "SELECT id, fields FROM item WHERE id = ANY($1) AND stage_id = $2",
+    )
+    .bind(&items)
+    .bind(target)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to read the items the revisions replace")?
+    .into_iter()
+    .collect();
     let rows = sqlx::query(
         "UPDATE item i SET current_revision_id = r.id, title = r.title, status = r.status, \
          fields = r.fields, changed = $1 \
          FROM unnest($2::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
          JOIN item_revision r ON r.id = s.revision_id AND r.item_id = s.item_id \
          WHERE i.id = s.item_id AND i.stage_id = $4 \
-         RETURNING i.id, i.type, i.fields, i.status",
+         RETURNING i.id, i.type, i.fields",
     )
     .bind(now)
     .bind(&items)
@@ -865,22 +863,19 @@ async fn publish_revisions(
         let id: Uuid = row.get("id");
         let item_type: String = row.get("type");
         let fields: serde_json::Value = row.get("fields");
-        let status: i16 = row.get("status");
         crate::content::item_write::apply_row_effects(
             tx,
             before
                 .get(&id)
-                .map(|(old, old_status)| crate::content::item_write::ItemRow {
+                .map(|old| crate::content::item_write::ItemRow {
                     id,
                     item_type: &item_type,
                     fields: old,
-                    status: *old_status,
                 }),
             Some(crate::content::item_write::ItemRow {
                 id,
                 item_type: &item_type,
                 fields: &fields,
-                status,
             }),
             crate::content::item_write::WriteStage::Row,
         )

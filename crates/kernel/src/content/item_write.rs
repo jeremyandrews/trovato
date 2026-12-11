@@ -34,11 +34,12 @@
 //!
 //! The holder's references are the rows of its stage: the row's (its
 //! `stage_id`, the Live stage's id for a Live item) or the stage revision's.
-//! A write rewrites them when they change, and a status change of the row
-//! sets `source_live_published` on its Live rows. A discard deletes the
-//! stage's rows. A publish's moves are the publish's own
-//! (`references::move_rows` and
-//! `references::drop_stage`), as for unique claims.
+//! A write rewrites them when they change. A status change of the row needs
+//! nothing here: the `item_reference_published` trigger keeps
+//! `source_live_published` on the row's Live rows, whatever writes the
+//! status. A publish's moves and a discard's deletes are the stage code's
+//! own (`references::move_rows` and `references::drop_stage`), as a
+//! publish's moves of unique claims are.
 
 use std::collections::BTreeSet;
 
@@ -61,9 +62,6 @@ pub struct ItemRow<'a> {
     pub item_type: &'a str,
     /// Its field map.
     pub fields: &'a Value,
-    /// Its status (`1` published). Read for the row's own writes: a stage
-    /// revision's status names nothing in the index.
-    pub status: i16,
 }
 
 /// Where a write's values are held.
@@ -103,13 +101,17 @@ const CLAIM_ATTEMPTS: usize = 3;
 /// discarded stage revision). `stage` says which holder the write is.
 ///
 /// A write of the row that leaves the type and fields as they were runs no
-/// statement, or one when it changes the row's status (its references'
-/// `source_live_published`). Any other takes the type's shared unique lock
-/// and then reads the type's field definitions (two statements), whatever
-/// the writer read before its transaction: a definition that turns `unique`
-/// on takes the lock exclusively (the `item_unique_definition_guard`
-/// trigger), so it either committed before and is read here, or waits for
-/// this write and then sees its values. A type with neither a unique field
+/// statement. A stage save that does reads the type's field definitions
+/// (one statement), and writes the stage's references when the type has a
+/// field that names items: on the stage's first save they are what it
+/// continues from Live, and they stay the stage's when Live changes. Any
+/// other write takes the type's shared unique lock and then reads the
+/// type's field definitions (two statements), whatever the writer read
+/// before its transaction: a definition that turns `unique` on takes the
+/// lock exclusively (the `item_unique_definition_guard` trigger), so it
+/// either committed before and is read here, or waits for this write and
+/// then sees its values. The definitions are those of the item's own blog,
+/// whichever host the write came from. A type with neither a unique field
 /// nor a field that names items stops there; one whose references are as
 /// they were writes none.
 ///
@@ -127,26 +129,28 @@ pub async fn apply_row_effects(
     let Some(new) = new else {
         // The holder went: what it alone held is released. An item delete
         // needs nothing: its claims and references go by the foreign keys'
-        // cascades.
+        // cascades. A discard deletes the stage's references itself.
         if let Some(old) = old {
-            if let WriteStage::Pending(stage) = stage {
-                references::drop_stage(conn, &[old.id], stage).await?;
-            }
             release_unheld(conn, old.id).await?;
         }
         return Ok(());
     };
-    let status_changed = stage == WriteStage::Row && old.is_some_and(|o| o.status != new.status);
-    // A stage revision's values are compared with what it continues, which
-    // is Live's on the stage's first save: its references are written even
-    // when they are Live's, so they stay the stage's when Live changes.
     if let Some(old) = old
-        && stage == WriteStage::Row
         && old.item_type == new.item_type
         && (std::ptr::eq(old.fields, new.fields) || old.fields == new.fields)
     {
-        if status_changed {
-            references::sync_published(conn, &[new.id]).await?;
+        // A stage revision's values are compared with what it continues,
+        // which is Live's on the stage's first save: its references are
+        // written even when they are Live's, so they stay the stage's when
+        // Live changes. Its unique claims need nothing.
+        if let WriteStage::Pending(stage) = stage {
+            let definitions =
+                crate::content::file_refs::load_item_field_definitions(conn, new.id, new.item_type)
+                    .await?;
+            if references::has_reference_fields(&definitions) {
+                let wanted = references::references_in(new.fields, &definitions);
+                references::write(conn, new.id, Some(stage), &wanted).await?;
+            }
         }
         return Ok(());
     }
@@ -156,13 +160,13 @@ pub async fn apply_row_effects(
         .await
         .context("failed to take the type's unique lock")?;
     let definitions =
-        crate::content::file_refs::load_field_definitions(conn, new.item_type).await?;
+        crate::content::file_refs::load_item_field_definitions(conn, new.id, new.item_type).await?;
     let retyped = old.is_some_and(|o| o.item_type != new.item_type);
     let fields = unique::unique_fields(&definitions);
     if !fields.is_empty() || retyped {
         claim_effects(conn, old, new, stage, &fields, retyped).await?;
     }
-    reference_effects(conn, old, new, stage, &definitions, retyped, status_changed).await
+    reference_effects(conn, old, new, stage, &definitions, retyped).await
 }
 
 /// The unique claims of one write ([`apply_row_effects`]): claim what the
@@ -206,10 +210,9 @@ async fn claim_effects(
 }
 
 /// The references of one write ([`apply_row_effects`]): the holder's rows
-/// rewritten when its references change, and `source_live_published` set
-/// when only the row's status does. A type with no field that names items
-/// writes nothing; a type change rewrites the rows whatever the new type
-/// holds, so the old type's go.
+/// rewritten when its references change. A type with no field that names
+/// items writes nothing; a type change rewrites the rows whatever the new
+/// type holds, so the old type's go.
 async fn reference_effects(
     conn: &mut PgConnection,
     old: Option<ItemRow<'_>>,
@@ -217,7 +220,6 @@ async fn reference_effects(
     stage: WriteStage,
     definitions: &[trovato_sdk::types::FieldDefinition],
     retyped: bool,
-    status_changed: bool,
 ) -> Result<()> {
     if !retyped && !references::has_reference_fields(definitions) {
         return Ok(());
@@ -233,9 +235,6 @@ async fn reference_effects(
         None => wanted.is_empty(),
     };
     if unchanged {
-        if status_changed {
-            references::sync_published(conn, &[new.id]).await?;
-        }
         return Ok(());
     }
     references::write(conn, new.id, stage.pending(), &wanted).await?;
@@ -427,7 +426,8 @@ async fn release_unheld(conn: &mut PgConnection, id: Uuid) -> Result<()> {
     let Some(item_type) = item_type else {
         return Ok(());
     };
-    let definitions = crate::content::file_refs::load_field_definitions(conn, &item_type).await?;
+    let definitions =
+        crate::content::file_refs::load_item_field_definitions(conn, id, &item_type).await?;
     let fields = unique::unique_fields(&definitions);
     release_unheld_with(conn, id, &item_type, &fields).await
 }

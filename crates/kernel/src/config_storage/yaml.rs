@@ -945,6 +945,7 @@ pub async fn import_config_with_env(
         };
 
         let mut count = 0usize;
+        let mut saved_items = Vec::new();
 
         for pe in ordered {
             if let Err(e) = storage.save(&pe.entity).await {
@@ -955,6 +956,11 @@ pub async fn import_config_with_env(
                 continue;
             }
             count += 1;
+            if entity_type == entity_types::ITEM
+                && let Ok(id) = pe.entity.id().parse::<Uuid>()
+            {
+                saved_items.push(id);
+            }
 
             if let Some(permissions) = pe.role_permissions.as_ref() {
                 match pe.entity.id().parse::<Uuid>() {
@@ -983,6 +989,15 @@ pub async fn import_config_with_env(
                     }
                 }
             }
+        }
+
+        // An item file may name an item a later file holds: with the group
+        // saved, the items' references are written again.
+        if let Err(e) = crate::content::references::refresh(pool, &saved_items).await {
+            failures.push(ConfigImportFailure {
+                filename: "(item references)".to_string(),
+                error: format!("{e:#}"),
+            });
         }
 
         if count > 0 {

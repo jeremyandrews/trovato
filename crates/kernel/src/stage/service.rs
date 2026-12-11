@@ -443,18 +443,16 @@ impl StageService {
             .fetch_all(&mut *tx)
             .await
             .context("failed to discard pending revisions")?;
+            // The stage's references of these items go with their revisions.
+            crate::content::references::drop_stage(&mut tx, &removed.revisions, stage_id).await?;
             // What each discarded revision held, read before it goes, for the
-            // release below; only of an item that has unique claims at all,
-            // or references on the stage.
-            let discarded: Vec<(Uuid, String, serde_json::Value, i16)> = sqlx::query_as(
-                "SELECT r.item_id, i.type, r.fields, r.status FROM item_revision r \
+            // release below; only of an item that has unique claims at all.
+            let discarded: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+                "SELECT r.item_id, i.type, r.fields FROM item_revision r \
                  JOIN item i ON i.id = r.item_id WHERE r.id = ANY($1) \
-                 AND (EXISTS (SELECT 1 FROM item_unique u WHERE u.item_id = r.item_id) \
-                      OR EXISTS (SELECT 1 FROM item_reference x \
-                                 WHERE x.source_id = r.item_id AND x.stage_id = $2))",
+                 AND EXISTS (SELECT 1 FROM item_unique u WHERE u.item_id = r.item_id)",
             )
             .bind(&revisions)
-            .bind(stage_id)
             .fetch_all(&mut *tx)
             .await
             .context("failed to read the discarded revisions")?;
@@ -468,15 +466,14 @@ impl StageService {
             .await
             .context("failed to delete discarded revisions")?;
             // The row side effects of each revision gone: a unique value only
-            // the stage held is released, and the stage's references go.
-            for (id, item_type, fields, status) in &discarded {
+            // the stage held is released.
+            for (id, item_type, fields) in &discarded {
                 crate::content::item_write::apply_row_effects(
                     &mut tx,
                     Some(crate::content::item_write::ItemRow {
                         id: *id,
                         item_type,
                         fields,
-                        status: *status,
                     }),
                     None,
                     crate::content::item_write::WriteStage::Pending(stage_id),

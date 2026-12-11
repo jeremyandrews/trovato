@@ -1,1 +1,1 @@
-The kernel keeps an item reference index (`item_reference`): which items reference which through `RecordReference` fields, written in every item save, stage aware, and rebuilt by `trovato references rebuild`, which an upgrade runs once.
+The kernel keeps an item reference index (`item_reference`): which items reference which through `RecordReference` fields, written in every item save and stage aware; after upgrading, run `trovato references rebuild` once to index existing items.

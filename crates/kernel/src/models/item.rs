@@ -547,7 +547,6 @@ impl Item {
                 id: item_id,
                 item_type: &input.item_type,
                 fields: &fields,
-                status: input.status.unwrap_or(1),
             }),
             crate::content::item_write::WriteStage::Row,
         )
@@ -635,7 +634,6 @@ impl Item {
         // What the row held, for the side effects of what it now holds: its
         // field map only when the input replaces it.
         let item_type = current.item_type;
-        let old_status = current.status;
         let (fields, replaced) = match input.fields {
             Some(fields) => (fields, Some(current.fields)),
             None => (current.fields, None),
@@ -723,13 +721,11 @@ impl Item {
                 id,
                 item_type: &item_type,
                 fields: replaced.as_ref().unwrap_or(&fields),
-                status: old_status,
             }),
             Some(crate::content::item_write::ItemRow {
                 id,
                 item_type: &item_type,
                 fields: &fields,
-                status,
             }),
             crate::content::item_write::WriteStage::Row,
         )
@@ -1241,13 +1237,11 @@ impl Item {
                 id,
                 item_type: &item_type,
                 fields: replaced.as_ref().unwrap_or(&fields),
-                status,
             }),
             Some(crate::content::item_write::ItemRow {
                 id,
                 item_type: &item_type,
                 fields: &fields,
-                status,
             }),
             crate::content::item_write::WriteStage::Pending(stage),
         )

@@ -1218,8 +1218,8 @@ impl DirectConfigStorage {
         .execute(&mut *tx)
         .await
         .context("failed to lock the item's id")?;
-        let stored: Option<(String, serde_json::Value, i16)> =
-            sqlx::query_as("SELECT type, fields, status FROM item WHERE id = $1 FOR UPDATE")
+        let stored: Option<(String, serde_json::Value)> =
+            sqlx::query_as("SELECT type, fields FROM item WHERE id = $1 FOR UPDATE")
                 .bind(item.id)
                 .fetch_optional(&mut *tx)
                 .await
@@ -1279,22 +1279,20 @@ impl DirectConfigStorage {
         // holds refuses the import of this one.
         let item_type = stored
             .as_ref()
-            .map_or(item.item_type.as_str(), |(t, _, _)| t.as_str());
+            .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
         crate::content::item_write::apply_row_effects(
             &mut tx,
             stored
                 .as_ref()
-                .map(|(t, f, s)| crate::content::item_write::ItemRow {
+                .map(|(t, f)| crate::content::item_write::ItemRow {
                     id: item.id,
                     item_type: t,
                     fields: f,
-                    status: *s,
                 }),
             Some(crate::content::item_write::ItemRow {
                 id: item.id,
                 item_type,
                 fields: &item.fields,
-                status: item.status,
             }),
             crate::content::item_write::WriteStage::Row,
         )

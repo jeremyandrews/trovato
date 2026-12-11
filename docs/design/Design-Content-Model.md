@@ -316,9 +316,14 @@ is true on a Live row of a source that is Live and has status 1.
 write's transaction, so every writer named above keeps them: once it has
 read the type's definitions, a type with a field that names items rewrites
 the holder's rows for its stage in one statement (insert the new, delete the
-gone, set `source_live_published` on the rest) when its references change. A
-write of the row that changes only its status sets `source_live_published`
-on the row's Live rows (one statement, whatever the type). A stage save
+gone, set `source_live_published` on the rest) when its references change.
+The definitions are those of the item's own blog, so a blog's override of a
+type counts. A status change sets `source_live_published` on the item's Live
+rows through the `item_reference_published` trigger on `item`, whatever
+statement changes it; a write that changes no status runs nothing for it. An
+import (`trovato import`, `trovato config import`) writes its items'
+references again once all of its items are stored, so a reference to an item
+a later record creates gets its row (`references::refresh`). A stage save
 writes the revision's whole set for its stage, even when it is Live's, so a
 Live edit never drops a reference a stage still holds. A type with no field
 that names items runs nothing for them.

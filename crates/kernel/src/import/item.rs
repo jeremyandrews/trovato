@@ -383,13 +383,11 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
             id: s.id,
             item_type: &s.item_type,
             fields: &s.fields,
-            status: s.status,
         }),
         Some(ItemRow {
             id: r.id,
             item_type: &r.item_type,
             fields: &fields,
-            status,
         }),
         WriteStage::Row,
     )
@@ -479,13 +477,11 @@ async fn import_pending_revision(
             id: stored.id,
             item_type: &stored.item_type,
             fields: &current.2,
-            status: current.1,
         }),
         Some(ItemRow {
             id: stored.id,
             item_type: &stored.item_type,
             fields,
-            status,
         }),
         WriteStage::Pending(stage),
     )
