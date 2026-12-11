@@ -2013,6 +2013,27 @@ mod tests {
     }
 
     #[test]
+    fn every_cache_control_a_plugin_names_reaches_the_cache_layer_in_a_fixed_order() {
+        let headers: HashMap<String, String> = [
+            ("cache-control", "max-age=60"),
+            ("Cache-Control", "public"),
+            ("CACHE-CONTROL", "s-maxage=30"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        let mut response = ().into_response();
+        apply_plugin_headers("p", &headers, false, &mut response);
+        let served: Vec<&str> = response
+            .headers()
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(served, ["s-maxage=30", "public", "max-age=60"]);
+    }
+
+    #[test]
     fn declared_request_headers_are_lowercased_and_credentials_refused() {
         let mut declared: Vec<String> =
             ["Accept-Language", "accept-language", "Cookie", "bad name"]
