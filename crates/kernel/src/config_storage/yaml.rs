@@ -848,6 +848,7 @@ pub async fn import_config_with_env(
     validate_references(storage, pool, &mut parsed, &mut failures).await;
     validate_gather_feeds(storage, &parsed, &mut failures).await;
     validate_record_gather_fields(storage, &parsed, &mut failures);
+    validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
     resolve_secrets(storage, pool, &mut parsed, env, &mut failures).await;
 
@@ -1044,6 +1045,26 @@ async fn validate_gather_feeds(
         ) {
             failures.push(ConfigImportFailure {
                 filename: (*filename).to_string(),
+                error,
+            });
+        }
+    }
+}
+
+/// Refuse, before anything is written, a gather whose filter names a ranked
+/// candidate provider the kernel does not register, so a dry run reports it
+/// and a real import never applies part of the set.
+fn validate_gather_providers(
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::GATHER_QUERY).into_iter().flatten() {
+        let Some(query) = pe.entity.as_gather_query() else {
+            continue;
+        };
+        for error in crate::gather::GatherService::ranked_provider_errors(&query.definition) {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
                 error,
             });
         }
