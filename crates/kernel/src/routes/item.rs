@@ -1580,13 +1580,24 @@ async fn create_item(
     let stage_id = request.requested_stage()?;
 
     // A create needs a title; on the JSON path this was previously enforced by
-    // serde's required field, so the error is kept a 400 either way.
-    let title = request
+    // serde's required field, so the error is kept a 400 either way. A type
+    // whose rules or title constraints judge an empty title leave it to that
+    // judgement, which every write path runs and answers with a 422.
+    let title = match request
         .title
         .as_deref()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| AppError::bad_request("Title is required"))?;
+    {
+        Some(title) => title,
+        None if super::item_form::type_rules(&state, &item_type)
+            .await
+            .judges_empty_title() =>
+        {
+            String::new()
+        }
+        None => return Err(AppError::bad_request("Title is required")),
+    };
     check_title_length(&title)?;
 
     let publishing = form_publishing(&state, &request).await?;

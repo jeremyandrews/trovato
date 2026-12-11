@@ -1062,10 +1062,16 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
                 .0
                 .iter()
                 .map(|v| {
-                    crate::form::ValidationError::field(
-                        v.element.as_deref().unwrap_or(&v.field),
-                        v.message.clone(),
-                    )
+                    // A rule about the item rather than one field shows above
+                    // the form.
+                    if crate::content::constraints::is_form_level(v.code) {
+                        crate::form::ValidationError::form(v.message.clone())
+                    } else {
+                        crate::form::ValidationError::field(
+                            v.element.as_deref().unwrap_or(&v.field),
+                            v.message.clone(),
+                        )
+                    }
                 })
                 .collect()
         })

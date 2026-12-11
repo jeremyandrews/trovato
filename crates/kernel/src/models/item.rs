@@ -596,9 +596,9 @@ impl Item {
     ///
     /// The item row is locked as the transaction's first statement and the
     /// update is built over it, not over a copy read earlier. With `check`,
-    /// a write that replaces `fields` is judged again against the locked
-    /// row's fields ([`crate::content::item_checks::LockedCheck::run`]) and
-    /// rolled back on a refusal.
+    /// the write is judged again over the locked row's title and fields
+    /// ([`crate::content::item_checks::LockedCheck::run`]) and rolled back on
+    /// a refusal.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
         id: Uuid,
@@ -615,8 +615,16 @@ impl Item {
         let Some(current) = Self::lock_row(&mut tx, id).await? else {
             return Ok(None);
         };
-        if let (Some(check), Some(fields)) = (check, input.fields.as_ref()) {
-            check.run(&mut tx, fields, &current.fields).await?;
+        if let Some(check) = check {
+            check
+                .run(
+                    &mut tx,
+                    input.fields.as_ref(),
+                    input.title.as_deref(),
+                    &current.fields,
+                    &current.title,
+                )
+                .await?;
         }
 
         // Each top level value the input leaves `None` keeps the stored one.
@@ -1029,8 +1037,8 @@ impl Item {
     /// [`Self::insert_forward_revision`] built over the revision it continues
     /// as read under the item's row lock: the latest revision of its Live
     /// history (the item row when it has none). `title` and `fields` the write
-    /// leaves `None` are that revision's; with `check`, given `fields` are
-    /// judged again against its fields, and nothing is written on a refusal.
+    /// leaves `None` are that revision's; with `check`, the write is judged
+    /// again over its title and fields, and nothing is written on a refusal.
     /// Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_forward_revision_checked(
@@ -1068,8 +1076,10 @@ impl Item {
         } else {
             None
         };
-        if let (Some(check), Some(fields), Some((_, previous))) = (check, &fields, &continued) {
-            check.run(&mut tx, fields, previous).await?;
+        if let (Some(check), Some((locked_title, locked_fields))) = (check, &continued) {
+            check
+                .run(&mut tx, fields.as_ref(), title, locked_fields, locked_title)
+                .await?;
         }
         let (title, fields) = match continued {
             Some((latest_title, latest_fields)) => (
@@ -1144,8 +1154,8 @@ impl Item {
     /// [`Self::insert_stage_revision`] built over the version it continues as
     /// read under the item's row lock: the stage's pending revision, or the
     /// item as it is when the stage has none. `title` and `fields` the write
-    /// leaves `None` are that version's; with `check`, given `fields` are
-    /// judged again against its fields, and nothing is written on a refusal.
+    /// leaves `None` are that version's; with `check`, the write is judged
+    /// again over its title and fields, and nothing is written on a refusal.
     /// The revision's unique values are claimed for the stage
     /// ([`crate::content::item_write::apply_row_effects`]) in the same
     /// transaction. Returns the revision's id, title and fields.
@@ -1185,8 +1195,10 @@ impl Item {
             .fetch_one(&mut *tx)
             .await
             .context("failed to read the version a stage save continues")?;
-        if let (Some(check), Some(fields)) = (check, &fields) {
-            check.run(&mut tx, fields, &previous).await?;
+        if let Some(check) = check {
+            check
+                .run(&mut tx, fields.as_ref(), title, &previous, &pending_title)
+                .await?;
         }
         let title = title.map_or(pending_title, str::to_string);
         // What the stage held, kept apart only when the save replaces it.

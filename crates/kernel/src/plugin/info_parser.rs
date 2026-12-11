@@ -562,6 +562,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     // Provider slot taps (B315): `tap_slot_` plus the slot id with dots as
     // underscores. Called only on a plugin the operator chose for the slot.
     "tap_slot_mail_transport",
+    "tap_slot_message_send",
     "tap_slot_geo_geocode",
     // AI governance
     "tap_ai_request",
@@ -628,6 +629,8 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "geo",
     // Membership as the acting user (added by B298c).
     "group-api",
+    // Queue a text message (added by B318, after 0.106.0).
+    "message",
     // Convert a stored document to Markdown (added by B297c).
     "doc-convert",
 ];

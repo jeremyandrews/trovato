@@ -693,6 +693,8 @@ pub struct Config {
     /// Mail outbox, worker and limit settings (BG18). See [`MailConfig`].
     pub mail: MailConfig,
 
+    /// Text message limits and sender (B318). See [`MessageConfig`].
+    pub message: MessageConfig,
     /// The operator's AI setting (`TROVATO_AI`: `on`, the default, `off`, or
     /// `off:<features>`), fixed for the life of the process. The AI services
     /// are built from it; a test steers one app's setting here rather than
@@ -743,6 +745,51 @@ pub struct MailConfig {
     /// The mail provider's webhook signing key (`MAIL_WEBHOOK_SIGNING_KEY`).
     /// Unset, the bounce webhook answers 404.
     pub webhook_signing_key: Option<WebhookKey>,
+}
+
+/// Text message limits and sender (B318, `docs/design/slots.md`).
+///
+/// A limit of 0 means no limit. Both limits are checked when a message is
+/// queued: a looping plugin costs real money for every message it sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageConfig {
+    /// Messages one blog may queue per 24 hours (`MESSAGE_DAILY_LIMIT`, 200).
+    pub daily_limit: i64,
+    /// Messages to one recipient per hour (`MESSAGE_RECIPIENT_HOURLY_LIMIT`, 5).
+    pub recipient_hourly_limit: i64,
+    /// Attempts before a message is marked failed (`MESSAGE_MAX_ATTEMPTS`, 12).
+    pub max_attempts: i32,
+    /// The sender id handed to the provider (`MESSAGE_SENDER`): a number or an
+    /// alphanumeric id the vendor has approved. Unset, the provider uses its own
+    /// configured sender.
+    pub sender: Option<String>,
+}
+
+impl Default for MessageConfig {
+    fn default() -> Self {
+        Self::from_lookup(&|_| None)
+    }
+}
+
+impl MessageConfig {
+    /// Resolve from `lookup`, with the documented defaults.
+    pub(crate) fn from_lookup(lookup: Lookup<'_>) -> Self {
+        // A negative cap is a typo, not an opt-out (zero is the documented one):
+        // it falls back to the default rather than disabling the cap.
+        let count = |name: &str, default: i64| {
+            let v = parse_or(lookup, name, default);
+            if v < 0 { default } else { v }
+        };
+        Self {
+            daily_limit: count("MESSAGE_DAILY_LIMIT", 200),
+            recipient_hourly_limit: count("MESSAGE_RECIPIENT_HOURLY_LIMIT", 5),
+            max_attempts: i32::try_from(parse_positive_or(lookup, "MESSAGE_MAX_ATTEMPTS", 12))
+                .unwrap_or(12),
+            sender: lookup("MESSAGE_SENDER")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+        }
+    }
 }
 
 /// A webhook signing key: a secret, so its `Debug` never prints it.
@@ -1270,6 +1317,7 @@ impl Config {
             health_token,
             ai_operator,
             mail: MailConfig::from_lookup(get),
+            message: MessageConfig::from_lookup(get),
             runtime,
             cache: CacheConfig::from_lookup(get),
         })
@@ -1407,6 +1455,37 @@ mod config_tests {
         let mut pairs = vec![("DATABASE_URL", "postgres://localhost/x")];
         pairs.extend_from_slice(extra);
         config_from(&pairs).expect("config resolves")
+    }
+
+    /// Text message limits (B318): the documented defaults, `0` for no limit,
+    /// and a sender with a control character is dropped.
+    #[test]
+    fn message_limits_and_sender_settings() {
+        let d = with_db(&[]).message;
+        assert_eq!(
+            (d.daily_limit, d.recipient_hourly_limit, d.max_attempts),
+            (200, 5, 12)
+        );
+        assert_eq!(d.sender, None);
+        let c = with_db(&[
+            ("MESSAGE_DAILY_LIMIT", "0"),
+            ("MESSAGE_RECIPIENT_HOURLY_LIMIT", "-3"),
+            ("MESSAGE_SENDER", " MyBlog "),
+        ])
+        .message;
+        assert_eq!(c.daily_limit, 0);
+        assert_eq!(
+            c.recipient_hourly_limit, 5,
+            "a negative limit is the default"
+        );
+        assert_eq!(
+            with_db(&[("MESSAGE_MAX_ATTEMPTS", "2147483648")])
+                .message
+                .max_attempts,
+            12
+        );
+        assert_eq!(c.sender.as_deref(), Some("MyBlog"));
+        assert_eq!(with_db(&[("MESSAGE_SENDER", "a\nb")]).message.sender, None);
     }
 
     /// `TROVATO_AI`: unset is on; a value that is set but not Unicode fails

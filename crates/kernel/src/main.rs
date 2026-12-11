@@ -149,6 +149,12 @@ enum Commands {
         #[command(subcommand)]
         action: MailAction,
     },
+    /// Text messages (SMS or a chat gateway): queue one to test the
+    /// `message.send` slot.
+    Message {
+        #[command(subcommand)]
+        action: MessageAction,
+    },
     /// The resident queue runner: drain queued jobs on a short cycle of
     /// their own instead of at each cron run. The same setting as the cron
     /// report's (`/admin/reports/cron`), for scripted setups.
@@ -558,6 +564,21 @@ enum MailAction {
 }
 
 #[derive(Subcommand)]
+enum MessageAction {
+    /// Queue one text message. The running server's message worker sends it
+    /// through the providers chosen with `SLOT_MESSAGE_SEND`; with none chosen,
+    /// the send is refused and nothing is queued. Subject to the site's daily
+    /// cap and the recipient's hourly cap.
+    Send {
+        /// The recipient, with a country code (a leading + or 00), such as
+        /// +14155550100.
+        to: String,
+        /// The message, plain text, at most 1600 characters.
+        body: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum QueueRunnerAction {
     /// Turn the runner on. Each server starts it when it next starts, unless
     /// its runner is already running (switched off since it started).
@@ -897,6 +918,7 @@ async fn main() -> Result<()> {
         Some(Commands::Cache { action }) => run_cache_command(action).await,
         Some(Commands::Locale { action }) => run_locale_command(action).await,
         Some(Commands::Mail { action }) => run_mail_command(action).await,
+        Some(Commands::Message { action }) => run_message_command(action).await,
         Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
@@ -1318,6 +1340,17 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         info!(workers = mail_workers.len(), "Mail workers started");
     }
 
+    // The text message worker (B318): only when a provider is chosen for
+    // `message.send`. With none, nothing is ever queued, and rows left from an
+    // earlier choice wait for one rather than fail.
+    let message_worker = state
+        .message()
+        .has_provider()
+        .then(|| services::message::spawn_worker(state.message(), &workers_token));
+    if message_worker.is_some() {
+        info!("Message worker started");
+    }
+
     // The import worker (B458): runs `trovato import` jobs inside this
     // process, one at a time, with the plugins and templates it already
     // holds. Always spawned: idle, it waits on a Postgres NOTIFY and looks
@@ -1681,6 +1714,14 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             warn!("A mail worker did not stop in time; its claims return when their leases expire");
             break;
         }
+    }
+
+    if let Some(worker) = message_worker
+        && tokio::time::timeout_at(deadline, worker).await.is_err()
+    {
+        warn!(
+            "The message worker did not stop in time; its claims return when their leases expire"
+        );
     }
 
     // Give background tasks a moment to finish their current iteration.
@@ -3352,6 +3393,61 @@ async fn run_mail_command(action: MailAction) -> Result<()> {
                     println!("{address} may be mailed again (it was suppressed for: {reason}).");
                 }
                 None => println!("{address} was not suppressed."),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run a `trovato message` command: queue through the kernel's one send path
+/// (`services::message::MessageService`), so the CLI meets the same checks and
+/// caps a plugin does.
+async fn run_message_command(action: MessageAction) -> Result<()> {
+    use services::message::{BuiltinMessageTransport, MessageService, MessageTransport};
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        MessageAction::Send { to, body } => {
+            let providers = config.slots.providers(trovato_kernel::slots::MESSAGE_SEND);
+            // This process only queues; the server's worker sends. A stand in
+            // transport says a provider is chosen, which is all queueing asks.
+            let chosen = providers
+                .iter()
+                .any(|p| matches!(p, trovato_kernel::slots::Provider::Plugin(_)));
+            let transport = chosen.then(|| {
+                std::sync::Arc::new(BuiltinMessageTransport) as std::sync::Arc<dyn MessageTransport>
+            });
+            let service = MessageService::new(pool.clone(), transport, config.message.clone());
+            let id = service
+                .queue(models::DEFAULT_TENANT_ID, &to, &body, "cli")
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let via: Vec<String> = providers
+                .iter()
+                .map(trovato_kernel::slots::Provider::label)
+                .collect();
+            println!(
+                "Queued {} for {}. A running server sends it, using the providers this \
+                 command's SLOT_MESSAGE_SEND names ({}); the server must have the same setting.",
+                service.message_id(id),
+                to.trim(),
+                via.join(", ")
+            );
+            // The queue only checks that a provider is named; say when a named
+            // plugin is not enabled here, so the row would wait.
+            let enabled = plugin::status::get_enabled_names(&pool)
+                .await
+                .unwrap_or_default();
+            for p in providers {
+                if let trovato_kernel::slots::Provider::Plugin(name) = p
+                    && !enabled.contains(name)
+                {
+                    eprintln!(
+                        "Warning: plugin {name} is not enabled, so it cannot send this message."
+                    );
+                }
             }
         }
     }

@@ -74,7 +74,8 @@ pub(crate) async fn build(
         .with_owner_hint(translate(state, "Choose the owner first", &language))
         .with_field_modes(modes)
         .with_layout_access(user)
-        .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none());
+        .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none())
+        .with_title_optional(type_rules(state, type_name).await.title_optional());
     // A failure to read the limits leaves the size off the widget; the server
     // still enforces the limit on the upload.
     // Only a form with a file field has anywhere to show it.
@@ -505,6 +506,21 @@ pub(crate) async fn stage_element(
     vec![("_stage".to_string(), select)]
 }
 
+/// The rules across fields and title constraints of `type_name`
+/// ([`crate::content::rules::TypeRules`]); none when the type cannot be read.
+pub(crate) async fn type_rules(
+    state: &AppState,
+    type_name: &str,
+) -> std::sync::Arc<crate::content::rules::TypeRules> {
+    match state.content_types().rules_of(type_name).await {
+        Ok(rules) => rules,
+        Err(e) => {
+            tracing::warn!(error = %e, type_name, "reading the type's rules failed");
+            Default::default()
+        }
+    }
+}
+
 /// Check a submission: CSRF, the form state, the title, the submission builder
 /// and `tap_form_validate`. On success, the form state and the field map to
 /// save.
@@ -518,6 +534,11 @@ pub(crate) async fn process(
 ) -> Result<(FormState, Map<String, Value>), ProcessError> {
     let build_id = posted.get("_form_build_id").unwrap_or("").to_string();
     let formats = permitted_text_formats(user);
+    // An empty title the type's rules or title constraints judge is left to
+    // that judgement, which every write path runs.
+    let title_judged = type_rules(state, &content_type.machine_name)
+        .await
+        .judges_empty_title();
     // A save builds on what the form showed: on a moderated type, the latest
     // revision.
     let working = match item {
@@ -556,7 +577,7 @@ pub(crate) async fn process(
                 {
                     errors.push(ValidationError::form("Preview this item before saving it."));
                 }
-                if posted.get("title").is_none_or(|t| t.trim().is_empty()) {
+                if !title_judged && posted.get("title").is_none_or(|t| t.trim().is_empty()) {
                     errors.push(ValidationError::field("title", "Title is required."));
                 }
                 let built = build_item_fields_with_kinds(

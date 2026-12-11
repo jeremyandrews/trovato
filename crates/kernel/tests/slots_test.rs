@@ -258,3 +258,69 @@ fn startup_refuses_a_chosen_plugin_whose_module_does_not_load() {
         assert!(why.contains("did not load"), "{why}");
     });
 }
+
+// ---------------------------------------------------------------------------
+// `message.send` (B318): these compile on `main` and fail there, because the
+// slot is not in the registry.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn message_send_is_a_chain_slot_with_its_own_setting_and_tap() {
+    use trovato_kernel::slots::{Mode, slot};
+    let def = slot("message.send").expect("message.send is a slot");
+    assert_eq!(def.mode, Mode::Chain);
+    assert_eq!(def.tap, "tap_slot_message_send");
+    assert_eq!(def.builtin, "builtin");
+    assert_eq!(def.setting(), "SLOT_MESSAGE_SEND");
+    for forbidden in ["db", "mail", "message"] {
+        assert!(
+            def.forbidden_interfaces.contains(&forbidden),
+            "{forbidden} must be forbidden to a provider"
+        );
+    }
+}
+
+#[test]
+fn the_message_setting_defaults_to_builtin_and_takes_a_list() {
+    use trovato_kernel::slots::Provider;
+    let unset = SlotChoices::from_settings(|_| None).unwrap();
+    assert_eq!(unset.providers("message.send"), [Provider::Builtin]);
+    let list = SlotChoices::from_settings(|k| {
+        (k == "SLOT_MESSAGE_SEND").then(|| "plugin:trovato_message_twilio, builtin".to_string())
+    })
+    .unwrap();
+    assert_eq!(
+        list.providers("message.send"),
+        [
+            Provider::Plugin("trovato_message_twilio".into()),
+            Provider::Builtin
+        ]
+    );
+    // The mail slots are untouched by it.
+    assert_eq!(list.providers("mail.transport"), [Provider::Builtin]);
+}
+
+#[test]
+fn a_message_provider_may_not_declare_db_mail_or_message() {
+    use trovato_kernel::slots::{ProviderFacts, check_providers};
+    let choices = SlotChoices::from_settings(|k| {
+        (k == "SLOT_MESSAGE_SEND").then(|| "plugin:sms".to_string())
+    })
+    .unwrap();
+    let facts = |interfaces: &[&str]| {
+        let interfaces: Vec<String> = interfaces.iter().map(|s| s.to_string()).collect();
+        move |_: &str| {
+            Some(ProviderFacts {
+                enabled: true,
+                provides: vec!["message.send".into()],
+                implements: vec!["tap_slot_message_send".into()],
+                host_interfaces: interfaces.clone(),
+            })
+        }
+    };
+    assert!(check_providers(&choices, facts(&["http", "logging", "variables"])).is_ok());
+    for bad in ["db", "mail", "message"] {
+        let e = check_providers(&choices, facts(&["http", bad])).unwrap_err();
+        assert!(e.to_string().contains(bad), "{e}");
+    }
+}

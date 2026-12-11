@@ -633,6 +633,24 @@ interface timer {
     get: func(name: string) -> result<option<string>, string>;
 }
 
+/// Queue one text message (SMS or a chat gateway), added by B318, after
+/// 0.106.0: a new interface; no existing signature changed.
+///
+/// `message-send(to, body)` returns the message id. The kernel normalises `to`
+/// to E.164 (a leading `+` or `00` and 7 to 15 digits), refuses an empty body
+/// or one over 1600 characters, enforces the site's daily cap
+/// (`MESSAGE_DAILY_LIMIT`) and the per recipient hourly cap
+/// (`MESSAGE_RECIPIENT_HOURLY_LIMIT`), and refuses the send when no provider is
+/// configured (`SLOT_MESSAGE_SEND` is `builtin`). Success means queued, not
+/// delivered: the kernel's message worker sends it through the site's
+/// `message.send` provider with retries. Errors: -130 no provider, -131 invalid
+/// recipient, -132 invalid body, -133 daily cap, -134 recipient cap, -135
+/// storage. A plugin that is itself a `message.send` provider must not declare
+/// this interface, so a provider cannot loop.
+interface message {
+    message-send: func(to: string, body: string) -> result<string, string>;
+}
+
 /// Group membership as the acting user (B298c). Every call is decided by the
 /// group's rules for the user the request is for, never by the plugin's own
 /// authority.
@@ -718,6 +736,7 @@ world plugin {
     import vocabulary;
     import timer;
     import group-api;
+    import message;
     import geo;
     import doc-convert;
 
@@ -915,6 +934,18 @@ world plugin {
     // without falling over, so one attempt never reaches two providers.
     export tap-slot-mail-transport: func(message-json: string) -> string;
 
+    // Provider slot `message.send` (B318). Called only on a plugin the operator
+    // chose for the slot (`SLOT_MESSAGE_SEND`), never on any other. The input
+    // is a JSON object with `"v": 1`, `message_id` (stable across retries, so a
+    // provider can deduplicate), `to` (E.164), `body` (plain text, at most 1600
+    // characters) and `sender` (optional, the operator's sender id). The output
+    // is `{"result":"accepted","reference":...}` (reference optional),
+    // `{"result":"temporary","message":...}` or `{"result":"permanent","message":...}`.
+    // `temporary` means the message was NOT accepted: the kernel may offer it to
+    // the next provider and retries it later. A provider unsure whether the far
+    // end took it must fail (trap or unreadable output), which is retried
+    // without falling over, so one attempt never reaches two providers.
+    export tap-slot-message-send: func(message-json: string) -> string;
     // Provider slot `geo.geocode` (B320). Called only on a plugin the operator
     // chose for the slot (`SLOT_GEO_GEOCODE`). The input is `{"v": 1, "address",
     // "country"?, "language"?}`; the output is `{"result":"found","latitude",
