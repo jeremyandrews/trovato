@@ -13,8 +13,8 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato plugin install <name>` | Run a plugin's migrations and enable it. |
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart). |
-| `trovato config export [<dir>] [--clean]` | Export configuration to YAML. |
-| `trovato config import [<dir>] [--dry-run]` | Import configuration from YAML. |
+| `trovato config export [<dir>] [--clean] [--blog <name>]` | Export configuration to YAML; with `--blog`, one blog's own configuration only. |
+| `trovato config import [<dir>] [--dry-run] [--blog <name>]` | Import configuration from YAML; with `--blog`, into that blog and nowhere else. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
@@ -540,6 +540,48 @@ as the administrator, like every other command on this page
 
 Log lines from `trovato stage` go to stderr, so stdout is only the output
 above.
+
+## `trovato config export` and `import` with `--blog`
+
+```
+trovato config export [<dir>] [--clean] --blog <machine_name>
+trovato config import [<dir>] [--dry-run] --blog <machine_name>
+```
+
+In `host` mode, `--blog` runs the whole command in the named blog, as a
+request on the blog's own host runs: an import writes every row to that
+blog (its own item types, gathers, text formats, categories, tags, aliases,
+menu links, tiles, files, items, translations, its own settings, and the
+rows of a plugin config table that has `tenant_id`), and an export writes
+that blog's own rows only, never another blog's, nor a network item type,
+format or gather the blog merely inherits. A name no blog has, and the
+network's own site's (`default`, whose config the commands without the
+flag handle), are refused before anything is written. An import into a
+blog runs no plugin migrations and resolves no `env:` value.
+
+- A file the blog cannot hold is skipped, with one warning naming it and
+  why, and counted as `skipped` in the summary: a `plugin_status` file (a
+  blog's plugins are enabled with `trovato blog plugin enable`), a `role`
+  (a blog's own roles are made with `trovato blog role add`), a `language`,
+  `stage`, `lens`, `search_field_config` or `vote_kind` file (the
+  network's), a `variable` that is not one of a blog's own settings, and
+  the rows of a plugin table with no `tenant_id`. An `env:` value is never
+  resolved for a blog.
+- A file the network holds exactly as the file says (a built in text
+  format, say) is what every blog inherits: skipped with a warning, so a
+  whole single site export loads.
+- Any other file whose id another blog or the network already holds (an
+  item, an alias, a gather's `query_id`, a network item type's name), a
+  menu link under another blog's link, and a tile whose machine name is
+  taken elsewhere fail the import, naming the file, and nothing at all is
+  written.
+- An entity stored exactly as its file says is left alone and counted as
+  `unchanged`, so importing a blog's own export, or the same directory a
+  second time, reports no change.
+- Without `--blog` both commands are as they always were.
+
+The order to move a site onto a blog is in
+[`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md#loading-a-site-into-a-blog).
 
 ## `trovato import`
 
