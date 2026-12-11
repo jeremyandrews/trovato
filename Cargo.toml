@@ -37,6 +37,8 @@ members = [
     "plugins/trovato_page_builder",
     "plugins/trovato_captcha",
     "plugins/trovato_mail_postmark",
+    "plugins/trovato_message_twilio",
+    "plugins/test_message_send",
     "plugins/trovato_geo_nominatim",
     "plugins/trovato_doc_ingest",
     "plugins/test_geo_caller",
