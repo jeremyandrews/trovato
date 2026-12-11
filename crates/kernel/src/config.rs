@@ -671,6 +671,15 @@ pub struct Config {
     /// startup by `OAuthService`, so it never needs to reach a request handler.
     pub jwt_secret: Option<String>,
 
+    /// The master key for [`crate::secret_box::SecretBox`] (B350):
+    /// 32 bytes, from `ENCRYPTION_KEY` as 64 hex characters or base64. `None`
+    /// disables every feature that encrypts a secret at rest (TOTP enrolment
+    /// is the first). A value that is present but not 32 bytes either way is
+    /// a startup error, never a silently disabled feature: an operator who
+    /// set it meant to enable encryption at rest, and a typo must not look
+    /// like success.
+    pub encryption_key: Option<EncryptionKey>,
+
     /// How long graceful shutdown waits for in-flight work (default: 30s).
     pub shutdown_timeout: Duration,
 
@@ -1145,6 +1154,7 @@ impl Config {
         )?;
 
         let jwt_secret = get("JWT_SECRET");
+        let encryption_key = parse_encryption_key(get("ENCRYPTION_KEY").as_deref())?;
 
         let shutdown_timeout = Duration::from_secs(parse_or(get, "SHUTDOWN_TIMEOUT_SECS", 30));
         // Strict: a typo must not quietly turn a single server into one that
@@ -1311,6 +1321,7 @@ impl Config {
             themes_dirs,
             trusted_proxies,
             jwt_secret,
+            encryption_key,
             shutdown_timeout,
             migrate_on_start,
             shutdown_drain,
@@ -1335,6 +1346,60 @@ impl Config {
             username_set: self.smtp_username.as_deref().is_some_and(|u| !u.is_empty()),
             password_set: self.smtp_password.as_deref().is_some_and(|p| !p.is_empty()),
         }
+    }
+}
+
+/// The parsed `ENCRYPTION_KEY`: 32 raw bytes whose `Debug` never prints them,
+/// because `Config` is `Debug` and a config dump must not leak the key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EncryptionKey([u8; 32]);
+
+impl EncryptionKey {
+    /// The raw key bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for EncryptionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EncryptionKey(<redacted>)")
+    }
+}
+
+/// Parse `ENCRYPTION_KEY` (B350) into 32 raw bytes.
+///
+/// Accepts 64 hex characters or the base64 (standard or URL-safe, padded or
+/// not) encoding of 32 bytes. Unset is `Ok(None)`; set but empty is an error — encryption at rest stays
+/// off. Present but not decodable to exactly 32 bytes either way is an error
+/// naming both forms, since a malformed value that quietly disabled
+/// encryption would be the one failure mode nobody would notice at
+/// deployment time.
+fn parse_encryption_key(raw: Option<&str>) -> Result<Option<EncryptionKey>> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    let bytes = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        hex::decode(raw).ok()
+    } else {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(raw))
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(raw))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw))
+            .ok()
+    };
+    match bytes {
+        Some(bytes) if bytes.len() == 32 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Ok(Some(EncryptionKey(key)))
+        }
+        _ => anyhow::bail!(
+            "ENCRYPTION_KEY must be 32 bytes, given as 64 hex characters or the base64 \
+             encoding of 32 bytes (for example `openssl rand -hex 32`)"
+        ),
     }
 }
 
@@ -1901,6 +1966,7 @@ mod config_tests {
         );
         assert!(config.health_token.is_none());
         assert!(config.jwt_secret.is_none());
+        assert!(config.encryption_key.is_none());
         // Unset TRUSTED_PROXIES must trust nothing (RATE-1), not everything.
         assert!(config.trusted_proxies.is_empty());
         // Unset CLIENT_IP_STORAGE keeps storing what it always did.
@@ -2220,6 +2286,58 @@ mod config_tests {
             ])
             .unwrap_or_else(|e| panic!("{good} must start up, got: {e}"));
         }
+    }
+
+    /// `ENCRYPTION_KEY` as 64 hex characters or as base64, both decoding to
+    /// the same 32 bytes.
+    #[test]
+    fn encryption_key_accepts_hex_or_base64() {
+        let hex_key = "11".repeat(32);
+        let config = with_db(&[("ENCRYPTION_KEY", &hex_key)]);
+        assert_eq!(
+            config.encryption_key.map(|k| *k.as_bytes()),
+            Some([0x11u8; 32])
+        );
+
+        let b64_key = "ERERERERERERERERERERERERERERERERERERERERERE=";
+        let config = with_db(&[("ENCRYPTION_KEY", b64_key)]);
+        assert_eq!(
+            config.encryption_key.map(|k| *k.as_bytes()),
+            Some([0x11u8; 32])
+        );
+    }
+
+    /// Present but not 32 bytes either way is a startup error, never a
+    /// silently disabled feature.
+    #[test]
+    fn a_malformed_encryption_key_is_a_startup_error() {
+        for bad in [
+            "",
+            "   ",
+            "too-short",
+            "11".repeat(31).as_str(),
+            "not valid base64 at all!!",
+        ] {
+            let err = config_from(&[
+                ("DATABASE_URL", "postgres://localhost/x"),
+                ("ENCRYPTION_KEY", bad),
+            ])
+            .expect_err("a malformed ENCRYPTION_KEY must be a startup error");
+            assert!(err.to_string().contains("ENCRYPTION_KEY"), "got: {err}");
+        }
+    }
+
+    /// A config dump never shows the key.
+    #[test]
+    fn encryption_key_is_redacted_in_debug_output() {
+        let hex_key = "ab".repeat(32);
+        let config = with_db(&[("ENCRYPTION_KEY", &hex_key)]);
+        let dump = format!("{config:?}");
+        assert!(
+            !dump.contains(&hex_key) && !dump.contains("171, 171"),
+            "key leaked"
+        );
+        assert!(dump.contains("<redacted>"));
     }
 }
 

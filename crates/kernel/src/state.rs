@@ -260,6 +260,12 @@ struct AppStateInner {
     /// [`services::webauthn::build_webauthn`].
     webauthn: Option<Arc<webauthn_rs::Webauthn>>,
 
+    /// Encryption at rest for small secrets (B350), built from
+    /// `ENCRYPTION_KEY`. `None` when that is unset, which disables every
+    /// feature that needs it (TOTP enrolment is the first) rather than
+    /// storing a secret unencrypted.
+    secret_box: Option<Arc<crate::secret_box::SecretBox>>,
+
     /// The per-user session index backing multi-device session management
     /// (FR-7b / D-36). Extends tower-sessions; does not fork it.
     session_registry: Arc<services::session_registry::SessionRegistry>,
@@ -1564,6 +1570,10 @@ impl AppState {
             }
         };
 
+        let secret_box = config
+            .encryption_key
+            .map(|key| Arc::new(crate::secret_box::SecretBox::new(*key.as_bytes())));
+
         // The per-user session index. Its TTL matches the session's own
         // inactivity expiry so the registry and the sessions it describes
         // cannot disagree about what is still alive.
@@ -1815,6 +1825,7 @@ impl AppState {
                 menu_links,
                 security_audit,
                 webauthn,
+                secret_box,
                 session_registry,
                 recovery_flows,
                 recovery_providers,
@@ -2565,6 +2576,12 @@ impl AppState {
     /// for this run.
     pub fn webauthn(&self) -> Option<&Arc<webauthn_rs::Webauthn>> {
         self.inner.webauthn.as_ref()
+    }
+
+    /// Encryption at rest for small secrets (B350), or `None` when
+    /// `ENCRYPTION_KEY` is unset and every feature that needs it is disabled.
+    pub fn secret_box(&self) -> Option<&Arc<crate::secret_box::SecretBox>> {
+        self.inner.secret_box.as_ref()
     }
 
     /// The per-user session index (FR-7b / D-36).

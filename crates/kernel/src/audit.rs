@@ -253,6 +253,13 @@ pub enum SecurityEventKind {
     /// `/admin/config/people/security`. `details.before` and `details.after`
     /// hold the policy either side.
     PasswordPolicyChanged,
+    // ── TOTP (B350) ──────────────────────────────────────────────────────────
+    /// A TOTP factor was confirmed: `details.recovery_codes_issued` is how
+    /// many recovery codes came with it. Never the secret, a code, or a
+    /// recovery code.
+    TotpEnrolled,
+    /// A TOTP factor (and its recovery codes) was removed.
+    TotpRemoved,
 }
 
 impl SecurityEventKind {
@@ -298,6 +305,8 @@ impl SecurityEventKind {
             Self::TimerChanged => "timer.changed",
             Self::TimerSettingsChanged => "timer.settings_changed",
             Self::PasswordPolicyChanged => "password.policy_changed",
+            Self::TotpEnrolled => "totp.enrolled",
+            Self::TotpRemoved => "totp.removed",
         }
     }
 }
