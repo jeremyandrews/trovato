@@ -9,15 +9,22 @@
 //! (through `ItemService::check_imported_fields`) and config import of items
 //! (the pure [`check_values`], with the category map of the set it imports).
 //!
+//! The type's rules across fields and the title's constraints
+//! ([`crate::content::rules::check`]) are judged with them, on the title and
+//! field map the write stores.
+//!
 //! An update is judged twice. The first judgement, before the write
 //! transaction, answers a form quickly and runs the plugin taps; the second,
 //! [`LockedCheck::run`], runs inside the transaction once the item row is
 //! locked, against the values read under the lock rather than the copy the
 //! update started from (which can come from the in-process item cache and be
 //! stale). Only the kernel's pure checks run there: a plugin call must not
-//! hold a pooled connection.
+//! hold a pooled connection. The rules run there on the write merged over the
+//! locked row, so two concurrent saves, one clearing `title` and one clearing
+//! `body`, cannot both pass "at least one of title, body".
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::Value;
@@ -30,6 +37,7 @@ use uuid::Uuid;
 use crate::content::constraints;
 use crate::content::field_kinds::FieldKinds;
 use crate::content::field_values::{self, FieldValueError, InvalidFieldValues};
+use crate::content::rules::{self, TypeRules, Values};
 use crate::tap::{RequestServices, TapDispatcher};
 
 /// Judge `fields` against `definitions`: every refusal, or none.
@@ -60,18 +68,62 @@ pub fn check_values(
     errors
 }
 
+/// The title a write stores, and the title as stored (`None` on a create).
+#[derive(Debug, Clone, Copy)]
+pub struct Titles<'a> {
+    /// The title the write stores.
+    pub input: &'a str,
+    /// The stored title, on an update.
+    pub stored: Option<&'a str>,
+}
+
+/// Judge one write against its type's rules and title constraints
+/// ([`rules::check`]): `fields` and `titles.input` are what the write stores,
+/// `previous` and `titles.stored` the item as stored (both `None` on a
+/// create).
+pub fn check_rules(
+    type_rules: &TypeRules,
+    definitions: &[FieldDefinition],
+    fields: &Value,
+    previous: Option<&Value>,
+    titles: Titles<'_>,
+) -> Vec<FieldValueError> {
+    let stored = previous.map(|fields| Values {
+        title: titles.stored.unwrap_or(titles.input),
+        fields,
+    });
+    rules::check(
+        type_rules,
+        definitions,
+        Values {
+            title: titles.input,
+            fields,
+        },
+        stored,
+    )
+}
+
 /// [`check_values`] for one write, with the tags it names looked up on
 /// `conn`: the categories it read, or `Err` carrying [`InvalidFieldValues`].
 async fn check_values_in(
     conn: &mut PgConnection,
     definitions: &[FieldDefinition],
+    type_rules: &TypeRules,
     fields: &Value,
     previous: Option<&Value>,
+    titles: Titles<'_>,
     kinds: &FieldKinds,
 ) -> Result<HashMap<Uuid, String>> {
     let ids = field_values::category_tag_ids(fields, definitions, previous);
     let categories = field_values::tag_categories(conn, &ids).await?;
-    let errors = check_values(fields, definitions, previous, &categories, kinds);
+    let mut errors = check_values(fields, definitions, previous, &categories, kinds);
+    errors.extend(check_rules(
+        type_rules,
+        definitions,
+        fields,
+        previous,
+        titles,
+    ));
     if errors.is_empty() {
         Ok(categories)
     } else {
@@ -102,8 +154,10 @@ pub(crate) async fn check_item(
     services: &RequestServices,
     kinds: &FieldKinds,
     definitions: Vec<FieldDefinition>,
+    type_rules: Arc<TypeRules>,
     fields: &mut Value,
     previous: Option<&Value>,
+    titles: Titles<'_>,
 ) -> Result<LockedCheck> {
     let mut conn = if kinds.is_empty() {
         conn
@@ -120,12 +174,50 @@ pub(crate) async fn check_item(
         .await?;
         pool.acquire().await?
     };
-    let categories = check_values_in(&mut conn, &definitions, fields, previous, kinds).await?;
+    let categories = check_values_in(
+        &mut conn,
+        &definitions,
+        &type_rules,
+        fields,
+        previous,
+        titles,
+        kinds,
+    )
+    .await?;
     Ok(LockedCheck {
         definitions,
+        type_rules,
         kinds: kinds.clone(),
         categories,
     })
+}
+
+/// The judgement of a write that changes the title and leaves the fields as
+/// stored: the type's rules and title constraints ([`check_rules`]), with
+/// what [`LockedCheck`] needs to judge it again under the row lock. `None`
+/// when the type has neither, so there is nothing to judge.
+///
+/// # Errors
+///
+/// [`InvalidFieldValues`] for a refused title or rule.
+pub(crate) fn check_title_change(
+    definitions: Vec<FieldDefinition>,
+    type_rules: Arc<TypeRules>,
+    fields: &Value,
+    titles: Titles<'_>,
+) -> Result<Option<LockedCheck>> {
+    if type_rules.is_empty() {
+        return Ok(None);
+    }
+    let errors = check_rules(&type_rules, &definitions, fields, Some(fields), titles);
+    if !errors.is_empty() {
+        return Err(InvalidFieldValues(errors).into());
+    }
+    Ok(Some(LockedCheck {
+        definitions,
+        type_rules,
+        ..LockedCheck::default()
+    }))
 }
 
 /// The kernel's pure checks of one write, to run again inside its
@@ -133,6 +225,8 @@ pub(crate) async fn check_item(
 #[derive(Debug, Clone, Default)]
 pub struct LockedCheck {
     definitions: Vec<FieldDefinition>,
+    /// The type's rules and title constraints.
+    type_rules: Arc<TypeRules>,
     kinds: FieldKinds,
     /// The categories of the tags the first judgement looked up.
     categories: HashMap<Uuid, String>,
@@ -144,9 +238,14 @@ impl LockedCheck {
         &self.definitions
     }
 
-    /// Judge `fields` again with `locked`, the field map read under the row
-    /// lock, as the stored values: a field the first judgement took as
+    /// Judge the write again over `locked_fields` and `locked_title`, the
+    /// item as read under the row lock: a field the first judgement took as
     /// unchanged can have changed under it.
+    ///
+    /// `fields` and `title` are what the write gives (`None` keeps the
+    /// locked value). Given `fields` are judged as the first judgement judged
+    /// them; the type's rules and title constraints are judged on the write
+    /// merged over the locked row, whatever it gives.
     ///
     /// A tag the first judgement did not look up (its field looked unchanged
     /// then) is looked up on `conn`, inside the transaction; otherwise no
@@ -156,33 +255,111 @@ impl LockedCheck {
     ///
     /// [`InvalidFieldValues`] for a refused value, or the lookup's failure;
     /// the caller rolls its transaction back.
-    pub async fn run(&self, conn: &mut PgConnection, fields: &Value, locked: &Value) -> Result<()> {
-        let missing: Vec<Uuid> =
-            field_values::category_tag_ids(fields, &self.definitions, Some(locked))
-                .into_iter()
-                .filter(|id| !self.categories.contains_key(id))
-                .collect();
-        let fetched;
-        let categories = if missing.is_empty() {
-            &self.categories
-        } else {
-            let mut all = self.categories.clone();
-            all.extend(field_values::tag_categories(conn, &missing).await?);
-            fetched = all;
-            &fetched
-        };
-        let errors = check_values(
-            fields,
+    pub async fn run(
+        &self,
+        conn: &mut PgConnection,
+        fields: Option<&Value>,
+        title: Option<&str>,
+        locked_fields: &Value,
+        locked_title: &str,
+    ) -> Result<()> {
+        if test_hooks::locked_recheck_disabled() {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        if let Some(fields) = fields {
+            let missing: Vec<Uuid> =
+                field_values::category_tag_ids(fields, &self.definitions, Some(locked_fields))
+                    .into_iter()
+                    .filter(|id| !self.categories.contains_key(id))
+                    .collect();
+            let fetched;
+            let categories = if missing.is_empty() {
+                &self.categories
+            } else {
+                let mut all = self.categories.clone();
+                all.extend(field_values::tag_categories(conn, &missing).await?);
+                fetched = all;
+                &fetched
+            };
+            errors = check_values(
+                fields,
+                &self.definitions,
+                Some(locked_fields),
+                categories,
+                &self.kinds,
+            );
+        }
+        errors.extend(check_rules(
+            &self.type_rules,
             &self.definitions,
-            Some(locked),
-            categories,
-            &self.kinds,
-        );
+            fields.unwrap_or(locked_fields),
+            Some(locked_fields),
+            Titles {
+                input: title.unwrap_or(locked_title),
+                stored: Some(locked_title),
+            },
+        ));
         if errors.is_empty() {
             Ok(())
         } else {
             Err(InvalidFieldValues(errors).into())
         }
+    }
+}
+
+/// Test only switches around the update path: a barrier between the first
+/// judgement and the write transaction, and the locked recheck turned off,
+/// for a test that two concurrent updates are judged under the row lock.
+///
+/// Compiled with the `test-hooks` feature, which only the kernel's dev
+/// dependencies enable; without it the switches are inert.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use std::future::Future;
+    use std::sync::Arc;
+
+    tokio::task_local! {
+        static BARRIER: Arc<tokio::sync::Barrier>;
+        static NO_LOCKED_RECHECK: ();
+    }
+
+    /// Run `f` (an item update) holding it at `barrier` once it has passed
+    /// its first judgement and before its write transaction begins.
+    pub async fn hold_after_first_check<F: Future>(
+        barrier: Arc<tokio::sync::Barrier>,
+        f: F,
+    ) -> F::Output {
+        BARRIER.scope(barrier, f).await
+    }
+
+    /// Run `f` with the judgement under the row lock switched off.
+    pub async fn without_locked_recheck<F: Future>(f: F) -> F::Output {
+        NO_LOCKED_RECHECK.scope((), f).await
+    }
+
+    /// Wait at the barrier `f` was given, if any.
+    pub(crate) async fn after_first_check() {
+        if let Ok(barrier) = BARRIER.try_with(Arc::clone) {
+            barrier.wait().await;
+        }
+    }
+
+    /// Whether the locked recheck is switched off.
+    pub(crate) fn locked_recheck_disabled() -> bool {
+        NO_LOCKED_RECHECK.try_with(|_| ()).is_ok()
+    }
+}
+
+/// The inert switches of a build without the `test-hooks` feature.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) mod test_hooks {
+    /// Nothing to wait for.
+    pub(crate) async fn after_first_check() {}
+
+    /// The locked recheck always runs.
+    pub(crate) fn locked_recheck_disabled() -> bool {
+        false
     }
 }
 

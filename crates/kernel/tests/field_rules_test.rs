@@ -943,7 +943,8 @@ fn two_concurrent_updates_cannot_together_break_at_least_one() {
             let clear_title = {
                 let (items, barrier) = (Arc::clone(&items), Arc::clone(&barrier));
                 tokio::spawn(async move {
-                    let save = items.update(id, edit(Some(""), None), &admin());
+                    let user = admin();
+                    let save = items.update(id, edit(Some(""), None), &user);
                     let held = test_hooks::hold_after_first_check(barrier, save);
                     if disable {
                         test_hooks::without_locked_recheck(held).await
@@ -955,7 +956,8 @@ fn two_concurrent_updates_cannot_together_break_at_least_one() {
             let clear_body = {
                 let (items, barrier) = (Arc::clone(&items), Arc::clone(&barrier));
                 tokio::spawn(async move {
-                    let save = items.update(id, edit(None, Some(json!({}))), &admin());
+                    let user = admin();
+                    let save = items.update(id, edit(None, Some(json!({}))), &user);
                     let held = test_hooks::hold_after_first_check(barrier, save);
                     if disable {
                         test_hooks::without_locked_recheck(held).await

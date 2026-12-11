@@ -80,12 +80,14 @@ fn check_title(title: &str) -> Result<()> {
 /// Check `fields` against `item_type` as the forms, the JSON API and
 /// `ItemService` check a write by an administrator, and return the file
 /// references they hold, after putting `fields` in its canonical shape.
-/// `previous` is the stored fields on a change.
+/// `previous` is the stored fields on a change, and `titles` the title
+/// written and the stored one, for the type's rules and title constraints.
 async fn check_fields(
     run: &Run<'_>,
     item_type: &str,
     fields: &mut Value,
     previous: Option<&Value>,
+    titles: crate::content::item_checks::Titles<'_>,
 ) -> Result<FileReferences> {
     // From the database when the registry's copy has expired: an import runs
     // longer than the registry's time to live, and the cache alone answered
@@ -112,7 +114,7 @@ async fn check_fields(
     }
     run.state
         .items()
-        .check_imported_fields(item_type, fields, previous)
+        .check_imported_fields(item_type, fields, previous, titles)
         .await
 }
 
@@ -157,14 +159,16 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     // `check_fields` also puts the values in their canonical shape (a
     // Telephone's `e164`), as every other write path does, so the comparison
     // with the stored item below sees what would be written.
+    let same_type = stored.as_ref().filter(|_| type_change.is_none());
     let refs = check_fields(
         run,
         &r.item_type,
         &mut fields,
-        stored
-            .as_ref()
-            .filter(|_| type_change.is_none())
-            .map(|s| &s.fields),
+        same_type.map(|s| &s.fields),
+        crate::content::item_checks::Titles {
+            input: &r.title,
+            stored: same_type.map(|s| s.title.as_str()),
+        },
     )
     .await?;
 
@@ -533,7 +537,17 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     require_user(run, r.author_id, "author_id").await?;
     // A past revision's file references are not the item's: only the
     // current revision's are recorded, as a form save records them.
-    check_fields(run, &item.item_type, &mut fields, None).await?;
+    check_fields(
+        run,
+        &item.item_type,
+        &mut fields,
+        None,
+        crate::content::item_checks::Titles {
+            input: &r.title,
+            stored: None,
+        },
+    )
+    .await?;
 
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \

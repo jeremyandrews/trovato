@@ -186,19 +186,26 @@ fn write_error(e: anyhow::Error) -> ToolError {
 
 /// The invalid input for field values the one field check refused: at the
 /// first refused field's pointer, the message naming every refused field
-/// (`/fields/<name>`) with its code and message, so a caller can fix them
-/// all at once.
+/// (`/fields/<name>`, `/title` for the item title a rule or title constraint
+/// names) with its code and message, so a caller can fix them all at once.
 fn invalid_field_values(invalid: &crate::content::InvalidFieldValues, first: &str) -> ToolError {
+    let pointer = |field: &str| {
+        if field == crate::content::rules::TITLE {
+            "/title".to_string()
+        } else {
+            format!("/fields/{field}")
+        }
+    };
     let message = invalid
         .0
         .iter()
         .map(|v| {
             let at = v.path.as_deref().unwrap_or(&v.field).replace('.', "/");
-            format!("/fields/{at} ({}): {}", v.code, v.message)
+            format!("{} ({}): {}", pointer(&at), v.code, v.message)
         })
         .collect::<Vec<_>>()
         .join("; ");
-    ToolError::invalid(format!("/fields/{first}"), message)
+    ToolError::invalid(pointer(first), message)
 }
 
 /// An item-level access denial answers as "not found" so existence is not

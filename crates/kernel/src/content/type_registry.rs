@@ -16,6 +16,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::content::rules::{self, TypeRules};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::{CreateItemType, ItemType};
 use crate::tap::TapDispatcher;
@@ -61,14 +62,14 @@ struct ContentTypeRegistryInner {
     /// was due, and between the two `list()` answered empty and `get()` said
     /// "unknown type", as the gather query registry did before B349. The one
     /// other way out is `MAX_CAPACITY` eviction, which no real site reaches.
-    types: Cache<String, ContentTypeDefinition>,
+    types: Cache<String, CachedType>,
 
     /// Every blog's own content types, by (blog, machine name) (hosted
     /// tenancy part 9). A request on a blog's own host reads its blog's
     /// entries first and the network's `types` after, from memory, with no
     /// query; kept fresh the same way as `types`: the writes, the generation
     /// bump and the reload.
-    blog_types: Cache<(Uuid, String), ContentTypeDefinition>,
+    blog_types: Cache<(Uuid, String), CachedType>,
 
     /// How often the background task in `AppState::new` rereads the types
     /// (`CACHE_TTL_CONTENT_TYPES`).
@@ -87,6 +88,15 @@ struct ContentTypeRegistryInner {
     /// The kinds of field the loaded plugins declare (B314), which the add
     /// field form accepts as `plugin:<kind>`. Set once at startup.
     field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
+}
+
+/// A cached content type: its definition, and its rules across fields with
+/// its title constraints, read from the same row (field anchored rules
+/// lifted, [`crate::content::rules::TypeRules::from_settings`]).
+#[derive(Clone)]
+struct CachedType {
+    def: ContentTypeDefinition,
+    rules: Arc<TypeRules>,
 }
 
 /// One edit of a field from the admin field form, applied in one write by
@@ -161,6 +171,14 @@ pub enum CreateContentTypeError {
     AlreadyExists {
         /// The machine name that was already taken.
         machine_name: String,
+    },
+
+    /// The settings hold rules across fields or title constraints the
+    /// type cannot hold ([`crate::content::rules::type_problems`]).
+    #[error("{problem}")]
+    InvalidRules {
+        /// What is wrong, in words.
+        problem: String,
     },
 
     /// Writing the row failed.
@@ -333,6 +351,30 @@ fn json_shape(value: &serde_json::Value) -> &'static str {
     }
 }
 
+/// The field definitions a `settings` object's `fields` list holds, those
+/// that parse.
+fn fields_of(settings: &serde_json::Value) -> Vec<FieldDefinition> {
+    settings
+        .get("fields")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| serde_json::from_value(d.clone()).ok())
+        .collect()
+}
+
+/// Refuse `settings` whose rules across fields or title constraints a type
+/// with `fields` cannot hold ([`rules::type_problem`]).
+fn refuse_invalid_rules(
+    fields: &[FieldDefinition],
+    settings: &serde_json::Value,
+) -> Result<(), CreateContentTypeError> {
+    match rules::type_problem(fields, settings) {
+        Some(problem) => Err(CreateContentTypeError::InvalidRules { problem }),
+        None => Ok(()),
+    }
+}
+
 /// Resolve the title label, normalizing empty strings to None and
 /// falling back to "Title" if no value is provided.
 fn resolve_title_label(primary: Option<&str>, fallback: Option<&str>) -> Option<String> {
@@ -462,6 +504,12 @@ impl ContentTypeRegistry {
             if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
                 anyhow::bail!("field '{}': {problem}", field.field_name);
             }
+        }
+        // So is one whose fields anchor a rule the type cannot hold: a rule
+        // naming a field the plugin does not declare, a comparison across
+        // kinds, a `required_when` on a field a `visible_when` can hide.
+        if let Some(problem) = rules::type_problem(&def.fields, &serde_json::json!({})) {
+            anyhow::bail!("{problem}");
         }
         // A stock Landing page is an install default. Existing sites may
         // already use this machine name for an unrelated content model.
@@ -614,9 +662,41 @@ impl ContentTypeRegistry {
     /// blog's own type first, then the network's; another blog's is never
     /// looked at.
     fn cached(&self, type_name: &str) -> Option<ContentTypeDefinition> {
+        self.cached_type(type_name).map(|c| c.def)
+    }
+
+    /// [`Self::cached`] with the type's rules.
+    fn cached_type(&self, type_name: &str) -> Option<CachedType> {
         crate::tenant_scope::blog_host_tenant()
             .and_then(|blog| self.inner.blog_types.get(&(blog, type_name.to_string())))
             .or_else(|| self.inner.types.get(type_name))
+    }
+
+    /// The rules across fields and title constraints of `type_name`, as the
+    /// request's blog sees it: the type's `settings.rules` with the rules its
+    /// fields anchor (a plugin's `FieldDefinition::rule`) lifted in, and its
+    /// `settings.title_constraints`. Loaded from the database on a cache
+    /// miss.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such type, or the load fails.
+    pub async fn rules_of(&self, type_name: &str) -> Result<Arc<TypeRules>> {
+        if self.get_or_load(type_name).await?.is_none() {
+            anyhow::bail!("content type '{type_name}' not found");
+        }
+        Ok(self
+            .cached_type(type_name)
+            .map(|c| c.rules)
+            .unwrap_or_default())
+    }
+
+    /// [`Self::rules_of`] from the cache alone: no rules for a type not
+    /// cached.
+    pub fn cached_rules(&self, type_name: &str) -> Arc<TypeRules> {
+        self.cached_type(type_name)
+            .map(|c| c.rules)
+            .unwrap_or_default()
     }
 
     /// Get a content type by machine name with DB fallback on cache miss.
@@ -652,14 +732,14 @@ impl ContentTypeRegistry {
     /// List all content types.
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
         let mut all: Vec<ContentTypeDefinition> =
-            self.inner.types.iter().map(|(_k, v)| v).collect();
+            self.inner.types.iter().map(|(_k, v)| v.def).collect();
         if let Some(blog) = crate::tenant_scope::blog_host_tenant() {
             all.extend(
                 self.inner
                     .blog_types
                     .iter()
                     .filter(|(k, _v)| k.0 == blog)
-                    .map(|(_k, v)| v),
+                    .map(|(_k, v)| v.def),
             );
         }
         all
@@ -684,6 +764,13 @@ impl ContentTypeRegistry {
     /// Cache the definition a write just returned.
     fn cache_row(&self, row: &ItemType, owner: Option<Uuid>) {
         let def = self.definition_from_row(row);
+        let rules = Arc::new(TypeRules::from_settings(
+            &row.type_name,
+            &row.settings,
+            &def.fields,
+            row.title_label.as_deref(),
+        ));
+        let def = CachedType { def, rules };
         match owner {
             Some(blog) => self
                 .inner
@@ -736,6 +823,7 @@ impl ContentTypeRegistry {
         description: Option<&str>,
         settings: serde_json::Value,
     ) -> Result<(), CreateContentTypeError> {
+        refuse_invalid_rules(&fields_of(&settings), &settings)?;
         let input = Self::core_type_input(machine_name, label, description, settings);
 
         // Held from the write to the cache update; see `writes`.
@@ -766,6 +854,7 @@ impl ContentTypeRegistry {
         description: Option<&str>,
         settings: serde_json::Value,
     ) -> Result<()> {
+        refuse_invalid_rules(&fields_of(&settings), &settings)?;
         let input = Self::core_type_input(machine_name, label, description, settings);
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
@@ -799,6 +888,20 @@ impl ContentTypeRegistry {
             );
         };
         patch.remove("fields");
+
+        // New rules or title constraints are checked against the type's
+        // fields as they stand.
+        if patch.contains_key("rules") || patch.contains_key("title_constraints") {
+            let current = self
+                .get_or_load(machine_name)
+                .await?
+                .with_context(|| format!("content type '{machine_name}' not found"))?;
+            let given = serde_json::json!({
+                "rules": patch.get("rules"),
+                "title_constraints": patch.get("title_constraints"),
+            });
+            refuse_invalid_rules(&current.fields, &given)?;
+        }
 
         let title_label = patch
             .get("title_label")
@@ -1109,6 +1212,11 @@ impl ContentTypeRegistry {
             }
         }
         if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
+            return Err(anyhow::anyhow!("field '{field_name}': {problem}").into());
+        }
+        // A `visible_when` on a field a `required_when` rule requires would
+        // let the form hide a field it then demands.
+        if let Some(problem) = rules::type_problem(&def.fields, &row.settings) {
             return Err(anyhow::anyhow!("field '{field_name}': {problem}").into());
         }
 

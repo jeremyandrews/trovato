@@ -774,6 +774,17 @@ async fn add_content_type_submit(
             )
             .await
         }
+        Err(e @ CreateContentTypeError::InvalidRules { .. }) => {
+            render_content_type_form(
+                &state,
+                &session,
+                &user,
+                None,
+                &form.values(),
+                &[ValidationError::form(e.to_string())],
+            )
+            .await
+        }
         Err(CreateContentTypeError::Other(e)) => {
             tracing::error!(error = %e, "failed to create content type");
             render_server_error("Failed to create content type.")
@@ -929,6 +940,21 @@ async fn edit_content_type_submit(
             Redirect::to("/admin/structure/types").into_response()
         }
         Err(e) => {
+            if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
+                e.downcast_ref::<CreateContentTypeError>()
+            {
+                let mut values = form.values();
+                values["machine_name"] = serde_json::Value::from(type_name.as_str());
+                return render_content_type_form(
+                    &state,
+                    &session,
+                    &user,
+                    Some(&type_name),
+                    &values,
+                    &[ValidationError::form(refused.to_string())],
+                )
+                .await;
+            }
             tracing::error!(error = %e, "failed to update content type");
             render_server_error("Failed to update content type.")
         }

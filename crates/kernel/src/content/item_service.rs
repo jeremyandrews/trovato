@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::field_value;
 use super::file_refs::{self, FileReferences};
-use super::item_checks::LockedCheck;
+use super::item_checks::{LockedCheck, Titles};
 use super::moderation;
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use crate::cache::generation::{CacheKind, bump};
@@ -1229,7 +1229,15 @@ impl ItemService {
         // judged as an empty map: a required field refuses it.
         let fields = input.fields.get_or_insert_with(|| serde_json::json!({}));
         let (refs, _) = self
-            .checked_file_references(&input.item_type, Some(fields), None)
+            .checked_file_references(
+                &input.item_type,
+                Some(fields),
+                None,
+                Titles {
+                    input: &input.title,
+                    stored: None,
+                },
+            )
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -1280,12 +1288,14 @@ impl ItemService {
     /// id and dates its file gives, inside its own transaction, and so cannot
     /// go through [`Self::create`]. `previous` is the stored fields on a
     /// change, as on an update: a value the write leaves as it was is not
-    /// judged again.
+    /// judged again. `titles` are the title written and the stored one, for
+    /// the type's rules and title constraints.
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
         fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
+        titles: Titles<'_>,
     ) -> Result<FileReferences> {
         self.validate_page_builder_fields(
             item_type,
@@ -1297,7 +1307,7 @@ impl ItemService {
         .await?;
         self.validate_owned_terms(item_type, Some(fields), previous)
             .await?;
-        self.checked_file_references(item_type, Some(fields), previous)
+        self.checked_file_references(item_type, Some(fields), previous, titles)
             .await
             .map(|(refs, _)| refs)
     }
@@ -2275,6 +2285,8 @@ impl ItemService {
         // presave tap. A denied field the submission left out is copied back
         // here, so a partial `fields` object cannot erase it.
         let mut draft_fields = None;
+        // The title of that latest revision, when the save continues it.
+        let mut prior_title: Option<String> = None;
         // What the fill below took from the latest revision, as read before
         // the save's transaction: a stage or forward save that still carries
         // it unchanged builds on the revision read under the row lock instead.
@@ -2317,6 +2329,7 @@ impl ItemService {
                     filled_fields = Some(latest.fields.clone());
                 }
                 draft_fields = Some(latest.fields.clone());
+                prior_title = Some(latest.title.clone());
             }
             forward = to == moderation::DRAFT && existing.is_published();
             input.status = Some(if forward {
@@ -2416,22 +2429,52 @@ impl ItemService {
         //
         // A forward save continues the draft ahead of the published revision,
         // so a field it leaves as the draft has it is the one not judged again.
-        let stored = if forward {
-            prior_fields
+        //
+        // The type's rules and title constraints are judged on the title and
+        // fields the save stores, so a save that changes the title alone is
+        // judged too.
+        let (stored, stored_title) = if forward {
+            (
+                prior_fields,
+                prior_title.as_deref().unwrap_or(&existing.title),
+            )
         } else {
-            &existing.fields
+            (&existing.fields, existing.title.as_str())
+        };
+        let titles = Titles {
+            input: input.title.as_deref().unwrap_or(stored_title),
+            stored: Some(stored_title),
         };
         let (refs, locked) = match input.fields.as_mut() {
             Some(fields) => {
                 let (refs, locked) = self
-                    .checked_file_references(&existing.item_type, Some(fields), Some(stored))
+                    .checked_file_references(
+                        &existing.item_type,
+                        Some(fields),
+                        Some(stored),
+                        titles,
+                    )
                     .await?;
                 self.authorize_new_file_references(Some(id), &refs, user)
                     .await?;
                 (Some(refs), Some(locked))
             }
+            None if input.title.as_deref().is_some_and(|t| t != stored_title) => {
+                let mut conn = self.inner.pool.acquire().await?;
+                let (definitions, type_rules) =
+                    file_refs::load_type_checks(&mut conn, &existing.item_type).await?;
+                drop(conn);
+                let locked = crate::content::item_checks::check_title_change(
+                    definitions,
+                    std::sync::Arc::new(type_rules),
+                    stored,
+                    titles,
+                )?;
+                (None, locked)
+            }
             None => (None, None),
         };
+        crate::content::item_checks::test_hooks::after_first_check().await;
 
         // A stage or forward save given back only what the fill read leaves
         // those to the revision it reads under the row lock, which may be newer.
@@ -2840,7 +2883,9 @@ impl ItemService {
     /// ([`crate::content::item_checks::check_item`]: constraints, shape,
     /// cardinality, categories, plugin kinds): `Err` carrying
     /// [`super::InvalidFieldValues`] when they do not. Returned with
-    /// them is the check an update runs again under its row lock. `previous` is the stored field map on an update or
+    /// them is the check an update runs again under its row lock. `titles`
+    /// are the title the write stores and the stored one, which the type's
+    /// rules and title constraints judge. `previous` is the stored field map on an update or
     /// revert; a field the write leaves as it was is not judged again. One
     /// read of the type's field definitions serves all three, and the tags the
     /// write names are looked up in one query. See [`file_refs`].
@@ -2849,12 +2894,13 @@ impl ItemService {
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
+        titles: Titles<'_>,
     ) -> Result<(FileReferences, LockedCheck)> {
         let Some(fields) = fields else {
             return Ok((FileReferences::default(), LockedCheck::default()));
         };
         let mut conn = self.inner.pool.acquire().await?;
-        let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
+        let (definitions, type_rules) = file_refs::load_type_checks(&mut conn, item_type).await?;
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         let locked = crate::content::item_checks::check_item(
@@ -2864,8 +2910,10 @@ impl ItemService {
             &self.inner.tap_services,
             &kinds,
             definitions,
+            std::sync::Arc::new(type_rules),
             fields,
             previous,
+            titles,
         )
         .await?;
         Ok((

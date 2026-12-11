@@ -58,6 +58,19 @@ pub const CARDINALITY: &str = "cardinality";
 /// The code of a refusal of a value's shape: a malformed value, a tag of
 /// another category, a plugin kind's own refusal.
 pub const SHAPE: &str = "shape";
+/// The code of a refusal of an item with none of the fields an `at_least_one`
+/// rule names ([`crate::content::rules`]).
+pub const AT_LEAST_ONE: &str = "at_least_one";
+/// The code of a refusal of two fields a `compare` rule orders the other way.
+pub const COMPARE: &str = "compare";
+/// The code of a refusal of an empty field a `required_when` rule requires.
+pub const REQUIRED_WHEN: &str = "required_when";
+
+/// Whether a refusal with `code` is about the item rather than one field: a
+/// form shows it above the form, not beside its `field` (the rule's first).
+pub fn is_form_level(code: &str) -> bool {
+    code == AT_LEAST_ONE || code == COMPARE
+}
 
 /// The longest `pattern` a definition may hold, in bytes.
 pub const MAX_PATTERN_BYTES: usize = 1024;
@@ -116,7 +129,51 @@ pub fn allowed_values_message(label: &str, value: &str) -> String {
     format!("{label}: {value} is not one of the allowed values.")
 }
 
-fn characters(n: usize) -> String {
+/// The message for an item with none of `labels` (an `at_least_one` rule).
+pub fn at_least_one_message(labels: &[&str]) -> String {
+    match labels {
+        [] => "Enter a value.".to_string(),
+        [one] => format!("Enter {one}."),
+        [init @ .., last] => format!("Enter at least one of {} or {last}.", init.join(", ")),
+    }
+}
+
+/// The message for `left`, which does not stand `op` against `right` (a
+/// `compare` rule); dates are worded as dates.
+pub fn compare_message(
+    left: &str,
+    op: trovato_sdk::types::CompareOp,
+    right: &str,
+    dates: bool,
+) -> String {
+    use trovato_sdk::types::CompareOp;
+    let relation = match (op, dates) {
+        (CompareOp::Lt, true) => "before",
+        (CompareOp::Le, true) => "on or before",
+        (CompareOp::Gt, true) => "after",
+        (CompareOp::Ge, true) => "on or after",
+        (CompareOp::Eq, true) => "the same date as",
+        (CompareOp::Ne, true) => "a different date from",
+        (CompareOp::Lt, false) => "less than",
+        (CompareOp::Le, false) => "at most",
+        (CompareOp::Gt, false) => "greater than",
+        (CompareOp::Ge, false) => "at least",
+        (CompareOp::Eq, false) => "the same as",
+        (CompareOp::Ne, false) => "different from",
+    };
+    format!("{left} must be {relation} {right}.")
+}
+
+/// The message for an empty `field` a `required_when` rule requires while
+/// `condition` has the value `equals`, or any value when `equals` is `None`.
+pub fn required_when_message(field: &str, condition: &str, equals: Option<&str>) -> String {
+    match equals {
+        Some(value) => format!("{field} is required when {condition} is {value}."),
+        None => format!("{field} is required when {condition} is filled in."),
+    }
+}
+
+pub(crate) fn characters(n: usize) -> String {
     if n == 1 {
         "1 character".to_string()
     } else {
@@ -241,7 +298,7 @@ const PATTERN_CACHE_LIMIT: usize = 256;
 
 /// `pattern` compiled, anchored to the whole value, from the cache when it
 /// was compiled before.
-fn compiled(pattern: &str) -> Result<Arc<Regex>, String> {
+pub(crate) fn compiled(pattern: &str) -> Result<Arc<Regex>, String> {
     if pattern.len() > MAX_PATTERN_BYTES {
         return Err(format!("is longer than {MAX_PATTERN_BYTES} bytes"));
     }
@@ -427,7 +484,7 @@ fn integer_of(value: &Value) -> Option<i64> {
 
 /// The number one value of a number field holds: a number, or a number
 /// written as text.
-fn number_of(value: &Value) -> Option<f64> {
+pub(crate) fn number_of(value: &Value) -> Option<f64> {
     let inner = value.get("value").unwrap_or(value);
     match inner {
         Value::Number(n) => n.as_f64(),
@@ -438,7 +495,7 @@ fn number_of(value: &Value) -> Option<f64> {
 
 /// The date one value of a `Date` field holds: an ISO date or date time, or
 /// unix seconds.
-fn date_of(value: &Value) -> Option<NaiveDate> {
+pub(crate) fn date_of(value: &Value) -> Option<NaiveDate> {
     let inner = value.get("value").unwrap_or(value);
     match inner {
         Value::String(s) => date_of_text(s),

@@ -1,0 +1,898 @@
+//! Rules across the fields of an item type, and the item title's own
+//! constraints: how a type holds them, the check a type save runs on them
+//! ([`type_problems`]) and the judgement of one write against them
+//! ([`check`]).
+//!
+//! The rules are stored on the type, in `item_type.settings.rules`, a list of
+//! [`Rule`]s (JSON, so a stored type needs no migration):
+//!
+//! | Rule | Shape | Code |
+//! |---|---|---|
+//! | at least one | `{"at_least_one": ["title", "body"]}` | `at_least_one` |
+//! | comparison | `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}` | `compare` |
+//! | required when | `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}` | `required_when` |
+//!
+//! A plugin anchors a rule on one of its fields (`FieldDefinition::rule`,
+//! stored in the field's `settings.rules`); [`TypeRules::from_settings`]
+//! lifts those into the type's rules, so a rule is judged the same wherever
+//! it was declared. `"title"` names the item title in every rule, and
+//! `settings.title_constraints` gives it `required`, `min_length`,
+//! `max_length` (at most 255, its column's size) and `pattern`.
+//!
+//! `compare` orders numbers (`Integer`, `Float`) as numbers, dates (`Date`,
+//! `DateTime`) by their date, and text (`Text`, the title) by the Unicode code
+//! points of the trimmed values; it is skipped while either side is empty.
+//! A `required_when` field may not have a `visible_when`, so a form never
+//! demands a field it does not show.
+//!
+//! On an update a rule is judged only when the write changes a field it
+//! names, so an item saved before the rule existed stays editable while the
+//! edit leaves those fields alone. A stored rule the kernel cannot use (one
+//! saved before this check, or naming a field since deleted) is skipped with
+//! a warning, never refused for.
+
+use std::collections::HashSet;
+
+use serde_json::Value;
+use tracing::warn;
+use trovato_sdk::types::{CompareOp, FieldDefinition, FieldType, Rule, RuleCondition};
+
+use crate::content::constraints::{self, is_empty};
+use crate::content::field_values::FieldValueError;
+
+/// The name every rule uses for the item title.
+pub const TITLE: &str = "title";
+
+/// The longest title the item's column holds, in characters.
+pub const TITLE_COLUMN_LENGTH: usize = 255;
+
+/// The keys `settings.title_constraints` may hold.
+const TITLE_KEYS: [&str; 4] = ["required", "min_length", "max_length", "pattern"];
+
+/// The constraints of the item title (`settings.title_constraints`), the
+/// usable ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TitleConstraints {
+    /// Whether an empty title is refused (code `required`).
+    pub required: bool,
+    /// The fewest characters, after trimming.
+    pub min_length: Option<usize>,
+    /// The most characters, after trimming.
+    pub max_length: Option<usize>,
+    /// A `regex` expression the whole trimmed title matches.
+    pub pattern: Option<String>,
+}
+
+impl TitleConstraints {
+    /// Whether no title constraint is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Read `settings.title_constraints`: the usable constraints, and a
+    /// description of each unusable one.
+    fn read(settings: &Value) -> (Self, Vec<String>) {
+        let mut title = Self::default();
+        let mut problems = Vec::new();
+        let Some(declared) = settings.get("title_constraints") else {
+            return (title, problems);
+        };
+        if declared.is_null() {
+            return (title, problems);
+        }
+        let Some(declared) = declared.as_object() else {
+            problems.push("title_constraints must be an object".to_string());
+            return (title, problems);
+        };
+        let length = |value: &Value| {
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "must be a whole number, not negative".to_string())
+        };
+        for (key, value) in declared {
+            if !TITLE_KEYS.contains(&key.as_str()) {
+                problems.push(format!("title '{key}' is not a constraint"));
+                continue;
+            }
+            if value.is_null() {
+                continue;
+            }
+            let read = match key.as_str() {
+                "required" => value
+                    .as_bool()
+                    .map(|b| title.required = b)
+                    .ok_or_else(|| "must be true or false".to_string()),
+                "min_length" => length(value).map(|n| title.min_length = Some(n)),
+                "max_length" => length(value).and_then(|n| {
+                    if n > TITLE_COLUMN_LENGTH {
+                        Err(format!(
+                            "is above {TITLE_COLUMN_LENGTH}, the most a title holds"
+                        ))
+                    } else {
+                        title.max_length = Some(n);
+                        Ok(())
+                    }
+                }),
+                _ => value
+                    .as_str()
+                    .ok_or_else(|| "must be text".to_string())
+                    .and_then(|p| constraints::compiled(p).map(|_| p.to_string()))
+                    .map(|p| title.pattern = Some(p)),
+            };
+            if let Err(problem) = read {
+                problems.push(format!("title '{key}' {problem}"));
+            }
+        }
+        if let (Some(min), Some(max)) = (title.min_length, title.max_length)
+            && min > max
+        {
+            problems.push("title 'min_length' is above 'max_length'".to_string());
+            title.min_length = None;
+            title.max_length = None;
+        }
+        (title, problems)
+    }
+}
+
+/// A type's rules, field anchored ones lifted, and its title's constraints:
+/// what [`check`] judges a write against.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypeRules {
+    /// The rules, the type's own first, then those its fields anchor.
+    pub rules: Vec<Rule>,
+    /// The title's constraints.
+    pub title: TitleConstraints,
+    /// The title's label, which messages name it by.
+    pub title_label: String,
+}
+
+impl TypeRules {
+    /// The rules and title constraints of a type whose `settings` and field
+    /// definitions are given, `title_label` the type's (`"Title"` when it has
+    /// none). A rule or constraint the kernel cannot use is left out, with a
+    /// warning.
+    pub fn from_settings(
+        type_name: &str,
+        settings: &Value,
+        fields: &[FieldDefinition],
+        title_label: Option<&str>,
+    ) -> Self {
+        let (mut rules, mut problems) = read_rules(settings.get("rules"), "rules");
+        for (rule, field_problems) in fields.iter().map(anchored) {
+            problems.extend(field_problems);
+            for rule in rule {
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                }
+            }
+        }
+        let (title, title_problems) = TitleConstraints::read(settings);
+        problems.extend(title_problems);
+        if !problems.is_empty() {
+            warn!(
+                type_name,
+                problems = ?problems,
+                "a type's stored rules cannot all be used; judging without them"
+            );
+        }
+        Self {
+            rules,
+            title,
+            title_label: title_label
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .unwrap_or("Title")
+                .to_string(),
+        }
+    }
+
+    /// Whether the type has no rule and no title constraint, so a write has
+    /// nothing here to be judged against.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.title.is_empty()
+    }
+
+    /// Whether a form and the JSON API let the title be empty: an
+    /// `at_least_one` rule names it, so the rule decides, and no title
+    /// constraint requires it.
+    pub fn title_optional(&self) -> bool {
+        !self.title.required
+            && self
+                .rules
+                .iter()
+                .any(|r| matches!(r, Rule::AtLeastOne(names) if names.iter().any(|n| n == TITLE)))
+    }
+}
+
+/// Read a list of rules from `raw` (labelled `at` in a problem): the rules
+/// that parse, and a description of each that does not.
+fn read_rules(raw: Option<&Value>, at: &str) -> (Vec<Rule>, Vec<String>) {
+    match raw {
+        None | Some(Value::Null) => (Vec::new(), Vec::new()),
+        Some(Value::Array(list)) => {
+            let mut rules = Vec::new();
+            let mut problems = Vec::new();
+            for (n, raw) in list.iter().enumerate() {
+                match serde_json::from_value::<Rule>(raw.clone()) {
+                    Ok(rule) => rules.push(rule),
+                    Err(e) => problems.push(format!("{at}[{n}] is not a rule: {e}")),
+                }
+            }
+            (rules, problems)
+        }
+        Some(_) => (Vec::new(), vec![format!("{at} must be a list")]),
+    }
+}
+
+/// The rules `field` anchors in its `settings.rules`, and the problems of
+/// those that do not parse.
+fn anchored(field: &FieldDefinition) -> (Vec<Rule>, Vec<String>) {
+    read_rules(
+        field.settings.get("rules"),
+        &format!("field '{}' rules", field.field_name),
+    )
+}
+
+/// The rules the fields of a type anchor, in field order: what the type
+/// registry lifts into the type's rules.
+pub fn lift(fields: &[FieldDefinition]) -> Vec<Rule> {
+    fields.iter().flat_map(|f| anchored(f).0).collect()
+}
+
+/// The field names `rule` names, in order.
+pub fn names(rule: &Rule) -> Vec<&str> {
+    match rule {
+        Rule::AtLeastOne(names) => names.iter().map(String::as_str).collect(),
+        Rule::Compare(c) => vec![c.left.as_str(), c.right.as_str()],
+        Rule::RequiredWhen(r) => vec![r.field.as_str(), r.when.field.as_str()],
+    }
+}
+
+/// What `compare` orders a field's values as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comparable {
+    Number,
+    Date,
+    Text,
+}
+
+impl Comparable {
+    fn of(name: &str, fields: &[FieldDefinition]) -> Option<Self> {
+        if name == TITLE {
+            return Some(Self::Text);
+        }
+        match &fields.iter().find(|f| f.field_name == name)?.field_type {
+            FieldType::Integer | FieldType::Float => Some(Self::Number),
+            FieldType::Date | FieldType::DateTime => Some(Self::Date),
+            FieldType::Text { .. } => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Number => "a number",
+            Self::Date => "a date",
+            Self::Text => "text",
+        }
+    }
+}
+
+/// Why a type with `fields` and `settings` cannot hold its rules and title
+/// constraints, each in words: a list that does not parse, a rule naming a
+/// field the type does not have, a `compare` between fields of different or
+/// no comparable kinds, a `required_when` on a field with a `visible_when`
+/// (a form would demand a field it can hide), a condition that does not say
+/// `equals` or `not_empty`, an unusable title constraint. Empty when it can.
+///
+/// The one check every type save runs: the type registry's create, replace,
+/// update and field edits, a plugin's declaration, a config import.
+pub fn type_problems(fields: &[FieldDefinition], settings: &Value) -> Vec<String> {
+    let (mut rules, mut problems) = read_rules(settings.get("rules"), "rules");
+    for (rule, field_problems) in fields.iter().map(anchored) {
+        rules.extend(rule);
+        problems.extend(field_problems);
+    }
+    let known: HashSet<&str> = fields
+        .iter()
+        .map(|f| f.field_name.as_str())
+        .chain([TITLE])
+        .collect();
+    for rule in &rules {
+        problems.extend(rule_problems(rule, fields, &known));
+    }
+    problems.extend(TitleConstraints::read(settings).1);
+    problems
+}
+
+/// [`type_problems`] as one message, `None` when there are none.
+pub fn type_problem(fields: &[FieldDefinition], settings: &Value) -> Option<String> {
+    let problems = type_problems(fields, settings);
+    (!problems.is_empty()).then(|| format!("rules: {}.", problems.join("; ")))
+}
+
+fn rule_problems(rule: &Rule, fields: &[FieldDefinition], known: &HashSet<&str>) -> Vec<String> {
+    let mut problems: Vec<String> = names(rule)
+        .into_iter()
+        .filter(|name| !known.contains(name))
+        .map(|name| format!("'{name}' is not a field of this type"))
+        .collect();
+    match rule {
+        Rule::AtLeastOne(names) if names.is_empty() => {
+            problems.push("at_least_one names no field".to_string());
+        }
+        Rule::AtLeastOne(_) => {}
+        Rule::Compare(c) if problems.is_empty() => {
+            match (
+                Comparable::of(&c.left, fields),
+                Comparable::of(&c.right, fields),
+            ) {
+                (Some(a), Some(b)) if a != b => problems.push(format!(
+                    "compare: '{}' is {} and '{}' is {}, which cannot be compared",
+                    c.left,
+                    a.word(),
+                    c.right,
+                    b.word()
+                )),
+                (Some(_), Some(_)) => {}
+                (a, _) => {
+                    let name = if a.is_none() { &c.left } else { &c.right };
+                    problems.push(format!(
+                        "compare: '{name}' is not a number, date or text field"
+                    ));
+                }
+            }
+        }
+        Rule::Compare(_) => {}
+        Rule::RequiredWhen(r) => {
+            if fields
+                .iter()
+                .any(|f| f.field_name == r.field && f.settings.get("visible_when").is_some())
+            {
+                problems.push(format!(
+                    "required_when: '{}' has a visible_when that can hide it",
+                    r.field
+                ));
+            }
+            if r.when.equals.is_some() == r.when.not_empty {
+                problems.push(format!(
+                    "required_when on '{}': the condition needs one of 'equals' or 'not_empty'",
+                    r.field
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// One item's title and fields, as a write stores them or as stored.
+#[derive(Debug, Clone, Copy)]
+pub struct Values<'a> {
+    /// The item title.
+    pub title: &'a str,
+    /// The field map.
+    pub fields: &'a Value,
+}
+
+impl<'a> Values<'a> {
+    /// The value `name` names: the title as text, or the field's value.
+    fn get(&self, name: &str) -> Option<std::borrow::Cow<'a, Value>> {
+        if name == TITLE {
+            Some(std::borrow::Cow::Owned(Value::String(
+                self.title.to_string(),
+            )))
+        } else {
+            self.fields.get(name).map(std::borrow::Cow::Borrowed)
+        }
+    }
+}
+
+/// The first value of a field that holds several.
+fn first(value: Option<&Value>) -> Option<&Value> {
+    crate::content::field_value::form_values(value)
+        .into_iter()
+        .find(|v| !is_empty(Some(v)))
+}
+
+/// The text a condition's `equals` compares, as the form posts it: a
+/// Boolean is `"1"` or `""`, a number as written, text trimmed.
+fn condition_text(value: Option<&Value>) -> String {
+    match first(value).map(|v| v.get("value").unwrap_or(v)) {
+        Some(Value::Bool(true)) => "1".to_string(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Where `left` stands against `right` as `kind`; `None` when either is not
+/// a value of that kind (its shape is another check's to refuse).
+fn order(kind: Comparable, left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+    match kind {
+        Comparable::Number => {
+            constraints::number_of(left)?.partial_cmp(&constraints::number_of(right)?)
+        }
+        Comparable::Date => Some(constraints::date_of(left)?.cmp(&constraints::date_of(right)?)),
+        Comparable::Text => {
+            let text = |v: &Value| match v.get("value").unwrap_or(v) {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            Some(text(left)?.cmp(&text(right)?))
+        }
+    }
+}
+
+fn holds(op: CompareOp, ordering: std::cmp::Ordering) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    match op {
+        CompareOp::Lt => ordering == Less,
+        CompareOp::Le => ordering != Greater,
+        CompareOp::Gt => ordering == Greater,
+        CompareOp::Ge => ordering != Less,
+        CompareOp::Eq => ordering == Equal,
+        CompareOp::Ne => ordering != Equal,
+    }
+}
+
+/// Judge one write against a type's title constraints and rules: every
+/// refusal, or none.
+///
+/// `input` is the title and field map the write stores (on an update, the
+/// input merged over the stored item) and `stored` the item as stored
+/// (`None` on a create). On an update the title is judged only when it
+/// changes, and a rule only when a field it names changes. A rule's refusal
+/// names its first field, and an empty value is skipped by every rule but
+/// `at_least_one` and `required_when`, which are about empty values.
+pub fn check(
+    rules: &TypeRules,
+    definitions: &[FieldDefinition],
+    input: Values<'_>,
+    stored: Option<Values<'_>>,
+) -> Vec<FieldValueError> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let changed = |name: &str| stored.is_none_or(|s| s.get(name) != input.get(name));
+    let label = |name: &str| -> String {
+        if name == TITLE {
+            rules.title_label.clone()
+        } else {
+            definitions
+                .iter()
+                .find(|d| d.field_name == name)
+                .map_or_else(|| name.to_string(), |d| d.label.clone())
+        }
+    };
+    let known = |name: &str| name == TITLE || definitions.iter().any(|d| d.field_name == name);
+
+    let mut errors = Vec::new();
+    if !rules.title.is_empty() && changed(TITLE) {
+        errors.extend(check_title(&rules.title, &rules.title_label, input.title));
+    }
+    for rule in &rules.rules {
+        let named = names(rule);
+        if !named.iter().all(|n| known(n)) {
+            warn!(rule = ?rule, "a rule names a field the type does not have; skipping it");
+            continue;
+        }
+        if !named.iter().any(|n| changed(n)) {
+            continue;
+        }
+        match rule {
+            Rule::AtLeastOne(names) => {
+                if names.iter().all(|n| is_empty(input.get(n).as_deref())) {
+                    let labels: Vec<String> = names.iter().map(|n| label(n)).collect();
+                    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                    errors.push(FieldValueError::coded(
+                        &names[0],
+                        constraints::AT_LEAST_ONE,
+                        constraints::at_least_one_message(&labels),
+                    ));
+                }
+            }
+            Rule::Compare(c) => {
+                let (Some(kind), Some(right_kind)) = (
+                    Comparable::of(&c.left, definitions),
+                    Comparable::of(&c.right, definitions),
+                ) else {
+                    continue;
+                };
+                if kind != right_kind {
+                    continue;
+                }
+                let left = input.get(&c.left);
+                let right = input.get(&c.right);
+                let (Some(left), Some(right)) = (first(left.as_deref()), first(right.as_deref()))
+                else {
+                    continue;
+                };
+                if order(kind, left, right).is_some_and(|o| !holds(c.op, o)) {
+                    errors.push(FieldValueError::coded(
+                        &c.left,
+                        constraints::COMPARE,
+                        constraints::compare_message(
+                            &label(&c.left),
+                            c.op,
+                            &label(&c.right),
+                            kind == Comparable::Date,
+                        ),
+                    ));
+                }
+            }
+            Rule::RequiredWhen(r) => {
+                if condition_holds(&r.when, input) && is_empty(input.get(&r.field).as_deref()) {
+                    errors.push(FieldValueError::coded(
+                        &r.field,
+                        constraints::REQUIRED_WHEN,
+                        constraints::required_when_message(
+                            &label(&r.field),
+                            &label(&r.when.field),
+                            r.when.equals.as_deref(),
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn condition_holds(when: &RuleCondition, input: Values<'_>) -> bool {
+    let value = input.get(&when.field);
+    match &when.equals {
+        Some(equals) => condition_text(value.as_deref()) == equals.trim(),
+        None => when.not_empty && !is_empty(value.as_deref()),
+    }
+}
+
+/// Judge a changed title against its constraints.
+fn check_title(title: &TitleConstraints, label: &str, value: &str) -> Vec<FieldValueError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return if title.required {
+            vec![FieldValueError::coded(
+                TITLE,
+                constraints::REQUIRED,
+                constraints::required_message(label),
+            )]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut errors = Vec::new();
+    let count = value.chars().count();
+    if let Some(min) = title.min_length.filter(|min| count < *min) {
+        errors.push(FieldValueError::coded(
+            TITLE,
+            constraints::MIN_LENGTH,
+            constraints::min_length_message(label, min),
+        ));
+    }
+    if let Some(max) = title.max_length.filter(|max| count > *max) {
+        errors.push(FieldValueError::coded(
+            TITLE,
+            constraints::MAX_LENGTH,
+            constraints::max_length_message(label, max),
+        ));
+    }
+    if let Some(pattern) = &title.pattern
+        && let Ok(regex) = constraints::compiled(pattern)
+        && !regex.is_match(value)
+    {
+        errors.push(FieldValueError::coded(
+            TITLE,
+            constraints::PATTERN,
+            constraints::pattern_message(label),
+        ));
+    }
+    errors
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use trovato_sdk::types::{CompareRule, RequiredWhenRule};
+
+    fn defs() -> Vec<FieldDefinition> {
+        serde_json::from_value(json!([
+            { "field_name": "opens", "field_type": "Date", "label": "Opens" },
+            { "field_name": "closes", "field_type": "DateTime", "label": "Closes" },
+            { "field_name": "seats", "field_type": "Integer", "label": "Seats" },
+            { "field_name": "body", "field_type": "TextLong", "label": "Body" },
+            { "field_name": "online", "field_type": "Boolean", "label": "Online" },
+            { "field_name": "url", "field_type": { "Text": { "max_length": null } }, "label": "URL",
+              "settings": { "visible_when": { "field": "online", "equals": "1" } } }
+        ]))
+        .unwrap()
+    }
+
+    fn rules_of(settings: Value) -> TypeRules {
+        TypeRules::from_settings("t", &settings, &defs(), None)
+    }
+
+    fn codes(rules: &TypeRules, title: &str, fields: Value) -> Vec<(String, &'static str)> {
+        check(
+            rules,
+            &defs(),
+            Values {
+                title,
+                fields: &fields,
+            },
+            None,
+        )
+        .into_iter()
+        .map(|e| (e.field, e.code))
+        .collect()
+    }
+
+    #[test]
+    fn each_rule_code_has_its_message() {
+        assert_eq!(
+            constraints::at_least_one_message(&["Title", "Body"]),
+            "Enter at least one of Title or Body."
+        );
+        assert_eq!(
+            constraints::at_least_one_message(&["A", "B", "C"]),
+            "Enter at least one of A, B or C."
+        );
+        assert_eq!(constraints::at_least_one_message(&["Body"]), "Enter Body.");
+        assert_eq!(
+            constraints::compare_message("Opens", CompareOp::Le, "Closes", true),
+            "Opens must be on or before Closes."
+        );
+        assert_eq!(
+            constraints::compare_message("Min", CompareOp::Lt, "Max", false),
+            "Min must be less than Max."
+        );
+        assert_eq!(
+            constraints::required_when_message("Detail", "Topic", Some("other")),
+            "Detail is required when Topic is other."
+        );
+        assert_eq!(
+            constraints::required_when_message("VAT", "Company", None),
+            "VAT is required when Company is filled in."
+        );
+    }
+
+    #[test]
+    fn a_type_save_names_every_problem() {
+        let problems = |settings: Value| type_problems(&defs(), &settings);
+        assert!(problems(json!({})).is_empty());
+        assert!(
+            problems(json!({ "rules": [
+                { "at_least_one": ["title", "body"] },
+                { "compare": { "left": "opens", "op": "lt", "right": "closes" } },
+                { "compare": { "left": "title", "op": "ne", "right": "url" } },
+                { "required_when": { "field": "body", "when": { "field": "online", "equals": "1" } } }
+            ], "title_constraints": { "required": true, "max_length": 255, "pattern": "[A-Z].*" } }))
+            .is_empty()
+        );
+        let cases = [
+            (json!({ "rules": {} }), "rules must be a list"),
+            (
+                json!({ "rules": [{ "nope": [] }] }),
+                "rules[0] is not a rule",
+            ),
+            (
+                json!({ "rules": [{ "at_least_one": ["body", "summary"] }] }),
+                "'summary' is not a field",
+            ),
+            (
+                json!({ "rules": [{ "at_least_one": [] }] }),
+                "names no field",
+            ),
+            (
+                json!({ "rules": [{ "compare": { "left": "opens", "op": "lt", "right": "seats" } }] }),
+                "'opens' is a date and 'seats' is a number",
+            ),
+            (
+                json!({ "rules": [{ "compare": { "left": "body", "op": "lt", "right": "title" } }] }),
+                "'body' is not a number, date or text field",
+            ),
+            (
+                json!({ "rules": [{ "required_when": { "field": "url",
+                    "when": { "field": "online", "equals": "1" } } }] }),
+                "'url' has a visible_when",
+            ),
+            (
+                json!({ "rules": [{ "required_when": { "field": "body",
+                    "when": { "field": "online" } } }] }),
+                "needs one of 'equals' or 'not_empty'",
+            ),
+            (
+                json!({ "title_constraints": { "max_length": 256 } }),
+                "is above 255",
+            ),
+            (
+                json!({ "title_constraints": { "pattern": "(" } }),
+                "title 'pattern' does not compile",
+            ),
+            (
+                json!({ "title_constraints": { "unique": true } }),
+                "is not a constraint",
+            ),
+        ];
+        for (settings, expected) in cases {
+            let found = problems(settings.clone());
+            assert!(
+                found.iter().any(|p| p.contains(expected)),
+                "{settings}: {found:?}"
+            );
+        }
+        let mut anchored = defs();
+        anchored[3].settings = json!({ "rules": [{ "at_least_one": ["body", "nothing"] }] });
+        assert!(
+            type_problems(&anchored, &json!({}))
+                .iter()
+                .any(|p| p.contains("'nothing'"))
+        );
+    }
+
+    #[test]
+    fn field_anchored_rules_are_lifted_once() {
+        let own = Rule::AtLeastOne(vec!["title".into(), "body".into()]);
+        let mut fields = defs();
+        fields[3] = fields[3]
+            .clone()
+            .rule(own.clone())
+            .rule(Rule::Compare(CompareRule {
+                left: "opens".into(),
+                op: CompareOp::Le,
+                right: "closes".into(),
+            }));
+        let rules = TypeRules::from_settings(
+            "t",
+            &json!({ "rules": [own.clone()] }),
+            &fields,
+            Some("Name"),
+        );
+        assert_eq!(rules.rules.len(), 2, "{:?}", rules.rules);
+        assert_eq!(rules.rules[0], own);
+        assert_eq!(rules.title_label, "Name");
+        assert!(rules.title_optional());
+        assert_eq!(lift(&fields).len(), 2);
+    }
+
+    #[test]
+    fn at_least_one_compare_and_required_when_judge_a_create() {
+        let rules = rules_of(json!({ "rules": [
+            { "at_least_one": ["title", "body"] },
+            { "compare": { "left": "opens", "op": "lt", "right": "closes" } },
+            { "required_when": { "field": "seats", "when": { "field": "online", "equals": "1" } } }
+        ] }));
+        assert_eq!(
+            codes(
+                &rules,
+                " ",
+                json!({ "body": { "value": "", "format": "plain_text" } })
+            ),
+            vec![("title".to_string(), constraints::AT_LEAST_ONE)]
+        );
+        assert!(codes(&rules, "", json!({ "body": { "value": "x" } })).is_empty());
+        assert_eq!(
+            codes(
+                &rules,
+                "t",
+                json!({ "opens": "2026-05-02", "closes": { "value": "2026-05-01T23:00" } })
+            ),
+            vec![("opens".to_string(), constraints::COMPARE)]
+        );
+        assert!(codes(&rules, "t", json!({ "opens": "2026-05-02" })).is_empty());
+        assert_eq!(
+            codes(&rules, "t", json!({ "online": true })),
+            vec![("seats".to_string(), constraints::REQUIRED_WHEN)]
+        );
+        assert!(codes(&rules, "t", json!({ "online": true, "seats": 0 })).is_empty());
+        assert!(codes(&rules, "t", json!({ "online": false })).is_empty());
+    }
+
+    #[test]
+    fn numbers_and_text_compare_in_their_own_order() {
+        let fields: Vec<FieldDefinition> = serde_json::from_value(json!([
+            { "field_name": "low", "field_type": "Float", "label": "Low" },
+            { "field_name": "high", "field_type": "Integer", "label": "High" },
+            { "field_name": "code", "field_type": { "Text": { "max_length": null } }, "label": "Code" }
+        ]))
+        .unwrap();
+        let rules = TypeRules::from_settings(
+            "t",
+            &json!({ "rules": [
+                { "compare": { "left": "low", "op": "le", "right": "high" } },
+                { "compare": { "left": "code", "op": "gt", "right": "title" } }
+            ] }),
+            &fields,
+            None,
+        );
+        let judge = |title: &str, f: Value| {
+            check(&rules, &fields, Values { title, fields: &f }, None)
+                .into_iter()
+                .map(|e| e.field)
+                .collect::<Vec<_>>()
+        };
+        // 10 is above 9 as numbers, though "10" sorts before "9" as text.
+        assert!(judge("a", json!({ "low": 9, "high": 10, "code": "b" })).is_empty());
+        assert_eq!(judge("a", json!({ "low": 10.5, "high": 10 })), vec!["low"]);
+        assert_eq!(judge("b", json!({ "code": " a " })), vec!["code"]);
+        assert_eq!(
+            judge("a", json!({ "code": "Z" })),
+            vec!["code"],
+            "code points"
+        );
+    }
+
+    #[test]
+    fn an_update_judges_a_rule_only_when_it_changes_a_field_it_names() {
+        let rules = rules_of(json!({ "rules": [
+            { "compare": { "left": "opens", "op": "lt", "right": "closes" } }
+        ], "title_constraints": { "max_length": 3 } }));
+        let stored_fields = json!({ "opens": "2026-05-02", "closes": "2026-05-01", "seats": 1 });
+        let stored = Values {
+            title: "Long title",
+            fields: &stored_fields,
+        };
+        let untouched = json!({ "opens": "2026-05-02", "closes": "2026-05-01", "seats": 2 });
+        assert!(
+            check(
+                &rules,
+                &defs(),
+                Values {
+                    title: "Long title",
+                    fields: &untouched
+                },
+                Some(stored)
+            )
+            .is_empty()
+        );
+        let moved = json!({ "opens": "2026-05-03", "closes": "2026-05-01", "seats": 1 });
+        let refused: Vec<&str> = check(
+            &rules,
+            &defs(),
+            Values {
+                title: "Longer",
+                fields: &moved,
+            },
+            Some(stored),
+        )
+        .into_iter()
+        .map(|e| e.code)
+        .collect();
+        assert_eq!(refused, vec![constraints::MAX_LENGTH, constraints::COMPARE]);
+    }
+
+    #[test]
+    fn title_constraints_judge_the_title() {
+        let rules = rules_of(json!({ "title_constraints": {
+            "required": true, "min_length": 2, "pattern": "[A-Z].*"
+        } }));
+        assert_eq!(
+            codes(&rules, " ", json!({})),
+            vec![("title".to_string(), constraints::REQUIRED)]
+        );
+        assert_eq!(
+            codes(&rules, "a", json!({})),
+            vec![
+                ("title".to_string(), constraints::MIN_LENGTH),
+                ("title".to_string(), constraints::PATTERN)
+            ]
+        );
+        assert!(codes(&rules, "Ab", json!({})).is_empty());
+        assert!(!rules.title_optional());
+    }
+
+    #[test]
+    fn a_rule_naming_a_deleted_field_is_skipped() {
+        let rules = TypeRules {
+            rules: vec![Rule::RequiredWhen(RequiredWhenRule {
+                field: "gone".into(),
+                when: RuleCondition::not_empty("body"),
+            })],
+            ..TypeRules::default()
+        };
+        assert!(codes(&rules, "t", json!({ "body": "x" })).is_empty());
+    }
+}

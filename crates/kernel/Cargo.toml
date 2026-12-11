@@ -100,6 +100,12 @@ schemars = { version = "1", features = ["uuid1"] }
 
 [features]
 default = []
+# Test only switches on the item update path (a barrier between the first field
+# check and the write transaction, and the locked recheck turned off), for the
+# concurrency test in tests/field_rules_test.rs. Enabled only through the
+# kernel's dev dependency trovato-kernel-test-common; a release build of the
+# kernel never has it.
+test-hooks = []
 
 [lints]
 workspace = true
