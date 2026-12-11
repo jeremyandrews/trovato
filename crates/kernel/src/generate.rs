@@ -421,8 +421,9 @@ pub async fn generate(
 /// The row side effects of the generated posts
 /// ([`crate::content::item_write::apply_row_effects`]), which the batched
 /// inserts above do not run: when the `blog` type has a unique field, each
-/// post claims its values, `options.batch` posts per transaction. A type with
-/// none (the plugin's own) costs one read of its definitions.
+/// post claims its values, and when it has a field that names items, each
+/// post's references are written, `options.batch` posts per transaction. A
+/// type with neither (the plugin's own) costs one read of its definitions.
 async fn claim_unique_values(
     pool: &PgPool,
     options: &GenerateOptions,
@@ -431,10 +432,12 @@ async fn claim_unique_values(
     let mut conn = pool.acquire().await?;
     let definitions = crate::content::file_refs::load_field_definitions(&mut conn, "blog").await?;
     drop(conn);
-    if crate::content::unique::unique_fields(&definitions).is_empty() {
+    if crate::content::unique::unique_fields(&definitions).is_empty()
+        && !crate::content::references::has_reference_fields(&definitions)
+    {
         return Ok(());
     }
-    progress("unique claims");
+    progress("unique claims and references");
     let batch = i64::try_from(options.batch.max(1))?;
     let mut after: Option<Uuid> = None;
     loop {

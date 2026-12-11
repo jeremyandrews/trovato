@@ -238,7 +238,16 @@ async fn reference_effects(
         }
         return Ok(());
     }
-    references::write(conn, new.id, stage.pending(), &wanted).await
+    references::write(conn, new.id, stage.pending(), &wanted).await?;
+    if retyped && stage == WriteStage::Row {
+        // The item's open stage revisions hold their values in the new type
+        // too: their rows are the new type's references.
+        for (stage_id, held) in references::pending_revisions(conn, new.id).await? {
+            let held = references::references_in(&held, definitions);
+            references::write(conn, new.id, Some(stage_id), &held).await?;
+        }
+    }
+    Ok(())
 }
 
 /// What became of the keys a claim's insert skipped, by who holds each now.

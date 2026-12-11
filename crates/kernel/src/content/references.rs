@@ -222,6 +222,25 @@ pub(crate) async fn drop_stage(
     Ok(())
 }
 
+/// The stage and field map of each open stage revision of item `id`.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn pending_revisions(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<Vec<(Uuid, Value)>> {
+    sqlx::query_as(
+        "SELECT p.stage_id, r.fields FROM stage_item_revision p \
+         JOIN item_revision r ON r.id = p.revision_id WHERE p.item_id = $1",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await
+    .context("failed to read the item's stage revisions")
+}
+
 /// How many items per transaction [`rebuild`] rewrites.
 pub const REBUILD_BATCH: i64 = 1_000;
 

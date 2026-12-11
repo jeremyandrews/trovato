@@ -32,6 +32,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
 | `trovato item delete <id>...` | Delete items through the kernel's delete, as the admin delete button does. |
+| `trovato references rebuild [--blog <name>]` | Rewrite the item reference index (which items reference which) from the items' fields, for every blog or one; online, idempotent. |
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
@@ -499,6 +500,33 @@ not this item's, or one that does not exist.
 
 Bumps the `Items` cache generation, the same as any other write to an item or
 its revisions, so a running server's cached copy of the item drops.
+
+## `trovato references rebuild`
+
+```
+trovato references rebuild [--blog <machine_name>]
+```
+
+Rewrites the item reference index (`item_reference`: one row per item that
+references another, per field and per stage) from the items themselves:
+each item's own fields, and each open stage revision of it. Every item
+write keeps the index exact in its own transaction, so this is for after
+the upgrade that adds the index (it starts empty), after a rollback and
+upgrade again, after a type's field definitions change which fields name
+items, and for repair.
+
+It walks each blog's items by id, 1,000 per transaction, each item's row
+locked while its references are written, so it runs on a live site beside
+editors' saves, and a second run writes nothing new. Without `--blog` it
+rebuilds every blog, the network's own site first, each with its own types'
+field definitions. It prints one line per blog:
+
+```
+Rebuilt the references of 1204 items on 'default': 377 references.
+```
+
+A failure stops the run with a nonzero exit; the batches before it stay
+written, and running it again starts over.
 
 ## `trovato stage`
 
