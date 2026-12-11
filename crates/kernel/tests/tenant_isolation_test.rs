@@ -10104,11 +10104,13 @@ fn route_rows(b: &BlogB, reads: bool) -> Vec<Row> {
             let method = Method::from_bytes(method.as_bytes()).expect("a method");
             let description = format!("route row {method} {template}");
             if template.starts_with("/admin/network/") {
-                // Not found on a blog's host, whatever the method.
-                let body = (!reads).then(|| json!({}));
-                Row {
-                    body,
-                    ..row(&description, method, path, Expect::NotFound)
+                // Not found on a blog's host. A write's JSON body is refused
+                // before the handler; the form's own post meets the not
+                // found page (`network_blogs_admin_test`).
+                if reads {
+                    row(&description, method, path, Expect::NotFound)
+                } else {
+                    row_with(&description, method, path, json!({}), Expect::Refused)
                 }
             } else if reads {
                 row(&description, method, path, Expect::NoLeak)
@@ -10662,6 +10664,62 @@ fn a_blog_owner_on_blog_a_reaches_neither_blog_b_nor_the_network() {
             "{} owner row(s) failed:\n{}",
             failures.len(),
             failures.join("\n")
+        );
+    });
+}
+
+/// A blog's pages carry its own name and slogan, never another blog's, and
+/// the network's where the blog has set none.
+#[test]
+fn a_blogs_pages_show_its_own_name() {
+    run_test(async {
+        let app = host_app();
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4j-na", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4j-nb", admin).await;
+        let (host_c, _tenant_c) = seed_blog(app, "bg4j-nc", admin).await;
+        let mark = &Uuid::now_v7().simple().to_string()[20..];
+        let (name_a, name_b) = (format!("Alpha log {mark}"), format!("Beta notes {mark}"));
+        let slogan_a = format!("Alpha slogan {mark}");
+        use trovato_kernel::models::SiteConfig;
+        SiteConfig::set_for_tenant(&app.db, "site_name", json!(name_a), tenant_a)
+            .await
+            .expect("A's name");
+        SiteConfig::set_for_tenant(&app.db, "site_slogan", json!(slogan_a), tenant_a)
+            .await
+            .expect("A's slogan");
+        SiteConfig::set_for_tenant(&app.db, "site_name", json!(name_b), tenant_b)
+            .await
+            .expect("B's name");
+        let network_name = SiteConfig::site_name(&app.db).await.expect("network name");
+
+        let front = |host: String| async move {
+            let response = app
+                .request(
+                    Request::get("/")
+                        .header(header::HOST, &host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            text_of(response).await
+        };
+        let (a, b, c) = (
+            front(host_a.clone()).await,
+            front(host_b.clone()).await,
+            front(host_c.clone()).await,
+        );
+        assert!(a.contains(&name_a), "A shows its own name");
+        assert!(a.contains(&slogan_a), "A shows its own slogan");
+        assert!(!a.contains(&name_b), "A never shows B's name");
+        assert!(b.contains(&name_b), "B shows its own name");
+        assert!(
+            !b.contains(&name_a) && !b.contains(&slogan_a),
+            "B never shows A's"
+        );
+        assert!(
+            c.contains(&network_name) && !c.contains(&name_a) && !c.contains(&name_b),
+            "a blog with no name of its own shows the network's"
         );
     });
 }
