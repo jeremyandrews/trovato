@@ -9775,7 +9775,10 @@ const DYNAMIC_ROUTE_ARGS: &[(&str, &str, &str)] = &[
 type Route = (String, String);
 
 /// The methods a method router chains at its top level, `get(a).post(b)`
-/// or `axum::routing::get(a)`: the calls outside every parenthesis.
+/// or `axum::routing::get(a)`: the calls outside every parenthesis. Every
+/// method axum's routing functions name is read (`options`, `head`, ...);
+/// `any(..)` and `on(..)` answer every method and are read as `ANY`, which a
+/// row of any method meets.
 fn chained_methods(text: &str) -> Vec<String> {
     let mut methods = Vec::new();
     let mut depth = 0i32;
@@ -9791,8 +9794,15 @@ fn chained_methods(text: &str) -> Vec<String> {
                         .into_iter()
                         .rev()
                         .collect();
-                    if ["get", "post", "put", "patch", "delete"].contains(&name.as_str()) {
+                    if [
+                        "get", "post", "put", "patch", "delete", "options", "head", "trace",
+                        "connect",
+                    ]
+                    .contains(&name.as_str())
+                    {
                         methods.push(name.to_uppercase());
+                    } else if name == "any" || name == "on" {
+                        methods.push("ANY".to_string());
                     }
                 }
                 depth += 1;
@@ -9802,6 +9812,50 @@ fn chained_methods(text: &str) -> Vec<String> {
         }
     }
     methods
+}
+
+/// The path arguments of every `.route_service(` call in `code`.
+fn route_service_args(code: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut rest = code;
+    while let Some(at) = rest.find(".route_service(") {
+        rest = &rest[at + ".route_service(".len()..];
+        args.push(rest[..argument_end(rest)].trim().to_string());
+    }
+    args
+}
+
+/// The scan reads every method a method router can register, so a method
+/// added to a covered path needs its own row, and reports every mounted
+/// service, so none is registered unseen.
+#[test]
+fn the_route_scan_reads_every_method_and_mounted_service() {
+    assert_eq!(chained_methods("get(a).post(b)"), vec!["GET", "POST"]);
+    assert_eq!(
+        chained_methods("axum::routing::get(page).options(preflight)"),
+        vec!["GET", "OPTIONS"]
+    );
+    assert_eq!(
+        chained_methods("get(a).head(b).trace(c).put(d).patch(e).delete(f)"),
+        vec!["GET", "HEAD", "TRACE", "PUT", "PATCH", "DELETE"]
+    );
+    assert_eq!(chained_methods("any(handler)"), vec!["ANY"]);
+    assert_eq!(
+        chained_methods("on(MethodFilter::GET, handler).route_layer(layer)"),
+        vec!["ANY"]
+    );
+    // Calls inside a handler's arguments are not the router's.
+    assert_eq!(
+        chained_methods("post(move |s| delete(s.clone(), get(x)))"),
+        vec!["POST"]
+    );
+    assert_eq!(
+        route_service_args(
+            "Router::new().route_service(\"/files/{*path}\", ServeDir::new(dir))\n\
+             .route(\"/x\", get(x)).route_service(PATH, svc)"
+        ),
+        vec!["\"/files/{*path}\"", "PATH"]
+    );
 }
 
 /// Where the argument starting `text` ends: the first `,` or `)` outside
@@ -9915,6 +9969,11 @@ fn scanned_kernel_routes() -> (
                     _ => unread.push((relative.clone(), arg.to_string(), methods)),
                 }
             }
+            // A service mounted at a path answers every method with code the
+            // scan cannot read: each must be listed in DYNAMIC_ROUTE_ARGS.
+            for arg in route_service_args(&code) {
+                unread.push((relative.clone(), format!("route_service {arg}"), Vec::new()));
+            }
             // The account tables: `AccountRoute { path: "..", .., methods: || get(a) }`.
             let mut rest = code.as_str();
             while let Some(at) = rest.find("AccountRoute {") {
@@ -10011,6 +10070,33 @@ async fn every_plugin_route_source() -> (
                 "{name} may register routes but ci-build-plugins.sh does not build it: \
                  build it there, or list it in UNBUILT_PLUGINS with why it serves none"
             );
+            // It cannot be loaded, so its source is read instead: a menu
+            // entry is a route only when built with an `api` constructor
+            // (`MenuRoute::api`, `MenuDefinition::api`) or given a handler
+            // type by hand, and an owned vocabulary is
+            // declared in its manifest.
+            assert!(
+                !info.contains("[[vocabulary_owners]]"),
+                "{name} is not built but declares an owned vocabulary, whose routes no row covers"
+            );
+            let mut sources = vec![dir.join("src")];
+            while let Some(path) = sources.pop() {
+                if path.is_dir() {
+                    sources.extend(
+                        std::fs::read_dir(&path)
+                            .expect("a plugin source dir")
+                            .map(|entry| entry.expect("a plugin source entry").path()),
+                    );
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let code = std::fs::read_to_string(&path).expect("a plugin source file");
+                    assert!(
+                        !code.contains("::api(") && !code.contains("handler_type"),
+                        "{}: {name} is not built but declares an api route, which no row \
+                         covers: build it in ci-build-plugins.sh",
+                        path.display()
+                    );
+                }
+            }
             continue;
         }
         runtime.load_plugin(&dir).unwrap_or_else(|e| {
@@ -10804,7 +10890,7 @@ fn every_route_has_an_isolation_row_or_is_network_wide() {
         for (method, path) in &rows {
             if let Some((_, route)) = routes
                 .iter()
-                .filter(|(m, _)| m == method)
+                .filter(|(m, _)| m == method || m == "ANY")
                 .filter_map(|route| match_route(&route.1, path).map(|s| (s, route)))
                 .max_by_key(|(statics, _)| *statics)
             {
@@ -10938,25 +11024,39 @@ async fn anonymous_get(app: &TestApp, host: &str, path: &str) -> StatusCode {
 }
 
 /// The statements of a warm anonymous request: `path` asked once to warm
-/// the caches, then `times` more. Each warm request must run the same
-/// statements; returns them.
+/// the caches, then `times` more, each of which must carry its profile.
+/// Returns the statements of the count most of them ran.
 async fn warm_statements(app: &TestApp, host: &str, path: &str, times: usize) -> Vec<String> {
     assert_eq!(
         anonymous_get(app, host, path).await,
         StatusCode::OK,
         "{host}{path}"
     );
-    let mut seen: Option<Vec<String>> = None;
+    let mut samples: Vec<Vec<String>> = Vec::with_capacity(times);
     for _ in 0..times {
         let (status, statements) = anonymous_get_profiled(app, host, path).await;
         assert_eq!(status, StatusCode::OK, "{host}{path}");
-        match &seen {
-            // A background poll can land in one request; the fewest wins.
-            Some(before) if before.len() <= statements.len() => {}
-            _ => seen = Some(statements),
-        }
+        // No profile is no measurement: the check would pass on nothing.
+        assert!(
+            !statements.is_empty(),
+            "{host}{path}: the request carried no statement profile"
+        );
+        samples.push(statements);
     }
-    seen.unwrap_or_default()
+    // A background poll can land in a request or two: the count most
+    // requests run is the page's, so a statement on most requests shows.
+    let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for sample in &samples {
+        *counts.entry(sample.len()).or_default() += 1;
+    }
+    let (usual, _) = counts
+        .iter()
+        .max_by_key(|(len, n)| (**n, std::cmp::Reverse(**len)))
+        .expect("at least one sample");
+    samples
+        .into_iter()
+        .find(|sample| sample.len() == *usual)
+        .expect("a sample of the usual length")
 }
 
 /// This process's resident memory in KiB.
@@ -11077,7 +11177,6 @@ async fn scale_run(full: bool) {
 
         // One blog first, then 999 more: the count must not move with the
         // number of blogs.
-        let memory_before = resident_kib();
         let suffix = &Uuid::now_v7().simple().to_string()[20..];
         let mut blogs: Vec<(Uuid, String)> = Vec::with_capacity(SCALE_BLOGS);
         for n in 0..SCALE_BLOGS {
@@ -11114,6 +11213,9 @@ async fn scale_run(full: bool) {
             .iter()
             .map(|name| format!("{name}.{SCALE_BASE_DOMAIN}"))
             .collect();
+        // Measured once the driver's own lists of the blogs exist, so the
+        // growth below is the server's, not this test's.
+        let memory_before = resident_kib();
         sqlx::query(
             "INSERT INTO tenant (id, name, machine_name, status, created) \
              SELECT id, name, name, TRUE, 0 FROM UNNEST($1::uuid[], $2::text[]) AS t(id, name)",
@@ -11233,6 +11335,13 @@ async fn scale_run(full: bool) {
             let id = create_item(single, &format!("bg4j scale single post {n}"), admin).await;
             let db = single.db.clone();
             defer_cleanup(move || async move {
+                // The audit trail its create and the load's updates wrote.
+                let _ = sqlx::query(
+                    "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id = $1",
+                )
+                .bind(id.to_string())
+                .execute(&db)
+                .await;
                 let _ = sqlx::query("DELETE FROM item WHERE id = $1")
                     .bind(id)
                     .execute(&db)

@@ -443,6 +443,84 @@ pub async fn set_policy(pool: &PgPool, plugin: &str, policy: BlogPolicy) -> Resu
     Ok(changed)
 }
 
+/// Why [`set_policies`] stored nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PoliciesRefusal {
+    /// These plugins' policies are no longer the ones the caller read: each
+    /// was changed by someone else since.
+    #[error("changed since they were read: {}", .0.join(", "))]
+    Stale(Vec<String>),
+}
+
+/// One policy change for [`set_policies`]: the plugin, the policy the caller
+/// read, and the one to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyChange {
+    /// The catalogue plugin.
+    pub plugin: String,
+    /// Its policy as the caller last read it.
+    pub was: BlogPolicy,
+    /// The policy to store.
+    pub policy: BlogPolicy,
+}
+
+/// Store several policy changes at once, all or none: in one transaction,
+/// each plugin's row locked, and only when every plugin's stored policy is
+/// still the one the caller read (`was`). Otherwise nothing is stored and the
+/// error is a [`PoliciesRefusal::Stale`] naming the plugins changed since,
+/// so a form opened before another administrator's save cannot undo it.
+/// The snapshot is reloaded and the edge cache purged once, after the commit.
+/// Returns how many policies changed.
+pub async fn set_policies(pool: &PgPool, changes: &[PolicyChange]) -> Result<usize> {
+    for change in changes {
+        require_installed(pool, &change.plugin).await?;
+    }
+    let mut tx = pool.begin().await?;
+    let mut stale = Vec::new();
+    let mut changed = 0;
+    for change in changes {
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT policy FROM plugin_blog_policy WHERE plugin = $1 FOR UPDATE",
+        )
+        .bind(&change.plugin)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to read the plugin's blog policy")?;
+        let stored = stored
+            .as_deref()
+            .and_then(BlogPolicy::parse)
+            .unwrap_or(BlogPolicy::Required);
+        if stored != change.was {
+            stale.push(change.plugin.clone());
+            continue;
+        }
+        if stored == change.policy {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO plugin_blog_policy (plugin, policy, updated_at) VALUES ($1, $2, $3) \
+             ON CONFLICT (plugin) DO UPDATE SET policy = EXCLUDED.policy, \
+             updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&change.plugin)
+        .bind(change.policy.as_str())
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&mut *tx)
+        .await
+        .context("failed to store the plugin's blog policy")?;
+        changed += 1;
+    }
+    if !stale.is_empty() {
+        tx.rollback().await.ok();
+        return Err(PoliciesRefusal::Stale(stale).into());
+    }
+    tx.commit()
+        .await
+        .context("failed to store the plugins' blog policies")?;
+    apply_change(pool, changed > 0).await;
+    Ok(changed)
+}
+
 /// Store, in `tx`, whether `plugin` runs on `blog` and who said so.
 async fn store_for_blog(
     tx: &mut sqlx::PgConnection,

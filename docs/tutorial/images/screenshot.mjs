@@ -117,14 +117,17 @@ async function sessionValid(browser, user, base = BASE) {
   }
 }
 
-// A shot's "status" names the one error status it expects (e.g. 503 for the
-// maintenance page); any other error status still fails the capture.
+// A shot's "status" names the one status it expects (e.g. 503 for the
+// maintenance page); any other status, a success included, fails the capture.
 async function visit(page, url, status, base = BASE) {
   const response = await page.goto(base + url, { waitUntil: 'networkidle', timeout: 30000 });
-  if (status && response && response.status() === status) {
-    // expected
-  } else if (!response || response.status() >= 400) {
-    throw new Error(`${url} answered ${response ? response.status() : 'nothing'}`);
+  const got = response ? response.status() : 'nothing';
+  if (status) {
+    // A shot naming a status pictures that answer and no other: a healthy
+    // page in its place is the wrong picture.
+    if (got !== status) throw new Error(`${url} answered ${got}, not the ${status} the shot names`);
+  } else if (!response || got >= 400) {
+    throw new Error(`${url} answered ${got}`);
   }
   await page.waitForTimeout(500);
 }

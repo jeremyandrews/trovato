@@ -843,3 +843,396 @@ fn a_post_without_the_token_is_refused() {
         assert!(enabled);
     });
 }
+
+/// The second catalogue plugin the policy save test needs, beside
+/// [`PROBE_PLUGIN`] (both taken under [`PROBE_TURN`]).
+const PROBE_PLUGIN_2: &str = "bg4j_admin_probe_two";
+
+/// The stored policy of `plugin`, from the database.
+async fn stored_policy(app: &TestApp, plugin: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT policy FROM plugin_blog_policy WHERE plugin = $1")
+        .bind(plugin)
+        .fetch_optional(&app.db)
+        .await
+        .unwrap()
+}
+
+/// Two administrators' policy forms, opened before either saves, each
+/// changing a different plugin: both changes stand. A form whose plugin was
+/// changed by someone else since it was opened saves nothing, the plugin it
+/// did not conflict on included.
+#[test]
+fn a_policy_form_opened_before_another_save_never_undoes_it() {
+    run_test(async {
+        let app = host_app();
+        common::hold_until_cleanup(PROBE_TURN.lock().await);
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            for plugin in [PROBE_PLUGIN, PROBE_PLUGIN_2] {
+                for sql in [
+                    "DELETE FROM plugin_tenant WHERE plugin = $1",
+                    "DELETE FROM plugin_blog_policy WHERE plugin = $1",
+                    "DELETE FROM plugin_status WHERE name = $1",
+                ] {
+                    let _ = sqlx::query(sql).bind(plugin).execute(&db).await;
+                }
+                host_app().state.set_plugin_enabled(plugin, false);
+            }
+            let _ = blog_plugins::reload(&db).await;
+        });
+        for plugin in [PROBE_PLUGIN, PROBE_PLUGIN_2] {
+            trovato_kernel::plugin::status::install_plugin(&app.db, plugin, "1.0.0")
+                .await
+                .expect("put the probe in the catalogue");
+            app.state.set_plugin_enabled(plugin, true);
+        }
+        let admin = account(app, "admin", true).await;
+        let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
+        let form = "network_plugin_policy_form";
+        let open = || async {
+            let (status, html) = get(app, NETWORK_HOST, &cookies, "/admin/network/plugins").await;
+            assert_eq!(status, StatusCode::OK);
+            html
+        };
+
+        // Both forms opened, each showing both plugins as `required`.
+        let first = open().await;
+        let second = open().await;
+        assert!(
+            first.contains(&format!("name=\"was-{PROBE_PLUGIN}\"")),
+            "each select carries the policy it was shown with: {first}"
+        );
+        // A browser posts every select, changed or not.
+        let all = |one: &str, two: &str| {
+            format!(
+                "policy-{PROBE_PLUGIN}={one}&was-{PROBE_PLUGIN}=required\
+                 &policy-{PROBE_PLUGIN_2}={two}&was-{PROBE_PLUGIN_2}=required"
+            )
+        };
+        let (status, _) = post(
+            app,
+            NETWORK_HOST,
+            &cookies,
+            "/admin/network/plugins",
+            format!(
+                "{}&{}",
+                form_fields(&first, form),
+                all("operator_assigned", "required")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _) = post(
+            app,
+            NETWORK_HOST,
+            &cookies,
+            "/admin/network/plugins",
+            format!(
+                "{}&{}",
+                form_fields(&second, form),
+                all("required", "network_only")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            stored_policy(app, PROBE_PLUGIN).await.as_deref(),
+            Some("operator_assigned"),
+            "the second form's untouched select did not undo the first save"
+        );
+        assert_eq!(
+            stored_policy(app, PROBE_PLUGIN_2).await.as_deref(),
+            Some("network_only")
+        );
+
+        // A form opened now, then the first plugin changed elsewhere: the
+        // form's save of both plugins stores neither.
+        let third = open().await;
+        blog_plugins::set_policy(&app.db, PROBE_PLUGIN, blog_plugins::BlogPolicy::BlogChoice)
+            .await
+            .expect("another administrator's change");
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/network/plugins")
+                    .header(header::HOST, NETWORK_HOST)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "{}&policy-{PROBE_PLUGIN}=network_only&was-{PROBE_PLUGIN}=operator_assigned\
+                         &policy-{PROBE_PLUGIN_2}=required&was-{PROBE_PLUGIN_2}=network_only",
+                        form_fields(&third, form)
+                    )))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "shown again, not saved");
+        let html = text_of(response).await;
+        assert!(
+            html.contains("Another administrator changed this policy"),
+            "{html}"
+        );
+        assert_eq!(
+            stored_policy(app, PROBE_PLUGIN).await.as_deref(),
+            Some("blog_choice"),
+            "the other administrator's change stands"
+        );
+        assert_eq!(
+            stored_policy(app, PROBE_PLUGIN_2).await.as_deref(),
+            Some("network_only"),
+            "all or none: the plugin with no conflict was not saved either"
+        );
+    });
+}
+
+/// The status action takes only its two buttons' values: a token-valid post
+/// with no value, or another, leaves the blog enabled.
+#[test]
+fn a_status_post_without_a_choice_changes_nothing() {
+    run_test(async {
+        let app = host_app();
+        let admin = account(app, "admin", true).await;
+        let owner = account(app, "owner", false).await;
+        let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
+        let (machine, tenant) = seed_blog(app, "bg4j-st", owner.id).await;
+        let page = format!("/admin/network/blogs/{machine}");
+        let action = format!("{page}/status");
+        for fields in ["", "enabled=yes"] {
+            let (status, location) = submit(
+                app,
+                &cookies,
+                &page,
+                "network_blog_actions_form",
+                &action,
+                fields,
+            )
+            .await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{fields:?}");
+            assert_eq!(location.as_deref(), Some(page.as_str()));
+            let enabled: bool = sqlx::query_scalar("SELECT status FROM tenant WHERE id = $1")
+                .bind(tenant)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert!(enabled, "{fields:?} left the blog enabled");
+        }
+    });
+}
+
+/// A blog no name matches is the not found page; a lookup the database
+/// fails is a server error, never reported as a missing blog.
+#[test]
+fn a_failed_blog_lookup_is_a_server_error_not_a_missing_blog() {
+    run_test(async {
+        let app = host_app();
+        let admin = account(app, "admin", true).await;
+        let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
+        let (status, _) = get(
+            app,
+            NETWORK_HOST,
+            &cookies,
+            &format!("/admin/network/blogs/bg4j-none-{}", suffix()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // PostgreSQL refuses a NUL byte in text: the lookup itself fails.
+        let (status, _) = get(app, NETWORK_HOST, &cookies, "/admin/network/blogs/a%00b").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    });
+}
+
+/// Removing a domain and making it primary take one lock on the blog: a
+/// removal waiting on a promotion of the same domain is refused once the
+/// promotion commits, and a promotion waiting on the removal of its domain
+/// is refused with the old primary still primary, never reported as done.
+#[test]
+fn removing_and_promoting_a_domain_never_interleave() {
+    run_test(async {
+        let app = host_app();
+        let owner = account(app, "owner", false).await;
+        let (machine, tenant) = seed_blog(app, "bg4j-lk", owner.id).await;
+        let primary = format!("{machine}.{BASE_DOMAIN}");
+        let extra = format!("extra-{machine}.example.org");
+        let other = format!("other-{machine}.example.org");
+        for hostname in [&extra, &other] {
+            tenant_service::add_domain(
+                &app.db,
+                &machine,
+                hostname,
+                Some(BASE_DOMAIN),
+                Some(NETWORK_HOST),
+            )
+            .await
+            .expect("a second domain");
+        }
+        let primary_of = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT hostname FROM tenant_domain WHERE tenant_id = $1 AND is_primary",
+            )
+            .bind(tenant)
+            .fetch_all(&app.db)
+            .await
+            .unwrap()
+        };
+        let lock = "SELECT id FROM tenant WHERE id = $1 FOR UPDATE";
+
+        // A promotion holds the lock; the removal of the same domain waits.
+        let mut held = app.db.begin().await.unwrap();
+        sqlx::query(lock)
+            .bind(tenant)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let removal = tokio::spawn({
+            let (db, machine, extra) = (app.db.clone(), machine.clone(), extra.clone());
+            async move { tenant_service::remove_domain(&db, &machine, &extra).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !removal.is_finished(),
+            "the removal waits for the blog's lock"
+        );
+        sqlx::query("UPDATE tenant_domain SET is_primary = FALSE WHERE tenant_id = $1")
+            .bind(tenant)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tenant_domain SET is_primary = TRUE WHERE hostname = $1")
+            .bind(&extra)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        held.commit().await.unwrap();
+        let refused = removal
+            .await
+            .unwrap()
+            .expect_err("the domain is primary now");
+        assert_eq!(
+            refused.downcast_ref::<tenant_service::Refusal>(),
+            Some(&tenant_service::Refusal::PrimaryDomain(extra.clone()))
+        );
+        assert_eq!(primary_of().await, vec![extra.clone()], "one primary, kept");
+
+        // A removal holds the lock; the promotion of the removed domain waits
+        // and is refused, the primary unchanged.
+        let mut held = app.db.begin().await.unwrap();
+        sqlx::query(lock)
+            .bind(tenant)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let promotion = tokio::spawn({
+            let (db, machine, other) = (app.db.clone(), machine.clone(), other.clone());
+            async move { tenant_service::set_primary_domain(&db, &machine, &other).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !promotion.is_finished(),
+            "the promotion waits for the blog's lock"
+        );
+        sqlx::query("DELETE FROM tenant_domain WHERE hostname = $1")
+            .bind(&other)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        held.commit().await.unwrap();
+        let refused = promotion.await.unwrap().expect_err("the domain is gone");
+        assert!(
+            matches!(
+                refused.downcast_ref::<tenant_service::Refusal>(),
+                Some(tenant_service::Refusal::NotADomainOfBlog { .. })
+            ),
+            "{refused:#}"
+        );
+        assert_eq!(
+            primary_of().await,
+            vec![extra],
+            "the blog keeps its primary"
+        );
+        assert!(!primary.is_empty());
+    });
+}
+
+/// A create or a domain addition that passes the check for a free name but
+/// loses the race to another one committed meanwhile is refused beside its
+/// field, as the check would have refused it: never a server error.
+#[test]
+fn a_name_taken_during_a_create_is_refused_as_taken() {
+    run_test(async {
+        let app = host_app();
+        let owner = account(app, "owner", false).await;
+
+        // Another create of the same machine name, not yet committed: the
+        // check sees nothing, the insert waits, then loses.
+        let machine = format!("bg4j-race-{}", suffix());
+        own_blog(app, &machine);
+        let mut other = app.db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO tenant (id, name, machine_name, status, created) \
+             VALUES (gen_random_uuid(), 'other', $1, TRUE, 0)",
+        )
+        .bind(&machine)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+        let create = tokio::spawn({
+            let (db, machine, owner) = (app.db.clone(), machine.clone(), owner.id);
+            async move {
+                tenant_service::create_blog(
+                    &db,
+                    "Race",
+                    &machine,
+                    owner,
+                    Some(BASE_DOMAIN),
+                    Some(NETWORK_HOST),
+                    None,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        other.commit().await.unwrap();
+        let refused = create.await.unwrap().expect_err("the name was taken");
+        assert_eq!(
+            refused.downcast_ref::<tenant_service::Refusal>(),
+            Some(&tenant_service::Refusal::MachineNameTaken(machine.clone()))
+        );
+
+        // The same for a domain another blog takes while it is added.
+        let (blog_a, _) = seed_blog(app, "bg4j-ra", owner.id).await;
+        let (blog_b, tenant_b) = seed_blog(app, "bg4j-rb", owner.id).await;
+        let hostname = format!("race-{}.example.org", suffix());
+        let mut other = app.db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
+             VALUES (gen_random_uuid(), $1, $2, FALSE, 0)",
+        )
+        .bind(tenant_b)
+        .bind(&hostname)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+        let add = tokio::spawn({
+            let (db, blog_a, hostname) = (app.db.clone(), blog_a.clone(), hostname.clone());
+            async move {
+                tenant_service::add_domain(
+                    &db,
+                    &blog_a,
+                    &hostname,
+                    Some(BASE_DOMAIN),
+                    Some(NETWORK_HOST),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        other.commit().await.unwrap();
+        let refused = add.await.unwrap().expect_err("the domain was taken");
+        assert_eq!(
+            refused.downcast_ref::<tenant_service::Refusal>(),
+            Some(&tenant_service::Refusal::HostnameTaken {
+                hostname,
+                holder: blog_b,
+            })
+        );
+    });
+}

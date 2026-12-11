@@ -177,11 +177,19 @@ pub async fn create_blog_with_id(
     .bind(machine_name)
     .bind(id)
     .fetch_one(&mut *tx)
-    .await
-    .context("failed to create tenant (machine_name already taken?)")?;
+    .await;
+    // The check above passed, but another create of the same name may have
+    // committed since: the unique index decides, and says so as a refusal.
+    let tenant = match tenant {
+        Ok(tenant) => tenant,
+        Err(e) if is_unique_violation(&e) => {
+            return Err(Refusal::MachineNameTaken(machine_name.to_string()).into());
+        }
+        Err(e) => return Err(anyhow::Error::new(e).context("failed to create tenant")),
+    };
 
     if let Some(hostname) = &primary_domain {
-        sqlx::query(
+        let inserted = sqlx::query(
             r#"
             INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created)
             VALUES (gen_random_uuid(), $1, $2, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT)
@@ -190,11 +198,14 @@ pub async fn create_blog_with_id(
         .bind(tenant.id)
         .bind(hostname)
         .execute(&mut *tx)
-        .await
-        .context("failed to create the blog's primary domain (hostname already routed?)")?;
+        .await;
+        if let Err(e) = inserted {
+            drop(tx);
+            return Err(domain_insert_failed(pool, hostname, e).await);
+        }
     }
     if let Some(hostname) = &custom_domain {
-        sqlx::query(
+        let inserted = sqlx::query(
             r#"
             INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created)
             VALUES (gen_random_uuid(), $1, $2, FALSE, EXTRACT(EPOCH FROM NOW())::BIGINT)
@@ -203,8 +214,11 @@ pub async fn create_blog_with_id(
         .bind(tenant.id)
         .bind(hostname)
         .execute(&mut *tx)
-        .await
-        .context("failed to add the custom domain (already routed elsewhere?)")?;
+        .await;
+        if let Err(e) = inserted {
+            drop(tx);
+            return Err(domain_insert_failed(pool, hostname, e).await);
+        }
     }
 
     sqlx::query(
@@ -257,15 +271,17 @@ pub async fn add_domain(
         .into());
     }
     refuse_taken(pool, &hostname).await?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
          VALUES (gen_random_uuid(), $1, $2, FALSE, EXTRACT(EPOCH FROM NOW())::BIGINT)",
     )
     .bind(tenant.id)
     .bind(&hostname)
     .execute(pool)
-    .await
-    .with_context(|| format!("failed to add {hostname} (already routed elsewhere?)"))?;
+    .await;
+    if let Err(e) = inserted {
+        return Err(domain_insert_failed(pool, &hostname, e).await);
+    }
     crate::cache::generation::bump(crate::cache::generation::CacheKind::TenantDomains);
     Ok(hostname)
 }
@@ -276,20 +292,88 @@ pub async fn add_domain(
 /// ([`Refusal::PrimaryDomain`]): it is the blog's address, so another domain
 /// is made primary ([`set_primary_domain`]) first. Returns the hostname
 /// removed, normalised.
+///
+/// Read and deleted under the same lock on the blog's row that
+/// [`set_primary_domain`] takes, so the two never interleave: a domain being
+/// made primary is not removed between its check and its update, and a
+/// removal that finds its domain gone or made primary meanwhile is refused,
+/// never reported as done.
 pub async fn remove_domain(pool: &PgPool, machine_name: &str, hostname: &str) -> Result<String> {
     let tenant = tenant_named(pool, machine_name).await?;
     let hostname = normalize_host(hostname).unwrap_or_else(|| hostname.trim().to_lowercase());
-    let row = domain_of(pool, tenant.id, machine_name, &hostname).await?;
-    if row.is_primary {
-        return Err(Refusal::PrimaryDomain(hostname).into());
+    let mut tx = pool.begin().await?;
+    lock_blog(&mut tx, tenant.id).await?;
+    let is_primary: Option<bool> = sqlx::query_scalar(
+        "SELECT is_primary FROM tenant_domain WHERE tenant_id = $1 AND hostname = $2",
+    )
+    .bind(tenant.id)
+    .bind(&hostname)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("failed to read the blog's domain")?;
+    match is_primary {
+        None => {
+            return Err(Refusal::NotADomainOfBlog {
+                hostname,
+                blog: machine_name.to_string(),
+            }
+            .into());
+        }
+        Some(true) => return Err(Refusal::PrimaryDomain(hostname).into()),
+        Some(false) => {}
     }
-    sqlx::query("DELETE FROM tenant_domain WHERE id = $1 AND NOT is_primary")
-        .bind(row.id)
-        .execute(pool)
+    let removed = sqlx::query(
+        "DELETE FROM tenant_domain WHERE tenant_id = $1 AND hostname = $2 AND NOT is_primary",
+    )
+    .bind(tenant.id)
+    .bind(&hostname)
+    .execute(&mut *tx)
+    .await
+    .with_context(|| format!("failed to remove {hostname}"))?
+    .rows_affected();
+    if removed != 1 {
+        anyhow::bail!("{hostname} was not removed: {removed} rows matched under the blog's lock");
+    }
+    tx.commit()
         .await
         .with_context(|| format!("failed to remove {hostname}"))?;
     crate::cache::generation::bump(crate::cache::generation::CacheKind::TenantDomains);
     Ok(hostname)
+}
+
+/// Lock the blog `tenant`'s row until `tx` ends: every change to which of
+/// its domains exist and which is primary takes this lock first.
+async fn lock_blog(tx: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> {
+    sqlx::query("SELECT id FROM tenant WHERE id = $1 FOR UPDATE")
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await
+        .context("failed to lock the blog")?;
+    Ok(())
+}
+
+/// Whether `e` is a unique constraint violation.
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == "23505")
+}
+
+/// The error for a failed insert of `hostname` as a domain: when another
+/// blog took it after the check that it was free, the refusal naming that
+/// blog, as the check would have given; otherwise the failure itself.
+async fn domain_insert_failed(pool: &PgPool, hostname: &str, e: sqlx::Error) -> anyhow::Error {
+    if is_unique_violation(&e) {
+        return match refuse_taken(pool, hostname).await {
+            Err(refusal) => refusal,
+            Ok(()) => Refusal::HostnameTaken {
+                hostname: hostname.to_string(),
+                holder: "another blog".to_string(),
+            }
+            .into(),
+        };
+    }
+    anyhow::Error::new(e).context(format!("failed to add the domain {hostname}"))
 }
 
 /// Make `hostname`, already one of the blog `machine_name`'s domains, its
@@ -302,11 +386,7 @@ pub async fn set_primary_domain(pool: &PgPool, machine_name: &str, hostname: &st
     let tenant = tenant_named(pool, machine_name).await?;
     let hostname = normalize_host(hostname).unwrap_or_else(|| hostname.trim().to_lowercase());
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT id FROM tenant WHERE id = $1 FOR UPDATE")
-        .bind(tenant.id)
-        .execute(&mut *tx)
-        .await
-        .context("failed to lock the blog")?;
+    lock_blog(&mut tx, tenant.id).await?;
     let is_primary: Option<bool> = sqlx::query_scalar(
         "SELECT is_primary FROM tenant_domain WHERE tenant_id = $1 AND hostname = $2",
     )
@@ -331,14 +411,21 @@ pub async fn set_primary_domain(pool: &PgPool, machine_name: &str, hostname: &st
         .execute(&mut *tx)
         .await
         .context("failed to clear the blog's primary domain")?;
-    sqlx::query(
+    let promoted = sqlx::query(
         "UPDATE tenant_domain SET is_primary = TRUE WHERE tenant_id = $1 AND hostname = $2",
     )
     .bind(tenant.id)
     .bind(&hostname)
     .execute(&mut *tx)
     .await
-    .context("failed to set the blog's primary domain")?;
+    .context("failed to set the blog's primary domain")?
+    .rows_affected();
+    if promoted != 1 {
+        // Rolled back with `tx`: the old primary stays primary.
+        anyhow::bail!(
+            "{hostname} was not made primary: {promoted} rows matched under the blog's lock"
+        );
+    }
     tx.commit()
         .await
         .context("failed to set the blog's primary domain")?;
@@ -449,26 +536,6 @@ async fn tenant_named(pool: &PgPool, machine_name: &str) -> Result<Tenant> {
     Tenant::find_by_machine_name(pool, machine_name)
         .await?
         .ok_or_else(|| Refusal::NoSuchBlog(machine_name.to_string()).into())
-}
-
-/// The row of `hostname` on the blog `tenant`, or
-/// [`Refusal::NotADomainOfBlog`].
-async fn domain_of(
-    pool: &PgPool,
-    tenant: Uuid,
-    machine_name: &str,
-    hostname: &str,
-) -> Result<TenantDomain> {
-    TenantDomain::find_by_hostname(pool, hostname)
-        .await?
-        .filter(|row| row.tenant_id == tenant)
-        .ok_or_else(|| {
-            Refusal::NotADomainOfBlog {
-                hostname: hostname.to_string(),
-                blog: machine_name.to_string(),
-            }
-            .into()
-        })
 }
 
 /// Refuse `hostname` when a blog already answers on it, naming the blog.

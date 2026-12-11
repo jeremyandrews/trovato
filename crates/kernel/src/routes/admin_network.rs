@@ -63,6 +63,12 @@ const POLICY_FORM_ID: &str = "network_plugin_policy_form";
 /// The prefix of each plugin's policy select on the plugins page.
 const POLICY_FIELD: &str = "policy-";
 
+/// The hidden field carrying the policy a plugin's select was rendered with,
+/// followed by the plugin's name: a save changes only the selects the
+/// administrator changed, and refuses one whose plugin someone else changed
+/// since.
+const WAS_FIELD: &str = "was-";
+
 /// The routes. Every one answers the not found page off the network host.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -114,12 +120,18 @@ async fn network_admin(state: &AppState, session: &Session) -> Result<User, Resp
     require_permission(state, session, PERMISSION).await
 }
 
-/// The blog `machine_name`, or the not found page (the default tenant is
-/// the network itself, never a blog here).
+/// The blog `machine_name`, or the not found page when no blog has the name
+/// (the default tenant is the network itself, never a blog here). A failed
+/// lookup is a server error, not a missing blog.
 async fn blog_or_404(state: &AppState, machine_name: &str) -> Result<Tenant, Response> {
-    blog_roles::find_blog(state.db(), machine_name)
-        .await
-        .map_err(|_| render_not_found())
+    match Tenant::find_by_machine_name(state.db(), machine_name).await {
+        Ok(Some(tenant)) if tenant.id != crate::models::DEFAULT_TENANT_ID => Ok(tenant),
+        Ok(_) => Err(render_not_found()),
+        Err(e) => {
+            tracing::error!(error = %e, blog = %machine_name, "failed to load a blog");
+            Err(render_server_error("The blog could not be loaded."))
+        }
+    }
 }
 
 /// The address of the blog `machine_name`'s page.
@@ -1029,7 +1041,19 @@ async fn set_status(
         Ok(checked) => checked,
         Err(response) => return response,
     };
-    let enabled = field(&posted, "enabled") == "1";
+    // Only the two buttons' values: anything else changes nothing.
+    let enabled = match field(&posted, "enabled").as_str() {
+        "1" => true,
+        "0" => false,
+        _ => {
+            return back_to_blog(
+                &session,
+                &blog.machine_name,
+                UiMessage::new("Choose to enable or disable the blog.").error(),
+            )
+            .await;
+        }
+    };
     match blog_roles::set_enabled(state.db(), &blog.machine_name, enabled).await {
         Ok(_) => {
             tracing::info!(log_type = "config", user_id = %user.id, blog = %blog.machine_name, enabled, "blog state changed");
@@ -1149,6 +1173,10 @@ fn policy_form(plugins: &[(String, BlogPolicy)]) -> crate::form::Form {
                 .required()
                 .weight(weight),
         );
+        form = form.element(
+            format!("{WAS_FIELD}{plugin}"),
+            FormElement::hidden().default_value(policy.as_str()),
+        );
     }
     form.element("op", FormElement::submit("Save policies").weight(i32::MAX))
 }
@@ -1228,8 +1256,11 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     render_plugins(&state, &session, &user, &[]).await
 }
 
-/// POST /admin/network/plugins: store each posted policy that changed. A
-/// plugin not posted keeps its policy.
+/// POST /admin/network/plugins: store each posted policy the administrator
+/// changed from the one the form showed, all in one transaction. A plugin not
+/// posted, or posted as shown, keeps its policy whatever it is now; a plugin
+/// changed by someone else since the form was shown refuses the whole save,
+/// which shows the form again with the current policies.
 async fn save_policies(
     State(state): State<AppState>,
     session: Session,
@@ -1249,9 +1280,19 @@ async fn save_policies(
         if !state.is_network_enabled(plugin) {
             continue;
         }
+        // The policy the form showed; a form without it is compared with
+        // the policy in force.
+        let was = posted
+            .get(&format!("{WAS_FIELD}{plugin}"))
+            .and_then(BlogPolicy::parse)
+            .unwrap_or_else(|| blog_plugins::policy_of(plugin));
         match BlogPolicy::parse(value) {
-            Some(policy) if policy != blog_plugins::policy_of(plugin) => {
-                changes.push((plugin.to_string(), policy));
+            Some(policy) if policy != was => {
+                changes.push(blog_plugins::PolicyChange {
+                    plugin: plugin.to_string(),
+                    was,
+                    policy,
+                });
             }
             Some(_) => {}
             None => errors.push(ValidationError::field(key.clone(), "Choose a policy.")),
@@ -1263,12 +1304,30 @@ async fn save_policies(
             Err(Ok(errors)) => return render_plugins(&state, &session, &user, &errors).await,
             Err(Err(response)) => return response,
         };
-    for (plugin, policy) in &changes {
-        if let Err(e) = blog_plugins::set_policy(state.db(), plugin, *policy).await {
-            tracing::error!(error = %e, plugin = %plugin, "failed to set a plugin's blog policy");
-            return render_server_error("The policies could not be saved.");
+    match blog_plugins::set_policies(state.db(), &changes).await {
+        Ok(_) => {}
+        Err(e) => {
+            if let Some(blog_plugins::PoliciesRefusal::Stale(plugins)) =
+                e.downcast_ref::<blog_plugins::PoliciesRefusal>()
+            {
+                let errors: Vec<ValidationError> = plugins
+                    .iter()
+                    .map(|plugin| {
+                        ValidationError::field(
+                            format!("{POLICY_FIELD}{plugin}"),
+                            "Another administrator changed this policy after this page was \
+                             loaded. Nothing was saved: the policies in force are shown.",
+                        )
+                    })
+                    .collect();
+                return render_plugins(&state, &session, &user, &errors).await;
+            }
+            tracing::error!(error = %e, "failed to set the plugins' blog policies");
+            return render_server_error("The policies could not be saved. None was changed.");
         }
-        tracing::info!(log_type = "config", user_id = %user.id, plugin = %plugin, policy = %policy, "plugin blog policy set");
+    }
+    for change in &changes {
+        tracing::info!(log_type = "config", user_id = %user.id, plugin = %change.plugin, policy = %change.policy, "plugin blog policy set");
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     flash::set(

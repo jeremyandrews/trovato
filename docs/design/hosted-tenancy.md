@@ -268,7 +268,7 @@ blog A's generation bump, or Redis key, never touches blog B's entries:
   was made: tenant-qualified keys cost a blog nothing a single site does not
   pay. A read-only pass over 1,000 blogs' posts hits the item cache every
   time (100%). With one write in ten reads spread over the blogs, the hit
-  rate falls to about 1% (0.2% to 1.1% over four runs), and a single site
+  rate falls to about 1% (0.2% to 1.1% over five runs), and a single site
   of 1,000 posts under the same load falls the same way (0.1% to 0.6%):
   every write's whole-kind bump empties every blog's entries, as this
   section chose. On a network the writes of every blog add up, so a busy
@@ -1603,7 +1603,9 @@ PostgreSQL 16 and one Redis 7 in containers, a site from `trovato generate
 --items 20000` (20,000 posts, 20,000 comments, 1,000 members), release
 builds of `main` (`28788bbb`) and the branch served from the same directory
 against the same database, `scripts/bench.sh --pages "item feed" --runs 3`
-(2,000 anonymous requests from 8 workers per run), rounds alternated:
+(2,000 anonymous requests from 8 workers per run, each row the
+aggregate of its three runs), in the order listed: one `main` round, three
+branch rounds, one more `main` round:
 
 | build | round | item median ms | item p99 ms | feed median ms | feed p99 ms |
 |---|---|---|---|---|---|
@@ -1613,9 +1615,14 @@ against the same database, `scripts/bench.sh --pages "item feed" --runs 3`
 | branch | 3 | 10.67 | 12.77 | 17.51 | 26.63 |
 | `main` | 2 | 9.77 | 11.65 | 17.96 | 27.76 |
 
-The spread between rounds of one build (9.77 to 9.93 ms on `main`, 9.86 to
-10.67 ms on the branch) is larger than any difference between the builds:
-the default mode is not measurably slower. (Two earlier `main` rounds, served
+The branch's first two rounds match `main`'s (9.86 and 9.92 ms against 9.77
+and 9.93 ms on the item page; the feed a little faster). Its third was 0.74
+ms slower on the item page than `main`'s slower round, but 0.75 ms slower
+than its own first two too: the branch's rounds spread 0.81 ms among
+themselves, and no branch round differs from a `main` round by more than
+0.90 ms. With two `main` rounds and three branch rounds this finds no
+difference between the builds beyond the variation of one build, and cannot
+rule out one smaller than about 0.9 ms on the item page. (Two earlier `main` rounds, served
 from a separate checkout's `templates/` and `static/`, measured 11.1 and 20.1
 ms; served from one directory the builds agree, so that gap was the
 directory, not the code.)
@@ -1631,8 +1638,9 @@ request and none per blog. The benchmark beside it,
 "Cache invalidation per blog" and the memory: the process grew 0.7 to 0.9
 KiB a blog for routing (the domain directory), and 14.6 to 24.5 KiB a blog
 once each blog's one post had been read (cached item, its rendering and
-permissions), measured as the test process's resident size, so a rough
-figure.
+permissions), over five runs. These are the test process's resident size:
+the first sample is taken once the test's own lists of the blogs exist,
+but the server and the test share one process, so the figures are rough.
 
 **Screenshots** (`docs/images/bg4/`), taken with headless Chromium and
 `docs/tutorial/images/screenshot.mjs`, which now takes `--base` and a base
