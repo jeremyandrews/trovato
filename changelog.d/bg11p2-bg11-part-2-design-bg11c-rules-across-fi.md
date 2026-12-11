@@ -1,0 +1,1 @@
+An item type can carry rules across its fields (at least one of, compare, required when) and title constraints, judged on every write path with the same field, code and message, and again under the row lock; a plugin declares them with `FieldDefinition::rule`.

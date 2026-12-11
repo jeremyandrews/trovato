@@ -12,8 +12,8 @@ per field.
 > fields and generic field validation, as designed in
 > [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
 > the comment and category sections below describe the current code, and that
-> document describes the target. Field constraints (part 1 of its plan) are in
-> the field validation section; rules across fields are not yet.
+> document describes the target. Field constraints and rules across fields
+> (parts 1 and 2 of its plan) are in the field validation section.
 
 ---
 
@@ -128,7 +128,10 @@ It runs, in order:
 2. **Constraints.** `content::constraints::check`
    (`crates/kernel/src/content/constraints.rs`), the only place a field's
    declared constraints are judged (below).
-3. **Shape, counts and references.** `check_field_values`
+3. **Rules across fields.** `content::rules::check`
+   (`crates/kernel/src/content/rules.rs`): the type's rules and the title's
+   constraints (below), on the title and fields the write stores.
+4. **Shape, counts and references.** `check_field_values`
    (`crates/kernel/src/content/field_values.rs`) checks each value's shape
    (`check_value_shape`: a valid address for `Link`, an allowed key for
    `List`, digits and separators for `Telephone`), the number of values
@@ -164,6 +167,30 @@ by `field_definition_problem`, the one gate the admin field form, a plugin's
 type declaration and config import share. One stored before that gate existed
 is judged without the unusable constraint, with a warning.
 
+**Rules across fields.** A type's rules are stored on the type, in
+`item_type.settings.rules`, a list of `trovato_sdk::types::Rule`:
+
+| Rule | Shape | Code | Meaning |
+|---|---|---|---|
+| at least one | `{"at_least_one": ["title", "body"]}` | `at_least_one` | at least one named field is not empty |
+| comparison | `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}` | `compare` | `lt`, `le`, `gt`, `ge`, `eq`, `ne` between two fields of one comparable kind: numbers (`Integer`, `Float`), dates (`Date`, `DateTime`, compared by date) or text (`Text`, the title, by Unicode code point of the trimmed values); skipped while either is empty |
+| required when | `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}`, or `"when": {"field": "company", "not_empty": true}` | `required_when` | `field` is required while the condition holds; `equals` compares the value as the form posts it |
+
+`title` names the item title in every rule, and
+`settings.title_constraints` gives it `required`, `min_length`, `max_length`
+(at most 255, its column's size) and `pattern`, judged as a field's are. A
+plugin anchors a rule on one of its fields (`FieldDefinition::rule`, stored in
+the field's `settings.rules`); the type registry lifts those into the type's
+rules (`ContentTypeRegistry::rules_of`), so a rule is judged the same wherever
+it was declared. A type save refuses a rule naming a field the type does not
+have, a `compare` across kinds or on a field of no comparable kind, a
+`required_when` on a field with a `visible_when` (a form would demand a field
+it can hide) and an unusable title constraint (`rules::type_problems`): the
+registry's create, replace, update and field edit, a plugin's declaration
+(refused at boot, logged with the plugin) and config import. A type whose
+`at_least_one` rule names the title lets the item form and the JSON API leave
+the title empty; the rule decides.
+
 **What is judged.** Every write path reaches `check_item`: `ItemService`
 create and update (the admin and item forms, the item JSON API, MCP, plugin
 `save-item`), `trovato import` (`ItemService::check_imported_fields`) and
@@ -171,7 +198,9 @@ config import of items (the pure part, `check_values`, with the categories of
 the set it imports). On a create every field is judged. On an update a field
 the write leaves as it was is not judged again, so an item saved before a
 field became required or got a shorter `max_length` stays editable while the
-edit leaves that field alone.
+edit leaves that field alone. A rule is judged when the write changes any
+field it names, and the title's constraints when it changes the title; a save
+that changes only the title is judged against the rules too.
 
 **Under the row lock.** An update is judged twice. The first judgement, before
 the write transaction, runs everything above and gives a form its answer. The
@@ -179,7 +208,10 @@ write transaction then locks the item row (`SELECT ... FOR UPDATE`, its first
 statement), builds the save over what it reads there (the item row for a Live
 save, the revision a draft or a stage save continues), and runs the kernel's
 pure checks again with those values as the stored ones, rolling back on a
-refusal (`LockedCheck::run`). The copy the update started from can come from
+refusal (`LockedCheck::run`). The rules run there on the save merged over
+the locked row, so two concurrent saves, one clearing `title` and one clearing
+`body`, cannot both pass "at least one of title, body": the second sees the
+first's result. The copy the update started from can come from
 the in-process item cache and be stale; the locked row cannot. Plugin
 `tap_field_validate` runs only in the first judgement, because a plugin call
 must not hold a pooled connection.
@@ -187,11 +219,13 @@ must not hold a pooled connection.
 **One refusal.** A refusal is `InvalidFieldValues`, a list of
 `FieldValueError { field, code, message }`, with `code` one of `required`,
 `min_length`, `max_length`, `min`, `max`, `pattern`, `allowed_values`,
-`cardinality` or `shape`. Each message is built by one function per code from
-the field's label. The admin form shows each message beside its field, the
-item API answers 422 with a detail per refusal carrying its code, MCP answers
-an invalid input naming each field (`/fields/<name>`) with its code and
-message, plugin `save-item` answers `ERR_ITEM_INVALID_FIELDS`, and `trovato
+`at_least_one`, `compare`, `required_when`, `cardinality` or `shape`. Each
+message is built by one function per code from the field labels. A rule's
+refusal names its first field (`title` for the title). The admin form shows
+each message beside its field, and an `at_least_one` or `compare` refusal
+above the form; the item API answers 422 with a detail per refusal carrying
+its code, MCP answers an invalid input naming each field (`/fields/<name>`, or
+`/title`) with its code and message, plugin `save-item` answers `ERR_ITEM_INVALID_FIELDS`, and `trovato
 import` and config import report the record with the messages.
 
 ### Saving an item
