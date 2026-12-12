@@ -309,6 +309,8 @@ async fn page(
 
 /// A published item on `tenant`'s blog.
 async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid, promote: bool) -> Uuid {
+    // Content names an author of its own blog.
+    let author = app.account_on(tenant, author).await;
     tenant_scope::scope(scope_of(tenant), async {
         app.state
             .items()

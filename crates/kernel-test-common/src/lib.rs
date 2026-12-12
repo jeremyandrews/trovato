@@ -904,6 +904,28 @@ impl TestApp {
             .expect("Failed to put the test account on the blog");
     }
 
+    /// Make the network account `user_id` an account of the blog `tenant`: the
+    /// account a test then makes a member of that blog or signs in on its
+    /// host. Only a network account moves; one already on a blog stays.
+    pub async fn put_account_on_tenant(&self, user_id: Uuid, tenant: Uuid) {
+        if tenant == trovato_kernel::models::tenant::DEFAULT_TENANT_ID {
+            return;
+        }
+        sqlx::query("UPDATE users SET tenant_id = $2 WHERE id = $1 AND tenant_id = $3")
+            .bind(user_id)
+            .bind(tenant)
+            .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+            .execute(&self.db)
+            .await
+            .expect("Failed to put the test account on the blog");
+        sqlx::query("DELETE FROM user_tenant WHERE user_id = $1 AND tenant_id <> $2")
+            .bind(user_id)
+            .bind(tenant)
+            .execute(&self.db)
+            .await
+            .expect("Failed to end the test account's other memberships");
+    }
+
     /// An account of `tenant` standing for `source`, for rows a test writes on
     /// a blog: content names an author of its own tenant, so a test that wrote
     /// a blog's item as a network account has the blog hold a copy of it (same

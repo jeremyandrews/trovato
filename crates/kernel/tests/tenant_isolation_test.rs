@@ -3589,7 +3589,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
                     CreateItem {
                         item_type: ITEM_TYPE.to_string(),
                         title: format!("editor-{m}"),
-                        author_id: admin,
+                        author_id: trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
                         status: Some(1),
                         promote: Some(0),
                         sticky: Some(0),
@@ -4619,7 +4619,7 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
         };
         let item = |id: Uuid, title: &str| {
             json!({"type": "item", "id": id, "item_type": ITEM_TYPE, "title": title,
-                   "author_id": admin, "created": 1_388_534_400, "changed": FUTURE + 1})
+                   "author_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin), "created": 1_388_534_400, "changed": FUTURE + 1})
         };
 
         // A's own new item: stored on A, revision included.
@@ -4651,7 +4651,7 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
                 "a comment on B's item",
                 vec![
                     json!({"type": "comment", "id": Uuid::now_v7(), "item_id": item_b,
-                            "author_id": admin, "subject": "x", "body": "<p>x</p>",
+                            "author_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin), "subject": "x", "body": "<p>x</p>",
                             "created": 1_388_534_400, "changed": 1_388_534_400}),
                 ],
                 "another site",
@@ -6871,6 +6871,8 @@ async fn member_of(
     roles: &[&str],
 ) {
     let machine = machine_name_of(app, tenant).await;
+    // An account belongs to one tenant: the member is the blog's.
+    app.put_account_on_tenant(user.id, tenant).await;
     blog_roles::add_member(&app.db, &machine, &user.name, roles)
         .await
         .expect("add the member");
@@ -12293,7 +12295,7 @@ fn an_in_process_content_import_for_a_blog_writes_only_its_rows() {
         let records = format!(
             "{}\n{}\n",
             json!({"type": "item", "id": item, "item_type": ITEM_TYPE, "title": "BG43a content",
-                   "author_id": admin, "created": 1_388_534_400, "changed": 1_388_534_400}),
+                   "author_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin), "created": 1_388_534_400, "changed": 1_388_534_400}),
             json!({"type": "tile", "id": tile, "machine_name": format!("bg43a_c_{}", short_suffix()),
                    "label": "BG43a tile", "region": "sidebar_first",
                    "config": {"body": "<p>A</p>", "format": "filtered_html"},

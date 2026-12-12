@@ -460,6 +460,8 @@ fn tenants_of(rows: &Value) -> Vec<Uuid> {
 
 /// An item of the `conference` fixture type stored on `tenant`.
 async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid) -> Uuid {
+    // Content names an author of its own blog.
+    let author = app.account_on(tenant, author).await;
     app.ensure_conference_type().await;
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
