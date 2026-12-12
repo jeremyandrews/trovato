@@ -43,13 +43,18 @@ const CONFIG_MENUS_TTL: Duration = Duration::from_secs(300);
 /// Every config menu of one stage in one language, keyed `(tenant, stage,
 /// language)`: a blog never reads another's menus. The tenant is the request's
 /// blog in `host` mode and `None` outside one, where reads are not filtered.
-static CONFIG_MENUS: LazyLock<Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>> =
-    LazyLock::new(|| {
-        Cache::builder()
-            .max_capacity(64)
-            .time_to_live(CONFIG_MENUS_TTL)
-            .build()
-    });
+static CONFIG_MENUS: LazyLock<ConfigMenusCache> = LazyLock::new(config_menus_cache);
+
+/// The cache [`CONFIG_MENUS`] is: `(blog, stage, language)` to its menus.
+type ConfigMenusCache = Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>;
+
+/// An empty config menu cache, built as [`CONFIG_MENUS`] is.
+fn config_menus_cache() -> ConfigMenusCache {
+    Cache::builder()
+        .max_capacity(64)
+        .time_to_live(CONFIG_MENUS_TTL)
+        .build()
+}
 
 /// Drop every cached config menu.
 ///
@@ -665,6 +670,34 @@ pub async fn site_menus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every blog of a large network keeps its menus cached. A cache holding
+    /// fewer entries than the network has blogs evicts one blog's menus for
+    /// another's, and a blog whose entry went reads `menu_link` again on its
+    /// next request: an extra statement per request on most blogs of a busy
+    /// network (B575j).
+    #[test]
+    fn the_menu_cache_holds_every_blog_of_a_thousand_blog_network() {
+        let cache = config_menus_cache();
+        let stage = Uuid::nil();
+        let blogs: Vec<Uuid> = (1..=1_000u128).map(Uuid::from_u128).collect();
+        for blog in &blogs {
+            cache.insert(
+                (Some(*blog), stage, "en".to_string()),
+                Arc::new(ConfigMenus::default()),
+            );
+        }
+        // Eviction runs in moka's maintenance, which this applies now.
+        cache.run_pending_tasks();
+        let evicted = blogs
+            .iter()
+            .filter(|blog| !cache.contains_key(&(Some(**blog), stage, "en".to_string())))
+            .count();
+        assert_eq!(
+            evicted, 0,
+            "{evicted} of 1,000 blogs lost their cached menus to the others'"
+        );
+    }
 
     #[test]
     fn a_link_is_active_on_its_page_and_every_page_under_it() {
