@@ -938,7 +938,8 @@ impl TestApp {
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
              SELECT gen_random_uuid(), name, pass, '', 1, $2 FROM users \
-             WHERE LOWER(name) = LOWER($1) AND tenant_id <> $2 AND pass <> '' LIMIT 1",
+             WHERE LOWER(name) = LOWER($1) AND tenant_id <> $2 AND pass <> '' LIMIT 1 \
+             ON CONFLICT DO NOTHING",
         )
         .bind(name)
         .bind(tenant.id)
@@ -991,7 +992,7 @@ impl TestApp {
         let id = trovato_kernel::services::tenant_service::blog_account_id(tenant, source);
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
-             SELECT $1, name, '', '', 1, $2 FROM users WHERE id = $3 ON CONFLICT (id) DO NOTHING",
+             SELECT $1, name, '', '', 1, $2 FROM users WHERE id = $3 ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .bind(tenant)
@@ -999,7 +1000,17 @@ impl TestApp {
         .execute(&self.db)
         .await
         .expect("Failed to copy the test account onto the blog");
-        id
+        // The blog may hold an account of that name already (one a test signed
+        // in on its host): that one stands for `source` there.
+        sqlx::query_scalar(
+            "SELECT u.id FROM users u JOIN users s ON LOWER(s.name) = LOWER(u.name) \
+             WHERE s.id = $2 AND u.tenant_id = $1",
+        )
+        .bind(tenant)
+        .bind(source)
+        .fetch_one(&self.db)
+        .await
+        .expect("Failed to find the test account on the blog")
     }
 
     /// Ensure a plugin is installed in the DB and enabled in-memory.

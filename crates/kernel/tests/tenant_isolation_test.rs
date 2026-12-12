@@ -5874,8 +5874,9 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             Ok(rows) if rows == vec![(tenant_b,)] => {}
             other => failures.push(format!("B's day counter is stored as {other:?}")),
         }
-        let (admin_a, cookies_a) = admin_on(app, &host_a).await;
-        let (_, cookies_b) = admin_on(app, &host_b).await;
+        let (_admin_a, cookies_a) = admin_on(app, &host_a).await;
+        // An account belongs to one blog: B's conversation is B's administrator's.
+        let (admin_b, cookies_b) = admin_on(app, &host_b).await;
         for (host, cookies, shown) in [(&host_b, &cookies_b, true), (&host_a, &cookies_a, false)] {
             let (status, body) = send(
                 app,
@@ -5894,17 +5895,17 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             }
         }
 
-        // An assistant conversation A's administrator started on B.
+        // An assistant conversation B's administrator started on B.
         use trovato_kernel::models::assistant::Conversation;
         let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
-            .bind(admin_a)
+            .bind(admin_b)
             .fetch_one(&app.db)
             .await
             .expect("admin name");
         let now = chrono::Utc::now().timestamp();
         let conversation = Conversation {
             id: Uuid::now_v7(),
-            user_id: admin_a,
+            user_id: admin_b,
             plugin: "core".to_string(),
             scope: "bg4h_scope".to_string(),
             scope_id: None,
