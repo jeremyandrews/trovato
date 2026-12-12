@@ -1,0 +1,236 @@
+# Tool coverage of the admin
+
+Status: B419h. The reference for tools is [tools.md](tools.md).
+
+Every state changing handler outside `/api/` (every non GET route in
+`crates/kernel/src/routes/` and `main.rs`, and one row for the plugin page
+routes) is listed below with its domain and the tool that performs it. The
+table is generated: `tests/tools_coverage_test.rs` reads the route
+declarations, fails when this table is stale, and rewrites it with
+
+```sh
+UPDATE_TOOLS_COVERAGE=1 cargo test -p trovato-kernel --test tools_coverage_test
+```
+
+## The rule
+
+An HTML form handler parses the form, calls `tools::invoke` with channel
+`form` (the audit word for the HTML forms) in `execute` mode as the signed in
+person, and renders the result or the typed error. It holds no access check
+and no write of its own. A page that only renders may call services directly.
+
+The guard fails on a state changing handler that
+
+- does not reach `tools::invoke` (or the `web_tool` helper over it) from its own
+  file, unless it is on `ROUTES_ALLOWED` in
+  `crates/kernel/src/tools/surface_allowlist.rs`, one line of reason each (sign
+  in, sign out, password reset, WebAuthn ceremonies, the installer, OAuth
+  endpoints, session plumbing, machine triggers); or
+- is on `pending`: a handler that is neither. `pending` is the count checked in
+  as `PENDING_MAX` in the test, which prints it per domain. It may only shrink:
+  a new handler that is not on the invoker fails, and a domain that moves lowers
+  the number.
+
+A covered handler also names no direct item write (`items().update(` and the
+like): the write is the tool's.
+
+## Domain order
+
+The domains move onto the invoker in this order, one prompt each:
+
+1. items
+2. content types and fields
+3. categories, tags, menus, aliases, redirects
+4. comments
+5. users, roles, permissions, tokens, OAuth clients (never readable secrets)
+6. files and media
+7. gather, text formats, languages and translations
+8. stage, workflow, configuration, appearance
+9. search, queue, timers, plugins (enable and disable as destructive)
+
+The last group, `sign in, installer and plumbing`, is the allowlist.
+
+## The table
+
+<!-- BEGIN GENERATED: tools coverage -->
+
+| Domain | Method | Path | Handler | Tool |
+| --- | --- | --- | --- | --- |
+| items | POST | `/admin/content/add/{type}` | `admin_content::add_content_submit` | pending |
+| items | POST | `/admin/content/bulk` | `admin_content::bulk_content_action` | pending |
+| items | POST | `/admin/content/{id}/clone` | `admin_content::clone_content_submit` | pending |
+| items | POST | `/admin/content/{id}/delete` | `admin_content::delete_content` | pending |
+| items | POST | `/admin/content/{id}/edit` | `admin_content::edit_content_submit` | pending |
+| items | POST | `/item/add/{type}` | `item::create_item` | pending |
+| items | POST | `/item/{id}/delete` | `item::delete_item` | pending |
+| items | POST | `/item/{id}/edit` | `item::update_item` | pending |
+| items | POST | `/item/{id}/revert/{rev_id}` | `item::revert_revision` | pending |
+| items | POST | `/item/{id}/revisions/{rev_id}/delete` | `item::delete_revision` | pending |
+| content types and fields | POST | `/admin/structure/types/add` | `admin_content_type::add_content_type_submit` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/edit` | `admin_content_type::edit_content_type_submit` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/fields/add` | `admin_content_type::add_field` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/delete` | `admin_content_type::delete_field_submit` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/edit` | `admin_content_type::edit_field_submit` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/search` | `admin_content_type::save_search_switches` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/search/add` | `admin_content_type::add_search_config` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/search/reindex` | `admin_content_type::reindex_content_type` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/search/{field}/delete` | `admin_content_type::remove_search_config` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/config/pathauto` | `admin_pathauto::save_pathauto_config` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/config/pathauto/regenerate` | `admin_pathauto::regenerate_aliases` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/config/redirects/add` | `admin_redirect::add_redirect_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/config/redirects/{id}/delete` | `admin_redirect::delete_redirect` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/config/redirects/{id}/edit` | `admin_redirect::edit_redirect_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/aliases/add` | `admin_alias::add_alias_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/aliases/{id}/delete` | `admin_alias::delete_alias` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/aliases/{id}/edit` | `admin_alias::edit_alias_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/categories/add` | `admin_taxonomy::add_category_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/categories/{id}/delete` | `admin_taxonomy::delete_category` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/categories/{id}/edit` | `admin_taxonomy::edit_category_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/categories/{id}/tags/add` | `admin_taxonomy::add_tag_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/add` | `admin_menu::add_link_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/{id}/delete` | `admin_menu::delete_link` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/menus/{menu}/{id}/edit` | `admin_menu::edit_link_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/tags/{id}/delete` | `admin_taxonomy::delete_tag` | pending |
+| categories, tags, menus, aliases, redirects | POST | `/admin/structure/tags/{id}/edit` | `admin_taxonomy::edit_tag_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `{base}/{vocabulary}/add` | `owned_vocabulary::add_submit` | pending |
+| categories, tags, menus, aliases, redirects | POST | `{base}/{vocabulary}/terms/{term}/delete` | `owned_vocabulary::delete` | pending |
+| categories, tags, menus, aliases, redirects | POST | `{base}/{vocabulary}/terms/{term}/edit` | `owned_vocabulary::edit_submit` | pending |
+| comments | POST | `/admin/content/comments/settings` | `admin::save_comment_settings` | pending |
+| comments | POST | `/admin/content/comments/{id}/approve` | `admin::approve_comment` | pending |
+| comments | POST | `/admin/content/comments/{id}/delete` | `admin::delete_comment_admin` | pending |
+| comments | POST | `/admin/content/comments/{id}/edit` | `admin::edit_comment_submit` | pending |
+| comments | POST | `/admin/content/comments/{id}/spam` | `admin::mark_comment_spam` | pending |
+| comments | POST | `/admin/content/comments/{id}/unpublish` | `admin::unpublish_comment` | pending |
+| comments | POST | `/comment/{id}/delete` | `comment::delete_submit` | pending |
+| comments | POST | `/comment/{id}/edit` | `comment::edit_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/config/people/security` | `admin_security::security_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/add` | `admin_user::add_user_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/permissions` | `admin_user::save_permissions` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/roles/add` | `admin_user::add_role_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/roles/{id}/delete` | `admin_user::delete_role` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/roles/{id}/edit` | `admin_user::edit_role_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/rules/add` | `admin_access_rules::add_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/rules/check` | `admin_access_rules::check_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/rules/{id}/delete` | `admin_access_rules::delete_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/rules/{id}/edit` | `admin_access_rules::edit_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/cancel` | `admin_user::cancel_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/delete` | `admin_user::delete_user` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/edit` | `admin_user::edit_user_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/users/{user_id}/sessions/{device_id}/revoke` | `sessions::admin_revoke_session` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/data-export` | `user_data_export::request` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/delete/confirm` | `user_delete::delete_confirm_submit` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/delete/passkey/finish` | `user_delete::passkey_finish` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/delete/passkey/start` | `user_delete::passkey_start` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/delete/reauth` | `user_delete::delete_reauth` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/linked-accounts` | `linked_accounts::change` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/mail/resubscribe` | `mail_preference::resubscribe` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/mail/unsubscribe/{token}` | `mail_preference::unsubscribe` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/passkeys/{id}/rename` | `webauthn::rename_credential` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/passkeys/{id}/revoke` | `webauthn::revoke_credential` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/password` | `auth::password_change` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/password/remove` | `webauthn::remove_password` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/profile` | `auth::profile_update` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/recovery-codes/generate` | `recovery::generate_recovery_codes` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/sessions/revoke-others` | `sessions::revoke_other_sessions` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/sessions/{device_id}/rename` | `sessions::rename_session` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/sessions/{device_id}/revoke` | `sessions::revoke_session` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/tokens` | `api_token::create_token_form` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/{id}/cancel` | `admin_user::cancel_submit` | pending |
+| files and media | POST | `/admin/config/media` | `admin_config::media_config_submit` | pending |
+| files and media | POST | `/admin/content/files/{id}/alt-text` | `admin::set_file_alt_text` | pending |
+| files and media | POST | `/admin/content/files/{id}/delete` | `admin::delete_file` | pending |
+| files and media | POST | `/file/upload` | `file::upload_file` | pending |
+| gather, text formats, languages and translations | POST | `/admin/config/formats/add` | `admin_text_format::add_submit` | pending |
+| gather, text formats, languages and translations | POST | `/admin/config/formats/{format}/delete` | `admin_text_format::delete_submit` | pending |
+| gather, text formats, languages and translations | POST | `/admin/config/formats/{format}/edit` | `admin_text_format::edit_submit` | pending |
+| gather, text formats, languages and translations | POST | `/admin/config/languages` | `admin_language::save_settings` | pending |
+| gather, text formats, languages and translations | POST | `/admin/config/languages/add` | `admin_language::add_submit` | pending |
+| gather, text formats, languages and translations | POST | `/admin/config/languages/{code}/delete` | `admin_language::delete_submit` | pending |
+| gather, text formats, languages and translations | POST | `/admin/config/languages/{code}/edit` | `admin_language::edit_submit` | pending |
+| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}` | `admin_translation::translation_save` | pending |
+| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}/delete` | `admin_translation::translation_delete` | pending |
+| gather, text formats, languages and translations | POST | `/admin/gather/create` | `gather_admin::create_submit` | pending |
+| gather, text formats, languages and translations | POST | `/admin/gather/{id}/clone` | `gather_admin::clone_query` | pending |
+| gather, text formats, languages and translations | POST | `/admin/gather/{id}/delete` | `gather_admin::delete_query` | pending |
+| gather, text formats, languages and translations | POST | `/admin/gather/{id}/save` | `gather_admin::save_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/appearance` | `admin_appearance::appearance_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/performance` | `admin_performance::handle_post` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/site` | `admin_config::site_config_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/site/maintenance` | `admin_config::maintenance_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/site/test-email` | `admin_config::test_email` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/embed/backfill` | `admin_embed::backfill` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/preferences` | `admin_shell::preferences_save` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/preferences/nav` | `admin_shell::save_nav_state` | allowlisted: session plumbing: remembers the admin menu's open state in the session |
+| stage, workflow, configuration, appearance | POST | `/admin/proposals/{id}/apply` | `admin_proposals::apply_proposal` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/proposals/{id}/reject` | `admin_proposals::reject_proposal` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/recovery` | `recovery::admin_recovery_save` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/reports/page-not-found/settings` | `admin_reports::save_page_not_found_settings` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/stage/switch` | `admin::switch_stage` | allowlisted: session plumbing: which stage this session views, not site data |
+| stage, workflow, configuration, appearance | POST | `/admin/structure/stages/add` | `admin_stage::add_stage_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/structure/stages/{id}/delete` | `admin_stage::delete_stage` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/structure/stages/{id}/edit` | `admin_stage::edit_stage_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/structure/tiles/add` | `tile_admin::add_tile_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/structure/tiles/{id}/delete` | `tile_admin::delete_tile` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/structure/tiles/{id}/edit` | `tile_admin::edit_tile_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai-budgets` | `admin_ai_budget::save_budget_config` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai-budgets/user/{id}` | `admin_ai_budget::save_user_override` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai-chat` | `admin_ai_chat::save_chat_config` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai-providers/add` | `admin_ai_provider::add_provider_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai-providers/defaults` | `admin_ai_provider::save_defaults` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai-providers/{id}/delete` | `admin_ai_provider::delete_provider` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai-providers/{id}/edit` | `admin_ai_provider::edit_provider_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai-providers/{id}/test` | `admin_ai_provider::test_provider` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai/feature/{name}/{turn}` | `admin_ai_switch::feature` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai/off` | `admin_ai_switch::off` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai/off/confirm` | `admin_ai_switch::confirm` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/system/ai/on` | `admin_ai_switch::on` | pending |
+| search, queue, timers, plugins | POST | `/admin/config/search` | `admin_search::save_form` | pending |
+| search, queue, timers, plugins | POST | `/admin/config/search/embedding` | `admin_embed::save_embedding` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/blogs` | `admin_network::create_blog` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/domains` | `admin_network::add_domain` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/domains/primary` | `admin_network::set_primary_domain` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/domains/remove` | `admin_network::remove_domain` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/members` | `admin_network::add_member` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/members/remove` | `admin_network::remove_member` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/plugins/assign` | `admin_network::assign_plugin` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/plugins/unassign` | `admin_network::unassign_plugin` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/status` | `admin_network::set_status` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/plugins` | `admin_network::save_policies` | pending |
+| search, queue, timers, plugins | POST | `/admin/plugins/toggle` | `plugin_admin::toggle_plugin` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/cron` | `admin_reports::run_cron_now` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/cron/queue-runner` | `admin_reports::save_queue_runner_settings` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/cron/scheduler` | `admin_reports::save_scheduler_settings` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/mail/suppressions` | `admin_mail::suppress_address` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/mail/suppressions/remove` | `admin_mail::remove_suppression` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/mail/{id}/cancel` | `admin_mail::cancel_message` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/mail/{id}/retry` | `admin_mail::retry_message` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/timers/settings` | `admin_timers::save_settings` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/timers/{id}/edit` | `admin_timers::edit_submit` | pending |
+| search, queue, timers, plugins | POST | `/admin/reports/timers/{id}/{action}` | `admin_timers::row_action` | pending |
+| search, queue, timers, plugins | ANY | `/{plugin page route}` | `plugin_api::tap_page` | allowlisted: a plugin's own page route (tap_page): its writes go through the host functions the manifest declares; plugins calling tools is out of scope here |
+| sign in, installer and plumbing | POST | `/cron/status` | `cron::run_cron_status_key` | allowlisted: machine trigger of the scheduler, authenticated by its key, not by a person |
+| sign in, installer and plumbing | POST | `/cron/{key}` | `cron::run_cron` | allowlisted: machine trigger of the scheduler, authenticated by its key, not by a person |
+| sign in, installer and plumbing | POST | `/install/admin` | `install::install_admin_submit` | allowlisted: the installer: runs before any account or tool exists |
+| sign in, installer and plumbing | POST | `/install/site` | `install::install_site_submit` | allowlisted: the installer: runs before any account or tool exists |
+| sign in, installer and plumbing | POST | `/mail/webhook/mailgun` | `mail_webhook::mailgun` | allowlisted: inbound webhook, authenticated by the provider's signature, not by a person |
+| sign in, installer and plumbing | POST | `/oauth/revoke` | `oauth::revoke` | allowlisted: OAuth endpoint: authenticated by the client and grant, not by a session |
+| sign in, installer and plumbing | POST | `/oauth/token` | `oauth::token` | allowlisted: OAuth endpoint: authenticated by the client and grant, not by a session |
+| sign in, installer and plumbing | POST | `/system/ajax` | `admin::ajax_callback` | allowlisted: form plumbing: re-renders a form for a plugin's ajax callback and saves nothing |
+| sign in, installer and plumbing | POST | `/user/login` | `auth::login_form_submit` | allowlisted: sign in: nobody is signed in yet, so there is no principal to invoke as |
+| sign in, installer and plumbing | POST | `/user/login/json` | `auth::login` | allowlisted: sign in: nobody is signed in yet, so there is no principal to invoke as |
+| sign in, installer and plumbing | POST | `/user/logout` | `auth::logout` | allowlisted: sign out: ends the session, changes no site data |
+| sign in, installer and plumbing | POST | `/user/password-reset` | `password_reset::request_reset` | allowlisted: password reset request by a visitor who is not signed in |
+| sign in, installer and plumbing | POST | `/user/password-reset/{token}` | `password_reset::set_password` | allowlisted: password reset by a mailed token, not by a session |
+| sign in, installer and plumbing | POST | `/user/recover` | `recovery::recover_submit` | allowlisted: account recovery by a visitor who cannot sign in |
+| sign in, installer and plumbing | POST | `/user/recover/choose` | `recovery::recover_choose` | allowlisted: account recovery by a visitor who cannot sign in |
+| sign in, installer and plumbing | POST | `/user/recover/reset` | `recovery::recover_reset` | allowlisted: account recovery by a visitor who cannot sign in |
+| sign in, installer and plumbing | POST | `/user/recover/start` | `recovery::recover_start` | allowlisted: account recovery by a visitor who cannot sign in |
+| sign in, installer and plumbing | POST | `/user/recover/verify` | `recovery::recover_verify` | allowlisted: account recovery by a visitor who cannot sign in |
+| sign in, installer and plumbing | POST | `/user/register` | `auth::register_form_submit` | allowlisted: sign up by a visitor: no principal exists yet; the account is made by the registration flow |
+| sign in, installer and plumbing | POST | `/user/register/json` | `auth::register_json` | allowlisted: sign up by a visitor: no principal exists yet; the account is made by the registration flow |
+| sign in, installer and plumbing | POST | `/user/webauthn/login/finish` | `webauthn::login_finish` | allowlisted: WebAuthn sign in ceremony: the browser and the authenticator, before a session exists |
+| sign in, installer and plumbing | POST | `/user/webauthn/login/start` | `webauthn::login_start` | allowlisted: WebAuthn sign in ceremony: the browser and the authenticator, before a session exists |
+| sign in, installer and plumbing | POST | `/user/webauthn/register/finish` | `webauthn::register_finish` | allowlisted: WebAuthn registration ceremony: a challenge answered by the authenticator |
+| sign in, installer and plumbing | POST | `/user/webauthn/register/start` | `webauthn::register_start` | allowlisted: WebAuthn registration ceremony: a challenge answered by the authenticator |
+
+<!-- END GENERATED: tools coverage -->
