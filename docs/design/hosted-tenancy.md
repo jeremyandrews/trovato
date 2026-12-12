@@ -2001,7 +2001,10 @@ here).
   variable of any other plugin is skipped with a warning naming the plugin.
 
 Every other variable stays the network's and is skipped with the existing
-warning. `BLOG_CONFIG_KEYS` is an import and export rule, not a write right:
+warning, and so does a plugin's secret (`SECRET_VARIABLE_KEYS`), even of a
+plugin the blog runs: a config set carries a secret only as an `env:`
+reference, never resolved for a blog, and the import's secret check reads
+the network's row. `BLOG_CONFIG_KEYS` is an import and export rule, not a write right:
 a blog role still writes only the theme keys from a screen, because a
 blog's name and front page are set by the network for now (a blog owner's
 screen for them is a later part). An export writes the same set, so it
@@ -2040,6 +2043,8 @@ before. `FrontPageConfig` caches the path per blog (`None` is the network)
 in a bounded `moka` cache (the per blog capacity rule of the content type
 registry, `MAX_BLOG_CAPACITY`), cleared whole by the `SiteConfig`
 generation bump, with the same one minute bound on staleness; a warm hit
-costs no statement. Moving the rewrite inside the tenant layer was rejected
+costs no statement. A read that started before a clear is not cached, so
+a value read before a write never outlives the write's clear; a broken
+front page is logged once per blog and path. Moving the rewrite inside the tenant layer was rejected
 as the larger change: axum picks the route before any layer runs.
 

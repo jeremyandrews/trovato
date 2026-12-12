@@ -246,8 +246,8 @@ impl SiteConfig {
     /// Falls back to the default tenant if the key is not found
     /// for the requested tenant. One statement either way: the tenant's own
     /// row is preferred over the default tenant's in the same read.
-    pub async fn get_for_tenant(
-        pool: &PgPool,
+    pub async fn get_for_tenant<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
         key: &str,
         tenant_id: uuid::Uuid,
     ) -> Result<Option<serde_json::Value>> {
@@ -448,21 +448,10 @@ impl SiteConfig {
         key: &str,
     ) -> Result<Option<serde_json::Value>> {
         let default = crate::models::tenant::DEFAULT_TENANT_ID;
-        match crate::tenant_scope::blog_host_tenant()
-            .filter(|blog| *blog != default && BLOG_SHOWN_KEYS.contains(&key))
-        {
-            Some(blog) => sqlx::query_scalar::<_, serde_json::Value>(
-                "SELECT value FROM site_config WHERE key = $1 AND tenant_id IN ($2, $3) \
-                 ORDER BY tenant_id = $2 DESC LIMIT 1",
-            )
-            .bind(key)
-            .bind(blog)
-            .bind(default)
-            .fetch_optional(executor)
-            .await
-            .context("failed to get a blog's site config"),
-            None => Self::get_own_for_tenant(executor, key, default).await,
-        }
+        let tenant = crate::tenant_scope::blog_host_tenant()
+            .filter(|_| BLOG_SHOWN_KEYS.contains(&key))
+            .unwrap_or(default);
+        Self::get_for_tenant(executor, key, tenant).await
     }
 
     /// The site name the current request or job shows: a blog's own on its

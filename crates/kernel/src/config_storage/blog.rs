@@ -62,8 +62,19 @@ pub async fn scope(pool: &PgPool, machine_name: &str) -> Result<crate::tenant_sc
 ///   runs ([`plugins_run_by`]); a variable of any other plugin is refused
 ///   naming the plugin.
 ///
-/// Every other key is the network's.
+/// Every other key is the network's, and so is every secret
+/// ([`super::SECRET_VARIABLE_KEYS`]), even of a plugin the blog runs: a
+/// config set carries a secret only as an `env:` reference, which is never
+/// resolved for a blog, and the import's secret check reads the network's
+/// row, so a blog's secret could neither be loaded nor round trip.
 pub fn variable_not_per_blog(key: &str, runs: &HashSet<String>) -> Option<String> {
+    if super::SECRET_VARIABLE_KEYS.contains(&key) {
+        return Some(
+            "a secret stays the network's: a config set carries it only as an `env:` \
+             reference, which is never resolved for a blog"
+                .to_string(),
+        );
+    }
     if let Some(plugin) = plugin_of_variable(key) {
         return (!runs.contains(plugin)).then(|| {
             format!(
@@ -286,6 +297,18 @@ mod tests {
         ] {
             assert!(variable_not_per_blog(key, &runs).is_some(), "{key}");
         }
+        // A secret of a plugin the blog runs is still the network's.
+        let runs_captcha: HashSet<String> = ["trovato_captcha".to_string()].into();
+        for key in super::super::SECRET_VARIABLE_KEYS {
+            let runs_it: HashSet<String> = plugin_of_variable(key)
+                .map(|p| [p.to_string()].into())
+                .unwrap_or_default();
+            assert!(variable_not_per_blog(key, &runs_it).is_some(), "{key}");
+        }
+        assert!(
+            variable_not_per_blog("plugin.trovato_captcha.turnstile_secret_key", &runs_captcha)
+                .is_some_and(|reason| reason.contains("secret"))
+        );
         let Some(reason) = variable_not_per_blog("plugin.trovato_seo.settings", &runs) else {
             panic!("a plugin the blog does not run is the network's");
         };

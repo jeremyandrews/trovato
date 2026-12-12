@@ -537,6 +537,79 @@ fn a_blog_import_stores_its_name_slogan_front_page_and_plugin_settings() {
     });
 }
 
+/// A plugin enabled on the network but offered per blog
+/// (`blog_choice`), enabled on blog one only: its variable imports into
+/// blog one and is exported from it, and is skipped on blog two naming the
+/// plugin, in an import and in an export of a row blog two holds.
+#[test]
+fn a_plugin_variable_follows_the_blogs_own_plugin_choice() {
+    use trovato_kernel::plugin::blog_plugins::{self, BlogPolicy};
+    run_test(async {
+        let app = app();
+        let (admin, _) = network_admin(app).await;
+        let (_, one, one_name) = seed_blog(app, "bg52a-choice1", admin).await;
+        let (_, two, two_name) = seed_blog(app, "bg52a-choice2", admin).await;
+        let plugin = format!("bg52a_choice_{}", suffix());
+        enabled_plugin(app, &plugin).await;
+        {
+            let (db, plugin) = (app.db.clone(), plugin.clone());
+            defer_cleanup(move || async move {
+                for sql in [
+                    "DELETE FROM plugin_tenant WHERE plugin = $1",
+                    "DELETE FROM plugin_blog_policy WHERE plugin = $1",
+                ] {
+                    let _ = sqlx::query(sql).bind(&plugin).execute(&db).await;
+                }
+                let _ = blog_plugins::reload(&db).await;
+            });
+        }
+        blog_plugins::set_policy(&app.db, &plugin, BlogPolicy::BlogChoice)
+            .await
+            .expect("offer the plugin per blog");
+        blog_plugins::set_for_blog(&app.db, &one_name, &plugin, true)
+            .await
+            .expect("enable the plugin on blog one");
+        let key = format!("plugin.{plugin}.x");
+        remove_keys_later(app, vec![key.clone()]);
+        let dir = config_dir(&[variable_file(&key, json!("chosen"))]);
+
+        let mut failures = Vec::new();
+        let on_one = import_into(app, &one_name, dir.path()).await;
+        if on_one.total() != 1 || own_value(app, one, &key).await != Some(json!("chosen")) {
+            failures.push(format!(
+                "blog one did not take its plugin's variable: {on_one:?}"
+            ));
+        }
+        let on_two = import_into(app, &two_name, dir.path()).await;
+        if on_two.total() != 0
+            || on_two.skipped != 1
+            || !on_two.warnings.iter().any(|w| w.contains(&plugin))
+            || own_value(app, two, &key).await.is_some()
+        {
+            failures.push(format!(
+                "blog two took a plugin it does not run: {on_two:?}"
+            ));
+        }
+
+        let out = tempfile::tempdir().expect("export dir");
+        export_from(app, &one_name, out.path()).await;
+        if !out.path().join(format!("variable.{key}.yml")).exists() {
+            failures.push("blog one's plugin variable not exported".to_string());
+        }
+        // A row blog two holds for a plugin it does not run (left from
+        // before the plugin was switched off there) is not exported.
+        SiteConfig::set_for_tenant(&app.db, &key, json!("left over"), two)
+            .await
+            .expect("blog two's row");
+        let out = tempfile::tempdir().expect("export dir");
+        export_from(app, &two_name, out.path()).await;
+        if out.path().join(format!("variable.{key}.yml")).exists() {
+            failures.push("blog two exported a plugin it does not run".to_string());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
 /// Blog one's pages (its front page, an item, the 404 page, the sign in
 /// page) show the name and slogan imported into it; blog two's and the
 /// network host's show the network's name, never blog one's.

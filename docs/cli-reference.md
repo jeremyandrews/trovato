@@ -626,7 +626,8 @@ blog runs no plugin migrations and resolves no `env:` value.
   its theme choice and theme settings, and every `plugin.<plugin>.<key>`
   variable of a plugin the blog runs (enabled on the network and on the
   blog). A variable of a plugin the blog does not run is skipped with a
-  warning naming the plugin; enable the plugin on the blog first. Every
+  warning naming the plugin; enable the plugin on the blog first. A
+  plugin's secret (a token or key) stays the network's either way. Every
   other variable (`site_mail`, `user_registration`, `cron_interval_secs`
   and the rest) is the network's and skipped. An export writes the same
   settings, so it imports back unchanged.
