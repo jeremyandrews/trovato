@@ -2065,7 +2065,23 @@ async fn update_item(
             })
             .into_response())
         }
-        Err(crate::tools::ToolError::NotFound { .. }) => Err(AppError::not_found_id("item", id)),
+        Err(crate::tools::ToolError::NotFound { .. }) => {
+            // The tool answers a denied edit as "not found" so an API caller
+            // learns nothing; this route has always told an item that exists
+            // but may not be edited (403) from one that does not (404).
+            if state
+                .items()
+                .load_in_stage(id, stage)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                Err(AppError::forbidden("Access denied"))
+            } else {
+                Err(AppError::not_found_id("item", id))
+            }
+        }
         Err(e) => Err(super::web_tool::app_error(&e)),
     }
 }
@@ -2234,7 +2250,15 @@ async fn delete_item(
     .await
     {
         Ok(_) => Ok(Json(serde_json::json!({"deleted": true})).into_response()),
-        Err(crate::tools::ToolError::NotFound { .. }) => Err(AppError::not_found_id("item", id)),
+        Err(crate::tools::ToolError::NotFound { .. }) => {
+            // The tool hides an item the caller may not delete as not found;
+            // this route has always told that (403, or 401 signed out) apart.
+            if state.items().load(id).await.ok().flatten().is_some() {
+                Err(super::helpers::refusal_for(&user, "Access denied"))
+            } else {
+                Err(AppError::not_found_id("item", id))
+            }
+        }
         Err(crate::tools::ToolError::Forbidden { .. }) => {
             Err(super::helpers::refusal_for(&user, "Access denied"))
         }
