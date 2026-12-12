@@ -11279,13 +11279,15 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
     count_statements();
     run_test(scale_measurement(
         "a_thousand_blogs_cost_no_statement_per_request",
+        SCALE_BLOGS,
         false,
         |_| {},
     ));
 }
 
 /// The thousand blogs measurement counts its own requests' statements, not
-/// what the tests beside it do. Two neighbours run for as long as it does:
+/// what the tests beside it do. It runs here on ten blogs (what it proves does
+/// not depend on how many), and two neighbours run for as long as it does:
 ///
 /// - one does what every item update, URL alias and menu write of the other
 ///   tests does (empty the process's config menu cache and bump the `Menus`
@@ -11341,7 +11343,9 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
                 clears
             })
         });
-        scale_measurement(NAME, false, |pages| {
+        // What it proves holds on any number of blogs; ten keep it from
+        // loading the database the tests beside it time their writes on.
+        scale_measurement(NAME, 10, false, |pages| {
             for (page, statements) in pages.warm_pages() {
                 assert!(
                     !statements
@@ -11384,7 +11388,12 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
 #[ignore = "a benchmark: cargo test --test tenant_isolation_test -- --ignored --nocapture"]
 fn measure_a_thousand_blogs() {
     count_statements();
-    run_test(scale_measurement("measure_a_thousand_blogs", true, |_| {}));
+    run_test(scale_measurement(
+        "measure_a_thousand_blogs",
+        SCALE_BLOGS,
+        true,
+        |_| {},
+    ));
 }
 
 /// [`ScaleStatements::warm_pages`]'s name for the single site's front page.
@@ -11470,8 +11479,9 @@ fn measuring_alone(name: &str) -> bool {
     std::env::var(MEASURE_ALONE_ENV).is_ok_and(|alone| alone == name)
 }
 
-/// The thousand blogs measurement for the test `name`: [`scale_run`], then
-/// `check` on the statements it compared, in a process of its own.
+/// The thousand blogs measurement for the test `name`, on a network of
+/// `network` blogs: [`scale_run`], then `check` on the statements it
+/// compared, in a process of its own.
 ///
 /// The measurement compares warm requests, so nothing but its own requests
 /// may change what they run. Beside the other tests of this binary that
@@ -11486,7 +11496,7 @@ fn measuring_alone(name: &str) -> bool {
 /// apps on a Redis database of their own and its posts of an item type of
 /// their own ([`scale_item_type`]), and fails with that process's output when
 /// it fails.
-async fn scale_measurement(name: &str, full: bool, check: fn(&ScaleStatements)) {
+async fn scale_measurement(name: &str, network: usize, full: bool, check: fn(&ScaleStatements)) {
     if measuring_alone(name) {
         // A bump that reached these apps would be acted on before the next
         // sample rather than now and then: none must.
@@ -11495,7 +11505,7 @@ async fn scale_measurement(name: &str, full: bool, check: fn(&ScaleStatements)) 
         );
         flush_scale_redis().await;
         defer_cleanup(|| async { flush_scale_redis().await });
-        check(&scale_run(full).await);
+        check(&scale_run(full, network).await);
         return;
     }
     // The name libtest knows the test by: in a CI shard bundle the target is
@@ -11536,8 +11546,9 @@ async fn scale_measurement(name: &str, full: bool, check: fn(&ScaleStatements)) 
     );
 }
 
-/// The statement comparison, and with `full` the measurements.
-async fn scale_run(full: bool) -> ScaleStatements {
+/// The statement comparison on a network of `network` blogs, and with `full`
+/// the measurements.
+async fn scale_run(full: bool, network: usize) -> ScaleStatements {
     {
         let host = scale_app(true);
         let single = scale_app(false);
@@ -11573,8 +11584,8 @@ async fn scale_run(full: bool) -> ScaleStatements {
         // One blog first, then 999 more: the count must not move with the
         // number of blogs.
         let suffix = &Uuid::now_v7().simple().to_string()[20..];
-        let mut blogs: Vec<(Uuid, String)> = Vec::with_capacity(SCALE_BLOGS);
-        for n in 0..SCALE_BLOGS {
+        let mut blogs: Vec<(Uuid, String)> = Vec::with_capacity(network);
+        for n in 0..network {
             blogs.push((Uuid::now_v7(), format!("bg4j-scale-{n}-{suffix}")));
         }
         {
@@ -11634,13 +11645,13 @@ async fn scale_run(full: bool) -> ScaleStatements {
         trovato_kernel::cache::generation::bump(
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
-        wait_for_route(host, &hosts[SCALE_BLOGS - 1], ids[SCALE_BLOGS - 1]).await;
+        wait_for_route(host, &hosts[network - 1], ids[network - 1]).await;
         let memory_routed = resident_kib();
 
         // A post on every blog when measuring, else on the first and last.
-        let mut items = vec![Uuid::nil(); SCALE_BLOGS];
+        let mut items = vec![Uuid::nil(); network];
         for (n, id) in ids.iter().enumerate() {
-            if full || n == 0 || n == SCALE_BLOGS - 1 {
+            if full || n == 0 || n == network - 1 {
                 items[n] =
                     scale_post(host, Some(*id), &format!("bg4j scale post {n}"), admin).await;
             }
@@ -11649,13 +11660,13 @@ async fn scale_run(full: bool) -> ScaleStatements {
         let blog_item_page =
             warm_statements(host, &hosts[0], &format!("/item/{}", items[0]), 20).await;
         let blog_front = warm_statements(host, &hosts[0], "/", 20).await;
-        let last = SCALE_BLOGS - 1;
+        let last = network - 1;
         let last_item_page =
             warm_statements(host, &hosts[last], &format!("/item/{}", items[last]), 20).await;
 
         println!(
             "BG4j scale: statements per warm anonymous request: item page {} single site, \
-             {} on the first of {SCALE_BLOGS} blogs, {} on the last; front page {} single \
+             {} on the first of {network} blogs, {} on the last; front page {} single \
              site, {} on a blog",
             single_item_page.len(),
             blog_item_page.len(),
@@ -11721,8 +11732,8 @@ async fn scale_run(full: bool) -> ScaleStatements {
         let misses = |app: &TestApp| metric(app, "cache_misses_total{cache=\"item\"}");
         // Reads alone: every blog's post again, in the stride's order.
         let (hits_before, misses_before) = (hits(host), misses(host));
-        for step in 0..SCALE_BLOGS {
-            let n = (step * 389) % SCALE_BLOGS;
+        for step in 0..network {
+            let n = (step * 389) % network;
             assert_eq!(
                 anonymous_get(host, &hosts[n], &format!("/item/{}", items[n])).await,
                 StatusCode::OK
@@ -11736,8 +11747,8 @@ async fn scale_run(full: bool) -> ScaleStatements {
         let hit_rate = hits_mixed / (hits_mixed + misses_mixed).max(1.0);
 
         // The same load on a single site of as many posts, for comparison.
-        let mut single_items = Vec::with_capacity(SCALE_BLOGS);
-        for n in 0..SCALE_BLOGS {
+        let mut single_items = Vec::with_capacity(network);
+        for n in 0..network {
             let id = scale_post(single, None, &format!("bg4j scale single post {n}"), admin).await;
             let db = single.db.clone();
             defer_cleanup(move || async move {
@@ -11759,44 +11770,39 @@ async fn scale_run(full: bool) -> ScaleStatements {
             });
             single_items.push(id);
         }
-        let single_hosts = vec![single_host.to_string(); SCALE_BLOGS];
+        let single_hosts = vec![single_host.to_string(); network];
         for (n, id) in single_items.iter().enumerate() {
             assert_eq!(
                 anonymous_get(single, &single_hosts[n], &format!("/item/{id}")).await,
                 StatusCode::OK
             );
         }
-        let (_, single_hits, single_misses) = mixed_load(
-            single,
-            &single_hosts,
-            &single_items,
-            &vec![None; SCALE_BLOGS],
-        )
-        .await;
+        let (_, single_hits, single_misses) =
+            mixed_load(single, &single_hosts, &single_items, &vec![None; network]).await;
         let single_hit_rate = single_hits / (single_hits + single_misses).max(1.0);
 
         println!(
-            "BG4j scale: item cache hit rate over {SCALE_BLOGS} reads alone, one a blog: \
+            "BG4j scale: item cache hit rate over {network} reads alone, one a blog: \
              {:.1}% ({hits_reads} hits, {misses_reads} misses)",
             read_hit_rate * 100.0
         );
         println!(
             "BG4j scale: item cache hit rate under the same load on a single site of \
-             {SCALE_BLOGS} posts: {:.1}% ({single_hits} hits, {single_misses} misses)",
+             {network} posts: {:.1}% ({single_hits} hits, {single_misses} misses)",
             single_hit_rate * 100.0
         );
         println!(
             "BG4j scale: item cache hit rate over {} reads with {writes} writes spread over \
-             {SCALE_BLOGS} blogs: {:.1}% ({hits_mixed} hits, {misses_mixed} misses)",
-            2 * SCALE_BLOGS,
+             {network} blogs: {:.1}% ({hits_mixed} hits, {misses_mixed} misses)",
+            2 * network,
             hit_rate * 100.0
         );
         println!(
             "BG4j scale: resident memory {memory_before} KiB before, {memory_routed} KiB with \
-             {SCALE_BLOGS} blogs routed (+{:.1} KiB a blog), {memory_warm} KiB with each blog's \
+             {network} blogs routed (+{:.1} KiB a blog), {memory_warm} KiB with each blog's \
              post read once (+{:.1} KiB a blog)",
-            memory_routed.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
-            memory_warm.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
+            memory_routed.saturating_sub(memory_before) as f64 / network as f64,
+            memory_warm.saturating_sub(memory_before) as f64 / network as f64,
         );
         measured
     }
