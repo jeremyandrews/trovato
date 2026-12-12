@@ -28,7 +28,6 @@ use crate::metrics::{CacheName, Metrics};
 use crate::models::UrlAlias;
 use crate::services::ai_provider::AiProviderService;
 use crate::services::user::UserService;
-use crate::services::vector_store::PgVectorStore;
 use crate::tap::UserContext;
 use anyhow::{Context, Result};
 use moka::sync::Cache;
@@ -370,16 +369,15 @@ pub struct GatherConfig {
 impl GatherService {
     /// Create a new GatherService.
     ///
-    /// `ai_providers` and `vector_store` back the `SemanticSimilarity` gather
-    /// operator (embed query → pgvector search). Pass `None` for both in builds
-    /// without semantic search; semantic filters then degrade to no-match.
+    /// `ai_providers` embeds the text of a semantic filter for the plugin that
+    /// ranks. Pass `None` in builds without one; semantic filters then degrade
+    /// to no-match.
     pub fn new(
         pool: PgPool,
         categories: Arc<CategoryService>,
         extensions: Arc<GatherExtensionRegistry>,
         config: GatherConfig,
         ai_providers: Option<Arc<AiProviderService>>,
-        vector_store: Option<Arc<PgVectorStore>>,
         metrics: Arc<Metrics>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -404,7 +402,6 @@ impl GatherService {
             access: config.access,
             ranked_providers: ranked::RankedProviders::new(
                 ai_providers,
-                vector_store,
                 config.access.semantic_search_max,
             ),
             item_access: OnceLock::new(),
@@ -6506,7 +6503,6 @@ mod tests {
                 max_page_size: 100,
                 access: GatherAccessConfig::default(),
             },
-            None,
             None,
             metrics,
         )

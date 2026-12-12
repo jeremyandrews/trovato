@@ -4181,36 +4181,16 @@ fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
         .await
         .expect("B's item");
 
-        // Enqueued from A: the kernel's own enqueue (the one insert every
-        // job goes through) stores A's tenant on the row and in the payload.
-        let queued = tenant_scope::scope(
-            scope_of(tenant_a),
-            trovato_kernel::services::embed_index::enqueue_embed_job(&host.db, item_a, "bg4f"),
-        )
-        .await
-        .expect("enqueue on A");
-        assert!(queued, "the job was queued");
-        let (row_tenant, payload_tenant): (Option<Uuid>, Option<String>) = sqlx::query_as(
-            "SELECT tenant_id, payload->>'tenant_id' FROM plugin_queue \
-             WHERE plugin_name = $1 AND payload->>'item_id' = $2",
-        )
-        .bind(trovato_kernel::services::embed_index::KERNEL_EMBED_PLUGIN)
-        .bind(item_a.to_string())
-        .fetch_one(&host.db)
-        .await
-        .expect("the queued row");
-        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1 AND payload->>'item_id' = $2")
-            .bind(trovato_kernel::services::embed_index::KERNEL_EMBED_PLUGIN)
-            .bind(item_a.to_string())
-            .execute(&host.db)
-            .await
-            .expect("remove the queued row");
-        assert_eq!(row_tenant, Some(tenant_a), "the row stores A");
-        assert_eq!(
-            payload_tenant,
-            Some(tenant_a.to_string()),
-            "the payload carries A"
-        );
+        // Enqueued from A: the one insert every job goes through binds
+        // `tenant_scope::job_tenant()` as the row's blog, and inside A's scope
+        // that is A. (The kernel's own embed job, which used to be the example
+        // here, is the semantic plugin's queue job now; the plugin's jobs on a
+        // blog are covered by `semantic_embed_test`.)
+        let queued_on = tenant_scope::scope(scope_of(tenant_a), async {
+            tenant_scope::job_tenant()
+        })
+        .await;
+        assert_eq!(queued_on, Some(tenant_a), "a job enqueued on A stores A");
 
         // Run on A: a worker on A finds A's item and not B's, and stores its
         // answer on A.
@@ -5691,19 +5671,13 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
         // `trovato_semantic` plugin's, through the host call that applies the
         // blog scope; the store only writes, and exists only where pgvector
         // is installed.
-        use trovato_kernel::services::vector_store::{PgVectorStore, VectorStore};
-        let store = PgVectorStore::new(app.db.clone()).await;
-        if store.is_available().await {
+        if common::semantic::pgvector_available(&app.db).await {
             let model = format!("bg4h-test-{marker}");
-            store
-                .store_embedding(a_items[0], "body", &model, &[1.0, 0.0, 0.0])
-                .await
-                .expect("A's embedding");
+            common::semantic::store_embedding(&app.db, a_items[0], "body", &model, &[1.0, 0.0, 0.0])
+                .await;
             for id in &b_items {
-                store
-                    .store_embedding(*id, "body", &model, &[1.0, 0.0, 0.0])
-                    .await
-                    .expect("B's embedding");
+                common::semantic::store_embedding(&app.db, *id, "body", &model, &[1.0, 0.0, 0.0])
+                    .await;
             }
             let on_a = tenant_scope::scope(
                 scope_of(tenant_a),
@@ -10363,8 +10337,6 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/content/{item}/translate"),
     ("GET", "/admin/content/{item}/translate/it"),
     ("POST", "/admin/content/{item}/translate/it/delete"),
-    ("POST", "/admin/embed/backfill"),
-    ("GET", "/admin/embed/status"),
     ("GET", "/admin/extend"),
     ("GET", "/admin/extend/overview"),
     ("GET", "/admin/gather"),

@@ -529,13 +529,6 @@ pub(crate) async fn erase(
             .bind(&ids)
             .execute(&mut **tx)
             .await?;
-        sqlx::query(
-            "DELETE FROM plugin_queue WHERE plugin_name=$1 AND payload->>'item_id'=ANY($2)",
-        )
-        .bind(crate::services::embed_index::KERNEL_EMBED_PLUGIN)
-        .bind(ids.iter().map(ToString::to_string).collect::<Vec<_>>())
-        .execute(&mut **tx)
-        .await?;
     }
     sqlx::query("UPDATE item_revision SET author_id=$2 WHERE author_id=$1")
         .bind(id)

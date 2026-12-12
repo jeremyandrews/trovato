@@ -729,7 +729,6 @@ fn search_off_saves_pending_items_and_semantic_queries_find_keyword_matches() {
         FilterOperator, FilterValue, QueryContext, QueryDefinition, QueryFilter,
     };
     use trovato_kernel::models::{CreateItem, stage::LIVE_STAGE_ID};
-    use trovato_kernel::services::embed_index;
     run_test(async {
         // The keyword fallback is the semantic provider's, so its plugin is on.
         let app = common::semantic::app();
@@ -777,11 +776,10 @@ fn search_off_saves_pending_items_and_semantic_queries_find_keyword_matches() {
             common::defer_cleanup(move || async move {
                 state.items().delete(id, &admin).await.unwrap();
             });
-            let status = embed_index::embed_status(&app.db, id)
+            let (state, _) = common::semantic::embed_status(&app.db, id)
                 .await
-                .unwrap()
                 .expect("item must be marked for backfill");
-            assert_eq!(status.state, "pending");
+            assert_eq!(state, "pending");
             sqlx::query("UPDATE item SET search_vector=to_tsvector('english',$1) WHERE id=$2")
                 .bind(&word)
                 .bind(id)
