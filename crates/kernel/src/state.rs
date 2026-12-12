@@ -118,10 +118,15 @@ struct AppStateInner {
     /// Menu registry.
     menu_registry: Arc<MenuRegistry>,
 
-    /// `/api/openapi.json`, serialized once beside the menu registry it reads.
-    /// Both are fixed for the life of the process, so the document changes
-    /// exactly when the plugin set does: at the next start.
-    openapi: Arc<str>,
+    /// `/api/openapi.json`, serialized beside the menu registry it reads, and
+    /// again when the live routes are built and skip a plugin route
+    /// (`AppState::set_plugin_route_skips`), so the document lists only the
+    /// plugin routes the server serves.
+    openapi: parking_lot::RwLock<Arc<str>>,
+
+    /// The plugin routes the live routes skipped at their last build
+    /// (`routes::live`): network wide, and per blog that owns gathers.
+    plugin_route_skips: parking_lot::RwLock<Arc<crate::routes::live::PluginRouteSkips>>,
 
     /// Assistant scope registry, built once at boot from `tap_assistant_scopes`.
     assistant_scopes: Arc<AssistantRegistry>,
@@ -390,6 +395,22 @@ impl AppState {
     /// Create new application state with database connections.
     ///
     pub async fn new(config: &Config) -> Result<Self> {
+        Self::start(config, true).await
+    }
+
+    /// The application state a command that only reads needs, the plugins
+    /// loaded as `serve` loads them, without the writes a starting server
+    /// makes for itself: no migrations, no catalogue row for a newly found
+    /// plugin, no pending `tap_install` claimed (a command that exits would
+    /// leave a claimed hook unrun) and no permission registry stored. What
+    /// `trovato plugin list` and `trovato blog plugin enable` read the
+    /// plugins' routes from.
+    pub async fn for_inspection(config: &Config) -> Result<Self> {
+        Self::start(config, false).await
+    }
+
+    /// [`Self::new`], or with `writes` false [`Self::for_inspection`].
+    async fn start(config: &Config, writes: bool) -> Result<Self> {
         // Build the tool registry now: a tool that breaks its rules refuses
         // startup instead of the first request.
         let _ = crate::tools::registry();
@@ -407,7 +428,7 @@ impl AppState {
 
         // Run migrations, unless they run as their own step (`trovato migrate`);
         // then `serve` has already waited until the schema is ready.
-        if config.migrate_on_start {
+        if writes && config.migrate_on_start {
             db::run_migrations(&db)
                 .await
                 .context("failed to run migrations")?;
@@ -554,9 +575,13 @@ impl AppState {
                 (name.as_str(), info.version.as_str(), should_enable)
             })
             .collect();
-        let new_count = plugin_status::auto_install_new_plugins(&db, &discovered_triples)
-            .await
-            .context("failed to auto-install new plugins")?;
+        let new_count = if writes {
+            plugin_status::auto_install_new_plugins(&db, &discovered_triples)
+                .await
+                .context("failed to auto-install new plugins")?
+        } else {
+            0
+        };
         if new_count > 0 {
             info!(count = new_count, "auto-installed new plugins");
         }
@@ -708,7 +733,7 @@ impl AppState {
             .into_iter()
             .filter(|(name, _)| enabled_set.contains(name))
             .collect();
-        if config.migrate_on_start {
+        if writes && config.migrate_on_start {
             let mut lock = crate::migrate::MigrationLock::acquire(&db).await?;
             crate::migrate::run_plugins(&mut lock, &enabled_discovered).await?;
             lock.release().await?;
@@ -848,9 +873,13 @@ impl AppState {
         //
         // Runs in a background task so the HTTP server starts immediately rather
         // than blocking for up to 150 s per plugin.
-        let pending = plugin_status::get_pending_tap_install(&db)
-            .await
-            .context("failed to query pending tap_install")?;
+        let pending = if writes {
+            plugin_status::get_pending_tap_install(&db)
+                .await
+                .context("failed to query pending tap_install")?
+        } else {
+            Vec::new()
+        };
         // The item service is built further down. The install task waits for
         // it, so `item-api` calls from `tap_install` are decided rather than
         // refused for want of one. The gather service travels with it, so
@@ -972,9 +1001,11 @@ impl AppState {
         let menu_registry = Arc::new(menu_registry);
         let openapi: Arc<str> = crate::routes::route_metadata::RouteRegistry::openapi_document(
             &menu_registry.all().cloned().collect::<Vec<_>>(),
+            &[],
         )
         .to_string()
         .into();
+        let openapi = parking_lot::RwLock::new(openapi);
 
         // Plugin permissions, collected the same way and for the same reason: a
         // permission declaration is a constant, so it is gathered once here
@@ -1004,7 +1035,9 @@ impl AppState {
             // A failure to store is logged and not fatal: the site boots with
             // the grid showing the kernel's permissions only, which is what it
             // did before this existed.
-            if let Err(e) = crate::plugin::permission_registry::persist(&db, &registry).await {
+            if writes
+                && let Err(e) = crate::plugin::permission_registry::persist(&db, &registry).await
+            {
                 error!(error = %e, "failed to store declared plugin permissions");
             }
             Arc::new(registry)
@@ -1812,6 +1845,7 @@ impl AppState {
                 tap_services,
                 menu_registry,
                 openapi,
+                plugin_route_skips: parking_lot::RwLock::new(Arc::default()),
                 plugin_permissions,
                 plugin_admin_nav,
                 assistant_scopes,
@@ -2261,8 +2295,32 @@ impl AppState {
     }
 
     /// The serialized `/api/openapi.json` document.
-    pub fn openapi(&self) -> &Arc<str> {
-        &self.inner.openapi
+    pub fn openapi(&self) -> Arc<str> {
+        Arc::clone(&self.inner.openapi.read())
+    }
+
+    /// The plugin routes the live routes skipped at their last build.
+    pub fn plugin_route_skips(&self) -> Arc<crate::routes::live::PluginRouteSkips> {
+        Arc::clone(&self.inner.plugin_route_skips.read())
+    }
+
+    /// Record the plugin routes the live routes skipped, when they are built
+    /// (`routes::live`), and serialize `/api/openapi.json` again without the
+    /// network wide ones when those changed.
+    pub fn set_plugin_route_skips(&self, skips: crate::routes::live::PluginRouteSkips) {
+        let changed = self.inner.plugin_route_skips.read().shared != skips.shared;
+        if changed {
+            let menus: Vec<_> = self.inner.menu_registry.all().cloned().collect();
+            let document: Arc<str> =
+                crate::routes::route_metadata::RouteRegistry::openapi_document(
+                    &menus,
+                    &skips.shared,
+                )
+                .to_string()
+                .into();
+            *self.inner.openapi.write() = document;
+        }
+        *self.inner.plugin_route_skips.write() = Arc::new(skips);
     }
 
     /// The tools plugins declared, live while their plugin is enabled.

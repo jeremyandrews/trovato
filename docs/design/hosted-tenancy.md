@@ -1551,7 +1551,25 @@ registry's filters, relationships and sorts, field kinds, plugin static
 files, `plugin-api` `invoke` and `plugin-exists`, and the audit trail ask
 `active_here`. The plugin gates, `/api` plugin routes and plugin served
 routes answer a plugin the blog does not run with the site's not found page,
-so it cannot be told from an absent route. Four plugin migrations add
+so it cannot be told from an absent route.
+
+Plugins that declare one route shape (BG53): two plugins may declare one
+method and path shape under different parameter names (`/group/:id`,
+`/group/:slug`), which axum registers once and panicked on twice.
+`routes::plugin_api::served_api_entries` groups them by shape and the router
+registers one route per shape whose handler chooses per request
+(`SharedRoute::choose`): the first of them, in registry order (plugin weight,
+then name), that `AppState::is_plugin_enabled` (so `active_here`) admits.
+On a blog's own host that is the one the blog runs; off one it is the first
+enabled network wide. Each is handed the parameters under the names it
+declared. A route of one plugin reads nothing new per request. Two of them
+running on one blog are served by the first and logged once per blog and
+shape; `blog_plugins::enable_for_blog`, which `trovato blog plugin enable`
+and the network screen's assign call, refuses that state before any write.
+A plugin route the kernel answers (a `KernelProbe` of the kernel routes,
+which runs no handler) or that axum refuses beside the gather, feed and
+owned vocabulary routes is skipped and logged once, and listed by `trovato
+plugin list`, so no plugin input can fail a router build. Four plugin migrations add
 `tenant_id` with a trigger taking the item's blog; the `editing_lock` one
 finds the item by its primary key and skips the lookup when a renewal leaves
 the locked entity alone.

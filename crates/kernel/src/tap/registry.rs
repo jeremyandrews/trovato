@@ -1,7 +1,8 @@
 //! Tap registry - indexes which plugins implement which taps.
 //!
 //! The registry maps tap names to an ordered list of plugins that implement them.
-//! Plugins are sorted by weight (lower = higher priority, called first).
+//! Plugins are sorted by weight (lower = higher priority, called first), then
+//! by name, so plugins of one weight keep one order across starts.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -49,9 +50,16 @@ impl TapRegistry {
             }
         }
 
-        // Sort each tap's handlers by weight
+        // Sort each tap's handlers by weight, then plugin name: the plugins
+        // come from a map, and two of one weight must be called, and their
+        // menu entries registered, in the same order on every start
+        // (`routes::plugin_api` serves a shared route shape by this order).
         for handlers_list in handlers.values_mut() {
-            handlers_list.sort_by_key(|h| h.weight);
+            handlers_list.sort_by(|a, b| {
+                a.weight
+                    .cmp(&b.weight)
+                    .then_with(|| a.plugin.info.name.cmp(&b.plugin.info.name))
+            });
         }
 
         Self { handlers }
