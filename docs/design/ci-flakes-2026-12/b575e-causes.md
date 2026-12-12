@@ -44,10 +44,11 @@ backtraces slowing the requests enough to widen the window.)
 
 ## The cause
 
-The item's author was the anonymous account, `Uuid::nil()`, as is every item
-every test in this binary creates (the file's `item` helper writes them all
-that way). The user cache (`UserService`'s `moka` cache) is one per process,
-shared by every test the binary runs at the same time. Between the test's
+The item's author was the anonymous account, `Uuid::nil()`, as is every other
+item the tests in this binary create (the file's `item` helper writes them
+that way). The user cache (`UserService`'s `moka` cache) is one per
+`AppState`, and every test in the binary shares one state (`shared_app()`),
+so it is shared by every test the binary runs at the same time. Between the test's
 `clear_local()` and its measured request, another test rendering one of its
 own items called `author_views(&[Uuid::nil()])` and put the anonymous account
 back into the cache. The measured page then found its author there and read
