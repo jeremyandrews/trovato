@@ -1379,6 +1379,37 @@ async fn save_policies(
     Redirect::to(PLUGINS).into_response()
 }
 
+/// The one statement behind the dashboard counts: blogs, disabled blogs and
+/// blog domains, none counting the network's own tenant. Built with SeaQuery,
+/// which quotes the tenant id it inlines.
+fn counts_sql() -> String {
+    use sea_query::{Alias, Expr, Func, PostgresQueryBuilder, Query, SimpleExpr};
+    let network = crate::models::DEFAULT_TENANT_ID;
+    let count = |table: &str, column: &str, filter: Option<SimpleExpr>| -> SimpleExpr {
+        let mut select = Query::select();
+        select
+            .expr(Func::count(Expr::col(Alias::new("*"))))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new(column)).ne(network));
+        if let Some(filter) = filter {
+            select.and_where(filter);
+        }
+        SimpleExpr::SubQuery(
+            None,
+            Box::new(sea_query::SubQueryStatement::SelectStatement(select.take())),
+        )
+    };
+    Query::select()
+        .expr(count("tenant", "id", None))
+        .expr(count(
+            "tenant",
+            "id",
+            Some(Expr::col(Alias::new("status")).eq(false)),
+        ))
+        .expr(count("tenant_domain", "tenant_id", None))
+        .to_string(PostgresQueryBuilder)
+}
+
 /// The Network card's lines on the network host's dashboard: how many blogs
 /// there are, how many of them are disabled, how many addresses route to a
 /// blog, and how many plugins are offered to blogs.
@@ -1388,17 +1419,12 @@ async fn save_policies(
 /// dashboard shows as a card with no lines.
 pub async fn dashboard_lines(state: &AppState) -> Option<Vec<super::admin_nav::StatusLine>> {
     use super::admin_nav::StatusLine;
-    let (blogs, disabled, domains): (i64, i64, i64) = sqlx::query_as(
-        "SELECT \
-            (SELECT COUNT(*) FROM tenant WHERE id <> $1), \
-            (SELECT COUNT(*) FROM tenant WHERE id <> $1 AND NOT status), \
-            (SELECT COUNT(*) FROM tenant_domain WHERE tenant_id <> $1)",
-    )
-    .bind(crate::models::DEFAULT_TENANT_ID)
-    .fetch_one(state.db())
-    .await
-    .map_err(|e| tracing::warn!(error = %e, "failed to count the network's blogs"))
-    .ok()?;
+    let sql = counts_sql();
+    let (blogs, disabled, domains): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_one(state.db())
+        .await
+        .map_err(|e| tracing::warn!(error = %e, "failed to count the network's blogs"))
+        .ok()?;
     // Offered to blogs: what a blog's own roles are shown, as
     // `blog_plugins::offered_to` lists it.
     let offered = state

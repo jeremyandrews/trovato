@@ -228,6 +228,15 @@ fn sidebar_links(html: &str) -> Vec<String> {
         .collect()
 }
 
+/// `html` without its sidebar, so an assertion about search results or a
+/// landing page cannot be satisfied by the sidebar's own links.
+fn without_sidebar(html: &str) -> String {
+    let marker = r#"<nav class="admin-sidebar" id="admin-nav" aria-label="Administration">"#;
+    let start = html.find(marker).expect("the admin layout has its sidebar");
+    let end = start + html[start..].find("</nav>").expect("sidebar closes");
+    format!("{}{}", &html[..start], &html[end..])
+}
+
 /// The text of each error notice on `html`.
 fn errors_of(html: &str) -> Vec<String> {
     html.split("notice notice--error")
@@ -356,6 +365,10 @@ async fn blog_with_owner(app: &'static TestApp, label: &str) -> Blog {
 fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
     run_test(async {
         let app = host_app();
+        // A blog and the catalogue, so every count has something to count.
+        catalogue(app).await;
+        let owner = account(app, "owner", false).await;
+        let _blog = seed_blog(app, "counted", owner.id).await;
         let admin = account(app, "admin", true).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
         // One account that may open the admin but not administer the site.
@@ -390,12 +403,20 @@ fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
         for count in ["blog", "disabled", "domain", "plugin"] {
             assert!(card.contains(count), "the card counts {count}s: {card}");
         }
+        for zero in ["0 blogs", "0 domains", "0 plugins offered"] {
+            assert!(
+                !card.contains(zero),
+                "the card counts what exists, not {zero}: {card}"
+            );
+        }
         let (status, landing) = get(app, NETWORK_HOST, &cookies, "/admin/network/overview").await;
         assert_eq!(status, StatusCode::OK);
+        let landing = without_sidebar(&landing);
         assert!(
             landing.contains("/admin/network/blogs") && landing.contains("/admin/network/plugins")
         );
         let (_, found) = get(app, NETWORK_HOST, &cookies, "/admin/search?q=blogs").await;
+        let found = without_sidebar(&found);
         assert!(
             found.contains("href=\"/admin/network/blogs\""),
             "search finds Blogs"
@@ -407,6 +428,7 @@ fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
             "/admin/search?q=plugins+per+blog",
         )
         .await;
+        let found = without_sidebar(&found);
         assert!(
             found.contains("href=\"/admin/network/plugins\""),
             "search finds the plugin policies"

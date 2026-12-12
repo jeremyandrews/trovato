@@ -119,11 +119,11 @@ async fn render_page(state: &AppState, session: &Session, user: &User) -> Respon
         .action(PATH)
         .element(
             "_confirm",
-            FormElement::hidden().default_value(text.html(OFF_QUESTION, &[])),
+            FormElement::hidden().default_value(text.plain(OFF_QUESTION, &[])),
         )
         .element(
             "_confirm_label",
-            FormElement::hidden().default_value(text.html(OFF_LABEL, &[])),
+            FormElement::hidden().default_value(text.plain(OFF_LABEL, &[])),
         );
     let form_html = match admin_form::render_in(state, session, &viewer, &text, form, &[]).await {
         Ok(html) => html,
@@ -223,13 +223,11 @@ async fn switch(
             flash::set(session, flash::Level::Status, message).await;
         }
         Err(MemberRefusal::Denied) => {
-            return super::helpers::render_forbidden(
-                "You do not have permission to change this blog's plugins.",
-            );
+            return super::helpers::render_forbidden(refusal_message(&MemberRefusal::Denied));
         }
         Err(MemberRefusal::Failed) => {
             tracing::error!(plugin = %plugin, "failed to store a blog's plugin switch");
-            return render_server_error("The change could not be saved. Nothing was changed.");
+            return render_server_error(refusal_message(&MemberRefusal::Failed));
         }
         Err(refusal) => {
             flash::set(session, flash::Level::Error, refusal_message(&refusal)).await;

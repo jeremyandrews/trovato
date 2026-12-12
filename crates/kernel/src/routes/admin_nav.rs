@@ -29,7 +29,8 @@ use serde::Serialize;
 use crate::plugin::admin_nav_registry::{PluginNavCard, PluginNavLink};
 use crate::tap::UserContext;
 
-/// A task group: one of the seven top level areas of the admin.
+/// A task group: one of the seven top level areas of the admin, or the
+/// network host's own Network group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Group {
     Content,
@@ -174,6 +175,8 @@ pub fn group_for_section(section: &str) -> Group {
     }
     GROUPS
         .iter()
+        // Network is the network host's own group: a plugin cannot join it.
+        .filter(|g| g.group != Group::Network)
         .find(|g| g.title.eq_ignore_ascii_case(section) || g.slug.eq_ignore_ascii_case(section))
         .map(|g| g.group)
         .unwrap_or(Group::Extend)
@@ -2540,6 +2543,12 @@ impl AdminText {
         Self { locale, lang }
     }
 
+    /// `source` translated, placeholders filled from `args`, not escaped: for
+    /// a value a form field carries, which its template escapes once.
+    pub fn plain(&self, source: &str, args: &[(&str, &str)]) -> String {
+        crate::i18n::ui_text(self.locale.as_deref(), &self.lang, source, args)
+    }
+
     /// `source` translated and escaped, placeholders filled from `args`.
     pub fn html(&self, source: &str, args: &[(&str, &str)]) -> String {
         crate::i18n::ui_html(self.locale.as_deref(), &self.lang, source, args)
@@ -2804,6 +2813,8 @@ mod tests {
         assert_eq!(group_for_section("System"), Group::Configuration);
         assert_eq!(group_for_section("config"), Group::Configuration);
         assert_eq!(group_for_section("Widgets"), Group::Extend);
+        // A plugin cannot start the network host's own group.
+        assert_eq!(group_for_section("Network"), Group::Extend);
     }
 
     #[test]

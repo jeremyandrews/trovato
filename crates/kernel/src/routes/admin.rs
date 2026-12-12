@@ -210,6 +210,14 @@ async fn dashboard(State(state): State<AppState>, session: Session) -> Response 
     let pages = super::admin_nav::offered_pages(&viewer, &enabled, &[], &[]);
     for card in &mut cards {
         let Some(group) = card.group else { continue };
+        // The Network card (a hosted network's own host, for `administer site`):
+        // its counts are one statement, run only here.
+        if group == super::admin_nav::Group::Network {
+            if let Some(lines) = super::admin_network::dashboard_lines(&state).await {
+                card.status_lines = lines;
+            }
+            continue;
+        }
         for page in pages.iter().filter(|p| p.group == Some(group)) {
             let Some(status) = page.status else { continue };
             if super::admin_nav::DASHBOARD_PANEL_STATUSES.contains(&status) {
@@ -218,15 +226,6 @@ async fn dashboard(State(state): State<AppState>, session: Session) -> Response 
             if let Some(line) = super::admin_nav::status_line(status, &viewer, &state).await {
                 card.status_lines.push(line);
             }
-        }
-    }
-    // The Network card (a hosted network's own host, for `administer site`):
-    // its counts are one statement, run only here.
-    for card in &mut cards {
-        if card.group == Some(super::admin_nav::Group::Network)
-            && let Some(lines) = super::admin_network::dashboard_lines(&state).await
-        {
-            card.status_lines = lines;
         }
     }
     context.insert("dashboard_cards", &cards);
