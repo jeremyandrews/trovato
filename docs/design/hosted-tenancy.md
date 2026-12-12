@@ -1912,7 +1912,7 @@ writes the scope's tenant. Without `--blog` nothing changed.
 | Config entity type | Class | Read and written by |
 |---|---|---|
 | `plugin_status` | network only (a blog's plugins: `trovato blog plugin enable`) | `plugin_config::save_status` |
-| `variable` | per blog for a blog's own settings (`SiteConfig::blog_role_may_write`), else network only | `direct.rs` variable helpers, `SiteConfig::set_for_tenant` |
+| `variable` | per blog for a blog's own settings (`config_storage::blog::variable_not_per_blog`; widened by BG52a, below), else network only | `direct.rs` variable helpers, `SiteConfig::set_for_tenant` |
 | `language` | network only | `Language::upsert` |
 | `text_format` | per blog (`blog_text_format`) | `content::text_format::save` |
 | `role` | network only (a blog's own roles: `trovato blog role add`) | `direct.rs` `save_role` |
@@ -1977,4 +1977,69 @@ skipped unread, so a malformed one stops nothing.
 two copies, with ids remapped; until then the second import is refused on
 the first one's ids. A plugin enabled for a blog only (not on the network)
 has its config table read by an export only when the network enables it.
+
+## What BG52a built: a blog's own name, slogan, front page and plugin settings
+
+Re-verified against `main` (`e046af7e`) first. `variable_not_per_blog`
+refused every key `SiteConfig::blog_role_may_write` did not allow (the theme
+choice and theme settings), so `config import --blog` skipped a blog's
+name, slogan, front page and every plugin variable; `SiteConfig::site_name`
+read the default tenant's row; and the front page path was one cached value
+for the whole install, so every blog's `/` tried the network's front page
+first (the BG44 note in `docs/deployment/hosted-tenancy.md`, superseded
+here).
+
+**What a blog's config holds.** A blog holds its own row of:
+
+- `site_name`, `site_slogan` and `site_front_page`
+  (`models::site_config::BLOG_CONFIG_KEYS`);
+- the theme choice and theme settings (what a blog role may write,
+  `SiteConfig::blog_role_may_write`, unchanged);
+- every `plugin.<plugin>.<key>` variable of a plugin the blog runs: enabled
+  on the network (`plugin_status`) and running on the blog under its blog
+  policy (`plugin::blog_plugins::active_on`, read fresh for the command). A
+  variable of any other plugin is skipped with a warning naming the plugin.
+
+Every other variable stays the network's and is skipped with the existing
+warning. `BLOG_CONFIG_KEYS` is an import and export rule, not a write right:
+a blog role still writes only the theme keys from a screen, because a
+blog's name and front page are set by the network for now (a blog owner's
+screen for them is a later part). An export writes the same set, so it
+imports back with nothing changed.
+
+**Name and slogan.** Pages already showed a blog's own name and slogan
+(`SiteConfig::all_shown_here`, part 11). Every other reader of the name now
+goes through `SiteConfig::site_name_here` (and `site_slogan_here`): the
+maintenance page, the admin banner, mail built by a request (password
+reset, registration, email change, account deletion, an account created by
+an administrator, comment notices, account recovery, a plugin's mail
+footer), AI search expansion, sentiment classification, the chat
+assistant's prompt and the user data export. On a blog's own host, or in a
+job of a blog, the blog's own row when it has one, else the network's;
+everywhere else exactly the statement `SiteConfig::site_name` runs, so a
+single site and the network host cost what they did. `SiteConfig::site_name`
+and `site_slogan` stay the network's own, for the network's settings form
+and boot.
+
+**Mail.** A message queued with no blog named (`NewMail`) is queued for the
+blog of the current scope (`tenant_scope::write_tenant`), not the network,
+so the mail worker's sender (`From` name) is the blog's own name. A route
+that queues its mail from a spawned task carries the request's scope into
+it.
+
+**Front page per blog.** `with_front_page` still wraps the whole
+application, outside `resolve_tenant`, because the rewrite must happen
+before routing. It asks the tenant middleware's own resolver
+(`middleware::tenant::blog_of_host`, the `TenantDirectory` lookup
+`resolve_tenant` makes, no second table) which blog the `Host` names. On a
+blog's own host the path is the blog's own `site_front_page`, read with
+`SiteConfig::get_own_for_tenant`; with none, the blog's `/` is the stock
+front page, its own promoted items, and never the network's front page. The
+network host, a single site and `header` mode read the network's value as
+before. `FrontPageConfig` caches the path per blog (`None` is the network)
+in a bounded `moka` cache (the per blog capacity rule of the content type
+registry, `MAX_BLOG_CAPACITY`), cleared whole by the `SiteConfig`
+generation bump, with the same one minute bound on staleness; a warm hit
+costs no statement. Moving the rewrite inside the tenant layer was rejected
+as the larger change: axum picks the route before any layer runs.
 

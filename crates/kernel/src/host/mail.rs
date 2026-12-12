@@ -481,7 +481,7 @@ async fn send_to_user(
         email.site_url().trim_end_matches('/'),
         preference.token
     );
-    let site_name = crate::models::SiteConfig::site_name(db)
+    let site_name = crate::models::SiteConfig::site_name_here(db)
         .await
         .unwrap_or_else(|_| "this site".to_string());
     let body = format!(
@@ -677,7 +677,7 @@ async fn send_to_address(
         }
     };
 
-    let site_name = crate::models::SiteConfig::site_name(&services.db)
+    let site_name = crate::models::SiteConfig::site_name_here(&services.db)
         .await
         .unwrap_or_else(|_| "this site".to_string());
     let body = format!(

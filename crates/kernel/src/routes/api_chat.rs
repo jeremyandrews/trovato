@@ -255,12 +255,9 @@ async fn chat_handler(
     };
 
     // Build the core prompt with its substitutions
-    let site_name = crate::models::SiteConfig::get(state.db(), "site_name")
+    let site_name = crate::models::SiteConfig::site_name_here(state.db())
         .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "Trovato".to_string());
+        .unwrap_or_else(|_| "Trovato".to_string());
 
     // The site's guidance, below the core prompt. A profile that cannot be
     // read is logged and the chat goes on under the core rules alone.

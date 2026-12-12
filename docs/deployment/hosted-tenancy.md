@@ -190,7 +190,17 @@ warning. So are its roles, languages, stages, lenses, search field
 configurations and vote kinds, which are the network's, and any variable
 that is not one of a blog's own settings, and any row the network holds
 exactly as the file says (a built in text format, say), which the blog
-inherits already. Any other file whose id another blog or the network
+inherits already.
+
+A blog's own settings are its name (`site_name`), slogan (`site_slogan`),
+front page (`site_front_page`), theme choice and theme settings, and the
+`plugin.<plugin>.<key>` variables of every plugin the blog runs: so its
+pages carry its own name and slogan, its `/` serves its own front page, and
+its plugins read their own settings (a field access plugin's field rules,
+say). Enable the blog's plugins before the import, or their variables are
+skipped too, each with a warning naming the plugin. Every other setting
+(`site_mail`, registration, cron, AI and the rest) stays the network's and
+is skipped with a warning. Any other file whose id another blog or the network
 holds stops the import with nothing written; loading one directory into
 two blogs as two copies is not built yet.
 
@@ -522,11 +532,11 @@ is a separate session from `trovato.site`. `trovato.blog` is not the network
 host: network administration, the audit log and network wide gathers answer
 on `trovato.site` only, so keep the front page an ordinary item, as shipped.
 
-`site_front_page` is the network's setting, and every blog's `/` tries it
-first. The alias `/hosting` belongs to the network, so on a blog it misses
-and `/` answers the blog's own listing, after one lookup and a `404` render
-(logged once as "front page answered 404"). A blog that gives one of its own
-items the alias `/hosting` would show that item at its `/`.
+`site_front_page` as imported here is the network's own, served on
+`NETWORK_HOST` and the `BASE_DOMAIN` apex only. A blog's `/` serves the
+blog's own `site_front_page` (loaded with `trovato config import --blog`),
+and with none, the blog's own promoted items; it never tries the network's
+front page (it did before BG52a).
 
 To feature a hosted site, once its owner has opted in, edit the page
 (Content, then "Sites built with Trovato") and replace the line "None yet:

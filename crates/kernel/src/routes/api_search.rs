@@ -205,10 +205,10 @@ async fn expand_inner(state: AppState, session: Session, body: &ExpandRequest) -
 
     // Everything the prompt is built from, so a site rename or a provider change
     // cannot serve an expansion produced under the old one.
-    let site_name = SiteConfig::site_name(state.db())
+    let site_name = SiteConfig::site_name_here(state.db())
         .await
         .unwrap_or_else(|_| "Trovato".to_string());
-    let site_slogan = SiteConfig::site_slogan(state.db())
+    let site_slogan = SiteConfig::site_slogan_here(state.db())
         .await
         .unwrap_or_default();
 
@@ -954,10 +954,10 @@ async fn json_ai_response_with_key(
         return AppError::service_unavailable("AI", "AI provider not configured").into_response();
     };
 
-    let site_name = SiteConfig::site_name(state.db())
+    let site_name = SiteConfig::site_name_here(state.db())
         .await
         .unwrap_or_else(|_| "Trovato".to_string());
-    let site_slogan = SiteConfig::site_slogan(state.db())
+    let site_slogan = SiteConfig::site_slogan_here(state.db())
         .await
         .unwrap_or_default();
     let system_prompt = prompts::resolve(prompt_template, &site_name, &site_slogan);

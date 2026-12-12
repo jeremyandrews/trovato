@@ -19,7 +19,6 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::config::MailConfig;
-use crate::models::DEFAULT_TENANT_ID;
 use crate::services::mail_transport::MailTransport;
 
 /// Where a one time secret goes in a queued body. The worker replaces every
@@ -109,7 +108,9 @@ pub enum MailSecret {
 /// A message to queue.
 #[derive(Debug, Clone)]
 pub struct NewMail {
-    /// The blog it is sent for.
+    /// The blog it is sent for: the current scope's
+    /// ([`crate::tenant_scope::write_tenant`]) unless [`Self::tenant`] names
+    /// another.
     pub tenant_id: Uuid,
     /// Transactional or bulk.
     pub kind: MailKind,
@@ -146,7 +147,9 @@ impl NewMail {
         text: &str,
     ) -> Self {
         Self {
-            tenant_id: DEFAULT_TENANT_ID,
+            // The blog of the request or job queuing it (BG52a), so its
+            // sender is the blog's own name; the network outside a blog.
+            tenant_id: crate::tenant_scope::write_tenant(),
             kind,
             priority,
             category: category.to_string(),
