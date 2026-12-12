@@ -477,6 +477,7 @@ impl TestApp {
             .merge(trovato_kernel::routes::file::router(state.files().upload_body_limit()))
             .merge(trovato_kernel::routes::metrics::router())
             .merge(trovato_kernel::routes::api_token::router())
+            .merge(trovato_kernel::routes::mcp::router(&state))
             .merge(trovato_kernel::routes::assistant::router())
             .merge(trovato_kernel::routes::api_v1::router(&state))
             .merge(trovato_kernel::routes::tile_admin::router())
@@ -753,6 +754,26 @@ impl TestApp {
                 .replace(&machine_name, &label, description.as_deref(), settings)
                 .await;
         });
+    }
+
+    /// Serve this app's router over real HTTP on a free loopback port.
+    ///
+    /// For the tests whose subject is the wire itself (the MCP endpoint, driven
+    /// by a real client). The server stops when the returned [`Served`] is
+    /// dropped.
+    pub async fn serve(&self) -> Served {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let address = listener.local_addr().expect("the bound address");
+        let router = self.router.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Served {
+            base_url: format!("http://{address}"),
+            task,
+        }
     }
 
     /// Send a request to the test application.
@@ -1668,4 +1689,17 @@ pub async fn call_tool_as_member(
     let (user, _) = user_holding(app, "tool_member", &["access content"]).await;
     let raw = tool_token(app, user).await;
     call_tool(app, &raw, name, serde_json::Value::Object(input)).await
+}
+
+/// A [`TestApp`] served over real HTTP ([`TestApp::serve`]). Stops on drop.
+pub struct Served {
+    /// `http://127.0.0.1:<port>`, no trailing slash.
+    pub base_url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }

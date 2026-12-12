@@ -14,7 +14,7 @@ has no `/usr/bin/time`, `bc` or `xxd`, so wall time is `date` before and after
 and memory is the peak of `free -m`'s "used" column sampled every 5 s.
 
 The suite is larger than the problem statement's: 337 integration test
-binaries (336 in `trovato-kernel`, plus `search-index`, `mcp-server` and
+binaries (336 in `trovato-kernel`, plus `search-index` and
 `pagefind-harness`), about 8,200 tests.
 
 ## What shipped, what did not

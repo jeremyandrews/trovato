@@ -54,7 +54,7 @@ Nothing to do, and nothing that can go stale. These are listed so that nobody
 | `crates/kernel/src/main.rs` | `#[command(version)]`, so `trovato --version` |
 | `crates/kernel/src/cron/mod.rs` | outbound HTTP user-agent, `Trovato/<version>` |
 | `crates/kernel/src/routes/route_metadata.rs` | the OpenAPI document's `info.version` |
-| `crates/mcp-server/src/server.rs` | MCP server identification |
+| `crates/kernel/src/mcp/server.rs` | MCP server identification |
 
 The API tuple is the project version with the patch component dropped. It is
 derived rather than declared, so it cannot disagree with the version it is

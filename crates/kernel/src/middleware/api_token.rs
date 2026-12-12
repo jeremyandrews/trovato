@@ -60,6 +60,11 @@ pub async fn authenticate_api_token(
     if crate::routes::health::carries_operator_token(request.method(), request.uri().path()) {
         return next.run(request).await;
     }
+    // `/mcp` authenticates its own bearer token (B419f): a 401 there carries
+    // `WWW-Authenticate: Bearer`, and no cookie session may stand in for it.
+    if request.uri().path() == crate::routes::mcp::PATH {
+        return next.run(request).await;
+    }
     let auth_header = request
         .headers()
         .get(axum::http::header::AUTHORIZATION)

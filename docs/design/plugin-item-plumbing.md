@@ -82,7 +82,7 @@ background principal after this change:
   its handler is refused by `DECIDING_ACCESS`.
 
 Every other `check_access` caller (`routes/*`, `gather/gather_service.rs:992`,
-`mcp-server`) gets its user from a session or token and so never holds the
+`mcp`) gets its user from a session or token and so never holds the
 background principal; there is no gather host function a background tap could
 reach. Admin already short-circuits the same step, so the bypass sits beside it.
 

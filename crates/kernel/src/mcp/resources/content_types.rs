@@ -6,9 +6,9 @@
 use rmcp::ErrorData as McpError;
 use rmcp::model::*;
 
-use trovato_kernel::state::AppState;
+use crate::state::AppState;
 
-use crate::support::to_json;
+use crate::mcp::support::to_json;
 
 /// Read all content type definitions.
 pub async fn read_all(state: &AppState) -> Result<ReadResourceResult, McpError> {

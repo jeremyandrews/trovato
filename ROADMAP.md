@@ -55,9 +55,8 @@ Those two are related and land together.
 The wasmtime and cranelift batch is **done**: the runtime is on 51.0.1 and no
 advisory against it remains. What is left is smaller. The quick-xml pair is
 blocked on an upstream `plist` release and is tracked rather than worked. The
-rmcp DNS-rebinding advisory does not apply to the STDIO transport Trovato uses,
-but taking rmcp 1.4 is worthwhile independently, and it is a breaking API change
-to `trovato-mcp`.
+rmcp DNS-rebinding advisory is closed: rmcp is on 3.10, past the fix, and the
+kernel serves MCP over HTTP at `/mcp` with an `Origin` check of its own (B419f).
 
 ### The remaining admin screens
 

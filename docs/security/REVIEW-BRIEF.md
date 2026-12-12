@@ -877,7 +877,7 @@ and has not been touched since 2026-08-16:
 | RUSTSEC-2026-0141 | lettre TLS hostname verification, Boring backend | Not applicable: built with rustls | 2026-07-01, **lapsed** |
 | RUSTSEC-2026-0194 | quick-xml quadratic attribute check (DoS) | Reachable only through plist and syntect parsing bundled theme files at startup; plist pins `^0.38` | 2026-07-09, **lapsed**, comment still reads "PENDING JEREMY REVIEW" |
 | RUSTSEC-2026-0195 | quick-xml unbounded namespace allocation (DoS) | as above | 2026-07-09, **lapsed** |
-| RUSTSEC-2026-0189 | rmcp DNS rebinding, CVSS 8.8 | Not compiled: `trovato-mcp` enables only `transport-io` and serves over STDIO | 2026-11-01 |
+| RUSTSEC-2026-0189 | rmcp DNS rebinding, CVSS 8.8 | Fixed: rmcp 3.10 is past the affected range, and the kernel checks `Origin` on `/mcp` itself | 2026-11-01 |
 
 The project's own summary is worth quoting, because it is the claim under
 review: "every wasmtime and cranelift advisory is fixed rather than suppressed.

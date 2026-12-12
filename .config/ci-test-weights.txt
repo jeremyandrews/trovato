@@ -413,8 +413,5 @@ trovato-kernel::zz_operator_cli_test 160.3 0.6
 trovato-kernel::zz_stage_review_edges_test 9.5
 trovato-kernel::zz_stage_review_test 18.1
 trovato-kernel::zz_stage_revision_test 7.6
-trovato-mcp::mcp_registry_test 2.1
-trovato-mcp::mcp_test 2.8
-trovato-mcp::stage_tools_test 2.2
 trovato-search-index::incremental 20.9
 trovato-search-index::name_clash 0.1

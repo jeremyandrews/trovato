@@ -2320,7 +2320,6 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         rust_files(&root.join("src"), &mut files);
-        rust_files(&root.join("../mcp-server/src"), &mut files);
         // Production text only: unit test modules may build callers freely.
         let sources: Vec<String> = files
             .iter()
