@@ -1766,6 +1766,10 @@ async fn bulk_content_action(
         Err(redirect) => return redirect,
     };
     let user_ctx = admin_user_context(&state, &user).await;
+    // The page's own gate, as before; `item_bulk` asks again before it runs.
+    if action.is_some_and(|action| !action.permits(&user_ctx)) {
+        return render_forbidden("You do not have permission to view this page.");
+    }
     // The form token and the saved state of the list's bulk form. The
     // confirmation page rebuilds a bulk delete under this form's id, so a
     // confirmed delete passes here too.

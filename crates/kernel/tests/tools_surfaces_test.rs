@@ -127,7 +127,7 @@ fn a_user_without_the_permission_does_not_see_the_tool_and_is_refused_calling_it
             "POST",
             "/api/v1/tools/stage_publish",
             &raw,
-            Some(serde_json::json!({"stage_id": "00000000-0000-0000-0000-000000000000"})),
+            Some(serde_json::json!({"stage": "none", "fingerprint": "x"})),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");

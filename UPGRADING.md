@@ -88,6 +88,21 @@ trovato blog plugin enable default <plugin>
 `required` (the default) and `network_only` plugins run on the network host as
 before.
 
+## Item tools and forms on the invoker
+
+**Who this affects:** sites that call `item_create` through the tool API, MCP or
+the Assistant, and scripts that call the JSON item delete route.
+
+- `item_create` is listed for anyone with `access content`; the handler then
+  needs `create content` or `create {type} content`, as the forms always did.
+  A caller without either is refused when the call runs, so a write policy that
+  turns calls into proposals may record a proposal that is refused on approval.
+- The JSON delete of an item the caller may not delete answers 404 rather than
+  403, as the tool does.
+- JSON error text for item writes now comes from the tool's typed errors.
+
+Nothing to do before upgrading.
+
 ## Page builder access
 
 **Who this affects:** every site. Fresh installations enable the

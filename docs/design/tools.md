@@ -207,6 +207,20 @@ Built in B419a:
   (`readOnlyHint`, `destructiveHint`, `idempotentHint`), `outputSchema` and
   `structuredContent`.
 
+## 6a. Forms are a surface (B419h)
+
+An HTML form handler parses the form, calls `tools::invoke` through
+`routes::web_tool::run` as the signed in person in `execute` mode, and renders
+the result or the typed error. The audit row names the channel `form` (the
+tool contract has no `web` channel; `form` is the word the invoker already
+has). Pages that only render may call services directly. The items and
+revisions domain is the first moved: create, edit, delete, publish and
+unpublish, revert, revision delete, clone and the bulk actions of the content
+list. `docs/design/tools-coverage.md` lists every state changing route outside
+`/api/` against its tool or `pending`; `tools_coverage_test` fails when a
+handler changes state without the invoker and is neither allowlisted with a
+reason nor pending, when the table is stale, or when `pending` grows.
+
 Planned: every kernel JSON route becomes a thin adapter over the invoker
 (B419d), MCP moves into the kernel over HTTP (B419f, B419g), and HTML forms
 call the invoker (B419h).
@@ -217,9 +231,15 @@ call the invoker (B419h).
 | --- | --- | --- |
 | `item_list` | read | `access content` |
 | `item_get` | read | `access content` |
-| `item_create` | write | `create content` |
+| `item_create` | write | `access content`, then `create content` or `create {type} content` in the handler |
 | `item_update` | write | `access content` (object level check in the service) |
 | `item_delete` | destructive | `access content` (object level check in the service) |
+| `item_publish` | write | `access content` (`publish content` and the object level check in the handler) |
+| `item_unpublish` | write | `access content` (as `item_publish`) |
+| `item_revert` | write | `access content` (the object level check in the handler) |
+| `item_revision_delete` | destructive | `access content` (the object level check in the handler) |
+| `item_clone` | write | `access content` (`edit` or `create` checks in the handler) |
+| `item_bulk` | destructive | `access content` (each action's own permissions, asked before it runs and again per item) |
 | `search_query` | read | `search content` (and `access content`) |
 | `content_type_list` | read | `access content` |
 | `category_list` | read | `access content` |
