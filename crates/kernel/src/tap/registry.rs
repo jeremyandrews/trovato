@@ -62,8 +62,10 @@ impl TapRegistry {
     ///
     /// On a blog's own host (`host` mode, a request there or a job enqueued
     /// from it) a plugin the blog does not run has no handler, as if it were
-    /// absent (`plugin::blog_plugins`, hosted tenancy part 10); everywhere else
-    /// every loaded plugin's handler is here, borrowed as it always was.
+    /// absent (`plugin::blog_plugins`, hosted tenancy part 10), and on the
+    /// network host likewise one the network's own blog does not run (BG52b);
+    /// outside a `host` mode request every loaded plugin's handler is here,
+    /// borrowed as it always was.
     ///
     /// Returns an empty slice if no plugins implement the tap.
     pub fn get_handlers(&self, tap_name: &str) -> Cow<'_, [TapHandler]> {
