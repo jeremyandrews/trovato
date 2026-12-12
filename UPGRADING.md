@@ -25,9 +25,10 @@ each holding what the network's role of that name grants today that a blog
 role may hold; a blog that already had a role of either name keeps what it
 held and gains the network's grants. Nothing a visitor or an account may do on
 any blog changes at the upgrade. To close a blog to outsiders afterwards, take
-`access content` (and whatever else) from its two roles with the blog role
-command or the network's admin screen for the blog's roles (both call
-`services::blog_roles::remove_permissions`). A grant given later to the
+`access content` (and whatever else) from its two roles; the blog role
+command that removes a grant (`services::blog_roles::remove_permissions`
+underneath) follows in a later release, and no admin screen edits a blog
+role's grants yet. A grant given later to the
 network's `anonymous user` or `authenticated user` no longer reaches existing
 blogs: give it to each blog's role as well.
 
