@@ -27,7 +27,7 @@
 --     (split).
 -- The counts are printed as a notice when the migration runs.
 --
--- trovato:contract 0.107.0: the install wide keys `idx_users_name_unique` and `idx_users_mail_unique` are no longer named by this tree; a split would be refused by them, and the previous release only reads through them
+-- trovato:contract 0.106.0: the install wide keys `idx_users_name_unique` and `idx_users_mail_unique` are no longer named by this tree; a split would be refused by them, and the previous release only reads through them
 
 DROP INDEX IF EXISTS idx_users_name_unique;
 DROP INDEX IF EXISTS idx_users_mail_unique;
