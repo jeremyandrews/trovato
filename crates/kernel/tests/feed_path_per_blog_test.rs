@@ -505,7 +505,9 @@ fn two_blogs_import_one_feed_path_and_each_serves_its_own() {
             for dry_run in [true, false] {
                 let errors = refusals(import(app, Some(&name_one), dir.path(), dry_run).await);
                 if !errors.iter().any(|e| {
-                    e.contains(&first.query_id) && e.contains(&clashing) && e.contains("on this blog")
+                    e.contains(&first.query_id)
+                        && e.contains(&clashing)
+                        && e.contains("on this blog")
                 }) {
                     failures.push(format!(
                         "{path} into blog one (dry run {dry_run}) names {} {clashing} on this \
@@ -573,7 +575,10 @@ fn two_blogs_save_one_feed_path_through_the_form() {
         assert_eq!(status, StatusCode::SEE_OTHER, "saved again: {page}");
 
         let mut failures = Vec::new();
-        for (who, id, blog) in [("one", &first.query_id, one), ("two", &second.query_id, two)] {
+        for (who, id, blog) in [
+            ("one", &first.query_id, one),
+            ("two", &second.query_id, two),
+        ] {
             if app.state.gather().owner_of(id) != Some(blog) {
                 failures.push(format!("blog {who}'s gather is not its own"));
             }
@@ -643,9 +648,12 @@ fn a_shared_gather_and_a_blogs_own_gather_never_share_a_feed_path() {
 
         let own = listing(&format!("bg55_own_{s}"), "Own", &own_rss);
         delete_gather_later(app, &own.query_id);
-        tenant_scope::scope(scope_of(one), app.state.gather().register_query(own.clone()))
-            .await
-            .expect("blog one's own gather");
+        tenant_scope::scope(
+            scope_of(one),
+            app.state.gather().register_query(own.clone()),
+        )
+        .await
+        .expect("blog one's own gather");
         let shared = listing(&format!("bg55_shared_{s}"), "Shared", &shared_rss);
         delete_gather_later(app, &shared.query_id);
         app.state

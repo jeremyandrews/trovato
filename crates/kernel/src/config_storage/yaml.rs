@@ -869,7 +869,7 @@ pub async fn import_config_with_env(
 
     // Phase 2: resolve every reference the set makes, before writing anything.
     validate_references(storage, pool, &mut parsed, &mut failures).await;
-    validate_gather_feeds(storage, &parsed, &mut failures).await;
+    validate_gather_feeds(storage, pool, &parsed, &mut failures).await;
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
@@ -1351,11 +1351,18 @@ async fn blog_rows(
 
 /// Refuse a gather in the set whose feed path, or derived Atom path, another
 /// gather's feed already declares or derives: the check the admin form runs
-/// ([`crate::gather::GatherService::validate_feed_paths`]), against the
+/// ([`crate::gather::GatherService::validate_feed_paths_beside`]), against the
 /// gathers as they will stand once the set is written (the stored ones, each
 /// replaced by the set's copy of the same id, and the set's new ones).
+///
+/// Compared by audience (BG55): a stored gather keeps its owner, a new one
+/// takes the import's ([`super::DirectConfigStorage::new_gather_owner`]: the
+/// `--blog` blog, or shared). Under `--blog` a blog's own gather meets the
+/// shared gathers and that blog's own alone, as on its host; a network import
+/// compares every gather with every other, as before.
 async fn validate_gather_feeds(
     storage: &dyn ConfigStorage,
+    pool: &PgPool,
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
@@ -1369,30 +1376,71 @@ async fn validate_gather_feeds(
     if incoming.iter().all(|(_, q)| q.display.feed.is_none()) {
         return;
     }
+    let read_failed = |failures: &mut Vec<ConfigImportFailure>, e: &dyn std::fmt::Display| {
+        failures.push(ConfigImportFailure {
+            filename: "(gather queries)".to_string(),
+            error: format!("failed to read the stored gathers: {e:#}"),
+        });
+    };
     let stored = match storage.list(entity_types::GATHER_QUERY, None).await {
         Ok(stored) => stored,
-        Err(e) => {
-            failures.push(ConfigImportFailure {
-                filename: "(gather queries)".to_string(),
-                error: format!("failed to read the stored gathers: {e:#}"),
-            });
-            return;
-        }
+        Err(e) => return read_failed(failures, &e),
+    };
+    let owners: HashMap<String, Option<Uuid>> = match sqlx::query_as::<_, (String, Option<Uuid>)>(
+        "SELECT query_id, tenant_id FROM gather_query",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(e) => return read_failed(failures, &e),
+    };
+    let owner_of = |query_id: &str| match owners.get(query_id) {
+        Some(stored) => *stored,
+        None => super::DirectConfigStorage::new_gather_owner(),
     };
     let replaced: HashSet<&str> = incoming.iter().map(|(_, q)| q.query_id.as_str()).collect();
-    let mut after: Vec<GatherQuery> = stored
+    let after: Vec<(GatherQuery, Option<Uuid>)> = stored
         .into_iter()
         .filter_map(ConfigEntity::into_gather_query)
         .filter(|q| !replaced.contains(q.query_id.as_str()))
+        .chain(incoming.iter().map(|(_, q)| (*q).clone()))
+        .map(|q| {
+            let owner = owner_of(&q.query_id);
+            (q, owner)
+        })
         .collect();
-    after.extend(incoming.iter().map(|(_, q)| (*q).clone()));
+    let audiences = crate::gather::GatherAudiences::split(after);
+    // Only a `--blog` import keeps blogs apart: a network import compares
+    // every gather with every other, as on a single site.
+    let host_mode = crate::tenant_scope::blog_host_tenant().is_some();
 
-    for (filename, query) in &incoming {
-        for error in crate::gather::GatherService::validate_feed_paths(
+    let check = |query: &GatherQuery, names: &HashMap<Uuid, String>| {
+        crate::gather::GatherService::validate_feed_paths_beside(
             &query.query_id,
             &query.display,
-            &after,
-        ) {
+            owner_of(&query.query_id),
+            &audiences,
+            host_mode,
+            &|blog| {
+                names
+                    .get(&blog)
+                    .cloned()
+                    .unwrap_or_else(|| blog.to_string())
+            },
+        )
+    };
+    let mut names: Option<HashMap<Uuid, String>> = None;
+    for (filename, query) in &incoming {
+        let mut errors = check(query, &HashMap::new());
+        // Only a refusal reads the blogs' names, to name them.
+        if !errors.is_empty() && !audiences.owned.is_empty() {
+            if names.is_none() {
+                names = Some(crate::gather::GatherService::blog_names(pool, &audiences).await);
+            }
+            errors = check(query, names.as_ref().unwrap_or(&HashMap::new()));
+        }
+        for error in errors {
             failures.push(ConfigImportFailure {
                 filename: (*filename).to_string(),
                 error,

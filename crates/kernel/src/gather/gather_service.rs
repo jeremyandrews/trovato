@@ -441,6 +441,32 @@ impl GatherService {
         self.owners.read().get(query_id).copied()
     }
 
+    /// The blog a gather first saved now belongs to (`None` for shared): the
+    /// blog whose host the save is made on, shared anywhere else. What
+    /// [`Self::register_query`] stores for a new gather.
+    pub fn new_query_owner() -> Option<Uuid> {
+        crate::tenant_scope::job_tenant()
+    }
+
+    /// The blog `query_id` belongs to once saved here: its stored owner when
+    /// it exists (a save never moves a gather), otherwise
+    /// [`Self::new_query_owner`]. The owner the checks run before a save
+    /// compare by ([`Self::validate_feed_paths_beside`]).
+    pub fn owner_on_save(&self, query_id: &str) -> Option<Uuid> {
+        if self.queries.contains_key(query_id) {
+            self.owner_of(query_id)
+        } else {
+            Self::new_query_owner()
+        }
+    }
+
+    /// Every registered query split by owner, whatever the current request's
+    /// host: the audiences the live routes are built from, and what a save is
+    /// checked against.
+    pub fn audiences(&self) -> super::GatherAudiences {
+        super::GatherAudiences::split(self.all_queries_with_owners())
+    }
+
     /// Every registered query with the blog that owns it (`None` when shared),
     /// whatever the current request's host: what the routes are built from.
     pub fn all_queries_with_owners(&self) -> Vec<(GatherQuery, Option<Uuid>)> {
@@ -718,7 +744,7 @@ impl GatherService {
         .bind(&query.plugin)
         .bind(now)
         .bind(now)
-        .bind(crate::tenant_scope::job_tenant())
+        .bind(Self::new_query_owner())
         .bind(crate::tenant_scope::current().is_none())
         .fetch_optional(&self.pool)
         .await
@@ -4081,6 +4107,64 @@ impl GatherService {
         others: &[GatherQuery],
     ) -> Vec<String> {
         crate::routes::feed::feed_path_conflicts(query_id, display, others)
+    }
+
+    /// [`Self::validate_feed_paths`] by audience (BG55): the gather, owned by
+    /// `owner` (`None` for shared), is compared only with the gathers of
+    /// `audiences` it is served beside ([`super::GatherAudiences::beside`]),
+    /// the same split the live routes are built from. So in `host` mode two
+    /// blogs may each declare one feed path, and a shared gather's path is
+    /// held on every blog.
+    ///
+    /// A message naming a blog's own gather says where it is: `on this blog`
+    /// when it is `owner`'s, `on blog '<name>'` (`blog_name` of its id)
+    /// when it is another blog's; one naming a shared gather reads as
+    /// [`Self::validate_feed_paths`] does.
+    pub fn validate_feed_paths_beside(
+        query_id: &str,
+        display: &QueryDisplay,
+        owner: Option<Uuid>,
+        audiences: &super::GatherAudiences,
+        host_mode: bool,
+        blog_name: &dyn Fn(Uuid) -> String,
+    ) -> Vec<String> {
+        let located: Vec<(&GatherQuery, String)> = audiences
+            .beside(owner, host_mode)
+            .into_iter()
+            .map(|(query, theirs)| {
+                let place = match theirs {
+                    None => String::new(),
+                    Some(blog) if Some(blog) == owner => " on this blog".to_string(),
+                    Some(blog) => format!(" on blog '{}'", blog_name(blog)),
+                };
+                (query, place)
+            })
+            .collect();
+        crate::routes::feed::feed_path_conflicts_located(query_id, display, &located)
+    }
+
+    /// The blogs among `audiences`' owners a refusal may name, by id: their
+    /// machine names (what `--blog` takes). Read only when a check has
+    /// something to refuse; a blog missing here is named by its id.
+    pub async fn blog_names(
+        pool: &sqlx::PgPool,
+        audiences: &super::GatherAudiences,
+    ) -> HashMap<Uuid, String> {
+        let ids: Vec<Uuid> = audiences.owned.keys().copied().collect();
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, machine_name FROM tenant WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await
+        .map(|rows| rows.into_iter().collect())
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the blogs' names for a refusal");
+            HashMap::new()
+        })
     }
 
     /// Validate a query definition for safety and correctness.
