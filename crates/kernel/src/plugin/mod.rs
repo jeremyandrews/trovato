@@ -11,6 +11,7 @@
 
 pub mod admin_nav_registry;
 pub mod blog_plugins;
+pub mod blog_tables;
 pub mod cli;
 pub mod db_policy;
 mod dependency;

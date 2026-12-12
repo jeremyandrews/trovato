@@ -79,6 +79,14 @@ async fn run_plugin_migrations_on(
 
     if pending.is_empty() {
         debug!(plugin = plugin_name, "no pending migrations");
+        // The tables it declares per blog, on every start: a release that
+        // adds a declaration to a plugin with no new migration still gets
+        // its tables made per blog.
+        if !super::blog_tables::declared(info).is_empty() {
+            let mut tx = conn.begin().await?;
+            super::blog_tables::make_per_blog(&mut tx, plugin_name, info, plugin_dir).await?;
+            tx.commit().await?;
+        }
         return Ok(Vec::new());
     }
 
@@ -141,7 +149,12 @@ async fn run_plugin_migrations_on(
         newly_applied.push(migration_file.to_string());
     }
 
+    // After the plugin's own migrations, in their transaction: the tables it
+    // declares per blog get `tenant_id` and per blog unique keys (BG54a).
+    super::blog_tables::make_per_blog(&mut tx, plugin_name, info, plugin_dir).await?;
+
     tx.commit().await?;
+    crate::host::table_shape::forget_all();
 
     info!(
         plugin = plugin_name,
