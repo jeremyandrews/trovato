@@ -29,6 +29,7 @@ new row is a regression. Rank is how much a visitor notices.
 | 15 | Comment spam check | `trovato_spam` on | `trovato_spam` is disabled on the install, so not on the blog | The operator enabling it on the network |
 | 16 | Rerunning `setup.sh` | n/a (the standalone import rewrites all 94 entities on every run) | Not a no op: 36 aliases and the file of `config/`, and the 37 docs aliases, are written again each run (the site's alias files carry no `changed`), and rows 2 and 3 fail again. Blog, domains and plugins report unchanged | The site's files (export them with `changed`) and row 1 |
 | 17 | `trovato_site` kept off the network host | n/a | Not observable while row 1 holds. At this install's kernel an `operator_assigned` plugin still runs on `NETWORK_HOST` (`active_here` is true off a blog's host), so once the plugin loads its routes would answer on `trovato.site` | Kernel `ac456f66c` (#597, on `main`): upgrade the install before moving the pin |
+| 18 | Listing the blogs a plugin is assigned to | n/a | No CLI command lists them, so `setup.sh` switches `trovato_site` off on `default` (the network host) and on `trovato-rs`, but cannot see an assignment to another blog made earlier by hand | A `trovato blog plugin list` (kernel) |
 
 Works as on the standalone site: `/why`, `/get-started`, `/rust`, `/community`,
 `/accessibility`, `/news` and its four items, `/blog/archive`, the header and

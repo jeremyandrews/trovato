@@ -216,11 +216,18 @@ shape the image gives its own plugins. The install appends `<out_dir>` to
 `PLUGINS_DIR` (`deploy/hosted/hosted.env.example`).
 
 - To add a plugin, add a `[[plugin]]` table and run the script.
-- To move a pin, change `rev` to the new full SHA, run the script, restart.
-- The script refuses, naming the plugin, a SHA that is not 40 hex characters
-  and an `api_version` the kernel would not load: another major, or a newer
-  minor. A plugin that passes can still fail to load (a tap it lists that the
-  kernel no longer has): `trovato plugin list` prints why.
+- To move a pin, change `rev` to the new full SHA, run the script, run the
+  site's `setup.sh` with a checkout at that SHA, then restart. A plugin the
+  install has never loaded is installed and made `operator_assigned` by
+  `setup.sh`, before the restart that loads it.
+- The script refuses, naming the plugin, a SHA that is not 40 hex characters,
+  an `api_version` the kernel would not load (another major, or a newer
+  minor), and a manifest without `default_enabled = false`: serve installs a
+  newly found plugin enabled by default before any policy is set, which would
+  put it on every blog. A plugin that passes can still fail to load (a tap it
+  lists that the kernel no longer has): `trovato plugin list` prints why.
+- A plugin's directory is replaced only once its new build is complete, so a
+  failed build leaves the previous one in place.
 
 **The order of commands.** `deploy/hosted/sites/trovato-rs/setup.sh
 <site checkout> <owner>` runs them, and a rerun changes no blog, domain or
@@ -231,6 +238,8 @@ trovato blog create trovato-rs --owner operator --domain trovato.rs
 trovato blog domain add trovato-rs www.trovato.rs
 trovato plugin install trovato_site                 # only while not installed
 trovato plugin policy trovato_site operator_assigned
+trovato plugin enable trovato_site                  # only while disabled
+trovato blog plugin disable default trovato_site
 trovato blog plugin enable trovato-rs trovato_site
 trovato blog plugin enable trovato-rs trovato_comments   # each blog_choice plugin
 trovato config import <stage>/network               # the site's languages
@@ -240,8 +249,13 @@ trovato config import <stage>/site/docs --blog trovato-rs
 
 then one restart, so the server loads the new plugin, and one cron tick. The
 plugin is made `operator_assigned` before that restart, so it never runs on
-another blog as `required`; keeping it off the network host as well needs a
-kernel with BG52b (#597). A plugin the site needs that is disabled on the
+another blog as `required` (if storing the policy fails, it is disabled
+again), and it is switched off on `default`, the network host. A blog the
+plugin was assigned to earlier keeps it: no command lists those yet. The
+script refuses a checkout that is not at the pinned SHA, or whose config has
+changed, and a blog of the same name that the owner given does not own.
+Keeping the plugin off the network host at all needs a kernel with BG52b
+(#597). A plugin the site needs that is disabled on the
 whole install is reported, not enabled: that is the operator's choice for
 every blog. Config files that rewrite a definition the network owns (an item
 type or gather of the same machine name) are left out, since a blog import

@@ -54,9 +54,14 @@ Before you create, upgrade, restart or load anything into the install:
 
 ```sh
 PROMPT=BG33   # this run's prompt ID
-mkdir /Users/jandrews/trovato-hosted/.lock && echo "$PROMPT $$" > /Users/jandrews/trovato-hosted/.lock/owner
-# ... the step ...
-rm -rf /Users/jandrews/trovato-hosted/.lock
+LOCK=/Users/jandrews/trovato-hosted/.lock
+if mkdir "$LOCK"; then
+    echo "$PROMPT $$" > "$LOCK/owner"
+    # ... the step ...
+    rm -rf "$LOCK"
+else
+    echo "locked by $(cat "$LOCK/owner"): wait, do not remove it"
+fi
 ```
 
 If the lock exists, wait and check every 60 seconds; if the PID in `owner` is

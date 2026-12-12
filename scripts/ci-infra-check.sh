@@ -15,8 +15,8 @@
 #   6. shellcheck over deploy/aws/scripts, and every tofu call there names
 #      the state variables;
 #   7. no static AWS key in a workflow, every base image pinned by digest;
-#   8. deploy/hosted: shellcheck, and the external plugin catalogue build
-#      against a fixture plugin.
+#   8. deploy/hosted: shellcheck, the external plugin catalogue build against
+#      fixture plugins, and each site's setup against a stand in CLI.
 #
 #   ./scripts/ci-infra-check.sh
 set -euo pipefail
@@ -132,9 +132,10 @@ step "no static AWS key, pinned base images"
 "$ROOT/scripts/ci-check-no-static-aws-keys.sh"
 "$ROOT/scripts/ci-check-pinned-images.sh"
 
-step "deploy/hosted: shellcheck and the catalogue build"
+step "deploy/hosted: shellcheck, the catalogue build and the site setups"
 shellcheck "$ROOT"/deploy/hosted/*.sh "$ROOT"/deploy/hosted/sites/*/*.sh
 bash "$ROOT/deploy/hosted/test-build-catalogue.sh"
+for t in "$ROOT"/deploy/hosted/sites/*/test-*.sh; do bash "$t"; done
 
 echo
 echo "infrastructure checks passed"
