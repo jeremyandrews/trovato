@@ -383,6 +383,7 @@ fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
         );
         let card = dashboard
             .split("<section class=\"admin-card dashboard-card\"")
+            .skip(1)
             .find(|section| section.contains("href=\"/admin/network/overview\""))
             .and_then(|section| section.split("</section>").next())
             .expect("the Network card");
