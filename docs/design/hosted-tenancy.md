@@ -255,10 +255,12 @@ violation (several share one). 32 violations in all, each with its part.
 | `webhook` | blog | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
 | `webhook_delivery` | blog | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
 
-Network rows that are code shipped (`item_type`, `text_format`, the gathers
-the kernel and plugins seed, the `stages` category's `live` stage, roles a
-plugin migration seeds) are the catalogue; network rows an operator wrote
-are templates. Both are read by no blog after part S4.
+Network rows that are code shipped (`item_type` and `text_format` rows the
+kernel and plugins seed, the gathers they seed, the `stages` category's
+`live` stage) are the catalogue, read by a blog only by identity and hash;
+network rows an operator wrote are templates, and the network's categories
+and plugin seeded roles are copied into each blog. After part S4 no blog
+reads a network row an operator can change.
 
 ### File areas
 
