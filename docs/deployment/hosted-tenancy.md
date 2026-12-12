@@ -135,7 +135,8 @@ What each cache, Redis key family, plugin storage call and job is:
 | Gather definitions cache | network wide, holding each blog's own gathers beside the shared ones; a blog's own is served only on it (part 5) |
 | Gather routes, feeds, plugin API and owned vocabulary routes (`routes::live`) | one router for the shared gathers, and one per blog that owns gathers; rebuilt on a gather change (part 5) |
 | Redirect cache, navigation menu cache | per blog (part 3) |
-| User cache, content type registry, locale strings | network wide (accounts, types and translations are the network's) |
+| User cache, locale strings | network wide (accounts and translations are the network's) |
+| Content type registry, text formats | the network's types and formats, plus each blog's own on its host |
 | Theme stylesheet cache | per blog (themes part 3) |
 | Redis plugin cache (`plugin:...`) | per blog on a blog, today's key on the network |
 | Redis cache generations (`cache:gen`) | network wide: a write clears a kind for every blog |
@@ -149,7 +150,7 @@ What each cache, Redis key family, plugin storage call and job is:
 | Static search index (Pagefind bundle) | off in `host` mode: not built, not served (part 6) |
 | Plugin `variables` | per blog, falling back to the network's value |
 | Plugin `cache-api` | per blog |
-| Plugin `db` tables | refused on a blog's host over content tables (part 2), over `plugin_queue` and `config_revision`, over the search tables (part 6) and over the group tables (part 7) |
+| Plugin `db` tables | structured calls filtered and stamped by the blog on a blog's host over the kernel's per blog tables and every table a plugin declares in `blog_tables` (BG54a); raw SQL naming them refused there, except the four trigger stamped plugin tables |
 | Plugin `queue` jobs and kernel embed jobs (`plugin_queue`) | per blog: the enqueuing blog, `NULL` for network wide |
 | Dead-letter queue endpoints (`/api/v1/queue/dlq`) | per blog on a blog's host; every job on `NETWORK_HOST` |
 | Plugin `timer` timers (`scheduled_timer`) | network wide: unique per plugin and name, not yet per blog |
@@ -160,12 +161,24 @@ What each cache, Redis key family, plugin storage call and job is:
 | Group memberships and grouped items (`group_relationship`), counts (`group_stats`), individual roles | per blog, the group's blog (part 7) |
 | Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
-Still shared between blogs until later parts land: plugin timers, the cron
-cycle itself; and
-the admin screen
-for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
-owners at one install in `host` mode until those parts land, even though
-resolution itself refuses an unrecognised host cleanly.
+Still shared between blogs today: accounts and sessions (one account signs
+in on every blog), the network's role assignments and administrators (they
+apply on every blog), the network's item types, text formats, shared
+gathers, categories (`tags`, `topics`) and workflow stages (every blog reads
+them), the network's group types, search settings, languages and
+translations, plugin timers, `tap_cron` and the cron cycle itself. The
+design ([self contained part plan](../design/hosted-tenancy.md#self-contained-part-plan))
+makes every blog self contained so it can move to another install; until
+those parts land, a blog cannot be moved, and do not point real traffic from
+several owners at one install in `host` mode, even though resolution itself
+refuses an unrecognised host cleanly.
+
+A network administrator (`administer site`) manages blogs on `NETWORK_HOST`
+at `/admin/network/blogs` (create, domains, members, disable and enable,
+assigned plugins) and `/admin/network/plugins` (each plugin's policy and the
+blogs it runs on), or with the `trovato blog` and `trovato plugin` commands
+below; both go through the same services. The screens have no navigation
+entry yet: open them by address.
 
 A single-site install needs none of this: leave `TENANT_RESOLUTION_METHOD`
 unset and everything below is inert.
@@ -385,8 +398,8 @@ name (`www`, `localhost`, anything under `.local`). Both serve at once, with
 no restart: the command bumps the same cache generation a running server
 polls every 250&nbsp;ms.
 
-There is no admin screen for this yet (a follow-up part); `trovato blog
-create` is the only way today.
+A network administrator can also create a blog on `NETWORK_HOST` at
+`/admin/network/blogs`, which calls the same service.
 
 ## Roles and membership
 
@@ -491,7 +504,8 @@ trovato plugin policy trovato_comments required
   ran before until the operator changes a policy.
 - `blog_choice`: off on a blog until the blog enables it. The blog's `owner`
   role holds `administer blog plugins`, which switches it on that blog only
-  (the blog's plugin screen arrives with the admin screens).
+  (no screen offers it to the owner yet; until then the operator runs
+  `trovato blog plugin enable`).
 - `network_only`: runs on the network host, the CLI and network wide jobs,
   never on a blog's own host, and no blog is offered it.
 - `operator_assigned`: runs only on the blogs the operator enables it for,
