@@ -1023,6 +1023,21 @@ async fn catalogue(app: &TestApp, policy: BlogPolicy) {
         .expect("set the fixture's policy");
 }
 
+/// Enable [`ROUTES_PLUGIN`] on the blog `machine` (`default`: the network
+/// host) as the operator does, through `trovato blog plugin enable`'s and
+/// the network admin screen's call.
+async fn enable_on(app: &TestApp, machine: &str) -> anyhow::Result<bool> {
+    let menus: Vec<_> = app.state.menu_registry().all().cloned().collect();
+    blog_plugins::enable_for_blog(
+        &app.db,
+        machine,
+        ROUTES_PLUGIN,
+        &menus,
+        &app.state.plugin_route_skips(),
+    )
+    .await
+}
+
 /// The status of the plugin's route, anonymously, on `host`.
 async fn route_on(app: &TestApp, host: &str) -> StatusCode {
     get_on(app, host, PLUGIN_ROUTE, "").await.0
@@ -1047,7 +1062,7 @@ fn an_assigned_plugin_runs_on_its_blog_and_on_the_network_host_only_when_enabled
                 .expect("the network's own blog");
 
         catalogue(app, BlogPolicy::OperatorAssigned).await;
-        blog_plugins::set_for_blog(&app.db, &machine_one, ROUTES_PLUGIN, true)
+        enable_on(app, &machine_one)
             .await
             .expect("assign the plugin to blog one");
         assert_eq!(
@@ -1085,7 +1100,7 @@ fn an_assigned_plugin_runs_on_its_blog_and_on_the_network_host_only_when_enabled
             "active on the network host"
         );
 
-        blog_plugins::set_for_blog(&app.db, &default_machine, ROUTES_PLUGIN, true)
+        enable_on(app, &default_machine)
             .await
             .expect("enable the plugin for the network's own blog");
         assert_eq!(
@@ -1148,7 +1163,7 @@ fn a_blog_choice_plugin_runs_on_the_network_host_only_when_enabled_there() {
             StatusCode::NOT_FOUND,
             "a blog choice plugin on the network host, not enabled there"
         );
-        blog_plugins::set_for_blog(&app.db, &default_machine, ROUTES_PLUGIN, true)
+        enable_on(app, &default_machine)
             .await
             .expect("enable the plugin for the network's own blog");
         assert_eq!(

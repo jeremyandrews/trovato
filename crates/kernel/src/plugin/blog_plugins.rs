@@ -652,7 +652,11 @@ pub async fn enable_for_blog(
     menus: &[crate::menu::MenuDefinition],
     skips: &crate::routes::live::PluginRouteSkips,
 ) -> Result<bool> {
-    let blog = crate::services::blog_roles::find_blog(pool, machine_name).await?;
+    // `default`, the network's own blog, names the network host, as in
+    // [`set_for_blog`].
+    let blog = crate::models::tenant::Tenant::find_by_machine_name(pool, machine_name)
+        .await?
+        .with_context(|| format!("no such blog: {machine_name}"))?;
     let shared = crate::routes::plugin_api::shapes_shared_with(menus, plugin, &skips.on(blog.id));
     if shared.is_empty() {
         return set_for_blog(pool, machine_name, plugin, true).await;
@@ -671,10 +675,14 @@ pub async fn enable_for_blog(
         .await?
         .into_iter()
         .collect();
-    if let Some((other, route)) = shared
-        .into_iter()
-        .find(|(other, _)| enabled.contains(other) && stored.active_on(blog.id, other))
-    {
+    if let Some((other, route)) = shared.into_iter().find(|(other, _)| {
+        enabled.contains(other)
+            && if blog.id == crate::models::tenant::DEFAULT_TENANT_ID {
+                stored.active_on_network_host(other)
+            } else {
+                stored.active_on(blog.id, other)
+            }
+    }) {
         return Err(RouteShapeTaken {
             plugin: plugin.to_string(),
             blog: machine_name.to_string(),
