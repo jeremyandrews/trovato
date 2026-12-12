@@ -1388,7 +1388,7 @@ fn counts_sql() -> String {
     let count = |table: &str, column: &str, filter: Option<SimpleExpr>| -> SimpleExpr {
         let mut select = Query::select();
         select
-            .expr(Func::count(Expr::col(Alias::new("*"))))
+            .expr(Func::count(Expr::cust("*")))
             .from(Alias::new(table))
             .and_where(Expr::col(Alias::new(column)).ne(network));
         if let Some(filter) = filter {
