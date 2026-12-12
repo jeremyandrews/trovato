@@ -471,9 +471,18 @@ fn a_second_plugin_of_one_shape_on_a_blog_is_refused() {
         };
         assert_eq!(status, StatusCode::SEE_OTHER, "back to the blog page");
         let (_, page) = get_on(app, NETWORK_HOST, &cookies, &blog_page).await;
+        // The notices' text, with the `/` the templates escape put back.
+        let notices: Vec<String> = page
+            .split("class=\"notice")
+            .skip(1)
+            .filter_map(|part| part.split("</div>").next())
+            .map(|notice| notice.replace("&#x2F;", "/"))
+            .collect();
         assert!(
-            page.contains("already serves") && page.contains("/probe/"),
-            "the screen shows the refusal"
+            notices
+                .iter()
+                .any(|n| n.contains("already serves") && n.contains("/probe/")),
+            "the screen shows the refusal: {notices:?}"
         );
         assert!(
             !enabled_row(app, PLUGIN_B, tenant).await,
@@ -552,12 +561,17 @@ fn blog_domains_switch_and_go_from_the_cli() {
             ran.all()
         );
         assert_eq!(primary().await, vec![custom.clone()]);
-        // The blog's absolute links name it, once the directory reloaded.
-        let wanted = format!("//{custom}/sitemap.xml");
+        // The blog's absolute links name it, once the directory reloaded
+        // (with `SITE_URL`'s port, when it has one).
+        let wanted = format!("://{custom}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let (status, robots) = get_on(app, &address, "", "/robots.txt").await;
-            if status == StatusCode::OK && robots.contains(&wanted) {
+            if status == StatusCode::OK
+                && robots
+                    .lines()
+                    .any(|line| line.starts_with("Sitemap:") && line.contains(&wanted))
+            {
                 break;
             }
             assert!(
