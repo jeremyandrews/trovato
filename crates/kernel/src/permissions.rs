@@ -82,8 +82,10 @@ impl PermissionService {
     /// Check if a user has a specific permission.
     ///
     /// - Admin users always return true.
-    /// - Anonymous users check only the anonymous role.
-    /// - Authenticated users check their assigned roles + authenticated role.
+    /// - Anonymous users check only the anonymous role (on a blog's own host,
+    ///   the blog's own, with the network's network only grants).
+    /// - Authenticated users check their assigned roles + authenticated role
+    ///   (on a blog's own host, the blog's own, likewise).
     pub async fn user_has_permission(&self, user: &User, permission: &str) -> Result<bool> {
         // A user acting through an API token without `full` has what the
         // grant's scope allows of their own rights, never more (an
@@ -126,7 +128,9 @@ impl PermissionService {
         Ok(self.user_access(user).await?.permissions)
     }
 
-    /// The anonymous role's permissions, through the same cache as everyone's.
+    /// The anonymous role's permissions, through the same cache as everyone's:
+    /// on a blog's own host what the anonymous visitor holds there (the
+    /// blog's own `anonymous user` role, BG52b).
     pub async fn anonymous_permissions(&self) -> Result<HashSet<String>> {
         Ok(self
             .access_for(crate::models::user::ANONYMOUS_USER_ID, true)
@@ -223,17 +227,23 @@ impl PermissionService {
         Ok(permissions)
     }
 
-    /// What the user is assigned on the request's blog, or `None` outside a
-    /// blog (a single site, the network host's default tenant, which holds no
-    /// assignments) and for an anonymous visitor: then nothing is read, so a
-    /// single site's load is exactly the statements it always ran.
+    /// The blog of the request, `None` outside a blog: a single site and the
+    /// network host's default tenant, which holds no blog roles.
+    fn blog() -> Option<Uuid> {
+        crate::tenant_scope::tenant().filter(|blog| *blog != DEFAULT_TENANT_ID)
+    }
+
+    /// What a signed in user holds on the request's blog from the blog's own
+    /// roles (its `authenticated user` role and their assignments there), or
+    /// `None` outside a blog and for an anonymous visitor: then nothing is
+    /// read, so a single site's load is exactly the statements it always ran.
     async fn blog_assignments(
         &self,
         user_id: Uuid,
         anonymous: bool,
     ) -> Result<Option<crate::models::role::BlogAssignments>> {
-        match crate::tenant_scope::tenant() {
-            Some(blog) if !anonymous && blog != DEFAULT_TENANT_ID => Ok(Some(
+        match Self::blog() {
+            Some(blog) if !anonymous => Ok(Some(
                 Role::blog_assignments(&self.inner.pool, user_id, blog).await?,
             )),
             _ => Ok(None),
@@ -248,20 +258,37 @@ impl PermissionService {
         // Note: Uses Role model directly (not RoleService) because
         // PermissionService is initialized before RoleService in AppState.
         // These are read-only lookups with no cache invalidation needed.
+        //
+        // On a blog's own host the two implicit roles are the blog's own
+        // (BG52b): the network's grant only what no blog role may hold there,
+        // and the blog's roles the rest, read in the statement the network's
+        // role is read in off a blog (the anonymous visitor) or in
+        // `blog_assignments` (a signed in account), so a load costs the
+        // statements it always did.
+        let blog = Self::blog();
         if anonymous {
-            // Anonymous users only get anonymous role permissions
-            let anon_perms =
-                Role::get_permissions(&self.inner.pool, well_known::ANONYMOUS_ROLE_ID).await?;
+            let anon_perms = match blog {
+                Some(blog) => Role::blog_anonymous_permissions(&self.inner.pool, blog).await?,
+                None => {
+                    Role::get_permissions(&self.inner.pool, well_known::ANONYMOUS_ROLE_ID).await?
+                }
+            };
             permissions.extend(anon_perms);
         } else {
-            // Get user's direct role permissions
+            // The user's own network roles, on every blog alike.
             let user_perms = Role::get_user_permissions(&self.inner.pool, user_id).await?;
             permissions.extend(user_perms);
 
-            // All authenticated users also get the authenticated role permissions
+            // Every signed in user also holds the network's authenticated
+            // role: everything it grants off a blog, its network only
+            // permissions on one.
             let auth_perms =
                 Role::get_permissions(&self.inner.pool, well_known::AUTHENTICATED_ROLE_ID).await?;
-            permissions.extend(auth_perms);
+            permissions.extend(auth_perms.into_iter().filter(|permission| {
+                blog.is_none_or(|blog| {
+                    crate::models::role::implicit_grant_holds_on_blog(true, blog, permission)
+                })
+            }));
         }
 
         Ok(permissions)

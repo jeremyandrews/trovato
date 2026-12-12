@@ -131,8 +131,10 @@ async fn who_can(
     if let Some((place, path)) = place {
         let mut rows = Vec::new();
         if !place.permissions.is_empty() {
-            let held: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
-                "SELECT r.id, r.name, rp.permission FROM roles r \
+            let held: Vec<(uuid::Uuid, String, String, Option<String>)> = sqlx::query_as(
+                "SELECT r.id, r.name, rp.permission, \
+                        CASE WHEN r.tenant_id IS NOT NULL THEN r.local_name END \
+                 FROM roles r \
                  JOIN role_permissions rp ON rp.role_id = r.id \
                  WHERE rp.permission = ANY($1) ORDER BY lower(r.name), rp.permission",
             )
@@ -140,14 +142,20 @@ async fn who_can(
             .fetch_all(state.db())
             .await
             .unwrap_or_default();
-            for (id, name, permission) in held {
+            for (id, name, permission, blog_role) in held {
                 if let Some(row) = rows.iter_mut().find(|r: &&mut RoleRow| r.id == id) {
                     row.holds.push(permission);
                     continue;
                 }
-                let everyone = if id == well_known::ANONYMOUS_ROLE_ID {
+                // A blog's own two implicit roles are held by everyone on
+                // that blog's host, as the network's are elsewhere (BG52b).
+                let everyone = if id == well_known::ANONYMOUS_ROLE_ID
+                    || blog_role.as_deref() == Some(well_known::ANONYMOUS_ROLE_NAME)
+                {
                     Some("Everyone, signed in or not")
-                } else if id == well_known::AUTHENTICATED_ROLE_ID {
+                } else if id == well_known::AUTHENTICATED_ROLE_ID
+                    || blog_role.as_deref() == Some(well_known::AUTHENTICATED_ROLE_NAME)
+                {
                     Some("Everyone who is signed in")
                 } else {
                     None
