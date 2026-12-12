@@ -895,6 +895,32 @@ impl TestApp {
         if tenant.id == trovato_kernel::models::tenant::DEFAULT_TENANT_ID {
             return;
         }
+        // A blog that holds an account of that name already (the copy a second
+        // blog made for a shared owner) gets the password of the one that has
+        // it, and nothing moves.
+        let held = sqlx::query(
+            "UPDATE users u SET pass = other.pass FROM \
+               (SELECT pass FROM users WHERE LOWER(name) = LOWER($1) AND pass <> '' LIMIT 1) other \
+             WHERE LOWER(u.name) = LOWER($1) AND u.tenant_id = $2 AND u.pass = ''",
+        )
+        .bind(name)
+        .bind(tenant.id)
+        .execute(&self.db)
+        .await
+        .expect("Failed to give the blog's account a password")
+        .rows_affected();
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE LOWER(name) = LOWER($1) AND tenant_id = $2)",
+        )
+        .bind(name)
+        .bind(tenant.id)
+        .fetch_one(&self.db)
+        .await
+        .expect("Failed to look up the blog's account");
+        let _ = held;
+        if exists {
+            return;
+        }
         sqlx::query("UPDATE users SET tenant_id = $2 WHERE LOWER(name) = LOWER($1) AND tenant_id = $3")
             .bind(name)
             .bind(tenant.id)

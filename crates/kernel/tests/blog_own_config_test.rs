@@ -874,6 +874,8 @@ fn mail_from_a_blog_request_names_the_blog() {
         let reader = format!("bg52a_reader_{m}");
         let email = format!("{reader}@bg52a.example.test");
         app.create_test_user(&reader, PASSWORD, &email).await;
+        // The reader is an account of blog one: the reset finds it there only.
+        app.put_account_on_host(&reader, &host_one).await;
         {
             let db = app.db.clone();
             let email = email.clone();

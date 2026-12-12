@@ -3569,7 +3569,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
         let file_b2 = file_on(app, tenant_b, admin, &format!("out-b2-{m}.txt")).await;
         let file_a = file_on(app, tenant_a, admin, &format!("out-a-{m}.txt")).await;
         let editor = UserContext::authenticated(
-            admin,
+            trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
             vec![
                 "access content".to_string(),
                 "publish content".to_string(),
@@ -4692,12 +4692,15 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
                 Some(tile_b),
             ),
             (
-                "an account",
+                // Accounts belong to one blog: a job for A names none of B's.
+                "an account of B's",
                 vec![
-                    json!({"type": "user", "id": Uuid::now_v7(), "name": format!("b458_{m}"),
+                    json!({"type": "user",
+                            "id": trovato_kernel::services::tenant_service::blog_account_id(tenant_b, admin),
+                            "name": format!("b458_{m}"),
                             "mail": format!("b458_{m}@example.com"), "created": 1_388_534_400}),
                 ],
-                "whole network",
+                "belongs to the site",
                 None,
             ),
         ];

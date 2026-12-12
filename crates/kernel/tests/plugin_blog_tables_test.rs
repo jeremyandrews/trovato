@@ -498,6 +498,8 @@ async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid) -> Uuid
 
 /// A pending comment on `item`, stored on `tenant`.
 async fn comment_on(app: &TestApp, tenant: Uuid, item: Uuid, body: &str, author: Uuid) -> Uuid {
+    // Content names an author of its own blog.
+    let author = app.account_on(tenant, author).await;
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
     sqlx::query(
