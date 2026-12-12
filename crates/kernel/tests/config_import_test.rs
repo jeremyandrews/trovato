@@ -2931,6 +2931,44 @@ async fn a_role_may_be_granted_clone_for_a_type_the_same_import_adds() {
     db.cleanup().await;
 }
 
+/// A role file may grant the create, edit, delete and own permissions of a
+/// content type that exists only in config, in the import that adds it (B597).
+#[tokio::test]
+async fn a_role_may_be_granted_crud_for_a_config_only_type() {
+    let db = ScratchDb::new("rolecrudperm").await;
+    let storage = db.storage();
+    let role_id = "0193a5a0-0002-7000-8000-0000000000b5";
+    let grants = [
+        "view news content",
+        "create news content",
+        "edit news content",
+        "delete news content",
+        "edit own news",
+        "delete own news",
+    ];
+
+    let dir = TempConfigDir::new("rolecrudperm");
+    dir.write(
+        "item_type.news.yml",
+        "type: news\nlabel: News\nhas_title: true\nplugin: kernel\nsettings: {}\n",
+    );
+    dir.write(
+        &format!("role.{role_id}.yml"),
+        &role_yaml(role_id, "b597_editor", Some(&grants)),
+    );
+
+    if let Err(e) = import_config(&storage, db.pool(), dir.path(), false).await {
+        db.cleanup().await;
+        panic!("grants for a config only type must import clean: {e:#}");
+    }
+    let mut got = permissions_of(&db, role_id).await;
+    got.sort();
+    let mut want: Vec<String> = grants.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    assert_eq!(got, want);
+    db.cleanup().await;
+}
+
 /// A gather's spread, row, wrapper, exposed sorts and offset leave with its
 /// export and arrive with its import unchanged, beside the `format` the
 /// previous release reads (B478e).
