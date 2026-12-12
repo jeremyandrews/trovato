@@ -12,9 +12,14 @@
 //!
 //! With nothing configured, an invalid path, or a path the site answers 404
 //! for, `/` is the stock front page: the promoted items listing.
+//!
+//! Per blog (BG52a): on a blog's own host the path is the blog's own
+//! `site_front_page`, and with none, `/` is the stock front page, the blog's
+//! own promoted items, never the network's front page. The network host, a
+//! single site and `header` mode read the network's value.
 
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::{
     Extension, Router,
@@ -44,6 +49,11 @@ const PROMOTED_LISTING_LIMIT: i64 = 10;
 /// generation bump: the bound on staleness when Redis cannot be reached, or
 /// when the value was written straight into `site_config`.
 const FRONT_PAGE_TTL: Duration = Duration::from_secs(60);
+
+/// The most front page paths held at once, one per blog (and one for the
+/// network): the per blog capacity the content type registry's cache of
+/// blogs' own types uses.
+const MAX_BLOG_CAPACITY: u64 = 100_000;
 
 /// Create the front page router: the stock front page at `/`.
 pub fn router() -> Router<AppState> {
@@ -107,15 +117,16 @@ pub fn is_front_page_request() -> bool {
     FRONT_PAGE.try_with(|_| ()).is_ok()
 }
 
-/// The front page path, cached, and the application it is dispatched through.
+/// The front page paths, cached per blog, and the application they are
+/// dispatched through.
 ///
-/// The path is read from `site_config` once and kept until a write bumps the
-/// `SiteConfig` cache generation (any server's write clears every server's
-/// copy) or `FRONT_PAGE_TTL` (a minute) passes, so `/` costs no database query to find
-/// out what it is.
-#[derive(Default)]
+/// A path is read from `site_config` once per blog (`None`: the network's
+/// own) and kept until a write bumps the `SiteConfig` cache generation (any
+/// server's write clears every server's copies) or `FRONT_PAGE_TTL` (a
+/// minute) passes, so `/` costs no database query to find out what it is.
+/// Bounded by `MAX_BLOG_CAPACITY` entries.
 pub struct FrontPageConfig {
-    cached: parking_lot::RwLock<Option<(Option<String>, Instant)>>,
+    cached: moka::sync::Cache<Option<Uuid>, Option<String>>,
     /// The last path a warning was logged for, so a broken front page logs
     /// once rather than on every request for `/`.
     warned: parking_lot::Mutex<Option<String>>,
@@ -124,18 +135,41 @@ pub struct FrontPageConfig {
     app: parking_lot::RwLock<Weak<Router>>,
 }
 
+impl Default for FrontPageConfig {
+    fn default() -> Self {
+        Self {
+            cached: moka::sync::Cache::builder()
+                .max_capacity(MAX_BLOG_CAPACITY)
+                .time_to_live(FRONT_PAGE_TTL)
+                .build(),
+            warned: parking_lot::Mutex::default(),
+            app: parking_lot::RwLock::default(),
+        }
+    }
+}
+
 impl FrontPageConfig {
-    /// The configured front page path, if any, from the cache.
-    pub async fn path(&self, pool: &sqlx::PgPool) -> Option<String> {
-        if let Some((path, loaded)) = self.cached.read().as_ref()
-            && loaded.elapsed() < FRONT_PAGE_TTL
-        {
-            return path.clone();
+    /// The configured front page path of `blog` (`None`: the network's), if
+    /// any, from the cache. A blog's is its own row only: with none, the
+    /// blog's `/` is the stock front page, never the network's front page.
+    pub async fn path(&self, pool: &sqlx::PgPool, blog: Option<Uuid>) -> Option<String> {
+        if let Some(path) = self.cached.get(&blog) {
+            return path;
         }
 
-        match SiteConfig::front_page(pool).await {
+        let read = match blog {
+            Some(blog) => SiteConfig::get_own_for_tenant(pool, "site_front_page", blog)
+                .await
+                .map(|value| {
+                    value
+                        .and_then(|v| v.as_str().map(String::from))
+                        .filter(|s| !s.is_empty())
+                }),
+            None => SiteConfig::front_page(pool).await,
+        };
+        match read {
             Ok(path) => {
-                *self.cached.write() = Some((path.clone(), Instant::now()));
+                self.cached.insert(blog, path.clone());
                 path
             }
             Err(e) => {
@@ -147,9 +181,9 @@ impl FrontPageConfig {
         }
     }
 
-    /// Forget the cached path, so the next request reads it again.
+    /// Forget every cached path, so the next request reads it again.
     pub fn clear(&self) {
-        *self.cached.write() = None;
+        self.cached.invalidate_all();
         *self.warned.lock() = None;
     }
 
@@ -226,7 +260,10 @@ async fn dispatch(state: &AppState, app: &Router, request: Request) -> Response 
         return forward(app, request).await;
     };
     let config = state.front_page();
-    let Some(configured) = config.path(state.db()).await else {
+    // The blog the host names, as `resolve_tenant` will resolve it: this
+    // wrapper runs before that layer, so it cannot read the request's scope.
+    let blog = crate::middleware::tenant::blog_of_host(state, &request);
+    let Some(configured) = config.path(state.db(), blog).await else {
         return forward(app, request).await;
     };
     let Some(target) = local_front_path(&configured) else {

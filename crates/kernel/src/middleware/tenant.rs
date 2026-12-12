@@ -310,6 +310,23 @@ pub async fn resolve_tenant(
     next.run(request).await
 }
 
+/// The blog whose own host `request` is for, as [`resolve_tenant`] will
+/// resolve it, for a wrapper that runs before it (the front page rewrite,
+/// `routes::front`): the same `Host` lookup in the same [`TenantDirectory`].
+/// `None` outside `host` mode, on the network host, for an exempt probe, for
+/// an unknown host (which [`resolve_tenant`] then refuses), and for a domain
+/// of the default tenant (the `BASE_DOMAIN` apex), which is the network's.
+pub fn blog_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::Uuid> {
+    if state.runtime().tenant_resolution != TenantResolution::Host
+        || is_exempt(request.method(), request.uri().path())
+    {
+        return None;
+    }
+    resolve_from_host(state, request)
+        .filter(|(context, network_host)| !network_host && context.id != DEFAULT_TENANT_ID)
+        .map(|(context, _)| context.id)
+}
+
 /// The disable gate (hosted tenancy part 8): a request for a disabled blog
 /// answers `503` with a plain "not available" page unless the session is one
 /// of the blog's members, who still sign in and read its content. `Some` is
