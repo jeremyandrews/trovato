@@ -85,7 +85,9 @@ async fn preserve_config(app: &TestApp, key: &'static str) {
     common::defer_cleanup(move || async move {
         match old {
             Some(value) => SiteConfig::set(&db, key, value).await.unwrap(),
-            None => SiteConfig::delete(&db, key).await.unwrap(),
+            None => {
+                SiteConfig::delete(&db, key).await.unwrap();
+            }
         }
     });
 }
@@ -192,7 +194,7 @@ async fn embeddings_of(app: &TestApp, id: Uuid) -> i64 {
 
 /// The state row of `id`, `None` where there is none or no table.
 async fn state_of(app: &TestApp, id: Uuid) -> Option<(String, Option<String>)> {
-    if !table_exists(app, "item_embed_status").await {
+    if !table_exists(app, "item_embed_state").await {
         return None;
     }
     common::semantic::embed_status(&app.db, id).await
@@ -503,8 +505,8 @@ fn the_backfill_queues_items_not_indexed_under_the_current_model() {
         drain(app).await;
         assert_eq!(state_of(app, current).await.unwrap().0, "indexed");
         // The second item was embedded under a model that is no longer in use.
-        sqlx::query("UPDATE item_embed_status SET model = 'retired-model' WHERE item_id = $1")
-            .bind(older)
+        sqlx::query("UPDATE item_embed_state SET model = 'retired-model' WHERE item_key = $1")
+            .bind(older.to_string())
             .execute(&app.db)
             .await
             .unwrap();
