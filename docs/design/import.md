@@ -185,12 +185,24 @@ Needs the `trovato_redirects` plugin's table.
 | `display_name` | no | Shown to readers in place of `name` (item bylines, comments, feeds). At most 255 characters, trimmed, no control characters. Empty or left out shows `name`. Never unique: it names nobody. |
 | `status` | no | 0 blocked, 1 active; default 1. |
 | `created` | yes | |
-| `password_hash` | no | An Argon2 PHC string (`$argon2id$…`), the only format the kernel verifies. Anything else is refused. Without one the account has no password and cannot sign in until `trovato user reset-password` (or a password reset) sets one. |
+| `password_hash` | no | An Argon2 PHC string (`$argon2id$…`) or a hash from the site being migrated (below). Anything else is refused. Without one the account has no password and cannot sign in until `trovato user reset-password` (or a password reset) sets one. |
 | `roles` | no | Role names that exist; never the superuser flag. |
 
-A hash from another system (Drupal's `$S$`, bcrypt, MD5) is not accepted and
-not stored: the kernel could not verify it, so it would be an account that
-looks like it has a password and cannot sign in.
+A hash from the site being migrated is stored as given and verified by
+`models/legacy_password.rs`. Four forms are known:
+`$2y$` bcrypt (Drupal 10.1 and later),
+`$S$` salted SHA 512 (Drupal 7 to 10.0),
+`$P$` and `$H$` portable MD5,
+and the `U$` prefixed form of an account Drupal 6 upgraded.
+A hash whose work factor is out of range is refused like any other format: a
+bcrypt cost outside 4 to 16, or a portable hash iteration count outside 2^7 to
+2^20.
+The account signs in with its old password, and that sign in replaces the hash
+with an Argon2id hash, with no security event: the credential is the same, so
+`password.set` and `password.changed` would not be true. A sign in against such
+a hash still makes one Argon2id verification, so its time does not tell the
+account from any other. A hash in any other format is refused, and the refusal
+never repeats it.
 
 A user record without `password_hash` leaves a stored password alone, so a
 password set with `reset-password` after the first run survives every later

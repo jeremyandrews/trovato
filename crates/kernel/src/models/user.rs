@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
+use super::legacy_password;
+
 /// Anonymous user UUID (nil UUID).
 pub const ANONYMOUS_USER_ID: Uuid = Uuid::nil();
 
@@ -771,6 +773,37 @@ impl User {
         verify_against(&self.pass, password)
     }
 
+    /// Whether the stored hash is a Drupal one an import wrote
+    /// ([`legacy_password`]), which a successful sign in replaces.
+    #[must_use]
+    pub fn has_legacy_password(&self) -> bool {
+        legacy_password::is_legacy_hash(&self.pass)
+    }
+
+    /// Replace the legacy hash `old_hash` of account `id` with an Argon2id
+    /// hash of `password`, which the caller has just verified against it.
+    ///
+    /// Guarded on the stored hash still being `old_hash`, so a password
+    /// changed in the meantime is never overwritten; `pass_changed` is left
+    /// as it was, because the credential is the same one. Returns whether a
+    /// row was changed.
+    pub async fn upgrade_legacy_password(
+        pool: &PgPool,
+        id: Uuid,
+        old_hash: &str,
+        password: &str,
+    ) -> Result<bool> {
+        let hashed = hash_password(password)?;
+        let result = sqlx::query("UPDATE users SET pass = $1 WHERE id = $2 AND pass = $3")
+            .bind(&hashed)
+            .bind(id)
+            .bind(old_hash)
+            .execute(pool)
+            .await
+            .context("failed to upgrade the password hash")?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Whether `password` is the password account `id` already has, checked
     /// against its stored hash. `false` for no such account or no password.
     ///
@@ -793,12 +826,37 @@ fn verify_against(hash: &str, password: &str) -> bool {
     if hash.is_empty() {
         return false;
     }
-    let Ok(parsed_hash) = PasswordHash::new(hash) else {
-        return false;
-    };
+    if let Ok(parsed_hash) = PasswordHash::new(hash)
+        && argon2_verify(password, &parsed_hash)
+    {
+        return true;
+    }
+    if legacy_password::is_legacy_hash(hash) {
+        // A Drupal hash costs far less than Argon2id, so one Argon2id
+        // verification is spent as well, whatever the outcome: a legacy
+        // account takes the time any other does, and response time does not
+        // say which accounts are legacy.
+        let matched = legacy_password::verify(hash, password);
+        verify_against_dummy(password);
+        return matched;
+    }
+    false
+}
+
+/// One Argon2id verification of `password` against `hash`.
+fn argon2_verify(password: &str, hash: &PasswordHash<'_>) -> bool {
+    #[cfg(test)]
+    ARGON2_VERIFICATIONS.with(|n| n.set(n.get() + 1));
     argon2_instance()
-        .verify_password(password.as_bytes(), &parsed_hash)
+        .verify_password(password.as_bytes(), hash)
         .is_ok()
+}
+
+// Argon2id verifications this thread has made, for the tests that pin the
+// equal time guarantee of `User::verify_password_or_dummy`.
+#[cfg(test)]
+thread_local! {
+    static ARGON2_VERIFICATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// A password hash nobody's password matches, built once with the production
@@ -837,11 +895,7 @@ impl User {
 /// matches. Returns whether it matched, which is never.
 fn verify_against_dummy(password: &str) -> bool {
     PasswordHash::new(&DUMMY_HASH)
-        .map(|hash| {
-            argon2_instance()
-                .verify_password(password.as_bytes(), &hash)
-                .is_ok()
-        })
+        .map(|hash| argon2_verify(password, &hash))
         .unwrap_or(false)
 }
 
@@ -918,6 +972,85 @@ mod tests {
         assert!(!verify_against_dummy("password"));
     }
 
+    /// A user row for the verification tests, with `pass` as its hash.
+    fn user_with(pass: &str) -> User {
+        User {
+            id: Uuid::new_v4(),
+            name: "u".to_string(),
+            pass: pass.to_string(),
+            mail: "u@example.com".to_string(),
+            display_name: String::new(),
+            is_admin: false,
+            created: Utc::now(),
+            access: None,
+            login: None,
+            status: 1,
+            timezone: None,
+            language: None,
+            data: serde_json::json!({}),
+            consent_given: None,
+            consent_date: None,
+            consent_version: None,
+            data_retention_days: None,
+            pass_changed: None,
+            credential_grant: None,
+            underlying_admin: false,
+        }
+    }
+
+    /// Argon2id verifications `f` makes on this thread.
+    fn argon2_count(f: impl FnOnce()) -> u32 {
+        let before = ARGON2_VERIFICATIONS.with(std::cell::Cell::get);
+        f();
+        ARGON2_VERIFICATIONS.with(std::cell::Cell::get) - before
+    }
+
+    /// A legacy account spends exactly one Argon2id verification, as an
+    /// Argon2 account, an unknown name and a blocked account each do, so
+    /// the time of a sign in does not say which accounts are legacy.
+    #[test]
+    fn every_sign_in_outcome_costs_one_argon2_verification() {
+        let drupal = "$S$7abcdefghVlN8QUJsB/yphZcPoBD0ZQWAjUbSR75Cm7eZ4DAs9Ja";
+        let legacy = user_with(drupal);
+        assert_eq!(
+            argon2_count(|| assert!(legacy.verify_password("correct horse"))),
+            1
+        );
+        assert_eq!(
+            argon2_count(|| assert!(!legacy.verify_password("wrong"))),
+            1
+        );
+        assert!(legacy.has_legacy_password());
+
+        let native = user_with(&hash_password("correct horse").unwrap());
+        assert!(!native.has_legacy_password());
+        assert_eq!(
+            argon2_count(|| assert!(native.verify_password("correct horse"))),
+            1
+        );
+        assert_eq!(
+            argon2_count(|| assert!(!native.verify_password("wrong"))),
+            1
+        );
+        assert_eq!(
+            argon2_count(|| assert!(User::verify_password_or_dummy(
+                Some(&native),
+                "correct horse"
+            ))),
+            1
+        );
+        assert_eq!(
+            argon2_count(|| assert!(!User::verify_password_or_dummy(None, "x"))),
+            1
+        );
+    }
+
+    /// A hash in no known format never verifies.
+    #[test]
+    fn an_unrecognised_hash_does_not_verify() {
+        assert!(!user_with("$9$whatever").verify_password("whatever"));
+        assert!(!user_with("plaintext").verify_password("plaintext"));
+    }
     #[test]
     fn test_anonymous_user_id() {
         assert_eq!(ANONYMOUS_USER_ID, Uuid::nil());

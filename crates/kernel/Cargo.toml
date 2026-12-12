@@ -102,6 +102,10 @@ similar = { workspace = true }
 lettre = { workspace = true }
 jsonschema = { version = "0.64", default-features = false }
 schemars = { version = "1", features = ["uuid1"] }
+# Verifies a `$2y$` hash imported from Drupal 10.1 and later (models/legacy_password.rs).
+bcrypt = "0.19"
+# Drupal 6 and phpass `$P$` hashes are MD5; already in the tree through another dependency.
+md-5 = "0.11"
 
 [features]
 default = []

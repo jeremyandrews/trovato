@@ -1149,3 +1149,121 @@ fn an_imported_tile_keeps_its_id_and_dates_and_reruns_unchanged() {
         );
     });
 }
+
+// =============================================================================
+// Drupal password hashes (B296d)
+// =============================================================================
+
+/// A sign in over `/user/login/json`; the status code.
+async fn login_status(app: &TestApp, username: &str, password: &str) -> StatusCode {
+    let ip = test_ip_for(username);
+    app.state.lockout().clear_all(username).await.ok();
+    app.state.rate_limiter().reset("login", &ip).await.ok();
+    app.request(
+        Request::post("/user/login/json")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", ip)
+            .body(Body::from(
+                json!({"username": username, "password": password}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .status()
+}
+
+async fn stored_pass(app: &TestApp, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT pass FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn an_account_imported_with_a_drupal_hash_signs_in_and_is_upgraded() {
+    run_test(async {
+        let app = shared_app().await;
+        // PHP 8.4 `password_hash` and a port of Drupal 10.3.x's phpass
+        // `crypt`; see `models::legacy_password`.
+        let cases = [
+            (
+                "$2y$05$XDmb0DlTuoaOuNS5WJL22e20PVe4OEoqrUBGtR9L/WJI63ZOacHh6",
+                "pw1",
+            ),
+            (
+                "$S$7abcdefghVlN8QUJsB/yphZcPoBD0ZQWAjUbSR75Cm7eZ4DAs9Ja",
+                "correct horse",
+            ),
+            ("$P$712345678fCTPDEK5pWc9v/SzXbiP60", "phpass-pw"),
+            ("$H$6saltsaltS6PsuTt5wlCGAro3AVVcD/", "phpbb-pw"),
+            (
+                "U$S$9abcdefghZG.oWloBvzyWdnp4x.SdsGO0Xd27zN4aCkoQ//FM87x",
+                "oldsite6",
+            ),
+            ("U$P$9abcdefgha8SFJQbGAZsLtB1EE.84h0", "oldsite6"),
+        ];
+        for (hash, password) in cases {
+            let id = Uuid::now_v7();
+            forget_rows(app, "users", vec![id]);
+            let name = common::username("b296d_legacy");
+            let mut line = user_line(id, &name);
+            line["password_hash"] = json!(hash);
+            run(app, &[line], false).await.expect("imports");
+            assert_eq!(stored_pass(app, id).await, hash, "stored as given");
+
+            // A wrong password fails and leaves the hash alone.
+            assert_eq!(
+                login_status(app, &name, "not-the-password").await,
+                StatusCode::UNAUTHORIZED,
+                "{hash}"
+            );
+            assert_eq!(stored_pass(app, id).await, hash);
+
+            // The right one signs in, and the hash is now Argon2id.
+            assert_eq!(
+                login_status(app, &name, password).await,
+                StatusCode::OK,
+                "{hash}"
+            );
+            let upgraded = stored_pass(app, id).await;
+            assert!(upgraded.starts_with("$argon2id$"), "{hash}");
+
+            // The same password still signs in, now against Argon2id, and the
+            // hash is not rewritten again.
+            assert_eq!(login_status(app, &name, password).await, StatusCode::OK);
+            assert_eq!(stored_pass(app, id).await, upgraded);
+            assert_eq!(
+                login_status(app, &name, "not-the-password").await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    });
+}
+
+#[test]
+fn a_hash_in_an_unknown_format_is_refused_and_not_echoed() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = Uuid::now_v7();
+        forget_rows(app, "users", vec![id]);
+        for secret in [
+            "$2a$05$XDmb0DlTuoaOuNS5WJL22e20PVe4OEoqrUBGtR9L/WJI63ZOacHh6",
+            "$Q$7abcdefghVlN8QUJsB/yphZcPoBD0ZQWAjUbSR75Cm7eZ4DAs9Ja",
+            "5f4dcc3b5aa765d61d8327deb882cf99",
+        ] {
+            let mut line = user_line(id, &common::username("b296d_bad"));
+            line["password_hash"] = json!(secret);
+            let err = run(app, &[line], false).await.expect_err("refused");
+            let text = format!("{err:#}");
+            assert!(text.contains("Drupal"), "{text}");
+            assert!(!text.contains(secret), "the hash is never echoed: {text}");
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert_eq!(n, 0, "nothing was written");
+        }
+    });
+}

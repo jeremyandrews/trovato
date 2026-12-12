@@ -8,6 +8,7 @@ pub mod email_verification;
 pub mod item;
 pub mod item_type;
 pub mod language;
+pub mod legacy_password;
 pub mod menu_link;
 pub mod password_policy;
 pub mod password_reset;
