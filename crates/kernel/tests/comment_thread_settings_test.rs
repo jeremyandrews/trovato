@@ -53,6 +53,11 @@ async fn content_type(app: &TestApp, settings: serde_json::Value) -> String {
 
 /// A published item of `item_type`, deleted (with its comments) at the end.
 async fn item(app: &TestApp, item_type: &str) -> Uuid {
+    item_by(app, item_type, Uuid::nil()).await
+}
+
+/// [`item`], written by `author`.
+async fn item_by(app: &TestApp, item_type: &str, author: Uuid) -> Uuid {
     let id = app
         .state
         .items()
@@ -60,7 +65,7 @@ async fn item(app: &TestApp, item_type: &str) -> Uuid {
             CreateItem {
                 item_type: item_type.to_string(),
                 title: format!("Thread {}", Uuid::now_v7().simple()),
-                author_id: Uuid::nil(),
+                author_id: author,
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
@@ -479,10 +484,23 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
 /// The page `uri` for `cookies` on a cold user cache, and how many of its
 /// statements read the users table.
 async fn user_reads(app: &TestApp, cookies: &str, uri: &str) -> (String, usize) {
+    user_reads_beside(app, cookies, uri, async {}).await
+}
+
+/// [`user_reads`], with `neighbour` run between the cache clear and the
+/// page, as another test of the binary may: the user cache is the
+/// process's, one for every test running at the same time.
+async fn user_reads_beside(
+    app: &TestApp,
+    cookies: &str,
+    uri: &str,
+    neighbour: impl std::future::Future<Output = ()>,
+) -> (String, usize) {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
     common::scoped_subscribers_see_every_callsite();
     app.state.users().clear_local();
+    neighbour.await;
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry().with(Statements(seen.clone()));
     let (status, html) = page(app, cookies, uri).with_subscriber(subscriber).await;
@@ -496,6 +514,72 @@ async fn user_reads(app: &TestApp, cookies: &str, uri: &str) -> (String, usize) 
     (html, reads)
 }
 
+/// The depth 0 to 4 chain [`deep_thread`] seeds, the authors alternating
+/// between two members: the depth 4 reply is by the first, answering the
+/// second.
+async fn chain(app: &TestApp, item_id: Uuid, first: Uuid, second: Uuid) {
+    let mut parent = None;
+    for depth in 0..5i16 {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, \
+             status, created, changed, depth) \
+             VALUES ($1, $2, $3, $4, $5, 'plain_text', 1, $6, $6, $7)",
+        )
+        .bind(id)
+        .bind(item_id)
+        .bind(parent)
+        .bind(if depth % 2 == 0 { first } else { second })
+        .bind(format!("Depth {depth}"))
+        .bind(1_600_000_000 + i64::from(depth))
+        .bind(depth)
+        .execute(&app.db)
+        .await
+        .expect("insert comment");
+        parent = Some(id);
+    }
+}
+
+/// A chain one comment a page, its pages warm but for the user cache.
+struct DeepThread {
+    /// The author of the even depths, the depth 4 reply's included.
+    first: Uuid,
+    /// The author of the odd depths, the depth 4 reply's parent's included.
+    second: Uuid,
+    /// The signed-in member who reads it.
+    viewer: String,
+    /// The item page; `?page=5` is the depth 4 reply.
+    uri: String,
+    /// The name of the depth 4 reply's parent's author.
+    second_name: String,
+}
+
+/// [`DeepThread`], on an item of its own type.
+async fn deep_thread(app: &TestApp) -> DeepThread {
+    let (_, first) = member(app).await;
+    let (_, second) = member(app).await;
+    let (viewer, _) = member(app).await;
+    let second_name = sqlx::query_scalar::<_, String>("SELECT name FROM users WHERE id = $1")
+        .bind(second)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let paged_type = content_type(app, serde_json::json!({ "comment_per_page": 1 })).await;
+    let paged = item_by(app, &paged_type, Uuid::nil()).await;
+    chain(app, paged, first, second).await;
+    let uri = format!("/item/{paged}");
+    // Everything but the user cache warm, for both pages.
+    page(app, &viewer, &uri).await;
+    page(app, &viewer, &format!("{uri}?page=5")).await;
+    DeepThread {
+        first,
+        second,
+        viewer,
+        uri,
+        second_name,
+    }
+}
+
 /// A reply from depth 4 says whom it answers, for the phone layout where the
 /// indent stops. Its parent's author is named when the parent is on the same
 /// page, whose authors are looked up anyway; a parent on an earlier page is
@@ -504,59 +588,23 @@ async fn user_reads(app: &TestApp, cookies: &str, uri: &str) -> (String, usize) 
 fn a_deep_reply_names_its_parent_without_another_user_read() {
     run_test(async {
         let app = shared_app().await;
-        let (_, first) = member(app).await;
-        let (_, second) = member(app).await;
-        let (viewer, _) = member(app).await;
-        let name = |id: Uuid| async move {
-            sqlx::query_scalar::<_, String>("SELECT name FROM users WHERE id = $1")
-                .bind(id)
-                .fetch_one(&app.db)
-                .await
-                .unwrap()
-        };
-        let second_name = name(second).await;
-
-        // One chain, depth 0 to 4, the authors alternating: the depth 4
-        // reply is by `first`, answering `second`.
-        let chain = |item_id: Uuid| async move {
-            let mut parent = None;
-            for depth in 0..5i16 {
-                let id = Uuid::now_v7();
-                sqlx::query(
-                    "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, \
-                     status, created, changed, depth) \
-                     VALUES ($1, $2, $3, $4, $5, 'plain_text', 1, $6, $6, $7)",
-                )
-                .bind(id)
-                .bind(item_id)
-                .bind(parent)
-                .bind(if depth % 2 == 0 { first } else { second })
-                .bind(format!("Depth {depth}"))
-                .bind(1_600_000_000 + i64::from(depth))
-                .bind(depth)
-                .execute(&app.db)
-                .await
-                .expect("insert comment");
-                parent = Some(id);
-            }
-        };
+        let DeepThread {
+            first,
+            second,
+            viewer,
+            uri,
+            second_name,
+        } = deep_thread(app).await;
 
         let whole_type = content_type(app, serde_json::json!({})).await;
         let whole = item(app, &whole_type).await;
-        chain(whole).await;
+        chain(app, whole, first, second).await;
         let (_, html) = page(app, &viewer, &format!("/item/{whole}")).await;
         assert!(
             html.contains(&format!("In reply to {second_name}")),
             "the parent on the same page is named"
         );
 
-        let paged_type = content_type(app, serde_json::json!({ "comment_per_page": 1 })).await;
-        let paged = item(app, &paged_type).await;
-        chain(paged).await;
-        let uri = format!("/item/{paged}");
-        // Everything but the user cache warm, for both pages.
-        page(app, &viewer, &uri).await;
-        page(app, &viewer, &format!("{uri}?page=5")).await;
         let (_, top_reads) = user_reads(app, &viewer, &uri).await;
         let (deep, deep_reads) = user_reads(app, &viewer, &format!("{uri}?page=5")).await;
         assert!(top_reads > 0, "setup: a cold user cache reads the author");
@@ -570,5 +618,30 @@ fn a_deep_reply_names_its_parent_without_another_user_read() {
             deep_reads, top_reads,
             "the deep reply's page reads no user the first page does not"
         );
+    });
+}
+
+/// The count [`a_deep_reply_names_its_parent_without_another_user_read`]
+/// compares is the page's own. The user cache is one per process, and every
+/// other test of this binary renders items by the anonymous account
+/// (`Uuid::nil()`): one may load that account into the cache between the
+/// clear and the measured page, as `neighbour` does here.
+#[test]
+fn a_neighbours_user_lookup_leaves_the_count_alone() {
+    run_test(async {
+        let app = shared_app().await;
+        let thread = deep_thread(app).await;
+        for uri in [thread.uri.clone(), format!("{}?page=5", thread.uri)] {
+            let (_, alone) = user_reads(app, &thread.viewer, &uri).await;
+            let (_, beside) = user_reads_beside(app, &thread.viewer, &uri, async {
+                app.state
+                    .users()
+                    .find_by_id(Uuid::nil())
+                    .await
+                    .expect("the anonymous account");
+            })
+            .await;
+            assert_eq!(beside, alone, "{uri}: a neighbour's lookup moved the count");
+        }
     });
 }
