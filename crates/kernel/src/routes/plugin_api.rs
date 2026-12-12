@@ -1914,6 +1914,129 @@ mod tests {
         let _router = build_plugin_api_router(&menus, 1024);
     }
 
+    /// A `route` entry declared by `plugin`.
+    fn declared(plugin: &str, method: &str, path: &str) -> MenuDefinition {
+        MenuDefinition {
+            plugin: plugin.to_string(),
+            ..menu(path, method, "handler", "route")
+        }
+    }
+
+    /// BG53: `/group/:id` and `/group/:slug` are one route shape, which axum
+    /// registers once. Both plugins' entries are kept, as one served route,
+    /// and neither is skipped.
+    #[test]
+    fn two_plugins_declaring_one_shape_are_one_served_route() {
+        let menus = vec![
+            declared("plugin_a", "GET", "/group/:id"),
+            declared("plugin_b", "GET", "/group/:slug"),
+        ];
+        let (served, skipped) = served_api_entries(&menus);
+        let skipped: Vec<_> = skipped
+            .iter()
+            .map(|(menu, reason)| format!("{} {}: {reason}", menu.plugin, menu.path))
+            .collect();
+        assert!(skipped.is_empty(), "a shared shape is not skipped: {skipped:?}");
+        let paths: Vec<_> = served.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths.len(), 1, "one shape is one route: {paths:?}");
+    }
+
+    /// BG53: no combination of plugin routes panics the router build: axum
+    /// panics on a conflict, and a plugin must not take the process down.
+    #[test]
+    fn no_combination_of_plugin_routes_panics_the_router_build() {
+        let cases: Vec<(&str, Vec<MenuDefinition>)> = vec![
+            (
+                "one shape under two names",
+                vec![
+                    declared("a", "GET", "/group/:id"),
+                    declared("b", "GET", "/group/:slug"),
+                ],
+            ),
+            (
+                "one shape under two names, two methods",
+                vec![
+                    declared("a", "GET", "/group/:id"),
+                    declared("b", "POST", "/group/:slug"),
+                ],
+            ),
+            (
+                "a parameter and a deeper path under another name",
+                vec![
+                    declared("a", "GET", "/group/:id"),
+                    declared("a", "GET", "/group/:id/content"),
+                    declared("b", "GET", "/group/:slug/members"),
+                ],
+            ),
+            (
+                "a catch all against a parameter",
+                vec![
+                    declared("a", "GET", "/files/:id"),
+                    declared("b", "GET", "/files/{*rest}"),
+                ],
+            ),
+            (
+                "a parameter against a catch all",
+                vec![
+                    declared("a", "GET", "/files/{*rest}"),
+                    declared("b", "GET", "/files/:id"),
+                ],
+            ),
+            (
+                "two catch alls under two names",
+                vec![
+                    declared("a", "GET", "/files/{*rest}"),
+                    declared("b", "GET", "/files/{*path}"),
+                ],
+            ),
+            (
+                "one plugin, one shape twice",
+                vec![
+                    declared("a", "GET", "/x/:id"),
+                    declared("a", "GET", "/x/:key"),
+                ],
+            ),
+            (
+                "a parameter in braces and one with a colon",
+                vec![
+                    declared("a", "GET", "/y/{id}"),
+                    declared("b", "GET", "/y/:slug"),
+                ],
+            ),
+            (
+                "an old style catch all",
+                vec![declared("a", "GET", "/old/*rest")],
+            ),
+            ("a bare colon", vec![declared("a", "GET", "/bare/:")]),
+            ("an empty parameter", vec![declared("a", "GET", "/empty/{}")]),
+            (
+                "a parameter inside a segment",
+                vec![
+                    declared("a", "GET", "/w/{id}.json"),
+                    declared("b", "GET", "/w/:slug"),
+                ],
+            ),
+            (
+                "a literal beside a parameter",
+                vec![
+                    declared("a", "GET", "/v/new"),
+                    declared("b", "GET", "/v/:id"),
+                ],
+            ),
+            (
+                "a name repeated in one path",
+                vec![declared("a", "GET", "/r/:id/s/:id")],
+            ),
+        ];
+        for (case, menus) in cases {
+            let built = std::thread::spawn(move || {
+                let _router = build_plugin_api_router(&menus, 1024);
+            })
+            .join();
+            assert!(built.is_ok(), "the router build panicked: {case}");
+        }
+    }
+
     /// The defect two shipped plugins had: a callback on a page-style entry. The
     /// path 404s and the handler function is dead code, and nothing said so.
     #[test]
