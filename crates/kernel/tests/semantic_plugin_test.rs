@@ -195,8 +195,16 @@ fn the_plugin_ranks_the_same_ids_the_similarity_query_does() {
         }
         // A second field of the first item, and another model's embedding that
         // is nearer still: the first ranks once and the second is ignored.
-        common::semantic::store_embedding(&app.db, items[0], "title", &model, &[0.9, 0.1, 0.0]).await;
-        common::semantic::store_embedding(&app.db, items[2], "body", "b359d-other-model", &[1.0, 0.0, 0.0]).await;
+        common::semantic::store_embedding(&app.db, items[0], "title", &model, &[0.9, 0.1, 0.0])
+            .await;
+        common::semantic::store_embedding(
+            &app.db,
+            items[2],
+            "body",
+            "b359d-other-model",
+            &[1.0, 0.0, 0.0],
+        )
+        .await;
         let db = app.db.clone();
         common::defer_cleanup(move || async move {
             sqlx::query("DELETE FROM item_embeddings WHERE model = 'b359d-other-model'")

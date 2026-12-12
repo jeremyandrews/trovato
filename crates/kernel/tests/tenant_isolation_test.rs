@@ -4186,10 +4186,8 @@ fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
         // that is A. (The kernel's own embed job, which used to be the example
         // here, is the semantic plugin's queue job now; the plugin's jobs on a
         // blog are covered by `semantic_embed_test`.)
-        let queued_on = tenant_scope::scope(scope_of(tenant_a), async {
-            tenant_scope::job_tenant()
-        })
-        .await;
+        let queued_on =
+            tenant_scope::scope(scope_of(tenant_a), async { tenant_scope::job_tenant() }).await;
         assert_eq!(queued_on, Some(tenant_a), "a job enqueued on A stores A");
 
         // Run on A: a worker on A finds A's item and not B's, and stores its
@@ -5673,8 +5671,14 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
         // is installed.
         if common::semantic::pgvector_available(&app.db).await {
             let model = format!("bg4h-test-{marker}");
-            common::semantic::store_embedding(&app.db, a_items[0], "body", &model, &[1.0, 0.0, 0.0])
-                .await;
+            common::semantic::store_embedding(
+                &app.db,
+                a_items[0],
+                "body",
+                &model,
+                &[1.0, 0.0, 0.0],
+            )
+            .await;
             for id in &b_items {
                 common::semantic::store_embedding(&app.db, *id, "body", &model, &[1.0, 0.0, 0.0])
                     .await;

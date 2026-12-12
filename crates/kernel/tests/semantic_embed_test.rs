@@ -289,7 +289,11 @@ fn a_save_queues_the_embedding_and_the_drain_writes_it() {
         assert_eq!(queued, vec![(PLUGIN.to_string(), "ready".to_string())]);
         let (state, _) = state_of(app, id).await.expect("a state row");
         assert_eq!(state, "pending");
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "the save never waits on the provider");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the save never waits on the provider"
+        );
 
         drain(app).await;
 
@@ -334,7 +338,10 @@ fn a_superseded_job_is_dropped_without_a_provider_call() {
 
         drain(app).await;
 
-        assert!(jobs_for(app, id).await.is_empty(), "the stale job is consumed");
+        assert!(
+            jobs_for(app, id).await.is_empty(),
+            "the stale job is consumed"
+        );
         assert_eq!(embeddings_of(app, id).await, 0);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     });
@@ -382,13 +389,11 @@ fn a_provider_failure_dead_letters_and_marks_the_item_failed() {
         use_provider(app, &base).await;
 
         let id = save_page(app, &format!("b359e fail {}", Uuid::now_v7().simple())).await;
-        sqlx::query(
-            "UPDATE plugin_queue SET max_attempts = 2 WHERE payload->>'item_id' = $1",
-        )
-        .bind(id.to_string())
-        .execute(&app.db)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE plugin_queue SET max_attempts = 2 WHERE payload->>'item_id' = $1")
+            .bind(id.to_string())
+            .execute(&app.db)
+            .await
+            .unwrap();
         for _ in 0..4 {
             drain(app).await;
         }
@@ -419,7 +424,11 @@ fn with_ai_search_off_the_item_stays_pending() {
             .await
             .unwrap();
 
-        let id = save_page(app, &format!("b359e off-switch {}", Uuid::now_v7().simple())).await;
+        let id = save_page(
+            app,
+            &format!("b359e off-switch {}", Uuid::now_v7().simple()),
+        )
+        .await;
         drain(app).await;
 
         assert!(jobs_for(app, id).await.is_empty(), "the job is consumed");
@@ -473,7 +482,9 @@ fn the_cron_sweep_fills_an_item_with_no_embedding() {
             .await
             .expect("a dispatcher");
         println!("{outcome:?}");
-        let (state, _) = state_of(app, item.id).await.expect("the sweep saw the item");
+        let (state, _) = state_of(app, item.id)
+            .await
+            .expect("the sweep saw the item");
         assert_eq!(state, "pending");
         assert_eq!(jobs_for(app, item.id).await.len(), 1);
 
@@ -500,8 +511,16 @@ fn the_backfill_queues_items_not_indexed_under_the_current_model() {
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
 
-        let current = save_page(app, &format!("b359e backfill a {}", Uuid::now_v7().simple())).await;
-        let older = save_page(app, &format!("b359e backfill b {}", Uuid::now_v7().simple())).await;
+        let current = save_page(
+            app,
+            &format!("b359e backfill a {}", Uuid::now_v7().simple()),
+        )
+        .await;
+        let older = save_page(
+            app,
+            &format!("b359e backfill b {}", Uuid::now_v7().simple()),
+        )
+        .await;
         drain(app).await;
         assert_eq!(state_of(app, current).await.unwrap().0, "indexed");
         // The second item was embedded under a model that is no longer in use.
@@ -523,7 +542,11 @@ fn the_backfill_queues_items_not_indexed_under_the_current_model() {
         let outcome = app
             .state
             .cron()
-            .dispatch_background_tap("tap_page", PLUGIN, &serde_json::to_string(&request).unwrap())
+            .dispatch_background_tap(
+                "tap_page",
+                PLUGIN,
+                &serde_json::to_string(&request).unwrap(),
+            )
             .await
             .expect("a dispatcher");
         println!("{outcome:?}");
@@ -537,6 +560,9 @@ fn the_backfill_queues_items_not_indexed_under_the_current_model() {
             1,
             "an item under another model is queued again"
         );
-        assert!(hits.load(Ordering::SeqCst) >= 2, "the probe and the first embed");
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "the probe and the first embed"
+        );
     });
 }

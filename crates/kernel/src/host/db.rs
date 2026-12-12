@@ -729,7 +729,14 @@ async fn do_store_embedding(
          embedding = EXCLUDED.embedding, created_at = EXTRACT(EPOCH FROM now())::BIGINT \
          RETURNING item_id"
     );
-    fetch_rows_within(pool, &sql, &params, Access::ReadWrite, SIMILARITY_TIMEOUT_MS).await
+    fetch_rows_within(
+        pool,
+        &sql,
+        &params,
+        Access::ReadWrite,
+        SIMILARITY_TIMEOUT_MS,
+    )
+    .await
 }
 
 /// One statement a structured call builds: SQL over placeholders, the values
