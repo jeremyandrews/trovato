@@ -30,6 +30,10 @@ host_interfaces = ["db", "logging"]
 # Reads and writes `book_page`, and reads `item` to resolve titles and to check
 # that a page it is asked to place actually exists.
 db_tables = ["book_page", "item"]
+# `book_page` holds one blog's pages (BG54a): on a blog's host the structured
+# calls read and write that blog's rows only. Its trigger still stores each
+# row's item's blog, so this plugin's raw writes to it keep working there.
+blog_tables = ["book_page"]
 # Uses the raw-SQL host functions: the tree reads are recursive joins that the
 # structured item API cannot express.
 raw_sql = true

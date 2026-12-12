@@ -264,6 +264,8 @@ pub struct DbPolicy {
     /// Whether the plugin declared `raw_sql = true` (gates `query-raw` /
     /// `execute-raw`).
     raw_sql: bool,
+    /// The tables the plugin declares per blog (`blog_tables`, BG54a).
+    blog_tables: HashSet<String>,
 }
 
 impl DbPolicy {
@@ -282,7 +284,13 @@ impl DbPolicy {
             plugin: plugin.into(),
             tables: tables.into_iter().collect(),
             raw_sql,
+            blog_tables: HashSet::new(),
         }
+    }
+
+    /// Whether the plugin declares `table` per blog (`blog_tables`).
+    pub fn declares_blog_table(&self, table: &str) -> bool {
+        self.blog_tables.contains(table)
     }
 
     /// Derive the effective policy from a plugin's manifest and migration SQL.
@@ -333,7 +341,19 @@ impl DbPolicy {
             }
         });
 
-        Self::from_parts(info.name.clone(), tables, raw_sql)
+        let mut policy = Self::from_parts(info.name.clone(), tables, raw_sql);
+        if let Some(caps) = &info.capabilities {
+            policy.blog_tables = caps
+                .blog_tables
+                .iter()
+                .map(|table| table.to_ascii_lowercase())
+                .collect();
+            // Every plugin's declarations are every plugin's rule: a table
+            // one plugin declares per blog is scoped whichever plugin
+            // reaches it, and refused to raw SQL on a blog host.
+            crate::tenant_scope::declare_plugin_blog_tables(&caps.blog_tables);
+        }
+        policy
     }
 
     /// Enforce the structured-call table allowlist.
@@ -477,6 +497,7 @@ mod tests {
                 mail_users: false,
                 mail_addresses: false,
                 http_max_transfer: None,
+                blog_tables: Vec::new(),
                 public_functions: vec![],
             }),
             record_types: vec![],
@@ -626,6 +647,7 @@ mod tests {
                 mail_users: false,
                 mail_addresses: false,
                 http_max_transfer: None,
+                blog_tables: Vec::new(),
                 public_functions: vec![],
             }),
             record_types: vec![],

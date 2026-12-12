@@ -2420,9 +2420,14 @@ pub fn delete_translation(_item_id: &str, _language: &str) -> Result<bool, i32> 
 /// `where`, an unknown op or an empty `in` list is refused, so none can mean
 /// every row.
 ///
-/// Values bind as JSON types: a string binds as text, so comparing a `uuid`
-/// column needs the column to be text, or the comparison done in a `query`
-/// definition.
+/// Values bind as JSON types: a string binds as text, and a string compared
+/// with or stored into a column that is not text (a `uuid`, a number,
+/// `jsonb`) is cast to the column's type by the kernel (0.107.0, BG54a).
+///
+/// On a hosted network's blog host, a call over a table whose rows each belong
+/// to one blog (the kernel's per blog tables, and a plugin's own tables listed
+/// in `[capabilities] blog_tables`) reads that blog's rows only and stores
+/// that blog.
 pub mod db {
     /// The item id the native `similarity_search` stub answers with.
     #[cfg(not(target_arch = "wasm32"))]

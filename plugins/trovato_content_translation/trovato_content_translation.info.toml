@@ -24,3 +24,9 @@ files = [
 # compiled .wasm import section.
 [capabilities]
 host_interfaces = []
+# `item_translation` holds one blog's translations (BG54a). The kernel reads
+# and writes it; declaring it per blog makes any plugin's structured call over
+# it read and write the request's blog only on a blog's host. Its trigger
+# still stores each row's item's blog.
+db_tables = ["item_translation"]
+blog_tables = ["item_translation"]

@@ -87,6 +87,7 @@ PLUGINS=(
   test_doc_convert
   trovato_doc_ingest
   test_mail_slot_faulty
+  test_blog_tables
   test_text_translate
   trovato_message_twilio
   test_message_send
