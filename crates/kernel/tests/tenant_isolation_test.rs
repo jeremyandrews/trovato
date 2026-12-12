@@ -9700,6 +9700,12 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
 /// Routes that serve the network and never a blog's data, so a blog host
 /// has nothing of another blog to leak through them. Each says why.
 const NETWORK_WIDE_ROUTES: &[(&str, &str)] = &[
+    // WebAuthn related origin requests (B391): the relying party settings of
+    // the one install (`SITE_URL`, `WEBAUTHN_RELATED_ORIGINS`), no content.
+    (
+        "/.well-known/webauthn",
+        "the install's relying party origins, no blog data",
+    ),
     // Liveness and readiness probes: exempt from host resolution, they read
     // no content.
     ("/health", "a probe, exempt from host resolution"),
