@@ -712,6 +712,39 @@ mod tests {
         );
     }
 
+    /// The network host decides a plugin offered per blog by the network's
+    /// own blog's row, and runs every other plugin (BG52b).
+    #[test]
+    fn each_policy_decides_the_network_host() {
+        let network = crate::models::tenant::DEFAULT_TENANT_ID;
+        let policies = [
+            ("choice", BlogPolicy::BlogChoice),
+            ("required", BlogPolicy::Required),
+            ("network", BlogPolicy::NetworkOnly),
+            ("assigned", BlogPolicy::OperatorAssigned),
+        ];
+        let without = snapshot_with(&policies, &[]);
+        let with = snapshot_with(&policies, &[(network, "choice"), (network, "assigned")]);
+        for (plugin, expected_without, expected_with) in [
+            ("choice", false, true),
+            ("required", true, true),
+            ("network", true, true),
+            ("assigned", false, true),
+            ("unlisted", true, true),
+        ] {
+            assert_eq!(
+                without.active_on_network_host(plugin),
+                expected_without,
+                "{plugin}"
+            );
+            assert_eq!(
+                with.active_on_network_host(plugin),
+                expected_with,
+                "{plugin}"
+            );
+        }
+    }
+
     #[test]
     fn each_policy_decides_a_blog_as_documented() {
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
@@ -820,7 +853,20 @@ mod tests {
             (false, Some(false)),
             "a blog that does not"
         );
-        assert_eq!(on(b, true).await, (true, None), "the network host");
+        // The network host decides for the network's own blog (BG52b): not
+        // enabled there, a blog choice plugin does not run.
+        let network = crate::models::tenant::DEFAULT_TENANT_ID;
+        assert_eq!(
+            on(network, true).await,
+            (false, Some(false)),
+            "the network host, not enabled for the network's own blog"
+        );
+        set_for_tests(&[], &[(network, "bg4m_unit_here")]);
+        assert_eq!(
+            on(network, true).await,
+            (true, Some(true)),
+            "the network host, enabled for the network's own blog"
+        );
         assert!(active_here("bg4m_unit_here"), "outside a scope");
         assert!(here().is_none());
     }
