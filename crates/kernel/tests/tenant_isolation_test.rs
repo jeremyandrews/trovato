@@ -5946,7 +5946,7 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
         let on_a = tenant_scope::scope(scope_of(tenant_a), async {
             (
                 Conversation::find_by_id(&app.db, id).await,
-                Conversation::find_open(&app.db, admin_a, "bg4h_scope", None).await,
+                Conversation::find_open(&app.db, admin_b, "bg4h_scope", None).await,
             )
         })
         .await;
@@ -5969,7 +5969,7 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
                  $4 + 86400, $5, $6)",
             )
             .bind(pid)
-            .bind(admin_a)
+            .bind(admin_b)
             .bind(&summary)
             .bind(now)
             .bind(conversation_id)
