@@ -11207,14 +11207,21 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
     ));
 }
 
-/// The thousand blogs measurement counts its own requests' statements and
-/// nobody else's cache clears. Here a neighbour does what every item update,
-/// URL alias and menu write in the other tests of this binary does (empty the
-/// process's config menu cache and bump the `Menus` generation for every
-/// server), without pause, for as long as the measurement runs. Every warm
-/// page the measurement keeps must still have read its menus from the cache.
-/// It failed with every warm page reading `menu_link` while the measurement
-/// shared the process and the Redis of the tests beside it (B575j).
+/// The thousand blogs measurement counts its own requests' statements, not
+/// what the tests beside it do. Two neighbours run for as long as it does:
+///
+/// - one does what every item update, URL alias and menu write of the other
+///   tests does (empty the process's config menu cache and bump the `Menus`
+///   generation for every server), without pause;
+/// - one holds a public network group type over the fixture item type, as
+///   the group tests of this file do for seconds at a time, which makes every
+///   item page of that type on every blog read its group facts.
+///
+/// Every warm page the measurement keeps must have read its menus from the
+/// cache and no group facts. It failed with every warm page reading
+/// `menu_link` while the measurement shared the process and the Redis of the
+/// tests beside it, and with the blog pages reading group facts while it
+/// shared their database (B575j).
 #[test]
 fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
     const NAME: &str = NEIGHBOUR_TEST;
@@ -11228,8 +11235,22 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
             }
         }
         let stop = Stop(std::sync::Arc::default());
-        // The neighbour runs where the tests beside the measurement run, never
-        // in a process measuring alone.
+        // The neighbours run where the tests beside the measurement run,
+        // never in a process measuring alone.
+        let _turn = if measuring_alone(NAME) {
+            None
+        } else {
+            let app = host_app();
+            let turn = CACHE_TURN.read().await;
+            ensure_item_type(app).await;
+            let network_type = group_type_name(app, "b575j");
+            app.state
+                .groups()
+                .save_type(&group_type_named(&network_type, GroupVisibility::Public))
+                .await
+                .expect("save the neighbour's network group type");
+            Some(turn)
+        };
         let neighbour = (!measuring_alone(NAME)).then(|| {
             let stop = stop.0.clone();
             tokio::spawn(async move {
@@ -11250,6 +11271,13 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
                         .any(|statement| statement.contains(" from menu_link ")),
                     "the warm {page} read its menus again, so a neighbour's cache \
                      clear reached the measurement: {statements:#?}"
+                );
+                assert!(
+                    !statements
+                        .iter()
+                        .any(|statement| statement.contains(" from group_relationship ")),
+                    "the warm {page} read group facts, so a neighbour's group type \
+                     reached the measurement: {statements:#?}"
                 );
             }
         })
