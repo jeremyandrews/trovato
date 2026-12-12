@@ -763,6 +763,12 @@ fn read_query(
 /// A feed path of `display` that another gather's feed already declares, or
 /// whose derived Atom path another gather's already derives: refused here,
 /// naming that gather, rather than skipped by the router at the next start.
+///
+/// Compared by audience, as the live routes serve them: in `host` mode a
+/// blog's own gather only with the shared gathers and that blog's own, a
+/// shared gather with every gather. The owner is the one the save will store
+/// ([`GatherService::owner_on_save`]). A blog is named from the domain
+/// directory in memory, so a refusal reads nothing more from the database.
 fn feed_path_errors(
     state: &AppState,
     query_id: &str,
@@ -773,9 +779,28 @@ fn feed_path_errors(
     if display.feed.is_none() {
         return Vec::new();
     }
-    GatherService::validate_feed_paths(query_id, display, &state.gather().list_queries())
-        .into_iter()
-        .map(ValidationError::form)
+    let gather = state.gather();
+    let audiences = gather.audiences();
+    let refusals = GatherService::feed_path_refusals(
+        query_id,
+        display,
+        gather.owner_on_save(query_id),
+        &audiences,
+        super::live::is_host_mode(state),
+    );
+    let domains = state.tenant_domains();
+    let blog_name = |blog: uuid::Uuid| {
+        domains
+            .address_of(blog)
+            .and_then(|host| domains.lookup(&host))
+            .map_or_else(
+                || blog.to_string(),
+                |tenant| tenant.machine_name.to_string(),
+            )
+    };
+    refusals
+        .iter()
+        .map(|refusal| ValidationError::form(refusal.message(&blog_name)))
         .collect()
 }
 

@@ -256,14 +256,9 @@ struct Audiences {
 
 impl Audiences {
     fn of(gather: &crate::gather::GatherService) -> Self {
-        let mut shared: Vec<GatherQuery> = Vec::new();
-        let mut owned: BTreeMap<Uuid, Vec<GatherQuery>> = BTreeMap::new();
-        for (query, owner) in gather.all_queries_with_owners() {
-            match owner {
-                Some(owner) => owned.entry(owner).or_default().push(query),
-                None => shared.push(query),
-            }
-        }
+        // The split the checks before a save compare by, too
+        // (`GatherService::validate_feed_paths_beside`).
+        let crate::gather::GatherAudiences { shared, mut owned } = gather.audiences();
         let taken: std::collections::HashSet<String> =
             shared.iter().flat_map(claimed_paths).collect();
         for (tenant, own) in &mut owned {
@@ -304,7 +299,9 @@ fn claimed_paths(query: &GatherQuery) -> Vec<String> {
     paths
 }
 
-fn is_host_mode(state: &AppState) -> bool {
+/// Whether `state` resolves blogs by host (`host` mode): where each blog's
+/// own gathers are served apart.
+pub(crate) fn is_host_mode(state: &AppState) -> bool {
     matches!(
         state.runtime().tenant_resolution,
         crate::middleware::TenantResolution::Host
