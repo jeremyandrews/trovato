@@ -1,0 +1,103 @@
+# The persistent Trovato hosted network install on the Studio (Compose project
+# trovato-hosted). Created by BG33 on 2026-12-11. Never reset, prune or remove
+# it or its volumes: other runs keep their blogs on it. Secrets come from
+# install.env (mode 0600) by interpolation, so every compose command names it:
+#   docker compose -p trovato-hosted --project-directory /Users/jandrews/trovato-hosted \
+#     --env-file /Users/jandrews/trovato-hosted/install.env <command>
+# Take the lock (README.md) before up, restart, upgrade or load.
+name: trovato-hosted
+
+x-kernel: &kernel
+  # nightly-a050b15 (kernel a050b1509906d0c24dfd52ec91cb34b09806c72f), index digest.
+  image: ghcr.io/jeremyandrews/trovato@sha256:dd657f727f0211b0e116d75928a309327813dd4eaa0be827ce84cb04da45e0c6
+  restart: unless-stopped
+  environment:
+    DATABASE_URL: postgres://trovato:${POSTGRES_PASSWORD:?install.env}@postgres:5432/trovato
+    REDIS_URL: redis://redis:6379
+    PORT: "3000"
+    RUST_LOG: info,sqlx=warn
+    TENANT_RESOLUTION_METHOD: host
+    NETWORK_HOST: trovato.site
+    BASE_DOMAIN: trovato.blog
+    SITE_URL: http://trovato.site:3100
+    COOKIE_SECURE: never
+    CRON_KEY: ${CRON_KEY:?install.env}
+    # The image's catalogue first, then site plugins assembled on the host.
+    PLUGINS_DIR: /app/plugins:/plugins-extra
+    TEMPLATES_DIR: /app/templates
+    STATIC_DIR: /app/static
+    FILE_STORAGE: local
+    UPLOADS_DIR: /data/uploads
+    SMTP_HOST: mailpit
+    SMTP_PORT: "1025"
+    SMTP_ENCRYPTION: none
+    SMTP_FROM_EMAIL: network@example.invalid
+  volumes:
+    - uploads:/data/uploads
+    - ./plugins-extra:/plugins-extra:ro
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: trovato
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?install.env}
+      POSTGRES_DB: trovato
+    volumes:
+      - pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trovato"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:v1.34.0
+    restart: unless-stopped
+    volumes:
+      - mail:/data
+    environment:
+      MP_DATABASE: /data/mailpit.db
+    ports:
+      - "127.0.0.1:3101:8025"   # Mailpit UI: loopback only, it holds mail
+
+  trovato:
+    <<: *kernel
+    command: ["./trovato", "serve"]
+    ports:
+      - "0.0.0.0:3100:3000"     # HTTP: the home LAN reaches it on the Studio's address
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+
+  cron:
+    <<: *kernel
+    entrypoint: ["sh", "-c", "while :; do sleep 60; curl -fsS -o /dev/null -X POST -H 'Host: trovato.site' \"http://trovato:3000/cron/$$CRON_KEY\" || echo cron tick failed; done"]
+    depends_on:
+      trovato: { condition: service_healthy }
+    healthcheck:
+      disable: true
+
+volumes:
+  pg:
+  redis:
+  mail:
+  uploads:
