@@ -364,7 +364,6 @@ struct BlogB {
 
 /// Callers take [`ensure_item_type`] first, before any blog is seeded.
 async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
-    let author = app.account_on(tenant, author).await;
     let marker = format!("bg4dmark{}", &Uuid::now_v7().simple().to_string()[20..]);
 
     let item = create_item(app, &format!("{marker} item"), author).await;
@@ -460,6 +459,8 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
     // `item_revision` rows are immutable to a normal session (a trigger
     // refuses every update), so the move runs as a replica session, which
     // skips that trigger, in one transaction of its own.
+    // The rows are written as `author` and move to B as B's own account.
+    let b_author = app.account_on(tenant, author).await;
     let mut tx = app.db.begin().await.expect("begin move onto B");
     sqlx::query("SET LOCAL session_replication_role = replica")
         .execute(&mut *tx)
@@ -477,6 +478,18 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
             .execute(&mut *tx)
             .await
             .expect("move onto B");
+    }
+    for sql in [
+        "UPDATE item SET author_id = $1 WHERE id = $2",
+        "UPDATE item_revision SET author_id = $1 WHERE item_id = $2",
+        "UPDATE comment SET author_id = $1 WHERE item_id = $2",
+    ] {
+        sqlx::query(sql)
+            .bind(b_author)
+            .bind(item)
+            .execute(&mut *tx)
+            .await
+            .expect("B's own author");
     }
     sqlx::query("UPDATE item SET current_revision_id = $1 WHERE id = $2")
         .bind(second_revision)
