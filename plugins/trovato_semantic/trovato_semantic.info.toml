@@ -1,5 +1,5 @@
 name = "trovato_semantic"
-description = "Semantic search: answers semantic Gather filters from the embedding tables it owns"
+description = "Semantic search: writes item embeddings and answers semantic Gather filters from the embedding tables it owns"
 version = "0.107.0"
 api_version = "0.107"
 default_enabled = false
@@ -8,6 +8,10 @@ dependencies = []
 [taps]
 implements = [
     "tap_ranked_candidates",
+    "tap_item_update_index",
+    "tap_queue_info",
+    "tap_queue_worker",
+    "tap_cron",
     "tap_menu",
     "tap_page",
 ]
@@ -23,10 +27,15 @@ files = [
     "migrations/002_item_embed_status.sql",
 ]
 
-# `db` reads the plugin's own tables and runs the similarity query
-# (`db.similarity-search`, which refuses a table this plugin does not own);
-# `logging` is the failure trail. No `http`, no `ai-api`: the kernel embeds the
-# filter's text and hands this plugin the vector. No `raw_sql`.
+# `db` reads and writes the plugin's own tables, runs the similarity query
+# (`db.similarity-search`) and stores a vector (`db.store-embedding`); both
+# refuse a table this plugin does not own. `ai-api` asks the AI provider for
+# an embedding, in the background (`ai_background`) from the queue worker.
+# `item-api` reads the item to embed (`item_background`, as the worker has no
+# user), `queue` queues the jobs, `variables` keeps the cron sweep's place and
+# `logging` is the failure trail. No `http`, no `raw_sql`.
 [capabilities]
-host_interfaces = ["db", "logging"]
+host_interfaces = ["db", "logging", "ai-api", "item-api", "queue", "variables"]
 db_tables = ["item_embeddings", "item_embed_status"]
+ai_background = true
+item_background = true
