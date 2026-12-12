@@ -45,6 +45,7 @@ pub mod reserved_path;
 pub mod role;
 pub mod session_registry;
 pub mod tenant_service;
+pub mod text_translate;
 pub mod tile;
 pub mod totp;
 pub mod url_alias;

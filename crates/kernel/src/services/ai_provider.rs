@@ -232,6 +232,7 @@ pub(crate) enum KernelAiSource {
     Sentiment,
     ItemEmbedding,
     SemanticFilter,
+    Translate,
 }
 
 impl KernelAiSource {
@@ -246,10 +247,11 @@ impl KernelAiSource {
             Self::Sentiment => ("kernel_search_sentiment", AiFeature::Search),
             Self::ItemEmbedding => ("__kernel_embed", AiFeature::Search),
             Self::SemanticFilter => ("kernel_semantic_search", AiFeature::Search),
+            Self::Translate => ("translate", AiFeature::Generation),
         }
     }
 
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::VisitorChat,
         Self::Assistant,
         Self::WritingAssist,
@@ -257,6 +259,7 @@ impl KernelAiSource {
         Self::Sentiment,
         Self::ItemEmbedding,
         Self::SemanticFilter,
+        Self::Translate,
     ];
 }
 
@@ -2268,7 +2271,9 @@ mod tests {
                     AiOperationType::Chat => match origin {
                         KernelAiSource::Assistant => AiFeature::Assistant,
                         KernelAiSource::VisitorChat => AiFeature::VisitorChat,
-                        KernelAiSource::WritingAssist => AiFeature::Generation,
+                        KernelAiSource::WritingAssist | KernelAiSource::Translate => {
+                            AiFeature::Generation
+                        }
                         KernelAiSource::Search
                         | KernelAiSource::ItemEmbedding
                         | KernelAiSource::SemanticFilter
