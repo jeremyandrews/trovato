@@ -540,7 +540,8 @@ async fn chain(app: &TestApp, item_id: Uuid, first: Uuid, second: Uuid) {
     }
 }
 
-/// A chain one comment a page, its pages warm but for the user cache.
+/// A chain one comment a page, on an item a member of the test's own wrote,
+/// its pages warm but for the user cache.
 struct DeepThread {
     /// The author of the even depths, the depth 4 reply's included.
     first: Uuid,
@@ -565,7 +566,13 @@ async fn deep_thread(app: &TestApp) -> DeepThread {
         .await
         .unwrap();
     let paged_type = content_type(app, serde_json::json!({ "comment_per_page": 1 })).await;
-    let paged = item_by(app, &paged_type, Uuid::nil()).await;
+    // Written by a member of its own, never the anonymous account every
+    // other test's items share: another test's page then cannot load this
+    // page's author into the process's user cache, so the count is this
+    // page's alone. Nor is the author anyone else this page reads, so a
+    // clear arriving partway through the page reads nobody twice.
+    let (_, owner) = member(app).await;
+    let paged = item_by(app, &paged_type, owner).await;
     chain(app, paged, first, second).await;
     let uri = format!("/item/{paged}");
     // Everything but the user cache warm, for both pages.
