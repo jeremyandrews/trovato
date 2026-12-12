@@ -270,10 +270,25 @@ fn a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server() {
 /// A TCP proxy in front of the test Redis that can be cut: while it is down
 /// it closes every connection it holds and every new one at once, which is
 /// what a server cut off from Redis sees.
+///
+/// The cut is synchronous: [`Self::set_down`] returns only once every relay
+/// has ended and dropped both its sockets, so nothing a client sends after
+/// that reaches Redis. Signalling the relays and returning was not enough: a
+/// relay's task runs when the runtime gets to it, and until then it went on
+/// relaying, so a bump sent just after the cut could reach Redis while its
+/// reply was dropped (B575i).
 struct RedisCut {
     addr: std::net::SocketAddr,
     down: tokio::sync::watch::Sender<bool>,
+    /// The relays of the connections accepted while up. The accept loop
+    /// checks `down` and adds a relay under this lock, and a cut sets `down`
+    /// and takes them under it, so no connection is relayed that the cut
+    /// does not wait for.
+    relays: Relays,
 }
+
+/// A [`RedisCut`]'s relays, one task per connection.
+type Relays = std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
 
 /// How slow a [`RedisCut`]'s relays are, for the tests that force a race.
 #[derive(Clone, Copy, Default)]
@@ -302,43 +317,25 @@ impl RedisCut {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (down, _) = tokio::sync::watch::channel(false);
+        let relays: Relays = std::sync::Arc::default();
         let watch = down.clone();
+        let accepted = std::sync::Arc::clone(&relays);
         tokio::spawn(async move {
             loop {
-                let Ok((mut inbound, _)) = listener.accept().await else {
+                let Ok((inbound, _)) = listener.accept().await else {
                     return;
                 };
-                let mut cut = watch.subscribe();
+                let mut relays = accepted.lock().unwrap();
+                let cut = watch.subscribe();
                 if *cut.borrow() {
                     drop(inbound);
                     continue;
                 }
-                let target = target.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = async {
-                            if !timing.connect_delay.is_zero() {
-                                tokio::time::sleep(timing.connect_delay).await;
-                            }
-                            let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await
-                            else {
-                                return;
-                            };
-                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-                        } => {}
-                        _ = async {
-                            let _ = cut.wait_for(|down| *down).await;
-                            // Even a zero sleep waits for the timer's next
-                            // tick, a millisecond of relaying.
-                            if !timing.notice_lag.is_zero() {
-                                tokio::time::sleep(timing.notice_lag).await;
-                            }
-                        } => {}
-                    }
-                });
+                relays.retain(|relay| !relay.is_finished());
+                relays.push(tokio::spawn(relay(inbound, target.clone(), cut, timing)));
             }
         });
-        Self { addr, down }
+        Self { addr, down, relays }
     }
 
     fn client(&self) -> redis::Client {
@@ -349,8 +346,52 @@ impl RedisCut {
         .unwrap()
     }
 
-    fn set_down(&self, down: bool) {
-        self.down.send_replace(down);
+    /// Cut the proxy (`true`) or restore it. A cut returns once every relay
+    /// has noticed it and ended, its sockets dropped.
+    async fn set_down(&self, down: bool) {
+        let relays = {
+            let mut relays = self.relays.lock().unwrap();
+            self.down.send_replace(down);
+            if !down {
+                return;
+            }
+            std::mem::take(&mut *relays)
+        };
+        for relay in relays {
+            relay.await.unwrap();
+        }
+    }
+}
+
+/// Relay one connection to Redis until either side closes it or the proxy
+/// is cut, whichever comes first once the relay notices the cut.
+async fn relay(
+    mut inbound: tokio::net::TcpStream,
+    target: String,
+    mut cut: tokio::sync::watch::Receiver<bool>,
+    timing: CutTiming,
+) {
+    tokio::select! {
+        // A cut it has noticed ends the relay before it passes on another
+        // byte.
+        biased;
+        _ = async {
+            let _ = cut.wait_for(|down| *down).await;
+            // Even a zero sleep waits for the timer's next tick, a
+            // millisecond of relaying.
+            if !timing.notice_lag.is_zero() {
+                tokio::time::sleep(timing.notice_lag).await;
+            }
+        } => {}
+        _ = async {
+            if !timing.connect_delay.is_zero() {
+                tokio::time::sleep(timing.connect_delay).await;
+            }
+            let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await else {
+                return;
+            };
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+        } => {}
     }
 }
 
@@ -376,6 +417,11 @@ async fn watch_in_step(
     writer: &std::sync::Arc<trovato_kernel::cache::generation::Generations>,
     other: &std::sync::Arc<trovato_kernel::cache::generation::Generations>,
 ) -> tokio::sync::mpsc::UnboundedReceiver<CacheKind> {
+    // From a baseline, as a server starts: without one, the watcher's first
+    // read clears every kind, items included, whether or not the bump below
+    // has landed. With one, a clear of items means the bump has landed and
+    // the other server has read it.
+    other.take_baseline().await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     other.spawn_watcher(move |kind| {
         let tx = tx.clone();
@@ -384,17 +430,13 @@ async fn watch_in_step(
         }
     });
 
-    // Bump until the other server clears items: from then on it has a
-    // value it saw.
-    let mut synced = false;
-    for _ in 0..10 {
-        writer.bump(CacheKind::Items);
-        if cleared_within_deadline(&mut rx, CacheKind::Items).await {
-            synced = true;
-            break;
-        }
-    }
-    assert!(synced, "the other server never cleared items after a bump");
+    // One bump, so none is left on its way once the other server has
+    // cleared for it.
+    writer.bump(CacheKind::Items);
+    assert!(
+        cleared_within_deadline(&mut rx, CacheKind::Items).await,
+        "the other server never cleared items after a bump"
+    );
     drain_after_settle(&mut rx).await;
     rx
 }
@@ -429,7 +471,7 @@ fn nothing_reaches_redis_through_a_cut_once_set_down_returns() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        cut.set_down(true);
+        cut.set_down(true).await;
         writer.bump(CacheKind::Items);
         let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
         loop {
@@ -504,7 +546,7 @@ fn a_bump_that_fails_while_redis_is_unreachable_arrives_after_reconnect() {
         let mut rx = watch_in_step(&writer, &other).await;
 
         // Cut the writer off, and write.
-        cut.set_down(true);
+        cut.set_down(true).await;
         writer.bump(CacheKind::Items);
         let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
         while !writer.owes(CacheKind::Items) {
@@ -521,7 +563,7 @@ fn a_bump_that_fails_while_redis_is_unreachable_arrives_after_reconnect() {
         );
 
         // Redis answers the writer again: the owed bump goes out.
-        cut.set_down(false);
+        cut.set_down(false).await;
         assert!(
             cleared_within_deadline(&mut rx, CacheKind::Items).await,
             "the owed bump did not reach the other server within {CLEAR_DEADLINE:?} of Redis answering"
@@ -544,7 +586,7 @@ fn a_watcher_that_starts_while_redis_is_unreachable_clears_on_its_first_read() {
     let key = format!("cache:gen:test:{}", Uuid::now_v7());
     with_own_runtime_then_delete(&[key.as_str()], async {
         let cut = RedisCut::start().await;
-        cut.set_down(true);
+        cut.set_down(true).await;
 
         let late = Generations::new(cut.client(), key.clone());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -564,7 +606,7 @@ fn a_watcher_that_starts_while_redis_is_unreachable_clears_on_its_first_read() {
             "nothing can be cleared while Redis is cut off"
         );
 
-        cut.set_down(false);
+        cut.set_down(false).await;
         assert!(
             cleared_within_deadline(&mut rx, CacheKind::Items).await,
             "the first read after Redis answered did not clear items within {CLEAR_DEADLINE:?}"
