@@ -27,6 +27,11 @@
 //! `permission`, then dispatched to the **owning plugin's** `tap_page` with a
 //! live services handle and the authenticated user, so the tap can write.
 //!
+//! Plugins may declare the same route shape (BG53): one route is registered
+//! per method and shape, and it chooses the plugin per request, the one the
+//! request's blog runs (see [`build_plugin_routes`]). No route a plugin
+//! declares can make the build panic.
+//!
 //! # Security posture
 //!
 //! - **Permission.** The menu entry's `permission` field is the gate, checked
@@ -105,7 +110,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Multipart, OriginalUri, Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{MethodFilter, MethodRouter, on},
 };
 use rand::RngCore;
 use tower_sessions::Session;
@@ -191,33 +196,287 @@ pub fn warn_unreachable_callbacks(menus: &[MenuDefinition]) {
 
 /// Build a router serving every plugin page route (`handler_type = "route"`).
 ///
-/// Called once at startup, after `tap_menu` has populated the registry — the
-/// same shape [`crate::routes::gather_routes::build_gather_route_router`] uses
-/// for gather route aliases.
-///
-/// Entries are skipped, with a warning, when they are unusable rather than
-/// merely absent: no `callback` (the plugin declared an api route and named no
-/// handler), a path that is not absolute, an unsupported method, or a path that
-/// collides with one already registered — axum panics on a route conflict, and a
-/// plugin must not be able to take the process down by declaring a duplicate.
+/// [`build_plugin_routes`] with nothing beside the plugins' own routes to
+/// check against: what a test of the plugin routes alone builds.
 pub fn build_plugin_api_router(
     menus: &[MenuDefinition],
     upload_body_limit: usize,
 ) -> Router<AppState> {
-    let mut router = Router::new();
-    let (served, skipped) = served_api_entries(menus);
+    build_plugin_routes(menus, upload_body_limit, &RouteChecks::default()).router
+}
 
-    for (menu, reason) in skipped {
-        tracing::warn!(
-            plugin = %menu.plugin,
-            path = %menu.path,
-            method = %menu.method,
-            "skipping api menu entry: {reason}"
-        );
+/// What a plugin route is checked against besides the other plugin routes.
+#[derive(Default)]
+pub struct RouteChecks<'a> {
+    /// The kernel's own routes. A plugin route at a path they answer is
+    /// skipped: the plugin routes are only reached when the kernel's routes
+    /// match nothing, so it could never be served.
+    pub kernel: Option<&'a KernelProbe>,
+    /// The routes the plugin routes are merged with (gather routes, feeds
+    /// and owned vocabulary routes). A plugin route axum refuses beside them
+    /// is skipped, so the merge cannot panic.
+    pub beside: Option<Router<AppState>>,
+}
+
+/// The plugin routes the router serves, and the ones it skipped.
+pub struct PluginRoutes {
+    /// One route per route shape, each choosing its plugin per request.
+    pub router: Router<AppState>,
+    /// Every entry not served, with the reason.
+    pub skipped: Vec<SkippedRoute>,
+}
+
+/// A plugin route the router does not serve, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SkippedRoute {
+    /// The plugin that declared it.
+    pub plugin: String,
+    /// The method as declared.
+    pub method: String,
+    /// The path as declared.
+    pub path: String,
+    /// Why it is not served.
+    pub reason: String,
+}
+
+/// Why a route at a kernel path is skipped.
+const KERNEL_PATH: &str = "the kernel serves this path";
+/// Why a route axum refuses beside the gather, feed and vocabulary routes is
+/// skipped.
+const BESIDE_PATH: &str = "a gather, feed or owned vocabulary route conflicts with this path";
+/// Why a route axum refuses beside the other plugin routes is skipped.
+const REFUSED_PATH: &str =
+    "the router refuses this path (it is malformed or conflicts with another plugin route)";
+
+/// Build a router serving every plugin page route (`handler_type = "route"`),
+/// and report what it skipped.
+///
+/// Called whenever the live routes are built (`routes::live`), after
+/// `tap_menu` has populated the registry.
+///
+/// Plugins may declare the same route shape (BG53): `/group/:id` from one and
+/// `/group/:slug` from another are one route to axum, which panics when asked
+/// to register both. [`served_api_entries`] groups them, this registers one
+/// route per shape, and the route picks the plugin per request
+/// (`SharedRoute::choose`): the one that runs on the request's blog, and
+/// off a blog the first in registry order (plugin weight, then name). Each
+/// plugin is handed the parameters under the names it declared.
+///
+/// Entries are skipped, with a warning logged once per process, when they are
+/// unusable rather than merely absent: no `callback`, a path that is not
+/// absolute, an unsupported method, a second entry of one plugin for a method
+/// and shape it already declared, a path the kernel serves, or a path axum
+/// refuses (malformed, or conflicting with a route already registered). No
+/// plugin input can make this panic: every registration is tried on a copy
+/// of the router first, and one axum refuses is skipped.
+pub fn build_plugin_routes(
+    menus: &[MenuDefinition],
+    upload_body_limit: usize,
+    checks: &RouteChecks<'_>,
+) -> PluginRoutes {
+    let mut router: Router<AppState> = Router::new();
+    let mut beside = checks.beside.clone();
+    let (served, skipped) = served_api_entries(menus);
+    let mut report: Vec<SkippedRoute> = skipped
+        .into_iter()
+        .map(|(menu, reason)| skipped_route(menu, reason))
+        .collect();
+
+    // One axum route per registered path, holding every method served there,
+    // in the order the paths were first declared.
+    let mut by_path: Vec<Vec<ServedApi<'_>>> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for entry in served {
+        match at.get(&entry.path) {
+            Some(&i) => by_path[i].push(entry),
+            None => {
+                at.insert(entry.path.clone(), by_path.len());
+                by_path.push(vec![entry]);
+            }
+        }
     }
 
-    for entry in served {
-        let mut menu = entry.menu.clone();
+    for entries in by_path {
+        // Each method is checked on its own: a kernel route or a gather at
+        // this path under one method leaves the others served.
+        let mut kept = Vec::with_capacity(entries.len());
+        let mut next_beside = beside.clone();
+        for entry in entries {
+            if checks
+                .kernel
+                .is_some_and(|kernel| kernel.claims(&entry.method, &entry.path))
+            {
+                report.extend(entry.entries.iter().map(|m| skipped_route(m, KERNEL_PATH)));
+                continue;
+            }
+            if let Some(current) = &next_beside {
+                let stand_in = with_method(None, &entry.method, || async { StatusCode::NOT_FOUND });
+                match try_route(current, |router| router.route(&entry.path, stand_in)) {
+                    Some(next) => next_beside = Some(next),
+                    None => {
+                        report.extend(entry.entries.iter().map(|m| skipped_route(m, BESIDE_PATH)));
+                        continue;
+                    }
+                }
+            }
+            kept.push(entry);
+        }
+
+        let mut real: Option<MethodRouter<AppState>> = None;
+        for entry in &kept {
+            let shared = Arc::new(SharedRoute::new(entry));
+            // Choose the plugin, hand it the parameters under its own names,
+            // and serve.
+            let handler = move |state: State<AppState>,
+                                session: Session,
+                                bearer: Option<Extension<ApiTokenAuth>>,
+                                language: Option<Extension<ResolvedLanguage>>,
+                                headers: HeaderMap,
+                                uri: OriginalUri,
+                                method: Method,
+                                Path(params): Path<HashMap<String, String>>,
+                                query: Query<HashMap<String, String>>,
+                                http_request: Request| {
+                let shared = Arc::clone(&shared);
+                async move {
+                    let chosen = shared.choose(&state.0);
+                    let params = chosen.handed(params);
+                    serve(
+                        Arc::clone(&chosen.menu),
+                        state,
+                        session,
+                        bearer,
+                        language,
+                        headers,
+                        uri,
+                        method,
+                        Path(params),
+                        query,
+                        http_request,
+                    )
+                    .await
+                }
+            };
+            real = Some(with_method(real, &entry.method, handler));
+            tracing::debug!(
+                plugins = %entry.entries.iter().map(|m| m.plugin.as_str()).collect::<Vec<_>>().join(", "),
+                path = %entry.path,
+                method = %entry.method,
+                "registered plugin route"
+            );
+        }
+        let (Some(real), Some(entry)) = (real, kept.first()) else {
+            continue;
+        };
+
+        // Every entry kept here has this path.
+        match try_route(&router, |router| router.route(&entry.path, real)) {
+            Some(with_route) => {
+                router = with_route;
+                beside = next_beside;
+            }
+            None => report.extend(
+                kept.iter()
+                    .flat_map(|entry| &entry.entries)
+                    .map(|m| skipped_route(m, REFUSED_PATH)),
+            ),
+        }
+    }
+
+    for skipped in &report {
+        warn_skipped_once(skipped);
+    }
+
+    // Axum refuses a body over its 2 MB framework default before any handler
+    // runs, whatever this module checks later, so the ceiling is raised here
+    // to admit both cases `serve` handles: a body up to `MAX_REQUEST_BODY`
+    // (B181), and a `multipart/form-data` upload up to the upload body limit,
+    // the number `/file/upload` is layered with. Neither is loosened: `serve`
+    // still enforces `MAX_REQUEST_BODY` on a non-multipart body and
+    // the upload body limit on a multipart one, after this layer admits it.
+    PluginRoutes {
+        router: router.layer(DefaultBodyLimit::max(
+            MAX_REQUEST_BODY.max(upload_body_limit),
+        )),
+        skipped: report,
+    }
+}
+
+fn skipped_route(menu: &MenuDefinition, reason: &str) -> SkippedRoute {
+    SkippedRoute {
+        plugin: menu.plugin.clone(),
+        method: menu.method.to_ascii_uppercase(),
+        path: menu.path.clone(),
+        reason: reason.to_string(),
+    }
+}
+
+/// Log a skipped route once per process: the live routes are rebuilt for
+/// every blog that owns a gather and on every change, and the reason does
+/// not change between builds.
+fn warn_skipped_once(skipped: &SkippedRoute) {
+    static WARNED: std::sync::LazyLock<parking_lot::Mutex<HashSet<SkippedRoute>>> =
+        std::sync::LazyLock::new(Default::default);
+    if WARNED.lock().insert(skipped.clone()) {
+        tracing::warn!(
+            plugin = %skipped.plugin,
+            path = %skipped.path,
+            method = %skipped.method,
+            "skipping plugin route: {}",
+            skipped.reason
+        );
+    }
+}
+
+/// `add` applied to a copy of `router`, or `None` when axum refuses the
+/// route it adds (a malformed path, or one conflicting with a route already
+/// there): axum says so by panicking, and the panic is contained here, on
+/// the copy, so the router passed in is left as it was.
+fn try_route(
+    router: &Router<AppState>,
+    add: impl FnOnce(Router<AppState>) -> Router<AppState>,
+) -> Option<Router<AppState>> {
+    let copy = router.clone();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || add(copy))).ok()
+}
+
+/// `existing` with `handler` added for `method`, one of the four
+/// [`served_api_entries`] admits (anything else is taken as `DELETE`, the
+/// last of them).
+fn with_method<H, T>(
+    existing: Option<MethodRouter<AppState>>,
+    method: &str,
+    handler: H,
+) -> MethodRouter<AppState>
+where
+    H: axum::handler::Handler<T, AppState>,
+    T: 'static,
+{
+    let filter = match method {
+        "GET" => MethodFilter::GET,
+        "POST" => MethodFilter::POST,
+        "PUT" => MethodFilter::PUT,
+        _ => MethodFilter::DELETE,
+    };
+    match existing {
+        Some(router) => router.on(filter, handler),
+        None => on(filter, handler),
+    }
+}
+
+/// One plugin's entry on a shared route.
+struct Candidate {
+    /// The entry, its request headers normalized.
+    menu: Arc<MenuDefinition>,
+    /// (registered name, declared name) for each path parameter, when the
+    /// plugin declared names other than the route was registered with; empty
+    /// when they are the same.
+    renames: Vec<(String, String)>,
+}
+
+impl Candidate {
+    fn new(menu: &MenuDefinition, registered_path: &str) -> Self {
+        let mut menu = menu.clone();
         let (declared, refused) = declared_request_headers(&menu.request_headers);
         for (name, reason) in refused {
             tracing::warn!(
@@ -228,94 +487,262 @@ pub fn build_plugin_api_router(
             );
         }
         menu.request_headers = declared;
-        let config = Arc::new(menu.clone());
-        let handler = {
-            let config = Arc::clone(&config);
-            move |state: State<AppState>,
-                  session: Session,
-                  bearer: Option<Extension<ApiTokenAuth>>,
-                  language: Option<Extension<ResolvedLanguage>>,
-                  headers: HeaderMap,
-                  uri: OriginalUri,
-                  method: Method,
-                  params: Path<HashMap<String, String>>,
-                  query: Query<HashMap<String, String>>,
-                  http_request: Request| {
-                let config = Arc::clone(&config);
-                async move {
-                    serve(
-                        config,
-                        state,
-                        session,
-                        bearer,
-                        language,
-                        headers,
-                        uri,
-                        method,
-                        params,
-                        query,
-                        http_request,
-                    )
-                    .await
-                }
-            }
+        let own_path = to_axum_path(&menu.path);
+        let registered = param_names(registered_path);
+        let own = param_names(&own_path);
+        let renames = if registered == own {
+            Vec::new()
+        } else {
+            registered
+                .into_iter()
+                .zip(own)
+                .map(|(r, d)| (r.to_string(), d.to_string()))
+                .collect()
         };
-
-        let route = match entry.method.as_str() {
-            "GET" => get(handler),
-            "POST" => post(handler),
-            "PUT" => put(handler),
-            _ => delete(handler),
-        };
-
-        tracing::debug!(
-            plugin = %menu.plugin,
-            path = %entry.path,
-            method = %entry.method,
-            callback = %menu.callback,
-            "registered plugin api route"
-        );
-        router = router.route(&entry.path, route);
+        Self {
+            menu: Arc::new(menu),
+            renames,
+        }
     }
 
-    // Axum refuses a body over its 2 MB framework default before any handler
-    // runs, whatever this module checks later, so the ceiling is raised here
-    // to admit both cases `serve` handles: a body up to `MAX_REQUEST_BODY`
-    // (B181), and a `multipart/form-data` upload up to the upload body limit,
-    // the number `/file/upload` is layered with. Neither is loosened: `serve`
-    // still enforces `MAX_REQUEST_BODY` on a non-multipart body and
-    // the upload body limit on a multipart one, after this layer admits it.
-    router.layer(DefaultBodyLimit::max(
-        MAX_REQUEST_BODY.max(upload_body_limit),
-    ))
+    /// The route's parameters under the names this plugin declared, each
+    /// value moved, not copied.
+    fn handed(&self, mut params: HashMap<String, String>) -> HashMap<String, String> {
+        if self.renames.is_empty() {
+            return params;
+        }
+        self.renames
+            .iter()
+            .filter_map(|(registered, declared)| {
+                params
+                    .remove(registered)
+                    .map(|value| (declared.clone(), value))
+            })
+            .collect()
+    }
 }
 
-/// A plugin `api` menu entry the kernel serves, with its method upper-cased
-/// and its path in axum's (and OpenAPI's) `{name}` syntax.
+/// The plugins' entries for one method and route shape: usually one; more
+/// when plugins share the shape (BG53).
+struct SharedRoute {
+    /// `GET /group/{}`, for the warning.
+    shape: String,
+    /// The first in registry order (plugin weight, then name).
+    first: Candidate,
+    /// The others, in the same order.
+    rest: Vec<Candidate>,
+}
+
+impl SharedRoute {
+    fn new(entry: &ServedApi<'_>) -> Self {
+        let mut candidates = entry
+            .entries
+            .iter()
+            .map(|menu| Candidate::new(menu, &entry.path));
+        let first = candidates
+            .next()
+            .unwrap_or_else(|| Candidate::new(entry.menu, &entry.path));
+        Self {
+            shape: format!("{} {}", entry.method, entry.shape),
+            first,
+            rest: candidates.collect(),
+        }
+    }
+
+    /// The plugin that serves this request: the first, in registry order,
+    /// enabled in the current scope (on a blog's own host, the one the blog
+    /// runs). With none, the first enabled network wide, so `serve` answers
+    /// with the site's not found page, or the first, which `serve` answers
+    /// with a plain 404. A route with one plugin reads nothing.
+    ///
+    /// When two run on the request's blog the first serves, and a warning
+    /// naming both, the shape and the blog is logged once per process per
+    /// blog and shape.
+    fn choose(&self, state: &AppState) -> &Candidate {
+        if self.rest.is_empty() {
+            return &self.first;
+        }
+        let all = || std::iter::once(&self.first).chain(&self.rest);
+        let mut enabled = all().filter(|c| state.is_plugin_enabled(&c.menu.plugin));
+        let Some(chosen) = enabled.next() else {
+            return all()
+                .find(|c| state.is_network_enabled(&c.menu.plugin))
+                .unwrap_or(&self.first);
+        };
+        if let Some(blog) = crate::tenant_scope::blog_host_tenant()
+            && let Some(also) = enabled.next()
+        {
+            warn_shared_once(blog, &self.shape, &chosen.menu.plugin, &also.menu.plugin);
+        }
+        chosen
+    }
+}
+
+/// Whether this is the first time this process meets two plugins of
+/// `shape` both running on `blog`. Every request to such a blog asks, so a
+/// repeat takes only a read lock and allocates nothing.
+fn first_shared_on(blog: uuid::Uuid, shape: &str) -> bool {
+    static WARNED: std::sync::LazyLock<parking_lot::RwLock<HashMap<String, HashSet<uuid::Uuid>>>> =
+        std::sync::LazyLock::new(Default::default);
+    if WARNED
+        .read()
+        .get(shape)
+        .is_some_and(|blogs| blogs.contains(&blog))
+    {
+        return false;
+    }
+    WARNED
+        .write()
+        .entry(shape.to_string())
+        .or_default()
+        .insert(blog)
+}
+
+/// Log, once per process per blog and shape, that two plugins sharing a
+/// route shape both run on one blog.
+fn warn_shared_once(blog: uuid::Uuid, shape: &str, serving: &str, also: &str) {
+    if first_shared_on(blog, shape) {
+        tracing::warn!(
+            blog = %blog,
+            shape = %shape,
+            serving = %serving,
+            also = %also,
+            "two plugins that declare one route shape both run on this blog; the first by \
+             weight, then name, serves it. Disable one of them on the blog."
+        );
+    }
+}
+
+/// The kernel's own routes, asked which paths they answer without running a
+/// handler: each route is wrapped in a layer that answers at once, so a probe
+/// never reaches a handler or a middleware.
+#[derive(Clone)]
+pub struct KernelProbe(Option<Router>);
+
+/// Set on a probe's answer by a route's stand in.
+#[derive(Clone, Copy)]
+struct ProbeHit;
+
+/// What a kernel route answers a probe with, before anything of its own runs.
+async fn probe_hit(_request: Request, _next: axum::middleware::Next) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.extensions_mut().insert(ProbeHit);
+    response
+}
+
+impl KernelProbe {
+    /// A probe of `kernel`, the kernel's routes with their state applied.
+    pub fn new(kernel: &Router) -> Self {
+        if !kernel.has_routes() {
+            return Self(None);
+        }
+        Self(Some(
+            kernel
+                .clone()
+                .route_layer(axum::middleware::from_fn(probe_hit)),
+        ))
+    }
+
+    /// Whether the kernel answers `method` at `path` (axum syntax), with a
+    /// route of its own or with 405 for a path it serves under another method:
+    /// either way a plugin route there is never reached, since the plugin
+    /// routes are the kernel router's fallback. Each parameter is probed with
+    /// one sample value, so a kernel route of the same shape (or a catch all
+    /// over it) answers; a literal kernel route beside a plugin parameter
+    /// (`/user/login` beside `/user/{name}`) does not. A catch all is probed
+    /// with one segment and with several, and is the kernel's only when both
+    /// are: a kernel `/item/{id}` takes `/item/a` from a plugin's
+    /// `/item/{*rest}`, never `/item/a/b`.
+    pub fn claims(&self, method: &str, path: &str) -> bool {
+        let Some(router) = &self.0 else {
+            return false;
+        };
+        let sample = |rest: &'static str| -> String {
+            path.split('/')
+                .map(|raw| match segment(raw) {
+                    Segment::Literal(literal) => literal,
+                    Segment::Param(_) => "trovato-route-probe",
+                    Segment::CatchAll(_) => rest,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let short = sample("trovato-route-probe");
+        if !Self::answers(router, method, &short) {
+            return false;
+        }
+        let long = sample("trovato-route-probe/a/b/c/d/e/f/g");
+        long == short || Self::answers(router, method, &long)
+    }
+
+    /// Whether `router` answers `method` at the concrete path `sample`.
+    fn answers(router: &Router, method: &str, sample: &str) -> bool {
+        use std::future::Future;
+        let Ok(request) = axum::http::Request::builder()
+            .method(method)
+            .uri(sample)
+            .body(axum::body::Body::empty())
+        else {
+            return false;
+        };
+        let call = tower::ServiceExt::oneshot(router.clone(), request);
+        let mut call = std::pin::pin!(call);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match call.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Ok(response)) => {
+                response.extensions().get::<ProbeHit>().is_some()
+                    || response.status() == StatusCode::METHOD_NOT_ALLOWED
+            }
+            std::task::Poll::Ready(Err(never)) => match never {},
+            // Only a route's own middleware can keep a probe waiting (a 405
+            // runs the method router's layers): the path is the kernel's.
+            std::task::Poll::Pending => true,
+        }
+    }
+}
+
+/// A plugin `route` menu entry the kernel serves, with its method upper-cased
+/// and its path in axum's (and OpenAPI's) `{name}` syntax, and every other
+/// plugin's entry of the same method and route shape.
 pub struct ServedApi<'a> {
-    /// The menu entry as the plugin declared it.
+    /// The menu entry that serves off a blog: the first of [`Self::entries`].
     pub menu: &'a MenuDefinition,
     /// `GET`, `POST`, `PUT` or `DELETE`.
     pub method: String,
-    /// The route path, `/x/{id}` for a declared `/x/:id`.
+    /// The route path as registered, `/x/{id}` for a declared `/x/:id`. When
+    /// plugins name a parameter differently, the name is the first
+    /// registered at that place in the path.
     pub path: String,
+    /// The route shape, every parameter `{}` and every catch all `{*}`.
+    pub shape: String,
+    /// Every plugin's entry of this method and shape, in registry order
+    /// (plugin weight, then name), one per plugin.
+    pub entries: Vec<&'a MenuDefinition>,
 }
 
-/// Which `api` menu entries the kernel serves, and why it skips the rest.
+/// Which `route` menu entries the kernel serves, and why it skips the rest.
 ///
-/// The one rule both the router ([`build_plugin_api_router`]) and the OpenAPI
-/// document read, so the document cannot list a plugin route the router does
-/// not serve. An entry is skipped when it names no callback, its path is not
-/// absolute, its method is not one of the four the router mounts, or it
-/// repeats a method and path already taken: axum panics on a route conflict,
-/// and a plugin must not be able to take the process down by declaring one.
-/// Entries that are not `api` entries are neither served nor reported.
+/// The one rule both the router ([`build_plugin_routes`]) and the OpenAPI
+/// document read, so the document lists each method and route shape once.
+/// The router then skips the groups the kernel, a gather or axum leaves no
+/// room for, and the document leaves out what the server's last build
+/// skipped ([`not_routed`]). An entry is skipped here when it names no
+/// callback, its path is not absolute, its method is not one of the four the
+/// router mounts, its path is malformed (an empty or stray brace), or its
+/// plugin already declared the method and shape. Entries of different plugins with one method and shape
+/// (`/group/:id`, `/group/:slug`) are grouped in one [`ServedApi`], whose
+/// route chooses between them per request. Entries that are not `route`
+/// entries are neither served nor reported.
 pub fn served_api_entries(
     menus: &[MenuDefinition],
 ) -> (Vec<ServedApi<'_>>, Vec<(&MenuDefinition, &'static str)>) {
-    let mut served = Vec::new();
+    let mut served: Vec<ServedApi<'_>> = Vec::new();
     let mut skipped = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut groups: HashMap<(String, String), usize> = HashMap::new();
+    // The parameter name registered at each place in a path, keyed by the
+    // shape of the path up to and including it: one route tree has one name
+    // there, whoever declared it.
+    let mut names: HashMap<String, String> = HashMap::new();
 
     for menu in menus {
         if menu.handler_type != API_HANDLER_TYPE {
@@ -334,15 +761,186 @@ pub fn served_api_entries(
             skipped.push((menu, "unsupported method"));
             continue;
         }
-        let path = to_axum_path(&menu.path);
-        if !seen.insert((method.clone(), path.clone())) {
-            skipped.push((menu, "duplicate method and path"));
+        let declared = to_axum_path(&menu.path);
+        if !well_formed(&declared) {
+            skipped.push((menu, "malformed path"));
             continue;
         }
-        served.push(ServedApi { menu, method, path });
+        let shape = route_shape(&declared);
+        match groups.get(&(method.clone(), shape.clone())) {
+            Some(&at) => {
+                let group = &mut served[at];
+                if group.entries.iter().any(|m| m.plugin == menu.plugin) {
+                    skipped.push((menu, "duplicate method and path"));
+                } else {
+                    group.entries.push(menu);
+                }
+            }
+            None => {
+                let path = registered_path(&declared, &mut names);
+                groups.insert((method.clone(), shape.clone()), served.len());
+                served.push(ServedApi {
+                    menu,
+                    method,
+                    path,
+                    shape,
+                    entries: vec![menu],
+                });
+            }
+        }
     }
 
     (served, skipped)
+}
+
+/// Whether the router skipped `entry`'s group when it registered the routes
+/// (`skipped`, from [`build_plugin_routes`]): the kernel serves its path, or
+/// axum refused it. A group is registered or skipped whole, so one of its
+/// entries listed is the group.
+pub fn not_routed(entry: &ServedApi<'_>, skipped: &[SkippedRoute]) -> bool {
+    skipped.iter().any(|route| {
+        [KERNEL_PATH, BESIDE_PATH, REFUSED_PATH].contains(&route.reason.as_str())
+            && route.plugin == entry.menu.plugin
+            && route.method == entry.method
+            && route.path == entry.menu.path
+    })
+}
+
+/// For each route `plugin` declares that another plugin declares with the
+/// same method and shape, and that the router serves (`skipped` is what it
+/// skipped, [`not_routed`]): (the other plugin, `METHOD /path` as the other
+/// declared it). What a blog's enabling checks before putting `plugin` on a
+/// blog ([`crate::plugin::blog_plugins::enable_for_blog`]).
+pub fn shapes_shared_with(
+    menus: &[MenuDefinition],
+    plugin: &str,
+    skipped: &[SkippedRoute],
+) -> Vec<(String, String)> {
+    let (served, _) = served_api_entries(menus);
+    let mut shared = Vec::new();
+    for entry in served {
+        if !entry.entries.iter().any(|m| m.plugin == plugin) || not_routed(&entry, skipped) {
+            continue;
+        }
+        for other in entry.entries.iter().filter(|m| m.plugin != plugin) {
+            shared.push((
+                other.plugin.clone(),
+                format!("{} {}", entry.method, to_axum_path(&other.path)),
+            ));
+        }
+    }
+    shared
+}
+
+/// One segment of a route path in axum's syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Segment<'a> {
+    /// Matched as written.
+    Literal(&'a str),
+    /// `{name}`: one segment.
+    Param(&'a str),
+    /// `{*name}`: the rest of the path.
+    CatchAll(&'a str),
+}
+
+/// Whether `path` (axum syntax) is one axum could take and its shape says
+/// exactly what it matches: every brace is part of one whole named
+/// `{name}` or `{*name}` segment, or doubled (`{{`, `}}`, a literal brace).
+/// `/x/{}` is not, and is never grouped with `/x/{id}`, whose shape it would
+/// otherwise share.
+fn well_formed(path: &str) -> bool {
+    path.split('/').all(|raw| match segment(raw) {
+        Segment::Literal(literal) => !literal
+            .replace("{{", "")
+            .replace("}}", "")
+            .contains(['{', '}']),
+        Segment::Param(name) | Segment::CatchAll(name) => !name.is_empty(),
+    })
+}
+
+/// What `raw`, one segment of an axum path, is. A segment that is anything
+/// but one whole `{name}` or `{*name}` is a literal here (see
+/// [`well_formed`]).
+fn segment(raw: &str) -> Segment<'_> {
+    let Some(inner) = raw.strip_prefix('{').and_then(|r| r.strip_suffix('}')) else {
+        return Segment::Literal(raw);
+    };
+    if inner.is_empty() || inner.contains(['{', '}']) {
+        return Segment::Literal(raw);
+    }
+    match inner.strip_prefix('*') {
+        Some(name) => Segment::CatchAll(name),
+        None => Segment::Param(inner),
+    }
+}
+
+/// The route shape of `path` (axum syntax): every parameter `{}` and every
+/// catch all `{*}`, so `/group/{id}` and `/group/{slug}` are one shape.
+pub fn route_shape(path: &str) -> String {
+    path.split('/')
+        .map(|raw| match segment(raw) {
+            Segment::Literal(literal) => literal,
+            Segment::Param(_) => "{}",
+            Segment::CatchAll(_) => "{*}",
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The parameter names of `path` (axum syntax), in order.
+fn param_names(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter_map(|raw| match segment(raw) {
+            Segment::Param(name) | Segment::CatchAll(name) => Some(name),
+            Segment::Literal(_) => None,
+        })
+        .collect()
+}
+
+/// `declared` (axum syntax) with each parameter named as the first path
+/// registered with a parameter at that place named it, recorded in `names`.
+/// A name is never used twice in one path: the first path to reach a place
+/// with a name already taken earlier in it (`/pair/{left}/{id}` after
+/// `/pair/{id}`) registers it numbered (`/pair/{id}/{id_2}`), so the route
+/// hands over both values.
+fn registered_path(declared: &str, names: &mut HashMap<String, String>) -> String {
+    let mut prefix = String::new();
+    let mut out = Vec::new();
+    let mut used: HashSet<String> = HashSet::new();
+    for (i, raw) in declared.split('/').enumerate() {
+        if i > 0 {
+            prefix.push('/');
+        }
+        let (marker, declared_name) = match segment(raw) {
+            Segment::Literal(literal) => {
+                prefix.push_str(literal);
+                out.push(literal.to_string());
+                continue;
+            }
+            Segment::Param(name) => ("{}", name),
+            Segment::CatchAll(name) => ("{*}", name),
+        };
+        prefix.push_str(marker);
+        let name = names
+            .entry(prefix.clone())
+            .or_insert_with(|| {
+                let mut name = declared_name.to_string();
+                let mut n = 2;
+                while used.contains(&name) {
+                    name = format!("{declared_name}_{n}");
+                    n += 1;
+                }
+                name
+            })
+            .clone();
+        out.push(if marker == "{}" {
+            format!("{{{name}}}")
+        } else {
+            format!("{{*{name}}}")
+        });
+        used.insert(name);
+    }
+    out.join("/")
 }
 
 /// A route's declared request headers, lowercased, and each name refused
@@ -1912,6 +2510,493 @@ mod tests {
             menu("/ok", "GET", "handler", "route"),      // same path, other method
         ];
         let _router = build_plugin_api_router(&menus, 1024);
+    }
+
+    /// A `route` entry declared by `plugin`.
+    fn declared(plugin: &str, method: &str, path: &str) -> MenuDefinition {
+        MenuDefinition {
+            plugin: plugin.to_string(),
+            ..menu(path, method, "handler", "route")
+        }
+    }
+
+    /// BG53: `/group/:id` and `/group/:slug` are one route shape, which axum
+    /// registers once. Both plugins' entries are kept, as one served route,
+    /// and neither is skipped.
+    #[test]
+    fn two_plugins_declaring_one_shape_are_one_served_route() {
+        let menus = vec![
+            declared("plugin_a", "GET", "/group/:id"),
+            declared("plugin_b", "GET", "/group/:slug"),
+        ];
+        let (served, skipped) = served_api_entries(&menus);
+        let skipped: Vec<_> = skipped
+            .iter()
+            .map(|(menu, reason)| format!("{} {}: {reason}", menu.plugin, menu.path))
+            .collect();
+        assert!(
+            skipped.is_empty(),
+            "a shared shape is not skipped: {skipped:?}"
+        );
+        let paths: Vec<_> = served.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths.len(), 1, "one shape is one route: {paths:?}");
+        let plugins: Vec<_> = served[0]
+            .entries
+            .iter()
+            .map(|m| m.plugin.as_str())
+            .collect();
+        assert_eq!(plugins, ["plugin_a", "plugin_b"], "both, in registry order");
+        assert_eq!(served[0].shape, "/group/{}");
+        assert_eq!(served[0].path, "/group/{id}", "named as first registered");
+    }
+
+    /// A path sharing a parameter's place with another plugin's route takes
+    /// the name registered there, and its plugin is handed the value under
+    /// the name it declared.
+    #[test]
+    fn a_shared_parameter_is_handed_under_the_declared_name() {
+        let menus = vec![
+            declared("a", "GET", "/group/:id"),
+            declared("b", "GET", "/group/:slug/members"),
+            declared("b", "GET", "/group/:slug"),
+        ];
+        let (served, skipped) = served_api_entries(&menus);
+        assert!(skipped.is_empty());
+        let paths: Vec<_> = served.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["/group/{id}", "/group/{id}/members"]);
+        let candidate = Candidate::new(&menus[1], "/group/{id}/members");
+        let params = HashMap::from([("id".to_string(), "x".to_string())]);
+        assert_eq!(
+            candidate.handed(params.clone()),
+            HashMap::from([("slug".to_string(), "x".to_string())])
+        );
+        let same = Candidate::new(&menus[0], "/group/{id}");
+        assert_eq!(same.handed(params.clone()), params, "no rename, as given");
+    }
+
+    /// A plugin's second entry for one method and shape is skipped; another
+    /// method of the same shape is not.
+    #[test]
+    fn one_plugin_declaring_a_shape_twice_is_skipped_once() {
+        let menus = vec![
+            declared("a", "GET", "/x/:id"),
+            declared("a", "GET", "/x/:key"),
+            declared("a", "POST", "/x/:key"),
+        ];
+        let (served, skipped) = served_api_entries(&menus);
+        assert_eq!(served.len(), 2);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0.path, "/x/:key");
+        assert_eq!(skipped[0].1, "duplicate method and path");
+    }
+
+    /// `routes`' paths answering GET, as the kernel's would.
+    fn kernel_of(paths: &[&str]) -> Router {
+        let mut router = Router::new();
+        for path in paths {
+            router = router.route(path, axum::routing::get(|| async { "kernel" }));
+        }
+        router
+    }
+
+    /// The probe says which paths the kernel answers without running a
+    /// handler: the same shape, a catch all over it, or another method at the
+    /// path (405), but not a literal beside a parameter.
+    #[test]
+    fn the_kernel_probe_answers_for_the_kernels_paths() {
+        let probe = KernelProbe::new(&kernel_of(&[
+            "/user/login",
+            "/item/{id}",
+            "/static/{*path}",
+        ]));
+        assert!(probe.claims("GET", "/user/login"));
+        assert!(probe.claims("POST", "/user/login"), "another method: 405");
+        assert!(probe.claims("GET", "/item/{slug}"), "one shape");
+        assert!(probe.claims("GET", "/static/{name}"), "under a catch all");
+        assert!(
+            !probe.claims("GET", "/user/{name}"),
+            "a literal is not a shape"
+        );
+        assert!(!probe.claims("GET", "/free/{x}"));
+        assert!(!KernelProbe::new(&Router::new()).claims("GET", "/user/login"));
+    }
+
+    /// A plugin route on a kernel path, or one axum refuses beside the
+    /// gather routes, is skipped with the reason; the rest are served.
+    #[test]
+    fn a_route_the_kernel_or_a_gather_serves_is_skipped() {
+        let probe = KernelProbe::new(&kernel_of(&["/user/login"]));
+        let gather: Router<AppState> =
+            Router::new().route("/trips/{year}", axum::routing::get(|| async { "gather" }));
+        let menus = vec![
+            declared("a", "GET", "/user/login"),
+            declared("a", "GET", "/trips/:id"),
+            declared("a", "GET", "/probe/:id"),
+        ];
+        let built = build_plugin_routes(
+            &menus,
+            1024,
+            &RouteChecks {
+                kernel: Some(&probe),
+                beside: Some(gather),
+            },
+        );
+        let skipped: Vec<_> = built
+            .skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [("/user/login", KERNEL_PATH), ("/trips/:id", BESIDE_PATH)]
+        );
+        assert!(built.router.has_routes(), "/probe/{{id}} is served");
+    }
+
+    /// Recorded for decision 1 of BG53, tried against axum 0.8 (matchit
+    /// 0.8): a catch all and a parameter at one place are two shapes, but
+    /// axum refuses to register them side by side, so the one registered
+    /// second is skipped, never a panic. Two catch alls under two names are
+    /// one shape, served by one route.
+    #[test]
+    fn a_catch_all_beside_a_parameter_conflicts_and_is_skipped() {
+        let menus = vec![
+            declared("a", "GET", "/files/:id"),
+            declared("b", "GET", "/files/{*rest}"),
+            declared("c", "GET", "/files/{*path}"),
+        ];
+        let (served, _) = served_api_entries(&menus);
+        let shapes: Vec<_> = served.iter().map(|s| s.shape.as_str()).collect();
+        assert_eq!(shapes, ["/files/{}", "/files/{*}"]);
+        let built = build_plugin_routes(&menus, 1024, &RouteChecks::default());
+        let skipped: Vec<_> = built
+            .skipped
+            .iter()
+            .map(|s| (s.plugin.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(skipped, [("b", REFUSED_PATH), ("c", REFUSED_PATH)]);
+
+        let reversed = vec![
+            declared("b", "GET", "/files/{*rest}"),
+            declared("a", "GET", "/files/:id"),
+        ];
+        let built = build_plugin_routes(&reversed, 1024, &RouteChecks::default());
+        let skipped: Vec<_> = built.skipped.iter().map(|s| s.plugin.as_str()).collect();
+        assert_eq!(skipped, ["a"], "the first registered keeps its place");
+    }
+
+    /// A kernel route of one segment does not claim a plugin's catch all at
+    /// the same place: the kernel answers `/item/a`, the plugin `/item/a/b`.
+    /// A kernel catch all does claim it.
+    #[test]
+    fn a_kernel_route_under_a_plugin_catch_all_leaves_it_served() {
+        let probe = KernelProbe::new(&kernel_of(&["/item/{id}", "/static/{*path}"]));
+        assert!(!probe.claims("GET", "/item/{*rest}"));
+        assert!(probe.claims("GET", "/static/{*rest}"));
+        let built = build_plugin_routes(
+            &[declared("a", "GET", "/item/{*rest}")],
+            1024,
+            &RouteChecks {
+                kernel: Some(&probe),
+                beside: None,
+            },
+        );
+        assert!(built.skipped.is_empty(), "{:?}", built.skipped);
+    }
+
+    /// A parameter name taken earlier in a path is not reused later in it:
+    /// `/pair/:left/:id` after `/pair/:id` is registered `/pair/{id}/{id_2}`,
+    /// axum hands over both values, and the plugin gets each under its own
+    /// name.
+    #[tokio::test]
+    async fn a_name_taken_earlier_in_a_path_hands_over_both_values() {
+        let menus = vec![
+            declared("a", "GET", "/pair/:id"),
+            declared("a", "GET", "/pair/:left/:id"),
+        ];
+        let (served, skipped) = served_api_entries(&menus);
+        assert!(skipped.is_empty());
+        let paths: Vec<_> = served.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["/pair/{id}", "/pair/{id}/{id_2}"]);
+
+        let router: Router = Router::new().route(
+            &served[1].path,
+            axum::routing::get(|Path(params): Path<HashMap<String, String>>| async move {
+                let mut pairs: Vec<_> = params.into_iter().collect();
+                pairs.sort();
+                format!("{pairs:?}")
+            }),
+        );
+        let response = tower::ServiceExt::oneshot(
+            router,
+            axum::http::Request::get("/pair/a/b")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let params: HashMap<String, String> = HashMap::from([
+            ("id".to_string(), "a".to_string()),
+            ("id_2".to_string(), "b".to_string()),
+        ]);
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            r#"[("id", "a"), ("id_2", "b")]"#
+        );
+        let candidate = Candidate::new(&menus[1], &served[1].path);
+        assert_eq!(
+            candidate.handed(params),
+            HashMap::from([
+                ("left".to_string(), "a".to_string()),
+                ("id".to_string(), "b".to_string()),
+            ])
+        );
+    }
+
+    /// A gather at a path under one method takes only that method from the
+    /// plugin routes there: another method at the path is served, and the
+    /// two merge.
+    #[test]
+    fn a_gather_at_one_method_leaves_the_others_served() {
+        let gather: Router<AppState> =
+            Router::new().route("/trips", axum::routing::get(|| async { "gather" }));
+        let menus = vec![
+            declared("a", "GET", "/trips"),
+            declared("a", "POST", "/trips"),
+        ];
+        let built = build_plugin_routes(
+            &menus,
+            1024,
+            &RouteChecks {
+                kernel: None,
+                beside: Some(gather.clone()),
+            },
+        );
+        let skipped: Vec<_> = built
+            .skipped
+            .iter()
+            .map(|s| (s.method.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(skipped, [("GET", BESIDE_PATH)]);
+        assert!(built.router.has_routes(), "POST /trips is served");
+        let merged =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gather.merge(built.router)));
+        assert!(
+            merged.is_ok(),
+            "the gather's GET and the plugin's POST merge"
+        );
+    }
+
+    /// A path with an empty or stray brace is skipped as malformed, in
+    /// either order, and never grouped with the well formed route whose
+    /// shape it would otherwise share.
+    #[test]
+    fn a_malformed_path_is_skipped_and_never_grouped() {
+        for menus in [
+            vec![
+                declared("x", "GET", "/x/{}"),
+                declared("y", "GET", "/x/:id"),
+            ],
+            vec![
+                declared("y", "GET", "/x/:id"),
+                declared("x", "GET", "/x/{}"),
+            ],
+        ] {
+            let (served, skipped) = served_api_entries(&menus);
+            let skipped: Vec<_> = skipped
+                .iter()
+                .map(|(m, r)| (m.plugin.as_str(), *r))
+                .collect();
+            assert_eq!(skipped, [("x", "malformed path")]);
+            let served: Vec<Vec<&str>> = served
+                .iter()
+                .map(|s| s.entries.iter().map(|m| m.plugin.as_str()).collect())
+                .collect();
+            assert_eq!(served, [vec!["y"]]);
+        }
+        for path in ["/x/:", "/x/{*}", "/x/a{b", "/x/{a}b"] {
+            let menus = [declared("x", "GET", path)];
+            let (served, skipped) = served_api_entries(&menus);
+            assert!(served.is_empty(), "{path} served");
+            assert_eq!(skipped[0].1, "malformed path", "{path}");
+        }
+        let menus = [declared("x", "GET", "/x/{{a}}")];
+        let (served, _) = served_api_entries(&menus);
+        assert_eq!(served.len(), 1, "a doubled brace is a literal brace");
+    }
+
+    /// A shape two plugins declare counts as shared only when the router
+    /// serves it: a route both declare at a kernel path is served by neither.
+    #[test]
+    fn a_shape_the_router_skips_is_shared_by_no_one() {
+        let probe = KernelProbe::new(&kernel_of(&["/user/login"]));
+        let menus = vec![
+            declared("a", "GET", "/user/login"),
+            declared("b", "GET", "/user/login"),
+            declared("a", "GET", "/probe/:id"),
+            declared("b", "GET", "/probe/:slug"),
+        ];
+        let skipped = build_plugin_routes(
+            &menus,
+            1024,
+            &RouteChecks {
+                kernel: Some(&probe),
+                beside: None,
+            },
+        )
+        .skipped;
+        assert_eq!(
+            shapes_shared_with(&menus, "b", &skipped),
+            [("a".to_string(), "GET /probe/{id}".to_string())]
+        );
+        assert_eq!(
+            shapes_shared_with(&menus, "b", &[]).len(),
+            2,
+            "both, with nothing skipped"
+        );
+    }
+
+    /// The API document leaves out a plugin route the router skipped.
+    #[test]
+    fn the_api_document_lists_only_routes_the_router_serves() {
+        let menus = vec![
+            declared("a", "GET", "/files/:id"),
+            declared("b", "GET", "/files/{*rest}"),
+        ];
+        let paths = |doc: &serde_json::Value| -> Vec<String> {
+            doc["paths"]
+                .as_object()
+                .map(|paths| {
+                    paths
+                        .keys()
+                        .filter(|p| p.starts_with("/files/"))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let skipped = build_plugin_routes(&menus, 1024, &RouteChecks::default()).skipped;
+        let document =
+            crate::routes::route_metadata::RouteRegistry::openapi_document(&menus, &skipped);
+        assert_eq!(paths(&document), ["/files/{id}"]);
+        let unfiltered =
+            crate::routes::route_metadata::RouteRegistry::openapi_document(&menus, &[]);
+        assert_eq!(paths(&unfiltered).len(), 2, "both, before the build");
+    }
+
+    /// Two plugins of one shape on one blog are warned about once per blog
+    /// and shape, whatever the number of requests.
+    #[test]
+    fn two_plugins_on_one_blog_are_warned_about_once_per_blog_and_shape() {
+        let (one, two) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let shape = format!("GET /warn-once-{one}/{{}}");
+        assert!(first_shared_on(one, &shape));
+        assert!(!first_shared_on(one, &shape));
+        assert!(!first_shared_on(one, &shape));
+        assert!(first_shared_on(two, &shape), "another blog");
+        assert!(first_shared_on(one, "GET /another/{}"), "another shape");
+    }
+
+    /// BG53: no combination of plugin routes panics the router build: axum
+    /// panics on a conflict, and a plugin must not take the process down.
+    #[test]
+    fn no_combination_of_plugin_routes_panics_the_router_build() {
+        let cases: Vec<(&str, Vec<MenuDefinition>)> = vec![
+            (
+                "one shape under two names",
+                vec![
+                    declared("a", "GET", "/group/:id"),
+                    declared("b", "GET", "/group/:slug"),
+                ],
+            ),
+            (
+                "one shape under two names, two methods",
+                vec![
+                    declared("a", "GET", "/group/:id"),
+                    declared("b", "POST", "/group/:slug"),
+                ],
+            ),
+            (
+                "a parameter and a deeper path under another name",
+                vec![
+                    declared("a", "GET", "/group/:id"),
+                    declared("a", "GET", "/group/:id/content"),
+                    declared("b", "GET", "/group/:slug/members"),
+                ],
+            ),
+            (
+                "a catch all against a parameter",
+                vec![
+                    declared("a", "GET", "/files/:id"),
+                    declared("b", "GET", "/files/{*rest}"),
+                ],
+            ),
+            (
+                "a parameter against a catch all",
+                vec![
+                    declared("a", "GET", "/files/{*rest}"),
+                    declared("b", "GET", "/files/:id"),
+                ],
+            ),
+            (
+                "two catch alls under two names",
+                vec![
+                    declared("a", "GET", "/files/{*rest}"),
+                    declared("b", "GET", "/files/{*path}"),
+                ],
+            ),
+            (
+                "one plugin, one shape twice",
+                vec![
+                    declared("a", "GET", "/x/:id"),
+                    declared("a", "GET", "/x/:key"),
+                ],
+            ),
+            (
+                "a parameter in braces and one with a colon",
+                vec![
+                    declared("a", "GET", "/y/{id}"),
+                    declared("b", "GET", "/y/:slug"),
+                ],
+            ),
+            (
+                "an old style catch all",
+                vec![declared("a", "GET", "/old/*rest")],
+            ),
+            ("a bare colon", vec![declared("a", "GET", "/bare/:")]),
+            (
+                "an empty parameter",
+                vec![declared("a", "GET", "/empty/{}")],
+            ),
+            (
+                "a parameter inside a segment",
+                vec![
+                    declared("a", "GET", "/w/{id}.json"),
+                    declared("b", "GET", "/w/:slug"),
+                ],
+            ),
+            (
+                "a literal beside a parameter",
+                vec![
+                    declared("a", "GET", "/v/new"),
+                    declared("b", "GET", "/v/:id"),
+                ],
+            ),
+            (
+                "a name repeated in one path",
+                vec![declared("a", "GET", "/r/:id/s/:id")],
+            ),
+        ];
+        for (case, menus) in cases {
+            let built = std::thread::spawn(move || {
+                let _router = build_plugin_api_router(&menus, 1024);
+            })
+            .join();
+            assert!(built.is_ok(), "the router build panicked: {case}");
+        }
     }
 
     /// The defect two shipped plugins had: a callback on a page-style entry. The

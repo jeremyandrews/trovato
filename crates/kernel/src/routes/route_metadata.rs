@@ -103,14 +103,23 @@ impl RouteRegistry {
         });
     }
 
-    /// Register every plugin `api` menu entry the plugin router serves.
+    /// Register every plugin `api` menu entry the plugin router serves: those
+    /// [`served_api_entries`] admits, less the ones in `not_served`, which the
+    /// live routes skipped when they were built.
     ///
     /// The summary is the entry's title, the tag its plugin, the path
     /// parameters come from the path, and a required permission is stated in
     /// the description.
-    pub fn register_plugin_api_routes(&mut self, menus: &[MenuDefinition]) {
+    pub fn register_plugin_api_routes(
+        &mut self,
+        menus: &[MenuDefinition],
+        not_served: &[crate::routes::plugin_api::SkippedRoute],
+    ) {
         let (served, _skipped) = served_api_entries(menus);
         for entry in served {
+            if crate::routes::plugin_api::not_routed(&entry, not_served) {
+                continue;
+            }
             let parameters = entry
                 .path
                 .split('/')
@@ -145,11 +154,15 @@ impl RouteRegistry {
         &self.routes
     }
 
-    /// The whole document: kernel routes plus the plugin routes in `menus`.
-    pub fn openapi_document(menus: &[MenuDefinition]) -> serde_json::Value {
+    /// The whole document: kernel routes plus the plugin routes in `menus`,
+    /// less those the live routes skipped (`not_served`).
+    pub fn openapi_document(
+        menus: &[MenuDefinition],
+        not_served: &[crate::routes::plugin_api::SkippedRoute],
+    ) -> serde_json::Value {
         let mut registry = Self::new();
         registry.register_kernel_routes();
-        registry.register_plugin_api_routes(menus);
+        registry.register_plugin_api_routes(menus, not_served);
         registry.to_openapi_json()
     }
 
@@ -336,7 +349,7 @@ mod adapter_schema_tests {
 
     #[test]
     fn adapter_schemas_resolve_and_describe_the_body_the_adapter_reads() {
-        let doc = RouteRegistry::openapi_document(&[]);
+        let doc = RouteRegistry::openapi_document(&[], &[]);
         let list = &doc["paths"]["/api/v1/stages"]["get"]["responses"]["200"];
         refs_resolve(&doc, list);
         assert!(doc.pointer("/components/schemas/StageSummary").is_some());

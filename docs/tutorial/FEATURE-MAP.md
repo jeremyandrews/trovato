@@ -539,6 +539,7 @@ it.
 | test_page_builder_components: plugin components and root fields. Not taught: test plugin | internal | `plugins/test_page_builder_components` | no | not taught: test plugin |
 | test_plugin_api: plugin-served HTTP. Not taught: test plugin | internal | `plugins/test_plugin_api` | no | not taught: test plugin |
 | test_queue_worker: queue v2. Not taught: test plugin | internal | `plugins/test_queue_worker` | no | not taught: test plugin |
+| test_route_share_a, test_route_share_b: two plugins sharing a route shape. Not taught: test plugins | internal | `plugins/test_route_share_a` | no | not taught: test plugin |
 | test_recovery_bystander: a rogue recovery plugin. Not taught: test plugin | internal | `plugins/test_recovery_bystander` | no | not taught: test plugin |
 | test_search_enqueue: search-index-enqueue. Not taught: test plugin | internal | `plugins/test_search_enqueue` | no | not taught: test plugin |
 | test_site_queries: site listings without raw_sql. Not taught: test plugin | internal | `plugins/test_site_queries` | no | not taught: test plugin |

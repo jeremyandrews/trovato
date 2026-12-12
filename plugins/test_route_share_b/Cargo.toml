@@ -1,0 +1,16 @@
+[package]
+name = "test_route_share_b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BG53 fixture: serves /probe/:slug, the shape test_route_share_a serves"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde_json = { workspace = true }

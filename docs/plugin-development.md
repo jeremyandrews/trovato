@@ -1993,6 +1993,44 @@ fn tap_page(request: ApiRequest) -> ApiResponse {
 }
 ```
 
+**Two plugins may declare the same route shape.** A shape is the method and
+the path with every parameter blanked: `GET /group/:id` and `GET /group/:slug`
+are one shape, and so are `/files/{*rest}` and `/files/{*path}`. A catch all
+and a parameter at one place (`/files/:id` beside `/files/{*rest}`) are two
+shapes that axum refuses to register side by side, so the one registered
+second is skipped, never served. The kernel registers one route per shape and
+picks the plugin per request:
+
+- on a blog's own host, the plugin that runs on that blog;
+- off a blog (the network host, `header` mode, a single site), the first by
+  plugin weight, then name, among those enabled.
+
+Each plugin is handed the parameters under the names it declared, so the
+plugin that wrote `:slug` reads `request.params["slug"]` whichever name the
+route was registered with. If both run on one blog the first by weight, then
+name, serves, and the kernel logs a warning naming both, once per blog and
+shape. `trovato blog plugin enable` and the network admin screen's assign
+refuse to put a plugin on a blog where another enabled plugin already serves
+one of its shapes, naming that plugin and the path; a policy change (making
+one of them `required`, say) can still put both on one blog. One plugin
+declaring one method and shape twice keeps the first. A parameter name a path
+already used earlier is registered numbered (`/pair/:left/:id` beside
+`/pair/:id` is registered `/pair/{id}/{id_2}`), and each plugin still reads
+the names it declared. A path with an empty or stray brace (`/x/:`, `/x/{}`)
+is skipped as malformed.
+
+A route the kernel itself answers (`GET /user/login`, say, or any method at a
+kernel path) is skipped, as is one axum refuses beside the gather, feed and
+owned vocabulary routes or the other plugin routes. Each method is checked on
+its own, so a gather's `GET /trips` leaves a plugin's `POST /trips` served,
+and a catch all is the kernel's only when the kernel answers deeper paths
+too: a kernel `/item/{id}` keeps `/item/a`, and a plugin's `/item/{*rest}`
+serves `/item/a/b`. The server starts, the kernel's route wins, a warning is
+logged once, `/api/openapi.json` leaves the route out, and
+`trovato plugin list` lists the route under "Plugin routes not served" with
+the reason (with the blog, when a gather only that blog owns is in the way).
+No route a plugin declares can stop the server.
+
 CSRF is already enforced before your tap runs: a state-changing method needs
 an `X-CSRF-Token` header or a `_token` field (multipart or form-urlencoded),
 unless the caller authenticated with an `Authorization: Bearer` token. The

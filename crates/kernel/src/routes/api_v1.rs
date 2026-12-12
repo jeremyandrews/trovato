@@ -123,8 +123,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
 
 // -------------------------------------------------------------------------
 /// Serve the OpenAPI 3.0 specification: the kernel's API routes and every
-/// enabled plugin's `api` routes, built once at startup
-/// ([`AppState::openapi`]).
+/// enabled plugin's `api` routes the live routes serve, built at startup
+/// and again when the live routes skip one ([`AppState::openapi`]).
 async fn openapi_spec(State(state): State<AppState>) -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
