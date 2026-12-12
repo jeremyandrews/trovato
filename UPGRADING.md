@@ -47,9 +47,11 @@ ORDER BY t.machine_name, r.local_name, rp.permission;
 
 To keep its grants for its members alone, give them to a role of another
 name before upgrading (`trovato blog role add <blog> <role> --permission ...`),
-assign that role to the members (`trovato blog member add`), and delete
-the old role (`DELETE FROM roles WHERE tenant_id = ... AND local_name = ...`);
-the upgrade then seeds the blog a fresh one. The upgrade also stops with
+and assign that role to the members (`trovato blog member add`). The old
+role's grants still reach everyone on the blog's host after the upgrade, and
+no command in this release removes a blog role or takes a grant from one: if
+the old role holds something not everyone there may have, hold the upgrade
+until a release that can take it away. The upgrade also stops with
 an error if a network role is named `anonymous user@<blog id>` or
 `authenticated user@<blog id>` (the storage names the blog roles need):
 
