@@ -1131,7 +1131,7 @@ impl TestApp {
             r#"
             INSERT INTO users (id, name, pass, mail, status, is_admin)
             VALUES ($1, $2, $3, $4, 1, $5)
-            ON CONFLICT ((LOWER(name))) DO UPDATE SET pass = $3, is_admin = $5
+            ON CONFLICT (tenant_id, (LOWER(name))) DO UPDATE SET pass = $3, is_admin = $5
             "#,
         )
         .bind(id)

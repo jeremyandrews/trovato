@@ -180,7 +180,7 @@ Needs the `trovato_redirects` plugin's table.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `name` | yes | As the "Add user" form checks it; unique ignoring case. The login name; never changes meaning. |
+| `name` | yes | As the "Add user" form checks it; unique ignoring case, among the accounts of the run's own site. The login name; never changes meaning. |
 | `mail` | no | Unique ignoring case when given; empty or left out is an account with no address, which logs in by name only. |
 | `display_name` | no | Shown to readers in place of `name` (item bylines, comments, feeds). At most 255 characters, trimmed, no control characters. Empty or left out shows `name`. Never unique: it names nobody. |
 | `status` | no | 0 blocked, 1 active; default 1. |
@@ -684,9 +684,13 @@ own site otherwise) and runs in that tenant's scope. Since B458 the importer
 reads and writes only the run's site: an `item`, `revision`, `comment`,
 `tile` or `file` record, or a `delete` of any kind, naming an id another blog
 holds fails with "belongs to another site", new rows are stored with the run's
-tenant, and `user` records
-are refused in a run for one blog, since accounts are the network's
-(`tenant_isolation_test.rs`). `import_job` is a protected table no plugin may
+tenant, and `user` records create, update and delete
+the run's own accounts only: a run for one blog writes that blog's accounts, a
+run for the network's own site writes the default tenant's, and an id held by
+another tenant fails naming it. Names and addresses are unique within the run's
+tenant, a blog account is made a member of its blog, and `roles` name the blog's
+own roles in a blog run. A file loads a whole blog: its accounts, then its content
+authored by them (`account_tenant_test.rs`). `trovato export users --blog` writes the accounts back. `import_job` is a protected table no plugin may
 name and no gather may read: a row in it is an import the server runs as the
 operator, with the power to choose ids and dates.
 

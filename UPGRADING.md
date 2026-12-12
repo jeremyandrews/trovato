@@ -281,6 +281,44 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Every account belongs to one blog (hosted installs)
+
+**Who this affects:** installs in `host` tenancy mode. A single site and
+`header` mode keep every account on the default tenant and behave as before.
+
+**What changed:** `users.tenant_id` names the tenant an account belongs to.
+An account signs in on its own blog's host only (its session on any other
+host, the network host included, is signed out), a name or an address is
+unique within a tenant (two blogs may each have a `jeremy`), and a blog's
+people hold its roles through `user_tenant_role`. Network administrators stay
+on the network: they are default tenant accounts and do not sign in on a blog's
+host. Triggers refuse a network role on a blog account, a blog role or
+membership on another tenant's account, and an item, revision or comment whose
+author belongs to another tenant (the anonymous account excepted).
+`trovato import --blog` now takes `user` records, `trovato blog create` makes
+`--owner` a new account on the blog (with `--owner-mail`; set a password with
+`trovato user reset-password --blog <blog> <user>`), and `trovato blog member
+add` finds the blog's own accounts only.
+
+**The migration** (`20261231002300_user_tenant`) moves every existing account:
+an administrator, an account holding a network role, the anonymous account
+and an account no blog references stay on the default tenant; an account
+referenced (membership, blog role, an item, revision or comment it authored, a
+file it owns) on exactly one blog and nowhere on the default tenant moves to
+that blog; an account referenced on several tenants stays where it is an
+operator or is referenced on the default tenant, else on the tenant with the
+most references, and every other tenant gets a copy with a new id (the same
+name, display name and address; no password, no session, no token, no
+passkey) to which that tenant's references are repointed. The migration
+prints the counts (`kept`, `moved`, `split`) as a notice. The two install wide
+unique indexes on name and address are replaced by per tenant ones in the same
+file; the previous release, which never reads the column, keeps working until
+a split account's copies would collide in its own checks.
+
+**What you must do:** nothing for the upgrade. A person whose account was
+split to a blog sets a password there with the blog's password reset, or you
+run `trovato user reset-password --blog <blog> <user>`.
+
 ### New optional `ENCRYPTION_KEY`
 
 **Who is affected:** a deployment that already sets `ENCRYPTION_KEY` for some
