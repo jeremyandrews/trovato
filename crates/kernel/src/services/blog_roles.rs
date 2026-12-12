@@ -11,7 +11,15 @@
 //!
 //! Every blog starts with [`OWNER`], [`AUTHOR`] and [`MODERATOR`] (seeded by
 //! [`crate::services::tenant_service::create_blog`]) and may add its own
-//! with [`add_role`]. No blog role holds a network only permission
+//! with [`add_role`]. It also starts with its own [`ANONYMOUS`] and
+//! [`AUTHENTICATED`] roles, which nobody is assigned: on the blog's own host
+//! a visitor who is not signed in holds the first and every signed in
+//! account the second, in place of the network's roles of those names
+//! (BG52b). The database seeds them whenever a blog is inserted (the
+//! `blog_implicit_roles` migration's trigger), holding what the network's
+//! roles grant that a blog role may hold, so a new blog lets everyone do
+//! what they could before until a grant is taken away with
+//! [`remove_permissions`]. No blog role holds a network only permission
 //! ([`crate::models::role::is_network_only`]): refused here when granted,
 //! and dropped again when read.
 //!
@@ -26,6 +34,9 @@ use uuid::Uuid;
 
 use crate::cache::generation::{CacheKind, bump};
 use crate::models::role::is_network_only;
+use crate::models::role::well_known::{
+    ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_NAME,
+};
 use crate::models::tenant::{DEFAULT_TENANT_ID, Tenant};
 
 /// The blog role every blog's creator holds: everything on the blog's
@@ -105,6 +116,27 @@ pub const MODERATOR_PERMISSIONS: &[&str] = &[
     "post comments",
     "skip comment approval",
 ];
+
+/// The blog role a visitor who is not signed in holds on the blog's own
+/// host, in place of the network's `anonymous user` there.
+pub const ANONYMOUS: &str = ANONYMOUS_ROLE_NAME;
+/// The blog role every signed in account holds on the blog's own host, in
+/// place of the network's `authenticated user` there.
+pub const AUTHENTICATED: &str = AUTHENTICATED_ROLE_NAME;
+
+/// A blog's two implicit roles, each with the network role it is seeded
+/// from (by the database, when the blog is inserted): held by everyone the
+/// network role is held by, on the blog's own host, and assigned to nobody.
+pub const IMPLICIT_ROLES: [(&str, Uuid); 2] = [
+    (ANONYMOUS, ANONYMOUS_ROLE_ID),
+    (AUTHENTICATED, AUTHENTICATED_ROLE_ID),
+];
+
+/// Whether `name` is one of a blog's [`IMPLICIT_ROLES`], which nobody is
+/// assigned.
+pub fn is_implicit(name: &str) -> bool {
+    IMPLICIT_ROLES.iter().any(|(implicit, _)| *implicit == name)
+}
 
 /// The roles every blog is created with, and what each holds.
 pub const SEEDED_ROLES: &[(&str, &[&str])] = &[
@@ -193,7 +225,8 @@ pub async fn create_role_in(
 }
 
 /// Seed [`SEEDED_ROLES`] on a new blog and make `owner` a member holding
-/// [`OWNER`], on the blog creation's own transaction.
+/// [`OWNER`], on the blog creation's own transaction. The blog's
+/// [`IMPLICIT_ROLES`] are already there: inserting the blog seeded them.
 pub async fn seed_blog_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uuid) -> Result<()> {
     let mut owner_role = None;
     for (name, permissions) in SEEDED_ROLES {
@@ -235,6 +268,37 @@ pub async fn add_role(
     Ok(id)
 }
 
+/// Take `permissions` from the blog `machine_name`'s own role `name`. Returns
+/// how many it held. Only the blog's own role is touched: a network role of
+/// the name is never changed here. Taking `access content` from the blog's
+/// [`ANONYMOUS`] role closes the blog's published items to visitors who are
+/// not signed in; taking it from [`AUTHENTICATED`] as well closes them to
+/// every account that holds no role granting it there. Pages the edge cache
+/// keeps are purged, so none it served before still answers after.
+pub async fn remove_permissions(
+    pool: &PgPool,
+    machine_name: &str,
+    name: &str,
+    permissions: &[&str],
+) -> Result<u64> {
+    let tenant = find_blog(pool, machine_name).await?;
+    let role = role_on_blog(pool, tenant.id, name)
+        .await?
+        .with_context(|| format!("no role {name:?} on blog {machine_name}"))?;
+    let removed =
+        sqlx::query("DELETE FROM role_permissions WHERE role_id = $1 AND permission = ANY($2)")
+            .bind(role)
+            .bind(permissions)
+            .execute(pool)
+            .await
+            .context("failed to remove the role's permissions")?
+            .rows_affected();
+    bump(CacheKind::Permissions);
+    // A page cached for a visitor the role no longer lets see it.
+    crate::edge_cache::purge_everything();
+    Ok(removed)
+}
+
 /// The id of the blog's own role named `name`, `None` when it has none. A
 /// network role is never assigned on a blog: it is the network's, assigned
 /// network wide.
@@ -266,6 +330,9 @@ pub async fn add_member(
 ) -> Result<()> {
     if roles.is_empty() {
         bail!("a member holds at least one of the blog's roles");
+    }
+    if let Some(role) = roles.iter().find(|r| is_implicit(r)) {
+        bail!("{role:?} is held by everyone it names on the blog and is assigned to nobody");
     }
     let tenant = find_blog(pool, machine_name).await?;
     let mut role_ids = Vec::with_capacity(roles.len());

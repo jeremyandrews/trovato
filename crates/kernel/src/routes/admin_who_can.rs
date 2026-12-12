@@ -43,7 +43,7 @@ struct RoleRow {
     name: String,
     /// Which of the page's permissions the role holds.
     holds: Vec<String>,
-    /// Everyone signed in, or everyone at all.
+    /// Everyone who is signed in, or everyone who is not.
     everyone: Option<&'static str>,
     members: i64,
 }
@@ -129,10 +129,12 @@ async fn who_can(
     let mut context = tera::Context::new();
     context.insert("path", PATH);
     if let Some((place, path)) = place {
-        let mut rows = Vec::new();
+        let mut rows: Vec<RoleRow> = Vec::new();
         if !place.permissions.is_empty() {
-            let held: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
-                "SELECT r.id, r.name, rp.permission FROM roles r \
+            let held: Vec<(uuid::Uuid, String, String, Option<String>)> = sqlx::query_as(
+                "SELECT r.id, r.name, rp.permission, \
+                        CASE WHEN r.tenant_id IS NOT NULL THEN r.local_name END \
+                 FROM roles r \
                  JOIN role_permissions rp ON rp.role_id = r.id \
                  WHERE rp.permission = ANY($1) ORDER BY lower(r.name), rp.permission",
             )
@@ -140,18 +142,16 @@ async fn who_can(
             .fetch_all(state.db())
             .await
             .unwrap_or_default();
-            for (id, name, permission) in held {
-                if let Some(row) = rows.iter_mut().find(|r: &&mut RoleRow| r.id == id) {
-                    row.holds.push(permission);
+            // Each role's row, by id: a network with many blogs has many
+            // roles.
+            let mut row_of: std::collections::HashMap<uuid::Uuid, usize> =
+                std::collections::HashMap::new();
+            for (id, name, permission, blog_role) in held {
+                if let Some(&row) = row_of.get(&id) {
+                    rows[row].holds.push(permission);
                     continue;
                 }
-                let everyone = if id == well_known::ANONYMOUS_ROLE_ID {
-                    Some("Everyone, signed in or not")
-                } else if id == well_known::AUTHENTICATED_ROLE_ID {
-                    Some("Everyone who is signed in")
-                } else {
-                    None
-                };
+                let everyone = everyone_holding(id, blog_role.as_deref());
                 let members = if everyone.is_some() {
                     0
                 } else {
@@ -159,6 +159,7 @@ async fn who_can(
                         .await
                         .unwrap_or(0)
                 };
+                row_of.insert(id, rows.len());
                 rows.push(RoleRow {
                     id,
                     name,
@@ -180,9 +181,54 @@ async fn who_can(
     render_admin_template(&state, &viewer, "admin/who-can.html", context).await
 }
 
+/// Who holds the role `id` without being assigned it, `None` for a role
+/// held by its members alone: the network's two implicit roles, and a blog's
+/// own two (`blog_role` is its name on its blog), held on that blog's host
+/// as the network's are elsewhere (BG52b). The anonymous role's grants are
+/// never a signed in account's.
+fn everyone_holding(id: uuid::Uuid, blog_role: Option<&str>) -> Option<&'static str> {
+    if id == well_known::ANONYMOUS_ROLE_ID || blog_role == Some(well_known::ANONYMOUS_ROLE_NAME) {
+        Some("Everyone who is not signed in")
+    } else if id == well_known::AUTHENTICATED_ROLE_ID
+        || blog_role == Some(well_known::AUTHENTICATED_ROLE_NAME)
+    {
+        Some("Everyone who is signed in")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_implicit_roles_are_held_by_who_they_say() {
+        let blog_role = uuid::Uuid::now_v7();
+        for (id, name) in [
+            (well_known::ANONYMOUS_ROLE_ID, None),
+            (blog_role, Some(well_known::ANONYMOUS_ROLE_NAME)),
+        ] {
+            assert_eq!(
+                everyone_holding(id, name),
+                Some("Everyone who is not signed in"),
+                "{name:?}"
+            );
+        }
+        for (id, name) in [
+            (well_known::AUTHENTICATED_ROLE_ID, None),
+            (blog_role, Some(well_known::AUTHENTICATED_ROLE_NAME)),
+        ] {
+            assert_eq!(
+                everyone_holding(id, name),
+                Some("Everyone who is signed in"),
+                "{name:?}"
+            );
+        }
+        assert_eq!(everyone_holding(blog_role, Some("author")), None);
+        // A network role is never a blog's implicit role, whatever its name.
+        assert_eq!(everyone_holding(blog_role, None), None);
+    }
 
     #[test]
     fn only_a_clean_admin_path_is_accepted() {

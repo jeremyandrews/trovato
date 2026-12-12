@@ -22,6 +22,8 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
 | `trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]` | Create a blog, seed its owner, author and moderator roles, and make the owner its member holding `owner`. |
 | `trovato blog domain add <machine_name> <hostname>` | Route a further host name to an existing blog; only `default` may take the `BASE_DOMAIN` apex. |
+| `trovato blog domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a blog's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
+| `trovato blog plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `blog_choice` or `operator_assigned` plugin on one blog, live; enabling is refused when another plugin on the blog serves one of its route shapes. |
 | `trovato blog member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a blog holding one or more of its roles (the same answer whether or not the account exists); list the blog's members. |
 | `trovato blog role add <machine_name> <role> [--permission <p>]...` | Add a role of the blog's own, or permissions to one; a network only permission is refused. |
 | `trovato blog disable <machine_name>` / `enable <machine_name>` | Disable a blog (503 "not available" to all but its members) or enable it again, live. |
@@ -244,6 +246,31 @@ network's front page answers there too
 ([the network's own front page](deployment/hosted-tenancy.md#the-networks-own-front-page)).
 `NETWORK_HOST` is refused for every blog. The blog's address, and the
 network's (`SITE_URL`), stay as they were.
+
+## `trovato blog domain primary` and `remove`
+
+```
+trovato blog domain primary <machine_name> <hostname>
+trovato blog domain remove <machine_name> <hostname>
+```
+
+`primary` makes `hostname`, already one of the blog's domains, its primary
+domain: the address the blog's absolute links name (feeds, the sitemap,
+`robots.txt`, canonical links). The old primary stays a domain of the blog.
+It prints `<hostname> is now the primary domain of <blog>.`, or, when it
+already was, `... is already the primary domain of <blog>; nothing changed.`
+
+`remove` removes a domain that is not the primary: the host answers the
+unknown host's 404 once every server has reloaded its domain map. It prints
+`<hostname> has been removed from <blog>.`
+
+Both call the services the network admin screen calls
+(`tenant_service::set_primary_domain` and `remove_domain`), take effect
+within a poll with no restart, and refuse with the screen's own messages: a
+name that is not one of the blog's domains ("That domain is not one of this
+blog's domains."), and, for `remove`, the primary ("The primary domain
+cannot be removed. Make another domain primary first."). To retire a blog's
+address, make another domain primary, then remove the old one.
 
 ## `trovato blog member`, `role`, `disable` and `enable`
 

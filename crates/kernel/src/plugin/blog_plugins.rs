@@ -15,9 +15,14 @@
 //! plugin declares, the gathers a plugin seeded, its static files, the
 //! `plugin-api` host calls, and the audit trail. The answer comes from a
 //! snapshot held in memory, loaded at startup in `host` mode and rebuilt on a
-//! [`CacheKind::BlogPlugins`] bump, so a request costs no query. Outside a
-//! blog's own host (a single site, the network host, the CLI, a network wide
-//! job) every plugin enabled network wide is active, exactly as before.
+//! [`CacheKind::BlogPlugins`] bump, so a request costs no query. On the
+//! network host of a `host` mode install the network's own blog (the default
+//! tenant) is decided like any other blog for a [`BlogPolicy::BlogChoice`] or
+//! [`BlogPolicy::OperatorAssigned`] plugin, so a plugin assigned to one blog
+//! stays on that blog; [`BlogPolicy::Required`] and [`BlogPolicy::NetworkOnly`]
+//! plugins run there (BG52b). Outside a `host` mode request (a single site,
+//! `header` mode, the CLI, a network wide job) every plugin enabled network
+//! wide is active, exactly as before.
 //!
 //! Disabling a plugin on a blog deletes nothing: its rows, variables and cache
 //! entries on the blog stay where they are, and enabling it again finds them.
@@ -118,6 +123,18 @@ impl Snapshot {
             .unwrap_or(BlogPolicy::Required)
     }
 
+    /// Whether `plugin` runs on the network host: the network's own blog
+    /// decides a plugin offered per blog like any other blog's would, and
+    /// every other plugin runs there.
+    fn active_on_network_host(&self, plugin: &str) -> bool {
+        match self.policy(plugin) {
+            BlogPolicy::Required | BlogPolicy::NetworkOnly => true,
+            BlogPolicy::BlogChoice | BlogPolicy::OperatorAssigned => {
+                self.active_on(crate::models::tenant::DEFAULT_TENANT_ID, plugin)
+            }
+        }
+    }
+
     fn active_on(&self, blog: Uuid, plugin: &str) -> bool {
         let row = || {
             self.enabled
@@ -214,6 +231,12 @@ pub fn epoch() -> u64 {
 /// whether what is held changed.
 pub async fn reload(pool: &PgPool) -> Result<bool> {
     let _turn = RELOADING.lock().await;
+    Ok(publish(read_stored(pool).await?))
+}
+
+/// What the stored policies and per blog rows say now, read from the
+/// database.
+async fn read_stored(pool: &PgPool) -> Result<Snapshot> {
     let policies: Vec<(String, String)> =
         sqlx::query_as("SELECT plugin, policy FROM plugin_blog_policy")
             .fetch_all(pool)
@@ -235,7 +258,7 @@ pub async fn reload(pool: &PgPool) -> Result<bool> {
     for (plugin, tenant, by_operator) in rows {
         next.insert(tenant, plugin, by_operator);
     }
-    Ok(publish(next))
+    Ok(next)
 }
 
 /// Add `policies` and operator `enabled` (blog, plugin) rows to the snapshot,
@@ -273,35 +296,39 @@ pub fn active_on(blog: Uuid, plugin: &str) -> bool {
 
 /// Whether `plugin` runs in the current scope: on a blog's own host (a
 /// request there, or a job enqueued from it), as the blog's enabling says;
-/// everywhere else, always. A name the catalogue does not hold (`core`, a
-/// kernel owner) is [`BlogPolicy::Required`], so it is always active.
+/// on the network host, as the network's own blog's enabling says for a
+/// plugin offered per blog, and always for any other; outside a `host` mode
+/// request, always. A name the catalogue does not hold (`core`, a kernel
+/// owner) is [`BlogPolicy::Required`], so it is always active.
 pub fn active_here(plugin: &str) -> bool {
-    match crate::tenant_scope::blog_host_tenant() {
-        None => true,
-        Some(blog) => active_on(blog, plugin),
-    }
+    here().is_none_or(|here| here.runs(plugin))
 }
 
-/// The plugins a blog runs, read once for many questions: what a caller
-/// asking about several plugins in a row (every handler of a tap) holds,
-/// rather than reading the scope and the snapshot for each.
+/// The plugins the current host runs, read once for many questions: what a
+/// caller asking about several plugins in a row (every handler of a tap)
+/// holds, rather than reading the scope and the snapshot for each.
 pub struct Here {
-    blog: Uuid,
+    /// The blog, `None` on the network host.
+    blog: Option<Uuid>,
     snapshot: Arc<Snapshot>,
 }
 
 impl Here {
-    /// Whether this blog runs `plugin`, as [`active_on`] says.
+    /// Whether this host runs `plugin`, as [`active_here`] says.
     pub fn runs(&self, plugin: &str) -> bool {
-        self.snapshot.active_on(self.blog, plugin)
+        match self.blog {
+            Some(blog) => self.snapshot.active_on(blog, plugin),
+            None => self.snapshot.active_on_network_host(plugin),
+        }
     }
 }
 
-/// The blog of the current scope with its plugins, `None` off a blog's own
-/// host, where every plugin is active.
+/// The host of the current scope with its plugins: a blog's own host or the
+/// network host. `None` outside a `host` mode request (a single site,
+/// `header` mode, the CLI, a network wide job), where every plugin is active.
 pub fn here() -> Option<Here> {
-    crate::tenant_scope::blog_host_tenant().map(|blog| Here {
-        blog,
+    crate::tenant_scope::current().map(|scope| Here {
+        blog: (!scope.network_host).then_some(scope.tenant),
         snapshot: snapshot(),
     })
 }
@@ -551,7 +578,9 @@ async fn store_for_blog(
 
 /// The operator enables or disables the catalogue plugin `plugin` on the blog
 /// `machine_name` (`trovato blog plugin enable|disable`). The only way an
-/// [`BlogPolicy::OperatorAssigned`] plugin reaches a blog. A
+/// [`BlogPolicy::OperatorAssigned`] plugin reaches a blog. `machine_name` may
+/// name the network's own blog (the default tenant), which is what the
+/// network host runs. A
 /// [`BlogPolicy::Required`] plugin runs on every blog and a
 /// [`BlogPolicy::NetworkOnly`] one on none, so neither is switched here.
 /// Takes effect at once, on every server; the plugin's data on the blog is
@@ -562,7 +591,9 @@ pub async fn set_for_blog(
     plugin: &str,
     enabled: bool,
 ) -> Result<bool> {
-    let blog = crate::services::blog_roles::find_blog(pool, machine_name).await?;
+    let blog = crate::models::tenant::Tenant::find_by_machine_name(pool, machine_name)
+        .await?
+        .with_context(|| format!("no such blog: {machine_name}"))?;
     require_installed(pool, plugin).await?;
     let mut tx = pool.begin().await?;
     match locked_policy(&mut tx, plugin).await? {
@@ -579,6 +610,89 @@ pub async fn set_for_blog(
         .await
         .context("failed to store the plugin's state on the blog")?;
     apply_change(pool, changed).await;
+    Ok(changed)
+}
+
+/// A plugin refused on a blog because another plugin running there already
+/// serves one of its route shapes (BG53): two plugins declaring `/group/:id`
+/// and `/group/:slug` can each be assigned to blogs of their own, not both
+/// to one ([`enable_for_blog`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{plugin} cannot run on {blog}: {other} already serves {route} there. \
+     Disable {other} on {blog} first."
+)]
+pub struct RouteShapeTaken {
+    /// The plugin being enabled.
+    pub plugin: String,
+    /// The blog's machine name.
+    pub blog: String,
+    /// The plugin that runs on the blog and serves the shape.
+    pub other: String,
+    /// `METHOD /path` as `other` declared it.
+    pub route: String,
+}
+
+/// The operator enables the catalogue plugin `plugin` on the blog
+/// `machine_name`: [`set_for_blog`], refused before any write with
+/// [`RouteShapeTaken`] when another plugin enabled network wide and running
+/// on the blog serves a route of the same method and shape there (`menus`,
+/// the plugins' menu entries; `skips`, the routes the live routes do not
+/// serve, which neither plugin serves). What `trovato blog plugin enable`
+/// and the network admin screen's assign both call. Returns whether the
+/// blog's stored state changed.
+///
+/// Two such enables on one blog are decided one at a time, under a lock
+/// held from the check through the write, so two plugins of one shape
+/// enabled on a blog at once cannot both pass the check.
+pub async fn enable_for_blog(
+    pool: &PgPool,
+    machine_name: &str,
+    plugin: &str,
+    menus: &[crate::menu::MenuDefinition],
+    skips: &crate::routes::live::PluginRouteSkips,
+) -> Result<bool> {
+    // `default`, the network's own blog, names the network host, as in
+    // [`set_for_blog`].
+    let blog = crate::models::tenant::Tenant::find_by_machine_name(pool, machine_name)
+        .await?
+        .with_context(|| format!("no such blog: {machine_name}"))?;
+    let shared = crate::routes::plugin_api::shapes_shared_with(menus, plugin, &skips.on(blog.id));
+    if shared.is_empty() {
+        return set_for_blog(pool, machine_name, plugin, true).await;
+    }
+    // Held until this transaction ends, which it does when this returns
+    // (or is dropped): the check below and `set_for_blog`'s write are one
+    // step to any other enable on this blog that shares a shape.
+    let mut turn = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("blog_plugins_enable:{}", blog.id))
+        .execute(&mut *turn)
+        .await
+        .context("failed to take the blog's plugin enabling lock")?;
+    let stored = read_stored(pool).await?;
+    let enabled: HashSet<String> = super::status::get_enabled_names(pool)
+        .await?
+        .into_iter()
+        .collect();
+    if let Some((other, route)) = shared.into_iter().find(|(other, _)| {
+        enabled.contains(other)
+            && if blog.id == crate::models::tenant::DEFAULT_TENANT_ID {
+                stored.active_on_network_host(other)
+            } else {
+                stored.active_on(blog.id, other)
+            }
+    }) {
+        return Err(RouteShapeTaken {
+            plugin: plugin.to_string(),
+            blog: machine_name.to_string(),
+            other,
+            route,
+        }
+        .into());
+    }
+    let changed = set_for_blog(pool, machine_name, plugin, true).await?;
+    turn.commit().await?;
     Ok(changed)
 }
 
@@ -685,6 +799,39 @@ mod tests {
             snapshot.blogs_running("fixed").is_empty(),
             "required runs everywhere, with or without a row"
         );
+    }
+
+    /// The network host decides a plugin offered per blog by the network's
+    /// own blog's row, and runs every other plugin (BG52b).
+    #[test]
+    fn each_policy_decides_the_network_host() {
+        let network = crate::models::tenant::DEFAULT_TENANT_ID;
+        let policies = [
+            ("choice", BlogPolicy::BlogChoice),
+            ("required", BlogPolicy::Required),
+            ("network", BlogPolicy::NetworkOnly),
+            ("assigned", BlogPolicy::OperatorAssigned),
+        ];
+        let without = snapshot_with(&policies, &[]);
+        let with = snapshot_with(&policies, &[(network, "choice"), (network, "assigned")]);
+        for (plugin, expected_without, expected_with) in [
+            ("choice", false, true),
+            ("required", true, true),
+            ("network", true, true),
+            ("assigned", false, true),
+            ("unlisted", true, true),
+        ] {
+            assert_eq!(
+                without.active_on_network_host(plugin),
+                expected_without,
+                "{plugin}"
+            );
+            assert_eq!(
+                with.active_on_network_host(plugin),
+                expected_with,
+                "{plugin}"
+            );
+        }
     }
 
     #[test]
@@ -795,7 +942,20 @@ mod tests {
             (false, Some(false)),
             "a blog that does not"
         );
-        assert_eq!(on(b, true).await, (true, None), "the network host");
+        // The network host decides for the network's own blog (BG52b): not
+        // enabled there, a blog choice plugin does not run.
+        let network = crate::models::tenant::DEFAULT_TENANT_ID;
+        assert_eq!(
+            on(network, true).await,
+            (false, Some(false)),
+            "the network host, not enabled for the network's own blog"
+        );
+        set_for_tests(&[], &[(network, "bg4m_unit_here")]);
+        assert_eq!(
+            on(network, true).await,
+            (true, Some(true)),
+            "the network host, enabled for the network's own blog"
+        );
         assert!(active_here("bg4m_unit_here"), "outside a scope");
         assert!(here().is_none());
     }

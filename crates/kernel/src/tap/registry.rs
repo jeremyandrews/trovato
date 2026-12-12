@@ -1,7 +1,8 @@
 //! Tap registry - indexes which plugins implement which taps.
 //!
 //! The registry maps tap names to an ordered list of plugins that implement them.
-//! Plugins are sorted by weight (lower = higher priority, called first).
+//! Plugins are sorted by weight (lower = higher priority, called first), then
+//! by name, so plugins of one weight keep one order across starts.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -49,9 +50,16 @@ impl TapRegistry {
             }
         }
 
-        // Sort each tap's handlers by weight
+        // Sort each tap's handlers by weight, then plugin name: the plugins
+        // come from a map, and two of one weight must be called, and their
+        // menu entries registered, in the same order on every start
+        // (`routes::plugin_api` serves a shared route shape by this order).
         for handlers_list in handlers.values_mut() {
-            handlers_list.sort_by_key(|h| h.weight);
+            handlers_list.sort_by(|a, b| {
+                a.weight
+                    .cmp(&b.weight)
+                    .then_with(|| a.plugin.info.name.cmp(&b.plugin.info.name))
+            });
         }
 
         Self { handlers }
@@ -62,8 +70,10 @@ impl TapRegistry {
     ///
     /// On a blog's own host (`host` mode, a request there or a job enqueued
     /// from it) a plugin the blog does not run has no handler, as if it were
-    /// absent (`plugin::blog_plugins`, hosted tenancy part 10); everywhere else
-    /// every loaded plugin's handler is here, borrowed as it always was.
+    /// absent (`plugin::blog_plugins`, hosted tenancy part 10), and on the
+    /// network host likewise one the network's own blog does not run (BG52b);
+    /// outside a `host` mode request every loaded plugin's handler is here,
+    /// borrowed as it always was.
     ///
     /// Returns an empty slice if no plugins implement the tap.
     pub fn get_handlers(&self, tap_name: &str) -> Cow<'_, [TapHandler]> {

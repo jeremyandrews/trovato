@@ -274,7 +274,11 @@ with `SITE_URL=http://localhost:3000` (a development network) to
 The address comes from the in-memory domain map, the same one resolution
 reads, so it costs no query, and it never comes from the request's `Host`
 header: a blog reached on a custom domain still links to its primary
-domain. Make the custom domain primary to link to it instead.
+domain. Make the custom domain primary to link to it instead, on the blog's
+row of **Network > Blogs** or with
+`trovato blog domain primary <blog> <hostname>`; `trovato blog domain
+remove <blog> <hostname>` then removes the old address if it should no
+longer answer (the primary itself is never removed).
 
 These stay on `SITE_URL`, the network's address, on every blog: password
 reset, account verification and unsubscribe links in mail (accounts are the
@@ -320,6 +324,19 @@ that belong to one blog. Every blog starts with three:
 - `author`: create content, edit and delete their own, publish it, and
   comment.
 - `moderator`: moderate comments.
+
+Every blog also has its own `anonymous user` and `authenticated user` roles,
+which nobody is assigned: on the blog's host a visitor who is not signed in
+holds the first and every signed in account the second, in place of the network's roles of
+those names. They start with what the network's roles grant (a blog created
+later gets what they grant at that moment), so a blog behaves like every
+other until a grant is taken from one of them. Taking `access content` from
+both closes the blog's published items to everyone who holds no role
+granting it on that blog (its members with `owner`, `author` or `moderator`
+still read them; nothing changes on any other blog). Network only
+permissions, `use ai` for one, are never a blog role's: the network's two
+roles keep granting them on every blog. Roles assigned to an account network
+wide keep applying on every blog.
 
 A blog may add its own roles, and add permissions to any of its roles:
 
@@ -403,6 +420,12 @@ trovato plugin policy trovato_comments required
   enabled the plugin itself while it was `blog_choice` loses it when the
   operator makes it `operator_assigned`, until the operator enables it there.
 
+The network host is the network's own blog (machine name `default`) for
+`blog_choice` and `operator_assigned` plugins: they run there only once
+enabled for it (`trovato blog plugin enable default trovato_book`), and the
+network host's admin menus offer only the plugins it runs. A `required` or
+`network_only` plugin runs there with no switch.
+
 The operator switches a `blog_choice` or `operator_assigned` plugin on one
 blog with:
 
@@ -410,6 +433,18 @@ blog with:
 trovato blog plugin enable jibnotes trovato_book
 trovato blog plugin disable jibnotes trovato_book
 ```
+
+Two plugins may declare the same route shape (`/group/:id` and
+`/group/:slug`, say): each serves it on the blogs that run it. `enable`
+refuses, before writing anything, to put a plugin on a blog where another
+plugin enabled there already serves one of its route shapes, naming that
+plugin and the path, and the screen's assign refuses the same way. Disable
+the other plugin on the blog first. While a plugin is `required` it runs on
+every blog, so `enable` refuses a plugin sharing its shapes on every blog.
+The refusal guards the assignment only: a policy change can still leave two
+such plugins running on one blog (making one `required`, say). Then the
+first by weight, then name, serves the shape there, and a warning naming
+both is logged once per blog and shape.
 
 A change reaches every server within a poll, with no restart, and queues a
 purge of every page the edge cache holds (pages carry no blog tag). From the

@@ -300,6 +300,18 @@ pub fn is_blog_format_permission(blog: Uuid, permission: &str) -> bool {
             .is_some_and(|format| crate::content::text_format::blog_owns(blog, format))
 }
 
+/// Whether a grant of one of the implicit roles holds on the blog `tenant`'s
+/// own host: from the network's role (`from_network`) only a network only
+/// permission, which no blog role may hold; from the blog's own role only
+/// what a blog role may hold (BG52b).
+pub fn implicit_grant_holds_on_blog(from_network: bool, tenant: Uuid, permission: &str) -> bool {
+    if from_network {
+        is_network_only(permission)
+    } else {
+        !is_network_only(permission) || is_blog_format_permission(tenant, permission)
+    }
+}
+
 /// A user's assignments on one blog: the names of the roles assigned there
 /// and the permissions they grant, network only permissions already removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -693,11 +705,12 @@ impl Role {
         Ok(result.rows_affected() > 0)
     }
 
-    /// A user's assignments on `tenant` (`user_tenant_role`), one query: the
-    /// blog's own roles assigned there to an active member, and what they
-    /// grant there. A role that is not the blog's own is never read, whatever
-    /// the row says, and a network only permission ([`is_network_only`]) is
-    /// dropped.
+    /// What a signed in user holds on `tenant` from its own roles, one query:
+    /// the blog's `authenticated user` role, which every signed in account
+    /// holds there (BG52b), and the blog's own roles assigned there to an
+    /// active member (`user_tenant_role`), with what they grant there. A role
+    /// that is not the blog's own is never read, whatever the row says, and a
+    /// network only permission ([`is_network_only`]) is dropped.
     pub async fn blog_assignments<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         user_id: Uuid,
@@ -712,10 +725,16 @@ impl Role {
             JOIN roles r ON r.id = utr.role_id AND r.tenant_id = utr.tenant_id
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
             WHERE utr.user_id = $1 AND utr.tenant_id = $2
+            UNION ALL
+            SELECT r.local_name, rp.permission
+            FROM roles r
+            LEFT JOIN role_permissions rp ON rp.role_id = r.id
+            WHERE r.tenant_id = $2 AND r.local_name = $3
             "#,
         )
         .bind(user_id)
         .bind(tenant)
+        .bind(well_known::AUTHENTICATED_ROLE_NAME)
         .fetch_all(pool)
         .await
         .context("failed to get the user's roles on the blog")?;
@@ -734,6 +753,37 @@ impl Role {
             roles: roles.into_iter().collect(),
             permissions: permissions.into_iter().collect(),
         })
+    }
+
+    /// What the anonymous visitor holds on `tenant`'s own host, one query:
+    /// the network only permissions of the network's `anonymous user`, which
+    /// no blog role may hold, and what the blog's own `anonymous user` role
+    /// grants (BG52b), its network only permissions dropped. Sorted.
+    pub async fn blog_anonymous_permissions<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        tenant: Uuid,
+    ) -> Result<Vec<String>> {
+        let rows = sqlx::query_as::<_, (bool, String)>(
+            "SELECT r.tenant_id IS NULL, rp.permission FROM roles r \
+             JOIN role_permissions rp ON rp.role_id = r.id \
+             WHERE r.id = $1 OR (r.tenant_id = $2 AND r.local_name = $3)",
+        )
+        .bind(well_known::ANONYMOUS_ROLE_ID)
+        .bind(tenant)
+        .bind(well_known::ANONYMOUS_ROLE_NAME)
+        .fetch_all(pool)
+        .await
+        .context("failed to get the anonymous permissions on the blog")?;
+        let mut permissions: Vec<String> = rows
+            .into_iter()
+            .filter(|(network, permission)| {
+                implicit_grant_holds_on_blog(*network, tenant, permission)
+            })
+            .map(|(_, permission)| permission)
+            .collect();
+        permissions.sort_unstable();
+        permissions.dedup();
+        Ok(permissions)
     }
 
     /// Get all permissions for a user (aggregated from all their roles).

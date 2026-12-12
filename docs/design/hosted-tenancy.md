@@ -443,9 +443,9 @@ The decision is one in memory function, `plugin::blog_plugins::active_here`,
 answered from a snapshot loaded at startup in `host` mode and rebuilt on a
 `CacheKind::BlogPlugins` bump (and every minute, bounding a missed bump), so
 no request runs a query for it. Reloads run one at a time, so the last to
-finish holds what was stored last. Off a blog's own host (a single site, the
-network host, the CLI, a network wide job) it answers yes for everything
-enabled network wide, so nothing there changes. On a blog's host, and in a
+finish holds what was stored last. Outside a `host` mode request (a single
+site, `header` mode, the CLI, a network wide job) it answers yes for
+everything enabled network wide, so nothing there changes. On a blog's host, and in a
 job enqueued from it, these ask it: the tap registry hands out no handler of
 a plugin the blog does not run (taps, form alteration, cron and queue work
 for the blog, field access and item access), the plugin gates and plugin
@@ -457,6 +457,17 @@ locale services of those plugins. Cached field access answers carry the
 snapshot's epoch, so none made before a switch is read after it, and a
 change queues a purge of every page the edge cache holds, since a cached
 page may carry what the plugin rendered and pages carry no blog tag.
+
+**Amended in BG52b: the network host.** Part 10 answered yes for every
+plugin on the network host too, so a plugin the operator assigned to one blog
+(one site's own plugin) also ran, and served its routes, on the network's
+host. The network host now decides like a blog's host, for the network's own
+blog (the default tenant): a `blog_choice` or `operator_assigned` plugin runs
+there only when it is enabled for that blog (`trovato blog plugin enable
+default <plugin>`), while a `required` plugin runs there as everywhere and a
+`network_only` plugin runs there because that is where it belongs. The same
+`active_here` and `here` answer it, from the same snapshot, so the network
+host still runs no query for it.
 
 Not yet asked, and listed under "Left for later" in part 10: plugin timers,
 which are network wide (one per owner and name, with no blog, as part 4
@@ -732,6 +743,35 @@ with roles and assignments optionally scoped to a blog:
   settings that name roles (the per-user rate limit) read the network wide
   roles alone, so a blog role named like a network role is never mistaken
   for it there.
+- **The implicit roles are the blog's own (BG52b).** On a blog's own host
+  a visitor who is not signed in holds the blog's `anonymous user` role and
+  every signed in account its `authenticated user` role, two ordinary blog roles assigned to
+  nobody, in place of the network's roles of those names. So a blog decides
+  what outsiders may do on it: taking `access content` from both closes its
+  published items (the access rule's step 4 opens a published item to anyone
+  holding `access content`, and on this blog nobody outside its roles does)
+  without touching any other blog. A network only permission cannot be held
+  by a blog role, so the network's two roles still grant those (`use ai`) on
+  every blog; only what a blog role may hold moves. An account's own network
+  roles still apply on every blog, and `is_admin` is unchanged. The blog's
+  `authenticated user` role is read in the statement that reads the
+  account's assignments on the blog, and its `anonymous user` role in the
+  one statement that read the network's for the anonymous visitor, so a load
+  costs the statements it always did and a warm request none; the cache key
+  stays (blog, user). The network host, `header` mode and a single site read
+  the network's two roles exactly as before. The database seeds both
+  whenever a row is inserted into `tenant` (a trigger, so a blog the
+  previous release creates during a rolling upgrade gets them too), each
+  holding what the network's role of that name grants at that moment that a
+  blog role may hold, so the blog behaves as before until a grant is removed
+  (`services::blog_roles::remove_permissions`, which also purges the edge
+  cache). The migration `20261231002100_blog_implicit_roles` adds the
+  trigger and seeds every existing blog the same way. A role of either name
+  a blog already had is kept and added to, and from the upgrade on it is
+  held by everyone on the blog's host, no longer by its members alone. A
+  network role holding the storage name a blog role needs
+  (`anonymous user@<blog id>`) stops the insert with an error rather than
+  leaving the blog without the role.
 - **Seeded roles.** `trovato blog create` seeds `owner` (everything on the
   blog's content, its categories, comments, redirects and groups, `bypass
   group access`, `administer blog members`; not `administer group types`,
@@ -1652,7 +1692,25 @@ registry's filters, relationships and sorts, field kinds, plugin static
 files, `plugin-api` `invoke` and `plugin-exists`, and the audit trail ask
 `active_here`. The plugin gates, `/api` plugin routes and plugin served
 routes answer a plugin the blog does not run with the site's not found page,
-so it cannot be told from an absent route. Four plugin migrations add
+so it cannot be told from an absent route.
+
+Plugins that declare one route shape (BG53): two plugins may declare one
+method and path shape under different parameter names (`/group/:id`,
+`/group/:slug`), which axum registers once and panicked on twice.
+`routes::plugin_api::served_api_entries` groups them by shape and the router
+registers one route per shape whose handler chooses per request
+(`SharedRoute::choose`): the first of them, in registry order (plugin weight,
+then name), that `AppState::is_plugin_enabled` (so `active_here`) admits.
+On a blog's own host that is the one the blog runs; off one it is the first
+enabled network wide. Each is handed the parameters under the names it
+declared. A route of one plugin reads nothing new per request. Two of them
+running on one blog are served by the first and logged once per blog and
+shape; `blog_plugins::enable_for_blog`, which `trovato blog plugin enable`
+and the network screen's assign call, refuses that state before any write.
+A plugin route the kernel answers (a `KernelProbe` of the kernel routes,
+which runs no handler) or that axum refuses beside the gather, feed and
+owned vocabulary routes is skipped and logged once, and listed by `trovato
+plugin list`, so no plugin input can fail a router build. Four plugin migrations add
 `tenant_id` with a trigger taking the item's blog; the `editing_lock` one
 finds the item by its primary key and skips the lookup when a renewal leaves
 the locked entity alone.
