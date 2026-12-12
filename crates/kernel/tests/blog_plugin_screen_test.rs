@@ -403,7 +403,8 @@ fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
         for count in ["blog", "disabled", "domain", "plugin"] {
             assert!(card.contains(count), "the card counts {count}s: {card}");
         }
-        for zero in ["0 blogs", "0 domains", "0 plugins offered"] {
+        // Whole status lines, so "0 blogs disabled" (right) is not mistaken for "0 blogs".
+        for zero in [">0 blogs<", ">0 domains<", ">0 plugins offered to blogs<"] {
             assert!(
                 !card.contains(zero),
                 "the card counts what exists, not {zero}: {card}"
