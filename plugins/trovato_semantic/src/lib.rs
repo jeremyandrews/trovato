@@ -50,12 +50,12 @@ mod embed;
 use serde_json::{Value, json};
 use trovato_sdk::host::{self, db};
 use trovato_sdk::host_errors;
-use trovato_sdk::plugin_tap;
 use trovato_sdk::render::escape_html;
 use trovato_sdk::types::{
     AiRequest, ApiRequest, ApiResponse, Item, MenuRoute, RANKED_CANDIDATES_REQUEST_VERSION,
     RankedCandidatesRequest, RankedCandidatesResponse,
 };
+use trovato_sdk::{plugin_tap, plugin_tap_result};
 
 /// This plugin's name: the provider it answers for, and the log trail.
 const PLUGIN: &str = "trovato_semantic";
@@ -232,7 +232,9 @@ fn mark(
 fn now_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
 }
 
 /// What the queue asks of this plugin: one queue.
@@ -246,12 +248,10 @@ pub fn tap_queue_info() -> Value {
 /// `Ok` consumes the job: the embedding landed, or the job no longer applies
 /// (the item is gone, a newer save superseded it, or there is no provider to
 /// ask). `Err` fails it, and the queue retries it and finally dead letters it.
-#[plugin_tap]
+#[plugin_tap_result]
 pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
-    let (Some(item_id), Some(job_hash)) = (
-        job["item_id"].as_str(),
-        job["content_hash"].as_str(),
-    ) else {
+    let (Some(item_id), Some(job_hash)) = (job["item_id"].as_str(), job["content_hash"].as_str())
+    else {
         return Ok(json!({"status": "discarded"}));
     };
     let item = match host::get_item(item_id) {
@@ -272,7 +272,10 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
         Err(code) => return fail(item_id, format!("embedding request: host error {code}")),
     };
     let Ok(vector) = serde_json::from_str::<Vec<f32>>(&response.content) else {
-        return fail(item_id, "the provider's answer was not a vector".to_string());
+        return fail(
+            item_id,
+            "the provider's answer was not a vector".to_string(),
+        );
     };
     match db::store_embedding(&json!({
         "table": EMBEDDINGS_TABLE,
@@ -286,7 +289,13 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
             Ok(json!({"status": "item gone"}))
         }
         Ok(_) => {
-            let _ = mark(item_id, "indexed", Some(&response.model), Some(job_hash), None);
+            let _ = mark(
+                item_id,
+                "indexed",
+                Some(&response.model),
+                Some(job_hash),
+                None,
+            );
             Ok(json!({"status": "indexed"}))
         }
         // Without pgvector there is no table to store into: leave the item pending.
@@ -328,7 +337,8 @@ pub fn tap_cron(_input: Value) -> Value {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    let items = host::query_items(&json!({"limit": SWEEP_PAGE, "offset": cursor})).unwrap_or_default();
+    let items =
+        host::query_items(&json!({"limit": SWEEP_PAGE, "offset": cursor})).unwrap_or_default();
     let next = if (items.len() as u64) < SWEEP_PAGE {
         0
     } else {
@@ -373,8 +383,9 @@ fn active_model() -> Result<String, i32> {
 fn backfill(model: &str) -> usize {
     let mut queued = 0;
     for page in 0..(BACKFILL_ITEMS / BACKFILL_PAGE) {
-        let items = host::query_items(&json!({"limit": BACKFILL_PAGE, "offset": page * BACKFILL_PAGE}))
-            .unwrap_or_default();
+        let items =
+            host::query_items(&json!({"limit": BACKFILL_PAGE, "offset": page * BACKFILL_PAGE}))
+                .unwrap_or_default();
         for item in &items {
             if !indexed_under(&item.id.to_string(), model) && queue_if_text(item) {
                 queued += 1;
@@ -486,7 +497,8 @@ fn status_page(notice: Option<String>) -> ApiResponse {
             count_state("failed"),
         )
     });
-    let mut response = ApiResponse::themed("Semantic search", render_status(&state, counts, notice));
+    let mut response =
+        ApiResponse::themed("Semantic search", render_status(&state, counts, notice));
     if state == TableState::Present {
         response = response.with_form(json!({
             "form_id": BACKFILL_FORM,

@@ -133,10 +133,7 @@ struct PluginSide {
 impl RankedProviders {
     /// The providers: the semantic one, which degrades to no match when `ai`
     /// is absent.
-    pub fn new(
-        ai: Option<Arc<AiProviderService>>,
-            search_max: u32,
-    ) -> Self {
+    pub fn new(ai: Option<Arc<AiProviderService>>, search_max: u32) -> Self {
         Self {
             ai,
             search_max,

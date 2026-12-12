@@ -2913,7 +2913,6 @@ impl ItemService {
             .await;
 
         self.update_accessibility_scan(item).await;
-
     }
 
     /// Stores how many images in `item`'s rich text have no text alternative

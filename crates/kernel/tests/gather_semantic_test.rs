@@ -334,10 +334,10 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
         );
 
         sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
-                .bind(target)
-                .execute(&app.db)
-                .await
-                .ok();
+            .bind(target)
+            .execute(&app.db)
+            .await
+            .ok();
     });
 }
 
