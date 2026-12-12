@@ -831,9 +831,12 @@ async fn add_user_submit(
                 // not wait on the mail server.
                 // In the blog's front end theme, as before: a spawned task
                 // does not inherit the request's render scope.
-                tokio::spawn(crate::theme::in_render_scope(
-                    crate::theme::current_blog_scope(),
-                    send_welcome_mail(state.clone(), user.clone()),
+                tokio::spawn(crate::tenant_scope::within(
+                    crate::tenant_scope::current(),
+                    crate::theme::in_render_scope(
+                        crate::theme::current_blog_scope(),
+                        send_welcome_mail(state.clone(), user.clone()),
+                    ),
                 ));
             }
             if let Some(message) = access_rule_warning(&state, &values.name, &values.mail).await {
@@ -877,7 +880,7 @@ async fn send_welcome_mail(state: AppState, user: User) {
         }
         return;
     };
-    let site_name = crate::models::SiteConfig::site_name(state.db())
+    let site_name = crate::models::SiteConfig::site_name_here(state.db())
         .await
         .unwrap_or_default();
     let subject = format!("An administrator created an account for you at {site_name}");

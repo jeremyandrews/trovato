@@ -2231,7 +2231,7 @@ pub(crate) async fn comment_mail_context(
         }
     };
     let to = author.mail_address()?.to_string();
-    let site_name = crate::models::SiteConfig::site_name(state.db())
+    let site_name = crate::models::SiteConfig::site_name_here(state.db())
         .await
         .unwrap_or_else(|_| "Trovato".to_string());
     Some(CommentMail {

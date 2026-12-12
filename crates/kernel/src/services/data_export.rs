@@ -49,7 +49,7 @@ pub(crate) async fn write_document(
     let head = json!({
         "export_format": "trovato-data-export-1",
         "site": {
-            "name": SiteConfig::site_name(&mut *conn).await.unwrap_or_else(|_| "Trovato".into()),
+            "name": SiteConfig::site_name_here(&mut *conn).await.unwrap_or_else(|_| "Trovato".into()),
             "exported_at": chrono::Utc::now().timestamp()
         },
         "account": {

@@ -12,9 +12,14 @@
 //!
 //! With nothing configured, an invalid path, or a path the site answers 404
 //! for, `/` is the stock front page: the promoted items listing.
+//!
+//! Per blog (BG52a): on a blog's own host the path is the blog's own
+//! `site_front_page`, and with none, `/` is the stock front page, the blog's
+//! own promoted items, never the network's front page. The network host, a
+//! single site and `header` mode read the network's value.
 
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::{
     Extension, Router,
@@ -44,6 +49,11 @@ const PROMOTED_LISTING_LIMIT: i64 = 10;
 /// generation bump: the bound on staleness when Redis cannot be reached, or
 /// when the value was written straight into `site_config`.
 const FRONT_PAGE_TTL: Duration = Duration::from_secs(60);
+
+/// The most front page paths held at once, one per blog (and one for the
+/// network): the per blog capacity the content type registry's cache of
+/// blogs' own types uses.
+const MAX_BLOG_CAPACITY: u64 = 100_000;
 
 /// Create the front page router: the stock front page at `/`.
 pub fn router() -> Router<AppState> {
@@ -107,35 +117,67 @@ pub fn is_front_page_request() -> bool {
     FRONT_PAGE.try_with(|_| ()).is_ok()
 }
 
-/// The front page path, cached, and the application it is dispatched through.
+/// The front page paths, cached per blog, and the application they are
+/// dispatched through.
 ///
-/// The path is read from `site_config` once and kept until a write bumps the
-/// `SiteConfig` cache generation (any server's write clears every server's
-/// copy) or `FRONT_PAGE_TTL` (a minute) passes, so `/` costs no database query to find
-/// out what it is.
-#[derive(Default)]
+/// A path is read from `site_config` once per blog (`None`: the network's
+/// own) and kept until a write bumps the `SiteConfig` cache generation (any
+/// server's write clears every server's copies) or `FRONT_PAGE_TTL` (a
+/// minute) passes, so `/` costs no database query to find out what it is.
+/// Bounded by `MAX_BLOG_CAPACITY` entries.
 pub struct FrontPageConfig {
-    cached: parking_lot::RwLock<Option<(Option<String>, Instant)>>,
-    /// The last path a warning was logged for, so a broken front page logs
-    /// once rather than on every request for `/`.
-    warned: parking_lot::Mutex<Option<String>>,
+    cached: moka::sync::Cache<Option<Uuid>, Option<String>>,
+    /// Raised by every [`Self::clear`]. A read that started before a clear
+    /// stores nothing, so a value read before a write can never be cached
+    /// after the write's clear.
+    cleared: std::sync::atomic::AtomicU64,
+    /// The `(blog, path)` pairs a warning was logged for, so a broken front
+    /// page logs once per blog rather than on every request for `/`.
+    warned: moka::sync::Cache<(Option<Uuid>, String), ()>,
     /// The application [`with_front_page`] wraps, for checking a path before
     /// it is saved. Weak: the application holds the state that holds this.
     app: parking_lot::RwLock<Weak<Router>>,
 }
 
+impl Default for FrontPageConfig {
+    fn default() -> Self {
+        Self {
+            cached: moka::sync::Cache::builder()
+                .max_capacity(MAX_BLOG_CAPACITY)
+                .time_to_live(FRONT_PAGE_TTL)
+                .build(),
+            cleared: std::sync::atomic::AtomicU64::new(0),
+            warned: moka::sync::Cache::builder()
+                .max_capacity(MAX_BLOG_CAPACITY)
+                .build(),
+            app: parking_lot::RwLock::default(),
+        }
+    }
+}
+
 impl FrontPageConfig {
-    /// The configured front page path, if any, from the cache.
-    pub async fn path(&self, pool: &sqlx::PgPool) -> Option<String> {
-        if let Some((path, loaded)) = self.cached.read().as_ref()
-            && loaded.elapsed() < FRONT_PAGE_TTL
-        {
-            return path.clone();
+    /// The configured front page path of `blog` (`None`: the network's), if
+    /// any, from the cache. A blog's is its own row only: with none, the
+    /// blog's `/` is the stock front page, never the network's front page.
+    pub async fn path(&self, pool: &sqlx::PgPool, blog: Option<Uuid>) -> Option<String> {
+        if let Some(path) = self.cached.get(&blog) {
+            return path;
         }
 
-        match SiteConfig::front_page(pool).await {
+        let epoch = self.epoch();
+        let read = match blog {
+            Some(blog) => SiteConfig::get_own_for_tenant(pool, "site_front_page", blog)
+                .await
+                .map(|value| {
+                    value
+                        .and_then(|v| v.as_str().map(String::from))
+                        .filter(|s| !s.is_empty())
+                }),
+            None => SiteConfig::front_page(pool).await,
+        };
+        match read {
             Ok(path) => {
-                *self.cached.write() = Some((path.clone(), Instant::now()));
+                self.store(blog, path.clone(), epoch);
                 path
             }
             Err(e) => {
@@ -147,19 +189,42 @@ impl FrontPageConfig {
         }
     }
 
-    /// Forget the cached path, so the next request reads it again.
-    pub fn clear(&self) {
-        *self.cached.write() = None;
-        *self.warned.lock() = None;
+    /// The clear count a read starts under, for [`Self::store`].
+    fn epoch(&self) -> u64 {
+        self.cleared.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Log `message` for `path`, once per configured path.
-    fn warn_once(&self, path: &str, message: &str) {
-        let mut warned = self.warned.lock();
-        if warned.as_deref() != Some(path) {
-            tracing::warn!(front_page = %path, "{message}; serving the default front page");
-            *warned = Some(path.to_string());
+    /// Cache `path` for `blog`, read under `epoch`, unless a clear has run
+    /// since: then the read may predate the write the clear was for.
+    fn store(&self, blog: Option<Uuid>, path: Option<String>, epoch: u64) {
+        if self.epoch() == epoch {
+            self.cached.insert(blog, path);
+            // A clear that ran between the check and the insert removes
+            // what it may have missed.
+            if self.epoch() != epoch {
+                self.cached.invalidate(&blog);
+            }
         }
+    }
+
+    /// Forget every cached path, so the next request reads it again.
+    pub fn clear(&self) {
+        self.cleared
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cached.invalidate_all();
+        self.warned.invalidate_all();
+    }
+
+    /// Log `message` for `blog`'s `path`, once per blog and path. Returns
+    /// whether it logged.
+    fn warn_once(&self, blog: Option<Uuid>, path: &str, message: &str) -> bool {
+        let key = (blog, path.to_string());
+        if self.warned.contains_key(&key) {
+            return false;
+        }
+        self.warned.insert(key, ());
+        tracing::warn!(front_page = %path, "{message}; serving the default front page");
+        true
     }
 
     /// The status an anonymous `GET` of `path` answers with, through the whole
@@ -226,15 +291,18 @@ async fn dispatch(state: &AppState, app: &Router, request: Request) -> Response 
         return forward(app, request).await;
     };
     let config = state.front_page();
-    let Some(configured) = config.path(state.db()).await else {
+    // The blog the host names, as `resolve_tenant` will resolve it: this
+    // wrapper runs before that layer, so it cannot read the request's scope.
+    let blog = crate::middleware::tenant::blog_of_host(state, &request);
+    let Some(configured) = config.path(state.db(), blog).await else {
         return forward(app, request).await;
     };
     let Some(target) = local_front_path(&configured) else {
-        config.warn_once(&configured, "front page is not a local path");
+        config.warn_once(blog, &configured, "front page is not a local path");
         return forward(app, request).await;
     };
     let Some(uri) = front_page_uri(&prefix, target, request.uri().query()) else {
-        config.warn_once(&configured, "front page is not a valid path");
+        config.warn_once(blog, &configured, "front page is not a valid path");
         return forward(app, request).await;
     };
 
@@ -264,7 +332,7 @@ async fn dispatch(state: &AppState, app: &Router, request: Request) -> Response 
 
     match retry {
         Some(stock) if response.status() == StatusCode::NOT_FOUND => {
-            config.warn_once(target, "front page answered 404 Not Found");
+            config.warn_once(blog, target, "front page answered 404 Not Found");
             forward(app, stock).await
         }
         _ => response,
@@ -507,6 +575,38 @@ mod tests {
         assert_eq!(
             front_page_uri("", "/devices/online", Some("")).unwrap(),
             "/devices/online"
+        );
+    }
+
+    /// A read that started before a clear (and so may hold the value from
+    /// before the write the clear was for) is not cached; one after is.
+    #[test]
+    fn a_read_from_before_a_clear_is_not_cached() {
+        let config = FrontPageConfig::default();
+        let blog = Some(Uuid::now_v7());
+        let before = config.epoch();
+        config.clear();
+        config.store(blog, Some("/old".to_string()), before);
+        assert_eq!(config.cached.get(&blog), None, "the stale read was cached");
+        config.store(blog, Some("/new".to_string()), config.epoch());
+        assert_eq!(config.cached.get(&blog), Some(Some("/new".to_string())));
+    }
+
+    /// Two blogs with broken front pages, asked in turn, each warn once.
+    #[test]
+    fn a_broken_front_page_warns_once_per_blog() {
+        let config = FrontPageConfig::default();
+        let (one, two) = (Some(Uuid::now_v7()), Some(Uuid::now_v7()));
+        let mut warned = Vec::new();
+        for _ in 0..3 {
+            warned.push(config.warn_once(one, "/gone", "test"));
+            warned.push(config.warn_once(two, "/gone", "test"));
+        }
+        assert_eq!(warned, [true, true, false, false, false, false]);
+        config.clear();
+        assert!(
+            config.warn_once(one, "/gone", "test"),
+            "warned again after a clear"
         );
     }
 

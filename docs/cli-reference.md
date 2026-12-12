@@ -622,6 +622,15 @@ blog runs no plugin migrations and resolves no `env:` value.
   network's), a `variable` that is not one of a blog's own settings, and
   the rows of a plugin table with no `tenant_id`. An `env:` value is never
   resolved for a blog.
+- A blog's own settings are `site_name`, `site_slogan`, `site_front_page`,
+  its theme choice and theme settings, and every `plugin.<plugin>.<key>`
+  variable of a plugin the blog runs (enabled on the network and on the
+  blog). A variable of a plugin the blog does not run is skipped with a
+  warning naming the plugin; enable the plugin on the blog first. A
+  plugin's secret (a token or key) stays the network's either way. Every
+  other variable (`site_mail`, `user_registration`, `cron_interval_secs`
+  and the rest) is the network's and skipped. An export writes the same
+  settings, so it imports back unchanged.
 - A file the network holds exactly as the file says (a built in text
   format, say) is what every blog inherits: skipped with a warning, so a
   whole single site export loads.

@@ -51,11 +51,66 @@ pub async fn scope(pool: &PgPool, machine_name: &str) -> Result<crate::tenant_sc
     Ok(scope)
 }
 
-/// Why a variable is not a blog's to hold, `None` for one it may: the keys a
-/// blog's own settings hold ([`crate::models::SiteConfig::blog_role_may_write`]).
-pub fn variable_not_per_blog(key: &str) -> Option<&'static str> {
-    (!crate::models::SiteConfig::blog_role_may_write(key))
-        .then_some("this setting is not one a blog holds; it is the network's")
+/// Why a variable is not a blog's to hold, `None` for one it may (BG52a):
+///
+/// - the keys of [`crate::models::site_config::BLOG_CONFIG_KEYS`], its name,
+///   slogan and front page;
+/// - the keys a blog role may write
+///   ([`crate::models::SiteConfig::blog_role_may_write`]), its theme choice
+///   and theme settings;
+/// - `plugin.<plugin>.<key>` of a plugin in `runs`, the plugins the blog
+///   runs ([`plugins_run_by`]); a variable of any other plugin is refused
+///   naming the plugin.
+///
+/// Every other key is the network's, and so is every secret
+/// ([`super::SECRET_VARIABLE_KEYS`]), even of a plugin the blog runs: a
+/// config set carries a secret only as an `env:` reference, which is never
+/// resolved for a blog, and the import's secret check reads the network's
+/// row, so a blog's secret could neither be loaded nor round trip.
+pub fn variable_not_per_blog(key: &str, runs: &HashSet<String>) -> Option<String> {
+    if super::SECRET_VARIABLE_KEYS.contains(&key) {
+        return Some(
+            "a secret stays the network's: a config set carries it only as an `env:` \
+             reference, which is never resolved for a blog"
+                .to_string(),
+        );
+    }
+    if let Some(plugin) = plugin_of_variable(key) {
+        return (!runs.contains(plugin)).then(|| {
+            format!(
+                "the blog does not run plugin '{plugin}', so its settings stay the network's \
+                 (enable it on the blog with `trovato blog plugin enable` first)"
+            )
+        });
+    }
+    (!crate::models::site_config::BLOG_CONFIG_KEYS.contains(&key)
+        && !crate::models::SiteConfig::blog_role_may_write(key))
+    .then(|| "this setting is not one a blog holds; it is the network's".to_string())
+}
+
+/// The plugin a `plugin.<plugin>.<key>` variable belongs to, `None` for any
+/// other key.
+fn plugin_of_variable(key: &str) -> Option<&str> {
+    let (plugin, rest) = key.strip_prefix("plugin.")?.split_once('.')?;
+    (!plugin.is_empty() && !rest.is_empty()).then_some(plugin)
+}
+
+/// The plugins `blog` runs: enabled on the network (`plugin_status`) and
+/// running on the blog under its blog policy
+/// ([`crate::plugin::blog_plugins::active_on`]), read from the database now
+/// rather than from what a server last loaded, since a command line process
+/// has loaded nothing.
+pub async fn plugins_run_by(pool: &PgPool, blog: Uuid) -> Result<HashSet<String>> {
+    let enabled = crate::plugin::status::get_enabled_names(pool)
+        .await
+        .context("failed to read the enabled plugins")?;
+    crate::plugin::blog_plugins::reload(pool)
+        .await
+        .context("failed to read which plugins each blog runs")?;
+    Ok(enabled
+        .into_iter()
+        .filter(|plugin| crate::plugin::blog_plugins::active_on(blog, plugin))
+        .collect())
 }
 
 /// Whether a plugin's config table names its blog in `tenant_id`.
@@ -212,6 +267,62 @@ mod tests {
                     || holders_sql(entity_type).is_some()
                     || *entity_type == entity_types::VARIABLE,
                 "{entity_type} has no blog policy in config_storage::blog"
+            );
+        }
+    }
+
+    /// A blog holds its name, slogan, front page, theme keys and the
+    /// variables of the plugins it runs; every other key is the network's.
+    #[test]
+    fn a_blog_holds_its_own_settings_and_its_plugins_variables_only() {
+        let runs: HashSet<String> = ["trovato_field_access_ref".to_string()].into();
+        for key in [
+            "site_name",
+            "site_slogan",
+            "site_front_page",
+            crate::theme::registry::DEFAULT_THEME_KEY,
+            "plugin.trovato_field_access_ref.field_rules",
+        ] {
+            assert_eq!(variable_not_per_blog(key, &runs), None, "{key}");
+        }
+        for key in [
+            "site_mail",
+            "allow_user_registration",
+            "user_registration",
+            "cron_interval_secs",
+            "ai_switch",
+            "plugin.",
+            "plugin.trovato_field_access_ref",
+            "plugin.trovato_field_access_ref.",
+        ] {
+            assert!(variable_not_per_blog(key, &runs).is_some(), "{key}");
+        }
+        // A secret of a plugin the blog runs is still the network's.
+        let runs_captcha: HashSet<String> = ["trovato_captcha".to_string()].into();
+        for key in super::super::SECRET_VARIABLE_KEYS {
+            let runs_it: HashSet<String> = plugin_of_variable(key)
+                .map(|p| [p.to_string()].into())
+                .unwrap_or_default();
+            assert!(variable_not_per_blog(key, &runs_it).is_some(), "{key}");
+        }
+        assert!(
+            variable_not_per_blog("plugin.trovato_captcha.turnstile_secret_key", &runs_captcha)
+                .is_some_and(|reason| reason.contains("secret"))
+        );
+        let Some(reason) = variable_not_per_blog("plugin.trovato_seo.settings", &runs) else {
+            panic!("a plugin the blog does not run is the network's");
+        };
+        assert!(reason.contains("trovato_seo"), "{reason}");
+    }
+
+    /// The import rule is not a write right: a blog role still may not
+    /// write the name, slogan or front page from a screen.
+    #[test]
+    fn the_blog_config_keys_are_not_blog_role_write_rights() {
+        for key in crate::models::site_config::BLOG_CONFIG_KEYS {
+            assert!(
+                !crate::models::SiteConfig::blog_role_may_write(key),
+                "{key}"
             );
         }
     }

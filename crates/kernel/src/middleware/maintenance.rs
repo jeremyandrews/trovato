@@ -115,7 +115,7 @@ pub async fn check_maintenance(
 /// render it.
 async fn maintenance_response(state: &AppState) -> Response {
     let (_, message) = current(state).await;
-    let site_name = SiteConfig::site_name(state.db())
+    let site_name = SiteConfig::site_name_here(state.db())
         .await
         .unwrap_or_else(|_| "Trovato".to_string());
     let mut context = tera::Context::new();

@@ -683,7 +683,7 @@ async fn send_farewell(state: &AppState, user: &crate::models::User) {
     let Some(address) = user.mail_address() else {
         return;
     };
-    let site_name = crate::models::SiteConfig::site_name(state.db())
+    let site_name = crate::models::SiteConfig::site_name_here(state.db())
         .await
         .unwrap_or_else(|_| "Trovato".to_string());
 

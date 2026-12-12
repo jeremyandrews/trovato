@@ -2010,17 +2010,43 @@ pub async fn insert_context(
     context.insert("admin_search_form", &search_form);
     context.insert("admin_palette_form", &palette_form);
     // The site name and the AI switch (B409b) in one statement: every admin
-    // page carries the banner while any AI is off.
-    let rows: Result<Vec<(String, serde_json::Value)>, sqlx::Error> = sqlx::query_as(
-        "SELECT key, value FROM site_config WHERE tenant_id = $1 \
-         AND key IN ('site_name', 'ai_switch')",
-    )
-    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-    .fetch_all(state.db())
-    .await;
+    // page carries the banner while any AI is off. On a blog's own host the
+    // name is the blog's own when it has one (BG52a), listed after the
+    // network's so it wins; the AI switch is always the network's.
+    let rows: Result<Vec<(String, serde_json::Value)>, sqlx::Error> =
+        match crate::tenant_scope::blog_host_tenant() {
+            Some(blog) => {
+                sqlx::query_as(
+                    "SELECT key, value FROM site_config WHERE (tenant_id = $1 \
+                     AND key IN ('site_name', 'ai_switch')) \
+                     OR (tenant_id = $2 AND key = 'site_name') \
+                     ORDER BY tenant_id = $2",
+                )
+                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+                .bind(blog)
+                .fetch_all(state.db())
+                .await
+            }
+            None => {
+                sqlx::query_as(
+                    "SELECT key, value FROM site_config WHERE tenant_id = $1 \
+                     AND key IN ('site_name', 'ai_switch')",
+                )
+                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+                .fetch_all(state.db())
+                .await
+            }
+        };
     let (site_name, ai_switch) = match rows {
         Ok(rows) => {
-            let value = |key: &str| rows.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+            // The last row of a key wins: a blog's own name follows the
+            // network's.
+            let value = |key: &str| {
+                rows.iter()
+                    .rev()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            };
             (value("site_name"), value("ai_switch"))
         }
         Err(e) => {

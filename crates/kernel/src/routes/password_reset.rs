@@ -306,11 +306,14 @@ async fn queue_reset_mail(state: &AppState, client_id: String, email: String) {
         return;
     }
 
-    // The mail renders in the request's blog's theme: a spawned task does
-    // not inherit the request's render scope.
-    tokio::spawn(crate::theme::in_render_scope(
-        crate::theme::current_blog_scope(),
-        send_reset_mail(state.clone(), email, client_id),
+    // The mail renders in the request's blog's theme, and is sent for its
+    // blog: a spawned task inherits neither the render nor the blog scope.
+    tokio::spawn(crate::tenant_scope::within(
+        crate::tenant_scope::current(),
+        crate::theme::in_render_scope(
+            crate::theme::current_blog_scope(),
+            send_reset_mail(state.clone(), email, client_id),
+        ),
     ));
 }
 
@@ -343,7 +346,7 @@ async fn send_reset_mail(state: AppState, email: String, client_id: String) {
                 }
                 return;
             };
-            let site_name = crate::models::SiteConfig::site_name(state.db())
+            let site_name = crate::models::SiteConfig::site_name_here(state.db())
                 .await
                 .unwrap_or_else(|_| "Trovato".to_string());
             let reset_url = format!(

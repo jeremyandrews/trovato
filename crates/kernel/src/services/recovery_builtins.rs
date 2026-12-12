@@ -192,20 +192,25 @@ impl RecoveryProvider for EmailRecoveryProvider {
                     });
                 }
 
+                // The blog the recovery was asked on names itself (BG52a);
+                // the name read at boot is the fallback.
+                let site_name = crate::models::SiteConfig::site_name_here(&self.pool)
+                    .await
+                    .unwrap_or_else(|_| self.site_name.clone());
                 let body = format!(
                     "Someone asked to recover your account at {site}.\n\n\
                      Your recovery code is: {code}\n\n\
                      It expires in {minutes} minutes and can be used once.\n\n\
                      If this was not you, ignore this email and consider changing your \
                      password — someone knows or guessed your account name.\n",
-                    site = self.site_name,
+                    site = site_name,
                     code = crate::services::email::SECRET_MARKER,
                     minutes = FLOW_TTL_SECS / 60,
                 );
                 let mail = crate::services::email::NewMail::account(
                     "recovery_code",
                     address,
-                    &format!("Account recovery code for {}", self.site_name),
+                    &format!("Account recovery code for {site_name}"),
                     &body,
                 )
                 .secret(crate::services::email::MailSecret::RecoveryCode {
