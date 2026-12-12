@@ -183,6 +183,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM category_tag WHERE tenant_id = $1",
             "DELETE FROM category WHERE tenant_id = $1",
+            "DELETE FROM users WHERE tenant_id = $1",
             "DELETE FROM tenant WHERE id = $1",
         ] {
             let _ = sqlx::query(sql).bind(tenant).execute(&db).await;
@@ -225,6 +226,9 @@ async fn admin_on(app: &TestApp, host: &str) -> (Uuid, String) {
 
 /// The session cookies of `name` (password [`PASSWORD`]) signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
+    // An account belongs to one tenant and signs in on its host only: one
+    // signed in on a blog's host is that blog's.
+    app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();
@@ -321,6 +325,8 @@ async fn send(
 }
 
 async fn create_item(app: &TestApp, title: &str, author: Uuid) -> Uuid {
+    // Content names an author of its own tenant.
+    let author = app.account_on(tenant_scope::write_tenant(), author).await;
     app.state
         .items()
         .create(
@@ -358,6 +364,7 @@ struct BlogB {
 
 /// Callers take [`ensure_item_type`] first, before any blog is seeded.
 async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
+    let author = app.account_on(tenant, author).await;
     let marker = format!("bg4dmark{}", &Uuid::now_v7().simple().to_string()[20..]);
 
     let item = create_item(app, &format!("{marker} item"), author).await;
@@ -2268,6 +2275,7 @@ async fn item_on(
     author: Uuid,
     fields: serde_json::Value,
 ) -> Result<Uuid, String> {
+    let author = app.account_on(tenant, author).await;
     tenant_scope::scope(scope_of(tenant), async {
         app.state
             .items()
@@ -7843,6 +7851,7 @@ async fn typed_item_on(
     item_type: &str,
     author: Uuid,
 ) -> Result<Uuid, String> {
+    let author = app.account_on(tenant, author).await;
     tenant_scope::scope(scope_of(tenant), async {
         app.state
             .items()

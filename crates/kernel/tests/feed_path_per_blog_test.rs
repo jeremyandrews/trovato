@@ -209,6 +209,9 @@ async fn network_admin(app: &TestApp) -> (Uuid, String) {
 /// The session cookies of `name` signed in on `host` (none for the
 /// unscoped single site app).
 async fn login_as(app: &TestApp, host: Option<&str>, name: &str) -> String {
+    if let Some(host) = host {
+        app.put_account_on_host(name, host).await;
+    }
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();

@@ -340,9 +340,10 @@ directory's, filled by the same statement.
 
 ### WebAuthn and login across blogs
 
-One account, one set of passkeys, works on every blog — sessions and
-credentials are **not** blog-scoped (this run keeps users and sessions
-fully network-wide, per the prompt's explicit roles decision). The existing
+An account belongs to one blog (BG56), and so do its sessions and its
+passkeys: a session is signed out on any other host, and a passkey is looked
+up among the blog's own accounts. (This section was written when accounts
+were network wide; the relying party below is unchanged and is BG40's.) The existing
 WebAuthn relying party is built once from the process-wide `SITE_URL`
 (`state.rs:1121-1128`) and stays that way: the RP ID is the network's
 registrable domain (e.g. `trovato.blog`), not a per-blog subdomain, because a

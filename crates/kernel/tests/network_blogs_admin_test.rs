@@ -95,6 +95,9 @@ async fn account(app: &TestApp, tag: &str, admin: bool) -> trovato_kernel::model
 
 /// The session cookies of `name` signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
+    // An account belongs to one tenant and signs in on its host only: one
+    // signed in on a blog's host is that blog's.
+    app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();

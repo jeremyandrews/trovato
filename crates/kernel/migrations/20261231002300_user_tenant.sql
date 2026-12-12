@@ -34,7 +34,7 @@ DROP INDEX IF EXISTS idx_users_mail_unique;
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL
     DEFAULT '0193a5a0-0001-7000-8000-000000000001'
-    REFERENCES tenant(id);
+    REFERENCES tenant(id) ON DELETE CASCADE;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name_unique ON users (tenant_id, LOWER(name));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_mail_unique ON users (tenant_id, LOWER(mail)) WHERE mail != '';

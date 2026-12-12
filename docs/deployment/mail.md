@@ -245,8 +245,8 @@ Under **Reports** in the admin menu:
   request is for: the blog its host name resolves to
   (`TENANT_RESOLUTION_METHOD=host`, see
   [`hosted-tenancy.md`](hosted-tenancy.md)), or the default blog on a single
-  site install. `trovato blog create <name> --owner <user>` makes the owner a
-  member.
+  site install. `trovato blog create <name> --owner <user>` makes the owner an
+  account of the blog, and a member.
 
   An administrator passes both checks. No sender tags mail with its blog
   yet, so every message is the default blog's: an owner of the default blog

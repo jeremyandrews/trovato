@@ -182,6 +182,13 @@ trovato config import ./site/config --blog myblog
 trovato import ./site/content.ndjson --blog myblog
 ```
 
+The import file may hold the blog's accounts (`user` records) ahead of the
+items and comments they wrote: an account belongs to one blog, so one file
+loads a blog's content, its authors and its people. `trovato export users
+--blog myblog` writes them back. `--owner alice` makes a new account `alice`
+on `myblog` (add `--owner-mail <address>`); it has no password until
+`trovato user reset-password --blog myblog alice` sets one.
+
 The blog's plugins come first because a config directory does not enable
 them: its `plugin_status` files are skipped under `--blog`, each with a
 warning. So are its roles, languages, stages, lenses, search field
@@ -376,7 +383,7 @@ trovato blog create jibnotes --owner alice
 trovato blog create acme --owner bob --domain blog.acme.example
 ```
 
-The first creates `jibnotes.{BASE_DOMAIN}`, owned by the user `alice`. The
+The first creates `jibnotes.{BASE_DOMAIN}`, owned by a new account `alice` that belongs to that blog (the network's own `alice`, if there is one, is another account). The
 second adds `blog.acme.example` as `acme`'s custom domain, after confirming
 it is not `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`, or a reserved
 name (`www`, `localhost`, anything under `.local`). Both serve at once, with
