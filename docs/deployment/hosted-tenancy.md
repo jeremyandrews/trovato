@@ -416,12 +416,16 @@ trovato blog plugin disable jibnotes trovato_book
 ```
 
 Two plugins may declare the same route shape (`/group/:id` and
-`/group/:slug`, say): each serves it on the blogs that run it. They cannot
-both run on one blog: `enable` refuses, before writing anything, when another
-plugin enabled there already serves one of the plugin's route shapes, naming
-that plugin and the path, and the screen's assign refuses the same way.
-Disable the other plugin on the blog first. (A `required` plugin runs on
-every blog, so a plugin sharing its shapes can only run on none.)
+`/group/:slug`, say): each serves it on the blogs that run it. `enable`
+refuses, before writing anything, to put a plugin on a blog where another
+plugin enabled there already serves one of its route shapes, naming that
+plugin and the path, and the screen's assign refuses the same way. Disable
+the other plugin on the blog first. While a plugin is `required` it runs on
+every blog, so `enable` refuses a plugin sharing its shapes on every blog.
+The refusal guards the assignment only: a policy change can still leave two
+such plugins running on one blog (making one `required`, say). Then the
+first by weight, then name, serves the shape there, and a warning naming
+both is logged once per blog and shape.
 
 A change reaches every server within a poll, with no restart, and queues a
 purge of every page the edge cache holds (pages carry no blog tag). From the

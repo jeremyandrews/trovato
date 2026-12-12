@@ -2080,7 +2080,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         PluginAction::New { .. } => unreachable!("handled above"),
         PluginAction::List => {
             plugin::cli::cmd_plugin_list(&pool, &config.plugins_dirs).await?;
-            print_skipped_plugin_routes(&config).await;
+            print_skipped_plugin_routes(&config, &pool).await;
             return Ok(());
         }
         PluginAction::Install { name } => {
@@ -2601,14 +2601,19 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
             };
             let changed = if enable {
                 // The plugins' routes come from `tap_menu`, so the plugins are
-                // loaded, as `trovato serve` loads them, to refuse a plugin
-                // whose route shape another plugin on the blog serves.
-                let state = AppState::new(&config)
-                    .await
-                    .context("failed to initialize application state")?;
+                // loaded, and the routes built, as `trovato serve` does, to
+                // refuse a plugin whose route shape another plugin on the
+                // blog serves.
+                let (state, skips) = plugin_routes_from_cli(&config).await?;
                 let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-                plugin::blog_plugins::enable_for_blog(&pool, &machine_name, &plugin_name, &menus)
-                    .await?
+                plugin::blog_plugins::enable_for_blog(
+                    &pool,
+                    &machine_name,
+                    &plugin_name,
+                    &menus,
+                    &skips,
+                )
+                .await?
             } else {
                 plugin::blog_plugins::set_for_blog(&pool, &machine_name, &plugin_name, false)
                     .await?
@@ -2640,31 +2645,59 @@ fn domain_refusal(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// The plugins loaded and their routes built as `trovato serve` builds
+/// them, without the writes a starting server makes
+/// ([`AppState::for_inspection`]): the state, and the plugin routes the
+/// build skipped.
+async fn plugin_routes_from_cli(
+    config: &Config,
+) -> Result<(AppState, Arc<routes::live::PluginRouteSkips>)> {
+    let state = AppState::for_inspection(config)
+        .await
+        .context("failed to load the plugins")?;
+    let kernel = routes::kernel_router(&state).with_state(state.clone());
+    routes::live::LiveRoutes::install(&state, kernel, true)
+        .context("the gather, feed and plugin routes could not be built")?;
+    let skips = state.plugin_route_skips();
+    Ok((state, skips))
+}
+
 /// The part of `trovato plugin list` that needs the plugins loaded: each
-/// plugin route the server would not serve, with the reason, found the way
-/// `trovato serve` finds it (`routes::live::skipped_plugin_routes`). Prints
-/// nothing when every route is served; says so on stderr when the plugins
-/// could not be loaded, without failing the listing above it.
-async fn print_skipped_plugin_routes(config: &Config) {
-    let state = match AppState::new(config).await {
-        Ok(state) => state,
+/// plugin route the server would not serve, with the reason, network wide
+/// and on each blog that owns a gather it collides with, found the way
+/// `trovato serve` finds them. Prints nothing when every route is served;
+/// says so on stderr when the plugins could not be loaded or the routes
+/// built, without failing the listing above it.
+async fn print_skipped_plugin_routes(config: &Config, pool: &sqlx::PgPool) {
+    let skips = match plugin_routes_from_cli(config).await {
+        Ok((_, skips)) => skips,
         Err(e) => {
             eprintln!("Plugin routes not checked: {e:#}");
             return;
         }
     };
-    let kernel = routes::kernel_router(&state).with_state(state.clone());
-    let skipped = routes::live::skipped_plugin_routes(&state, &kernel);
-    if skipped.is_empty() {
+    if skips.shared.is_empty() && skips.blogs.is_empty() {
         return;
     }
     println!();
     println!("Plugin routes not served:");
-    for route in skipped {
+    for route in &skips.shared {
         println!(
             "  {:<20} {} {}  skipped: {}",
             route.plugin, route.method, route.path, route.reason
         );
+    }
+    for (blog, routes) in &skips.blogs {
+        let name = match models::tenant::Tenant::find_by_id(pool, *blog).await {
+            Ok(Some(tenant)) => tenant.machine_name,
+            _ => blog.to_string(),
+        };
+        for route in routes {
+            println!(
+                "  {:<20} {} {}  skipped on {name}: {}",
+                route.plugin, route.method, route.path, route.reason
+            );
+        }
     }
 }
 

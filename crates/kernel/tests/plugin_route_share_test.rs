@@ -8,6 +8,10 @@
 //! is served by the plugin it runs, under the parameter names that plugin
 //! declared, and the operator cannot put both on one blog.
 //!
+//! When a policy change puts both on one blog anyway, the first by weight,
+//! then name, serves there; two enables of the two on one blog at once admit
+//! one.
+//!
 //! `test_route_share_a` also declares `GET /user/login`, a kernel path: the
 //! route is skipped, the server starts, the kernel's sign in form is served,
 //! and `trovato plugin list` says the route was skipped and why.
@@ -84,8 +88,8 @@ fn database_url() -> String {
 }
 
 /// The `host` mode app, its plugins the two fixtures, both enabled network
-/// wide when it was built. The catalogue rows are removed once it is built;
-/// each test adds them back with [`catalogue`].
+/// wide when it was built. The catalogue rows are removed once it is built,
+/// or its build failed; each test adds them back with [`catalogue`].
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -101,13 +105,15 @@ fn app() -> &'static TestApp {
                         .expect("enable the fixture");
                 }
                 let dir = plugins.0.clone();
-                let app = TestApp::with_config(move |config| {
+                // Built on its own task, so a build that panics is caught
+                // and the rows above are still removed.
+                let built = tokio::spawn(TestApp::with_config(move |config| {
                     config.plugins_dirs = vec![dir];
                     config.database_max_connections = 8;
                     config.runtime.tenant_resolution = TenantResolution::Host;
                     config.runtime.network_host = Some(NETWORK_HOST.to_string());
                     config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-                })
+                }))
                 .await;
                 sqlx::query("DELETE FROM plugin_status WHERE name = ANY($1)")
                     .bind(FIXTURES)
@@ -115,7 +121,11 @@ fn app() -> &'static TestApp {
                     .await
                     .expect("remove the fixture statuses");
                 pool.close().await;
-                app
+                match built {
+                    Ok(app) => app,
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(e) => panic!("the app build was cancelled: {e}"),
+                }
             })
         })
         .join()
@@ -351,6 +361,20 @@ async fn enabled_row(app: &TestApp, plugin: &str, tenant: Uuid) -> bool {
     .expect("read plugin_tenant")
 }
 
+/// Whether `plugin` is enabled on `tenant` now (disabling keeps the row,
+/// with `enabled` false).
+async fn enabled_now(app: &TestApp, plugin: &str, tenant: Uuid) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM plugin_tenant \
+         WHERE plugin = $1 AND tenant_id = $2 AND enabled)",
+    )
+    .bind(plugin)
+    .bind(tenant)
+    .fetch_one(&app.db)
+    .await
+    .expect("read plugin_tenant")
+}
+
 /// Each blog's `/probe/x` is served by the one fixture it runs, handed the
 /// parameter under the name that fixture declared; a blog running neither
 /// answers as a path nothing serves; off a blog the first by weight, then
@@ -396,6 +420,92 @@ fn each_blog_is_served_by_the_plugin_it_runs() {
             without_request_id(&absent.1),
             "a blog running neither answers as a path nothing serves"
         );
+    });
+}
+
+/// Two plugins of one shape that both run on a blog (one assigned to it,
+/// the other made `required` afterwards): the first by weight, then name,
+/// serves every request there, and a blog running only the other is served
+/// by it.
+#[test]
+fn both_plugins_on_one_blog_the_first_serves() {
+    run_test(async {
+        let app = app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        catalogue(app).await;
+        let owner = account(app, "owner", false).await;
+        let (both, _, host_both) = seed_blog(app, "bg53-both", owner.id).await;
+        let (_, _, host_b) = seed_blog(app, "bg53-only-b", owner.id).await;
+        blog_plugins::set_for_blog(&app.db, &both, PLUGIN_A, true)
+            .await
+            .expect("A on the blog");
+        blog_plugins::set_policy(&app.db, PLUGIN_B, BlogPolicy::Required)
+            .await
+            .expect("B required");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while probe(app, &host_b).await.0 != PLUGIN_B {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "B never served the blog it alone runs on"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                probe(app, &host_both).await,
+                (PLUGIN_A.to_string(), json!({ "id": "x" })),
+                "both run: the first by weight, then name"
+            );
+        }
+    });
+}
+
+/// Two plugins of one shape enabled on one blog at the same moment: one is
+/// enabled and the other refused, never both.
+#[test]
+fn concurrent_enables_of_one_shape_admit_one() {
+    run_test(async {
+        let app = app();
+        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        catalogue(app).await;
+        let owner = account(app, "owner", false).await;
+        let (blog, tenant, _) = seed_blog(app, "bg53-race", owner.id).await;
+        let menus: Vec<_> = app.state.menu_registry().all().cloned().collect();
+        let skips = app.state.plugin_route_skips();
+        for round in 0..5 {
+            let (a, b) = tokio::join!(
+                blog_plugins::enable_for_blog(&app.db, &blog, PLUGIN_A, &menus, &skips),
+                blog_plugins::enable_for_blog(&app.db, &blog, PLUGIN_B, &menus, &skips),
+            );
+            let refused = [&a, &b]
+                .iter()
+                .filter(|r| {
+                    r.as_ref().err().is_some_and(|e| {
+                        e.downcast_ref::<blog_plugins::RouteShapeTaken>().is_some()
+                    })
+                })
+                .count();
+            assert!(
+                a.is_ok() != b.is_ok() && refused == 1,
+                "round {round}: one enabled, one refused: {a:?} {b:?}"
+            );
+            assert_eq!(
+                enabled_now(app, PLUGIN_A, tenant).await,
+                a.is_ok(),
+                "round {round}: A's row"
+            );
+            assert_eq!(
+                enabled_now(app, PLUGIN_B, tenant).await,
+                b.is_ok(),
+                "round {round}: B's row"
+            );
+            for plugin in FIXTURES {
+                blog_plugins::set_for_blog(&app.db, &blog, plugin, false)
+                    .await
+                    .expect("disable again");
+            }
+        }
     });
 }
 

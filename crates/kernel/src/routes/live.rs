@@ -216,12 +216,12 @@ fn canonical(value: serde_json::Value) -> serde_json::Value {
 /// gathers of `extra` are added one at a time in query id order and each one
 /// whose routes collide with what is already in is left out and logged, so
 /// one blog's gather never takes down the routes of anything else.
-fn build_tolerant(
-    build: &impl Fn(&[GatherQuery]) -> anyhow::Result<Router>,
+fn build_tolerant<T>(
+    build: &impl Fn(&[GatherQuery]) -> anyhow::Result<T>,
     base: &[GatherQuery],
     mut extra: Vec<GatherQuery>,
     audience: &str,
-) -> anyhow::Result<Router> {
+) -> anyhow::Result<T> {
     let mut queries = base.to_vec();
     queries.extend(extra.iter().cloned());
     if let Ok(router) = build(&queries) {
@@ -397,26 +397,38 @@ fn build_set(
     let build = |queries: &[GatherQuery]| {
         build_router(state, kernel, &probe, gather_routes, queries, &menus)
     };
-    let shared_router = build_tolerant(&build, &[], audiences.shared.clone(), "shared gathers")?;
+    let (shared_router, shared_skips) =
+        build_tolerant(&build, &[], audiences.shared.clone(), "shared gathers")?;
     let mut every = Vec::new();
     let mut blogs = HashMap::with_capacity(audiences.owned.len());
+    let mut blog_skips = BTreeMap::new();
     for (tenant, own) in &audiences.owned {
         if !host_mode {
             every.extend(own.iter().cloned());
         }
         let audience = format!("blog {tenant}");
-        blogs.insert(
-            *tenant,
-            build_tolerant(&build, &audiences.shared, own.clone(), &audience)?,
-        );
+        let (router, skips) = build_tolerant(&build, &audiences.shared, own.clone(), &audience)?;
+        let own_skips: Vec<_> = skips
+            .into_iter()
+            .filter(|route| !shared_skips.contains(route))
+            .collect();
+        if !own_skips.is_empty() {
+            blog_skips.insert(*tenant, own_skips);
+        }
+        blogs.insert(*tenant, router);
     }
     let unscoped = if host_mode || audiences.owned.is_empty() {
         shared_router.clone()
     } else {
-        build_tolerant(&build, &audiences.shared, every, "every gather")?
+        build_tolerant(&build, &audiences.shared, every, "every gather")?.0
     };
-    // The pages advertise exactly the feeds these routers serve.
+    // The pages advertise exactly the feeds these routers serve, and the
+    // API document and a blog's plugin enabling read what they skipped.
     state.set_feeds(FeedAudiences::of(&audiences, host_mode));
+    state.set_plugin_route_skips(PluginRouteSkips {
+        shared: shared_skips,
+        blogs: blog_skips,
+    });
     Ok((
         RouteSet {
             unscoped,
@@ -427,8 +439,31 @@ fn build_set(
     ))
 }
 
+/// The plugin routes the live routes do not serve, with the reason, as
+/// their last build found them: what `trovato plugin list` reports, what
+/// `/api/openapi.json` leaves out, and what a blog's plugin enabling does
+/// not count as served (`plugin::blog_plugins::enable_for_blog`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginRouteSkips {
+    /// Skipped network wide: beside the kernel's routes and the shared
+    /// gathers'.
+    pub shared: Vec<super::plugin_api::SkippedRoute>,
+    /// Skipped only on one blog, beside a gather the blog owns, by blog id.
+    pub blogs: BTreeMap<Uuid, Vec<super::plugin_api::SkippedRoute>>,
+}
+
+impl PluginRouteSkips {
+    /// Every plugin route not served on `blog`'s host.
+    pub fn on(&self, blog: Uuid) -> Vec<super::plugin_api::SkippedRoute> {
+        let mut skipped = self.shared.clone();
+        skipped.extend(self.blogs.get(&blog).into_iter().flatten().cloned());
+        skipped
+    }
+}
+
 /// One audience's router: the live routes of `queries` and `menus`, falling
-/// back to URL aliases, which forward to the kernel routes and then these.
+/// back to URL aliases, which forward to the kernel routes and then these;
+/// and the plugin routes it skipped.
 fn build_router(
     state: &AppState,
     kernel: &Router,
@@ -436,36 +471,41 @@ fn build_router(
     gather_routes: bool,
     queries: &[GatherQuery],
     menus: &[crate::menu::MenuDefinition],
-) -> anyhow::Result<Router> {
+) -> anyhow::Result<(Router, Vec<super::plugin_api::SkippedRoute>)> {
     // `Router::merge` panics on two routes at one path; turned into an error
     // here so a rebuild at run time keeps the routes it had. A plugin route
     // never makes it panic: one the kernel answers, or one axum refuses
     // beside the gather, feed and vocabulary routes, is skipped
     // (`plugin_api::build_plugin_routes`), so the error is only ever the
     // gathers' own overlap.
-    let (gather, others, live): (Router<AppState>, Router<AppState>, Router<AppState>) =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (gather, beside) = non_plugin_routers(state, gather_routes, queries);
-            let plugins = super::plugin_api::build_plugin_routes(
-                menus,
-                state.files().upload_body_limit(),
-                &super::plugin_api::RouteChecks {
-                    kernel: Some(probe),
-                    beside: Some(gather.clone().merge(beside.clone())),
-                },
-            );
-            let others = beside.merge(plugins.router);
-            let live = gather.clone().merge(others.clone());
-            (gather, others, live)
-        }))
-        .map_err(|panic| {
-            let message = panic
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
-                .unwrap_or_else(|| "overlapping routes".to_string());
-            anyhow::anyhow!("gather, feed and plugin routes overlap: {message}")
-        })?;
+    #[allow(clippy::type_complexity)] // The three routers and the skips, named at once.
+    let (gather, others, live, skipped): (
+        Router<AppState>,
+        Router<AppState>,
+        Router<AppState>,
+        Vec<super::plugin_api::SkippedRoute>,
+    ) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (gather, beside) = non_plugin_routers(state, gather_routes, queries);
+        let plugins = super::plugin_api::build_plugin_routes(
+            menus,
+            state.files().upload_body_limit(),
+            &super::plugin_api::RouteChecks {
+                kernel: Some(probe),
+                beside: Some(gather.clone().merge(beside.clone())),
+            },
+        );
+        let others = beside.merge(plugins.router);
+        let live = gather.clone().merge(others.clone());
+        (gather, others, live, plugins.skipped)
+    }))
+    .map_err(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_else(|| "overlapping routes".to_string());
+        anyhow::anyhow!("gather, feed and plugin routes overlap: {message}")
+    })?;
     // Where an alias is forwarded: the kernel's routes, then these.
     let forwarded = Arc::new(
         kernel
@@ -491,7 +531,7 @@ fn build_router(
             .flat_map(|query| &query.display.routes)
             .any(|route| has_parameter(&route.path));
     if !parameterized || !gather.has_routes() {
-        return Ok(routed);
+        return Ok((routed, skipped));
     }
 
     // An exact URL alias wins over a gather route with a parameter (B415a,
@@ -503,7 +543,7 @@ fn build_router(
     // parameterized gather route is the one that would answer.
     let probe = probe_router(gather, others, state);
     let state = state.clone();
-    Ok(
+    Ok((
         Router::new().fallback(move |session: Session, request: Request<Body>| {
             let probe = probe.clone();
             let routed = routed.clone();
@@ -513,7 +553,8 @@ fn build_router(
                 gather_route_precedence(&state, &session, probe, routed, &forwarded, request).await
             }
         }),
-    )
+        skipped,
+    ))
 }
 
 /// The live routes other than the plugins': the gather route aliases, and
@@ -532,33 +573,6 @@ fn non_plugin_routers(
         .merge(super::feed::build_feed_router(queries))
         .merge(super::owned_vocabulary::router(state));
     (gather, beside)
-}
-
-/// The plugin routes the shared live routes do not serve, with the reason:
-/// what `trovato plugin list` reports. Built as the server builds them,
-/// beside `kernel` (the kernel's routes with their state applied) and the
-/// shared gathers' routes; empty when those overlap among themselves, which
-/// stops the server before any plugin route is considered.
-pub fn skipped_plugin_routes(
-    state: &AppState,
-    kernel: &Router,
-) -> Vec<super::plugin_api::SkippedRoute> {
-    let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-    let shared = Audiences::of(state.gather()).shared;
-    let probe = super::plugin_api::KernelProbe::new(kernel);
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (gather, beside) = non_plugin_routers(state, true, &shared);
-        super::plugin_api::build_plugin_routes(
-            &menus,
-            state.files().upload_body_limit(),
-            &super::plugin_api::RouteChecks {
-                kernel: Some(&probe),
-                beside: Some(gather.merge(beside)),
-            },
-        )
-        .skipped
-    }))
-    .unwrap_or_default()
 }
 
 /// Whether the route template `path` has a parameter (`/trips/{year}`,

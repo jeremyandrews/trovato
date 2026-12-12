@@ -590,7 +590,8 @@ pub async fn set_for_blog(
 
 /// A plugin refused on a blog because another plugin running there already
 /// serves one of its route shapes (BG53): two plugins declaring `/group/:id`
-/// and `/group/:slug` can each run on blogs of their own, never on one.
+/// and `/group/:slug` can each be assigned to blogs of their own, not both
+/// to one ([`enable_for_blog`]).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "{plugin} cannot run on {blog}: {other} already serves {route} there. \
@@ -610,38 +611,56 @@ pub struct RouteShapeTaken {
 /// The operator enables the catalogue plugin `plugin` on the blog
 /// `machine_name`: [`set_for_blog`], refused before any write with
 /// [`RouteShapeTaken`] when another plugin enabled network wide and running
-/// on the blog declares a route of the same method and shape (`menus`, the
-/// plugins' menu entries). What `trovato blog plugin enable` and the network
-/// admin screen's assign both call. Returns whether the blog's stored state
-/// changed.
+/// on the blog serves a route of the same method and shape there (`menus`,
+/// the plugins' menu entries; `skips`, the routes the live routes do not
+/// serve, which neither plugin serves). What `trovato blog plugin enable`
+/// and the network admin screen's assign both call. Returns whether the
+/// blog's stored state changed.
+///
+/// Two such enables on one blog are decided one at a time, under a lock
+/// held from the check through the write, so two plugins of one shape
+/// enabled on a blog at once cannot both pass the check.
 pub async fn enable_for_blog(
     pool: &PgPool,
     machine_name: &str,
     plugin: &str,
     menus: &[crate::menu::MenuDefinition],
+    skips: &crate::routes::live::PluginRouteSkips,
 ) -> Result<bool> {
-    let shared = crate::routes::plugin_api::shapes_shared_with(menus, plugin);
-    if !shared.is_empty() {
-        let blog = crate::services::blog_roles::find_blog(pool, machine_name).await?;
-        let stored = read_stored(pool).await?;
-        let enabled: HashSet<String> = super::status::get_enabled_names(pool)
-            .await?
-            .into_iter()
-            .collect();
-        if let Some((other, route)) = shared
-            .into_iter()
-            .find(|(other, _)| enabled.contains(other) && stored.active_on(blog.id, other))
-        {
-            return Err(RouteShapeTaken {
-                plugin: plugin.to_string(),
-                blog: machine_name.to_string(),
-                other,
-                route,
-            }
-            .into());
-        }
+    let blog = crate::services::blog_roles::find_blog(pool, machine_name).await?;
+    let shared = crate::routes::plugin_api::shapes_shared_with(menus, plugin, &skips.on(blog.id));
+    if shared.is_empty() {
+        return set_for_blog(pool, machine_name, plugin, true).await;
     }
-    set_for_blog(pool, machine_name, plugin, true).await
+    // Held until this transaction ends, which it does when this returns
+    // (or is dropped): the check below and `set_for_blog`'s write are one
+    // step to any other enable on this blog that shares a shape.
+    let mut turn = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("blog_plugins_enable:{}", blog.id))
+        .execute(&mut *turn)
+        .await
+        .context("failed to take the blog's plugin enabling lock")?;
+    let stored = read_stored(pool).await?;
+    let enabled: HashSet<String> = super::status::get_enabled_names(pool)
+        .await?
+        .into_iter()
+        .collect();
+    if let Some((other, route)) = shared
+        .into_iter()
+        .find(|(other, _)| enabled.contains(other) && stored.active_on(blog.id, other))
+    {
+        return Err(RouteShapeTaken {
+            plugin: plugin.to_string(),
+            blog: machine_name.to_string(),
+            other,
+            route,
+        }
+        .into());
+    }
+    let changed = set_for_blog(pool, machine_name, plugin, true).await?;
+    turn.commit().await?;
+    Ok(changed)
 }
 
 /// Why a blog's own role could not switch a plugin.

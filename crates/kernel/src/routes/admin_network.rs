@@ -1114,7 +1114,14 @@ async fn switch_plugin(
     }
     let switched = if enabled {
         let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-        blog_plugins::enable_for_blog(state.db(), &blog.machine_name, &plugin, &menus).await
+        blog_plugins::enable_for_blog(
+            state.db(),
+            &blog.machine_name,
+            &plugin,
+            &menus,
+            &state.plugin_route_skips(),
+        )
+        .await
     } else {
         blog_plugins::set_for_blog(state.db(), &blog.machine_name, &plugin, false).await
     };
