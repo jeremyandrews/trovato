@@ -386,6 +386,7 @@ mod tests {
                 mail_users: false,
                 mail_addresses: false,
                 http_max_transfer: None,
+                blog_tables: Vec::new(),
                 public_functions: vec![],
             }),
             record_types: vec![],

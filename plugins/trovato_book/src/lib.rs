@@ -52,6 +52,14 @@
 //! previous/next links, and with the book's tree. `tap_menu` plus `tap_page` serve the
 //! admin screens. Placement, reparenting, reordering and removal happen there, with
 //! cycle rejection on save.
+//!
+//! # On a blog's own host
+//!
+//! The tree reads join `item` for titles, and the host refuses raw SQL naming
+//! `item` on a blog's own host (hosted tenancy) until raw SQL is scoped by blog.
+//! When it refuses one, the read is made again with the structured `select`, which
+//! the host filters by the request's blog: `book_page` by its rows, `item` for each
+//! title. A single site, and the network host, run the joins as before.
 
 use std::collections::HashMap;
 
@@ -803,16 +811,6 @@ pub fn render_tree(pages: &[Page], current: Option<&str>) -> String {
 
 // ─── Database ────────────────────────────────────────────────────────
 
-fn rows(sql: &str, params: &[serde_json::Value]) -> Vec<serde_json::Value> {
-    match host::query_raw(sql, params) {
-        Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
-        Err(code) => {
-            host::log(PLUGIN_NAME, "error", &format!("query failed: {code}"));
-            Vec::new()
-        }
-    }
-}
-
 fn page_from_row(row: &serde_json::Value) -> Option<Page> {
     Some(Page {
         item_id: row.get("item_id")?.as_str()?.to_string(),
@@ -836,59 +834,153 @@ fn page_from_row(row: &serde_json::Value) -> Option<Page> {
 
 /// One page, or `None` when the item is not in a book.
 fn load_page(item_id: &str) -> Option<Page> {
-    let rows = rows(
+    match raw_rows(
         "SELECT bp.item_id, bp.book_id, bp.parent_item_id, bp.weight, i.title \
          FROM book_page bp JOIN item i ON i.id = bp.item_id \
          WHERE bp.item_id = $1::uuid",
         &[serde_json::json!(item_id)],
-    );
-    rows.first().and_then(page_from_row)
+    ) {
+        Some(rows) => rows.first().and_then(page_from_row),
+        None => select(serde_json::json!({
+            "table": "book_page",
+            "columns": PAGE_COLUMNS,
+            "where": {"item_id": item_id},
+        }))
+        .iter()
+        .find_map(titled_page),
+    }
 }
 
 /// Every page of one book.
 fn load_book(book_id: &str) -> Vec<Page> {
-    rows(
+    match raw_rows(
         "SELECT bp.item_id, bp.book_id, bp.parent_item_id, bp.weight, i.title \
          FROM book_page bp JOIN item i ON i.id = bp.item_id \
          WHERE bp.book_id = $1::uuid ORDER BY bp.weight, i.title",
         &[serde_json::json!(book_id)],
-    )
-    .iter()
-    .filter_map(page_from_row)
-    .collect()
+    ) {
+        Some(rows) => rows.iter().filter_map(page_from_row).collect(),
+        None => {
+            let mut pages: Vec<Page> = select(serde_json::json!({
+                "table": "book_page",
+                "columns": PAGE_COLUMNS,
+                "where": {"book_id": book_id},
+            }))
+            .iter()
+            .filter_map(titled_page)
+            .collect();
+            pages.sort_by(|a, b| a.weight.cmp(&b.weight).then_with(|| a.title.cmp(&b.title)));
+            pages
+        }
+    }
 }
 
 /// Every book, with its page count.
 fn load_books() -> Vec<BookSummary> {
-    rows(
+    let rows = match raw_rows(
         "SELECT bp.book_id, i.title, COUNT(*) AS pages \
          FROM book_page bp JOIN item i ON i.id = bp.book_id \
          GROUP BY bp.book_id, i.title ORDER BY i.title",
         &[],
-    )
-    .iter()
-    .filter_map(|row| {
-        Some(BookSummary {
-            book_id: row.get("book_id")?.as_str()?.to_string(),
-            title: row
-                .get("title")?
-                .as_str()
-                .unwrap_or("(untitled)")
-                .to_string(),
-            pages: usize::try_from(row.get("pages").and_then(serde_json::Value::as_i64)?).ok()?,
+    ) {
+        Some(rows) => rows,
+        None => {
+            let mut pages: HashMap<String, i64> = HashMap::new();
+            for row in select(serde_json::json!({"table": "book_page", "columns": ["book_id"]})) {
+                if let Some(book) = row.get("book_id").and_then(|v| v.as_str()) {
+                    *pages.entry(book.to_string()).or_default() += 1;
+                }
+            }
+            let mut rows: Vec<serde_json::Value> = pages
+                .into_iter()
+                .filter_map(|(book, pages)| {
+                    let title = item_title(&book)?;
+                    Some(serde_json::json!({"book_id": book, "title": title, "pages": pages}))
+                })
+                .collect();
+            rows.sort_by(|a, b| a["title"].as_str().cmp(&b["title"].as_str()));
+            rows
+        }
+    };
+    rows.iter()
+        .filter_map(|row| {
+            Some(BookSummary {
+                book_id: row.get("book_id")?.as_str()?.to_string(),
+                title: row
+                    .get("title")?
+                    .as_str()
+                    .unwrap_or("(untitled)")
+                    .to_string(),
+                pages: usize::try_from(row.get("pages").and_then(serde_json::Value::as_i64)?)
+                    .ok()?,
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 /// Whether an item exists. A page has to be an item; a typo should say so rather
 /// than creating a page pointing at nothing.
 fn item_exists(item_id: &str) -> bool {
-    !rows(
+    match raw_rows(
         "SELECT id FROM item WHERE id = $1::uuid",
         &[serde_json::json!(item_id)],
-    )
-    .is_empty()
+    ) {
+        Some(rows) => !rows.is_empty(),
+        None => item_title(item_id).is_some(),
+    }
+}
+
+/// The `book_page` columns a page is read from.
+const PAGE_COLUMNS: [&str; 4] = ["item_id", "book_id", "parent_item_id", "weight"];
+
+/// The rows of a raw read; `None` when the host refused it because it names a
+/// table that holds blog rows on a blog's own host, which a structured read
+/// answers instead. Any other failure is logged and reads as no rows.
+fn raw_rows(sql: &str, params: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
+    match host::query_raw(sql, params) {
+        Ok(json) => Some(serde_json::from_str(&json).unwrap_or_default()),
+        Err(code) if code == trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED => None,
+        Err(code) => {
+            host::log(PLUGIN_NAME, "error", &format!("query failed: {code}"));
+            Some(Vec::new())
+        }
+    }
+}
+
+/// A structured read, which the host filters by blog on a blog's own host.
+/// A failure is logged and reads as no rows.
+fn select(query: serde_json::Value) -> Vec<serde_json::Value> {
+    host::db::select(&query).unwrap_or_else(|code| {
+        host::log(PLUGIN_NAME, "error", &format!("select failed: {code}"));
+        Vec::new()
+    })
+}
+
+/// The title of an item the request may read through a structured read, or
+/// `None` when there is no such item here.
+fn item_title(item_id: &str) -> Option<String> {
+    select(serde_json::json!({
+        "table": "item",
+        "columns": ["title"],
+        "where": {"id": item_id},
+    }))
+    .first()
+    .map(|row| {
+        row.get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    })
+}
+
+/// A page from a structured `book_page` row and its item's title; `None` when
+/// the item is not there, as the join drops it.
+fn titled_page(row: &serde_json::Value) -> Option<Page> {
+    let title = item_title(row.get("item_id")?.as_str()?)?;
+    let mut row = row.clone();
+    row.as_object_mut()?
+        .insert("title".to_string(), serde_json::json!(title));
+    page_from_row(&row)
 }
 
 // ─── Plumbing ────────────────────────────────────────────────────────

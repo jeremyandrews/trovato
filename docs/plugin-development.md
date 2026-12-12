@@ -2325,8 +2325,15 @@ let written = db::insert_many("my_votes", &rows_to_write)?;
 A condition's `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not_in`,
 `is_null` or `is_not_null`. An empty `where`, an unknown op or an empty `in`
 list is refused with `-14`, so none of them can turn into "every row". Values
-bind as their JSON type, and a string binds as text. To compare a `uuid`
-column, store the key as text or filter on it in a [query](#queries).
+bind as their JSON type, and a string binds as text; a string compared with or
+stored into a column that is not text (a `uuid`, a number, `jsonb`) is cast to
+the column's type, so `{"id": "0193..."}` finds a row by its `uuid` key.
+
+On a hosted network, a table whose rows each belong to one blog is listed in
+`[capabilities] blog_tables`, and on a blog's own host every structured call
+over it reads that blog's rows only and stores that blog; so does every call
+over the kernel's per blog tables. Raw SQL naming such a table is refused
+there (`-16`). See [plugin-capabilities.md](plugin-capabilities.md#blog_tables).
 
 To count, sum or group your own rows, use `host::query` with `group_by` and
 `aggregates` ([Queries](#queries)) rather than raw SQL.
