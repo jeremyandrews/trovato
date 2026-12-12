@@ -539,6 +539,30 @@ release never reads the table, so a rollback needs nothing; it does not
 write the table either, so after upgrading again, run the rebuild again.
 See [docs/cli-reference.md](docs/cli-reference.md#trovato-references-rebuild).
 
+### Scanning every stored file through a plugin: the `file.scan` slot
+
+**What changed.** Every file the file service stores (an upload on any route, a
+config import, `trovato import`) now passes through the new `file.scan` provider
+slot after metadata stripping and before it is written. One migration adds the
+nullable `file_managed.scan_verdict` and `scan_provider` columns (expand only; a
+rollback leaves them in place). Four settings are new and all optional:
+`SLOT_FILE_SCAN` (`builtin`), `FILE_SCAN_ON_ERROR` (`refuse`),
+`FILE_SCAN_OVERSIZE` (`refuse`) and `FILE_SCAN_MAX_BYTES` (5 MiB).
+
+**Who it affects.** Nobody, unless you choose a provider: with the default the
+built in provider answers clean, nothing is sent anywhere, and a file stored now
+records `clean` by `builtin`. Files stored earlier have neither column set and
+are not rescanned. A site that names a plugin sends it every file it stores when
+the plugin asks for bytes, which is a privacy decision to take first, and the
+defaults are strict: a scanner outage refuses uploads until you set
+`FILE_SCAN_ON_ERROR=accept`.
+
+**What to check first.** Nothing is required. `FILE_SCAN_MAX_BYTES` above the
+most a plugin can be handed (6,242,304 bytes) stops the server at startup,
+naming the most. A chosen plugin that is missing, disabled, does not offer the
+slot or declares the `db` or `mail` host interface stops it too.
+
+
 ## v0.106.0 — 2026-12-06
 
 ### Uploaded images lose their metadata by default (behavior change)

@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use super::record::FileRecord;
 use super::{Outcome, Run, SiteTable, refuse_other_site, require_id, require_user};
-use crate::file::{FileService, FileStatus, is_not_found};
+use crate::file::{FileService, FileStatus, UploadRejected, is_not_found};
 
 /// A stored file, as a record would describe it, with the storage URI import
 /// does not let a record change.
@@ -171,7 +171,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
                 crate::file::format_size(limit)
             ));
         } else {
-            return Err(super::UploadLimitRefused(format!(
+            return Err(super::FileRefused(format!(
                 "'{path}' is too large: {size} bytes (max {}); \
                  raise the limit on /admin/config/media, or import with --skip-upload-limits",
                 crate::file::format_size(limit)
@@ -204,10 +204,29 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
         return Ok(Outcome::Unchanged);
     }
 
+    // The one scan, before the row is written or changed: the file store already
+    // holds the bytes, but nothing in the site can reach them until this row
+    // exists. The audit actor is nil: the record's owner may be created in this
+    // still open transaction (a separate connection cannot see it), and owning a
+    // file is not running the import. An infected file is refused like an over limit one: nothing was
+    // written for the record, so the import goes on with the rest.
+    let scanned = match run
+        .state
+        .files()
+        .scan(Uuid::nil(), filename, &r.mime_type, &data)
+        .await
+    {
+        Ok(scanned) => scanned,
+        Err(e) if e.downcast_ref::<UploadRejected>().is_some() => {
+            return Err(super::FileRefused(format!("'{path}': {e}")).into());
+        }
+        Err(e) => return Err(e),
+    };
+
     if stored.is_some() {
         sqlx::query(
             "UPDATE file_managed SET owner_id = $2, filename = $3, filemime = $4, filesize = $5, \
-             status = $6, created = $7, changed = $7 WHERE id = $1",
+             status = $6, created = $7, changed = $7, scan_verdict = $8, scan_provider = $9 WHERE id = $1",
         )
         .bind(r.id)
         .bind(wanted.owner_id)
@@ -216,6 +235,8 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
         .bind(wanted.filesize)
         .bind(wanted.status)
         .bind(wanted.created)
+        .bind(scanned.verdict)
+        .bind(&scanned.provider)
         .execute(&mut *run.tx)
         .await
         .context("failed to update the file")?;
@@ -224,7 +245,8 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
 
     sqlx::query(
         "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
-         created, changed, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9)",
+         created, changed, tenant_id, scan_verdict, scan_provider) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11)",
     )
     .bind(r.id)
     .bind(wanted.owner_id)
@@ -235,6 +257,8 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
     .bind(wanted.status)
     .bind(wanted.created)
     .bind(run.tenant)
+    .bind(scanned.verdict)
+    .bind(&scanned.provider)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the file")?;

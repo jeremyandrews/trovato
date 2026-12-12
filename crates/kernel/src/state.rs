@@ -864,6 +864,35 @@ impl AppState {
             config.geocode_cache_days,
         ));
 
+        // The file scan service (`file.scan` slot, `SLOT_FILE_SCAN`), given to the
+        // file service built earlier so every store passes through it.
+        let scan_providers: Vec<services::file_scan::ScanProvider> = config
+            .slots
+            .providers(crate::slots::FILE_SCAN)
+            .iter()
+            .map(|p| services::file_scan::ScanProvider {
+                provider: p.clone(),
+                input: match p {
+                    crate::slots::Provider::Plugin(name) => {
+                        services::file_scan::ScanInput::from_manifest(
+                            enabled_discovered
+                                .get(name)
+                                .and_then(|(info, _)| info.slots.input.get(crate::slots::FILE_SCAN))
+                                .map(String::as_str),
+                        )
+                    }
+                    crate::slots::Provider::Builtin => services::file_scan::ScanInput::Hash,
+                },
+            })
+            .collect();
+        files.set_scanner(Arc::new(services::file_scan::FileScanService::new(
+            db.clone(),
+            scan_providers,
+            tap_dispatcher.clone(),
+            slot_services.clone(),
+            config.file_scan,
+        )));
+
         use crate::tap::{RequestServices, RequestState, UserContext};
 
         // Dispatch tap_install for enabled plugins that haven't had it called yet.

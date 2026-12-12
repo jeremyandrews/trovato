@@ -985,6 +985,18 @@ world plugin {
     // least time between two calls to the provider on one server.
     export tap-slot-geo-geocode: func(request-json: string) -> string;
 
+    // Provider slot `file.scan` (B321a, mode `all`). Called only on a plugin the
+    // operator chose (`SLOT_FILE_SCAN`), once per file the file service is about
+    // to store, after metadata stripping and the size check and before the write.
+    // The input is `{"v":1,"sha256","size","content_type","filename","bytes"?}`;
+    // `bytes` (base64) is present only for a provider whose manifest declares
+    // `[slots.input] "file.scan" = "bytes"` and only when the file is within
+    // `FILE_SCAN_MAX_BYTES`. The output is `{"result":"clean"}`,
+    // `{"result":"infected","signature":...}` or `{"result":"error","message":...}`.
+    // Any `infected` refuses the file; an error, a trap or unreadable output
+    // follows `FILE_SCAN_ON_ERROR`. A provider must not declare `db` or `mail`.
+    export tap-slot-file-scan: func(request-json: string) -> string;
+
     // Account-recovery extension point (FR-7c). A plugin provides one or more
     // recovery *methods*; the kernel owns the *flow* (account binding, the flow
     // nonce, expiry, single-use, rate limiting). The opaque `recovery-json` is

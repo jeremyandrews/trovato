@@ -108,18 +108,18 @@ pub struct ImportOptions {
     pub skip_upload_limits: bool,
 }
 
-/// A `file` record refused for its size: the one error an import goes on
+/// A `file` record refused (over its limit, infected, or not scannable): the one error an import goes on
 /// after, because nothing was written for the record.
 #[derive(Debug)]
-pub(crate) struct UploadLimitRefused(pub(crate) String);
+pub(crate) struct FileRefused(pub(crate) String);
 
-impl std::fmt::Display for UploadLimitRefused {
+impl std::fmt::Display for FileRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for UploadLimitRefused {}
+impl std::error::Error for FileRefused {}
 
 impl ImportReport {
     /// Records written, of every type.
@@ -355,8 +355,8 @@ pub(crate) async fn import_from<R: BufRead>(
         }
         let outcome = match apply(&mut run, record).await {
             Ok(outcome) => outcome,
-            // A file over its limit wrote nothing: refuse it, keep going.
-            Err(e) if e.downcast_ref::<UploadLimitRefused>().is_some() => {
+            // A refused file wrote nothing: report it, keep going.
+            Err(e) if e.downcast_ref::<FileRefused>().is_some() => {
                 // Nothing was written, so a later delete of it is still allowed.
                 if newly_touched {
                     run.touched.remove(&key);

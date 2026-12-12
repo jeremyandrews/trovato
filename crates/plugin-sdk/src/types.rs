@@ -1501,6 +1501,63 @@ pub struct RankedCandidatesResponse {
     pub ids: Vec<String>,
 }
 
+// ---- Provider slot `file.scan` (`tap_slot_file_scan`, B321a) -----------------
+//
+// A plugin the operator chose for the `file.scan` slot is asked, once per file
+// the file service is about to store, whether the file is malware. Its manifest
+// says what it needs: `[slots.input] "file.scan" = "bytes"` or `"hash"`. A
+// `hash` provider is handed the SHA-256, the size, the declared type and the
+// name, never the bytes. A `bytes` provider also gets the bytes, base64 encoded,
+// when the file is no larger than `FILE_SCAN_MAX_BYTES`. The kernel refuses a
+// file when any provider answers `infected`.
+//
+//   #[plugin_tap]
+//   pub fn tap_slot_file_scan(request: FileScanRequest) -> FileScanResponse { … }
+
+/// Wire version of the `file.scan` request.
+pub const FILE_SCAN_REQUEST_VERSION: u32 = 1;
+
+/// Input to `tap_slot_file_scan`: one file about to be stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileScanRequest {
+    /// Wire version, `1`.
+    pub v: u32,
+    /// The SHA-256 of the bytes that will be stored, lower case hex.
+    pub sha256: String,
+    /// The size of those bytes.
+    pub size: u64,
+    /// The declared content type.
+    pub content_type: String,
+    /// The file's name as users see it.
+    pub filename: String,
+    /// The bytes, base64 encoded. Present only for a provider whose manifest
+    /// asks for `bytes`, and only when the file is within the byte limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<String>,
+}
+
+/// Output of `tap_slot_file_scan`, discriminated by `result`.
+///
+/// Any `infected` refuses the file. `error` is a scanner that could not say;
+/// the operator's `FILE_SCAN_ON_ERROR` decides what that means (refuse by
+/// default). Unreadable output, a trap and a timeout count as `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum FileScanResponse {
+    /// Nothing found.
+    Clean,
+    /// Malware found.
+    Infected {
+        /// The scanner's name for what it found.
+        signature: String,
+    },
+    /// The scanner could not decide.
+    Error {
+        /// What went wrong.
+        message: String,
+    },
+}
+
 /// Menu route definition returned by `tap_menu`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuDefinition {

@@ -25,6 +25,11 @@ pub struct SlotsDecl {
     /// it; a provider whose vendor limits its callers declares it here.
     #[serde(default)]
     pub min_interval_ms: HashMap<String, u64>,
+    /// What the provider needs handed to it, by slot id (`[slots.input]`):
+    /// `"bytes"` or `"hash"`. Only `file.scan` reads it; a provider that says
+    /// nothing gets the hash only.
+    #[serde(default)]
+    pub input: HashMap<String, String>,
 }
 
 /// Plugin metadata parsed from `.info.toml`.
@@ -566,6 +571,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_slot_text_translate",
     "tap_slot_message_send",
     "tap_slot_geo_geocode",
+    "tap_slot_file_scan",
     // AI governance
     "tap_ai_request",
     // Superseded by the three assistant taps below, which are dispatched.
@@ -845,6 +851,26 @@ impl PluginInfo {
                     ms,
                     id,
                     MAX_SLOT_MIN_INTERVAL_MS
+                );
+            }
+        }
+
+        // A declared input must belong to a slot the plugin offers, and be one
+        // of the two things a scanner can be handed.
+        for (id, what) in &self.slots.input {
+            if !self.slots.provides.contains(id) {
+                anyhow::bail!(
+                    "plugin '{}' declares an input for slot '{}' but does not offer it",
+                    self.name,
+                    id
+                );
+            }
+            if id == crate::slots::FILE_SCAN && what != "bytes" && what != "hash" {
+                anyhow::bail!(
+                    "plugin '{}' declares input '{}' for slot '{}'; it must be \"bytes\" or \"hash\"",
+                    self.name,
+                    what,
+                    id
                 );
             }
         }

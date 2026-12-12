@@ -6385,6 +6385,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_file_scan"
+version = "0.107.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "test_file_scan_hash"
+version = "0.107.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_form_taps"
 version = "0.107.0"
 dependencies = [

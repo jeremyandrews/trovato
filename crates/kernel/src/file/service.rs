@@ -18,6 +18,7 @@ use super::limits::{
 use super::metadata::{self, MetadataPolicy};
 use super::storage::FileStorage;
 use crate::models::site_config::{FILE_METADATA_KEEP_LOCATION_KEY, FILE_METADATA_POLICY_KEY};
+use crate::services::file_scan::{FileScanService, ScanFile, ScanRecord};
 
 /// The one table from filename extension to MIME type. Upload refuses a name
 /// whose extension does not map to the file's validated type; serving uses it
@@ -81,12 +82,19 @@ pub enum UploadRejected {
     /// A type outside the allowlist, content that is not the declared type, or
     /// a filename extension that disagrees with it.
     Type(String),
+    /// A scanner the operator chose found malware in it (`file.scan` slot).
+    Infected(String),
+    /// It could not be scanned and the operator's policy refuses what cannot
+    /// be scanned (a scanner error, or no scanner able to take its size).
+    NotScanned(String),
 }
 
 impl std::fmt::Display for UploadRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge(m) | Self::Type(m) => f.write_str(m),
+            Self::TooLarge(m) | Self::Type(m) | Self::Infected(m) | Self::NotScanned(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
@@ -376,6 +384,12 @@ pub struct FileService {
     storage: Arc<dyn FileStorage>,
     /// The largest upload this process accepts (`UPLOAD_MAX_FILE_SIZE`).
     upload_ceiling: u64,
+    /// The `file.scan` slot, set once at startup; unset, every file is clean.
+    scanner: std::sync::OnceLock<Arc<FileScanService>>,
+    /// Set when the operator chose a plugin scanner but this process loads no
+    /// plugins (the config CLI): every store is then refused rather than
+    /// recorded as scanned.
+    scan_unavailable: bool,
 }
 
 impl FileService {
@@ -385,7 +399,58 @@ impl FileService {
             pool,
             storage,
             upload_ceiling: DEFAULT_UPLOAD_MAX_FILE_SIZE,
+            scanner: std::sync::OnceLock::new(),
+            scan_unavailable: false,
         }
+    }
+
+    /// Give the service the `file.scan` slot. Set once at startup, before the
+    /// first store; a second call is ignored.
+    pub fn set_scanner(&self, scanner: Arc<FileScanService>) {
+        let _ = self.scanner.set(scanner);
+    }
+
+    /// The one scan: every file the service stores, and every file `trovato
+    /// import` registers, passes through here before it is visible. With no
+    /// scanner set, or only the built in provider chosen, the file is clean.
+    ///
+    /// # Errors
+    ///
+    /// An [`UploadRejected`] when the file is refused ([`FileScanService::scan`]).
+    pub async fn scan(
+        &self,
+        owner_id: Uuid,
+        filename: &str,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<ScanRecord> {
+        match self.scanner.get() {
+            Some(scanner) => {
+                scanner
+                    .scan(ScanFile {
+                        filename,
+                        content_type: mime_type,
+                        data,
+                        owner_id,
+                    })
+                    .await
+            }
+            None if self.scan_unavailable => Err(UploadRejected::NotScanned(
+                "The file could not be scanned: SLOT_FILE_SCAN names a plugin scanner, which \
+                 only the running server loads. Add the file through the server."
+                    .into(),
+            )
+            .into()),
+            None => Ok(ScanRecord::builtin()),
+        }
+    }
+
+    /// The same service for a process that cannot run plugin scanners although
+    /// the operator chose some: with no scanner set, every scan is refused.
+    #[must_use]
+    pub fn with_scan_unavailable(mut self, unavailable: bool) -> Self {
+        self.scan_unavailable = unavailable;
+        self
     }
 
     /// The same service with `ceiling` bytes as the largest upload it accepts.
@@ -726,6 +791,12 @@ impl FileService {
             ..file
         };
 
+        // The one scan: on the bytes that will be stored (after stripping), after
+        // the size check, before anything is written or visible.
+        let scanned = self
+            .scan(file.owner_id, file.filename, file.mime_type, file.data)
+            .await?;
+
         // Only this blog's own row counts: an id held by another blog's file
         // is neither read nor overwritten.
         // Outside a blog scope (config import) the row is found on whatever
@@ -770,14 +841,16 @@ impl FileService {
         // the upsert), which is a refusal, with the new bytes taken back out.
         let written = sqlx::query(
             r#"
-            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $11)
+            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id, scan_verdict, scan_provider)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $11, $12, $13)
             ON CONFLICT (id) DO UPDATE SET
                 filename = EXCLUDED.filename,
                 filemime = EXCLUDED.filemime,
                 filesize = EXCLUDED.filesize,
                 status = EXCLUDED.status,
                 alt_text = EXCLUDED.alt_text,
+                scan_verdict = EXCLUDED.scan_verdict,
+                scan_provider = EXCLUDED.scan_provider,
                 changed = EXCLUDED.changed
             WHERE file_managed.tenant_id = EXCLUDED.tenant_id
               AND ($10
@@ -798,6 +871,8 @@ impl FileService {
         .bind(alt_text)
         .bind(bytes_changed)
         .bind(tenant)
+        .bind(scanned.verdict)
+        .bind(&scanned.provider)
         .execute(&self.pool)
         .await;
         let written = match written {
@@ -1711,5 +1786,24 @@ mod tests {
         // JPEG magic bytes: FF D8 FF
         let jpeg_data = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
         assert!(validate_magic_bytes(&jpeg_data, "image/jpeg").is_ok());
+    }
+
+    /// A process that loads no plugins (the config CLI) must not record a file
+    /// as scanned when the operator chose a plugin scanner.
+    #[tokio::test]
+    async fn a_process_without_plugins_refuses_when_a_plugin_scanner_is_chosen() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .expect("a lazy pool does not connect");
+        let storage = Arc::new(crate::file::LocalFileStorage::new(
+            std::env::temp_dir().join("trovato-scan-unavailable"),
+            "http://localhost/files",
+        ));
+        let service = FileService::new(pool, storage).with_scan_unavailable(true);
+        let refused = service
+            .scan(Uuid::nil(), "a.txt", "text/plain", b"hello")
+            .await
+            .expect_err("no scanner can run here");
+        assert!(refused.downcast_ref::<UploadRejected>().is_some());
     }
 }

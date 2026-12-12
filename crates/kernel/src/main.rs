@@ -2155,7 +2155,14 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
                 &config.files_url,
             )?,
         )
-        .with_upload_ceiling(config.runtime.upload_max_file_size),
+        .with_upload_ceiling(config.runtime.upload_max_file_size)
+        .with_scan_unavailable(
+            config
+                .slots
+                .providers(trovato_kernel::slots::FILE_SCAN)
+                .iter()
+                .any(|p| matches!(p, trovato_kernel::slots::Provider::Plugin(_))),
+        ),
     );
     // Plugin config tables are named in the manifests on disk.
     let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;

@@ -1,0 +1,20 @@
+name = "test_file_scan"
+description = "Fixture: a scripted file.scan provider for the slot contract tests"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_slot_file_scan"]
+weight = 0
+
+[slots]
+provides = ["file.scan"]
+
+# This provider asks for the bytes of every file.
+[slots.input]
+"file.scan" = "bytes"
+
+[capabilities]
+host_interfaces = ["logging", "variables"]

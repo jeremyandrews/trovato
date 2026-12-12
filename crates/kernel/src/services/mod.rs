@@ -26,6 +26,7 @@ pub mod doc_convert;
 pub mod email;
 pub mod email_templates;
 pub mod embed_index;
+pub mod file_scan;
 pub mod geo;
 pub mod image_style;
 pub mod install;
