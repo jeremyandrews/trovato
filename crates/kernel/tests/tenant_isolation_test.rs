@@ -10317,7 +10317,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/config/redirects/{none}/delete"),
     ("GET", "/admin/config/redirects/{none}/edit"),
     ("GET", "/admin/config/search"),
-    ("POST", "/admin/config/search/embedding"),
+    ("POST", "/admin/config/search/semantic/backfill"),
     ("GET", "/admin/config/search/semantic"),
     ("GET", "/admin/config/site"),
     ("POST", "/admin/config/site/maintenance"),

@@ -6,11 +6,10 @@
 -- match a `uuid` column, which the old table's key is. The key here is text
 -- and has no foreign key; the plugin removes a row when its item is deleted.
 -- An item's state in the old table is copied once, so a site that already
--- embedded its items does not embed them again. Created only where pgvector
--- is installed, like the tables before it.
+-- embedded its items does not embed them again. Unlike the tables before it,
+-- it needs no pgvector: a site without it still records which items wait.
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector') THEN
         CREATE TABLE IF NOT EXISTS item_embed_state (
             item_key     TEXT PRIMARY KEY,
             state        TEXT NOT NULL DEFAULT 'pending'
@@ -30,6 +29,5 @@ BEGIN
             FROM item_embed_status
             ON CONFLICT (item_key) DO NOTHING;
         END IF;
-    END IF;
 END;
 $$;
