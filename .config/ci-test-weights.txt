@@ -278,7 +278,7 @@ trovato-kernel::plugin_access_input_test 7.5
 trovato-kernel::plugin_admin_nav_test 6.4
 trovato-kernel::plugin_api_test 6.9
 trovato-kernel::plugin_background_mail_test 1.1
-trovato-kernel::plugin_blog_tables_test 17.0
+trovato-kernel::plugin_blog_tables_test 5.4
 trovato-kernel::plugin_crypto_jwt_test 1.7 0.4
 trovato-kernel::plugin_field_kinds_test 27.8 0.4
 trovato-kernel::plugin_item_api_test 11.7
