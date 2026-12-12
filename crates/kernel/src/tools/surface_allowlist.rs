@@ -75,3 +75,146 @@ pub const ALLOWED: &[(&str, &str, &str)] = &[
         "retracts the caller's own vote; a personal reaction, see the PUT entry",
     ),
 ];
+
+/// A state changing handler outside `/api/` that is not performed through
+/// `tools::invoke`: `(method, path, reason)` (B419h). The coverage guard
+/// (`tests/tools_coverage_test.rs`) fails on a handler that is neither on the
+/// invoker, here, nor on its checked in `pending` count. Keep it short: a
+/// handler belongs here only when no signed in person is acting on site data.
+pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "POST",
+        "/user/login",
+        "sign in: nobody is signed in yet, so there is no principal to invoke as",
+    ),
+    (
+        "POST",
+        "/user/login/json",
+        "sign in: nobody is signed in yet, so there is no principal to invoke as",
+    ),
+    (
+        "POST",
+        "/user/logout",
+        "sign out: ends the session, changes no site data",
+    ),
+    (
+        "POST",
+        "/user/register",
+        "sign up by a visitor: no principal exists yet; the account is made by the registration flow",
+    ),
+    (
+        "POST",
+        "/user/register/json",
+        "sign up by a visitor: no principal exists yet; the account is made by the registration flow",
+    ),
+    (
+        "POST",
+        "/user/password-reset",
+        "password reset request by a visitor who is not signed in",
+    ),
+    (
+        "POST",
+        "/user/password-reset/{token}",
+        "password reset by a mailed token, not by a session",
+    ),
+    (
+        "POST",
+        "/user/recover",
+        "account recovery by a visitor who cannot sign in",
+    ),
+    (
+        "POST",
+        "/user/recover/choose",
+        "account recovery by a visitor who cannot sign in",
+    ),
+    (
+        "POST",
+        "/user/recover/reset",
+        "account recovery by a visitor who cannot sign in",
+    ),
+    (
+        "POST",
+        "/user/recover/start",
+        "account recovery by a visitor who cannot sign in",
+    ),
+    (
+        "POST",
+        "/user/recover/verify",
+        "account recovery by a visitor who cannot sign in",
+    ),
+    (
+        "POST",
+        "/user/webauthn/login/start",
+        "WebAuthn sign in ceremony: the browser and the authenticator, before a session exists",
+    ),
+    (
+        "POST",
+        "/user/webauthn/login/finish",
+        "WebAuthn sign in ceremony: the browser and the authenticator, before a session exists",
+    ),
+    (
+        "POST",
+        "/user/webauthn/register/start",
+        "WebAuthn registration ceremony: a challenge answered by the authenticator",
+    ),
+    (
+        "POST",
+        "/user/webauthn/register/finish",
+        "WebAuthn registration ceremony: a challenge answered by the authenticator",
+    ),
+    (
+        "POST",
+        "/install/admin",
+        "the installer: runs before any account or tool exists",
+    ),
+    (
+        "POST",
+        "/install/site",
+        "the installer: runs before any account or tool exists",
+    ),
+    (
+        "POST",
+        "/oauth/token",
+        "OAuth endpoint: authenticated by the client and grant, not by a session",
+    ),
+    (
+        "POST",
+        "/oauth/revoke",
+        "OAuth endpoint: authenticated by the client and grant, not by a session",
+    ),
+    (
+        "POST",
+        "/system/ajax",
+        "form plumbing: re-renders a form for a plugin's ajax callback and saves nothing",
+    ),
+    (
+        "POST",
+        "/admin/stage/switch",
+        "session plumbing: which stage this session views, not site data",
+    ),
+    (
+        "POST",
+        "/admin/preferences/nav",
+        "session plumbing: remembers the admin menu's open state in the session",
+    ),
+    (
+        "POST",
+        "/cron/{key}",
+        "machine trigger of the scheduler, authenticated by its key, not by a person",
+    ),
+    (
+        "POST",
+        "/cron/status",
+        "machine trigger of the scheduler, authenticated by its key, not by a person",
+    ),
+    (
+        "POST",
+        "/mail/webhook/mailgun",
+        "inbound webhook, authenticated by the provider's signature, not by a person",
+    ),
+    (
+        "ANY",
+        "/{plugin page route}",
+        "a plugin's own page route (tap_page): its writes go through the host functions the manifest declares; plugins calling tools is out of scope here",
+    ),
+];
