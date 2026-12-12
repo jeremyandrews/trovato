@@ -7,6 +7,24 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A blog's own name, slogan, front page and plugin settings (hosted installs)
+
+**Who this affects:** installs in `host` tenancy mode only. A single site and
+`header` mode are unchanged.
+
+**What changed:** a blog's `/` serves the blog's own `site_front_page`, and
+with none the blog's own promoted items. It no longer tries the network's
+`site_front_page` first, so a blog that showed the network's front page
+(an alias that also exists on the blog) shows its own listing after the
+upgrade. `trovato config import --blog` now stores a blog's `site_name`,
+`site_slogan`, `site_front_page` and the variables of the plugins it runs,
+which it skipped before; mail sent from a blog carries the blog's name.
+
+**Check before upgrading:** for each blog, `curl -H 'Host: <blog host>' /`
+on the current release; if it serves the network's front page and that is
+wanted, give the blog its own `site_front_page` with
+`trovato config import <dir> --blog <machine_name>` after upgrading.
+
 ## Each blog's own anonymous and authenticated roles (hosted installs)
 
 **Who this affects:** installs in `host` tenancy mode only. A single site and
