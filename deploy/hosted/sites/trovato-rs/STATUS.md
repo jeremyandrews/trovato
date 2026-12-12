@@ -28,6 +28,7 @@ new row is a regression. Rank is how much a visitor notices.
 | 14 | News item byline | Date in English and Italian, no author | "news December 6, 2026 by anonymous": the item has no author on the blog and the stock theme prints one | Theme work, or an author mapped on import |
 | 15 | Comment spam check | `trovato_spam` on | `trovato_spam` is disabled on the install, so not on the blog | The operator enabling it on the network |
 | 16 | Rerunning `setup.sh` | n/a (the standalone import rewrites all 94 entities on every run) | Not a no op: 36 aliases and the file of `config/`, and the 37 docs aliases, are written again each run (the site's alias files carry no `changed`), and rows 2 and 3 fail again. Blog, domains and plugins report unchanged | The site's files (export them with `changed`) and row 1 |
+| 17 | `trovato_site` kept off the network host | n/a | Not observable while row 1 holds. At this install's kernel an `operator_assigned` plugin still runs on `NETWORK_HOST` (`active_here` is true off a blog's host), so once the plugin loads its routes would answer on `trovato.site` | Kernel `ac456f66c` (#597, on `main`): upgrade the install before moving the pin |
 
 Works as on the standalone site: `/why`, `/get-started`, `/rust`, `/community`,
 `/accessibility`, `/news` and its four items, `/blog/archive`, the header and

@@ -2,7 +2,7 @@
 # Move trovato.rs onto a hosted network as the blog `trovato-rs`, in the
 # standalone site's order: the blog, its plugins, the network's languages,
 # then the site's config and its documentation into the blog. A rerun changes
-# nothing. It creates no user and no secret: the owner must already exist.
+# no blog, domain or plugin state. It creates no user and no secret: the owner must already exist.
 #
 #   deploy/hosted/sites/trovato-rs/setup.sh <trovato-site checkout> <owner>
 #
@@ -66,8 +66,10 @@ plugin_status() {
 }
 
 echo "== the blog"
-accept "a blog named $BLOG already exists" blog create "$BLOG" --owner "$OWNER" --domain trovato.rs
-accept "www.trovato.rs is already a domain of $BLOG" blog domain add "$BLOG" www.trovato.rs
+accept "a blog named $BLOG already exists$" blog create "$BLOG" --owner "$OWNER" --domain trovato.rs
+for domain in trovato.rs www.trovato.rs; do
+    accept "$domain is already a domain of $BLOG$" blog domain add "$BLOG" "$domain"
+done
 
 echo "== trovato_site: operator assigned, on $BLOG only"
 status=$(plugin_status trovato_site)
@@ -76,11 +78,15 @@ if [ "$status" = missing ]; then
     INCOMPLETE="$INCOMPLETE trovato_site"
 else
     # Installed and made operator assigned before the server restarts and
-    # loads it, so no blog ever runs it as `required`.
+    # loads it, so no blog ever runs it as `required`; if the policy cannot
+    # be set, it is disabled again rather than left `required`.
     if [ "$status" = "not installed" ]; then
         run plugin install trovato_site
     fi
-    run plugin policy trovato_site operator_assigned
+    run plugin policy trovato_site operator_assigned || {
+        run plugin disable trovato_site
+        exit 1
+    }
     run blog plugin enable "$BLOG" trovato_site
 fi
 

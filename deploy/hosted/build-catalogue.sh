@@ -46,6 +46,10 @@ entries() {
     ' "$CATALOGUE"
 }
 
+[ -r "$CATALOGUE" ] || die "cannot read $CATALOGUE"
+ENTRIES=$(entries)
+[ -n "$ENTRIES" ] || die "$CATALOGUE lists no [[plugin]]"
+
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT"
@@ -76,4 +80,4 @@ while read -r name git rev package; do
         cp -R "$plugin_dir/migrations" "$OUT/$name/"
     fi
     echo "built $name at $rev into $OUT/$name"
-done < <(entries)
+done <<<"$ENTRIES"

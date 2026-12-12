@@ -240,7 +240,8 @@ trovato config import <stage>/site/docs --blog trovato-rs
 
 then one restart, so the server loads the new plugin, and one cron tick. The
 plugin is made `operator_assigned` before that restart, so it never runs on
-another blog as `required`. A plugin the site needs that is disabled on the
+another blog as `required`; keeping it off the network host as well needs a
+kernel with BG52b (#597). A plugin the site needs that is disabled on the
 whole install is reported, not enabled: that is the operator's choice for
 every blog. Config files that rewrite a definition the network owns (an item
 type or gather of the same machine name) are left out, since a blog import

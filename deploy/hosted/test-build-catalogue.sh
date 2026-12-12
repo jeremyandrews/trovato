@@ -63,6 +63,13 @@ refused() {
     fi
 }
 
+echo '# nothing yet' >"$WORK/empty.toml"
+if CATALOGUE="$WORK/empty.toml" CARGO="$WORK/cargo" "$BUILD" "$WORK/out" >"$WORK/log" 2>&1; then
+    fail "a catalogue with no plugin is refused"
+else
+    pass "a catalogue with no plugin is refused"
+fi
+
 sha=$(fixture short_sha 0.107)
 refused "a short SHA is refused" short_sha "$WORK/repo-short_sha-0.107" "${sha:0:12}"
 
