@@ -764,11 +764,12 @@ fn read_query(
 /// whose derived Atom path another gather's already derives: refused here,
 /// naming that gather, rather than skipped by the router at the next start.
 ///
-/// Compared by audience, as the live routes serve them (BG55): in `host`
-/// mode a blog's own gather only with the shared gathers and that blog's own,
-/// a shared gather with every gather. The owner is the one the save will
-/// store ([`GatherService::owner_on_save`]).
-async fn feed_path_errors(
+/// Compared by audience, as the live routes serve them: in `host` mode a
+/// blog's own gather only with the shared gathers and that blog's own, a
+/// shared gather with every gather. The owner is the one the save will store
+/// ([`GatherService::owner_on_save`]). A blog is named from the domain
+/// directory in memory, so a refusal reads nothing more from the database.
+fn feed_path_errors(
     state: &AppState,
     query_id: &str,
     display: &QueryDisplay,
@@ -779,30 +780,28 @@ async fn feed_path_errors(
         return Vec::new();
     }
     let gather = state.gather();
-    let owner = gather.owner_on_save(query_id);
     let audiences = gather.audiences();
-    let host_mode = super::live::is_host_mode(state);
-    let check = |names: &std::collections::HashMap<uuid::Uuid, String>| {
-        GatherService::validate_feed_paths_beside(
-            query_id,
-            display,
-            owner,
-            &audiences,
-            host_mode,
-            &|blog| {
-                names
-                    .get(&blog)
-                    .cloned()
-                    .unwrap_or_else(|| blog.to_string())
-            },
-        )
+    let refusals = GatherService::feed_path_refusals(
+        query_id,
+        display,
+        gather.owner_on_save(query_id),
+        &audiences,
+        super::live::is_host_mode(state),
+    );
+    let domains = state.tenant_domains();
+    let blog_name = |blog: uuid::Uuid| {
+        domains
+            .address_of(blog)
+            .and_then(|host| domains.lookup(&host))
+            .map_or_else(
+                || blog.to_string(),
+                |tenant| tenant.machine_name.to_string(),
+            )
     };
-    let mut errors = check(&std::collections::HashMap::new());
-    // Only a refusal reads the blogs' names, to name them.
-    if !errors.is_empty() && !audiences.owned.is_empty() {
-        errors = check(&GatherService::blog_names(state.db(), &audiences).await);
-    }
-    errors.into_iter().map(ValidationError::form).collect()
+    refusals
+        .iter()
+        .map(|refusal| ValidationError::form(refusal.message(&blog_name)))
+        .collect()
 }
 
 // =============================================================================
@@ -979,7 +978,7 @@ async fn create_submit(
             .into_iter()
             .map(ValidationError::form),
     );
-    errors.extend(feed_path_errors(&state, &values.query_id, &display).await);
+    errors.extend(feed_path_errors(&state, &values.query_id, &display));
 
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, QUERY_FORM_ID, errors).await {
@@ -1108,7 +1107,7 @@ async fn save_submit(
             .into_iter()
             .map(ValidationError::form),
     );
-    errors.extend(feed_path_errors(&state, &id, &display).await);
+    errors.extend(feed_path_errors(&state, &id, &display));
 
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, QUERY_FORM_ID, errors).await {

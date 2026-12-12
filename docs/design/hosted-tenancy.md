@@ -1370,10 +1370,12 @@ and `trovato config import`) compare by the same split
 a blog's own gather only with the shared gathers and that blog's own, a
 shared gather with every gather, since it is served on every blog (BG55). So
 two blogs may each declare `/rss.xml`, and each serves its own feed there.
-The owner compared by is the one the save stores: the stored owner of an
-existing gather, otherwise the blog whose host the form is saved on, the
-`--blog` blog of an import, or shared. Outside `host` mode every gather is
-compared with every other.
+The owner compared by is the one the save stores: on a host, the blog the
+form is saved on (or shared on the network host), whatever id is named,
+since a write to a gather another owner holds is refused; for an import, a
+stored gather's own owner, otherwise the `--blog` blog or shared. Config
+import learns the mode from the install's `TENANT_RESOLUTION_METHOD`, not from
+`--blog`. Outside `host` mode every gather is compared with every other.
 The feed autodiscovery links and the plan argument pages advertise from
 (`AppState::feeds`) are settled per audience from the same gathers and
 swapped in with the routers, where they used to be settled once at

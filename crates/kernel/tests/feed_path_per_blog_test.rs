@@ -323,18 +323,14 @@ fn listing(query_id: &str, title: &str, feed: &str) -> GatherQuery {
     .expect("gather definition")
 }
 
-/// Remove the gather `query_id` when the test ends, whoever owns it.
+/// Remove the gather `query_id` when the test ends, whoever owns it: an
+/// unscoped delete removes the row (stored by an import or not) and the
+/// registry's copy.
 fn delete_gather_later(app: &TestApp, query_id: &str) {
     let gather = app.state.gather().clone();
-    let db = app.db.clone();
     let query_id = query_id.to_string();
     defer_cleanup(move || async move {
         let _ = gather.delete_query(&query_id).await;
-        let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
-            .bind(&query_id)
-            .execute(&db)
-            .await;
-        let _ = gather.reload_from_db().await;
     });
 }
 
@@ -379,14 +375,19 @@ fn config_dir(queries: &[&GatherQuery]) -> tempfile::TempDir {
     dir
 }
 
-/// `trovato config import <dir> [--blog <machine_name>] [--dry-run]`.
+/// `trovato config import <dir> [--blog <machine_name>] [--dry-run]`, with
+/// the storage told the install's mode as the command line tells it.
 async fn import(
     app: &TestApp,
     blog: Option<&str>,
     dir: &std::path::Path,
     dry_run: bool,
 ) -> anyhow::Result<config_yaml::ConfigOpResult> {
-    let storage = DirectConfigStorage::new(app.db.clone());
+    let host_mode = matches!(
+        app.state.runtime().tenant_resolution,
+        TenantResolution::Host
+    );
+    let storage = DirectConfigStorage::new(app.db.clone()).with_host_mode(host_mode);
     match blog {
         Some(blog) => {
             let scope = tenant_scope::of_blog(&app.db, blog)
@@ -769,5 +770,157 @@ fn outside_host_mode_two_blogs_gathers_still_collide() {
             errors.iter().any(|e| e.contains(&first.query_id)),
             "{errors:?}"
         );
+    });
+}
+
+/// A save on one blog's host is compared by that blog's audience whatever
+/// id it names: a create naming another blog's gather, or a shared one,
+/// never reports the other blogs' gathers, and changes nothing.
+#[test]
+fn a_blogs_form_never_names_another_blogs_gathers() {
+    run_test(async {
+        let app = host_app();
+        ensure_item_type(app).await;
+        let (admin, admin_name) = network_admin(app).await;
+        let (_, one, _) = seed_blog(app, "bg55-xo", admin, true).await;
+        let (host_two, _, _) = seed_blog(app, "bg55-xt", admin, true).await;
+        let s = suffix();
+        let first_rss = format!("/bg55{s}/first.xml");
+        let taken = format!("/bg55{s}/taken.xml");
+        let first = listing(&format!("bg55_x_first_{s}"), "First", &first_rss);
+        let hidden = listing(&format!("bg55_x_hidden_{s}"), "Hidden", &taken);
+        let shared = listing(
+            &format!("bg55_x_shared_{s}"),
+            "Shared",
+            &format!("/bg55{s}/shared.xml"),
+        );
+        for query in [&first, &hidden, &shared] {
+            delete_gather_later(app, &query.query_id);
+        }
+        for query in [&first, &hidden] {
+            tenant_scope::scope(
+                scope_of(one),
+                app.state.gather().register_query(query.clone()),
+            )
+            .await
+            .expect("blog one's own gather");
+        }
+        app.state
+            .gather()
+            .register_query(shared.clone())
+            .await
+            .expect("a shared gather");
+        let cookies_two = login_as(app, Some(&host_two), &admin_name).await;
+
+        let mut failures = Vec::new();
+        for named in [&first, &shared] {
+            // The id of a gather blog two does not own, with a feed path
+            // only blog one's own hidden gather holds.
+            let mut probe = named.clone();
+            probe.display.feed.as_mut().unwrap().path = taken.clone();
+            let (status, page) =
+                post_editor(app, Some(&host_two), &cookies_two, &probe, true).await;
+            // The form echoes the submitted path; the other gather's id it never
+            // shows unless a refusal names it.
+            if names(&page, &hidden.query_id) {
+                failures.push(format!(
+                    "creating {} on blog two ({status}) reports blog one's gather: {}",
+                    named.query_id,
+                    names(&page, &hidden.query_id)
+                ));
+            }
+            let stored = app.state.gather().owner_of(&named.query_id);
+            let path: Option<String> = sqlx::query_scalar(
+                "SELECT display->'feed'->>'path' FROM gather_query WHERE query_id = $1",
+            )
+            .bind(&named.query_id)
+            .fetch_one(&app.db)
+            .await
+            .expect("the gather's row");
+            if path.as_deref() != named.display.feed.as_ref().map(|f| f.path.as_str())
+                || stored != app.state.gather().owner_of(&named.query_id)
+            {
+                failures.push(format!("{} was changed from blog two", named.query_id));
+            }
+        }
+        assert_eq!(app.state.gather().owner_of(&first.query_id), Some(one));
+        assert_eq!(app.state.gather().owner_of(&shared.query_id), None);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
+
+/// `config import` compares by the install's mode, not by whether a blog is
+/// named: on a single site a `--blog` import still meets every gather, and
+/// in `host` mode a network import updating a blog's own gather meets only
+/// that blog's audience, since the gather keeps its owner.
+#[test]
+fn import_compares_by_the_installs_mode() {
+    run_test(async {
+        let s = suffix();
+
+        // A single site: blog two's import onto blog one's path is refused.
+        let single = common::shared_app().await;
+        ensure_item_type(single).await;
+        let (admin, _) = network_admin(single).await;
+        let (_, one, _) = seed_blog(single, "bg55-ms", admin, false).await;
+        let (_, _, name_two) = seed_blog(single, "bg55-mt", admin, false).await;
+        let rss = format!("/bg55{s}/single.xml");
+        let held = listing(&format!("bg55_m_held_{s}"), "Held", &rss);
+        delete_gather_later(single, &held.query_id);
+        tenant_scope::scope(
+            scope_of(one),
+            single.state.gather().register_query(held.clone()),
+        )
+        .await
+        .expect("blog one's own gather");
+        let incoming = listing(&format!("bg55_m_incoming_{s}"), "Incoming", &rss);
+        delete_gather_later(single, &incoming.query_id);
+        let dir = config_dir(&[&incoming]);
+        let errors = refusals(import(single, Some(&name_two), dir.path(), false).await);
+        assert!(
+            errors.iter().any(|e| e.contains(&held.query_id)),
+            "a single site's --blog import meets every gather: {errors:?}"
+        );
+        assert!(!stored(single, &incoming.query_id).await);
+
+        // Host mode: a network import moves blog one's own gather onto the
+        // path blog two's own gather holds; blog one keeps it.
+        let app = host_app();
+        ensure_item_type(app).await;
+        let (admin, _) = network_admin(app).await;
+        let (_, one, _) = seed_blog(app, "bg55-mo", admin, true).await;
+        let (_, two, _) = seed_blog(app, "bg55-mw", admin, true).await;
+        let rss = format!("/bg55{s}/hosted.xml");
+        let mine = listing(
+            &format!("bg55_m_mine_{s}"),
+            "Mine",
+            &format!("/bg55{s}/mine.xml"),
+        );
+        let theirs = listing(&format!("bg55_m_theirs_{s}"), "Theirs", &rss);
+        for (tenant, query) in [(one, &mine), (two, &theirs)] {
+            delete_gather_later(app, &query.query_id);
+            tenant_scope::scope(
+                scope_of(tenant),
+                app.state.gather().register_query(query.clone()),
+            )
+            .await
+            .expect("a blog's own gather");
+        }
+        let mut moved = mine.clone();
+        moved.display.feed.as_mut().unwrap().path = rss.clone();
+        let dir = config_dir(&[&moved]);
+        import(app, None, dir.path(), true)
+            .await
+            .expect("dry run: blog one's gather beside blog two's own path");
+        import(app, None, dir.path(), false)
+            .await
+            .expect("blog one's gather beside blog two's own path");
+        let owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT tenant_id FROM gather_query WHERE query_id = $1")
+                .bind(&mine.query_id)
+                .fetch_one(&app.db)
+                .await
+                .expect("blog one's gather");
+        assert_eq!(owner, Some(one), "the import keeps the gather's owner");
     });
 }

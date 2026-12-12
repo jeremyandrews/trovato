@@ -94,6 +94,40 @@ struct AccessPaging {
     page_at: std::collections::BTreeMap<u32, String>,
 }
 
+/// One refusal [`GatherService::feed_path_refusals`] found: the collision,
+/// and who owns each side, so the message can say where the other gather
+/// lives.
+#[derive(Debug, Clone)]
+pub struct FeedPathRefusal<'a> {
+    /// The colliding paths and the other gather.
+    pub collision: crate::routes::feed::FeedPathCollision<'a>,
+    /// The blog that owns the other gather, `None` when it is shared.
+    pub other_owner: Option<Uuid>,
+    /// The blog the saved gather will belong to, `None` when shared.
+    pub owner: Option<Uuid>,
+}
+
+impl FeedPathRefusal<'_> {
+    /// The blog the message must name: the other gather's owner when it is
+    /// another blog than the saved gather's. Only a shared gather (or any
+    /// gather outside `host` mode) can meet one.
+    pub fn other_blog(&self) -> Option<Uuid> {
+        self.other_owner.filter(|blog| Some(*blog) != self.owner)
+    }
+
+    /// The refusal text: as it always read for a shared other gather, with
+    /// `on this blog` for one of the same blog, and `on blog '<name>'`
+    /// (`blog_name` of its id) for another blog's.
+    pub fn message(&self, blog_name: &dyn Fn(Uuid) -> String) -> String {
+        let place = match (self.other_owner, self.other_blog()) {
+            (None, _) => String::new(),
+            (Some(_), None) => " on this blog".to_string(),
+            (Some(_), Some(blog)) => format!(" on blog '{}'", blog_name(blog)),
+        };
+        self.collision.message(&place)
+    }
+}
+
 /// Service for executing Gather queries.
 pub struct GatherService {
     pool: PgPool,
@@ -448,11 +482,20 @@ impl GatherService {
         crate::tenant_scope::job_tenant()
     }
 
-    /// The blog `query_id` belongs to once saved here: its stored owner when
-    /// it exists (a save never moves a gather), otherwise
-    /// [`Self::new_query_owner`]. The owner the checks run before a save
-    /// compare by ([`Self::validate_feed_paths_beside`]).
+    /// The blog `query_id` belongs to once saved here: what
+    /// [`Self::register_query`] stores. Inside a request's scope that is
+    /// [`Self::new_query_owner`] (a write to a gather another owner holds is
+    /// refused); outside one, a stored gather's own owner, since a save never
+    /// moves a gather. The owner the checks run before a save compare by
+    /// ([`Self::feed_path_refusals`]).
     pub fn owner_on_save(&self, query_id: &str) -> Option<Uuid> {
+        // Inside a request's scope the write stores the scope's owner or is
+        // refused, whatever owns the id now (`register_query`'s update
+        // guard); only an unscoped write keeps a stored gather's owner. So a
+        // blog's form never compares by another blog's audience.
+        if crate::tenant_scope::current().is_some() {
+            return Self::new_query_owner();
+        }
         if self.queries.contains_key(query_id) {
             self.owner_of(query_id)
         } else {
@@ -4090,81 +4133,50 @@ impl GatherService {
         ]
     }
 
-    /// Validate the feed of gather `query_id`, displayed as `display`, against
-    /// every other gather in `others` (which may include the gather's own
-    /// stored copy; it is ignored): one message per feed path whose RSS path,
-    /// or derived Atom path, another gather's feed already declares or
-    /// derives, naming that gather and the path.
+    /// Why `display`'s feed cannot be saved as gather `query_id`, owned by
+    /// `owner` (`None` for shared): each feed path whose RSS path, or derived
+    /// Atom path, another gather's feed already declares or derives, against
+    /// only the gathers of `audiences` it is served beside
+    /// ([`super::GatherAudiences::beside`], the split the live routes are
+    /// built from). In `host` mode two blogs may each declare one feed path,
+    /// and a shared gather's path is held on every blog.
     ///
     /// The one check the admin form and `trovato config import` both run before
     /// a gather is written, so a second feed on a taken path is refused when it
     /// is saved rather than skipped at the next start
     /// ([`crate::routes::feed::plan_feeds`]). Paths of one gather that derive
-    /// the same Atom path share it and are accepted.
-    pub fn validate_feed_paths(
-        query_id: &str,
-        display: &QueryDisplay,
-        others: &[GatherQuery],
-    ) -> Vec<String> {
-        crate::routes::feed::feed_path_conflicts(query_id, display, others)
-    }
-
-    /// [`Self::validate_feed_paths`] by audience (BG55): the gather, owned by
-    /// `owner` (`None` for shared), is compared only with the gathers of
-    /// `audiences` it is served beside ([`super::GatherAudiences::beside`]),
-    /// the same split the live routes are built from. So in `host` mode two
-    /// blogs may each declare one feed path, and a shared gather's path is
-    /// held on every blog.
-    ///
-    /// A message naming a blog's own gather says where it is: `on this blog`
-    /// when it is `owner`'s, `on blog '<name>'` (`blog_name` of its id)
-    /// when it is another blog's; one naming a shared gather reads as
-    /// [`Self::validate_feed_paths`] does.
-    pub fn validate_feed_paths_beside(
+    /// the same Atom path share it and are accepted. A gather with no feed
+    /// returns at once.
+    pub fn feed_path_refusals<'a>(
         query_id: &str,
         display: &QueryDisplay,
         owner: Option<Uuid>,
-        audiences: &super::GatherAudiences,
+        audiences: &'a super::GatherAudiences,
         host_mode: bool,
-        blog_name: &dyn Fn(Uuid) -> String,
-    ) -> Vec<String> {
-        let located: Vec<(&GatherQuery, String)> = audiences
-            .beside(owner, host_mode)
-            .into_iter()
-            .map(|(query, theirs)| {
-                let place = match theirs {
-                    None => String::new(),
-                    Some(blog) if Some(blog) == owner => " on this blog".to_string(),
-                    Some(blog) => format!(" on blog '{}'", blog_name(blog)),
-                };
-                (query, place)
-            })
-            .collect();
-        crate::routes::feed::feed_path_conflicts_located(query_id, display, &located)
-    }
-
-    /// The blogs among `audiences`' owners a refusal may name, by id: their
-    /// machine names (what `--blog` takes). Read only when a check has
-    /// something to refuse; a blog missing here is named by its id.
-    pub async fn blog_names(
-        pool: &sqlx::PgPool,
-        audiences: &super::GatherAudiences,
-    ) -> HashMap<Uuid, String> {
-        let ids: Vec<Uuid> = audiences.owned.keys().copied().collect();
-        if ids.is_empty() {
-            return HashMap::new();
+    ) -> Vec<FeedPathRefusal<'a>> {
+        if display.feed.is_none() {
+            return Vec::new();
         }
-        sqlx::query_as::<_, (Uuid, String)>(
-            "SELECT id, machine_name FROM tenant WHERE id = ANY($1)",
+        let beside = audiences.beside(owner, host_mode);
+        let owners: HashMap<&str, Option<Uuid>> = beside
+            .iter()
+            .map(|(query, theirs)| (query.query_id.as_str(), *theirs))
+            .collect();
+        crate::routes::feed::feed_path_collisions(
+            query_id,
+            display,
+            beside.iter().map(|(query, _)| *query),
         )
-        .bind(&ids)
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().collect())
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "could not read the blogs' names for a refusal");
-            HashMap::new()
+        .into_iter()
+        .map(|collision| FeedPathRefusal {
+            other_owner: owners
+                .get(collision.other.query_id.as_str())
+                .copied()
+                .flatten(),
+            owner,
+            collision,
         })
+        .collect()
     }
 
     /// Validate a query definition for safety and correctness.
