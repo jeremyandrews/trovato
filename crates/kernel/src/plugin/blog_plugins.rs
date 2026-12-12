@@ -214,6 +214,12 @@ pub fn epoch() -> u64 {
 /// whether what is held changed.
 pub async fn reload(pool: &PgPool) -> Result<bool> {
     let _turn = RELOADING.lock().await;
+    Ok(publish(read_stored(pool).await?))
+}
+
+/// What the stored policies and per blog rows say now, read from the
+/// database.
+async fn read_stored(pool: &PgPool) -> Result<Snapshot> {
     let policies: Vec<(String, String)> =
         sqlx::query_as("SELECT plugin, policy FROM plugin_blog_policy")
             .fetch_all(pool)
@@ -235,7 +241,7 @@ pub async fn reload(pool: &PgPool) -> Result<bool> {
     for (plugin, tenant, by_operator) in rows {
         next.insert(tenant, plugin, by_operator);
     }
-    Ok(publish(next))
+    Ok(next)
 }
 
 /// Add `policies` and operator `enabled` (blog, plugin) rows to the snapshot,
@@ -580,6 +586,62 @@ pub async fn set_for_blog(
         .context("failed to store the plugin's state on the blog")?;
     apply_change(pool, changed).await;
     Ok(changed)
+}
+
+/// A plugin refused on a blog because another plugin running there already
+/// serves one of its route shapes (BG53): two plugins declaring `/group/:id`
+/// and `/group/:slug` can each run on blogs of their own, never on one.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{plugin} cannot run on {blog}: {other} already serves {route} there. \
+     Disable {other} on {blog} first."
+)]
+pub struct RouteShapeTaken {
+    /// The plugin being enabled.
+    pub plugin: String,
+    /// The blog's machine name.
+    pub blog: String,
+    /// The plugin that runs on the blog and serves the shape.
+    pub other: String,
+    /// `METHOD /path` as `other` declared it.
+    pub route: String,
+}
+
+/// The operator enables the catalogue plugin `plugin` on the blog
+/// `machine_name`: [`set_for_blog`], refused before any write with
+/// [`RouteShapeTaken`] when another plugin enabled network wide and running
+/// on the blog declares a route of the same method and shape (`menus`, the
+/// plugins' menu entries). What `trovato blog plugin enable` and the network
+/// admin screen's assign both call. Returns whether the blog's stored state
+/// changed.
+pub async fn enable_for_blog(
+    pool: &PgPool,
+    machine_name: &str,
+    plugin: &str,
+    menus: &[crate::menu::MenuDefinition],
+) -> Result<bool> {
+    let shared = crate::routes::plugin_api::shapes_shared_with(menus, plugin);
+    if !shared.is_empty() {
+        let blog = crate::services::blog_roles::find_blog(pool, machine_name).await?;
+        let stored = read_stored(pool).await?;
+        let enabled: HashSet<String> = super::status::get_enabled_names(pool)
+            .await?
+            .into_iter()
+            .collect();
+        if let Some((other, route)) = shared
+            .into_iter()
+            .find(|(other, _)| enabled.contains(other) && stored.active_on(blog.id, other))
+        {
+            return Err(RouteShapeTaken {
+                plugin: plugin.to_string(),
+                blog: machine_name.to_string(),
+                other,
+                route,
+            }
+            .into());
+        }
+    }
+    set_for_blog(pool, machine_name, plugin, true).await
 }
 
 /// Why a blog's own role could not switch a plugin.

@@ -161,6 +161,44 @@ pub(crate) const RUNTIME_GATED_NAMES: &[&str] = &[
     "trovato_redirects",
 ];
 
+/// The kernel's own routes, the ones `trovato serve` answers before the live
+/// routes (`live`): what the server mounts, and what `trovato plugin list`
+/// checks the plugin routes against.
+pub fn kernel_router(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .merge(front::router())
+        .merge(install::router())
+        .merge(auth::router())
+        .merge(user_delete::router())
+        .merge(admin::router())
+        .merge(password_reset::router())
+        .merge(mail_webhook::router())
+        .merge(webauthn::router())
+        .merge(sessions::router())
+        .merge(recovery::router())
+        .merge(health::router())
+        .merge(item::router())
+        .merge(gather::router())
+        .merge(gather_admin::router())
+        .merge(plugin_admin::router())
+        .merge(search::router())
+        .merge(cron::router())
+        .merge(file::router(state.files().upload_body_limit()))
+        .merge(metrics::router())
+        .merge(api_token::router())
+        // The AI Assistant's themed page (its API routes are in api_v1).
+        .merge(assistant::router())
+        // Every kernel JSON route, under /api/v1, with the deprecated aliases.
+        .merge(api_v1::router(state))
+        .merge(tile_admin::router())
+        .merge(static_files::router())
+        .merge(sitemap::router())
+        // The reverse-proxy certificate-authorization endpoint (BG4 part a).
+        .merge(tenant_domain::router())
+        // Plugin-gated routes — runtime middleware returns 404 when disabled.
+        .merge(gated_plugin_routes(state))
+}
+
 /// Build the router fragment for plugin-gated routes.
 ///
 /// Each gated plugin is listed in [`crate::plugin::gate::GATED_ROUTE_PLUGINS`].

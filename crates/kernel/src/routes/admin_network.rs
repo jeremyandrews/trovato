@@ -144,6 +144,12 @@ fn field(posted: &PostedForm, name: &str) -> String {
     posted.get(name).unwrap_or_default().trim().to_string()
 }
 
+/// The message the screens show for `refusal`: what `trovato blog domain`
+/// prints for one, so the CLI and the screen refuse alike.
+pub fn refusal_message(refusal: &Refusal) -> String {
+    refusal_error(refusal, "hostname").message
+}
+
 /// The field a refusal is about, and what the screen says of it.
 fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
     match refusal {
@@ -1106,7 +1112,29 @@ async fn switch_plugin(
         )
         .await;
     }
-    match blog_plugins::set_for_blog(state.db(), &blog.machine_name, &plugin, enabled).await {
+    let switched = if enabled {
+        let menus: Vec<_> = state.menu_registry().all().cloned().collect();
+        blog_plugins::enable_for_blog(state.db(), &blog.machine_name, &plugin, &menus).await
+    } else {
+        blog_plugins::set_for_blog(state.db(), &blog.machine_name, &plugin, false).await
+    };
+    if let Err(e) = &switched
+        && let Some(taken) = e.downcast_ref::<blog_plugins::RouteShapeTaken>()
+    {
+        return back_to_blog(
+            session,
+            &blog.machine_name,
+            UiMessage::new(
+                "{plugin} cannot run on this blog: {other} already serves {route} here. Unassign {other} from this blog first.",
+            )
+            .arg("plugin", &plugin)
+            .arg("other", &taken.other)
+            .arg("route", &taken.route)
+            .error(),
+        )
+        .await;
+    }
+    match switched {
         Ok(_) => {
             tracing::info!(log_type = "config", user_id = %user.id, blog = %blog.machine_name, plugin = %plugin, enabled, "blog plugin switched");
             admin_form::submitted(state, &user, &form_state, &posted).await;

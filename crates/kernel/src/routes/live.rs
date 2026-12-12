@@ -83,9 +83,10 @@ impl LiveRoutes {
     ///
     /// # Errors
     ///
-    /// When two of the shared routes overlap (a shared gather's route at a
-    /// plugin API path, say), which `axum` refuses; the message names the
-    /// overlap. At startup that stops the server, as the overlap did before;
+    /// When two of the shared routes overlap (two shared gathers' routes at
+    /// one path, say), which `axum` refuses; the message names the overlap.
+    /// A plugin route never does: one that would overlap is skipped and
+    /// logged (`plugin_api::build_plugin_routes`). At startup that stops the server, as the overlap did before;
     /// a later rebuild that meets one keeps the routes it had and logs the
     /// error. A blog's own gather that collides is left out of its blog's
     /// router and logged, never an error (see `build_tolerant`).
@@ -390,8 +391,12 @@ fn build_set(
     // would never be read: the shared one stands in for it, and two blogs'
     // own gathers are never built into one router.
     let host_mode = is_host_mode(state);
-    let build =
-        |queries: &[GatherQuery]| build_router(state, kernel, gather_routes, queries, &menus);
+    // Asked once per build which paths the kernel answers: a plugin route
+    // there is skipped (`plugin_api::RouteChecks::kernel`).
+    let probe = super::plugin_api::KernelProbe::new(kernel);
+    let build = |queries: &[GatherQuery]| {
+        build_router(state, kernel, &probe, gather_routes, queries, &menus)
+    };
     let shared_router = build_tolerant(&build, &[], audiences.shared.clone(), "shared gathers")?;
     let mut every = Vec::new();
     let mut blogs = HashMap::with_capacity(audiences.owned.len());
@@ -427,26 +432,29 @@ fn build_set(
 fn build_router(
     state: &AppState,
     kernel: &Router,
+    probe: &super::plugin_api::KernelProbe,
     gather_routes: bool,
     queries: &[GatherQuery],
     menus: &[crate::menu::MenuDefinition],
 ) -> anyhow::Result<Router> {
     // `Router::merge` panics on two routes at one path; turned into an error
-    // here so a rebuild at run time keeps the routes it had.
+    // here so a rebuild at run time keeps the routes it had. A plugin route
+    // never makes it panic: one the kernel answers, or one axum refuses
+    // beside the gather, feed and vocabulary routes, is skipped
+    // (`plugin_api::build_plugin_routes`), so the error is only ever the
+    // gathers' own overlap.
     let (gather, others, live): (Router<AppState>, Router<AppState>, Router<AppState>) =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let gather = if gather_routes {
-                super::gather_routes::build_gather_route_router(queries)
-            } else {
-                Router::new()
-            };
-            let others = Router::new()
-                .merge(super::feed::build_feed_router(queries))
-                .merge(super::plugin_api::build_plugin_api_router(
-                    menus,
-                    state.files().upload_body_limit(),
-                ))
-                .merge(super::owned_vocabulary::router(state));
+            let (gather, beside) = non_plugin_routers(state, gather_routes, queries);
+            let plugins = super::plugin_api::build_plugin_routes(
+                menus,
+                state.files().upload_body_limit(),
+                &super::plugin_api::RouteChecks {
+                    kernel: Some(probe),
+                    beside: Some(gather.clone().merge(beside.clone())),
+                },
+            );
+            let others = beside.merge(plugins.router);
             let live = gather.clone().merge(others.clone());
             (gather, others, live)
         }))
@@ -506,6 +514,51 @@ fn build_router(
             }
         }),
     )
+}
+
+/// The live routes other than the plugins': the gather route aliases, and
+/// the feeds with the owned vocabulary routes.
+fn non_plugin_routers(
+    state: &AppState,
+    gather_routes: bool,
+    queries: &[GatherQuery],
+) -> (Router<AppState>, Router<AppState>) {
+    let gather = if gather_routes {
+        super::gather_routes::build_gather_route_router(queries)
+    } else {
+        Router::new()
+    };
+    let beside = Router::new()
+        .merge(super::feed::build_feed_router(queries))
+        .merge(super::owned_vocabulary::router(state));
+    (gather, beside)
+}
+
+/// The plugin routes the shared live routes do not serve, with the reason:
+/// what `trovato plugin list` reports. Built as the server builds them,
+/// beside `kernel` (the kernel's routes with their state applied) and the
+/// shared gathers' routes; empty when those overlap among themselves, which
+/// stops the server before any plugin route is considered.
+pub fn skipped_plugin_routes(
+    state: &AppState,
+    kernel: &Router,
+) -> Vec<super::plugin_api::SkippedRoute> {
+    let menus: Vec<_> = state.menu_registry().all().cloned().collect();
+    let shared = Audiences::of(state.gather()).shared;
+    let probe = super::plugin_api::KernelProbe::new(kernel);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (gather, beside) = non_plugin_routers(state, true, &shared);
+        super::plugin_api::build_plugin_routes(
+            &menus,
+            state.files().upload_body_limit(),
+            &super::plugin_api::RouteChecks {
+                kernel: Some(&probe),
+                beside: Some(gather.merge(beside)),
+            },
+        )
+        .skipped
+    }))
+    .unwrap_or_default()
 }
 
 /// Whether the route template `path` has a parameter (`/trips/{year}`,

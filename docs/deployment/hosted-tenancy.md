@@ -274,7 +274,11 @@ with `SITE_URL=http://localhost:3000` (a development network) to
 The address comes from the in-memory domain map, the same one resolution
 reads, so it costs no query, and it never comes from the request's `Host`
 header: a blog reached on a custom domain still links to its primary
-domain. Make the custom domain primary to link to it instead.
+domain. Make the custom domain primary to link to it instead, on the blog's
+row of **Network > Blogs** or with
+`trovato blog domain primary <blog> <hostname>`; `trovato blog domain
+remove <blog> <hostname>` then removes the old address if it should no
+longer answer (the primary itself is never removed).
 
 These stay on `SITE_URL`, the network's address, on every blog: password
 reset, account verification and unsubscribe links in mail (accounts are the
@@ -410,6 +414,14 @@ blog with:
 trovato blog plugin enable jibnotes trovato_book
 trovato blog plugin disable jibnotes trovato_book
 ```
+
+Two plugins may declare the same route shape (`/group/:id` and
+`/group/:slug`, say): each serves it on the blogs that run it. They cannot
+both run on one blog: `enable` refuses, before writing anything, when another
+plugin enabled there already serves one of the plugin's route shapes, naming
+that plugin and the path, and the screen's assign refuses the same way.
+Disable the other plugin on the blog first. (A `required` plugin runs on
+every blog, so a plugin sharing its shapes can only run on none.)
 
 A change reaches every server within a poll, with no restart, and queues a
 purge of every page the edge cache holds (pages carry no blog tag). From the

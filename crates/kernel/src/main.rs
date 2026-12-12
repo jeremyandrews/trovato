@@ -400,6 +400,23 @@ enum BlogDomainAction {
         /// The host name to route to the blog.
         hostname: String,
     },
+    /// Make one of a blog's domains its primary domain, the address its
+    /// absolute links name, live without a restart. The old primary stays a
+    /// domain of the blog.
+    Primary {
+        /// The blog's machine name.
+        machine_name: String,
+        /// One of the blog's domains.
+        hostname: String,
+    },
+    /// Remove a domain from a blog, live without a restart. The primary
+    /// domain is refused: make another domain primary first.
+    Remove {
+        /// The blog's machine name.
+        machine_name: String,
+        /// One of the blog's domains, not its primary.
+        hostname: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1463,38 +1480,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     warn_missing_field_indexes(&state).await;
     state.reconcile_field_indexes();
 
-    let inner_router: Router<AppState> = Router::new()
-        .merge(routes::front::router())
-        .merge(routes::install::router())
-        .merge(routes::auth::router())
-        .merge(routes::user_delete::router())
-        .merge(routes::admin::router())
-        .merge(routes::password_reset::router())
-        .merge(routes::mail_webhook::router())
-        .merge(routes::webauthn::router())
-        .merge(routes::sessions::router())
-        .merge(routes::recovery::router())
-        .merge(routes::health::router())
-        .merge(routes::item::router())
-        .merge(routes::gather::router())
-        .merge(routes::gather_admin::router())
-        .merge(routes::plugin_admin::router())
-        .merge(routes::search::router())
-        .merge(routes::cron::router())
-        .merge(routes::file::router(state.files().upload_body_limit()))
-        .merge(routes::metrics::router())
-        .merge(routes::api_token::router())
-        // The AI Assistant's themed page (its API routes are in api_v1).
-        .merge(routes::assistant::router())
-        // Every kernel JSON route, under /api/v1, with the deprecated aliases.
-        .merge(routes::api_v1::router(&state))
-        .merge(routes::tile_admin::router())
-        .merge(routes::static_files::router())
-        .merge(routes::sitemap::router())
-        // The reverse-proxy certificate-authorization endpoint (BG4 part a).
-        .merge(routes::tenant_domain::router())
-        // Plugin-gated routes — runtime middleware returns 404 when disabled.
-        .merge(routes::gated_plugin_routes(&state));
+    let inner_router: Router<AppState> = routes::kernel_router(&state);
 
     // The routes built from data that changes while the server runs (hosted
     // tenancy part 5, `routes::live`): gather route aliases and feeds from
@@ -2094,6 +2080,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         PluginAction::New { .. } => unreachable!("handled above"),
         PluginAction::List => {
             plugin::cli::cmd_plugin_list(&pool, &config.plugins_dirs).await?;
+            print_skipped_plugin_routes(&config).await;
             return Ok(());
         }
         PluginAction::Install { name } => {
@@ -2556,6 +2543,45 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 bump_from_cli(&config, &[CacheKind::TenantDomains]).await
             );
         }
+        BlogAction::Domain {
+            action:
+                BlogDomainAction::Primary {
+                    machine_name,
+                    hostname,
+                },
+        } => {
+            let changed =
+                services::tenant_service::set_primary_domain(&pool, &machine_name, &hostname)
+                    .await
+                    .map_err(domain_refusal)?;
+            if changed {
+                println!("{hostname} is now the primary domain of {machine_name}.");
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::TenantDomains]).await
+                );
+            } else {
+                println!(
+                    "{hostname} is already the primary domain of {machine_name}; nothing changed."
+                );
+            }
+        }
+        BlogAction::Domain {
+            action:
+                BlogDomainAction::Remove {
+                    machine_name,
+                    hostname,
+                },
+        } => {
+            let removed = services::tenant_service::remove_domain(&pool, &machine_name, &hostname)
+                .await
+                .map_err(domain_refusal)?;
+            println!("{removed} has been removed from {machine_name}.");
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
+            );
+        }
         BlogAction::Disable { machine_name } => {
             set_blog_enabled(&pool, &config, &machine_name, false).await?;
         }
@@ -2573,9 +2599,20 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                     plugin,
                 } => (machine_name, plugin, false),
             };
-            let changed =
-                plugin::blog_plugins::set_for_blog(&pool, &machine_name, &plugin_name, enable)
-                    .await?;
+            let changed = if enable {
+                // The plugins' routes come from `tap_menu`, so the plugins are
+                // loaded, as `trovato serve` loads them, to refuse a plugin
+                // whose route shape another plugin on the blog serves.
+                let state = AppState::new(&config)
+                    .await
+                    .context("failed to initialize application state")?;
+                let menus: Vec<_> = state.menu_registry().all().cloned().collect();
+                plugin::blog_plugins::enable_for_blog(&pool, &machine_name, &plugin_name, &menus)
+                    .await?
+            } else {
+                plugin::blog_plugins::set_for_blog(&pool, &machine_name, &plugin_name, false)
+                    .await?
+            };
             println!(
                 "{plugin_name} is {} on {machine_name}{}.",
                 if enable { "enabled" } else { "disabled" },
@@ -2591,6 +2628,44 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A domain change's refusal as the network admin screen words it, so
+/// `trovato blog domain` and the screen refuse alike; any other error as it
+/// is.
+fn domain_refusal(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<services::tenant_service::Refusal>() {
+        Some(refusal) => anyhow::anyhow!(routes::admin_network::refusal_message(refusal)),
+        None => e,
+    }
+}
+
+/// The part of `trovato plugin list` that needs the plugins loaded: each
+/// plugin route the server would not serve, with the reason, found the way
+/// `trovato serve` finds it (`routes::live::skipped_plugin_routes`). Prints
+/// nothing when every route is served; says so on stderr when the plugins
+/// could not be loaded, without failing the listing above it.
+async fn print_skipped_plugin_routes(config: &Config) {
+    let state = match AppState::new(config).await {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("Plugin routes not checked: {e:#}");
+            return;
+        }
+    };
+    let kernel = routes::kernel_router(&state).with_state(state.clone());
+    let skipped = routes::live::skipped_plugin_routes(&state, &kernel);
+    if skipped.is_empty() {
+        return;
+    }
+    println!();
+    println!("Plugin routes not served:");
+    for route in skipped {
+        println!(
+            "  {:<20} {} {}  skipped: {}",
+            route.plugin, route.method, route.path, route.reason
+        );
+    }
 }
 
 /// What `trovato user create` was asked for, short of the password.
