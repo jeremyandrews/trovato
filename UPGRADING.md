@@ -22,9 +22,44 @@ still apply on every blog.
 **Existing blogs keep today's grants.** The upgrade's migration
 (`20261231002100_blog_implicit_roles`) gives every existing blog both roles,
 each holding what the network's role of that name grants today that a blog
-role may hold; a blog that already had a role of either name keeps what it
-held and gains the network's grants. Nothing a visitor or an account may do on
-any blog changes at the upgrade. To close a blog to outsiders afterwards, take
+role may hold, and adds a trigger that does the same for every blog inserted
+from then on, including one the previous release creates while both run
+during a rolling upgrade. Unless a blog already has a role of its own named
+`anonymous user` or `authenticated user`, nothing a visitor or an account may
+do on any blog changes at the upgrade.
+
+**A blog role already named `anonymous user` or `authenticated user`** is
+kept, with what it held, and gains the network's grants. From the upgrade on
+it is held by everyone on the blog's host (every visitor who is not signed
+in, or every signed in account), no longer by the members assigned it, so
+whatever it held beyond the network's grants reaches everyone there. **To find
+out before upgrading** whether any blog has such a role, and what it holds:
+
+```sql
+SELECT t.machine_name, r.local_name, rp.permission,
+       (SELECT COUNT(*) FROM user_tenant_role utr WHERE utr.role_id = r.id) AS members
+FROM roles r
+JOIN tenant t ON t.id = r.tenant_id
+LEFT JOIN role_permissions rp ON rp.role_id = r.id
+WHERE r.local_name IN ('anonymous user', 'authenticated user')
+ORDER BY t.machine_name, r.local_name, rp.permission;
+```
+
+To keep its grants for its members alone, give them to a role of another
+name before upgrading (`trovato blog role add <blog> <role> --permission ...`),
+assign that role to the members (`trovato blog member add`), and delete
+the old role (`DELETE FROM roles WHERE tenant_id = ... AND local_name = ...`);
+the upgrade then seeds the blog a fresh one. The upgrade also stops with
+an error if a network role is named `anonymous user@<blog id>` or
+`authenticated user@<blog id>` (the storage names the blog roles need):
+
+```sql
+SELECT name FROM roles WHERE tenant_id IS NULL AND name ~ '^(anonymous|authenticated) user@';
+```
+
+Rename such a role before upgrading.
+
+To close a blog to outsiders afterwards, take
 `access content` (and whatever else) from its two roles; the blog role
 command that removes a grant (`services::blog_roles::remove_permissions`
 underneath) follows in a later release, and no admin screen edits a blog

@@ -322,8 +322,8 @@ that belong to one blog. Every blog starts with three:
 - `moderator`: moderate comments.
 
 Every blog also has its own `anonymous user` and `authenticated user` roles,
-which nobody is assigned: on the blog's host every visitor holds the first
-and every signed in account the second, in place of the network's roles of
+which nobody is assigned: on the blog's host a visitor who is not signed in
+holds the first and every signed in account the second, in place of the network's roles of
 those names. They start with what the network's roles grant (a blog created
 later gets what they grant at that moment), so a blog behaves like every
 other until a grant is taken from one of them. Taking `access content` from
@@ -410,16 +410,17 @@ trovato plugin policy trovato_comments required
   (the blog's plugin screen arrives with the admin screens).
 - `network_only`: runs on the network host, the CLI and network wide jobs,
   never on a blog's own host, and no blog is offered it.
-
-The network host is the network's own blog (machine name `default`) for
-`blog_choice` and `operator_assigned` plugins: they run there only once
-enabled for it (`trovato blog plugin enable default trovato_book`). A
-`required` or `network_only` plugin runs there with no switch.
 - `operator_assigned`: runs only on the blogs the operator enables it for,
   for one site's own plugin (a project's website, say). No blog's own roles
   see it, enable it or disable it, not even on a blog it runs on. A blog that
   enabled the plugin itself while it was `blog_choice` loses it when the
   operator makes it `operator_assigned`, until the operator enables it there.
+
+The network host is the network's own blog (machine name `default`) for
+`blog_choice` and `operator_assigned` plugins: they run there only once
+enabled for it (`trovato blog plugin enable default trovato_book`), and the
+network host's admin menus offer only the plugins it runs. A `required` or
+`network_only` plugin runs there with no switch.
 
 The operator switches a `blog_choice` or `operator_assigned` plugin on one
 blog with:

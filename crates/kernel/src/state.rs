@@ -2166,20 +2166,22 @@ impl AppState {
     }
 
     /// Check if a plugin is enabled at runtime, in the current scope: enabled
-    /// network wide and, on a blog's own host, run by that blog
-    /// (`plugin::blog_plugins`, hosted tenancy part 10). A plugin a blog does
-    /// not run is disabled there exactly as one disabled network wide is.
+    /// network wide and, on a blog's own host or the network host, run by
+    /// that host (`plugin::blog_plugins`, hosted tenancy part 10). A plugin a
+    /// host does not run is disabled there exactly as one disabled network
+    /// wide is.
     pub fn is_plugin_enabled(&self, plugin: &str) -> bool {
         self.inner.enabled_plugins.read().contains(plugin)
             && crate::plugin::blog_plugins::active_here(plugin)
     }
 
     /// Get a snapshot of the enabled plugin names, in the current scope (see
-    /// [`Self::is_plugin_enabled`]).
+    /// [`Self::is_plugin_enabled`]): on a blog's own host and on the network
+    /// host, only the plugins that host runs.
     pub fn enabled_plugins(&self) -> std::collections::HashSet<String> {
         let mut enabled = self.inner.enabled_plugins.read().clone();
-        if crate::tenant_scope::blog_host_tenant().is_some() {
-            enabled.retain(|plugin| crate::plugin::blog_plugins::active_here(plugin));
+        if let Some(here) = crate::plugin::blog_plugins::here() {
+            enabled.retain(|plugin| here.runs(plugin));
         }
         enabled
     }

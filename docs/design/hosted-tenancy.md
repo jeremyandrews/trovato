@@ -603,8 +603,8 @@ with roles and assignments optionally scoped to a blog:
   roles alone, so a blog role named like a network role is never mistaken
   for it there.
 - **The implicit roles are the blog's own (BG52b).** On a blog's own host
-  every visitor holds the blog's `anonymous user` role and every signed in
-  account its `authenticated user` role, two ordinary blog roles assigned to
+  a visitor who is not signed in holds the blog's `anonymous user` role and
+  every signed in account its `authenticated user` role, two ordinary blog roles assigned to
   nobody, in place of the network's roles of those names. So a blog decides
   what outsiders may do on it: taking `access content` from both closes its
   published items (the access rule's step 4 opens a published item to anyone
@@ -618,12 +618,19 @@ with roles and assignments optionally scoped to a blog:
   one statement that read the network's for the anonymous visitor, so a load
   costs the statements it always did and a warm request none; the cache key
   stays (blog, user). The network host, `header` mode and a single site read
-  the network's two roles exactly as before. A new blog is seeded with both,
-  each holding what the network's role of that name grants at that moment
-  that a blog role may hold, so it behaves as before until a grant is
-  removed (`services::blog_roles::remove_permissions`); the migration
-  `20261231002100_blog_implicit_roles` seeds every existing blog the same
-  way and only adds to a role of either name a blog already had.
+  the network's two roles exactly as before. The database seeds both
+  whenever a row is inserted into `tenant` (a trigger, so a blog the
+  previous release creates during a rolling upgrade gets them too), each
+  holding what the network's role of that name grants at that moment that a
+  blog role may hold, so the blog behaves as before until a grant is removed
+  (`services::blog_roles::remove_permissions`, which also purges the edge
+  cache). The migration `20261231002100_blog_implicit_roles` adds the
+  trigger and seeds every existing blog the same way. A role of either name
+  a blog already had is kept and added to, and from the upgrade on it is
+  held by everyone on the blog's host, no longer by its members alone. A
+  network role holding the storage name a blog role needs
+  (`anonymous user@<blog id>`) stops the insert with an error rather than
+  leaving the blog without the role.
 - **Seeded roles.** `trovato blog create` seeds `owner` (everything on the
   blog's content, its categories, comments, redirects and groups, `bypass
   group access`, `administer blog members`; not `administer group types`,

@@ -13,11 +13,13 @@
 //! [`crate::services::tenant_service::create_blog`]) and may add its own
 //! with [`add_role`]. It also starts with its own [`ANONYMOUS`] and
 //! [`AUTHENTICATED`] roles, which nobody is assigned: on the blog's own host
-//! every visitor holds the first and every signed in account the second, in
-//! place of the network's roles of those names (BG52b). They are seeded
-//! holding what the network's roles grant that a blog role may hold, so a
-//! new blog lets everyone do what they could before until a grant is taken
-//! away with [`remove_permissions`]. No blog role holds a network only permission
+//! a visitor who is not signed in holds the first and every signed in
+//! account the second, in place of the network's roles of those names
+//! (BG52b). The database seeds them whenever a blog is inserted (the
+//! `blog_implicit_roles` migration's trigger), holding what the network's
+//! roles grant that a blog role may hold, so a new blog lets everyone do
+//! what they could before until a grant is taken away with
+//! [`remove_permissions`]. No blog role holds a network only permission
 //! ([`crate::models::role::is_network_only`]): refused here when granted,
 //! and dropped again when read.
 //!
@@ -115,16 +117,16 @@ pub const MODERATOR_PERMISSIONS: &[&str] = &[
     "skip comment approval",
 ];
 
-/// The blog role every visitor holds on the blog's own host, signed in or
-/// not; in place of the network's `anonymous user` there.
+/// The blog role a visitor who is not signed in holds on the blog's own
+/// host, in place of the network's `anonymous user` there.
 pub const ANONYMOUS: &str = ANONYMOUS_ROLE_NAME;
 /// The blog role every signed in account holds on the blog's own host, in
 /// place of the network's `authenticated user` there.
 pub const AUTHENTICATED: &str = AUTHENTICATED_ROLE_NAME;
 
 /// A blog's two implicit roles, each with the network role it is seeded
-/// from: held by everyone the network role is held by, on the blog's own
-/// host, and assigned to nobody.
+/// from (by the database, when the blog is inserted): held by everyone the
+/// network role is held by, on the blog's own host, and assigned to nobody.
 pub const IMPLICIT_ROLES: [(&str, Uuid); 2] = [
     (ANONYMOUS, ANONYMOUS_ROLE_ID),
     (AUTHENTICATED, AUTHENTICATED_ROLE_ID),
@@ -224,9 +226,7 @@ pub async fn create_role_in(
 
 /// Seed [`SEEDED_ROLES`] on a new blog and make `owner` a member holding
 /// [`OWNER`], on the blog creation's own transaction. The blog's
-/// [`IMPLICIT_ROLES`] are seeded too, each holding what the network's role of
-/// that name grants now that a blog role may hold (never a network only
-/// permission, which the network's role keeps granting on the blog).
+/// [`IMPLICIT_ROLES`] are already there: inserting the blog seeded them.
 pub async fn seed_blog_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uuid) -> Result<()> {
     let mut owner_role = None;
     for (name, permissions) in SEEDED_ROLES {
@@ -235,7 +235,6 @@ pub async fn seed_blog_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uu
             owner_role = Some(id);
         }
     }
-    seed_implicit_roles_in(conn, tenant).await?;
     let owner_role = owner_role.context("the owner role was not seeded")?;
     sqlx::query(
         "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3) \
@@ -247,23 +246,6 @@ pub async fn seed_blog_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uu
     .execute(&mut *conn)
     .await
     .context("failed to assign the owner role")?;
-    Ok(())
-}
-
-/// Seed the blog `tenant`'s [`IMPLICIT_ROLES`] on `conn`, each holding what
-/// the network's role of that name grants now that a blog role may hold, as
-/// well as anything it already holds. Part of [`seed_blog_in`]; called alone
-/// for a blog made some other way.
-pub async fn seed_implicit_roles_in(conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> {
-    for (name, network_role) in IMPLICIT_ROLES {
-        let grants: Vec<String> = crate::models::Role::get_permissions(&mut *conn, network_role)
-            .await?
-            .into_iter()
-            .filter(|p| !is_network_only(p))
-            .collect();
-        let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
-        create_role_in(conn, tenant, name, &grants).await?;
-    }
     Ok(())
 }
 
@@ -291,7 +273,8 @@ pub async fn add_role(
 /// the name is never changed here. Taking `access content` from the blog's
 /// [`ANONYMOUS`] role closes the blog's published items to visitors who are
 /// not signed in; taking it from [`AUTHENTICATED`] as well closes them to
-/// every account that holds no role granting it there.
+/// every account that holds no role granting it there. Pages the edge cache
+/// keeps are purged, so none it served before still answers after.
 pub async fn remove_permissions(
     pool: &PgPool,
     machine_name: &str,
@@ -311,6 +294,8 @@ pub async fn remove_permissions(
             .context("failed to remove the role's permissions")?
             .rows_affected();
     bump(CacheKind::Permissions);
+    // A page cached for a visitor the role no longer lets see it.
+    crate::edge_cache::purge_everything();
     Ok(removed)
 }
 
@@ -577,48 +562,6 @@ mod tests {
             migration.contains(&DEFAULT_TENANT_ID.to_string()),
             "the migration must skip the default tenant"
         );
-    }
-
-    /// The migration seeding existing blogs' implicit roles filters the
-    /// network's grants with the network only lists as they stood when it
-    /// was written. A permission made network only later is dropped when a
-    /// blog role is read, so a copy it made is never held; list such a
-    /// permission in `ADDED_SINCE` rather than editing the migration.
-    #[test]
-    fn the_implicit_roles_migration_skips_every_network_only_permission() {
-        const ADDED_SINCE: [&str; 0] = [];
-        let migration = include_str!("../../migrations/20261231002100_blog_implicit_roles.sql");
-        let listed = |table: &str| -> std::collections::BTreeSet<String> {
-            let start = migration
-                .find(&format!("INSERT INTO {table} (permission) VALUES"))
-                .expect("the list");
-            migration[start..]
-                .lines()
-                .skip(1)
-                .map_while(|line| {
-                    let row = line.trim().strip_prefix("('")?;
-                    Some(row.split_once("')")?.0.to_string())
-                })
-                .collect()
-        };
-        let network_only: std::collections::BTreeSet<String> =
-            crate::models::role::NETWORK_ONLY_PERMISSIONS
-                .iter()
-                .filter(|p| !ADDED_SINCE.contains(p))
-                .map(|p| (*p).to_string())
-                .collect();
-        assert_eq!(listed("blog_implicit_network_only"), network_only);
-        let usable: std::collections::BTreeSet<String> =
-            crate::models::role::BLOG_USABLE_FORMAT_PERMISSIONS
-                .iter()
-                .map(|p| (*p).to_string())
-                .collect();
-        assert_eq!(listed("blog_implicit_usable_format"), usable);
-        assert!(migration.contains(&DEFAULT_TENANT_ID.to_string()));
-        for (name, id) in IMPLICIT_ROLES {
-            assert!(migration.contains(&format!("'{name}'")), "{name}");
-            assert!(migration.contains(&format!("'{id}'")), "{id}");
-        }
     }
 
     #[test]

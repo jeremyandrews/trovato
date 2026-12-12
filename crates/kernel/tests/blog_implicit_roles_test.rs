@@ -10,6 +10,8 @@
 //! runs there only, not on the network host unless enabled for the network's
 //! own blog.
 //!
+//! The two roles are seeded by the database whenever a blog is inserted.
+//!
 //! Requires Postgres + Redis, and the plugins built (the routes fixture is
 //! `test_plugin_api`, renamed). Builds its own `host` mode app, and a single
 //! site app over the same fixture, once for every test here.
@@ -549,12 +551,6 @@ fn the_migration_seeds_existing_blogs_and_keeps_what_their_roles_held() {
                 .execute(&mut *tx)
                 .await
                 .expect("run the migration");
-            // Its lists are temporary tables dropped at commit; this
-            // transaction does not commit, so drop them for the rerun.
-            sqlx::query("DROP TABLE blog_implicit_network_only, blog_implicit_usable_format")
-                .execute(&mut *tx)
-                .await
-                .expect("drop the migration's temporary tables");
         }
         let bare_anonymous = blog_role_grants_in(&mut tx, bare, ANONYMOUS).await;
         let bare_authenticated = blog_role_grants_in(&mut tx, bare, AUTHENTICATED).await;
@@ -603,6 +599,192 @@ fn the_migration_seeds_existing_blogs_and_keeps_what_their_roles_held() {
             network_blog, None,
             "the network's own blog has the network's roles, no blog role"
         );
+    });
+}
+
+/// A blog inserted by any writer, not only this release's `create_blog` (the
+/// previous release's runs beside it during an upgrade and knows nothing of
+/// the two roles), holds both, with the network's grants.
+#[test]
+fn a_blog_inserted_by_any_writer_holds_both_implicit_roles() {
+    run_test(async {
+        let app = host_app();
+        let _network = NETWORK_ROLES.read().await;
+        let anonymous = blog_holdable_grants_of(app, ANONYMOUS_ROLE_ID).await;
+        let authenticated = blog_holdable_grants_of(app, AUTHENTICATED_ROLE_ID).await;
+        let tenant = Uuid::now_v7();
+        delete_blog_later(app, tenant);
+        // What a release without the two roles writes for a new blog.
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(tenant)
+            .bind(format!("bg52b-raw-{}", &tenant.simple().to_string()[20..]))
+            .execute(&app.db)
+            .await
+            .expect("insert a blog");
+
+        assert_seeded(
+            blog_role_grants(app, tenant, ANONYMOUS).await,
+            &anonymous,
+            &blog_holdable_grants_of(app, ANONYMOUS_ROLE_ID).await,
+            "an inserted blog's anonymous user role",
+        );
+        assert_seeded(
+            blog_role_grants(app, tenant, AUTHENTICATED).await,
+            &authenticated,
+            &blog_holdable_grants_of(app, AUTHENTICATED_ROLE_ID).await,
+            "an inserted blog's authenticated user role",
+        );
+    });
+}
+
+/// A network role that holds the storage name one of a new blog's implicit
+/// roles needs stops the blog's insert, rather than leaving the blog without
+/// the role, and is left as it was.
+#[test]
+fn a_network_role_holding_an_implicit_roles_name_stops_the_blog() {
+    run_test(async {
+        let app = host_app();
+        let tenant = Uuid::now_v7();
+        let taken = Uuid::now_v7();
+        sqlx::query("INSERT INTO roles (id, name) VALUES ($1, $2)")
+            .bind(taken)
+            .bind(format!("{AUTHENTICATED}@{tenant}"))
+            .execute(&app.db)
+            .await
+            .expect("a network role of the name");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM roles WHERE id = $1")
+                .bind(taken)
+                .execute(&db)
+                .await;
+        });
+        delete_blog_later(app, tenant);
+
+        let refused =
+            sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+                .bind(tenant)
+                .bind(format!(
+                    "bg52b-taken-{}",
+                    &tenant.simple().to_string()[20..]
+                ))
+                .execute(&app.db)
+                .await
+                .expect_err("a blog whose role name a network role holds");
+        assert!(
+            refused.to_string().contains("taken by a network role"),
+            "{refused}"
+        );
+        let (blogs, roles): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM tenant WHERE id = $1), \
+                    (SELECT COUNT(*) FROM roles WHERE tenant_id = $1)",
+        )
+        .bind(tenant)
+        .fetch_one(&app.db)
+        .await
+        .expect("count what the insert left");
+        assert_eq!((blogs, roles), (0, 0), "the refused insert left rows");
+        let network: (Option<Uuid>, Vec<String>) = (
+            sqlx::query_scalar("SELECT tenant_id FROM roles WHERE id = $1")
+                .bind(taken)
+                .fetch_one(&app.db)
+                .await
+                .expect("the network role"),
+            Role::get_permissions(&app.db, taken)
+                .await
+                .expect("the network role's grants"),
+        );
+        assert_eq!(network, (None, Vec::new()), "the network role changed");
+    });
+}
+
+/// The database's rule for what a seeded blog role may hold is the kernel's
+/// (`is_network_only`): for every network only permission, every format a
+/// blog role may use, every permission a role holds now, and a few others.
+#[test]
+fn the_database_and_the_kernel_agree_on_what_a_blog_role_may_hold() {
+    run_test(async {
+        let app = host_app();
+        let mut permissions: Vec<String> = trovato_kernel::models::role::NETWORK_ONLY_PERMISSIONS
+            .iter()
+            .chain(trovato_kernel::models::role::BLOG_USABLE_FORMAT_PERMISSIONS)
+            .chain(&[
+                "access content",
+                "search content",
+                "post comments",
+                "use full_html",
+                "use plain_text",
+                "use ai",
+                "use editorial transition publish",
+                "use stages and more",
+                "administer site configuration extra",
+            ])
+            .map(|p| (*p).to_string())
+            .collect();
+        let held: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT permission::text FROM role_permissions")
+                .fetch_all(&app.db)
+                .await
+                .expect("every permission a role holds");
+        permissions.extend(held);
+        let answers: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT p, blog_implicit_role_may_hold(p) FROM UNNEST($1::text[]) AS t(p)",
+        )
+        .bind(&permissions)
+        .fetch_all(&app.db)
+        .await
+        .expect("ask the database");
+        assert_eq!(answers.len(), permissions.len());
+        let disagree: Vec<&(String, bool)> = answers
+            .iter()
+            .filter(|(p, may)| *may == is_network_only(p))
+            .collect();
+        assert!(
+            disagree.is_empty(),
+            "the database and the kernel disagree on (permission, a blog role may hold it): {disagree:?}"
+        );
+    });
+}
+
+/// Taking `access content` from a blog's `anonymous user` role reaches a
+/// server that has already served the blog's item to a visitor, with nothing
+/// cleared by hand: its permission cache follows the generation the change
+/// bumps, and the pages the edge cache keeps are purged.
+#[test]
+fn taking_a_grant_away_reaches_a_warm_server_and_purges_the_edge_cache() {
+    run_test(async {
+        let app = host_app();
+        let _network = NETWORK_ROLES.read().await;
+        ensure_item_type(app).await;
+        let owner = account(app, "owner").await;
+        let (host, tenant, machine) = seed_blog(app, "bg52b-warm", owner.id).await;
+        let item = item_on(app, tenant, "bg52b warm item", owner.id).await;
+        let path = format!("/item/{item}");
+        let (status, _) = get_on(app, &host, &path, "").await;
+        assert_eq!(status, StatusCode::OK, "premise: a visitor reads the item");
+        // Nothing in this file drains but here: what was pending is
+        // dropped, and what is pending next is the change's.
+        trovato_kernel::edge_cache::drain_now_with(app.state.tap_dispatcher(), &app.db).await;
+
+        blog_roles::remove_permissions(&app.db, &machine, ANONYMOUS, &["access content"])
+            .await
+            .expect("take access content from the blog's anonymous user role");
+        assert!(
+            trovato_kernel::edge_cache::everything_pending(),
+            "taking a grant queued no edge cache purge"
+        );
+        let deadline = std::time::Instant::now() + trovato_kernel::cache::generation::SETTLE * 3;
+        loop {
+            let (status, _) = get_on(app, &host, &path, "").await;
+            if refused(status) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a visitor still reads the item after the grant was taken: {status}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     });
 }
 
@@ -693,7 +875,13 @@ fn a_blog_closes_its_items_to_anonymous_visitors_and_no_other_blog_does() {
             refused(status),
             "an anonymous visitor read blog one's item: {status}"
         );
-        let (_, body) = get_on(app, &host_one, &format!("/api/v1/search?q={word}"), "").await;
+        let (status, body) = get_on(app, &host_one, &format!("/api/v1/search?q={word}"), "").await;
+        // Searching needs `access content` as well as `search content`.
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "an anonymous search on blog one was not refused"
+        );
         assert!(
             !body.contains(&item_one.to_string()),
             "an anonymous search on blog one found its item: {body}"
@@ -881,14 +1069,21 @@ fn an_assigned_plugin_runs_on_its_blog_and_on_the_network_host_only_when_enabled
             tenant: DEFAULT_TENANT_ID,
             network_host: true,
         };
-        let on_network = tenant_scope::scope(network, async {
-            (
-                blog_plugins::active_here(ROUTES_PLUGIN),
-                app.state.is_plugin_enabled(ROUTES_PLUGIN),
-            )
-        })
-        .await;
-        assert_eq!(on_network, (false, false), "active on the network host");
+        // What the host's routes, taps and admin menus ask.
+        let on_network = || {
+            tenant_scope::scope(network, async {
+                (
+                    blog_plugins::active_here(ROUTES_PLUGIN),
+                    app.state.is_plugin_enabled(ROUTES_PLUGIN),
+                    app.state.enabled_plugins().contains(ROUTES_PLUGIN),
+                )
+            })
+        };
+        assert_eq!(
+            on_network().await,
+            (false, false, false),
+            "active on the network host"
+        );
 
         blog_plugins::set_for_blog(&app.db, &default_machine, ROUTES_PLUGIN, true)
             .await
@@ -897,6 +1092,11 @@ fn an_assigned_plugin_runs_on_its_blog_and_on_the_network_host_only_when_enabled
             route_on(app, NETWORK_HOST).await,
             StatusCode::OK,
             "on the network host once enabled there"
+        );
+        assert_eq!(
+            on_network().await,
+            (true, true, true),
+            "active on the network host once enabled there"
         );
         assert_eq!(
             route_on(app, &host_two).await,

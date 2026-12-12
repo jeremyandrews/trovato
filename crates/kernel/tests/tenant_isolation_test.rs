@@ -11251,8 +11251,8 @@ async fn scale_run(full: bool) {
         }
         // The blogs and their domains, in two statements: what create_blog
         // writes for routing, without 1,000 seeds of the roles an anonymous
-        // read never looks at. It does read the blog's own `anonymous user`
-        // role (BG52b), seeded below as create_blog seeds it.
+        // read never looks at. The blog's own `anonymous user` role, which it
+        // does read, is seeded by the insert into `tenant` itself.
         let ids: Vec<Uuid> = blogs.iter().map(|(id, _)| *id).collect();
         let names: Vec<String> = blogs.iter().map(|(_, name)| name.clone()).collect();
         let hosts: Vec<String> = names
@@ -11281,26 +11281,6 @@ async fn scale_run(full: bool) {
         .execute(&host.db)
         .await
         .expect("seed the domains");
-        sqlx::query(
-            "INSERT INTO roles (id, name, tenant_id, local_name) \
-             SELECT gen_random_uuid(), 'anonymous user@' || id::text, id, 'anonymous user' \
-             FROM UNNEST($1::uuid[]) AS t(id)",
-        )
-        .bind(&ids)
-        .execute(&host.db)
-        .await
-        .expect("seed the blogs' anonymous user roles");
-        sqlx::query(
-            "INSERT INTO role_permissions (role_id, permission) \
-             SELECT r.id, rp.permission FROM roles r \
-             JOIN role_permissions rp ON rp.role_id = $2 \
-             WHERE r.tenant_id = ANY($1) AND r.local_name = 'anonymous user'",
-        )
-        .bind(&ids)
-        .bind(trovato_kernel::models::role::well_known::ANONYMOUS_ROLE_ID)
-        .execute(&host.db)
-        .await
-        .expect("seed the blogs' anonymous grants");
         trovato_kernel::cache::generation::bump(
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
