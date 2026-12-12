@@ -168,6 +168,17 @@ interface db {
     /// -14. Added by B359d: a new function,
     /// no signature changed.
     similarity-search: func(request-json: string) -> result<string, string>;
+
+    /// Store one embedding in a table the plugin owns. `request-json` is
+    /// `{"table", "item_id", "field_name", "model", "vector": [f32]}`; the row
+    /// replaces the one of the same item, field and model, and takes the
+    /// item's blog, read from the item row. The answer is a JSON array of the
+    /// rows written (`{item_id}`), empty when the item does not exist on the
+    /// request's blog. The table must be in the plugin's own allowlist (-16
+    /// otherwise), and only the `trovato_semantic` plugin may call this (-16
+    /// for any other). A bad request is -14. Added by B359e: a new function,
+    /// no signature changed.
+    store-embedding: func(request-json: string) -> result<string, string>;
     query-raw: func(sql: string, params-json: string) -> result<string, string>;
     execute-raw: func(sql: string, params-json: string) -> result<u64, string>;
 

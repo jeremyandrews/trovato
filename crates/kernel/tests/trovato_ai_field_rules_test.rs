@@ -188,8 +188,6 @@ fn save_with_rule(operator: &str, site: serde_json::Value, should_generate: bool
             dispatcher,
             services,
             Duration::from_secs(60),
-            None,
-            None,
             Default::default(),
         );
 
