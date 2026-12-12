@@ -148,6 +148,21 @@ a request carrying an `Origin` that is not the site's host is refused.
 **To find out before upgrading** whether you are affected: search your MCP
 client configurations and deployment files for `trovato-mcp`.
 
+## Item tools and forms on the invoker
+
+**Who this affects:** sites that call `item_create` through the tool API, MCP or
+the Assistant, and scripts that call the JSON item delete route.
+
+- `item_create` is listed for anyone with `access content`; the handler then
+  needs `create content` or `create {type} content`, as the forms always did.
+  A caller without either is refused when the call runs, so a write policy that
+  turns calls into proposals may record a proposal that is refused on approval.
+- The JSON delete of an item the caller may not delete answers 404 rather than
+  403, as the tool does.
+- JSON error text for item writes now comes from the tool's typed errors.
+
+Nothing to do before upgrading.
+
 ## Page builder access
 
 **Who this affects:** every site. Fresh installations enable the
