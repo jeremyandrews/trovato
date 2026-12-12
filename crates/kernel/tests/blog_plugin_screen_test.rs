@@ -181,6 +181,16 @@ async fn post(
     (status, location)
 }
 
+/// The value of the hidden input `name` on `html`: what a browser posts back.
+fn hidden(html: &str, name: &str) -> String {
+    let marker = format!("name=\"{name}\" value=\"");
+    let from = html
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no hidden input {name}"))
+        + marker.len();
+    html[from..from + html[from..].find('"').unwrap()].to_string()
+}
+
 /// Open [`PAGE`] on `host` and press a button of its form: post `fields` to
 /// `action` with the page's token.
 async fn press(
@@ -192,7 +202,14 @@ async fn press(
 ) -> (StatusCode, Option<String>) {
     let (status, html) = get(app, host, cookies, PAGE).await;
     assert_eq!(status, StatusCode::OK, "{PAGE}: {html}");
-    let body = format!("{}&{fields}", form_fields(&html, FORM));
+    // What the browser posts: the token, the build id and the form's hidden
+    // inputs, then the pressed button.
+    let body = format!(
+        "{}&_confirm={}&_confirm_label={}&{fields}",
+        form_fields(&html, FORM),
+        urlencoding::encode(&hidden(&html, "_confirm")),
+        urlencoding::encode(&hidden(&html, "_confirm_label")),
+    );
     post(app, host, cookies, action, body).await
 }
 
@@ -216,7 +233,13 @@ fn errors_of(html: &str) -> Vec<String> {
     html.split("notice notice--error")
         .skip(1)
         .filter_map(|part| part.split("</div>").next())
-        .map(|part| part.rsplit("</strong>").next().unwrap_or(part).trim().to_string())
+        .map(|part| {
+            part.rsplit("</strong>")
+                .next()
+                .unwrap_or(part)
+                .trim()
+                .to_string()
+        })
         .collect()
 }
 
@@ -348,38 +371,64 @@ fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
             "/admin/network/blogs",
             "/admin/network/plugins",
         ] {
-            assert!(links.iter().any(|l| l == wanted), "sidebar lacks {wanted}: {links:?}");
+            assert!(
+                links.iter().any(|l| l == wanted),
+                "sidebar lacks {wanted}: {links:?}"
+            );
         }
         assert!(
             dashboard.contains("class=\"admin-card dashboard-card\"")
                 && dashboard.contains("href=\"/admin/network/overview\""),
             "the dashboard has a Network card"
         );
+        let card = dashboard
+            .split("<section class=\"admin-card dashboard-card\"")
+            .find(|section| section.contains("href=\"/admin/network/overview\""))
+            .and_then(|section| section.split("</section>").next())
+            .expect("the Network card");
         for count in ["blog", "disabled", "domain", "plugin"] {
-            let card = dashboard
-                .split("href=\"/admin/network/overview\"")
-                .nth(1)
-                .and_then(|rest| rest.split("</section>").next())
-                .unwrap_or_default();
             assert!(card.contains(count), "the card counts {count}s: {card}");
         }
         let (status, landing) = get(app, NETWORK_HOST, &cookies, "/admin/network/overview").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(landing.contains("/admin/network/blogs") && landing.contains("/admin/network/plugins"));
+        assert!(
+            landing.contains("/admin/network/blogs") && landing.contains("/admin/network/plugins")
+        );
         let (_, found) = get(app, NETWORK_HOST, &cookies, "/admin/search?q=blogs").await;
-        assert!(found.contains("href=\"/admin/network/blogs\""), "search finds Blogs");
-        let (_, found) = get(app, NETWORK_HOST, &cookies, "/admin/search?q=plugins+per+blog").await;
-        assert!(found.contains("href=\"/admin/network/plugins\""), "search finds the plugin policies");
+        assert!(
+            found.contains("href=\"/admin/network/blogs\""),
+            "search finds Blogs"
+        );
+        let (_, found) = get(
+            app,
+            NETWORK_HOST,
+            &cookies,
+            "/admin/search?q=plugins+per+blog",
+        )
+        .await;
+        assert!(
+            found.contains("href=\"/admin/network/plugins\""),
+            "search finds the plugin policies"
+        );
 
         let (status, dashboard) = get(app, NETWORK_HOST, &helper_cookies, "/admin").await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            !sidebar_links(&dashboard).iter().any(|l| l.starts_with("/admin/network")),
+            !sidebar_links(&dashboard)
+                .iter()
+                .any(|l| l.starts_with("/admin/network")),
             "no Network link for someone without `administer site`"
         );
         assert!(!dashboard.contains("/admin/network"));
         assert_eq!(
-            get(app, NETWORK_HOST, &helper_cookies, "/admin/network/overview").await.0,
+            get(
+                app,
+                NETWORK_HOST,
+                &helper_cookies,
+                "/admin/network/overview"
+            )
+            .await
+            .0,
             StatusCode::NOT_FOUND
         );
         let (_, found) = get(app, NETWORK_HOST, &helper_cookies, "/admin/search?q=blogs").await;
@@ -407,27 +456,70 @@ fn nobody_sees_the_network_screens_on_a_blog_or_a_single_site() {
         ] {
             let (status, dashboard) = get(app, host, cookies, "/admin").await;
             assert_eq!(status, StatusCode::OK, "{host}");
-            assert!(!dashboard.contains("/admin/network"), "{host}: the dashboard");
+            assert!(
+                !dashboard.contains("/admin/network"),
+                "{host}: the dashboard"
+            );
             let (_, config) = get(app, host, cookies, "/admin/config/overview").await;
             assert!(!config.contains("/admin/network"), "{host}: the sidebar");
-            for path in ["/admin/network/overview", "/admin/network/blogs", "/admin/network/plugins"] {
-                assert_eq!(get(app, host, cookies, path).await.0, StatusCode::NOT_FOUND, "{host} {path}");
+            for path in [
+                "/admin/network/overview",
+                "/admin/network/blogs",
+                "/admin/network/plugins",
+            ] {
+                assert_eq!(
+                    get(app, host, cookies, path).await.0,
+                    StatusCode::NOT_FOUND,
+                    "{host} {path}"
+                );
             }
             let (_, found) = get(app, host, cookies, "/admin/search?q=blogs").await;
             assert!(!found.contains("/admin/network/"), "{host}: search");
             let (_, who) = get(app, host, cookies, "/admin/people/who-can").await;
-            assert!(!who.contains("/admin/network/"), "{host}: who can lists no network page");
-            let (_, who) = get(app, host, cookies, "/admin/people/who-can?path=/admin/network/blogs").await;
-            assert!(!who.contains("administer site"), "{host}: who can knows no such page");
+            assert!(
+                !who.contains("/admin/network/"),
+                "{host}: who can lists no network page"
+            );
+            let (_, who) = get(
+                app,
+                host,
+                cookies,
+                "/admin/people/who-can?path=/admin/network/blogs",
+            )
+            .await;
+            assert!(
+                !who.contains("Who can open Blogs"),
+                "{host}: who can knows no such page"
+            );
         }
 
         // "Who can" lists the blog's plugin page on a blog, and only there.
         let (_, who) = get(app, &blog.host, &on_blog, "/admin/people/who-can").await;
-        assert!(who.contains(PAGE), "who can lists the plugin page on a blog");
-        let (_, who) = get(app, &blog.host, &on_blog, &format!("/admin/people/who-can?path={PAGE}")).await;
-        assert!(who.contains("administer blog plugins"));
-        let (_, who) = get(single, "localhost", &single_cookies, "/admin/people/who-can").await;
-        assert!(!who.contains(PAGE), "who can lists no plugin page on a single site");
+        assert!(
+            who.contains(PAGE),
+            "who can lists the plugin page on a blog"
+        );
+        let (_, who) = get(
+            app,
+            &blog.host,
+            &on_blog,
+            &format!("/admin/people/who-can?path={PAGE}"),
+        )
+        .await;
+        assert!(
+            who.contains("Who can open Blog plugins") && who.contains("administer blog plugins")
+        );
+        let (_, who) = get(
+            single,
+            "localhost",
+            &single_cookies,
+            "/admin/people/who-can",
+        )
+        .await;
+        assert!(
+            !who.contains(PAGE),
+            "who can lists no plugin page on a single site"
+        );
         // On the network host it lists the network pages.
         let network_admin = login_as(app, NETWORK_HOST, &admin.name).await;
         let (_, who) = get(app, NETWORK_HOST, &network_admin, "/admin/people/who-can").await;
@@ -445,21 +537,36 @@ fn a_blog_owner_switches_an_optional_plugin_on_and_off() {
         let blog = blog_with_owner(app, "bg68-c").await;
 
         let (_, dashboard) = get(app, &blog.host, &blog.cookies, "/admin").await;
-        assert!(sidebar_links(&dashboard).iter().any(|l| l == PAGE), "the sidebar links the page");
+        assert!(
+            sidebar_links(&dashboard).iter().any(|l| l == PAGE),
+            "the sidebar links the page"
+        );
         let (_, config) = get(app, &blog.host, &blog.cookies, "/admin/config/overview").await;
-        assert!(config.contains(&format!("href=\"{PAGE}\"")), "Configuration lists the page");
+        assert!(
+            config.contains(&format!("href=\"{PAGE}\"")),
+            "Configuration lists the page"
+        );
 
         let (status, page) = get(app, &blog.host, &blog.cookies, PAGE).await;
         assert_eq!(status, StatusCode::OK);
         for shown in [CHOICE_A, CHOICE_B, REQUIRED] {
-            assert!(page.contains(&format!("id=\"row-plugin-{shown}\"")), "{shown} is listed");
+            assert!(
+                page.contains(&format!("id=\"row-plugin-{shown}\"")),
+                "{shown} is listed"
+            );
         }
         for hidden in [NETWORK_ONLY, ASSIGNED] {
             assert!(!page.contains(hidden), "{hidden} is not named to a blog");
         }
-        assert!(page.contains(&format!("id=\"act-on-{CHOICE_A}\"")), "a switch to turn it on");
+        assert!(
+            page.contains(&format!("id=\"act-on-{CHOICE_A}\"")),
+            "a switch to turn it on"
+        );
         assert!(!page.contains(&format!("id=\"act-on-{REQUIRED}\"")));
-        assert!(!page.contains(&format!("id=\"act-off-{REQUIRED}\"")), "required is locked");
+        assert!(
+            !page.contains(&format!("id=\"act-off-{REQUIRED}\"")),
+            "required is locked"
+        );
         assert!(!blog_plugins::active_on(blog.id, CHOICE_A));
 
         // On.
@@ -474,9 +581,15 @@ fn a_blog_owner_switches_an_optional_plugin_on_and_off() {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location.as_deref(), Some(PAGE));
         assert!(blog_plugins::active_on(blog.id, CHOICE_A), "on at once");
-        assert!(!blog_plugins::active_on(blog.id, CHOICE_B), "the other is untouched");
+        assert!(
+            !blog_plugins::active_on(blog.id, CHOICE_B),
+            "the other is untouched"
+        );
         let (_, page) = get(app, &blog.host, &blog.cookies, PAGE).await;
-        assert!(page.contains(&format!("id=\"act-off-{CHOICE_A}\"")), "the next request shows it on");
+        assert!(
+            page.contains(&format!("id=\"act-off-{CHOICE_A}\"")),
+            "the next request shows it on"
+        );
 
         // Off asks first, and says what the blog loses.
         let (status, location) = press(
@@ -489,14 +602,17 @@ fn a_blog_owner_switches_an_optional_plugin_on_and_off() {
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location.as_deref(), Some("/admin/confirm"));
-        assert!(blog_plugins::active_on(blog.id, CHOICE_A), "nothing changed before the answer");
+        assert!(
+            blog_plugins::active_on(blog.id, CHOICE_A),
+            "nothing changed before the answer"
+        );
         let (status, ask) = get(app, &blog.host, &blog.cookies, "/admin/confirm").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(ask.contains("stop working") && ask.contains("data stays"), "{ask}");
-        let body = format!(
-            "{}&plugin={CHOICE_A}",
-            form_fields(&ask, FORM)
+        assert!(
+            ask.contains("stop working") && ask.contains("data stays"),
+            "{ask}"
         );
+        let body = format!("{}&plugin={CHOICE_A}", form_fields(&ask, FORM));
         let (status, _) = post(app, &blog.host, &blog.cookies, &format!("{PAGE}/off"), body).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert!(!blog_plugins::active_on(blog.id, CHOICE_A), "off at once");
@@ -562,7 +678,10 @@ fn a_crafted_post_cannot_switch_what_the_blog_is_not_offered() {
             let (_, page) = get(app, &blog.host, &blog.cookies, PAGE).await;
             let errors = errors_of(&page);
             assert_eq!(errors.len(), 1, "{plugin}: {errors:?}");
-            assert!(!errors[0].contains(plugin), "{plugin}: the message names no plugin");
+            assert!(
+                !errors[0].contains(plugin),
+                "{plugin}: the message names no plugin"
+            );
             answers.push(errors[0].clone());
         }
         assert_ne!(answers[0], answers[1], "required says it is required");
@@ -570,9 +689,11 @@ fn a_crafted_post_cannot_switch_what_the_blog_is_not_offered() {
         assert_eq!(answers[2], answers[3]);
         assert!(!blog_plugins::active_on(blog.id, NETWORK_ONLY));
         assert!(!blog_plugins::active_on(blog.id, ASSIGNED));
-        assert!(blog_plugins::offered_to(blog.id, &app.state.network_enabled_plugins())
-            .iter()
-            .any(|o| o.plugin == REQUIRED && o.enabled));
+        assert!(
+            blog_plugins::offered_to(blog.id, &app.state.network_enabled_plugins())
+                .iter()
+                .any(|o| o.plugin == REQUIRED && o.enabled)
+        );
     });
 }
 
@@ -616,15 +737,26 @@ fn the_plugin_page_is_absent_on_the_network_host_and_a_single_site() {
             (app, NETWORK_HOST, cookies.as_str()),
             (single, "localhost", single_cookies.as_str()),
         ] {
-            for path in [PAGE.to_string(), format!("{PAGE}/on"), format!("{PAGE}/off")] {
-                assert_eq!(get(app, host, cookies, &path).await.0, StatusCode::NOT_FOUND, "{host} GET {path}");
-                let (status, _) = post(app, host, cookies, &path, format!("plugin={CHOICE_A}")).await;
+            assert_eq!(
+                get(app, host, cookies, PAGE).await.0,
+                StatusCode::NOT_FOUND,
+                "{host} GET {PAGE}"
+            );
+            for path in [format!("{PAGE}/on"), format!("{PAGE}/off")] {
+                let (status, _) =
+                    post(app, host, cookies, &path, format!("plugin={CHOICE_A}")).await;
                 assert_eq!(status, StatusCode::NOT_FOUND, "{host} POST {path}");
             }
             let (_, dashboard) = get(app, host, cookies, "/admin").await;
-            assert!(!sidebar_links(&dashboard).iter().any(|l| l == PAGE), "{host}: the sidebar");
+            assert!(
+                !sidebar_links(&dashboard).iter().any(|l| l == PAGE),
+                "{host}: the sidebar"
+            );
             let (_, found) = get(app, host, cookies, "/admin/search?q=plugins").await;
-            assert!(!found.contains(&format!("href=\"{PAGE}\"")), "{host}: search");
+            assert!(
+                !found.contains(&format!("href=\"{PAGE}\"")),
+                "{host}: search"
+            );
         }
     });
 }

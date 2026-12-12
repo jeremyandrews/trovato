@@ -1379,6 +1379,60 @@ async fn save_policies(
     Redirect::to(PLUGINS).into_response()
 }
 
+/// The Network card's lines on the network host's dashboard: how many blogs
+/// there are, how many of them are disabled, how many addresses route to a
+/// blog, and how many plugins are offered to blogs.
+///
+/// The three database counts are one statement; the plugins are counted from
+/// the policies held in memory. `None` when the statement fails, which the
+/// dashboard shows as a card with no lines.
+pub async fn dashboard_lines(state: &AppState) -> Option<Vec<super::admin_nav::StatusLine>> {
+    use super::admin_nav::StatusLine;
+    let (blogs, disabled, domains): (i64, i64, i64) = sqlx::query_as(
+        "SELECT \
+            (SELECT COUNT(*) FROM tenant WHERE id <> $1), \
+            (SELECT COUNT(*) FROM tenant WHERE id <> $1 AND NOT status), \
+            (SELECT COUNT(*) FROM tenant_domain WHERE tenant_id <> $1)",
+    )
+    .bind(crate::models::DEFAULT_TENANT_ID)
+    .fetch_one(state.db())
+    .await
+    .map_err(|e| tracing::warn!(error = %e, "failed to count the network's blogs"))
+    .ok()?;
+    // Offered to blogs: what a blog's own roles are shown, as
+    // `blog_plugins::offered_to` lists it.
+    let offered = state
+        .network_enabled_plugins()
+        .iter()
+        .filter(|plugin| {
+            matches!(
+                blog_plugins::policy_of(plugin),
+                BlogPolicy::BlogChoice | BlogPolicy::Required
+            )
+        })
+        .count() as i64;
+    let line = |message: UiMessage, waiting: bool| StatusLine { message, waiting };
+    Some(vec![
+        line(
+            UiMessage::new("{count} blog").plural("{count} blogs", blogs),
+            false,
+        ),
+        line(
+            UiMessage::new("{count} blog disabled").plural("{count} blogs disabled", disabled),
+            false,
+        ),
+        line(
+            UiMessage::new("{count} domain").plural("{count} domains", domains),
+            false,
+        ),
+        line(
+            UiMessage::new("{count} plugin offered to blogs")
+                .plural("{count} plugins offered to blogs", offered),
+            false,
+        ),
+    ])
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

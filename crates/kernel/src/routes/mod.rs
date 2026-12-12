@@ -11,6 +11,7 @@ pub mod admin_ai_switch;
 pub mod admin_alias;
 pub mod admin_appearance;
 pub mod admin_audit;
+pub mod admin_blog_plugins;
 pub mod admin_config;
 pub mod admin_confirm;
 pub mod admin_content;

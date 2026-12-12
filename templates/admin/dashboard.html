@@ -41,17 +41,6 @@
 </div>
 {% endif %}
 
-{#- A hosted network's own host only (routes::admin_network): its blogs and
-    which plugins each runs. -#}
-{% if network_admin is defined and network_admin %}
-<section class="admin-card" aria-labelledby="dashboard-network">
-    <h2 id="dashboard-network">{{ t(s="Network") }}</h2>
-    <ul>
-        <li><a href="/admin/network/blogs">{{ t(s="Blogs") }}</a></li>
-        <li><a href="/admin/network/plugins">{{ t(s="Plugins per blog") }}</a></li>
-    </ul>
-</section>
-{% endif %}
 
 <h2 class="visually-hidden">{{ t(s="Areas you may use") }}</h2>
 <div class="dashboard-grid">
