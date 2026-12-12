@@ -379,6 +379,34 @@ struct TranslationRow {
     language: String,
 }
 
+/// The item the front page setting names, from `/item/<uuid>` or an alias of
+/// it on this blog, `None` when the front page is anything else or unset.
+async fn front_page_item(state: &AppState) -> Option<Uuid> {
+    let blog = crate::tenant_scope::blog_host_tenant();
+    let path = state.front_page().path(state.db(), blog).await?;
+    // A configured path may carry a query string or a fragment, which the
+    // front page keeps for the request and the lookup must not see.
+    let path = path.trim();
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let source = if path.starts_with("/item/") {
+        path.to_string()
+    } else {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
+            "SELECT source FROM url_alias WHERE alias = $1 AND stage_id = $2/*TENANT*/ \
+             ORDER BY CASE WHEN language = $3 THEN 0 WHEN language = 'en' THEN 1 ELSE 2 END, \
+             created DESC, id DESC LIMIT 1",
+        )))
+        .bind(path)
+        .bind(LIVE_STAGE_ID)
+        .bind(state.default_language().to_string())
+        .fetch_optional(state.db())
+        .await
+        .ok()
+        .flatten()?
+    };
+    source.strip_prefix("/item/")?.parse().ok()
+}
+
 /// Chunk `n` of `size` items as a `<urlset>`, 404 past the last chunk.
 #[doc(hidden)]
 pub async fn chunk_xml(state: &AppState, n: usize, size: usize) -> Response {
@@ -455,9 +483,17 @@ pub async fn chunk_xml(state: &AppState, n: usize, size: usize) -> Response {
          xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n",
     );
 
+    // The front page item is listed once, as the base URL (`/`), never under
+    // its item path or alias: that is the address a visitor and a crawler use.
+    let front = front_page_item(state).await;
+
     for (id, changed) in &items {
         let source = format!("/item/{id}");
-        let canonical_path = aliases.get(&source).cloned().unwrap_or(source);
+        let canonical_path = if front == Some(*id) {
+            "/".to_string()
+        } else {
+            aliases.get(&source).cloned().unwrap_or(source)
+        };
         let lastmod = super::sitemap::lastmod(*changed);
 
         // The same shape `routes::helpers::available_translations` builds: the

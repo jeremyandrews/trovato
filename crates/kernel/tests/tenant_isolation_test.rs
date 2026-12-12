@@ -10515,6 +10515,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/files/styles/thumbnail/public/bg4j-missing.txt"),
     ("GET", "/files/public/bg4j-missing.txt"),
     ("GET", "/item/add/{type}"),
+    ("GET", "/llms.txt"),
     ("POST", "/messages"),
     ("GET", "/oauth/authorize"),
     ("POST", "/oauth/revoke"),
