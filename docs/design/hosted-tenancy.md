@@ -599,8 +599,8 @@ blogs and multiply start time by five. That is not acceptable.
 
 1. **Catalogue definitions** are shipped by code: the kernel's (`core.*`
    gathers, the `page` type, the four built in formats, the `live` stage,
-   `LIVE_STAGE_ID`) and each plugin's (the types, gathers and roles its
-   migrations or taps seed). They are operator install, like the code
+   `LIVE_STAGE_ID`) and each plugin's (the types and gathers its migrations
+   or taps seed). They are operator install, like the code
    itself. Each is identified by its owner (kernel or plugin), its id and the
    SHA-256 of its canonical JSON, recorded when the code seeds it. A blog
    reads them live, by that identity, because the same kernel and plugin
@@ -618,11 +618,12 @@ blogs and multiply start time by five. That is not acceptable.
    shipped by code). They are copied into a blog when it is created, or on
    `trovato blog adopt-template <blog> <kind> <id>`, and the copy records
    the template's kind, id and hash it came from. No blog reads a template
-   live. Today's defaults hold no template; the categories `tags` and
-   `topics` and the five plugin seeded network roles are cheap and blogs edit
-   them (add terms, change grants), so they are copied into every blog at
-   creation as its own rows rather than read from the catalogue: 3 rows and
-   5 roles with 16 grants, none of them loaded at start.
+   live. Today's defaults hold no template. The categories `tags`, `topics`
+   and `stages` (the `live` stage itself stays the kernel's) and the five
+   plugin seeded network roles are cheap and blogs edit them (add tags and
+   stages, change grants), so they are copied into every blog at creation as
+   its own rows rather than read from the catalogue: 3 categories and 5 roles
+   with 16 grants, none of them loaded at start.
 
 So a new blog costs 24 copied rows (about 5 KB, no memory at start), a
 blog's export records which catalogue definitions its content uses with
