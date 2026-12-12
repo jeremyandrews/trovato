@@ -897,6 +897,21 @@ enum PluginAction {
         /// `blog_choice`, `required`, `network_only` or `operator_assigned`.
         policy: String,
     },
+    /// Put the network's rows of a plugin's tables declared per blog
+    /// (`blog_tables`) on one blog, in one transaction, printing the count
+    /// per table: for a plugin that ran on that one blog before it declared
+    /// them. Refused unless the plugin is `operator_assigned` and enabled on
+    /// exactly that blog.
+    BlogTables {
+        /// Plugin machine name.
+        name: String,
+        /// The blog's machine name.
+        #[arg(long, value_name = "BLOG")]
+        assign: String,
+        /// Print the counts and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[tokio::main]
@@ -2107,6 +2122,29 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         }
         PluginAction::Disable { name } => {
             plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
+        }
+        PluginAction::BlogTables {
+            name,
+            assign,
+            dry_run,
+        } => {
+            let discovered = plugin::PluginRuntime::discover_plugins(&config.plugins_dirs).await;
+            let (info, _dir) = discovered
+                .get(&name)
+                .with_context(|| format!("plugin '{name}' not found"))?;
+            let moved =
+                plugin::blog_tables::assign_to_blog(&pool, info, &assign, dry_run).await?;
+            for row in &moved {
+                if dry_run {
+                    println!(
+                        "{}: {} row(s) would move to {assign} (dry run: nothing written)",
+                        row.table, row.rows
+                    );
+                } else {
+                    println!("{}: {} row(s) moved to {assign}", row.table, row.rows);
+                }
+            }
+            return Ok(());
         }
         PluginAction::Policy { name, policy } => {
             let parsed = plugin::blog_plugins::BlogPolicy::parse(&policy).with_context(|| {

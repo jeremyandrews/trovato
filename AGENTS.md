@@ -124,7 +124,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `trovato mail`: `limits`, `suppress`, `suppressed`, `unsuppress`
   - `trovato message`: `send`
   - `trovato migrate`
-  - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`
+  - `trovato plugin`: `blog-tables`, `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`
   - `trovato queue-runner`: `disable`, `enable`, `show`
   - `trovato references`: `rebuild`
   - `trovato search`: `rebuild`
@@ -154,7 +154,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `variables`: `get`, `set`
   - `vocabulary`: `create-owned`, `list-owned`
 - Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-page`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-ranked-candidates`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-slot-message-send`, `tap-theme`, `tap-timer`, `tap-tool`, `tap-tools`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`, `tap-vote`
-- Manifest `[capabilities]` keys, from `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs`: `ai_background`, `db_tables`, `host_interfaces`, `http_max_transfer`, `item_background`, `mail_addresses`, `mail_users`, `public_functions`, `raw_sql`, `user_directory`
+- Manifest `[capabilities]` keys, from `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs`: `ai_background`, `blog_tables`, `db_tables`, `host_interfaces`, `http_max_transfer`, `item_background`, `mail_addresses`, `mail_users`, `public_functions`, `raw_sql`, `user_directory`
 - Plugin error codes, from `crates/plugin-sdk/src/host_errors.rs` (meanings in `docs/plugin-error-codes.md`):
   - `ERR_MEMORY_MISSING = -1`, `ERR_PARAM1_READ = -2`, `ERR_PARAM2_OR_OUTPUT = -3`, `ERR_PARAM3_READ = -4`
   - `ERR_NO_SERVICES = -10`, `ERR_DDL_REJECTED = -11`, `ERR_SQL_FAILED = -12`, `ERR_SERIALIZE_FAILED = -13`, `ERR_PARAM_DESERIALIZE = -14`, `ERR_INVALID_IDENTIFIER = -15`, `ERR_TABLE_NOT_DECLARED = -16`, `ERR_RAW_SQL_NOT_DECLARED = -17`
