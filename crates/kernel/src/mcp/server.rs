@@ -1,32 +1,48 @@
-//! MCP server implementation for Trovato CMS.
+//! The MCP server handler: the kernel's tool registry and a few resources,
+//! served to one authenticated caller per request.
 //!
-//! Implements the [`rmcp::ServerHandler`] trait. The tools are not declared
-//! here: `tools/list` projects the kernel's tool registry for the
-//! authenticated user, and `tools/call` goes through the kernel's invoker
-//! ([`trovato_kernel::tools::invoke`]), which validates the input, checks the
-//! permission, runs the tool and writes the audit row. The resources stay.
+//! Implements [`rmcp::ServerHandler`]. The tools are not declared here:
+//! `tools/list` projects the kernel's tool registry for the authenticated
+//! user, and `tools/call` goes through the kernel's invoker
+//! ([`crate::tools::invoke`]), which validates the input, checks the
+//! permission, runs the tool and writes the audit row.
+//!
+//! # Who is calling
+//!
+//! The handler holds no credential. The `/mcp` route authenticates every HTTP
+//! request ([`crate::routes::mcp`]) and leaves the resolved [`TokenHolder`] in
+//! the request's extensions, which rmcp hands the handler as
+//! [`axum::http::request::Parts`]. A session therefore remembers nothing about who
+//! opened it: each call acts as whoever the token on *that* request resolves
+//! to, with the grant and roles the database holds now, so a revoked token or a
+//! changed role takes effect on the next call, and a session restored on
+//! another instance needs nothing from this one.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::ErrorData as McpError;
 use rmcp::model::*;
+use rmcp::service::NotificationContext;
 use rmcp::{RoleServer, ServerHandler};
 
-use trovato_kernel::state::AppState;
-use trovato_kernel::tools::{Channel, Effect, Invoked, Mode, Principal, ToolError};
+use crate::services::api_token::TokenHolder;
+use crate::state::AppState;
+use crate::tools::{Channel, Effect, Invoked, Mode, Principal, ToolError};
 
-use crate::resources;
+use super::resources;
+
+/// How often a session checks whether the plugin set changed.
+const REGISTRY_POLL: Duration = Duration::from_millis(500);
+/// How many polls pass between looks at what the user may call (a role change
+/// is not announced by the registry's counter, so it is compared by content).
+const RIGHTS_EVERY: u32 = 4;
 
 /// Trovato MCP server exposing CMS content and schema to AI tools.
 #[derive(Clone)]
 pub struct TrovatoMcpServer {
     /// Kernel application state (DB, services, etc.).
     state: AppState,
-    /// The raw API token. Nothing about it is remembered: every call resolves
-    /// it again (revoked, expired, owner blocked) and the invoker loads the
-    /// token's grant and the user's roles again, so a change takes effect on
-    /// the next call.
-    raw_token: Arc<String>,
 }
 
 impl std::fmt::Debug for TrovatoMcpServer {
@@ -66,45 +82,38 @@ pub fn to_mcp_error(error: &ToolError) -> McpError {
     }
 }
 
+/// The token holder the `/mcp` route authenticated for this request.
+fn holder_of(extensions: &Extensions) -> Option<TokenHolder> {
+    extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<TokenHolder>())
+        .cloned()
+}
+
 impl TrovatoMcpServer {
-    /// Create a new MCP server instance acting through the API token `raw_token`.
-    pub fn new(state: AppState, raw_token: String) -> Self {
-        Self {
-            state,
-            raw_token: Arc::new(raw_token),
-        }
+    /// Create a new MCP server instance.
+    pub fn new(state: AppState) -> Self {
+        Self { state }
     }
 
-    /// Who is calling, resolved from the database now: a token that was revoked,
-    /// has expired or whose owner is blocked is refused.
-    async fn principal(&self) -> Result<Principal, McpError> {
+    /// Who is calling, from the request's authenticated token, once the site's
+    /// switch for external agents has been checked.
+    async fn principal(&self, extensions: &Extensions) -> Result<Principal, McpError> {
         self.state
             .ai_providers()
-            .ai_allowed(trovato_kernel::services::ai_switch::AiFeature::ExternalAgents)
+            .ai_allowed(crate::services::ai_switch::AiFeature::ExternalAgents)
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-        let holder = crate::auth::resolve_holder(&self.state, &self.raw_token)
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "MCP token resolution failed");
-                McpError::invalid_request(
-                    "session expired: token invalid or user inactive".to_string(),
-                    None,
-                )
-            })?;
+        let holder = holder_of(extensions)
+            .ok_or_else(|| McpError::invalid_request("authentication required", None))?;
         Ok(Principal::api_token(holder.user.id, holder.token_id))
     }
 
-    /// `tools/list`: the registry's tools this user may call, as MCP tools,
-    /// with `annotations` and `outputSchema`. The same list, with the same
-    /// schemas, `GET /api/v1/tools` serves.
-    ///
-    /// # Errors
-    ///
-    /// A revoked token or a user who is gone.
-    pub async fn list_tool_models(&self) -> Result<Vec<Tool>, McpError> {
-        let principal = self.principal().await?;
-        let descriptors = trovato_kernel::tools::catalog(&self.state, &principal)
+    /// The tools `principal` may call, as MCP tools with `annotations` and
+    /// `outputSchema`. The same list, with the same schemas, `GET
+    /// /api/v1/tools` serves.
+    async fn tool_models(&self, principal: &Principal) -> Result<Vec<Tool>, McpError> {
+        let descriptors = crate::tools::catalog(&self.state, principal)
             .await
             .map_err(|e| to_mcp_error(&e))?;
         Ok(descriptors
@@ -112,17 +121,19 @@ impl TrovatoMcpServer {
             .map(|d| {
                 let input = object_of(d.input_schema);
                 // A write on MCP stores a new proposal on every call, so only a
-                // read keeps the tool's own idempotence.
+                // read keeps the tool's own idempotence. Nothing here reaches
+                // outside the site, so `openWorldHint` is false.
                 let annotations = ToolAnnotations::new()
                     .read_only(d.effect == Effect::Read)
                     .destructive(d.effect == Effect::Destructive)
-                    .idempotent(d.effect == Effect::Read && d.idempotent);
+                    .idempotent(d.effect == Effect::Read && d.idempotent)
+                    .open_world(false);
                 // Every write on MCP becomes a proposal, so what a write tool
                 // returns here is the receipt, never the tool's own output.
                 let output = if d.effect == Effect::Read {
                     d.output_schema
                 } else {
-                    trovato_kernel::tools::proposals::receipt_schema()
+                    crate::tools::proposals::receipt_schema()
                 };
                 Tool::new(d.name, d.description, input)
                     .with_title(d.title)
@@ -132,45 +143,16 @@ impl TrovatoMcpServer {
             .collect())
     }
 
-    /// `resources/list`: static metadata, but a revoked or expired token is
-    /// refused here as it is everywhere else.
-    ///
-    /// # Errors
-    ///
-    /// A revoked or expired token, or a user who is gone.
-    pub async fn list_resource_models(&self) -> Result<ListResourcesResult, McpError> {
-        self.principal().await?;
-        resources::list_resources()
-    }
-
-    /// `resources/templates/list`, refused to a dead token as
-    /// [`list_resource_models`](Self::list_resource_models) is.
-    ///
-    /// # Errors
-    ///
-    /// A revoked or expired token, or a user who is gone.
-    pub async fn list_resource_template_models(
-        &self,
-    ) -> Result<ListResourceTemplatesResult, McpError> {
-        self.principal().await?;
-        resources::list_resource_templates()
-    }
-
     /// `tools/call`: run tool `name` through the kernel's invoker.
-    ///
-    /// # Errors
-    ///
-    /// The [`ToolError`] the invoker answered with, mapped by
-    /// [`to_mcp_error`].
-    pub async fn call_named(
+    async fn call_named(
         &self,
+        principal: &Principal,
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<CallToolResult, McpError> {
-        let principal = self.principal().await?;
-        let invoked = trovato_kernel::tools::invoke(
+        let invoked = crate::tools::invoke(
             &self.state,
-            &principal,
+            principal,
             Channel::Mcp,
             name,
             arguments,
@@ -191,6 +173,15 @@ impl TrovatoMcpServer {
             }
         }
     }
+
+    /// What the caller may see of the site: resources need `access content`,
+    /// held through the token's grant.
+    async fn may_read_resources(&self, principal: &Principal) -> Result<bool, McpError> {
+        let user_ctx = crate::tools::user_context(&self.state, principal)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+        Ok(user_ctx.can("access content"))
+    }
 }
 
 /// A JSON Schema value as the object MCP carries.
@@ -201,23 +192,74 @@ fn object_of(schema: serde_json::Value) -> rmcp::model::JsonObject {
     }
 }
 
+/// What a caller may call, as a comparable value: the tool names the catalog
+/// lists for them now. A role change shows up here and nowhere in the registry.
+async fn visible_tools(state: &AppState, principal: &Principal) -> Option<Vec<String>> {
+    crate::tools::catalog(state, principal)
+        .await
+        .ok()
+        .map(|tools| tools.into_iter().map(|t| t.name).collect())
+}
+
+/// Tell the client when the tools it may call change.
+///
+/// Runs for the life of the session. It ends when the transport closes, when
+/// the token stops resolving (the next request would be refused anyway), or
+/// when a notification cannot be sent.
+async fn watch_tool_list(state: AppState, holder: TokenHolder, peer: rmcp::Peer<RoleServer>) {
+    let principal = Principal::api_token(holder.user.id, holder.token_id);
+    let mut registry = state.plugin_tools().change_count();
+    let mut visible = visible_tools(&state, &principal).await;
+    let mut tick = 0u32;
+    loop {
+        tokio::time::sleep(REGISTRY_POLL).await;
+        if peer.is_transport_closed() {
+            return;
+        }
+        tick = tick.wrapping_add(1);
+        let counter = state.plugin_tools().change_count();
+        let mut changed = counter != registry;
+        registry = counter;
+        if changed || tick.is_multiple_of(RIGHTS_EVERY) {
+            let now = visible_tools(&state, &principal).await;
+            changed |= now != visible;
+            visible = now;
+        }
+        if changed && peer.notify_tool_list_changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 impl ServerHandler for TrovatoMcpServer {
     async fn initialize(
         &self,
         request: InitializeRequestParams,
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
-        self.principal().await?;
+        // The credential was checked by the route. A session restored from
+        // Redis replays this call without a request, so only the site's switch
+        // is asked here.
+        self.state
+            .ai_providers()
+            .ai_allowed(crate::services::ai_switch::AiFeature::ExternalAgents)
+            .await
+            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
 
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        if let Some(holder) = holder_of(&context.extensions) {
+            tokio::spawn(watch_tool_list(self.state.clone(), holder, context.peer));
+        }
+    }
+
     fn get_info(&self) -> ServerConfig {
-        // server_info defaults to Implementation::from_build_env()
-        // which uses CARGO_CRATE_NAME ("trovato_mcp") and CARGO_PKG_VERSION
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                .enable_tool_list_changed()
                 .enable_resources()
                 .build(),
         )
@@ -225,27 +267,30 @@ impl ServerHandler for TrovatoMcpServer {
             "Trovato CMS MCP server. Provides tools for content management \
              (CRUD, search, categories) and resources for schema introspection. \
              All operations respect the authenticated user's permissions, and \
-             every call is recorded.",
+             every call is recorded. A change a tool would make is stored as a \
+             proposal for a person to apply.",
         )
     }
 
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<RoleServer>,
+        context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        let principal = self.principal(&context.extensions).await?;
         Ok(ListToolsResult::with_all_items(
-            self.list_tool_models().await?,
+            self.tool_models(&principal).await?,
         ))
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: rmcp::service::RequestContext<RoleServer>,
+        context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let principal = self.principal(&context.extensions).await?;
         let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
-        self.call_named(&request.name, arguments)
+        self.call_named(&principal, &request.name, arguments)
             .await
             .map(Into::into)
     }
@@ -253,26 +298,34 @@ impl ServerHandler for TrovatoMcpServer {
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<RoleServer>,
+        context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        self.list_resource_models().await
+        let principal = self.principal(&context.extensions).await?;
+        if !self.may_read_resources(&principal).await? {
+            return Ok(ListResourcesResult::with_all_items(Vec::new()));
+        }
+        resources::list_resources()
     }
 
     async fn list_resource_templates(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<RoleServer>,
+        context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        self.list_resource_template_models().await
+        let principal = self.principal(&context.extensions).await?;
+        if !self.may_read_resources(&principal).await? {
+            return Ok(ListResourceTemplatesResult::with_all_items(Vec::new()));
+        }
+        resources::list_resource_templates()
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: rmcp::service::RequestContext<RoleServer>,
+        context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let principal = self.principal().await?;
-        let user_ctx = trovato_kernel::tools::user_context(&self.state, &principal)
+        let principal = self.principal(&context.extensions).await?;
+        let user_ctx = crate::tools::user_context(&self.state, &principal)
             .await
             .map_err(|e| to_mcp_error(&e))?;
         resources::read_resource(&self.state, &user_ctx, request)

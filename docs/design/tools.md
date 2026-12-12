@@ -77,7 +77,7 @@ Errors are one typed enum: `NotFound`, `InvalidInput { pointer, message }`,
 `Unauthenticated`, `Forbidden { permission }`, `OutOfScope`, `Conflict`,
 `RateLimited`, `ProposalRequired`, `Internal`. Each is mapped once per surface
 (`ToolError::status`, `ToolError::to_app_error`, and the MCP mapping in
-`trovato-mcp`). `Internal` never carries detail to the caller; the detail goes
+`crates/kernel/src/mcp`). `Internal` never carries detail to the caller; the detail goes
 to the log.
 
 ## 3. Write policy and proposals (built, B419b)
