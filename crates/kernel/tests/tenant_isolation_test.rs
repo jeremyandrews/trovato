@@ -11196,7 +11196,66 @@ async fn mixed_load(
 #[test]
 fn a_thousand_blogs_cost_no_statement_per_request() {
     count_statements();
-    run_test(scale_run(false));
+    run_test(scale_measurement(
+        "a_thousand_blogs_cost_no_statement_per_request",
+        false,
+        |_| {},
+    ));
+}
+
+/// The thousand blogs measurement counts its own requests' statements and
+/// nobody else's cache clears. Here a neighbour does what every item update,
+/// URL alias and menu write in the other tests of this binary does (empty the
+/// process's config menu cache and bump the `Menus` generation for every
+/// server), without pause, for as long as the measurement runs. Every warm
+/// page the measurement keeps must still have read its menus from the cache.
+/// It failed with every warm page reading `menu_link` while the measurement
+/// shared the process and the Redis of the tests beside it (B575j).
+#[test]
+fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
+    const NAME: &str = "a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement";
+    count_statements();
+    run_test(async {
+        /// Stops the neighbour however the measurement ends, a panic included.
+        struct Stop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let stop = Stop(std::sync::Arc::default());
+        // The neighbour runs where the tests beside the measurement run, never
+        // in a process measuring alone.
+        let neighbour = (!measuring_alone(NAME)).then(|| {
+            let stop = stop.0.clone();
+            tokio::spawn(async move {
+                let mut clears = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    trovato_kernel::menu::invalidate_config_menus();
+                    clears += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                clears
+            })
+        });
+        scale_measurement(NAME, false, |pages| {
+            for (page, statements) in pages.warm_pages() {
+                assert!(
+                    !statements
+                        .iter()
+                        .any(|statement| statement.contains(" from menu_link ")),
+                    "the warm {page} read its menus again, so a neighbour's cache \
+                     clear reached the measurement: {statements:#?}"
+                );
+            }
+        })
+        .await;
+        drop(stop);
+        if let Some(neighbour) = neighbour {
+            let clears = neighbour.await.expect("the neighbour ran");
+            assert!(clears > 0, "the neighbour cleared nothing");
+        }
+    });
 }
 
 /// The design doc's measured figures (hosted tenancy part 11): the item
@@ -11208,11 +11267,46 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
 #[ignore = "a benchmark: cargo test --test tenant_isolation_test -- --ignored --nocapture"]
 fn measure_a_thousand_blogs() {
     count_statements();
-    run_test(scale_run(true));
+    run_test(scale_measurement("measure_a_thousand_blogs", true, |_| {}));
+}
+
+/// The warm statements [`scale_run`] compared.
+struct ScaleStatements {
+    single_item_page: Vec<String>,
+    single_front: Vec<String>,
+    blog_item_page: Vec<String>,
+    blog_front: Vec<String>,
+    last_item_page: Vec<String>,
+}
+
+impl ScaleStatements {
+    /// Each warm page measured, named, with its statements.
+    fn warm_pages(&self) -> [(&'static str, &Vec<String>); 5] {
+        [
+            ("single site item page", &self.single_item_page),
+            ("single site front page", &self.single_front),
+            ("first blog's item page", &self.blog_item_page),
+            ("first blog's front page", &self.blog_front),
+            ("last blog's item page", &self.last_item_page),
+        ]
+    }
+}
+
+/// Whether this process is measuring the test `name` alone.
+fn measuring_alone(name: &str) -> bool {
+    let _ = name;
+    false
+}
+
+/// The thousand blogs measurement for the test `name`: [`scale_run`], then
+/// `check` on the statements it compared.
+async fn scale_measurement(name: &str, full: bool, check: fn(&ScaleStatements)) {
+    let _ = name;
+    check(&scale_run(full).await);
 }
 
 /// The statement comparison, and with `full` the measurements.
-async fn scale_run(full: bool) {
+async fn scale_run(full: bool) -> ScaleStatements {
     {
         let host = scale_app(true);
         let single = scale_app(false);
@@ -11373,8 +11467,15 @@ async fn scale_run(full: bool) {
             "a blog's front page runs no more statements than a single site's: \
              {blog_front:#?} against {single_front:#?}"
         );
+        let measured = ScaleStatements {
+            single_item_page,
+            single_front,
+            blog_item_page,
+            blog_front,
+            last_item_page,
+        };
         if !full {
-            return;
+            return measured;
         }
 
         // Every blog read once (its working set warmed), then a mixed load:
@@ -11468,6 +11569,7 @@ async fn scale_run(full: bool) {
             memory_routed.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
             memory_warm.saturating_sub(memory_before) as f64 / SCALE_BLOGS as f64,
         );
+        measured
     }
 }
 
