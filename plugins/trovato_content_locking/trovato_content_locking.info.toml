@@ -24,3 +24,9 @@ files = [
 # compiled .wasm import section.
 [capabilities]
 host_interfaces = ["logging"]
+# `editing_lock` holds one blog's locks (BG54a). The kernel reads and writes
+# it; declaring it per blog makes any plugin's structured call over it read
+# and write the request's blog only on a blog's host. Its trigger still stores
+# each row's item's blog.
+db_tables = ["editing_lock"]
+blog_tables = ["editing_lock"]

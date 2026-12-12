@@ -637,7 +637,7 @@ fn on_a_blog_host_a_declared_table_is_filtered_and_stamped() {
             .insert_many(
                 "bg54_note",
                 json!([
-                    {"slug": "four", "run": run},
+                    {"slug": "four", "run": run, "tenant_id": b.id.to_string()},
                     {"slug": "five", "run": run, "tenant_id": b.id.to_string()},
                 ]),
             )

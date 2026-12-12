@@ -35,6 +35,12 @@ files = [
 # own two tables or through `item-api`.
 [capabilities]
 host_interfaces = ["db", "doc-convert", "item-api", "logging", "queue"]
-db_tables = ["item_type", "item"]
+db_tables = ["item_type", "item", "doc_ingest_status"]
+# `doc_ingest_status` holds one blog's conversion status (BG54a): structured
+# calls over it read and write the request's blog only on a blog's host. Its
+# trigger still stores each row's item's blog, so this plugin's raw writes to
+# it keep working there. `doc_ingest_mapping` is per item type, which the
+# network defines, and stays network wide.
+blog_tables = ["doc_ingest_status"]
 raw_sql = true
 item_background = true
