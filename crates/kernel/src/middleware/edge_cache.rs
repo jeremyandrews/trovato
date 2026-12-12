@@ -220,10 +220,16 @@ pub(crate) fn request_may_be_shared(
 
 /// Read the request half of the rule's inputs from a request.
 pub(crate) fn request_facts(request: &Request<Body>) -> (bool, bool, bool) {
+    request_facts_of(request.method(), request.headers())
+}
+
+/// [`request_facts`] from a request's method and headers: whether it is a
+/// `GET` or `HEAD`, carries the session cookie, and carries `Authorization`.
+fn request_facts_of(method: &Method, headers: &HeaderMap) -> (bool, bool, bool) {
     (
-        matches!(*request.method(), Method::GET | Method::HEAD),
-        request_has_cookie(request.headers(), SESSION_COOKIE_NAME),
-        request.headers().contains_key(header::AUTHORIZATION),
+        matches!(*method, Method::GET | Method::HEAD),
+        request_has_cookie(headers, SESSION_COOKIE_NAME),
+        headers.contains_key(header::AUTHORIZATION),
     )
 }
 
@@ -281,28 +287,472 @@ fn request_has_cookie(headers: &HeaderMap, name: &str) -> bool {
 /// [`HeaderMap::get_all`] and re-joins them into the single merged header
 /// this function leaves behind.
 fn merge_vary_cookie(headers: &mut HeaderMap) {
-    const COOKIE: &str = "Cookie";
-    let mut values: Vec<String> = Vec::new();
-    for existing in headers
-        .get_all(header::VARY)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-    {
-        for part in existing.split(',') {
-            let part = part.trim();
+    const COOKIE: &[u8] = b"Cookie";
+    // Read as bytes, not `to_str`: a value holding a byte outside visible
+    // ASCII is still a list of dimensions, and skipping the whole value would
+    // drop every one of them. Members are trimmed of space and tab (RFC 9110
+    // `OWS`) only.
+    let mut values: Vec<Vec<u8>> = Vec::new();
+    for existing in headers.get_all(header::VARY).iter() {
+        for part in existing.as_bytes().split(|b| *b == b',') {
+            let part = trim_ows_bytes(part);
             if !part.is_empty() && !values.iter().any(|v| v.eq_ignore_ascii_case(part)) {
-                values.push(part.to_string());
+                values.push(part.to_vec());
             }
         }
     }
     if !values.iter().any(|v| v.eq_ignore_ascii_case(COOKIE)) {
-        values.push(COOKIE.to_string());
+        values.push(COOKIE.to_vec());
     }
-    if let Ok(value) = HeaderValue::from_str(&values.join(", ")) {
+    if let Ok(value) = HeaderValue::from_bytes(&values.join(&b", "[..])) {
         // `insert` (unlike `append`) replaces every existing value for this
         // header with the one merged value built above.
         headers.insert(header::VARY, value);
     }
+}
+
+/// `bytes` without the space and tab at either end.
+fn trim_ows_bytes(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| *b != b' ' && *b != b'\t')
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| *b != b' ' && *b != b'\t')
+        .map_or(start, |i| i + 1);
+    &bytes[start..end.max(start)]
+}
+
+/// One `Cache-Control` directive a plugin may send (B400h). Anything else a
+/// plugin writes is dropped, never passed through.
+///
+/// Mirrored by `Directive` in `verification/Trovato/EdgeCache.lean`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Directive {
+    /// `public`.
+    Public,
+    /// `private`.
+    Private,
+    /// `no-store`.
+    NoStore,
+    /// `no-cache`.
+    NoCache,
+    /// `max-age=<seconds>`.
+    MaxAge(u64),
+    /// `s-maxage=<seconds>`.
+    SMaxAge(u64),
+    /// `must-revalidate`.
+    MustRevalidate,
+    /// `proxy-revalidate`.
+    ProxyRevalidate,
+    /// `no-transform`.
+    NoTransform,
+    /// `immutable`.
+    Immutable,
+    /// `stale-while-revalidate=<seconds>`.
+    StaleWhileRevalidate(u64),
+    /// `stale-if-error=<seconds>`.
+    StaleIfError(u64),
+}
+
+/// The space and tab a `Cache-Control` list may hold around each member
+/// (RFC 9110 `OWS`).
+fn is_ows(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// A run of ASCII digits as seconds, or `None` when it is empty, holds
+/// anything else, or does not fit a `u64`.
+fn parse_seconds(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+/// One comma separated member of a `Cache-Control` value, or `None` when it is
+/// not on the allowlist or does not parse. Names are ASCII case insensitive;
+/// a duration is bare digits (no quotes, no spaces around `=`). `private` and
+/// `no-cache` with any value (`private="Set-Cookie"`) read as the
+/// unqualified directive.
+pub fn parse_directive(member: &str) -> Option<Directive> {
+    let (name, value) = match member.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (member, None),
+    };
+    let name = name.to_ascii_lowercase();
+    match (name.as_str(), value) {
+        ("public", None) => Some(Directive::Public),
+        ("private", None) => Some(Directive::Private),
+        ("no-store", None) => Some(Directive::NoStore),
+        ("no-cache", None) => Some(Directive::NoCache),
+        ("must-revalidate", None) => Some(Directive::MustRevalidate),
+        ("proxy-revalidate", None) => Some(Directive::ProxyRevalidate),
+        ("no-transform", None) => Some(Directive::NoTransform),
+        ("immutable", None) => Some(Directive::Immutable),
+        // `private="field"` and `no-cache="field"` restrict only the named
+        // fields; the unqualified directive restricts the whole response, so
+        // reading the qualified one as unqualified only ever tightens.
+        ("private", Some(_)) => Some(Directive::Private),
+        ("no-cache", Some(_)) => Some(Directive::NoCache),
+        ("max-age", Some(v)) => parse_seconds(v).map(Directive::MaxAge),
+        ("s-maxage", Some(v)) => parse_seconds(v).map(Directive::SMaxAge),
+        ("stale-while-revalidate", Some(v)) => {
+            parse_seconds(v).map(Directive::StaleWhileRevalidate)
+        }
+        ("stale-if-error", Some(v)) => parse_seconds(v).map(Directive::StaleIfError),
+        _ => None,
+    }
+}
+
+/// A `Cache-Control` line split on the commas outside quoted strings: a
+/// comma inside `"..."` (where `\\` escapes the next character) belongs to
+/// its member, so `x="a, public"` is one member, not two.
+fn split_members(line: &str) -> Vec<&str> {
+    let mut members = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, b) in line.bytes().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                quoted = false;
+            }
+        } else if b == b'"' {
+            quoted = true;
+        } else if b == b',' {
+            members.push(&line[start..i]);
+            start = i + 1;
+        }
+    }
+    members.push(&line[start..]);
+    members
+}
+
+/// Every directive that parses in every `Cache-Control` line, in order:
+/// each line is split on the commas outside quoted strings
+/// (`split_members`), each member trimmed of space and tab, empty members
+/// skipped and the rest kept only when [`parse_directive`] accepts them.
+pub fn parse_directives<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Directive> {
+    lines
+        .into_iter()
+        .flat_map(split_members)
+        .map(|member| member.trim_matches(is_ows))
+        .filter(|member| !member.is_empty())
+        .filter_map(parse_directive)
+        .collect()
+}
+
+/// A set of `Cache-Control` directives, each at most once (B400h): what a
+/// plugin's lines merge into, and what [`render_cache_control`] writes.
+///
+/// Mirrored by `CacheControl` in `verification/Trovato/EdgeCache.lean`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheControl {
+    /// `public`.
+    pub public: bool,
+    /// `private`.
+    pub private: bool,
+    /// `no-store`.
+    pub no_store: bool,
+    /// `no-cache`.
+    pub no_cache: bool,
+    /// `max-age`, the smallest given.
+    pub max_age: Option<u64>,
+    /// `s-maxage`, the smallest given.
+    pub s_maxage: Option<u64>,
+    /// `must-revalidate`.
+    pub must_revalidate: bool,
+    /// `proxy-revalidate`.
+    pub proxy_revalidate: bool,
+    /// `no-transform`.
+    pub no_transform: bool,
+    /// `immutable`.
+    pub immutable: bool,
+    /// `stale-while-revalidate`, the smallest given.
+    pub stale_while_revalidate: Option<u64>,
+    /// `stale-if-error`, the smallest given.
+    pub stale_if_error: Option<u64>,
+}
+
+/// The smaller of two optional durations, where `None` is no bound.
+fn min_seconds(a: Option<u64>, b: u64) -> Option<u64> {
+    Some(a.map_or(b, |a| a.min(b)))
+}
+
+impl CacheControl {
+    /// Add one directive: a flag is set, a duration keeps the smallest value.
+    #[must_use]
+    pub fn with(self, directive: Directive) -> Self {
+        let mut c = self;
+        match directive {
+            Directive::Public => c.public = true,
+            Directive::Private => c.private = true,
+            Directive::NoStore => c.no_store = true,
+            Directive::NoCache => c.no_cache = true,
+            Directive::MaxAge(v) => c.max_age = min_seconds(c.max_age, v),
+            Directive::SMaxAge(v) => c.s_maxage = min_seconds(c.s_maxage, v),
+            Directive::MustRevalidate => c.must_revalidate = true,
+            Directive::ProxyRevalidate => c.proxy_revalidate = true,
+            Directive::NoTransform => c.no_transform = true,
+            Directive::Immutable => c.immutable = true,
+            Directive::StaleWhileRevalidate(v) => {
+                c.stale_while_revalidate = min_seconds(c.stale_while_revalidate, v);
+            }
+            Directive::StaleIfError(v) => c.stale_if_error = min_seconds(c.stale_if_error, v),
+        }
+        c
+    }
+
+    /// Only tighten: `no-store` beats `private`, which beats `public`, so
+    /// `public` goes beside either, and `s-maxage` beside `no-store`.
+    #[must_use]
+    pub fn tightened(self) -> Self {
+        let mut c = self;
+        if c.no_store {
+            c.public = false;
+            c.s_maxage = None;
+        }
+        if c.private {
+            c.public = false;
+        }
+        c
+    }
+
+    /// Whether this holds no directive at all.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether a shared cache may store a response carrying this: neither
+    /// `private` nor `no-store`.
+    pub fn shared_cacheable(&self) -> bool {
+        !self.private && !self.no_store
+    }
+}
+
+/// The merged, tightened directives of a plugin's `Cache-Control` lines.
+pub fn merge_plugin_cache_control<'a>(lines: impl IntoIterator<Item = &'a str>) -> CacheControl {
+    parse_directives(lines)
+        .into_iter()
+        .fold(CacheControl::default(), CacheControl::with)
+        .tightened()
+}
+
+/// The one `Cache-Control` value for `c`, its directives in a fixed order.
+pub fn render_cache_control(c: &CacheControl) -> String {
+    let flag = |on: bool, name: &str| on.then(|| name.to_string());
+    let secs = |v: Option<u64>, name: &str| v.map(|v| format!("{name}={v}"));
+    [
+        flag(c.public, "public"),
+        flag(c.private, "private"),
+        flag(c.no_store, "no-store"),
+        flag(c.no_cache, "no-cache"),
+        secs(c.max_age, "max-age"),
+        secs(c.s_maxage, "s-maxage"),
+        flag(c.must_revalidate, "must-revalidate"),
+        flag(c.proxy_revalidate, "proxy-revalidate"),
+        flag(c.no_transform, "no-transform"),
+        flag(c.immutable, "immutable"),
+        secs(c.stale_while_revalidate, "stale-while-revalidate"),
+        secs(c.stale_if_error, "stale-if-error"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// The facts the cache layer reads beside the response's own headers (B400h):
+/// the request's, the response's that are not headers, and the settings.
+/// Built by [`layer_facts`], for the middleware and the differential test
+/// alike.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LayerFacts {
+    /// `EDGE_CACHE_MAX_AGE`.
+    pub max_age: u64,
+    /// `EDGE_CACHE_S_MAXAGE`.
+    pub s_maxage: u64,
+    /// The request is a `GET` or `HEAD`.
+    pub method_is_get_or_head: bool,
+    /// The request carries the session cookie, in any `Cookie` line.
+    pub has_session_cookie: bool,
+    /// The request carries `Authorization`.
+    pub has_authorization: bool,
+    /// The response's status is 200.
+    pub status_is_200: bool,
+    /// The response's language is fixed by its URL.
+    pub language_publicly_cacheable: bool,
+    /// The response is a plugin's ([`PluginBody`]).
+    pub plugin_body: bool,
+    /// The handler's [`CacheControlIfSetsCookie`], if it set one.
+    pub cache_control_if_sets_cookie: Option<&'static str>,
+}
+
+/// The first half of the layer, before the page cache stores anything:
+/// substitute a handler's [`CacheControlIfSetsCookie`], merge a plugin's
+/// `Cache-Control` (B400h), and gather what [`decide`] reads.
+///
+/// A plugin's lines become one tightened header, or none when nothing on the
+/// allowlist parses or when the request or response is private (a session
+/// cookie, `Authorization`, a method other than `GET` or `HEAD`, a response
+/// that sets a cookie), which leaves `private, no-store` to [`decide`]. A
+/// plugin header a shared cache may store gains `Vary: Cookie`.
+pub(crate) fn prepare_headers(facts: &LayerFacts, headers: &mut HeaderMap) -> DecisionInput {
+    if headers.contains_key(header::SET_COOKIE)
+        && let Some(value) = facts.cache_control_if_sets_cookie
+    {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+    }
+
+    let sets_cookie = headers.contains_key(header::SET_COOKIE);
+    if facts.plugin_body && headers.contains_key(header::CACHE_CONTROL) {
+        let private = facts.has_session_cookie
+            || facts.has_authorization
+            || !facts.method_is_get_or_head
+            || sets_cookie;
+        // Private: nothing of the plugin's is kept, so nothing is parsed.
+        let merged = if private {
+            CacheControl::default()
+        } else {
+            let lines: Vec<String> = headers
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                .collect();
+            merge_plugin_cache_control(lines.iter().map(String::as_str))
+        };
+        headers.remove(header::CACHE_CONTROL);
+        if !merged.is_empty()
+            && let Ok(value) = HeaderValue::from_str(&render_cache_control(&merged))
+        {
+            headers.insert(header::CACHE_CONTROL, value);
+            if merged.shared_cacheable() {
+                merge_vary_cookie(headers);
+            }
+        }
+    }
+
+    DecisionInput {
+        s_maxage: facts.s_maxage,
+        method_is_get_or_head: facts.method_is_get_or_head,
+        status_is_200: facts.status_is_200,
+        is_html: headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_html_content_type),
+        has_session_cookie: facts.has_session_cookie,
+        has_authorization: facts.has_authorization,
+        sets_cookie,
+        language_publicly_cacheable: facts.language_publicly_cacheable,
+        handler_set_cache_control: headers.contains_key(header::CACHE_CONTROL),
+    }
+}
+
+/// The second half of the layer: write what [`decide`] decided. Returns
+/// whether the decision was [`Decision::Public`], when the caller adds the tag
+/// header.
+pub(crate) fn write_decision(
+    decision: Decision,
+    facts: &LayerFacts,
+    headers: &mut HeaderMap,
+) -> bool {
+    match decision {
+        Decision::LeaveAlone | Decision::Nothing => false,
+        Decision::PrivateNoStore => {
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            false
+        }
+        Decision::Public => {
+            let cache_control = format!(
+                "public, max-age={}, s-maxage={}",
+                facts.max_age, facts.s_maxage
+            );
+            if let Ok(value) = HeaderValue::from_str(&cache_control) {
+                headers.insert(header::CACHE_CONTROL, value);
+            }
+            merge_vary_cookie(headers);
+            true
+        }
+    }
+}
+
+/// What `layer_facts` reads from the settings and the site.
+#[derive(Debug, Clone, Copy)]
+pub struct LayerSettings {
+    /// `EDGE_CACHE_MAX_AGE`.
+    pub max_age: u64,
+    /// `EDGE_CACHE_S_MAXAGE`.
+    pub s_maxage: u64,
+    /// The site has at most one language.
+    pub single_language_site: bool,
+}
+
+/// The [`LayerFacts`] for a finished response: the request facts
+/// ([`request_facts`]), the response's status and extensions ([`PluginBody`],
+/// [`CacheControlIfSetsCookie`], [`ResolvedLanguageSource`], the page cache's
+/// hit marker) and the settings. The middleware and the differential test
+/// both build their facts here.
+pub(crate) fn layer_facts(
+    (method_is_get_or_head, has_session_cookie, has_authorization): (bool, bool, bool),
+    response: &Response,
+    settings: &LayerSettings,
+) -> LayerFacts {
+    let language_source = response
+        .extensions()
+        .get::<ResolvedLanguageSource>()
+        .map(|s| s.0);
+    // A page cache hit skipped language negotiation, but it was stored only
+    // after passing this same test.
+    let page_cache_hit = response
+        .extensions()
+        .get::<crate::middleware::page_cache::PageCacheHit>()
+        .is_some();
+    let language_publicly_cacheable = page_cache_hit
+        || matches!(language_source, Some(LanguageSource::UrlPrefix))
+        || (matches!(language_source, Some(LanguageSource::Default))
+            && settings.single_language_site);
+    LayerFacts {
+        max_age: settings.max_age,
+        s_maxage: settings.s_maxage,
+        method_is_get_or_head,
+        has_session_cookie,
+        has_authorization,
+        status_is_200: response.status() == StatusCode::OK,
+        language_publicly_cacheable,
+        plugin_body: response.extensions().get::<PluginBody>().is_some(),
+        cache_control_if_sets_cookie: response
+            .extensions()
+            .get::<CacheControlIfSetsCookie>()
+            .map(|c| c.0),
+    }
+}
+
+/// The whole header decision of [`set_cache_headers`] but the page cache and
+/// the tag header, on a finished response, from the request's method and
+/// headers: what the differential test against the Lean model (B400h) runs.
+/// It builds its facts with the middleware's own `layer_facts`.
+pub fn cache_layer_headers(
+    method: &Method,
+    request_headers: &HeaderMap,
+    settings: &LayerSettings,
+    response: &mut Response,
+) {
+    let facts = layer_facts(
+        request_facts_of(method, request_headers),
+        response,
+        settings,
+    );
+    let input = prepare_headers(&facts, response.headers_mut());
+    write_decision(decide(&input), &facts, response.headers_mut());
 }
 
 /// Fastly and Varnish's `Surrogate-Key` convention separates keys with
@@ -364,60 +814,17 @@ pub async fn set_cache_headers(
     let collected: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let mut response = crate::edge_cache::tags::scope(collected.clone(), next.run(request)).await;
 
-    if response.headers().contains_key(header::SET_COOKIE)
-        && let Some(CacheControlIfSetsCookie(value)) = response.extensions().get().copied()
-    {
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
-    }
-
-    // A plugin's own `Cache-Control` stands only on a response no visitor's
-    // session or credentials went into; otherwise the rules below decide.
-    if response.extensions().get::<PluginBody>().is_some()
-        && (has_session_cookie
-            || has_authorization
-            || response.headers().contains_key(header::SET_COOKIE))
-    {
-        response.headers_mut().remove(header::CACHE_CONTROL);
-    }
-
     let settings = &state.runtime().edge_cache;
-    let handler_set_cache_control = response.headers().contains_key(header::CACHE_CONTROL);
-    let status_is_200 = response.status() == StatusCode::OK;
-    let is_html = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(is_html_content_type);
-    let sets_cookie = response.headers().contains_key(header::SET_COOKIE);
-
-    let single_language_site = state.languages().known().len() <= 1;
-    let language_source = response
-        .extensions()
-        .get::<ResolvedLanguageSource>()
-        .map(|s| s.0);
-    // A page cache hit skipped language negotiation, but it was stored only
-    // after passing this same test.
-    let page_cache_hit = response
-        .extensions()
-        .get::<crate::middleware::page_cache::PageCacheHit>()
-        .is_some();
-    let language_publicly_cacheable = page_cache_hit
-        || matches!(language_source, Some(LanguageSource::UrlPrefix))
-        || (matches!(language_source, Some(LanguageSource::Default)) && single_language_site);
-
-    let input = DecisionInput {
-        s_maxage: settings.s_maxage,
-        method_is_get_or_head,
-        status_is_200,
-        is_html,
-        has_session_cookie,
-        has_authorization,
-        sets_cookie,
-        language_publicly_cacheable,
-        handler_set_cache_control,
-    };
+    let facts = layer_facts(
+        (method_is_get_or_head, has_session_cookie, has_authorization),
+        &response,
+        &LayerSettings {
+            max_age: settings.max_age,
+            s_maxage: settings.s_maxage,
+            single_language_site: state.languages().known().len() <= 1,
+        },
+    );
+    let input = prepare_headers(&facts, response.headers_mut());
     let decision = decide(&input);
 
     Box::pin(crate::middleware::page_cache::store_after_render(
@@ -428,32 +835,14 @@ pub async fn set_cache_headers(
     ))
     .await;
 
-    match decision {
-        Decision::LeaveAlone | Decision::Nothing => {}
-        Decision::PrivateNoStore => {
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
-            );
-        }
-        Decision::Public => {
-            let cache_control = format!(
-                "public, max-age={}, s-maxage={}",
-                settings.max_age, settings.s_maxage
-            );
-            if let Ok(value) = HeaderValue::from_str(&cache_control) {
-                response.headers_mut().insert(header::CACHE_CONTROL, value);
-            }
-            merge_vary_cookie(response.headers_mut());
-
-            let collected = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let header_value = tags_header_value(&collected, &settings.tag_header);
-            if let (Ok(name), Ok(value)) = (
-                HeaderName::from_bytes(settings.tag_header.as_bytes()),
-                HeaderValue::from_str(&header_value),
-            ) {
-                response.headers_mut().insert(name, value);
-            }
+    if write_decision(decision, &facts, response.headers_mut()) {
+        let collected = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let header_value = tags_header_value(&collected, &settings.tag_header);
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(settings.tag_header.as_bytes()),
+            HeaderValue::from_str(&header_value),
+        ) {
+            response.headers_mut().insert(name, value);
         }
     }
 

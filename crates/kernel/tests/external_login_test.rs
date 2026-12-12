@@ -167,6 +167,10 @@ struct MockProvider {
 #[test]
 fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
     run_test(async {
+        use aws_lc_rs::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
         use axum::{
             Form, Json, Router,
             extract::State,
@@ -174,10 +178,6 @@ fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
         };
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-        use ring::{
-            rand::SystemRandom,
-            signature::{Ed25519KeyPair, KeyPair},
-        };
         use sha2::{Digest, Sha256};
         use std::{
             collections::HashMap,

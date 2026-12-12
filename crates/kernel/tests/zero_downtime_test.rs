@@ -234,6 +234,7 @@ impl Server {
 }
 
 fn http() -> reqwest::Client {
+    trovato_kernel::tls::install_crypto_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))

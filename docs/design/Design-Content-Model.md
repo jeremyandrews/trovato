@@ -270,8 +270,9 @@ and reads the type's definitions (two statements), so it judges against the
 definitions as they are, not as the writer read them before its transaction.
 The caller holds the item's row lock, so two writes of one item's claims never
 interleave. A type change claims, in the new type, what the row and each open
-stage revision of the item hold. Later parts add their effects
-(aggregate deltas, tag parent edges, item references) to the same function.
+stage revision of the item hold. The item reference index
+([below](#item-references)) is written by the same function; later parts add
+their effects (aggregate deltas, tag parent edges) to it too.
 
 **Stages.** An item holds the keys of its row's values and of each open stage
 revision of it. A write releases a key only when none of those still holds
@@ -290,6 +291,64 @@ definition (the admin, a plugin's declaration, a config import). It takes the
 type's unique lock exclusively first, so an item write that read the
 definitions before the change waits or is waited for. Turning it off, or
 removing the field, deletes the field's claims in the same statement.
+
+### Item references
+
+`item_reference` records which items reference which: one row per
+`(target_id, source_id, field, stage_id)`, the primary key, with
+`source_live_published` and the source's blog in `tenant_id`. Both item
+columns reference `item(id)` `ON DELETE CASCADE`, so deleting either side
+deletes its rows. It is a lookup index, rebuildable from the fields, never a
+second source of truth (`content::references`). In this release its rows come
+from `RecordReference` fields; `Media`, `File` and embedded `/files/` paths
+(through the media item that owns the file) and `Link` values that name an
+item join later ([media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#the-item-reference-index)).
+
+**What a row means.** A reference value is a uuid string, `{"target_id": …}`
+or `{"value": …}`, or a list of those; each names one target. A row is
+written only for a target that is an item of the source's blog and is not
+the source itself. `stage_id` is the stage whose values hold the reference:
+the item row's own (`LIVE_STAGE_ID` for a Live item, the stage of an item
+made in one), or the stage of an open stage revision. `source_live_published`
+is true on a Live row of a source that is Live and has status 1.
+
+**Writing.** `apply_row_effects` writes them with the unique claims, in the
+write's transaction, so every writer named above keeps them: once it has
+read the type's definitions, a type with a field that names items rewrites
+the holder's rows for its stage in one statement (insert the new, delete the
+gone, set `source_live_published` on the rest) when its references change.
+The definitions are those of the item's own blog, so a blog's override of a
+type counts. A status change sets `source_live_published` on the item's Live
+rows through the `item_reference_published` trigger on `item`, whatever
+statement changes it; a write that changes no status runs nothing for it. An
+import (`trovato import`, `trovato config import`) writes its items'
+references again once all of its items are stored, so a reference to an item
+a later record creates gets its row (`references::refresh`). A stage save
+writes the revision's whole set for its stage, even when it is Live's, so a
+Live edit never drops a reference a stage still holds. A type with no field
+that names items runs nothing for them.
+
+**Stages.** A publish of a stage revision deletes the stage's rows of the
+item and rewrites the Live rows from the published values; a publish of an
+item made in a stage, and a workflow move of an item, move its rows to the
+new stage with `source_live_published` from the item as it is then
+(`references::move_rows`, beside `move_claims`). A discard deletes the
+stage's rows of the item.
+
+**Reads.** `item_reference_source (source_id)` serves a source's rows (what a
+write rewrites, and the cascade of a source's delete); the primary key serves
+a target's (the cascade of a target's delete, and "what links here");
+`item_reference_published (target_id) WHERE source_live_published` answers
+"does a published Live item use this target" with one probe. No read uses
+`OFFSET`.
+
+**Rebuild.** `trovato references rebuild [--blog <name>]` rewrites every
+item's rows, and its open stage revisions', 1,000 items per transaction with
+their rows locked, in each blog's own scope so its types' definitions apply.
+It runs online and is idempotent; it fills the table after the upgrade that
+adds it (the migration creates it empty) and repairs what nothing else
+rewrites: a change of a type's field definitions that turns a field into, or
+out of, one that names items leaves the rows of stored values until it runs.
 
 ### Saving an item
 

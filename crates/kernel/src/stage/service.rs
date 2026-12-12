@@ -443,6 +443,8 @@ impl StageService {
             .fetch_all(&mut *tx)
             .await
             .context("failed to discard pending revisions")?;
+            // The stage's references of these items go with their revisions.
+            crate::content::references::drop_stage(&mut tx, &removed.revisions, stage_id).await?;
             // What each discarded revision held, read before it goes, for the
             // release below; only of an item that has unique claims at all.
             let discarded: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(

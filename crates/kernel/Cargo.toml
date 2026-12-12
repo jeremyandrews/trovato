@@ -68,10 +68,9 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 # opentelemetry-http's reqwest 0.13 comes with no TLS of its own: this gives it
-# the native-tls the kernel's reqwest 0.12 already uses (no crate the lock file
-# did not already hold), so an https:// OTLP endpoint works. Only the feature is
-# used, never the crate by name.
-reqwest-otlp-tls = { package = "reqwest", version = "0.13", default-features = false, features = ["native-tls"] }
+# rustls on aws-lc-rs (the provider the kernel `tls` module installs), so an
+# https:// OTLP endpoint works. Only the feature is used, never the crate by name.
+reqwest-otlp-tls = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls"] }
 clap = { workspace = true }
 trovato-sdk = { path = "../plugin-sdk" }
 # The native Pagefind 1.3.0 index codec (B217): tokenizer, encoder, browser
@@ -79,8 +78,9 @@ trovato-sdk = { path = "../plugin-sdk" }
 trovato-search-index = { path = "../search-index" }
 image = { workspace = true }
 jsonwebtoken = { workspace = true }
-ring = "0.17"
-reqwest = { workspace = true, features = ["rustls-tls"] }
+aws-lc-rs = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+reqwest = { workspace = true }
 object_store = { workspace = true }
 subtle = { workspace = true }
 base64 = { workspace = true }
@@ -133,7 +133,7 @@ trovato-kernel-test-common = { path = "../kernel-test-common" }
 webauthn-authenticator-rs = { version = "0.5.5", default-features = false, features = ["softpasskey"] }
 # The TLS server side of the stand-ins in tls_connections_test.rs (already in
 # the tree through lettre and the TLS features of sqlx, redis and fred).
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 # The property tests over the pure item access rule (B401,
 # tests/access_properties_test.rs) and over the stage publish plan (B400e,
 # src/stage/plan_tests.rs).
@@ -142,6 +142,9 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 # `wuff` unpacks a WOFF2 into the OpenType font `ttf-parser` reads.
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
+# Installs the unit tests' log capture subscriber before `main`, so no test
+# thread reaches a callsite before it exists (src/test_log.rs, B575c).
+ctor = "1"
 
 # Turns terminal echo off while the command line reads a password
 # (`trovato user create`, `user reset-password`), and (`fs`) opens each

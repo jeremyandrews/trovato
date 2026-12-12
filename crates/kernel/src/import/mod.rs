@@ -313,6 +313,9 @@ pub(crate) async fn import_from<R: BufRead>(
         ..ImportReport::default()
     };
 
+    // Items created or changed: their references are written again at the
+    // end, once every item the import stores exists.
+    let mut written_items = Vec::new();
     let mut number = 0;
     while let Some(line) = input.next_line().await {
         number += 1;
@@ -370,6 +373,9 @@ pub(crate) async fn import_from<R: BufRead>(
         if let Some(job) = job {
             job.progress(number);
         }
+        if bucket == "item" && matches!(outcome, Outcome::Created | Outcome::Updated) {
+            written_items.push(key.1);
+        }
         let counts = report.counts.entry(bucket).or_default();
         match outcome {
             Outcome::Created => counts.created += 1,
@@ -379,6 +385,13 @@ pub(crate) async fn import_from<R: BufRead>(
         }
     }
 
+    // A record may name an item a later line creates: with all of them
+    // stored, the items' references are written again.
+    for chunk in written_items.chunks(crate::content::references::REBUILD_BATCH_SIZE) {
+        crate::content::references::rewrite(&mut run.tx, chunk, true)
+            .await
+            .context("failed to write the imported items' references")?;
+    }
     report.warnings = std::mem::take(&mut run.warnings);
     if dry_run || report.changes() == 0 {
         run.tx

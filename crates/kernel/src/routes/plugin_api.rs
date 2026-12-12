@@ -1613,10 +1613,15 @@ fn is_safe_location(location: &str, allow_http: bool) -> bool {
         && url::Url::parse(location).is_ok_and(|url| url.host_str().is_some_and(|h| !h.is_empty()))
 }
 
-/// Set the headers a plugin asked for that are on [`PLUGIN_RESPONSE_HEADERS`]
+/// Set the headers a plugin asked for that are on `PLUGIN_RESPONSE_HEADERS`
 /// and hold no control character. A themed page is not a download, so it
 /// takes no `content-disposition`.
-fn apply_plugin_headers(
+///
+/// Every `cache-control` the plugin named is appended as its own line,
+/// sorted by name then value, for the cache layer to merge
+/// (`crate::middleware::edge_cache::merge_plugin_cache_control`, B400h).
+/// Public for the edge cache differential test.
+pub fn apply_plugin_headers(
     plugin: &str,
     headers: &HashMap<String, String>,
     themed: bool,
@@ -1631,7 +1636,13 @@ fn apply_plugin_headers(
     static WARNED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+    // Every `cache-control` the plugin named, whatever the case of the name,
+    // reaches the cache layer as its own line, sorted by name then value so
+    // the order never depends on the map's: the cache layer merges them
+    // (`edge_cache::merge_plugin_cache_control`, B400h).
+    let mut cache_control: Vec<(&str, &str, HeaderValue)> = Vec::new();
     for (name, value) in headers {
+        let original = name.as_str();
         let name = name.to_ascii_lowercase();
         let Some(&allowed) = PLUGIN_RESPONSE_HEADERS.iter().find(|h| **h == name) else {
             let name: String = name.chars().take(MAX_NAME).collect();
@@ -1648,6 +1659,11 @@ fn apply_plugin_headers(
             continue;
         }
         match HeaderValue::from_str(value) {
+            Ok(header_value)
+                if allowed == "cache-control" && !value.chars().any(char::is_control) =>
+            {
+                cache_control.push((original, value, header_value));
+            }
             Ok(header_value) if !value.chars().any(char::is_control) => {
                 response
                     .headers_mut()
@@ -1659,6 +1675,12 @@ fn apply_plugin_headers(
                 "dropping a response header whose value holds a control character"
             ),
         }
+    }
+    cache_control.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, header_value) in cache_control {
+        response
+            .headers_mut()
+            .append(header::CACHE_CONTROL, header_value);
     }
 }
 
@@ -2010,6 +2032,27 @@ mod tests {
         apply_plugin_headers("p", &headers, true, &mut response);
         let served: Vec<&str> = response.headers().keys().map(|n| n.as_str()).collect();
         assert_eq!(served, ["cache-control"]);
+    }
+
+    #[test]
+    fn every_cache_control_a_plugin_names_reaches_the_cache_layer_in_a_fixed_order() {
+        let headers: HashMap<String, String> = [
+            ("cache-control", "max-age=60"),
+            ("Cache-Control", "public"),
+            ("CACHE-CONTROL", "s-maxage=30"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        let mut response = ().into_response();
+        apply_plugin_headers("p", &headers, false, &mut response);
+        let served: Vec<&str> = response
+            .headers()
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(served, ["s-maxage=30", "public", "max-age=60"]);
     }
 
     #[test]

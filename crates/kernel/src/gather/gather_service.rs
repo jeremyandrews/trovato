@@ -402,7 +402,7 @@ impl GatherService {
             max_page_size: config.max_page_size,
             reload_interval: config.ttl,
             access: config.access,
-            ranked_providers: ranked::RankedProviders::kernel(
+            ranked_providers: ranked::RankedProviders::new(
                 ai_providers,
                 vector_store,
                 config.access.semantic_search_max,
@@ -525,6 +525,17 @@ impl GatherService {
     /// no-op (the first binding wins), so wiring is idempotent.
     pub fn set_item_service(&self, items: Arc<ItemService>) {
         let _ = self.item_access.set(items);
+    }
+
+    /// Late-bind the tap dispatcher and request services the ranked candidate
+    /// provider plugins are called with. Called once by `AppState::new` after
+    /// the plugins are loaded. Idempotent (first wins).
+    pub fn set_ranked_plugins(
+        &self,
+        dispatcher: Arc<crate::tap::TapDispatcher>,
+        services: crate::tap::RequestServices,
+    ) {
+        self.ranked_providers.bind_plugins(dispatcher, services);
     }
 
     /// Late-bind the lightweight-record type registry (P11g / D-54). Called once
@@ -3226,7 +3237,11 @@ impl GatherService {
         }
 
         definition.filters.retain(|filter| {
-            let unanswered = Self::exposed_filter_is_unanswered(filter);
+            // A ranked filter whose plugin is disabled is kept, however unset:
+            // it must reach `resolve_ranked_filters` and fail there.
+            let provider_missing = ranked::provider_name(filter)
+                .is_some_and(|name| !self.ranked_providers.is_available(name));
+            let unanswered = !provider_missing && Self::exposed_filter_is_unanswered(filter);
             if unanswered {
                 tracing::debug!(
                     field = %filter.field,
@@ -3352,15 +3367,21 @@ impl GatherService {
                 resolved_filters.push(filter);
                 continue;
             };
-            let Some(provider) = self.ranked_providers.get(name) else {
-                if viewer.is_admin() || viewer.has_permission("administer site") {
-                    anyhow::bail!("{}", ranked::unregistered_message(&filter.field, name));
-                }
-                tracing::error!(provider = %name, "gather names an unregistered ranked provider");
-                resolved_filters.push(filter);
-                continue;
+            // A name no filter may use, or a provider whose plugin is not
+            // enabled: an administrator sees which plugin to enable and
+            // everyone else gets no rows, never the unfiltered list.
+            let candidates = match self.ranked_providers.get(name) {
+                Some(provider) => provider.candidates(&filter, definition_network_wide).await,
+                None => ranked::Candidates::Unregistered,
             };
-            match provider.candidates(&filter, definition_network_wide).await {
+            match candidates {
+                ranked::Candidates::Unregistered => {
+                    if viewer.is_admin() || viewer.has_permission("administer site") {
+                        anyhow::bail!("{}", ranked::unregistered_message(&filter.field, name));
+                    }
+                    tracing::error!(provider = %name, "gather names an unregistered ranked provider");
+                    resolved_filters.push(filter);
+                }
                 ranked::Candidates::Ranked(ids) if !ids.is_empty() => {
                     if relevance_order.is_none() {
                         relevance_order = Some(ids.clone());

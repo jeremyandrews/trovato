@@ -86,7 +86,7 @@ trovato-kernel::ai_assistant_test 13.1
 trovato-kernel::ai_background_principal_test 0.7
 trovato-kernel::ai_cost_pricing_test 4.3
 trovato-kernel::ai_provider_test_connection_test 3.9
-trovato-kernel::ai_send_path_test 4.7 0.4
+trovato-kernel::ai_send_path_test 14.8 0.4
 trovato-kernel::ai_usage_budget_test 6.6
 trovato-kernel::alias_resolution_test 4.2
 trovato-kernel::anonymous_release_test 4.8
@@ -102,6 +102,7 @@ trovato-kernel::background_item_api_test 26.5
 trovato-kernel::blog_listing_test 4.2
 trovato-kernel::book_tree_test 7.7
 trovato-kernel::breadcrumb_trail_test 5.2
+trovato-kernel::bulk_action_test 24.8
 trovato-kernel::cache_metrics_test 5.8 0.7
 trovato-kernel::cache_test 6.1 0.5
 trovato-kernel::category_reference_import_test 2.0
@@ -138,6 +139,7 @@ trovato-kernel::default_log_filter_test 13.8 0.3
 trovato-kernel::delegated_admin_access_test 5.1
 trovato-kernel::drupal_extract_test 3.6 0.7
 trovato-kernel::e2e_invocation_test 4.5
+trovato-kernel::edge_cache_lean_differential_test 0.0
 trovato-kernel::edge_cache_test 44.8
 trovato-kernel::edit_form_access_test 5.6
 trovato-kernel::embed_async_test 5.4

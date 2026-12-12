@@ -12,6 +12,17 @@
 {% endblock page_actions %}
 
 {% block content %}
+{#- A bulk action still running (routes::admin_content::show_batch): its
+    sentence and a bar that static/js/bulk-progress.js moves. One that has
+    ended is told as a flash message instead. -#}
+{% if batch %}
+<div class="admin-card batch-progress" id="batch-progress" data-batch-id="{{ batch.id }}" data-running="{{ t(s="Working: {processed} of {total} items ({percent}%).") }}" role="status" aria-live="polite">
+    <p class="batch-progress__text" data-batch-text>{{ t(s="Working: {processed} of {total} items ({percent}%).", processed=batch.processed, total=batch.total, percent=batch.percentage) }}</p>
+    <progress class="batch-progress__bar" max="100" value="{{ batch.percentage }}" aria-label="{{ t(s="Bulk action progress") }}"></progress>
+    <button type="button" class="button button--secondary batch-progress__cancel" data-batch-cancel>{{ t(s="Cancel") }}</button>
+    <script src="/static/js/bulk-progress.js?v={{ asset_version() }}" defer></script>
+</div>
+{% endif %}
 <div class="admin-card">
     {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
 </div>

@@ -591,6 +591,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_comment_access",
     // Gather extensions
     "tap_gather_extend",
+    "tap_ranked_candidates",
     // Owned vocabularies (added by B108 in 0.105.0): resolve an owner
     // route's `{owner}` and decide who administers its terms.
     "tap_vocabulary_owner_access",

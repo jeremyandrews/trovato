@@ -708,6 +708,8 @@ impl Item {
             crate::stage::move_dependents(&mut tx, current.stage_id, stage_id, Some(id)).await?;
             crate::content::item_write::move_claims(&mut tx, &[id], current.stage_id, stage_id)
                 .await?;
+            crate::content::references::move_rows(&mut tx, &[id], current.stage_id, stage_id)
+                .await?;
         }
 
         if let Some(refs) = refs {

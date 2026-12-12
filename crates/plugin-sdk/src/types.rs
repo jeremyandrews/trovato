@@ -1463,6 +1463,44 @@ pub enum GeocodeResponse {
     Unavailable,
 }
 
+// ---- Ranked candidate provider (`tap_ranked_candidates`, B359d) --------------
+//
+// A Gather filter can name a plugin as its ranked candidate provider. The kernel
+// embeds the filter's text and dispatches this tap to that one plugin, which
+// answers the ids nearest the vector, best first. The ids only narrow the
+// gather: item access still applies to every row.
+//
+//   #[plugin_tap]
+//   pub fn tap_ranked_candidates(request: RankedCandidatesRequest) -> RankedCandidatesResponse { … }
+
+/// Wire version of the ranked candidate request.
+pub const RANKED_CANDIDATES_REQUEST_VERSION: u32 = 1;
+
+/// Input to `tap_ranked_candidates`: one embedded filter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankedCandidatesRequest {
+    /// Wire version, `1`.
+    pub v: u32,
+    /// The provider the filter named, the plugin's own machine name.
+    pub provider: String,
+    /// The embedding of the filter's text.
+    pub vector: Vec<f32>,
+    /// The model that made the vector; only that model's embeddings compare.
+    pub model: String,
+    /// The most candidates wanted.
+    pub limit: u32,
+    /// Whether the gather spans every blog (honoured on the network host only).
+    #[serde(default)]
+    pub network_wide: bool,
+}
+
+/// Output of `tap_ranked_candidates`: item ids, best first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RankedCandidatesResponse {
+    /// Item ids as UUID strings.
+    pub ids: Vec<String>,
+}
+
 /// Menu route definition returned by `tap_menu`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuDefinition {

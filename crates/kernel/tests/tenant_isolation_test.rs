@@ -5687,8 +5687,10 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
             }
         }
 
-        // Similarity: A's search never ranks B's items. The store exists
-        // only where pgvector is installed.
+        // Similarity: A's search never ranks B's items. The ranking is the
+        // `trovato_semantic` plugin's, through the host call that applies the
+        // blog scope; the store only writes, and exists only where pgvector
+        // is installed.
         use trovato_kernel::services::vector_store::{PgVectorStore, VectorStore};
         let store = PgVectorStore::new(app.db.clone()).await;
         if store.is_available().await {
@@ -5705,11 +5707,10 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
             }
             let on_a = tenant_scope::scope(
                 scope_of(tenant_a),
-                store.similarity_search(&[1.0, 0.0, 0.0], &model, 50),
+                common::semantic::candidates(&app.db, &[1.0, 0.0, 0.0], &model, 50, false),
             )
-            .await
-            .expect("similarity on A");
-            let ids: Vec<Uuid> = on_a.iter().map(|r| r.item_id).collect();
+            .await;
+            let ids: Vec<Uuid> = on_a;
             if ids != vec![a_items[0]] {
                 failures.push(format!(
                     "similarity search on A found {ids:?}, not only A's {}",
@@ -5718,10 +5719,9 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
             }
             let on_b = tenant_scope::scope(
                 scope_of(tenant_b),
-                store.similarity_search(&[1.0, 0.0, 0.0], &model, 50),
+                common::semantic::candidates(&app.db, &[1.0, 0.0, 0.0], &model, 50, false),
             )
-            .await
-            .expect("similarity on B");
+            .await;
             // The network host ranks its own items only, so other blogs'
             // embeddings never crowd an ordinary gather's candidates out;
             // a network wide gather there asks for every blog's.
@@ -5731,10 +5731,9 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
             };
             let on_network = tenant_scope::scope(
                 network,
-                store.similarity_search(&[1.0, 0.0, 0.0], &model, 50),
+                common::semantic::candidates(&app.db, &[1.0, 0.0, 0.0], &model, 50, false),
             )
-            .await
-            .expect("similarity on the network host");
+            .await;
             if !on_network.is_empty() {
                 failures.push(format!(
                     "similarity on the network host ranks {} blog items",
@@ -5743,10 +5742,9 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
             }
             let every_blog = tenant_scope::scope(
                 network,
-                store.similarity_search_for(&[1.0, 0.0, 0.0], &model, 50, None),
+                common::semantic::candidates(&app.db, &[1.0, 0.0, 0.0], &model, 50, true),
             )
-            .await
-            .expect("network wide similarity");
+            .await;
             if every_blog.len() != b_items.len() + 1 {
                 failures.push(format!(
                     "network wide similarity found {} of every blog's {}",
@@ -10304,6 +10302,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/config/redirects/{none}/edit"),
     ("GET", "/admin/config/search"),
     ("POST", "/admin/config/search/embedding"),
+    ("GET", "/admin/config/search/semantic"),
     ("GET", "/admin/config/site"),
     ("POST", "/admin/config/site/maintenance"),
     ("POST", "/admin/config/site/test-email"),

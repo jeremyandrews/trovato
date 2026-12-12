@@ -63,6 +63,7 @@ pub mod telemetry;
 pub mod tenant_scope;
 pub mod theme;
 pub mod timer;
+pub mod tls;
 pub mod tools;
 pub mod update_status;
 pub mod votes;
@@ -71,6 +72,8 @@ pub mod votes;
 mod style_src_guard_tests;
 #[cfg(test)]
 mod style_src_scan;
+#[cfg(test)]
+pub(crate) mod test_log;
 
 // Re-export key types for testing
 pub use config::Config;
