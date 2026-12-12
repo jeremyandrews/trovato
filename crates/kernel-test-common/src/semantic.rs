@@ -218,9 +218,9 @@ pub async fn store_embedding(
 /// An item's embedding state row: its state and model, `None` when it has none.
 pub async fn embed_status(db: &PgPool, item_id: Uuid) -> Option<(String, Option<String>)> {
     sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT state, model FROM item_embed_status WHERE item_id = $1",
+        "SELECT state, model FROM item_embed_state WHERE item_key = $1",
     )
-    .bind(item_id)
+    .bind(item_id.to_string())
     .fetch_optional(db)
     .await
     .expect("read the embed status")

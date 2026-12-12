@@ -1,7 +1,7 @@
 //! Semantic search for Trovato.
 //!
 //! This plugin owns the embedding tables, `item_embeddings` and
-//! `item_embed_status`. It writes the embeddings, and answers semantic Gather
+//! `item_embed_state`. It writes the embeddings, and answers semantic Gather
 //! filters from them. With it off nothing about embeddings runs: no job is
 //! queued on a save, no sweep runs on cron and no embedding request leaves for
 //! the AI provider.
@@ -9,7 +9,7 @@
 //! # Writing embeddings
 //!
 //! `tap_item_update_index` fires after an item is saved, a create or an
-//! update. The plugin records the item `pending` in `item_embed_status` and
+//! update. The plugin records the item `pending` in `item_embed_state` and
 //! queues one job on its own `embed` queue; the save never waits on the AI
 //! provider. The queue worker loads the item as it is now, drops the job when
 //! the item is gone or a newer save changed its text (that save queued its own
@@ -63,8 +63,9 @@ const PLUGIN: &str = "trovato_semantic";
 /// The table the similarity query ranks.
 const EMBEDDINGS_TABLE: &str = "item_embeddings";
 
-/// The table that records each item's embedding state.
-const STATUS_TABLE: &str = "item_embed_status";
+/// The table that records each item's embedding state, keyed by the item's id
+/// as text (see its migration for why).
+const STATUS_TABLE: &str = "item_embed_state";
 
 /// The queue the embed jobs run on.
 const QUEUE: &str = "embed";
@@ -143,7 +144,7 @@ fn ids_in_order(rows: &[serde_json::Value]) -> Vec<String> {
 
 /// Record the item `pending` and queue its embed job.
 ///
-/// Fired after a create or an update. Where `item_embed_status` is not there
+/// Fired after a create or an update. Where `item_embed_state` is not there
 /// (pgvector is not installed) nothing is queued: there is nowhere to store
 /// the result.
 #[plugin_tap]
@@ -152,27 +153,41 @@ pub fn tap_item_update_index(item: Item) -> Value {
     if text.trim().is_empty() {
         return json!({});
     }
-    queue_item(&item.id.to_string(), &embed::content_hash(&text));
+    let _ = queue_item(&item.id.to_string(), &embed::content_hash(&text));
     json!({})
 }
 
-/// Mark `item_id` pending under `hash` and queue its job. `false` when the
+/// A deleted item takes its state row with it: the table has no foreign key.
+#[plugin_tap]
+pub fn tap_item_delete(item: Item) -> Value {
+    forget(&item.id.to_string());
+    json!({})
+}
+
+/// Remove the state row of `item_id`, which no longer exists.
+fn forget(item_id: &str) {
+    let _ = db::delete(STATUS_TABLE, &json!({"item_key": item_id}));
+}
+
+/// Mark `item_id` pending under `hash` and queue its job. An error when the
 /// status table cannot be written or the job cannot be queued.
-fn queue_item(item_id: &str, hash: &str) -> bool {
-    if mark(item_id, "pending", None, Some(hash), None).is_err() {
-        return false;
-    }
-    match host::queue_push(QUEUE, &json!({"item_id": item_id, "content_hash": hash})) {
-        Ok(()) => true,
-        Err(code) => {
+fn queue_item(item_id: &str, hash: &str) -> Result<(), i32> {
+    mark(item_id, "pending", None, Some(hash), None).inspect_err(|code| {
+        host::log(
+            "debug",
+            PLUGIN,
+            &format!("could not record the embedding state: host error {code}"),
+        );
+    })?;
+    host::queue_push(QUEUE, &json!({"item_id": item_id, "content_hash": hash})).inspect_err(
+        |code| {
             host::log(
                 "warn",
                 PLUGIN,
                 &format!("could not queue an embed job: host error {code}"),
             );
-            false
-        }
-    }
+        },
+    )
 }
 
 /// Write an item's row in `item_embed_status`.
@@ -189,7 +204,7 @@ fn mark(
 ) -> Result<(), i32> {
     let now = now_seconds();
     let mut data = json!({
-        "item_id": item_id,
+        "item_key": item_id,
         "state": state,
         "last_error": error,
         "updated_at": now,
@@ -208,7 +223,7 @@ fn mark(
     db::upsert(
         STATUS_TABLE,
         &data,
-        &json!({"target": ["item_id"], "update": update}),
+        &json!({"target": ["item_key"], "update": update}),
     )
     .map(|_| ())
 }
@@ -241,7 +256,10 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
     };
     let item = match host::get_item(item_id) {
         Ok(Some(item)) => item,
-        Ok(None) => return Ok(json!({"status": "item gone"})),
+        Ok(None) => {
+            forget(item_id);
+            return Ok(json!({"status": "item gone"}));
+        }
         Err(code) => return Err(format!("load item: host error {code}")),
     };
     let text = embed::embedding_text(&item.title, &item.fields);
@@ -263,7 +281,10 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
         "model": response.model,
         "vector": vector,
     })) {
-        Ok(rows) if rows.is_empty() => Ok(json!({"status": "item gone"})),
+        Ok(rows) if rows.is_empty() => {
+            forget(item_id);
+            Ok(json!({"status": "item gone"}))
+        }
         Ok(_) => {
             let _ = mark(item_id, "indexed", Some(&response.model), Some(job_hash), None);
             Ok(json!({"status": "indexed"}))
@@ -325,7 +346,7 @@ pub fn tap_cron(_input: Value) -> Value {
 /// Queue `item` when it has text to embed.
 fn queue_if_text(item: &Item) -> bool {
     let text = embed::embedding_text(&item.title, &item.fields);
-    !text.trim().is_empty() && queue_item(&item.id.to_string(), &embed::content_hash(&text))
+    !text.trim().is_empty() && queue_item(&item.id.to_string(), &embed::content_hash(&text)).is_ok()
 }
 
 /// Whether `item_id` has a row in the status table.
@@ -334,8 +355,8 @@ fn has_status(item_id: &str) -> bool {
     // queues nothing.
     db::select(&json!({
         "table": STATUS_TABLE,
-        "columns": ["item_id"],
-        "where": {"item_id": item_id},
+        "columns": ["item_key"],
+        "where": {"item_key": item_id},
         "limit": 1,
     }))
     .map(|rows| !rows.is_empty())
@@ -370,8 +391,8 @@ fn backfill(model: &str) -> usize {
 fn indexed_under(item_id: &str, model: &str) -> bool {
     db::select(&json!({
         "table": STATUS_TABLE,
-        "columns": ["item_id"],
-        "where": {"item_id": item_id, "state": "indexed", "model": model},
+        "columns": ["item_key"],
+        "where": {"item_key": item_id, "state": "indexed", "model": model},
         "limit": 1,
     }))
     .map(|rows| !rows.is_empty())
@@ -443,7 +464,7 @@ fn table_state() -> TableState {
 fn count_state(state: &str) -> String {
     let rows = db::select(&json!({
         "table": STATUS_TABLE,
-        "columns": ["item_id"],
+        "columns": ["item_key"],
         "where": {"state": state},
         "limit": COUNT_CAP + 1,
     }))
