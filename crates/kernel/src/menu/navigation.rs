@@ -44,7 +44,7 @@ const CONFIG_MENUS_TTL: Duration = Duration::from_secs(300);
 /// capacity the front page and content type caches use. It was 64, which on
 /// a network of more blogs than that evicted one blog's menus for another's,
 /// so most blogs reread `menu_link` on every request (B575j).
-const CONFIG_MENUS_CAPACITY: u64 = 64;
+const CONFIG_MENUS_CAPACITY: u64 = 100_000;
 
 /// Every config menu of one stage in one language, keyed `(tenant, stage,
 /// language)`: a blog never reads another's menus. The tenant is the request's
