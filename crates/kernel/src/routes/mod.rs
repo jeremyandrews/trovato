@@ -102,6 +102,7 @@ pub mod user_data_export;
 pub mod user_delete;
 pub mod user_profile;
 pub mod votes;
+pub mod web_tool;
 pub mod webauthn;
 
 use axum::Router;

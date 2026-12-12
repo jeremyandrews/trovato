@@ -14,14 +14,12 @@ use tower_sessions::Session;
 use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
-use crate::content::{
-    FieldMode, ItemRevisions, RevisionAccess, RevisionDeleted, RevisionSelection,
-};
+use crate::content::{FieldMode, ItemRevisions, RevisionAccess, RevisionSelection};
 use crate::error::AppError;
 use crate::form::FormElement;
 use crate::middleware::language::ResolvedLanguage;
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{CreateItem, Item, UpdateItem, UrlAlias};
+use crate::models::{Item, UrlAlias};
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -1622,40 +1620,30 @@ async fn create_item(
     check_title_length(&title)?;
 
     let publishing = form_publishing(&state, &request).await?;
-    let input = CreateItem {
-        item_type: item_type.clone(),
-        title,
-        author_id: publishing.author_id.unwrap_or(user.id),
-        status: request.status,
-        promote: publishing.promote,
-        sticky: publishing.sticky,
-        fields,
-        stage_id,
-        language: Some(language),
-        log: request.log.clone(),
-    };
-
     // An empty box takes the author's own default, as no field does.
     let retention = request.retention()?.flatten();
-    let item = state
-        .items()
-        .create_retained(
-            input,
-            publishing.created,
-            request.moderation_state.as_deref(),
-            retention,
-            &user,
-        )
+    let created = serde_json::json!({
+        "content_type": item_type,
+        "title": title,
+        "status": request.status,
+        "fields": fields,
+        "log": request.log,
+        "promote": publishing.promote,
+        "sticky": publishing.sticky,
+        "author_id": publishing.author_id,
+        "created": publishing.created,
+        "language": language,
+        "stage_id": stage_id,
+        "moderation_state": request.moderation_state,
+        "comment_mode": request.comment_mode,
+        "retention_days": retention,
+    });
+    let item = super::web_tool::run(&state, user.id, "item_create", created)
         .await
-        .map_err(|e| write_error(e, "create item"))?;
-
-    if let Some(mode) = request.comment_mode.as_deref() {
-        state
-            .items()
-            .set_comment_mode(item.id, mode, &user)
-            .await
-            .map_err(|e| write_error(e, "set item comment status"))?;
-    }
+        .map_err(|e| super::web_tool::app_error(&e))
+        .and_then(|output| {
+            super::web_tool::item_of(output).map_err(|e| super::web_tool::app_error(&e))
+        })?;
 
     if let Some(posted) = request.posted.as_ref() {
         super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
@@ -1990,18 +1978,6 @@ async fn update_item(
         check_title_length(title)?;
     }
 
-    let input = UpdateItem {
-        author_id: publishing.author_id,
-        created: publishing.created,
-        stage_id,
-        title: request.title.clone(),
-        status: request.status,
-        promote: publishing.promote,
-        sticky: publishing.sticky,
-        fields,
-        log: request.log.clone(),
-    };
-
     // Another editor's lock refuses the save; the caller's own is let go once
     // the save lands.
     if let Some(refusal) = lock_conflict(&state, &user, id).await {
@@ -2010,34 +1986,32 @@ async fn update_item(
 
     // Naming the stage the item is already on is no move (the service clears
     // it), so it does not make a stage save a Live one here either.
-    let moves = input.stage_id.is_some_and(|to| to != row_stage);
-    // The window is on the item row, so a stage's own edit of a Live item
-    // leaves it. Set before the save, so its new revision carries it.
+    let moves = stage_id.is_some_and(|to| to != row_stage);
+    // The retention window is on the item row, so a stage's own edit of a Live
+    // item leaves it: the tool refuses a different one from a stage. An empty
+    // box clears it, which the tool spells 0.
     let requested_retention = request.retention()?;
-    if let Some(days) = requested_retention
-        && stage.is_some_and(|s| s != crate::models::stage::LIVE_STAGE_ID)
-        && let Ok(Some(stored)) = state.items().load(id).await
-        && stored.retention_days != days
-    {
-        return Err(AppError::bad_request(
-            "The retention window can only be changed on the live site, not in a stage.",
-        ));
-    }
-    if let Some(days) = requested_retention
-        && stage.is_none_or(|s| s == crate::models::stage::LIVE_STAGE_ID)
-    {
-        state
-            .items()
-            .set_retention(id, days, &user)
-            .await
-            .map_err(|e| write_error(e, "set item retention"))?;
-    }
-    match state
-        .items()
-        .update_moderated_in(id, input, request.moderation_state.as_deref(), stage, &user)
+    let updated = serde_json::json!({
+        "id": id,
+        "title": request.title,
+        "status": request.status,
+        "fields": fields,
+        "log": request.log,
+        "promote": publishing.promote,
+        "sticky": publishing.sticky,
+        "author_id": publishing.author_id,
+        "created": publishing.created,
+        "stage_id": stage_id,
+        "write_stage": stage,
+        "moderation_state": request.moderation_state,
+        "comment_mode": request.comment_mode,
+        "retention_days": requested_retention.map(|days| days.unwrap_or(0)),
+    });
+    match super::web_tool::run(&state, user.id, "item_update", updated)
         .await
+        .and_then(super::web_tool::item_of)
     {
-        Ok(Some(item)) => {
+        Ok(item) => {
             release_edit_lock(&state, &user, id).await;
             // A stage revision's item carries the stage, so the alias and a
             // new menu link are written on the stage, never on Live.
@@ -2053,16 +2027,6 @@ async fn update_item(
                 staged_revision,
             )
             .await;
-
-            // The comment setting is on the item row, not revisioned: a stage
-            // edit of a Live item leaves it as it is.
-            if let Some(mode) = request.comment_mode.as_deref().filter(|_| !staged_revision) {
-                state
-                    .items()
-                    .set_comment_mode(item.id, mode, &user)
-                    .await
-                    .map_err(|e| write_error(e, "set item comment status"))?;
-            }
 
             if let Some(posted) = request.posted.as_ref() {
                 super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
@@ -2101,8 +2065,8 @@ async fn update_item(
             })
             .into_response())
         }
-        Ok(None) => Err(AppError::not_found_id("item", id)),
-        Err(e) => Err(write_error(e, "update item")),
+        Err(crate::tools::ToolError::NotFound { .. }) => Err(AppError::not_found_id("item", id)),
+        Err(e) => Err(super::web_tool::app_error(&e)),
     }
 }
 
@@ -2261,17 +2225,20 @@ async fn delete_item(
         .await
         .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
 
-    match state.items().delete(id, &user).await {
-        Ok(true) => Ok(Json(serde_json::json!({"deleted": true})).into_response()),
-        Ok(false) => Err(AppError::not_found_id("item", id)),
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("access denied") {
-                Err(super::helpers::refusal_for(&user, "Access denied"))
-            } else {
-                Err(AppError::internal_ctx(e, "delete item"))
-            }
+    match super::web_tool::run(
+        &state,
+        user.id,
+        "item_delete",
+        serde_json::json!({ "id": id }),
+    )
+    .await
+    {
+        Ok(_) => Ok(Json(serde_json::json!({"deleted": true})).into_response()),
+        Err(crate::tools::ToolError::NotFound { .. }) => Err(AppError::not_found_id("item", id)),
+        Err(crate::tools::ToolError::Forbidden { .. }) => {
+            Err(super::helpers::refusal_for(&user, "Access denied"))
         }
+        Err(e) => Err(e.to_app_error()),
     }
 }
 
@@ -2303,8 +2270,15 @@ async fn delete_item_confirmed(
             return render_item_delete_page(state, session, &viewer, &item, &errors).await;
         }
     };
-    match state.items().delete(id, &viewer).await {
-        Ok(true) => {
+    match super::web_tool::run(
+        state,
+        viewer.id,
+        "item_delete",
+        serde_json::json!({ "id": id }),
+    )
+    .await
+    {
+        Ok(_) => {
             state
                 .forms()
                 .submitted(
@@ -2325,7 +2299,7 @@ async fn delete_item_confirmed(
             super::flash::set(session, super::flash::Level::Status, msg).await;
             Redirect::to("/").into_response()
         }
-        Ok(false) => super::helpers::render_not_found(),
+        Err(crate::tools::ToolError::NotFound { .. }) => super::helpers::render_not_found(),
         Err(e) => {
             tracing::error!(error = %e, item_id = %id, "failed to delete an item");
             super::helpers::render_server_error("Failed to delete the item.")
@@ -2854,12 +2828,16 @@ async fn revert_revision(
             Err(refusal) => return Ok(refusal),
         };
 
-    match state.items().revert_to_revision(id, rev_id, &user).await {
+    let revert = serde_json::json!({ "id": id, "revision_id": rev_id });
+    match super::web_tool::run(&state, user.id, "item_revert", revert).await {
         Ok(_) => {
             revision_form_submitted(&state, &user, &form_state, &posted).await;
             Ok(Redirect::to(&format!("/item/{id}/revisions")).into_response())
         }
-        Err(e) => Err(write_error(e, "revert revision")),
+        Err(e) => Ok(super::web_tool::refusal(
+            &e,
+            "You may not revert this item.",
+        )),
     }
 }
 
@@ -2994,20 +2972,21 @@ async fn delete_revision(
         Err(refusal) => return Ok(refusal),
     };
 
-    match state.items().delete_revision(id, rev_id, &user).await {
-        Ok(()) => {
+    let revision = serde_json::json!({ "id": id, "revision_id": rev_id });
+    match super::web_tool::run(&state, user.id, "item_revision_delete", revision).await {
+        Ok(_) => {
             revision_form_submitted(&state, &user, &form_state, &posted).await;
             Ok(Redirect::to(&format!("/item/{id}/revisions")).into_response())
         }
-        Err(RevisionDeleted::NotFound) => Err(AppError::not_found("Revision")),
-        Err(RevisionDeleted::Forbidden) => Err(super::helpers::refusal_for(
+        Err(crate::tools::ToolError::NotFound { .. }) => Err(AppError::not_found("Revision")),
+        Err(crate::tools::ToolError::Forbidden { .. }) => Err(super::helpers::refusal_for(
             &user,
             "You may not delete this item's revisions.",
         )),
-        Err(RevisionDeleted::Current) => Err(AppError::conflict(
+        Err(crate::tools::ToolError::Conflict { .. }) => Err(AppError::conflict(
             "The current revision cannot be deleted.",
         )),
-        Err(RevisionDeleted::Failed(e)) => Err(AppError::internal_ctx(e, "delete revision")),
+        Err(e) => Err(e.to_app_error()),
     }
 }
 

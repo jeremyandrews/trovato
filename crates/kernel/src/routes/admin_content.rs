@@ -9,7 +9,6 @@ use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
 use crate::form::FormElement;
-use crate::models::CreateItem;
 use crate::state::AppState;
 
 use super::admin_form;
@@ -928,43 +927,29 @@ async fn add_content_submit(
         }
     };
 
-    let input = CreateItem {
-        item_type: type_name.clone(),
-        title: posted.get("title").unwrap_or_default().trim().to_string(),
-        author_id: publishing.author_id.unwrap_or(user.id),
-        status: requested_status(&posted),
-        promote: publishing.promote,
-        sticky: publishing.sticky,
-        fields: Some(serde_json::Value::Object(fields_json)),
-        stage_id: None,
-        language: Some(resolved_lang.0),
-        log: Some("Created via admin UI".to_string()),
-    };
-
-    match state
-        .items()
-        .create_retained(
-            input,
-            publishing.created,
-            requested_moderation_state(&posted),
-            // An empty box takes the author's own default.
-            publishing.retention.flatten(),
-            &user_ctx,
-        )
+    let created = serde_json::json!({
+        "content_type": type_name,
+        "title": posted.get("title").unwrap_or_default().trim(),
+        "status": requested_status(&posted),
+        "fields": serde_json::Value::Object(fields_json),
+        "log": "Created via admin UI",
+        "promote": publishing.promote,
+        "sticky": publishing.sticky,
+        "author_id": publishing.author_id,
+        "created": publishing.created,
+        "language": resolved_lang.0,
+        "moderation_state": requested_moderation_state(&posted),
+        // An empty box takes the author's own default.
+        "retention_days": publishing.retention.flatten(),
+        // The item's own comment override (B239), applied by the tool as its
+        // own write once the create has succeeded.
+        "comment_mode": super::item_form::requested_comment_mode(&posted),
+    });
+    match super::web_tool::run(&state, user.id, "item_create", created)
         .await
+        .and_then(super::web_tool::item_of)
     {
         Ok(item) => {
-            // The item's own comment override (B239): not part of
-            // `CreateItem`, since it is not revisioned, so applied as its own
-            // write once the create above has already succeeded.
-            if let Some(mode) = super::item_form::requested_comment_mode(&posted)
-                && let Err(e) = state
-                    .items()
-                    .set_comment_mode(item.id, &mode, &user_ctx)
-                    .await
-            {
-                tracing::error!(error = %e, item_id = %item.id, "failed to set the new item's comment status");
-            }
             super::item_form::apply_menu(&state, &session, &user_ctx, &item, &posted).await;
             super::item_form::apply_url_alias(&state, &item, posted.get("url_alias"), true, false)
                 .await;
@@ -995,44 +980,7 @@ async fn add_content_submit(
             // A write the field or publish gate or the field value check
             // refused is the user's to fix, so the form comes back with the
             // reason on it rather than a 500.
-            if let Some(errors) = write_refusal(&e) {
-                return render_content_form(
-                    &state,
-                    &session,
-                    &user_ctx,
-                    &content_type,
-                    None,
-                    Some(&posted),
-                    &errors,
-                )
-                .await;
-            }
-            let owned_terms = e
-                .downcast_ref::<crate::content::owned_vocabulary::TermsNotOwned>()
-                .map(|refused| {
-                    refused
-                        .0
-                        .iter()
-                        .map(|(field, message)| {
-                            crate::form::ValidationError::field(field.clone(), message.clone())
-                        })
-                        .collect::<Vec<_>>()
-                });
-            let page_builder =
-                e.downcast_ref::<crate::content::PageBuilderInvalid>()
-                    .map(|invalid| {
-                        invalid
-                            .0
-                            .iter()
-                            .map(|(field, error)| {
-                                crate::form::ValidationError::field(
-                                    field.clone(),
-                                    error.to_string(),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    });
-            if let Some(errors) = page_builder.or(owned_terms) {
+            if let Some(errors) = super::web_tool::form_errors(&e) {
                 return render_content_form(
                     &state,
                     &session,
@@ -1290,24 +1238,6 @@ async fn edit_content_submit(
         }
     };
 
-    let input = crate::models::UpdateItem {
-        author_id: publishing.author_id,
-        created: publishing.created,
-        stage_id,
-        title: posted.get("title").map(|t| t.trim().to_string()),
-        status: requested_status(&posted),
-        promote: publishing.promote,
-        sticky: publishing.sticky,
-        fields: Some(serde_json::Value::Object(fields_json)),
-        // The editor's "Revision log message", when they wrote one: it is what
-        // the revision list shows beside this revision.
-        log: posted
-            .get("log")
-            .map(|log| log.trim().to_string())
-            .filter(|log| !log.is_empty())
-            .or_else(|| Some("Updated via admin UI".to_string())),
-    };
-
     // Another editor's lock refuses the save, on the form.
     if super::item::locked_by_other(&state, &user_ctx, item_id).await {
         let mut response = render_content_form(
@@ -1326,91 +1256,52 @@ async fn edit_content_submit(
         return response;
     }
 
-    let moves = input.stage_id.is_some_and(|to| to != row_stage);
-    // On the item row, so a stage's own edit of a Live item leaves it. Set
-    // before the save, so the new revision carries it.
-    // The window is on the item row, not in a stage: a different one posted
-    // from a stage is refused rather than dropped.
-    let off_live = stage.is_some_and(|s| s != crate::models::stage::LIVE_STAGE_ID);
-    if off_live
-        && let Some(days) = publishing.retention
-        && days != item.retention_days
-    {
-        return render_content_form(
-            &state,
-            &session,
-            &user_ctx,
-            &content_type,
-            Some(&item),
-            Some(&posted),
-            &[crate::form::ValidationError::field(
-                super::item_form::RETENTION_FIELD,
-                "The retention window can only be changed on the live site, not in a stage.",
-            )],
-        )
-        .await;
-    }
-    if let Some(days) = publishing.retention
-        && stage.is_none_or(|s| s == crate::models::stage::LIVE_STAGE_ID)
-        && let Err(e) = state.items().set_retention(item_id, days, &user_ctx).await
-    {
-        return render_content_form(
-            &state,
-            &session,
-            &user_ctx,
-            &content_type,
-            Some(&item),
-            Some(&posted),
-            &[crate::form::ValidationError::field(
-                super::item_form::RETENTION_FIELD,
-                e.to_string(),
-            )],
-        )
-        .await;
-    }
-    match state
-        .items()
-        .update_moderated_in(
-            item_id,
-            input,
-            requested_moderation_state(&posted),
-            stage,
-            &user_ctx,
-        )
+    let moves = stage_id.is_some_and(|to| to != row_stage);
+    // The retention window is on the item row, so a stage's own edit of a Live
+    // item leaves it, and a different one posted from a stage is refused (by
+    // the tool, beside the field) rather than dropped. An empty box clears it,
+    // which the tool spells 0.
+    let updated = serde_json::json!({
+        "id": item_id,
+        "title": posted.get("title").map(|t| t.trim().to_string()),
+        "status": requested_status(&posted),
+        "fields": serde_json::Value::Object(fields_json),
+        // The editor's "Revision log message", when they wrote one: it is what
+        // the revision list shows beside this revision.
+        "log": posted
+            .get("log")
+            .map(|log| log.trim().to_string())
+            .filter(|log| !log.is_empty())
+            .or_else(|| Some("Updated via admin UI".to_string())),
+        "promote": publishing.promote,
+        "sticky": publishing.sticky,
+        "author_id": publishing.author_id,
+        "created": publishing.created,
+        "stage_id": stage_id,
+        "write_stage": stage,
+        "moderation_state": requested_moderation_state(&posted),
+        // The item's own comment override (B239), applied by the tool as its
+        // own write; a stage edit of a Live item leaves it as it is.
+        "comment_mode": super::item_form::requested_comment_mode(&posted),
+        "retention_days": publishing.retention.map(|days| days.unwrap_or(0)),
+    });
+    match super::web_tool::run(&state, user_ctx.id, "item_update", updated)
         .await
+        .and_then(super::web_tool::item_of)
     {
         Ok(updated) => {
             super::item::release_edit_lock(&state, &user_ctx, item_id).await;
-            let staged_revision = stage.is_some()
-                && !moves
-                && Some(row_stage) != stage
-                && updated.as_ref().is_some_and(|u| Some(u.stage_id) == stage);
-
-            // The item's own comment override (B239): not part of
-            // `UpdateItem`, since it is not revisioned, so applied as its own
-            // write once the update above has already succeeded. A stage
-            // edit of a Live item leaves it as it is.
-            if let Some(mode) =
-                super::item_form::requested_comment_mode(&posted).filter(|_| !staged_revision)
-                && let Err(e) = state
-                    .items()
-                    .set_comment_mode(item_id, &mode, &user_ctx)
-                    .await
-            {
-                tracing::error!(error = %e, item_id = %item_id, "failed to set the item's comment status");
-            }
-            if let Some(ref updated_item) = updated {
-                super::item_form::apply_menu(&state, &session, &user_ctx, updated_item, &posted)
-                    .await;
-                super::item_form::apply_url_alias(
-                    &state,
-                    updated_item,
-                    posted.get("url_alias"),
-                    false,
-                    staged_revision,
-                )
-                .await;
-            }
+            let staged_revision =
+                crate::tools::is_staged_revision(stage, moves, row_stage, updated.stage_id);
+            super::item_form::apply_menu(&state, &session, &user_ctx, &updated, &posted).await;
+            super::item_form::apply_url_alias(
+                &state,
+                &updated,
+                posted.get("url_alias"),
+                false,
+                staged_revision,
+            )
+            .await;
 
             state
                 .forms()
@@ -1424,20 +1315,18 @@ async fn edit_content_submit(
 
             tracing::info!(item_id = %item_id, "content updated");
 
-            if let Some(ref updated_item) = updated {
-                let msg = crate::i18n::UiMessage::new("{type} {title} has been updated.")
-                    .arg("type", content_type.label.clone())
-                    .arg("title", updated_item.title.clone())
-                    .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
-                flash::set(&session, flash::Level::Status, msg).await;
-            }
+            let msg = crate::i18n::UiMessage::new("{type} {title} has been updated.")
+                .arg("type", content_type.label.clone())
+                .arg("title", updated.title.clone())
+                .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
+            flash::set(&session, flash::Level::Status, msg).await;
 
             // On the item, as Drupal lands an editor on the post they saved.
             Redirect::to(&super::helpers::item_path(&state, item_id).await).into_response()
         }
         Err(e) => {
             // As on the add path: a refusal belongs on the form, not in a 500.
-            if let Some(errors) = write_refusal(&e) {
+            if let Some(errors) = super::web_tool::form_errors(&e) {
                 return render_content_form(
                     &state,
                     &session,
@@ -1449,46 +1338,8 @@ async fn edit_content_submit(
                 )
                 .await;
             }
-            let owned_terms = e
-                .downcast_ref::<crate::content::owned_vocabulary::TermsNotOwned>()
-                .map(|refused| {
-                    refused
-                        .0
-                        .iter()
-                        .map(|(field, message)| {
-                            crate::form::ValidationError::field(field.clone(), message.clone())
-                        })
-                        .collect::<Vec<_>>()
-                });
-            let page_builder =
-                e.downcast_ref::<crate::content::PageBuilderInvalid>()
-                    .map(|invalid| {
-                        invalid
-                            .0
-                            .iter()
-                            .map(|(field, error)| {
-                                crate::form::ValidationError::field(
-                                    field.clone(),
-                                    error.to_string(),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    });
-            if let Some(errors) = page_builder.or(owned_terms) {
-                return render_content_form(
-                    &state,
-                    &session,
-                    &user_ctx,
-                    &content_type,
-                    Some(&item),
-                    Some(&posted),
-                    &errors,
-                )
-                .await;
-            }
-            // The item-level refusal from `ItemService::update`: a 403, as the
-            // form answers, rather than a 500.
-            if e.to_string().contains("access denied") {
+            // The item-level refusal from `ItemService::update`.
+            if matches!(e, crate::tools::ToolError::NotFound { .. }) {
                 return render_forbidden("You may not edit this item.");
             }
             tracing::error!(error = %e, "failed to update content");
@@ -1579,14 +1430,15 @@ async fn delete_content(
             Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
-    match state.items().delete(item_id, &user_ctx).await {
-        Ok(true) => {
+    let deleted = serde_json::json!({ "id": item_id });
+    match super::web_tool::run(&state, user_ctx.id, "item_delete", deleted).await {
+        Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(item_id = %item_id, "content deleted");
             flash::set(&session, flash::Level::Status, "Content has been deleted.").await;
             Redirect::to("/admin/content").into_response()
         }
-        Ok(false) => render_not_found(),
+        Err(crate::tools::ToolError::NotFound { .. }) => render_not_found(),
         Err(e) => {
             tracing::error!(error = %e, "failed to delete content");
             render_server_error("Failed to delete content.")
@@ -1706,15 +1558,10 @@ async fn clone_content_submit(
         };
 
     let with_translations = posted.contains("with_translations");
-    match state
-        .items()
-        .clone_item_localized(
-            item_id,
-            &viewer,
-            with_translations,
-            state.locale().map(|l| l.as_ref()),
-        )
+    let cloned = serde_json::json!({ "id": item_id, "with_translations": with_translations });
+    match super::web_tool::run(&state, viewer.id, "item_clone", cloned)
         .await
+        .and_then(super::web_tool::item_of)
     {
         Ok(new_item) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
@@ -1737,10 +1584,10 @@ async fn clone_content_submit(
         Err(e) => {
             // A refusal the person can read: a field, publish or file gate, or
             // a value the field check rejects.
-            if let Some(errors) = write_refusal(&e) {
+            if let Some(errors) = super::web_tool::form_errors(&e) {
                 return render_clone_form(&state, &session, &user, &item, &errors).await;
             }
-            if e.to_string().contains("access denied") {
+            if matches!(e, crate::tools::ToolError::NotFound { .. }) {
                 return render_forbidden("You may not clone this item.");
             }
             tracing::error!(error = %e, "failed to clone content");
@@ -1915,9 +1762,6 @@ async fn bulk_content_action(
         Err(redirect) => return redirect,
     };
     let user_ctx = admin_user_context(&state, &user).await;
-    if action.is_some_and(|action| !action.permits(&user_ctx)) {
-        return render_forbidden("You do not have permission to view this page.");
-    }
     // The form token and the saved state of the list's bulk form. The
     // confirmation page rebuilds a bulk delete under this form's id, so a
     // confirmed delete passes here too.
@@ -1994,14 +1838,20 @@ async fn bulk_content_action(
     // The one submit path: a selection that fits in this request has run when
     // this returns, a larger one runs on the queue. Either way the list shows
     // the batch, so a person sees where it is and how it ended.
-    let operation = match super::batch::submit_batch(&state, &user_ctx, &form.action, params).await
-    {
-        Ok(operation) => operation,
-        Err(e) => return e.into_response(),
+    let mut bulk = serde_json::json!({ "action": form.action, "ids": form.ids });
+    if let Some(stage) = params.get("stage") {
+        bulk["stage"] = stage.clone();
+    }
+    let batch = match super::web_tool::run(&state, user_ctx.id, "item_bulk", bulk).await {
+        Ok(output) => output["batch_id"].as_str().unwrap_or_default().to_string(),
+        Err(e @ crate::tools::ToolError::Forbidden { .. }) => {
+            return super::web_tool::refusal(&e, "You do not have permission to view this page.");
+        }
+        Err(e) => return super::web_tool::refusal(&e, "The action could not be run."),
     };
     admin_form::submitted(&state, &user, &form_state, &posted).await;
 
-    Redirect::to(&format!("/admin/content?batch={}", operation.id)).into_response()
+    Redirect::to(&format!("/admin/content?batch={batch}")).into_response()
 }
 
 /// Build admin content routes.
