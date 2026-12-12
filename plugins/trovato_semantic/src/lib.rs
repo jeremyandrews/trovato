@@ -73,6 +73,9 @@ const QUEUE: &str = "embed";
 /// The variable holding where the cron sweep resumes.
 const SWEEP_CURSOR: &str = "trovato_semantic_sweep_cursor";
 
+/// The variable that holds the offset the next backfill starts at.
+const BACKFILL_CURSOR: &str = "trovato_semantic_backfill_cursor";
+
 /// How many items one cron tick looks at.
 const SWEEP_PAGE: u64 = 25;
 
@@ -282,6 +285,21 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
             "the provider's answer was not a vector".to_string(),
         );
     };
+    // An edit that landed while the provider answered has queued its own job:
+    // this vector is already stale, so it is not stored over a newer one.
+    match host::get_item(item_id) {
+        Ok(Some(now)) => {
+            let current = embed::embedding_text(&now.title, &now.fields);
+            if embed::content_hash(&current) != job_hash {
+                return Ok(json!({"status": "superseded"}));
+            }
+        }
+        Ok(None) => {
+            forget(item_id);
+            return Ok(json!({"status": "item gone"}));
+        }
+        Err(code) => return Err(format!("reload item: host error {code}")),
+    }
     match db::store_embedding(&json!({
         "table": EMBEDDINGS_TABLE,
         "item_id": item_id,
@@ -294,13 +312,16 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
             Ok(json!({"status": "item gone"}))
         }
         Ok(_) => {
-            let _ = mark(
+            // The vector is stored; if the state cannot be written the job
+            // fails and runs again, rather than leave the item looking pending.
+            mark(
                 item_id,
                 "indexed",
                 Some(&response.model),
                 Some(job_hash),
                 None,
-            );
+            )
+            .map_err(|code| format!("record indexed state: host error {code}"))?;
             Ok(json!({"status": "indexed"}))
         }
         // Without pgvector there is no table to store into: leave the item pending.
@@ -349,10 +370,12 @@ pub fn tap_cron(_input: Value) -> Value {
     } else {
         cursor + SWEEP_PAGE
     };
-    let _ = host::variables_set(SWEEP_CURSOR, &next.to_string());
+    if next != cursor {
+        let _ = host::variables_set(SWEEP_CURSOR, &next.to_string());
+    }
     let queued = items
         .iter()
-        .filter(|item| !has_status(&item.id.to_string()))
+        .filter(|item| needs_sweep(&item.id.to_string()))
         .filter(|item| queue_if_text(item))
         .count();
     json!({"queued": queued})
@@ -364,18 +387,30 @@ fn queue_if_text(item: &Item) -> bool {
     !text.trim().is_empty() && queue_item(&item.id.to_string(), &embed::content_hash(&text)).is_ok()
 }
 
-/// Whether `item_id` has a row in the status table.
-fn has_status(item_id: &str) -> bool {
-    // A table that cannot be read counts as seen, so a site without pgvector
-    // queues nothing.
-    db::select(&json!({
+/// How long a `pending` row may stand before the sweep queues the item again:
+/// its job was lost, failed to queue, or was consumed with no provider to ask.
+const PENDING_RETRY_SECONDS: i64 = 3600;
+
+/// Whether the sweep should queue `item_id`: it has no row in the status table,
+/// or has been `pending` for longer than [`PENDING_RETRY_SECONDS`]. A `failed`
+/// or `indexed` row is left alone (failed is the backfill's), and a table that
+/// cannot be read counts as seen, so a site without pgvector queues nothing.
+fn needs_sweep(item_id: &str) -> bool {
+    let Ok(rows) = db::select(&json!({
         "table": STATUS_TABLE,
-        "columns": ["item_key"],
+        "columns": ["state", "updated_at"],
         "where": {"item_key": item_id},
         "limit": 1,
-    }))
-    .map(|rows| !rows.is_empty())
-    .unwrap_or(true)
+    })) else {
+        return false;
+    };
+    let Some(row) = rows.first() else {
+        return true;
+    };
+    row["state"].as_str() == Some("pending")
+        && row["updated_at"]
+            .as_i64()
+            .is_some_and(|at| now_seconds() - at > PENDING_RETRY_SECONDS)
 }
 
 /// The model in use, learned by embedding a word: the answer names it.
@@ -384,13 +419,20 @@ fn active_model() -> Result<String, i32> {
 }
 
 /// Queue the items that are not `indexed` under `model`, up to
-/// [`BACKFILL_ITEMS`] looked at. Returns how many were queued.
+/// [`BACKFILL_ITEMS`] looked at, from where the last backfill stopped; it starts
+/// over at the end of the items, so repeated backfills reach every item.
+/// Returns how many were queued.
 fn backfill(model: &str) -> usize {
+    let start: u64 = host::variables_get(BACKFILL_CURSOR, "0")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let mut next = 0;
     let mut queued = 0;
     for page in 0..(BACKFILL_ITEMS / BACKFILL_PAGE) {
-        let items =
-            host::query_items(&json!({"limit": BACKFILL_PAGE, "offset": page * BACKFILL_PAGE}))
-                .unwrap_or_default();
+        let offset = start + page * BACKFILL_PAGE;
+        let items = host::query_items(&json!({"limit": BACKFILL_PAGE, "offset": offset}))
+            .unwrap_or_default();
         for item in &items {
             if !indexed_under(&item.id.to_string(), model) && queue_if_text(item) {
                 queued += 1;
@@ -399,7 +441,9 @@ fn backfill(model: &str) -> usize {
         if (items.len() as u64) < BACKFILL_PAGE {
             break;
         }
+        next = offset + BACKFILL_PAGE;
     }
+    let _ = host::variables_set(BACKFILL_CURSOR, &next.to_string());
     queued
 }
 
