@@ -622,9 +622,9 @@ pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Res
     )
     .bind(id)
     .bind(run.tenant)
-        .fetch_optional(&mut *run.tx)
-        .await
-        .context("failed to look up a user")?;
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up a user")?;
     if found.is_none() {
         anyhow::bail!("{what} {id} is not a user (stored, or on an earlier line)");
     }

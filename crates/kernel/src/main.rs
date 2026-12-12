@@ -2559,7 +2559,9 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
             .await?;
             println!(
                 "Created blog '{}' ({}), owned by '{}' (an account of the blog, with no password).",
-                blog.tenant.name, blog.tenant.id, owner.trim()
+                blog.tenant.name,
+                blog.tenant.id,
+                owner.trim()
             );
             if let Some(primary) = &blog.primary_domain {
                 println!("Primary domain: {primary}");

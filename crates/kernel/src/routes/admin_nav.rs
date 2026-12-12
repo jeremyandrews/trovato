@@ -1219,9 +1219,9 @@ pub async fn status_line_at(
                 crate::tenant_scope::sql_filter("tenant_id")
             )))
             .fetch_one(state.db())
-                .await
-                .map_err(failed)
-                .ok()?;
+            .await
+            .map_err(failed)
+            .ok()?;
             Some(StatusLine {
                 message: UiMessage::new("{count} blocked account")
                     .plural("{count} blocked accounts", n),

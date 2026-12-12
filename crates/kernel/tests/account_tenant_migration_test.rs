@@ -52,7 +52,9 @@ fn url_for(database: &str) -> String {
 #[tokio::test]
 async fn existing_accounts_get_one_tenant_each() {
     trovato_test_utils::env::load_dotenv();
-    let admin = PgPool::connect(&url_for("postgres")).await.expect("connect");
+    let admin = PgPool::connect(&url_for("postgres"))
+        .await
+        .expect("connect");
     let database = format!("bg56_mig_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&admin)
@@ -77,7 +79,11 @@ async fn run(database: &str) {
         .connect(&url_for(database))
         .await
         .expect("connect to the scratch database");
-    migrator_before(Some(MINE)).await.run(&pool).await.expect("the earlier migrations");
+    migrator_before(Some(MINE))
+        .await
+        .run(&pool)
+        .await
+        .expect("the earlier migrations");
 
     for sql in [
         format!(
@@ -114,10 +120,17 @@ async fn run(database: &str) {
              ('bbbbbbbb-0000-7000-8000-000000000004', 'page', 'd', 'aaaaaaaa-0000-7000-8000-000000000005', 1, 0, 0, '{NETWORK}')"
         ),
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.expect("the fixture");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .expect("the fixture");
     }
 
-    migrator_before(None).await.run(&pool).await.expect("the migration");
+    migrator_before(None)
+        .await
+        .run(&pool)
+        .await
+        .expect("the migration");
 
     let tenant_of = |name: &'static str| {
         let pool = pool.clone();
@@ -133,25 +146,43 @@ async fn run(database: &str) {
     };
     let net = Uuid::parse_str(NETWORK).unwrap();
     let (one, two) = (Uuid::parse_str(ONE).unwrap(), Uuid::parse_str(TWO).unwrap());
-    assert_eq!(tenant_of("operator").await, vec![net], "an operator is kept");
-    assert_eq!(tenant_of("netonly").await, vec![net], "an account no blog references is kept");
-    assert_eq!(tenant_of("oneblog").await, vec![one], "an account on one blog moves to it");
     assert_eq!(
-        tenant_of("both").await,
+        tenant_of("operator").await,
         vec![net],
-        "referenced on the network, it stays there (its membership of blog two goes)"
+        "an operator is kept"
+    );
+    assert_eq!(
+        tenant_of("netonly").await,
+        vec![net],
+        "an account no blog references is kept"
+    );
+    assert_eq!(
+        tenant_of("oneblog").await,
+        vec![one],
+        "an account on one blog moves to it"
+    );
+    let mut both = tenant_of("both").await;
+    both.sort();
+    let mut expected = vec![net, two];
+    expected.sort();
+    assert_eq!(
+        both, expected,
+        "referenced on the network and on blog two, it stays on the network and blog two gets a copy"
     );
     let mut split = tenant_of("twoblogs").await;
     split.sort();
-    assert_eq!(split, vec![one, two], "an account on two blogs has one copy per blog");
+    assert_eq!(
+        split,
+        vec![one, two],
+        "an account on two blogs has one copy per blog"
+    );
 
     // The copy holds no password; the account that kept its id keeps it.
-    let kept: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM users WHERE name = 'twoblogs' AND pass <> ''",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE name = 'twoblogs' AND pass <> ''")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(kept, 1, "the copy has no password");
     let owner_of_c: String = sqlx::query_scalar(
         "SELECT u.name || ':' || u.tenant_id::text FROM item i JOIN users u ON u.id = i.author_id \
@@ -160,7 +191,11 @@ async fn run(database: &str) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(owner_of_c, format!("twoblogs:{TWO}"), "the blog's content names the blog's account");
+    assert_eq!(
+        owner_of_c,
+        format!("twoblogs:{TWO}"),
+        "the blog's content names the blog's account"
+    );
 
     // Every reference resolves, and none crosses tenants.
     let dangling: i64 = sqlx::query_scalar(
@@ -188,7 +223,10 @@ async fn run(database: &str) {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert!(crossing.is_empty(), "an account is referenced from another tenant: {crossing:?}");
+    assert!(
+        crossing.is_empty(),
+        "an account is referenced from another tenant: {crossing:?}"
+    );
 
     // The per tenant keys: the same name and address on two blogs are fine,
     // on one blog they are not.

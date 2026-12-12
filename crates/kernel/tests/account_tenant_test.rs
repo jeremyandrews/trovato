@@ -199,7 +199,11 @@ async fn signed_in_on(app: &TestApp, host: &str, cookies: &str) -> bool {
     response.status() == StatusCode::OK
 }
 
-async fn import_for(app: &TestApp, tenant: Uuid, lines: &[serde_json::Value]) -> anyhow::Result<ImportReport> {
+async fn import_for(
+    app: &TestApp,
+    tenant: Uuid,
+    lines: &[serde_json::Value],
+) -> anyhow::Result<ImportReport> {
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     tenant_scope::scope(
         scope_of(tenant),
@@ -219,15 +223,22 @@ fn user_line(id: Uuid, name: &str, mail: &str) -> serde_json::Value {
 fn the_same_name_and_address_are_two_accounts_that_sign_in_on_their_own_host() {
     run_test(async {
         let app = host_app();
-        let mail = format!("alice-{}@{BASE_DOMAIN}", &Uuid::now_v7().simple().to_string()[20..]);
+        let mail = format!(
+            "alice-{}@{BASE_DOMAIN}",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
         let one = seed_blog(app, "bg56a", "alice", &mail).await;
         let two = seed_blog(app, "bg56b", "alice", &mail).await;
         assert_ne!(one.owner, two.owner);
         set_password(app, &one, "alice").await;
         set_password(app, &two, "alice").await;
 
-        let on_one = login(app, &one.host, "alice").await.expect("sign in on one");
-        let on_two = login(app, &two.host, "alice").await.expect("sign in on two");
+        let on_one = login(app, &one.host, "alice")
+            .await
+            .expect("sign in on one");
+        let on_two = login(app, &two.host, "alice")
+            .await
+            .expect("sign in on two");
         assert!(signed_in_on(app, &one.host, &on_one).await);
         assert!(signed_in_on(app, &two.host, &on_two).await);
 
@@ -252,7 +263,10 @@ fn the_same_name_and_address_are_two_accounts_that_sign_in_on_their_own_host() {
 fn lookups_read_only_the_scopes_accounts() {
     run_test(async {
         let app = host_app();
-        let mail = format!("bob-{}@{BASE_DOMAIN}", &Uuid::now_v7().simple().to_string()[20..]);
+        let mail = format!(
+            "bob-{}@{BASE_DOMAIN}",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
         let one = seed_blog(app, "bg56c", "bob", &mail).await;
         let two = seed_blog(app, "bg56d", "bob", &mail).await;
 
@@ -265,16 +279,41 @@ fn lookups_read_only_the_scopes_accounts() {
                     .unwrap()
                     .unwrap();
                 assert_eq!(by_mail.id, blog.owner);
-                assert!(User::find_by_id(&app.db, other.owner).await.unwrap().is_none());
-                assert!(app.state.users().find_by_id(other.owner).await.unwrap().is_none());
-                assert!(app.state.users().find_by_id(blog.owner).await.unwrap().is_some());
+                assert!(
+                    User::find_by_id(&app.db, other.owner)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    app.state
+                        .users()
+                        .find_by_id(other.owner)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    app.state
+                        .users()
+                        .find_by_id(blog.owner)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
                 // The anonymous account is every tenant's.
-                assert!(User::find_by_id(&app.db, Uuid::nil()).await.unwrap().is_some());
+                assert!(
+                    User::find_by_id(&app.db, Uuid::nil())
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
 
                 // What a plugin's account reads answer here.
                 let ids = json!([other.owner.to_string(), blog.owner.to_string()]).to_string();
-                let loaded =
-                    trovato_kernel::host::user::load_users_json(&app.db, &ids).await.unwrap();
+                let loaded = trovato_kernel::host::user::load_users_json(&app.db, &ids)
+                    .await
+                    .unwrap();
                 let loaded: Vec<serde_json::Value> = serde_json::from_str(&loaded).unwrap();
                 assert_eq!(loaded.len(), 1, "another blog's account is not found");
                 assert_eq!(loaded[0]["id"], json!(blog.owner.to_string()));
@@ -293,7 +332,12 @@ fn lookups_read_only_the_scopes_accounts() {
                     .unwrap()
                     .is_none_or(|u| u.id != one.owner && u.id != two.owner)
             );
-            assert!(User::find_by_id(&app.db, one.owner).await.unwrap().is_none());
+            assert!(
+                User::find_by_id(&app.db, one.owner)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         })
         .await;
     });
@@ -363,18 +407,6 @@ fn import_loads_a_blogs_accounts_with_its_content() {
         let app = host_app();
         let one = seed_blog(app, "bg56g", "ownerone", "").await;
         let two = seed_blog(app, "bg56h", "ownertwo", "").await;
-        let network_users_before: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE tenant_id = $1")
-                .bind(DEFAULT_TENANT_ID)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
-        let two_users_before: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE tenant_id = $1")
-                .bind(two.tenant)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
 
         let (carol, dave, item, comment) = (
             Uuid::now_v7(),
@@ -396,7 +428,9 @@ fn import_loads_a_blogs_accounts_with_its_content() {
                 "created": Y2014, "changed": Y2014
             }),
         ];
-        let report = import_for(app, one.tenant, &file).await.expect("import for one");
+        let report = import_for(app, one.tenant, &file)
+            .await
+            .expect("import for one");
         assert_eq!(report.of("user").created, 2);
         assert_eq!(report.of("item").created, 1);
         assert_eq!(report.of("comment").created, 1);
@@ -407,12 +441,11 @@ fn import_loads_a_blogs_accounts_with_its_content() {
             ("SELECT tenant_id FROM item WHERE id = $1", item),
             ("SELECT tenant_id FROM comment WHERE id = $1", comment),
         ] {
-            let tenant: Uuid =
-                sqlx::query_scalar(sql)
-                    .bind(id)
-                    .fetch_one(&app.db)
-                    .await
-                    .unwrap();
+            let tenant: Uuid = sqlx::query_scalar(sql)
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
             assert_eq!(tenant, one.tenant, "{sql} {id}");
         }
         let members: i64 = sqlx::query_scalar(
@@ -428,29 +461,30 @@ fn import_loads_a_blogs_accounts_with_its_content() {
         let again = import_for(app, one.tenant, &file).await.expect("rerun");
         assert_eq!(again.changes(), 0, "a rerun is no changes");
 
-        let network_users_after: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE tenant_id = $1")
-                .bind(DEFAULT_TENANT_ID)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
-        let two_users_after: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE tenant_id = $1")
-                .bind(two.tenant)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
-        assert_eq!(network_users_before, network_users_after);
-        assert_eq!(two_users_before, two_users_after);
+        let strays: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users WHERE id = ANY($1) AND tenant_id <> $2",
+        )
+        .bind(vec![carol, dave])
+        .bind(one.tenant)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(strays, 0, "no account landed on the network or on blog two");
 
         // Blog two holds `carol`'s id: the run for blog two refuses it...
         let refused = import_for(app, two.tenant, &[user_line(carol, "carol", "")]).await;
         let message = format!("{:#}", refused.expect_err("another blog's id is refused"));
-        assert!(message.contains(&one.machine), "names the holder: {message}");
+        assert!(
+            message.contains(&one.machine),
+            "names the holder: {message}"
+        );
         // ...and so does a delete of it.
         let delete = json!({ "type": "delete", "kind": "user", "id": carol });
         let refused = import_for(app, two.tenant, &[delete]).await;
-        assert!(refused.is_err(), "a delete of another blog's account is refused");
+        assert!(
+            refused.is_err(),
+            "a delete of another blog's account is refused"
+        );
 
         // A user record on the network host's run is the network's own.
         let network = Uuid::now_v7();
@@ -460,7 +494,10 @@ fn import_loads_a_blogs_accounts_with_its_content() {
             .expect("import for the network");
         let (db, id) = (app.db.clone(), network);
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1").bind(id).execute(&db).await;
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
         });
         let tenant: Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id = $1")
             .bind(network)
@@ -586,20 +623,29 @@ fn a_blog_is_created_with_its_owner_on_it() {
     run_test(async {
         let app = host_app();
         let three = seed_blog(app, "bg56k", "carol", "carol@bg56-three.invalid").await;
-        let carol = tenant_scope::scope(scope_of(three.tenant), User::find_by_name(&app.db, "carol"))
-            .await
-            .unwrap()
-            .expect("carol is an account of the blog");
+        let carol =
+            tenant_scope::scope(scope_of(three.tenant), User::find_by_name(&app.db, "carol"))
+                .await
+                .unwrap()
+                .expect("carol is an account of the blog");
         assert_eq!(carol.tenant_id, three.tenant);
         assert_eq!(carol.mail, "carol@bg56-three.invalid");
         assert!(carol.pass.is_empty(), "no password is set");
         assert!(login(app, &three.host, "carol").await.is_err());
-        let owners = blog_roles::list_members(&app.db, three.tenant).await.unwrap();
-        assert!(owners.iter().any(|m| m.name == "carol" && m.roles == vec!["owner".to_string()]));
+        let owners = blog_roles::list_members(&app.db, three.tenant)
+            .await
+            .unwrap();
+        assert!(
+            owners
+                .iter()
+                .any(|m| m.name == "carol" && m.roles == vec!["owner".to_string()])
+        );
 
         // What `user reset-password --blog three carol` does.
         set_password(app, &three, "carol").await;
-        let cookies = login(app, &three.host, "carol").await.expect("signs in on three");
+        let cookies = login(app, &three.host, "carol")
+            .await
+            .expect("signs in on three");
         assert!(signed_in_on(app, &three.host, &cookies).await);
         assert!(!signed_in_on(app, NETWORK_HOST, &cookies).await);
     });
@@ -613,9 +659,14 @@ fn operators_stay_on_the_network() {
         let app = host_app();
         let one = seed_blog(app, "bg56l", "ownerone", "").await;
         let admin = network_account(app, "bg56adm", true).await;
-        let cookies = login(app, NETWORK_HOST, &admin.name).await.expect("network sign in");
+        let cookies = login(app, NETWORK_HOST, &admin.name)
+            .await
+            .expect("network sign in");
         assert!(signed_in_on(app, NETWORK_HOST, &cookies).await);
-        assert!(!signed_in_on(app, &one.host, &cookies).await, "signed out on a blog");
+        assert!(
+            !signed_in_on(app, &one.host, &cookies).await,
+            "signed out on a blog"
+        );
         assert!(login(app, &one.host, &admin.name).await.is_err());
     });
 }

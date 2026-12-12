@@ -378,7 +378,6 @@ pub fn scoped_sql(sql: &str) -> String {
     sql.replace("/*TENANT*/", &sql_filter("tenant_id"))
 }
 
-
 /// `sql` with [`sql_filter_account`] where the marker `/*ACCOUNT*/` stands.
 pub fn scoped_account_sql(sql: &str) -> String {
     sql.replace("/*ACCOUNT*/", &sql_filter_account(""))

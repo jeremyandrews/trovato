@@ -169,9 +169,9 @@ impl User {
 
     /// Find a user by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let user = sqlx::query_as::<_, User>(AssertSqlSafe(crate::tenant_scope::scoped_account_sql(
-            "SELECT * FROM users WHERE id = $1/*ACCOUNT*/",
-        )))
+        let user = sqlx::query_as::<_, User>(AssertSqlSafe(
+            crate::tenant_scope::scoped_account_sql("SELECT * FROM users WHERE id = $1/*ACCOUNT*/"),
+        ))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -189,9 +189,9 @@ impl User {
             "SELECT * FROM users WHERE id = ANY($1)/*ACCOUNT*/",
         )))
         .bind(ids)
-            .fetch_all(pool)
-            .await
-            .context("failed to fetch users by id")
+        .fetch_all(pool)
+        .await
+        .context("failed to fetch users by id")
     }
 
     /// The names of the users among `ids`, in one query.
@@ -211,20 +211,22 @@ impl User {
                 "SELECT id, name FROM users WHERE id = ANY($1)/*ACCOUNT*/",
             )))
             .bind(ids)
-                .fetch_all(pool)
-                .await
-                .context("failed to fetch user names")?;
+            .fetch_all(pool)
+            .await
+            .context("failed to fetch user names")?;
         Ok(rows.into_iter().collect())
     }
 
     /// Find a user by username (case-insensitive).
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
-        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE LOWER(name) = LOWER($1) AND tenant_id = $2")
-            .bind(name)
-            .bind(crate::tenant_scope::write_tenant())
-            .fetch_optional(pool)
-            .await
-            .context("failed to fetch user by name")?;
+        let user = sqlx::query_as::<_, User>(
+            "SELECT * FROM users WHERE LOWER(name) = LOWER($1) AND tenant_id = $2",
+        )
+        .bind(name)
+        .bind(crate::tenant_scope::write_tenant())
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch user by name")?;
 
         Ok(user)
     }
@@ -239,12 +241,14 @@ impl User {
         if mail.trim().is_empty() {
             return Ok(None);
         }
-        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE LOWER(mail) = LOWER($1) AND tenant_id = $2")
-            .bind(mail)
-            .bind(crate::tenant_scope::write_tenant())
-            .fetch_optional(pool)
-            .await
-            .context("failed to fetch user by mail")?;
+        let user = sqlx::query_as::<_, User>(
+            "SELECT * FROM users WHERE LOWER(mail) = LOWER($1) AND tenant_id = $2",
+        )
+        .bind(mail)
+        .bind(crate::tenant_scope::write_tenant())
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch user by mail")?;
 
         Ok(user)
     }
@@ -548,9 +552,9 @@ impl User {
         let users = sqlx::query_as::<_, User>(AssertSqlSafe(crate::tenant_scope::scoped_sql(
             "SELECT * FROM users WHERE 1=1/*TENANT*/ ORDER BY name",
         )))
-            .fetch_all(pool)
-            .await
-            .context("failed to list users")?;
+        .fetch_all(pool)
+        .await
+        .context("failed to list users")?;
 
         Ok(users)
     }
@@ -630,15 +634,14 @@ impl User {
 
     /// List users with pagination.
     pub async fn list_paginated(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
-        let users =
-            sqlx::query_as::<_, User>(AssertSqlSafe(crate::tenant_scope::scoped_sql(
-                "SELECT * FROM users WHERE 1=1/*TENANT*/ ORDER BY name LIMIT $1 OFFSET $2",
-            )))
-            .bind(limit)
-                .bind(offset)
-                .fetch_all(pool)
-                .await
-                .context("failed to list users")?;
+        let users = sqlx::query_as::<_, User>(AssertSqlSafe(crate::tenant_scope::scoped_sql(
+            "SELECT * FROM users WHERE 1=1/*TENANT*/ ORDER BY name LIMIT $1 OFFSET $2",
+        )))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await
+        .context("failed to list users")?;
 
         Ok(users)
     }
@@ -648,9 +651,9 @@ impl User {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(crate::tenant_scope::scoped_sql(
             "SELECT COUNT(*) FROM users WHERE 1=1/*TENANT*/",
         )))
-            .fetch_one(pool)
-            .await
-            .context("failed to count users")?;
+        .fetch_one(pool)
+        .await
+        .context("failed to count users")?;
 
         Ok(count)
     }

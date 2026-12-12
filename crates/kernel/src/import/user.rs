@@ -148,16 +148,15 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     .await
     .context("failed to look up the user")?;
 
-    let taken: Option<Uuid> =
-        sqlx::query_scalar(
-            "SELECT id FROM users WHERE lower(name) = lower($1) AND id <> $2 AND tenant_id = $3",
-        )
-        .bind(&name)
-        .bind(r.id)
-        .bind(run.tenant)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the name")?;
+    let taken: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE lower(name) = lower($1) AND id <> $2 AND tenant_id = $3",
+    )
+    .bind(&name)
+    .bind(r.id)
+    .bind(run.tenant)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up the name")?;
     if taken.is_some() {
         anyhow::bail!("Username '{name}' is already taken.");
     }
@@ -172,9 +171,9 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .bind(&mail)
         .bind(r.id)
         .bind(run.tenant)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the email address")?
+        .fetch_optional(&mut *run.tx)
+        .await
+        .context("failed to look up the email address")?
     };
     if taken.is_some() {
         anyhow::bail!("Email '{mail}' is already in use.");
@@ -218,15 +217,14 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         pass,
     };
     let missing_roles: Vec<Uuid> = {
-        let held: Vec<Uuid> =
-            sqlx::query_scalar(
-                "SELECT role_id FROM user_roles WHERE user_id = $1 \
+        let held: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT role_id FROM user_roles WHERE user_id = $1 \
                  UNION SELECT role_id FROM user_tenant_role WHERE user_id = $1",
-            )
-            .bind(r.id)
-            .fetch_all(&mut *run.tx)
-            .await
-            .context("failed to read the user's roles")?;
+        )
+        .bind(r.id)
+        .fetch_all(&mut *run.tx)
+        .await
+        .context("failed to read the user's roles")?;
         roles.into_iter().filter(|r| !held.contains(r)).collect()
     };
     if stored.as_ref() == Some(&wanted) && missing_roles.is_empty() {

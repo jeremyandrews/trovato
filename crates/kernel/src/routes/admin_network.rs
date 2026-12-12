@@ -386,8 +386,14 @@ async fn create_blog(
         errors.push(ValidationError::field("name", "Enter a display name."));
     }
     if values.owner.is_empty() {
-        errors.push(ValidationError::field("owner", "Enter the owner's username."));
-    } else if values.owner.eq_ignore_ascii_case(crate::models::user::ANONYMOUS_DISPLAY_NAME) {
+        errors.push(ValidationError::field(
+            "owner",
+            "Enter the owner's username.",
+        ));
+    } else if values
+        .owner
+        .eq_ignore_ascii_case(crate::models::user::ANONYMOUS_DISPLAY_NAME)
+    {
         errors.push(ValidationError::field(
             "owner",
             "That username is reserved. Choose another.",
