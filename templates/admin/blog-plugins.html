@@ -1,6 +1,5 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
-{% import "admin/macros/icons.html" as icons %}
 {#- A blog's own plugin screen (routes::admin_blog_plugins), on a blog's own
     host only. Context: plugins (name, label, description, enabled,
     switchable), actions_form (the form every switch button joins),
@@ -30,7 +29,7 @@
                     {% if plugin.switchable %}
                         {% if plugin.enabled %}{{ list::status(label=t(s="On"), kind="done") }}{% else %}{{ list::status(label=t(s="Off"), kind="attention") }}{% endif %}
                     {% else %}
-                        <span class="list-status list-status--done"><span class="icon-chip" aria-hidden="true">{{ icons::icon(name="lock") }}</span>{{ t(s="On, locked") }}</span>
+                        {{ list::status(label=t(s="On, locked"), kind="done") }}
                         <br><span class="description">{{ t(s="The network requires this plugin on every blog.") }}</span>
                     {% endif %}
                 </td>
