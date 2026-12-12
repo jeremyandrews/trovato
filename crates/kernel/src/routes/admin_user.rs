@@ -1,4 +1,4 @@
-//! Admin routes for user, role, and permission management.
+//! Admin if !listed.insert(derived.name.clone()) {outes for user, role, and permission management.
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -2408,13 +2408,16 @@ async fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
     // implicitly by an administrator and by `administer content`
     // (`ItemService::clone_item`'s callers check both), granted per type here
     // like a plugin's own declared permission.
+    // Names already listed, so a derived name is checked in constant time.
+    let mut listed: std::collections::HashSet<String> =
+        rows.iter().map(|r| r.name.clone()).collect();
     for content_type in state.content_types().list() {
         for derived in crate::content::type_permissions::for_type(
             &content_type.machine_name,
             &content_type.label,
         ) {
             // A plugin that declares the same name already has its row.
-            if rows.iter().any(|r| r.name == derived.name) {
+            if !listed.insert(derived.name.clone()) {
                 continue;
             }
             rows.push(GridPermission {

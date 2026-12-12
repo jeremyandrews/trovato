@@ -1099,6 +1099,39 @@ mod tests {
         }
     }
 
+    /// On an Accessible or Internal stage, a signed in author still reaches
+    /// their own item through the own permissions, and another author does
+    /// not.
+    #[test]
+    fn an_author_reaches_their_own_item_on_a_non_live_stage() {
+        for visibility in [
+            StageVisibilityFact::Accessible,
+            StageVisibilityFact::Internal,
+        ] {
+            let stage = StageFacts::Found {
+                machine_name: "review".to_string(),
+                visibility,
+            };
+            for op in ["view", "edit", "delete"] {
+                let own = format!("{op} own news");
+                let mut mine = news_facts(op, &[&own], 7);
+                mine.stage = stage.clone();
+                assert_eq!(
+                    decide_item_access(&mine),
+                    AccessDecision::allow(AccessStep::RoleOwn),
+                    "{op} on {visibility:?}"
+                );
+                let mut theirs = news_facts(op, &[&own], 9);
+                theirs.stage = stage.clone();
+                assert_eq!(
+                    decide_item_access(&theirs),
+                    AccessDecision::deny(AccessStep::NoGrant),
+                    "{op} on {visibility:?}, another author"
+                );
+            }
+        }
+    }
+
     /// The `{op} {type} content` names grant on any author's item.
     #[test]
     fn the_derived_type_content_names_grant_as_they_say() {
