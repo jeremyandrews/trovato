@@ -898,7 +898,7 @@ impl TestApp {
         // A blog that holds an account of that name already (the copy a second
         // blog made for a shared owner) gets the password of the one that has
         // it, and nothing moves.
-        let held = sqlx::query(
+        sqlx::query(
             "UPDATE users u SET pass = other.pass FROM \
                (SELECT pass FROM users WHERE LOWER(name) = LOWER($1) AND pass <> '' LIMIT 1) other \
              WHERE LOWER(u.name) = LOWER($1) AND u.tenant_id = $2 AND u.pass = ''",
@@ -907,8 +907,7 @@ impl TestApp {
         .bind(tenant.id)
         .execute(&self.db)
         .await
-        .expect("Failed to give the blog's account a password")
-        .rows_affected();
+        .expect("Failed to give the blog's account a password");
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM users WHERE LOWER(name) = LOWER($1) AND tenant_id = $2)",
         )
@@ -917,17 +916,35 @@ impl TestApp {
         .fetch_one(&self.db)
         .await
         .expect("Failed to look up the blog's account");
-        let _ = held;
         if exists {
             return;
         }
-        sqlx::query("UPDATE users SET tenant_id = $2 WHERE LOWER(name) = LOWER($1) AND tenant_id = $3")
-            .bind(name)
-            .bind(tenant.id)
-            .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
-            .execute(&self.db)
-            .await
-            .expect("Failed to put the test account on the blog");
+        // A network account moves to the blog, keeping its id.
+        let moved = sqlx::query(
+            "UPDATE users SET tenant_id = $2 WHERE LOWER(name) = LOWER($1) AND tenant_id = $3",
+        )
+        .bind(name)
+        .bind(tenant.id)
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        .execute(&self.db)
+        .await
+        .expect("Failed to put the test account on the blog")
+        .rows_affected();
+        if moved > 0 {
+            return;
+        }
+        // One of another blog's: the person signs in here too, as a second
+        // account of this blog with the same name and password.
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+             SELECT gen_random_uuid(), name, pass, '', 1, $2 FROM users \
+             WHERE LOWER(name) = LOWER($1) AND tenant_id <> $2 AND pass <> '' LIMIT 1",
+        )
+        .bind(name)
+        .bind(tenant.id)
+        .execute(&self.db)
+        .await
+        .expect("Failed to copy the test account onto the blog");
     }
 
     /// Make the network account `user_id` an account of the blog `tenant`: the

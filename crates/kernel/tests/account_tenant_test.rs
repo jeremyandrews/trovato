@@ -461,14 +461,13 @@ fn import_loads_a_blogs_accounts_with_its_content() {
         let again = import_for(app, one.tenant, &file).await.expect("rerun");
         assert_eq!(again.changes(), 0, "a rerun is no changes");
 
-        let strays: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM users WHERE id = ANY($1) AND tenant_id <> $2",
-        )
-        .bind(vec![carol, dave])
-        .bind(one.tenant)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+        let strays: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ANY($1) AND tenant_id <> $2")
+                .bind(vec![carol, dave])
+                .bind(one.tenant)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert_eq!(strays, 0, "no account landed on the network or on blog two");
 
         // Blog two holds `carol`'s id: the run for blog two refuses it...

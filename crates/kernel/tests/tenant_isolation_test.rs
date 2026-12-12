@@ -3567,7 +3567,13 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
         // upload on A is attached.
         let (_, tenant_a) = seed_blog(app, "bg4e-out-a", admin).await;
         let file_b2 = file_on(app, tenant_b, admin, &format!("out-b2-{m}.txt")).await;
-        let file_a = file_on(app, tenant_a, admin, &format!("out-a-{m}.txt")).await;
+        let file_a = file_on(
+            app,
+            tenant_a,
+            trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
+            &format!("out-a-{m}.txt"),
+        )
+        .await;
         let editor = UserContext::authenticated(
             trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
             vec![
@@ -3589,7 +3595,9 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
                     CreateItem {
                         item_type: ITEM_TYPE.to_string(),
                         title: format!("editor-{m}"),
-                        author_id: trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
+                        author_id: trovato_kernel::services::tenant_service::blog_account_id(
+                            tenant_a, admin,
+                        ),
                         status: Some(1),
                         promote: Some(0),
                         sticky: Some(0),
@@ -4671,12 +4679,11 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
             ),
             (
                 "B's file's path",
-                vec![
-                    json!({"type": "file", "id": Uuid::now_v7(), "owner_id": admin,
+                vec![json!({"type": "file", "id": Uuid::now_v7(),
+                            "owner_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
                             "path": file_b.uri.trim_start_matches("local://"),
                             "filename": "b458.txt", "mime_type": "text/plain",
-                            "created": 1_388_534_400}),
-                ],
+                            "created": 1_388_534_400})],
                 "another site",
                 Some(file_b.id),
             ),
@@ -4694,12 +4701,10 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
             (
                 // Accounts belong to one blog: a job for A names none of B's.
                 "an account of B's",
-                vec![
-                    json!({"type": "user",
+                vec![json!({"type": "user",
                             "id": trovato_kernel::services::tenant_service::blog_account_id(tenant_b, admin),
                             "name": format!("b458_{m}"),
-                            "mail": format!("b458_{m}@example.com"), "created": 1_388_534_400}),
-                ],
+                            "mail": format!("b458_{m}@example.com"), "created": 1_388_534_400})],
                 "belongs to the site",
                 None,
             ),
@@ -7109,8 +7114,9 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
         let (_host_b, tenant_b) = seed_blog(app, "bg4i-eb", admin).await;
         let machine_a = machine_name_of(app, tenant_a).await;
         let machine_b = machine_name_of(app, tenant_b).await;
-        // The editor is a member of B too, as an author there.
-        member_of(app, tenant_b, &editor, &[blog_roles::AUTHOR]).await;
+        // An author of B's own (an account belongs to one blog, so not the editor).
+        let author_b = account(app, "authorb").await;
+        member_of(app, tenant_b, &author_b, &[blog_roles::AUTHOR]).await;
 
         let role = blog_roles::add_role(&app.db, &machine_a, "editor", &["edit any content"])
             .await
@@ -9248,15 +9254,21 @@ fn an_operator_assigned_plugin_runs_only_where_the_operator_put_it() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        // Each blog's owner is an account of that blog.
         let owner = plain_user(app).await;
+        let owner_b = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-oa", owner.id).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4m-ob", owner.id).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4m-ob", owner_b.id).await;
         let machine_a = machine_of(app, tenant_a).await;
         catalogue(app, BlogPolicy::OperatorAssigned).await;
         let installed = app.state.network_enabled_plugins();
         let member = |tenant: Uuid, enabled: bool| {
             let installed = installed.clone();
-            let owner = owner.clone();
+            let owner = if tenant == tenant_b {
+                owner_b.clone()
+            } else {
+                owner.clone()
+            };
             tenant_scope::scope(scope_of(tenant), async move {
                 let context =
                     trovato_kernel::routes::helpers::user_context_for(&app.state, &owner).await;

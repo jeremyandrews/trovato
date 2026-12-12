@@ -193,11 +193,7 @@ pub async fn create_blog_with_new_owner(
 /// was free. Free is a default tenant account with no administrator flag, no
 /// network role and no row of the network's it authored or owns; the
 /// seeded network membership goes with the move.
-async fn adopt_account(
-    tx: &mut sqlx::PgConnection,
-    source: Uuid,
-    tenant: Uuid,
-) -> Result<bool> {
+async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) -> Result<bool> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
     let moved = sqlx::query(
         "UPDATE users SET tenant_id = $2 \
