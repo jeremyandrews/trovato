@@ -1,4 +1,4 @@
-// Tes!listed.iter().any(|t| t.name == "stage_publish")s are allowed to use unwrap/expect freely.
+// Tests are allowed to use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The MCP server serves the kernel's tool registry through the kernel's
 //! invoker (B419a): the same names and schemas as `/api/v1/tools`, and one
@@ -78,7 +78,7 @@ fn a_user_without_the_permission_does_not_see_the_tool_over_mcp_and_is_refused()
         let server = ctx.unprivileged_mcp_server();
         let listed = server.list_tool_models().await.expect("tools/list");
         assert!(
-            !listed.iter().any(|t| t.name == "item_create"),
+            !listed.iter().any(|t| t.name == "stage_publish"),
             "{:?}",
             listed
                 .iter()
