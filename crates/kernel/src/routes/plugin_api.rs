@@ -354,11 +354,12 @@ pub fn build_plugin_routes(
                 "registered plugin route"
             );
         }
-        let (Some(real), Some(stand_in)) = (real, stand_in) else {
+        let (Some(real), Some(stand_in), Some(entry)) = (real, stand_in, kept.first()) else {
             continue;
         };
 
-        let Some(with_route) = try_route(&router, &path, real) else {
+        // Every entry kept here has this path.
+        let Some(with_route) = try_route(&router, |router| router.route(&entry.path, real)) else {
             report.extend(
                 kept.iter()
                     .flat_map(|entry| &entry.entries)
@@ -367,7 +368,7 @@ pub fn build_plugin_routes(
             continue;
         };
         if let Some(current) = &beside {
-            match try_route(current, &path, stand_in) {
+            match try_route(current, |router| router.route(&entry.path, stand_in)) {
                 Some(next) => beside = Some(next),
                 None => {
                     report.extend(
@@ -427,20 +428,16 @@ fn warn_skipped_once(skipped: &SkippedRoute) {
     }
 }
 
-/// `router` with `method_router` at `path`, or `None` when axum refuses it
-/// (a malformed path, or one conflicting with a route already there): axum
-/// says so by panicking, and the panic is contained here, on a copy, so the
-/// router passed in is left as it was.
+/// `add` applied to a copy of `router`, or `None` when axum refuses the
+/// route it adds (a malformed path, or one conflicting with a route already
+/// there): axum says so by panicking, and the panic is contained here, on
+/// the copy, so the router passed in is left as it was.
 fn try_route(
     router: &Router<AppState>,
-    path: &str,
-    method_router: MethodRouter<AppState>,
+    add: impl FnOnce(Router<AppState>) -> Router<AppState>,
 ) -> Option<Router<AppState>> {
     let copy = router.clone();
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        copy.route(path, method_router)
-    }))
-    .ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || add(copy))).ok()
 }
 
 /// `existing` with `handler` added for `method`, one of the four
