@@ -116,6 +116,38 @@ trovato blog plugin enable default <plugin>
 `required` (the default) and `network_only` plugins run on the network host as
 before.
 
+## MCP is served by the site; `trovato-mcp` is gone
+
+**Who this affects:** every site that ran `trovato-mcp` (an MCP client started
+it with `kubectl exec -i`, or an installed copy of the binary), and every image
+or script that names `/app/trovato-mcp`.
+
+**What changed:** the kernel serves MCP over Streamable HTTP at `/mcp`. The
+`trovato-mcp` binary, the `crates/mcp-server` crate and `/app/trovato-mcp` in
+the release image are removed. A client no longer needs a shell in the pod or
+a database or Redis credential: it needs the site's URL and an API token.
+
+**What to do:** in each MCP client, replace the command that started
+`trovato-mcp` with the HTTP endpoint, for Claude Code:
+
+```sh
+claude mcp add --transport http mysite https://<site>/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Use the token you already made at `/user/tokens` (the same token works). Other
+clients, and STDIO only clients through a bridge, are in `docs/mcp.md`. Remove
+the token Secret mounted into the pod for `--token-file`, and any `pods/exec`
+role that existed only to launch the server. Behind a proxy, make sure
+`/mcp` is forwarded with its `Authorization` header and that responses are not
+buffered (the endpoint streams server sent events).
+
+**Also new:** the site setting `mcp_enabled` (on when unset) turns `/mcp` off;
+a request carrying an `Origin` that is not the site's host is refused.
+
+**To find out before upgrading** whether you are affected: search your MCP
+client configurations and deployment files for `trovato-mcp`.
+
 ## Page builder access
 
 **Who this affects:** every site. Fresh installations enable the

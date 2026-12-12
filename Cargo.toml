@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/kernel",
     "crates/doc-convert",
-    "crates/mcp-server",
     "crates/money",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
@@ -157,7 +156,6 @@ exclude = ["crates/pagefind-harness"]
 default-members = [
     "crates/kernel",
     "crates/doc-convert",
-    "crates/mcp-server",
     "crates/money",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",

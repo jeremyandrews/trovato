@@ -9,7 +9,7 @@
 # prepare` reduces the workspace to its manifests and lockfile (workspace
 # member versions masked, so a version bump is not a dependency change), and
 # `cargo chef cook` builds exactly the dependencies `cargo build --release
-# --bin trovato --bin trovato-mcp` needs. The layer is only rebuilt when Cargo.toml or
+# --bin trovato` needs. The layer is only rebuilt when Cargo.toml or
 # Cargo.lock change, or the base image moves.
 #
 # Measured on the CI Cluster job, which builds this file on every pull request:
@@ -53,15 +53,14 @@ RUN cargo chef prepare --recipe-path recipe.json
 # builds and caches this stage by name.
 FROM chef AS cook
 COPY --from=planner /usr/src/trovato/recipe.json recipe.json
-RUN cargo chef cook --release --bin trovato --bin trovato-mcp --recipe-path recipe.json
+RUN cargo chef cook --release --bin trovato --recipe-path recipe.json
 
 FROM cook AS builder
 COPY . .
 
-# The kernel, and the MCP server (crates/mcp-server), a STDIO server an
-# operator runs inside the pod with `kubectl exec -i` (docs/deployment/multi-server.md,
+# The kernel, which serves MCP itself at /mcp (docs/deployment/multi-server.md,
 # What the image carries).
-RUN cargo build --release --bin trovato --bin trovato-mcp
+RUN cargo build --release --bin trovato
 
 RUN cargo build --target wasm32-wasip1 --release \
     -p trovato_blog -p trovato_media -p trovato_redirects \
@@ -88,7 +87,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY --from=builder /usr/src/trovato/target/release/trovato .
-COPY --from=builder /usr/src/trovato/target/release/trovato-mcp .
 
 # Assemble plugin directories: WASM binary + metadata + migrations + the
 # plugin's assets (page builder components, templates, static files).

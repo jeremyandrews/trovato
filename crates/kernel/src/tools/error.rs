@@ -1,5 +1,5 @@
 //! The one typed error every tool invocation ends in, and its mapping onto
-//! the JSON API. The MCP mapping lives in `trovato-mcp`.
+//! the JSON API. The MCP mapping lives in `crate::mcp::server`.
 
 use axum::http::StatusCode;
 

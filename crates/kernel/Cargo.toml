@@ -14,6 +14,8 @@ name = "trovato"
 path = "src/main.rs"
 
 [dependencies]
+# MCP over Streamable HTTP at `/mcp` (B419f): the pinned rmcp, server side only.
+rmcp = { version = "3.10", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 trovato-doc-convert = { path = "../doc-convert" }
 tempfile = "3"
@@ -120,6 +122,8 @@ test-hooks = []
 workspace = true
 
 [dev-dependencies]
+# The MCP client the `/mcp` tests drive the kernel with, over real HTTP (B419f).
+rmcp = { version = "3.10", default-features = false, features = ["server", "macros", "client", "transport-streamable-http-client-reqwest"] }
 # The in-memory span exporter, for the export tests.
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }
 # Parses the RSS and Atom the feed routes emit, so the feed tests check them
