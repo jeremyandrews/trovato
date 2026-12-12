@@ -466,9 +466,9 @@ impl SiteConfig {
     }
 
     /// The site name the current request or job shows: a blog's own on its
-    /// host or in its job, else the network's ([`Self::shown_here`]). What
-    /// every page, mail and prompt naming the site reads; [`Self::site_name`]
-    /// is the network's own, for the network's settings form.
+    /// host or in its job, else the network's, in one statement. What every
+    /// page, mail and prompt naming the site reads; [`Self::site_name`] is
+    /// the network's own, for the network's settings form.
     pub async fn site_name_here<'e>(pool: impl sqlx::PgExecutor<'e>) -> Result<String> {
         Ok(Self::shown_here(pool, "site_name")
             .await?
