@@ -3714,7 +3714,6 @@ async fn run_search_command(action: SearchAction) -> Result<()> {
     Ok(())
 }
 
-/// `trovato references rebuild`.
 /// `trovato domain check`: report, change nothing, exit 1 when an account
 /// would be locked out.
 async fn run_domain_command(action: DomainAction) -> Result<()> {
@@ -3745,6 +3744,7 @@ async fn run_domain_command(action: DomainAction) -> Result<()> {
     Ok(())
 }
 
+/// `trovato references rebuild`.
 async fn run_references_command(action: ReferencesAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)

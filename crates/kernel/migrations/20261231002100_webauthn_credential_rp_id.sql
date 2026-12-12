@@ -12,3 +12,10 @@
 -- on startup (`WebauthnCredential::backfill_rp_id`), idempotently.
 ALTER TABLE webauthn_credentials
     ADD COLUMN IF NOT EXISTS rp_id TEXT NOT NULL DEFAULT '';
+
+-- The startup backfill looks for unmarked rows on every start; this keeps that
+-- lookup bounded once none remain. Only unmarked rows are indexed, so it is
+-- empty after the first start.
+CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_rp_id_unset
+    ON webauthn_credentials (id)
+    WHERE rp_id = '';

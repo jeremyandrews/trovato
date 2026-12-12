@@ -211,29 +211,39 @@ fn backfill_records_the_rp_id_once() {
     common::run_test(async {
         let app = TestApp::new().await;
         let (_name, id, _cookies, _auth) = user_with_passkey(&app, first_origin(&app)).await;
+        let rp = app.state.webauthn_settings().rp_id.clone();
+        // The marker, the backfill and the reads all happen in one uncommitted
+        // transaction: another test's startup backfill, running on the shared
+        // database, can neither consume the marker nor see it.
+        let mut tx = app.db.begin().await.unwrap();
         sqlx::query("UPDATE webauthn_credentials SET rp_id = '' WHERE user_id = $1")
             .bind(id)
-            .execute(&app.db)
+            .execute(&mut *tx)
             .await
             .unwrap();
-        // Scoped to this user's row by checking only it afterwards: other tests'
-        // rows are the same site's and get the same value.
-        let rp = app.state.webauthn_settings().rp_id.clone();
-        let changed = trovato_kernel::models::WebauthnCredential::backfill_rp_id(&app.db, &rp)
+        let changed = trovato_kernel::models::WebauthnCredential::backfill_rp_id(&mut *tx, &rp)
             .await
             .unwrap();
         assert!(changed >= 1);
         let stored: String =
             sqlx::query_scalar("SELECT rp_id FROM webauthn_credentials WHERE user_id = $1")
                 .bind(id)
-                .fetch_one(&app.db)
+                .fetch_one(&mut *tx)
                 .await
                 .unwrap();
         assert_eq!(stored, rp);
-        let again = trovato_kernel::models::WebauthnCredential::backfill_rp_id(&app.db, &rp)
+        // A second run, even under another RP ID, leaves the recorded one alone.
+        trovato_kernel::models::WebauthnCredential::backfill_rp_id(&mut *tx, "other.example.test")
             .await
             .unwrap();
-        assert_eq!(again, 0, "idempotent");
+        let again: String =
+            sqlx::query_scalar("SELECT rp_id FROM webauthn_credentials WHERE user_id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(again, rp, "idempotent: a recorded RP ID is never rewritten");
+        tx.rollback().await.unwrap();
     });
 }
 
@@ -350,5 +360,70 @@ fn a_passkey_of_the_old_rp_id_signs_in_from_the_new_origin_through_related_origi
             "{}",
             text_body(finish).await
         );
+    });
+}
+
+/// A passwordless account with one working and one stale passkey must not be
+/// able to remove the working one: the stale one is never offered at sign in,
+/// so it is no way in. Removing the stale one is fine.
+#[test]
+fn the_last_working_passkey_cannot_be_removed_while_a_stale_one_remains() {
+    common::run_test(async {
+        let app = TestApp::new().await;
+        let (_name, id, cookies, _auth) = user_with_passkey(&app, first_origin(&app)).await;
+        sqlx::query(
+            "INSERT INTO webauthn_credentials (user_id, credential_id, passkey_json, rp_id)
+             VALUES ($1, $2, '{}'::jsonb, 'old.example.test')",
+        )
+        .bind(id)
+        .bind(format!("stale-{}", Uuid::now_v7()))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE users SET pass = '' WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.users().invalidate(id);
+
+        let working: Uuid = sqlx::query_scalar(
+            "SELECT id FROM webauthn_credentials WHERE user_id = $1 AND rp_id <> 'old.example.test'",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let stale: Uuid = sqlx::query_scalar(
+            "SELECT id FROM webauthn_credentials WHERE user_id = $1 AND rp_id = 'old.example.test'",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+
+        let csrf = csrf_token(&app, &cookies).await;
+        let refused = app
+            .request_with_cookies(
+                Request::post(format!("/user/passkeys/{working}/revoke"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let csrf = csrf_token(&app, &cookies).await;
+
+        let allowed = app
+            .request_with_cookies(
+                Request::post(format!("/user/passkeys/{stale}/revoke"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
     });
 }

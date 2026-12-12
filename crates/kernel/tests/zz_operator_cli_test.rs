@@ -3326,6 +3326,28 @@ async fn domain_check_names_the_passwordless_accounts_a_move_would_lock_out() {
         "{}",
         ran.all()
     );
+
+    // A key already of another RP ID is not a new loss: checking the settings
+    // the site runs today reports none.
+    seed_account(
+        db.pool(),
+        "dc_erin",
+        "$argon2-placeholder",
+        Some("old.example.test"),
+    )
+    .await;
+    let ran = run(
+        &db.url(),
+        &["domain", "check", "--site-url", "http://localhost:3000"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("0 of 4 passkeys would stop working"),
+        "{}",
+        ran.all()
+    );
 }
 
 #[tokio::test]

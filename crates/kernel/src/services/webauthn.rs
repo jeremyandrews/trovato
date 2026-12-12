@@ -107,6 +107,38 @@ pub struct RelyingPartySettings {
     pub rp_id: String,
     /// Extra origins (scheme, host and port) a ceremony may run from.
     pub related_origins: Vec<String>,
+    /// The `/.well-known/webauthn` body, serialized once at resolve time.
+    well_known_body: Option<String>,
+}
+
+/// A plausible DNS name: dot separated labels of letters, digits and hyphens,
+/// none empty or starting or ending with a hyphen.
+fn is_domain_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Whether `name` is a public suffix a browser refuses as an RP ID: a single
+/// label (`com`) or a country code second level such as `co.uk`. Without a
+/// public suffix list this recognises those shapes, not every suffix; the
+/// browser has the final say.
+fn is_public_suffix(name: &str) -> bool {
+    const SECOND_LEVEL: [&str; 10] = [
+        "co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go",
+    ];
+    let labels: Vec<&str> = name.split('.').collect();
+    match labels.as_slice() {
+        [single] => *single != "localhost",
+        [second, tld] => tld.len() == 2 && SECOND_LEVEL.contains(second),
+        _ => false,
+    }
 }
 
 fn is_ip_host(host: &str) -> bool {
@@ -123,14 +155,14 @@ impl RelyingPartySettings {
     /// RP ID is not an error here (passkeys are then disabled, as before).
     ///
     /// A related origin must be `https://`; `http://localhost` is also accepted
-    /// because a browser treats localhost as a secure context (development and
-    /// tests).
+    /// when `SITE_URL` is itself plain HTTP (development and tests).
     ///
     /// # Errors
     ///
     /// The message names the variable that is wrong.
     pub fn resolve(site_url: &str, rp_id: Option<&str>, related: &[String]) -> Result<Self> {
         let host = rp_id_from_site_url(site_url)?;
+        let site_is_plain_http = Url::parse(site_url).is_ok_and(|u| u.scheme() == "http");
         let mut origins: Vec<String> = Vec::new();
         for raw in related {
             let raw = raw.trim();
@@ -140,7 +172,10 @@ impl RelyingPartySettings {
             let url = Url::parse(raw).with_context(|| {
                 format!("WEBAUTHN_RELATED_ORIGINS: {raw} is not a valid origin")
             })?;
-            let local_http = url.scheme() == "http" && url.host_str() == Some("localhost");
+            // Plain HTTP localhost is a development setup: allowed only when
+            // `SITE_URL` itself is plain HTTP, never beside an https site.
+            let local_http =
+                url.scheme() == "http" && url.host_str() == Some("localhost") && site_is_plain_http;
             if url.scheme() != "https" && !local_http {
                 anyhow::bail!(
                     "WEBAUTHN_RELATED_ORIGINS: {raw} is not an https:// origin; browsers only \
@@ -173,7 +208,16 @@ impl RelyingPartySettings {
                         "WEBAUTHN_RP_ID: {r} is an IP address; a relying party id must be a domain"
                     );
                 }
-                let parent = host.ends_with(&format!(".{r}")) && r.contains('.');
+                if !is_domain_name(&r) {
+                    anyhow::bail!("WEBAUTHN_RP_ID: {r} is not a valid domain name");
+                }
+                if r != host && is_public_suffix(&r) {
+                    anyhow::bail!(
+                        "WEBAUTHN_RP_ID: {r} is a public suffix, which a browser refuses as a \
+                         relying party id"
+                    );
+                }
+                let parent = host.ends_with(&format!(".{r}"));
                 if r != host && !parent && origins.is_empty() {
                     anyhow::bail!(
                         "WEBAUTHN_RP_ID: {r} is neither the host of SITE_URL ({host}) nor a \
@@ -184,11 +228,14 @@ impl RelyingPartySettings {
                 r
             }
         };
-        Ok(Self {
+        let mut settings = Self {
             site_url: site_url.to_string(),
             rp_id,
             related_origins: origins,
-        })
+            well_known_body: None,
+        };
+        settings.well_known_body = settings.well_known().map(|doc| doc.to_string());
+        Ok(settings)
     }
 
     /// The origin of `SITE_URL`.
@@ -196,6 +243,12 @@ impl RelyingPartySettings {
         Url::parse(&self.site_url)
             .ok()
             .map(|u| u.origin().ascii_serialization())
+    }
+
+    /// The document as serialized once at resolve time; `None` when no related
+    /// origins are configured. The route serves this, so a request does no work.
+    pub fn well_known_body(&self) -> Option<&str> {
+        self.well_known_body.as_deref()
     }
 
     /// The `/.well-known/webauthn` document, or `None` when no related origins
@@ -398,6 +451,52 @@ mod tests {
                 &related(&["http://localhost:4000"])
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_malformed_or_public_suffix_rp_id_is_refused_even_with_related_origins() {
+        let origins = related(&["https://x.example.test"]);
+        for bad in ["bad host", "a..b", "-a.test", "co.uk", "com"] {
+            let err =
+                RelyingPartySettings::resolve("https://shop.example.co.uk", Some(bad), &origins)
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains("WEBAUTHN_RP_ID"), "{bad}: {err}");
+        }
+        let err = RelyingPartySettings::resolve("https://shop.example.co.uk", Some("co.uk"), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("WEBAUTHN_RP_ID"), "{err}");
+        assert!(
+            RelyingPartySettings::resolve("https://shop.example.co.uk", Some("example.co.uk"), &[])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn plain_http_localhost_is_refused_beside_an_https_site() {
+        let err = RelyingPartySettings::resolve(
+            "https://example.test",
+            None,
+            &related(&["http://localhost:4000"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("WEBAUTHN_RELATED_ORIGINS"), "{err}");
+    }
+
+    #[test]
+    fn the_well_known_body_is_prepared_once() {
+        let s = RelyingPartySettings::resolve(
+            "https://new.example.test",
+            Some("old.example.test"),
+            &related(&["https://new.example.test"]),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(s.well_known_body().unwrap()).unwrap(),
+            s.well_known().unwrap()
         );
     }
 

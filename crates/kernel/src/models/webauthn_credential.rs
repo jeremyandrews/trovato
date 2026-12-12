@@ -233,6 +233,45 @@ impl WebauthnCredential {
         Ok(count)
     }
 
+    /// How many of an account's credentials work under `active_rp_id` (see
+    /// [`Self::works_under`]). The recovery-path invariant counts these, not
+    /// every row: a passkey of another RP ID is never offered at sign in.
+    pub async fn count_working_for_user(
+        pool: &PgPool,
+        user_id: Uuid,
+        active_rp_id: &str,
+    ) -> Result<i64> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM webauthn_credentials \
+             WHERE user_id = $1 AND (rp_id = '' OR rp_id = $2)",
+        )
+        .bind(user_id)
+        .bind(active_rp_id)
+        .fetch_one(pool)
+        .await
+        .context("failed to count working webauthn credentials")?;
+        Ok(count)
+    }
+
+    /// Whether an account has any credential that does not work under
+    /// `active_rp_id`. One boolean, no credential rows.
+    pub async fn has_stale_for_user(
+        pool: &PgPool,
+        user_id: Uuid,
+        active_rp_id: &str,
+    ) -> Result<bool> {
+        let (stale,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM webauthn_credentials \
+             WHERE user_id = $1 AND rp_id <> '' AND rp_id <> $2)",
+        )
+        .bind(user_id)
+        .bind(active_rp_id)
+        .fetch_one(pool)
+        .await
+        .context("failed to check for passkeys of another RP ID")?;
+        Ok(stale)
+    }
+
     /// Look one up by its row id, scoped to an owner so a handler can never
     /// address another account's credential by guessing an id.
     pub async fn find_owned(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result<Option<Self>> {

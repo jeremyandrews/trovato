@@ -35,7 +35,12 @@ allows the ceremony. This needs:
   that path);
 - a browser that supports related origin requests: Chrome and Edge 128 and
   later, Safari 18 and later. Firefox does not yet; there the old passkeys do
-  not work and users sign in another way and add a passkey.
+  not work, and neither does registering a new one while the old RP ID is kept
+  (it is the old RP ID that the browser refuses on the new origin). Those users
+  sign in another way, and need the other choice below to get a passkey again.
+
+The kernel also accepts a ceremony whose page origin is `https://<old RP ID>`
+itself, because the WebAuthn library always allows the RP ID's own origin.
 
 Browsers also cap the number of distinct labels they accept across related
 origins, so list only the origins you need. Origins must be `https://`.

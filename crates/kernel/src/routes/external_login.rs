@@ -380,6 +380,7 @@ async fn finish(
         setup_session(session, id, false)
             .await
             .map_err(|_| anyhow::anyhow!("session failed"))?;
+        super::webauthn::notify_stale_passkeys(state, session, id).await;
         if state.users().record_login(&user).await.is_err() {
             tracing::warn!("Failed to record external sign in");
         }

@@ -7,7 +7,6 @@
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
-use std::collections::HashSet;
 use uuid::Uuid;
 
 /// What a move would do to passkeys and accounts.
@@ -69,44 +68,50 @@ pub async fn check(
     current_rp_id: &str,
     new_rp_id: &str,
 ) -> Result<DomainCheckReport> {
-    let credentials: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT user_id, rp_id FROM webauthn_credentials")
-            .fetch_all(pool)
-            .await
-            .context("failed to read the passkeys")?;
-    let mut working: HashSet<Uuid> = HashSet::new();
-    let mut broken = 0;
-    for (user_id, rp_id) in &credentials {
-        let effective = if rp_id.is_empty() {
-            current_rp_id
-        } else {
-            rp_id.as_str()
-        };
-        if effective == new_rp_id {
-            working.insert(*user_id);
-        } else {
-            broken += 1;
-        }
-    }
+    // One snapshot, so an enrolment running meanwhile cannot make the totals
+    // and the account list disagree. The database does the counting: only the
+    // names of locked out accounts come back.
+    let mut tx = pool.begin().await.context("failed to start the check")?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .context("failed to start a consistent read")?;
 
-    let passwordless: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, name FROM users WHERE pass = '' AND status = 1 AND id <> $1 ORDER BY name",
+    // `broken` counts only passkeys that work today and would not after the
+    // move; one already of another RP ID is not a new loss.
+    let (total, broken): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), \
+                COUNT(*) FILTER (WHERE COALESCE(NULLIF(rp_id, ''), $1) = $1 \
+                                   AND $1 <> $2) \
+         FROM webauthn_credentials",
     )
-    .bind(Uuid::nil())
-    .fetch_all(pool)
+    .bind(current_rp_id)
+    .bind(new_rp_id)
+    .fetch_one(&mut *tx)
     .await
-    .context("failed to read the passwordless accounts")?;
-    let locked_out = passwordless
-        .into_iter()
-        .filter(|(id, _)| !working.contains(id))
-        .map(|(_, name)| name)
-        .collect();
+    .context("failed to count the passkeys")?;
+
+    let locked_out: Vec<(String,)> = sqlx::query_as(
+        "SELECT u.name FROM users u \
+         WHERE u.pass = '' AND u.status = 1 AND u.id <> $3 \
+           AND NOT EXISTS (SELECT 1 FROM webauthn_credentials c \
+                           WHERE c.user_id = u.id \
+                             AND COALESCE(NULLIF(c.rp_id, ''), $1) = $2) \
+         ORDER BY u.name",
+    )
+    .bind(current_rp_id)
+    .bind(new_rp_id)
+    .bind(Uuid::nil())
+    .fetch_all(&mut *tx)
+    .await
+    .context("failed to read the accounts left without a sign in")?;
+    tx.rollback().await.ok();
 
     Ok(DomainCheckReport {
         current_rp_id: current_rp_id.to_string(),
         new_rp_id: new_rp_id.to_string(),
-        passkeys_total: credentials.len(),
-        passkeys_broken: broken,
-        locked_out,
+        passkeys_total: usize::try_from(total).unwrap_or(0),
+        passkeys_broken: usize::try_from(broken).unwrap_or(0),
+        locked_out: locked_out.into_iter().map(|(n,)| n).collect(),
     })
 }
