@@ -10,16 +10,17 @@ implements = []
 weight = 0
 
 # `db` for the structured calls `plugin_blog_tables_test` makes under this
-# manifest's allowlist. `bg54_note` is the plugin's own table, declared per
+# manifest's allowlist. `bg54_note` and `bg54_coded` (a unique key with an
+# INCLUDE column) are the plugin's own tables, declared per
 # blog in `blog_tables`, so the kernel gives it `tenant_id` and widens its
 # unique keys after the migration runs. `item`, `comment` and `group_type`
 # are kernel tables the test reads and writes on a blog's host. `raw_sql`
 # so the test can show raw SQL over the declared table is refused there.
 [capabilities]
 host_interfaces = ["db"]
-db_tables = ["bg54_note", "item", "comment", "group_type"]
-blog_tables = ["bg54_note"]
+db_tables = ["bg54_note", "bg54_coded", "item", "comment", "group_type"]
+blog_tables = ["bg54_note", "bg54_coded"]
 raw_sql = true
 
 [migrations]
-files = ["migrations/001_bg54_note.sql", "migrations/002_bg54_note_code.sql"]
+files = ["migrations/001_bg54_note.sql", "migrations/002_bg54_coded.sql"]

@@ -385,6 +385,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> Blog {
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM bg54_note WHERE tenant_id = $1",
+            "DELETE FROM bg54_coded WHERE tenant_id = $1",
             "DELETE FROM book_page WHERE tenant_id = $1",
             "DELETE FROM group_type WHERE tenant_id = $1",
             "DELETE FROM plugin_tenant WHERE tenant_id = $1",
@@ -553,8 +554,8 @@ fn the_declared_table_is_made_per_blog_with_its_unique_keys_widened() {
         .unwrap();
         assert_eq!(
             uniques.len(),
-            3,
-            "every unique key is still there: {uniques:?}"
+            2,
+            "both unique keys are still there: {uniques:?}"
         );
         for def in &uniques {
             assert!(
@@ -562,12 +563,15 @@ fn the_declared_table_is_made_per_blog_with_its_unique_keys_widened() {
                 "every unique key leads with tenant_id: {def}"
             );
         }
-        // A column the key only INCLUDEs stays out of the key.
+        // A column a key only INCLUDEs stays out of the key.
+        let coded: String =
+            sqlx::query_scalar("SELECT pg_get_indexdef('bg54_coded_code_uq'::regclass)")
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert!(
-            uniques
-                .iter()
-                .any(|def| def.contains("(tenant_id, code) INCLUDE (hits)")),
-            "the INCLUDE key widens on its key column: {uniques:?}"
+            coded.contains("(tenant_id, code) INCLUDE (hits)"),
+            "the INCLUDE key widens on its key column: {coded}"
         );
         // The primary key is the row's identity and stays as it was.
         let pk: String = sqlx::query_scalar(
@@ -1333,6 +1337,12 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
+        let network_coded: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM bg54_coded WHERE tenant_id = $1")
+                .bind(DEFAULT_TENANT_ID)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         let assign = |dry_run: bool| {
             let blog = a.machine_name.clone();
             async move {
@@ -1378,10 +1388,16 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
         let counted = assign(true).await.expect("a dry run");
         assert_eq!(
             counted,
-            vec![(
-                "bg54_note".to_string(),
-                u64::try_from(network_rows).unwrap()
-            )]
+            vec![
+                (
+                    "bg54_note".to_string(),
+                    u64::try_from(network_rows).unwrap()
+                ),
+                (
+                    "bg54_coded".to_string(),
+                    u64::try_from(network_coded).unwrap()
+                ),
+            ]
         );
         assert_eq!(notes(app, &run).await, before, "a dry run writes nothing");
 
@@ -1573,10 +1589,7 @@ fn a_widened_key_with_an_include_column_is_one_per_blog_and_found_by_upsert() {
                 plugin: FIXTURE,
             };
             let made = on
-                .insert(
-                    "bg54_note",
-                    json!({"slug": format!("{blog}-{run}"), "run": run, "code": code}),
-                )
+                .insert("bg54_coded", json!({"run": run, "code": code}))
                 .await;
             assert!(made.code > 0, "one code on each blog: {made:?}");
         }
@@ -1587,14 +1600,14 @@ fn a_widened_key_with_an_include_column_is_one_per_blog_and_found_by_upsert() {
         };
         let upserted = on_a
             .upsert(
-                "bg54_note",
-                json!({"slug": format!("{}-{run}", a.id), "run": run, "code": code, "hits": 5}),
+                "bg54_coded",
+                json!({"run": run, "code": code, "hits": 5}),
                 json!({"target": ["code"], "update": ["hits"]}),
             )
             .await;
         assert!(upserted.code > 0, "upsert on code: {upserted:?}");
         let hits: Vec<(Uuid, i64)> =
-            sqlx::query_as("SELECT tenant_id, hits FROM bg54_note WHERE code = $1 ORDER BY hits")
+            sqlx::query_as("SELECT tenant_id, hits FROM bg54_coded WHERE code = $1 ORDER BY hits")
                 .bind(&code)
                 .fetch_all(&app.db)
                 .await
