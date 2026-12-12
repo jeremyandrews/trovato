@@ -56,16 +56,16 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 
 | Domain | Method | Path | Handler | Tool |
 | --- | --- | --- | --- | --- |
-| items | POST | `/admin/content/add/{type}` | `admin_content::add_content_submit` | pending |
-| items | POST | `/admin/content/bulk` | `admin_content::bulk_content_action` | pending |
-| items | POST | `/admin/content/{id}/clone` | `admin_content::clone_content_submit` | pending |
-| items | POST | `/admin/content/{id}/delete` | `admin_content::delete_content` | pending |
-| items | POST | `/admin/content/{id}/edit` | `admin_content::edit_content_submit` | pending |
-| items | POST | `/item/add/{type}` | `item::create_item` | pending |
-| items | POST | `/item/{id}/delete` | `item::delete_item` | pending |
-| items | POST | `/item/{id}/edit` | `item::update_item` | pending |
-| items | POST | `/item/{id}/revert/{rev_id}` | `item::revert_revision` | pending |
-| items | POST | `/item/{id}/revisions/{rev_id}/delete` | `item::delete_revision` | pending |
+| items | POST | `/admin/content/add/{type}` | `admin_content::add_content_submit` | `item_create` |
+| items | POST | `/admin/content/bulk` | `admin_content::bulk_content_action` | `item_bulk` |
+| items | POST | `/admin/content/{id}/clone` | `admin_content::clone_content_submit` | `item_clone` |
+| items | POST | `/admin/content/{id}/delete` | `admin_content::delete_content` | `item_delete` |
+| items | POST | `/admin/content/{id}/edit` | `admin_content::edit_content_submit` | `item_update` |
+| items | POST | `/item/add/{type}` | `item::create_item` | `item_create` |
+| items | POST | `/item/{id}/delete` | `item::delete_item` | `item_delete` |
+| items | POST | `/item/{id}/edit` | `item::update_item` | `item_update` |
+| items | POST | `/item/{id}/revert/{rev_id}` | `item::revert_revision` | `item_revert` |
+| items | POST | `/item/{id}/revisions/{rev_id}/delete` | `item::delete_revision` | `item_revision_delete` |
 | content types and fields | POST | `/admin/structure/types/add` | `admin_content_type::add_content_type_submit` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/edit` | `admin_content_type::edit_content_type_submit` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/add` | `admin_content_type::add_field` | pending |

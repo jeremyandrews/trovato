@@ -24,7 +24,7 @@ use trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED;
 /// The number of state changing handlers still on `pending`. It only goes
 /// down: when a domain moves onto the invoker, lower it to the count the test
 /// prints.
-const PENDING_MAX: usize = 149;
+const PENDING_MAX: usize = 139;
 
 /// The domain order the prompts that follow take (also written in
 /// `docs/design/tools-coverage.md`).
