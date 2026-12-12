@@ -275,7 +275,6 @@ fn gather_service(pool: &PgPool, types: &Arc<ContentTypeRegistry>) -> Arc<Gather
             access: Default::default(),
         },
         None,
-        None,
         Default::default(),
     );
     gather.set_content_types(types.clone());

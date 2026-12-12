@@ -133,8 +133,6 @@ fn item_service(pool: &PgPool) -> Arc<ItemService> {
         disp,
         services,
         Duration::from_secs(60),
-        None,
-        None,
         Default::default(),
     ))
 }

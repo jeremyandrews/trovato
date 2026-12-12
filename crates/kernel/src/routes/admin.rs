@@ -1793,8 +1793,6 @@ pub fn router() -> Router<AppState> {
         // Appearance: the default and admin themes (B108)
         .merge(super::admin_appearance::router())
         // Plugin-queue dead-letter admin (P11d / D-46)
-        // Async auto-embed lifecycle admin (P11f / D-51, D-52)
-        .merge(super::admin_embed::router())
         // AJAX endpoint
         .route("/system/ajax", post(ajax_callback))
         // The confirmation page for destructive actions

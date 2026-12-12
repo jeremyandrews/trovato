@@ -96,6 +96,19 @@ mod tests {
     }
 
     #[test]
+    fn html_is_stripped_and_plain_and_wrapped_values_both_count() {
+        let mut fields = HashMap::new();
+        fields.insert("field_body".to_string(), json!({"value": "<p>Rust <b>rocks</b></p>"}));
+        fields.insert("field_summary".to_string(), json!("Plain summary"));
+        fields.insert("field_empty".to_string(), json!({"value": ""}));
+        let text = embedding_text("Hello World", &fields);
+        assert!(text.contains("Hello World"), "{text}");
+        assert!(!text.contains("<p>"), "{text}");
+        assert!(text.contains("Plain summary"), "{text}");
+        assert!(text.split_whitespace().collect::<Vec<_>>().join(" ").contains("Rust rocks"), "{text}");
+    }
+
+    #[test]
     fn a_title_alone_is_the_text() {
         assert_eq!(embedding_text("  Just a title ", &HashMap::new()), "Just a title");
     }

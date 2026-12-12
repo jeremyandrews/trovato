@@ -23,19 +23,8 @@ use crate::metrics::{CacheName, Metrics};
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
 use crate::models::{CreateItem, Item, ItemRevision, SiteConfig, UpdateItem};
-use crate::services::ai_provider::{AiProviderService, EMBEDDING_INPUT_MAX_CHARS};
-use crate::services::embed_index::{self, EmbedPolicy};
-use crate::services::vector_store::{PgVectorStore, VectorStore};
 use crate::tap::{RequestServices, RequestState, TapDispatcher, TapResult, UserContext};
 use trovato_sdk::types::{AccessResult, FieldAccessResult};
-
-/// Synthetic `item_embeddings.field_name` under which the kernel stores an
-/// item's whole-item embedding. One embedding per item keeps each item
-/// appearing exactly once in similarity-search results.
-///
-/// `pub(crate)` so the native embed drain ([`crate::cron`]) writes under the
-/// same field the sync path uses (P11f).
-pub(crate) const KERNEL_INDEX_FIELD: &str = "_content";
 
 /// Decode a view tap's raw output into the HTML fragment it means.
 ///
@@ -75,36 +64,6 @@ pub fn decode_view_output(raw: &str) -> String {
         },
         _ => raw.to_string(),
     }
-}
-
-/// Build the text the kernel embeds for an item: its title plus the text
-/// values of its fields, HTML stripped, newline-joined. A single
-/// whole-item representation keeps one embedding per item.
-///
-/// `pub(crate)` so the native embed drain ([`crate::cron`]) hashes and embeds
-/// the identical text the save path captured (P11f coalescing).
-pub(crate) fn item_embedding_text(item: &Item) -> String {
-    let mut parts = vec![item.title.clone()];
-    if let Some(obj) = item.fields.as_object() {
-        for value in obj.values() {
-            // Field values are either `{ "value": "..." }` or a plain string.
-            let text = value
-                .get("value")
-                .and_then(|v| v.as_str())
-                .or_else(|| value.as_str());
-            if let Some(t) = text
-                && !t.is_empty()
-            {
-                parts.push(crate::content::strip_html(t));
-            }
-        }
-    }
-    parts
-        .into_iter()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Maximum entries in the item cache.
@@ -198,14 +157,6 @@ struct ItemServiceInner {
     field_access_cache: Arc<Cache<(Option<Uuid>, String), bool>>,
     /// Counts hits and misses in every cache above.
     metrics: Arc<Metrics>,
-    /// Optional embedding provider used to (re)generate item embeddings on
-    /// index. `None` in builds without an AI provider wired (e.g. tests).
-    ai_providers: Option<Arc<AiProviderService>>,
-    /// Optional pgvector store the kernel writes item embeddings into. Typed as
-    /// the concrete `PgVectorStore` because the [`VectorStore`] trait is not
-    /// object-safe (see its `async_fn_in_trait` allow); the trait stays the
-    /// swap seam.
-    vector_store: Option<Arc<PgVectorStore>>,
     /// The page builder registry saved pages are validated against: the
     /// standard set until `AppState` sets the merged one at startup.
     page_builder_components:
@@ -823,16 +774,11 @@ pub enum RevisionDeleted {
 impl ItemService {
     /// Create a new item service.
     ///
-    /// `ai_providers` and `vector_store` drive kernel-side embedding
-    /// (re)generation on `tap_item_update_index`. Pass `None` for both to
-    /// disable kernel embedding generation (the tap still fires for plugins).
     pub fn new(
         pool: PgPool,
         dispatcher: Arc<TapDispatcher>,
         tap_services: RequestServices,
         ttl: Duration,
-        ai_providers: Option<Arc<AiProviderService>>,
-        vector_store: Option<Arc<PgVectorStore>>,
         metrics: Arc<Metrics>,
     ) -> Self {
         // Share the field-access cache with `tap_services` so the `variables::set`
@@ -852,8 +798,6 @@ impl ItemService {
                     .build(),
                 field_access_cache,
                 metrics,
-                ai_providers,
-                vector_store,
                 page_builder_components: std::sync::OnceLock::new(),
                 audit: std::sync::OnceLock::new(),
                 field_kinds: std::sync::OnceLock::new(),
@@ -1330,8 +1274,7 @@ impl ItemService {
         self.dispatch_write_tap("tap_item_insert", &item_json, user)
             .await;
 
-        // Fire tap_item_update_index and regenerate the kernel embedding so the
-        // new item is searchable via the SemanticSimilarity gather operator.
+        // Fire tap_item_update_index so plugins can index the new item.
         self.index_item(&item, user).await;
 
         info!(item_id = %item.id, item_type = %item.item_type, "item created");
@@ -2589,7 +2532,7 @@ impl ItemService {
     /// edit starts from the stage's own version (its pending revision, if
     /// any). Access, the field and publish gates, moderation and the presave
     /// tap run as for any save; `tap_item_update` hears of it with the item's
-    /// `stage_id` set to the stage, and the indexing taps and the embedding do
+    /// `stage_id` set to the stage, and the indexing taps do
     /// not run, as nothing Live changed. Returned is the stage's version.
     pub async fn update_moderated_in(
         &self,
@@ -2932,7 +2875,7 @@ impl ItemService {
             self.dispatch_write_tap("tap_item_update", &item_json, user)
                 .await;
 
-            // Fire tap_item_update_index and regenerate the kernel embedding so
+            // Fire tap_item_update_index so
             // the updated item's searchable vector reflects the new content.
             self.index_item(i, user).await;
 
@@ -2947,8 +2890,7 @@ impl ItemService {
         Ok(item)
     }
 
-    /// Dispatch `tap_item_update_index` and regenerate the kernel's own
-    /// embedding for `item`.
+    /// Dispatch `tap_item_update_index` for `item`.
     ///
     /// **OQ-5 / FR-8 Story 3.7 forward-compat:** this dispatch is the extension
     /// point for post-1.0 per-user/per-tier index *scoping* (Cairn) — a plugin
@@ -2958,24 +2900,6 @@ impl ItemService {
     /// [`Self::filter_search_results`]; this write-path hook is left as the seam
     /// for the ranked-index partitioning that closes the inference channel.
     ///
-    /// The tap fires regardless of pgvector availability so plugins can perform
-    /// their own (non-pgvector) indexing.
-    ///
-    /// **Embedding is async-by-default (P11f / D-51, D-52), reversing PF-4
-    /// sub-decision 3's synchronous best-effort.** For a content type on the
-    /// default (async) path, the kernel *enqueues* an embed job on queue v2 and
-    /// marks the item `pending` — one cheap INSERT in place of a blocking
-    /// provider round-trip — so the save path no longer pays the AI latency/cost
-    /// tax on every write. The job runs under the background AI principal, with
-    /// queue-v2 retry/backoff, and a terminal failure dead-letters with the
-    /// error recorded as the item's observable `failed` state (the old
-    /// silent-drop dies here). A content type listed in [`EmbedPolicy`]'s
-    /// `sync_types` opts out and keeps the pre-P11f synchronous best-effort
-    /// embed below (unchanged mechanics).
-    ///
-    /// The findable-by-text half of the freshness contract is unaffected either
-    /// way: the `search_vector` `tsvector` is maintained by a DB trigger inside
-    /// the save transaction.
     async fn index_item(&self, item: &Item, user: &UserContext) {
         // Fire the indexing tap (plugins may react to reindex).
         let item_json = match serde_json::to_string(item) {
@@ -2990,65 +2914,11 @@ impl ItemService {
 
         self.update_accessibility_scan(item).await;
 
-        // Drive kernel-side embedding (re)generation so kernel-managed items
-        // become searchable via the SemanticSimilarity gather operator. Both an
-        // embedding provider and a vector store must be wired; otherwise there
-        // is nothing to embed into (the same gate the sync path always had).
-        let (Some(ai), Some(store)) = (&self.inner.ai_providers, &self.inner.vector_store) else {
-            return;
-        };
-
-        let text = item_embedding_text(item);
-        if text.trim().is_empty() {
-            return;
-        }
-
-        if ai
-            .ai_allowed(crate::services::ai_switch::AiFeature::Search)
-            .await
-            .is_err()
-        {
-            if let Err(e) = embed_index::mark_pending(
-                &self.inner.pool,
-                item.id,
-                &embed_index::embed_content_hash(&text),
-            )
-            .await
-            {
-                warn!(item_id=%item.id,error=%e,"failed to mark an item for embedding later");
-            }
-            return;
-        }
-
-        // Policy (D-51): async is the default; a type in `sync_types` opts out.
-        let policy = EmbedPolicy::load(&self.inner.pool).await;
-        if policy.is_async(&item.item_type) {
-            // Async path: enqueue a kernel embed job + mark the item pending. No
-            // provider call and no pgvector dependency on the save path — the
-            // drain resolves both. Enqueue is decoupled from live pgvector
-            // availability: the durable "this item needs embedding" intent is
-            // recorded now; the drain decides what to do with the backend state
-            // it sees.
-            if let Err(e) = embed_index::enqueue_embed_job(
-                &self.inner.pool,
-                item.id,
-                &embed_index::embed_content_hash(&text),
-            )
-            .await
-            {
-                warn!(item_id = %item.id, error = %e, "failed to enqueue item embed job");
-            }
-            return;
-        }
-
-        // Opt-out (synchronous) path: unchanged embed mechanics, now with an
-        // observable state write so failures are no longer silent.
-        self.embed_sync(item, &text, store.clone()).await;
     }
 
     /// Stores how many images in `item`'s rich text have no text alternative
     /// (B251), so the accessibility report reads a count instead of parsing
-    /// HTML on every page load. Best-effort, like the embed and search-index
+    /// HTML on every page load. Best-effort, like the search-index
     /// steps around it: a failed write here is logged, not propagated, since
     /// it changes nothing the viewer already saved.
     async fn update_accessibility_scan(&self, item: &Item) {
@@ -3063,79 +2933,6 @@ impl ItemService {
         .await
         {
             warn!(item_id = %item.id, error = %e, "failed to update the accessibility scan");
-        }
-    }
-
-    /// Synchronous best-effort embed for a content type that opted out of the
-    /// async path (P11f / D-51). Mechanics are unchanged from the pre-P11f
-    /// path (pgvector-gated, transient failures logged not propagated); the only
-    /// addition is recording the observable `item_embed_status` outcome.
-    async fn embed_sync(&self, item: &Item, text: &str, store: Arc<PgVectorStore>) {
-        let Some(ai) = &self.inner.ai_providers else {
-            return;
-        };
-        if !store.is_available().await {
-            return;
-        }
-
-        // Item-scoped truncation warning: `embed` caps over-budget input at the
-        // choke point (carrying only lengths), so surface *which* item is
-        // affected here where the item_id is in scope.
-        let text_chars = text.chars().count();
-        if text_chars > EMBEDDING_INPUT_MAX_CHARS {
-            warn!(
-                item_id = %item.id,
-                text_chars,
-                budget_chars = EMBEDDING_INPUT_MAX_CHARS,
-                "item embedding text exceeds budget; embedding will be truncated to leading content"
-            );
-        }
-
-        match ai
-            .embed(
-                text,
-                &crate::services::ai_provider::AiCaller::kernel(
-                    crate::services::embed_index::KERNEL_EMBED_PLUGIN,
-                    false,
-                ),
-            )
-            .await
-        {
-            Ok(Some(result)) => {
-                if let Err(e) = store
-                    .store_embedding(item.id, KERNEL_INDEX_FIELD, &result.model, &result.vector)
-                    .await
-                {
-                    warn!(item_id = %item.id, error = %e, "failed to store item embedding");
-                    let _ =
-                        embed_index::mark_failed(&self.inner.pool, item.id, &e.to_string()).await;
-                } else {
-                    let _ = embed_index::mark_indexed(
-                        &self.inner.pool,
-                        item.id,
-                        &result.model,
-                        &embed_index::embed_content_hash(text),
-                    )
-                    .await;
-                }
-            }
-            Err(e) if crate::services::ai_switch::is_disabled(&e) => {
-                if let Err(e) = embed_index::mark_pending(
-                    &self.inner.pool,
-                    item.id,
-                    &embed_index::embed_content_hash(text),
-                )
-                .await
-                {
-                    warn!(item_id=%item.id,error=%e,"failed to mark an item for embedding later");
-                }
-            }
-            // No embedding provider configured — nothing to store.
-            Ok(None) => {}
-            Err(e) => {
-                warn!(item_id = %item.id, error = %e, "failed to generate item embedding");
-                let _ = embed_index::mark_failed(&self.inner.pool, item.id, &e.to_string()).await;
-            }
         }
     }
 
@@ -5118,7 +4915,7 @@ impl ItemService {
 
     /// Delete what has outlived its retention window at `now` (a Unix
     /// timestamp): expired items, each through [`Self::delete`] as the
-    /// background principal so taps, aliases, the search index, embeddings and
+    /// background principal so taps, aliases, the search index and
     /// caches behave as for a manual delete, then expired past revisions. An
     /// item's current revision is never deleted by this. At most
     /// `RETENTION_ROUNDS` batches of `RETENTION_BATCH` items and as many batches of
@@ -6360,52 +6157,6 @@ mod tests {
             retention_days: None,
             comment_mode: None,
         }
-    }
-
-    #[test]
-    fn item_embedding_text_combines_title_and_fields() {
-        let item = sample_item(
-            "Hello World",
-            serde_json::json!({
-                "field_body": { "value": "<p>Rust <b>rocks</b></p>" },
-                "field_summary": "Plain summary",
-                "field_empty": { "value": "" }
-            }),
-        );
-
-        let text = item_embedding_text(&item);
-        assert!(text.contains("Hello World"), "title missing: {text}");
-        // HTML stripped from the body field.
-        assert!(
-            text.contains("Rust rocks"),
-            "body text missing/unstripped: {text}"
-        );
-        assert!(!text.contains("<p>"), "HTML not stripped: {text}");
-        // Plain-string field value included.
-        assert!(
-            text.contains("Plain summary"),
-            "plain field missing: {text}"
-        );
-    }
-
-    #[test]
-    fn item_embedding_text_title_only_when_no_fields() {
-        let item = sample_item("Just a title", serde_json::json!({}));
-        assert_eq!(item_embedding_text(&item), "Just a title");
-    }
-
-    #[test]
-    fn item_embedding_text_can_exceed_embedding_budget() {
-        // Drives the data path that triggers the item-scoped truncation warning
-        // in `index_item`: an item whose combined text is over the embedding
-        // budget. The warning itself fires inside the async index path; this
-        // proves the boundary condition is reachable from real item content.
-        let big = "word ".repeat(EMBEDDING_INPUT_MAX_CHARS);
-        let item = sample_item("Oversized", serde_json::json!({ "field_body": big }));
-        assert!(
-            item_embedding_text(&item).chars().count() > EMBEDDING_INPUT_MAX_CHARS,
-            "large item text should exceed the embedding budget"
-        );
     }
 
     #[test]

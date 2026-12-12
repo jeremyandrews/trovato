@@ -22,7 +22,6 @@ use trovato_kernel::gather::{
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::plugin::{DbPolicy, PluginInfo};
-use trovato_kernel::services::vector_store::{PgVectorStore, VectorStore};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -118,7 +117,7 @@ fn the_provider_exists_only_with_its_plugin() {
     run_test(async {
         let app = shared_app().await;
         let dispatcher = common::semantic::dispatcher();
-        let providers = RankedProviders::new(None, None, 100);
+        let providers = RankedProviders::new(None, 100);
         assert!(providers.get("trovato_no_such_provider").is_none());
 
         let filter = semantic_definition("rust").filters.remove(0);
@@ -165,9 +164,8 @@ fn the_plugin_owns_the_embedding_tables_and_nothing_else() {
 fn the_plugin_ranks_the_same_ids_the_similarity_query_does() {
     run_test(async {
         let app = shared_app().await;
-        let store = PgVectorStore::new(app.db.clone()).await;
         let model = format!("b359d-rank-{}", Uuid::now_v7());
-        if !store.is_available().await {
+        if !common::semantic::pgvector_available(&app.db).await {
             println!("pgvector unavailable: the plugin answers no ids, without error");
             let ids = common::semantic::candidates(&app.db, &[1.0, 0.0], &model, 10, false).await;
             assert!(ids.is_empty());
@@ -193,21 +191,12 @@ fn the_plugin_ranks_the_same_ids_the_similarity_query_does() {
                 .ok();
         });
         for (id, vector) in items.iter().zip(vectors) {
-            store
-                .store_embedding(*id, "body", &model, &vector)
-                .await
-                .unwrap();
+            common::semantic::store_embedding(&app.db, *id, "body", &model, &vector).await;
         }
         // A second field of the first item, and another model's embedding that
         // is nearer still: the first ranks once and the second is ignored.
-        store
-            .store_embedding(items[0], "title", &model, &[0.9, 0.1, 0.0])
-            .await
-            .unwrap();
-        store
-            .store_embedding(items[2], "body", "b359d-other-model", &[1.0, 0.0, 0.0])
-            .await
-            .unwrap();
+        common::semantic::store_embedding(&app.db, items[0], "title", &model, &[0.9, 0.1, 0.0]).await;
+        common::semantic::store_embedding(&app.db, items[2], "body", "b359d-other-model", &[1.0, 0.0, 0.0]).await;
         let db = app.db.clone();
         common::defer_cleanup(move || async move {
             sqlx::query("DELETE FROM item_embeddings WHERE model = 'b359d-other-model'")
@@ -252,8 +241,7 @@ fn the_plugin_ranks_the_same_ids_the_similarity_query_does() {
 fn ranked_ids_stay_access_checked() {
     run_test(async {
         let app = shared_app().await;
-        let store = PgVectorStore::new(app.db.clone()).await;
-        if !store.is_available().await {
+        if !common::semantic::pgvector_available(&app.db).await {
             println!("pgvector unavailable: the access check rows are skipped");
             return;
         }
@@ -302,14 +290,8 @@ fn ranked_ids_stay_access_checked() {
                 .ok();
         });
         // The hidden item is the nearer one.
-        store
-            .store_embedding(hidden, "body", &model, &[1.0, 0.0])
-            .await
-            .unwrap();
-        store
-            .store_embedding(public, "body", &model, &[0.9, 0.1])
-            .await
-            .unwrap();
+        common::semantic::store_embedding(&app.db, hidden, "body", &model, &[1.0, 0.0]).await;
+        common::semantic::store_embedding(&app.db, public, "body", &model, &[0.9, 0.1]).await;
 
         let ranked = common::semantic::candidates(&app.db, &[1.0, 0.0], &model, 100, false).await;
         assert_eq!(ranked, vec![hidden, public], "the plugin ranks both");

@@ -750,7 +750,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        also: &["/admin/embed"],
+        also: &[],
         synonyms: &[
             "search",
             "indexing",
