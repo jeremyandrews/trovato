@@ -40,6 +40,12 @@ use crate::tap::UserContext;
 /// its own process); every in-process write invalidates at once.
 const CONFIG_MENUS_TTL: Duration = Duration::from_secs(300);
 
+/// The most `(blog, stage, language)` menu sets held at once: the per blog
+/// capacity the front page and content type caches use. It was 64, which on
+/// a network of more blogs than that evicted one blog's menus for another's,
+/// so most blogs reread `menu_link` on every request (B575j).
+const CONFIG_MENUS_CAPACITY: u64 = 64;
+
 /// Every config menu of one stage in one language, keyed `(tenant, stage,
 /// language)`: a blog never reads another's menus. The tenant is the request's
 /// blog in `host` mode and `None` outside one, where reads are not filtered.
@@ -51,7 +57,7 @@ type ConfigMenusCache = Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>;
 /// An empty config menu cache, built as [`CONFIG_MENUS`] is.
 fn config_menus_cache() -> ConfigMenusCache {
     Cache::builder()
-        .max_capacity(64)
+        .max_capacity(CONFIG_MENUS_CAPACITY)
         .time_to_live(CONFIG_MENUS_TTL)
         .build()
 }
@@ -696,6 +702,47 @@ mod tests {
         assert_eq!(
             evicted, 0,
             "{evicted} of 1,000 blogs lost their cached menus to the others'"
+        );
+    }
+
+    /// A blog first read once the cache is full of busier blogs' menus keeps
+    /// its own cached. moka admits a new entry to a full cache only when it
+    /// is read more often than the entry it would evict, so with room for
+    /// fewer blogs than a network has, a new blog's menus were refused on
+    /// every request and each of its requests read `menu_link` again: the
+    /// extra statement the thousand blogs test saw on the last blog (B575j).
+    #[test]
+    fn a_blog_first_read_after_busier_blogs_keeps_its_menus_cached() {
+        let cache = config_menus_cache();
+        let stage = Uuid::nil();
+        let key = |blog: u128| (Some(Uuid::from_u128(blog)), stage, "en".to_string());
+        // What `config_menus` does: a hit, or a load that is inserted.
+        let read = |key: &(Option<Uuid>, Uuid, String)| {
+            if cache.get(key).is_some() {
+                return true;
+            }
+            cache.insert(key.clone(), Arc::new(ConfigMenus::default()));
+            false
+        };
+        // Eighty busy blogs, each read thirty times.
+        for _ in 0..30 {
+            for blog in 1..=80 {
+                read(&key(blog));
+            }
+        }
+        cache.run_pending_tasks();
+        // Then a new blog, read as the thousand blogs test reads one: once to
+        // warm, twenty more to measure.
+        let loads = (0..21)
+            .filter(|_| {
+                let hit = read(&key(1_000));
+                cache.run_pending_tasks();
+                !hit
+            })
+            .count();
+        assert_eq!(
+            loads, 1,
+            "the new blog's menus were loaded {loads} times in 21 reads, not once"
         );
     }
 
