@@ -1558,7 +1558,11 @@ async fn clone_content_submit(
         };
 
     let with_translations = posted.contains("with_translations");
-    let cloned = serde_json::json!({ "id": item_id, "with_translations": with_translations });
+    let cloned = if with_translations {
+        serde_json::json!({ "id": item_id, "with_translations": true })
+    } else {
+        serde_json::json!({ "id": item_id })
+    };
     match super::web_tool::run(&state, viewer.id, "item_clone", cloned)
         .await
         .and_then(super::web_tool::item_of)
