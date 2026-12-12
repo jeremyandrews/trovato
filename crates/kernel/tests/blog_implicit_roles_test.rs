@@ -384,6 +384,26 @@ async fn blog_holdable_grants_of(app: &TestApp, role: Uuid) -> BTreeSet<String> 
         .collect()
 }
 
+/// Assert `held` is what a seeding copied from a network role whose blog
+/// holdable grants were `before` when it started and `after` when it ended:
+/// another test binary of the shard may change the network's roles meanwhile,
+/// so only a grant held throughout must be there, and only a grant held at
+/// some point may be.
+fn assert_seeded(
+    held: Option<BTreeSet<String>>,
+    before: &BTreeSet<String>,
+    after: &BTreeSet<String>,
+    what: &str,
+) {
+    let held = held.unwrap_or_else(|| panic!("{what}: no such role"));
+    let throughout: BTreeSet<String> = before.intersection(after).cloned().collect();
+    let ever: BTreeSet<String> = before.union(after).cloned().collect();
+    assert!(
+        throughout.is_subset(&held) && held.is_subset(&ever),
+        "{what}: held {held:?}, the network's {before:?} then {after:?}"
+    );
+}
+
 /// Take `permissions` from the blog `machine`'s own role `role`, through the
 /// service the CLI and the admin screens call, with this server's
 /// permission cache cleared after.
@@ -425,15 +445,17 @@ fn a_new_blog_holds_its_own_two_implicit_roles_with_the_networks_grants() {
             anonymous.contains("access content"),
             "premise: the network's anonymous role grants access content"
         );
-        assert_eq!(
+        assert_seeded(
             blog_role_grants(app, tenant, ANONYMOUS).await,
-            Some(anonymous),
-            "the blog's anonymous user role"
+            &anonymous,
+            &blog_holdable_grants_of(app, ANONYMOUS_ROLE_ID).await,
+            "the blog's anonymous user role",
         );
-        assert_eq!(
+        assert_seeded(
             blog_role_grants(app, tenant, AUTHENTICATED).await,
-            Some(authenticated),
-            "the blog's authenticated user role"
+            &authenticated,
+            &blog_holdable_grants_of(app, AUTHENTICATED_ROLE_ID).await,
+            "the blog's authenticated user role",
         );
         let roles = blog_roles::list_roles(&app.db, tenant)
             .await
@@ -493,6 +515,8 @@ fn the_migration_seeds_existing_blogs_and_keeps_what_their_roles_held() {
             })
             .expect("the migration seeding the two roles");
         let sql = std::fs::read_to_string(&migration).expect("read the migration");
+        let anonymous_before = blog_holdable_grants_of(app, ANONYMOUS_ROLE_ID).await;
+        let authenticated_before = blog_holdable_grants_of(app, AUTHENTICATED_ROLE_ID).await;
         for _ in 0..2 {
             let mut tx = app.db.begin().await.expect("begin");
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
@@ -504,26 +528,39 @@ fn the_migration_seeds_existing_blogs_and_keeps_what_their_roles_held() {
 
         let anonymous = blog_holdable_grants_of(app, ANONYMOUS_ROLE_ID).await;
         let authenticated = blog_holdable_grants_of(app, AUTHENTICATED_ROLE_ID).await;
-        assert_eq!(
+        assert_seeded(
             blog_role_grants(app, bare, ANONYMOUS).await,
-            Some(anonymous.clone()),
-            "an existing blog's anonymous user role"
+            &anonymous_before,
+            &anonymous,
+            "an existing blog's anonymous user role",
         );
-        assert_eq!(
+        assert_seeded(
             blog_role_grants(app, bare, AUTHENTICATED).await,
-            Some(authenticated.clone()),
-            "an existing blog's authenticated user role"
+            &authenticated_before,
+            &authenticated,
+            "an existing blog's authenticated user role",
         );
-        let mut held = anonymous;
-        held.insert("bg52b kept grant".to_string());
-        assert_eq!(
-            blog_role_grants(app, kept, ANONYMOUS).await,
-            Some(held),
-            "an anonymous user role the blog had keeps its grants"
+        let mut kept_before = anonymous_before.clone();
+        kept_before.insert("bg52b kept grant".to_string());
+        let mut kept_after = anonymous.clone();
+        kept_after.insert("bg52b kept grant".to_string());
+        let held = blog_role_grants(app, kept, ANONYMOUS).await;
+        assert!(
+            held.as_ref()
+                .is_some_and(|h| h.contains("bg52b kept grant")),
+            "an anonymous user role the blog had lost its grant: {held:?}"
         );
-        assert_eq!(
+        assert_seeded(
+            held,
+            &kept_before,
+            &kept_after,
+            "an anonymous user role the blog had",
+        );
+        assert_seeded(
             blog_role_grants(app, kept, AUTHENTICATED).await,
-            Some(authenticated),
+            &authenticated_before,
+            &authenticated,
+            "the kept blog's authenticated user role",
         );
         assert_eq!(
             blog_role_grants(app, DEFAULT_TENANT_ID, ANONYMOUS).await,

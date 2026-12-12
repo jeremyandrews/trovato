@@ -9420,9 +9420,12 @@ fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
     });
 }
 
-/// Outside a blog's own host on a `host` mode install (the network host, the
-/// CLI, a network wide job) every plugin enabled network wide runs, whatever
-/// its policy and with no per blog row: plugin behaviour there is unchanged.
+/// Outside a `host` mode request (the CLI, a network wide job) every plugin
+/// enabled network wide runs, whatever its policy and with no per blog row:
+/// plugin behaviour there is unchanged. On the network host a `required` or
+/// `network_only` plugin runs with no row too, and a `blog_choice` or
+/// `operator_assigned` one only once enabled for the network's own blog
+/// (BG52b), as on any blog.
 #[test]
 fn plugins_off_a_blog_host_behave_as_before() {
     run_test(async {
@@ -9434,13 +9437,48 @@ fn plugins_off_a_blog_host_behave_as_before() {
         };
         for policy in BlogPolicy::ALL {
             catalogue(app, policy).await;
+            // No row from an earlier policy's turn.
+            sqlx::query("DELETE FROM plugin_tenant WHERE plugin = ANY($1)")
+                .bind([ROUTES_PLUGIN, FORMS_PLUGIN])
+                .execute(&app.db)
+                .await
+                .expect("drop the per blog rows");
+            blog_plugins::reload(&app.db)
+                .await
+                .expect("reload the plugins per blog");
             assert_eq!(
                 contributions_here(app),
                 (true, true, true),
                 "no scope, {policy}"
             );
             let on_network = tenant_scope::scope(network, async { contributions_here(app) }).await;
-            assert_eq!(on_network, (true, true, true), "the network host, {policy}");
+            let offered_per_blog = matches!(
+                policy,
+                BlogPolicy::BlogChoice | BlogPolicy::OperatorAssigned
+            );
+            assert_eq!(
+                on_network,
+                if offered_per_blog {
+                    (false, false, false)
+                } else {
+                    (true, true, true)
+                },
+                "the network host with no row, {policy}"
+            );
+            if offered_per_blog {
+                for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
+                    blog_plugins::set_for_blog(&app.db, "default", plugin, true)
+                        .await
+                        .expect("enable the fixture for the network's own blog");
+                }
+                let on_network =
+                    tenant_scope::scope(network, async { contributions_here(app) }).await;
+                assert_eq!(
+                    on_network,
+                    (true, true, true),
+                    "the network host once enabled there, {policy}"
+                );
+            }
             assert!(
                 blog_plugins::active_here(ROUTES_PLUGIN),
                 "no scope, {policy}"
@@ -11212,8 +11250,9 @@ async fn scale_run(full: bool) {
             });
         }
         // The blogs and their domains, in two statements: what create_blog
-        // writes for routing, without 1,000 role seeds an anonymous read
-        // never looks at.
+        // writes for routing, without 1,000 seeds of the roles an anonymous
+        // read never looks at. It does read the blog's own `anonymous user`
+        // role (BG52b), seeded below as create_blog seeds it.
         let ids: Vec<Uuid> = blogs.iter().map(|(id, _)| *id).collect();
         let names: Vec<String> = blogs.iter().map(|(_, name)| name.clone()).collect();
         let hosts: Vec<String> = names
@@ -11242,6 +11281,26 @@ async fn scale_run(full: bool) {
         .execute(&host.db)
         .await
         .expect("seed the domains");
+        sqlx::query(
+            "INSERT INTO roles (id, name, tenant_id, local_name) \
+             SELECT gen_random_uuid(), 'anonymous user@' || id::text, id, 'anonymous user' \
+             FROM UNNEST($1::uuid[]) AS t(id)",
+        )
+        .bind(&ids)
+        .execute(&host.db)
+        .await
+        .expect("seed the blogs' anonymous user roles");
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT r.id, rp.permission FROM roles r \
+             JOIN role_permissions rp ON rp.role_id = $2 \
+             WHERE r.tenant_id = ANY($1) AND r.local_name = 'anonymous user'",
+        )
+        .bind(&ids)
+        .bind(trovato_kernel::models::role::well_known::ANONYMOUS_ROLE_ID)
+        .execute(&host.db)
+        .await
+        .expect("seed the blogs' anonymous grants");
         trovato_kernel::cache::generation::bump(
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
