@@ -144,8 +144,8 @@ fn ids_in_order(rows: &[serde_json::Value]) -> Vec<String> {
 
 /// Record the item `pending` and queue its embed job.
 ///
-/// Fired after a create or an update. Where `item_embed_state` is not there
-/// (pgvector is not installed) nothing is queued: there is nowhere to store
+/// Fired after a create or an update. Where the embedding table is not there
+/// (pgvector is not installed) the item stays pending and nothing is queued: there is nowhere to store
 /// the result.
 #[plugin_tap]
 pub fn tap_item_update_index(item: Item) -> Value {
@@ -179,6 +179,11 @@ fn queue_item(item_id: &str, hash: &str) -> Result<(), i32> {
             &format!("could not record the embedding state: host error {code}"),
         );
     })?;
+    // Without pgvector there is nowhere to store a vector: the item stays
+    // pending and no job is queued.
+    if !table_readable() {
+        return Ok(());
+    }
     host::queue_push(QUEUE, &json!({"item_id": item_id, "content_hash": hash})).inspect_err(
         |code| {
             host::log(
