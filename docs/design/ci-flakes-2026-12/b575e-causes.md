@@ -92,7 +92,7 @@ assertion `left == right` failed: /item/…: a neighbour's lookup moved the coun
 
 ## The fix
 
-The measured item is now written by a member the test creates (`owner` in
+The measured item is now written by an account the test creates (`owner` in
 `deep_thread`), whom no other test reads. No neighbour can load that page's
 author into the cache, and since the author is not the viewer or the comment's
 author, no id is read through the cache twice in one page, so a clear arriving

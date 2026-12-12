@@ -12,7 +12,7 @@ load the anonymous account into it between the clear and the measured page:
 that page read its author for free and the other did not. The pages read the
 same users; one of them had a read done for it.
 
-The measured item is now written by a member the test creates, whom no other
+The measured item is now written by an account the test creates, whom no other
 test reads, so a neighbour cannot warm or share that page's author, and no user
 is read from the cache twice in one page, so a cache clear arriving partway
 through cannot add a read either. A new test,

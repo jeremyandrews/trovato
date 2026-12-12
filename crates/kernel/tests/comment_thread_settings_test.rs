@@ -129,6 +129,27 @@ async fn member(app: &TestApp) -> (String, Uuid) {
     (cookies, user_id)
 }
 
+/// An account that only writes: no session, no role, so creating it touches
+/// no cache another test reads. Removed at the end.
+async fn account(app: &TestApp) -> Uuid {
+    let name = format!("b159a_{}", Uuid::now_v7().simple());
+    app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
+        .await;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+        .bind(&name)
+        .fetch_one(&app.db)
+        .await
+        .expect("find account");
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    id
+}
+
 /// A published comment written at `created`, its body `body`.
 async fn comment_at(
     app: &TestApp,
@@ -540,7 +561,7 @@ async fn chain(app: &TestApp, item_id: Uuid, first: Uuid, second: Uuid) {
     }
 }
 
-/// A chain one comment a page, on an item a member of the test's own wrote,
+/// A chain one comment a page, on an item an account of the test's own wrote,
 /// its pages warm but for the user cache.
 struct DeepThread {
     /// The author of the even depths, the depth 4 reply's included.
@@ -566,12 +587,12 @@ async fn deep_thread(app: &TestApp) -> DeepThread {
         .await
         .unwrap();
     let paged_type = content_type(app, serde_json::json!({ "comment_per_page": 1 })).await;
-    // Written by a member of its own, never the anonymous account every
+    // Written by an account of its own, never the anonymous account every
     // other test's items share: another test's page then cannot load this
     // page's author into the process's user cache, so the count is this
     // page's alone. Nor is the author anyone else this page reads, so a
     // clear arriving partway through the page reads nobody twice.
-    let (_, owner) = member(app).await;
+    let owner = account(app).await;
     let paged = item_by(app, &paged_type, owner).await;
     chain(app, paged, first, second).await;
     let uri = format!("/item/{paged}");
@@ -640,12 +661,18 @@ fn a_neighbours_user_lookup_leaves_the_count_alone() {
         let thread = deep_thread(app).await;
         for uri in [thread.uri.clone(), format!("{}?page=5", thread.uri)] {
             let (_, alone) = user_reads(app, &thread.viewer, &uri).await;
+            assert!(alone > 0, "setup: {uri} reads users on a cold cache");
             let (_, beside) = user_reads_beside(app, &thread.viewer, &uri, async {
-                app.state
+                let anonymous = app
+                    .state
                     .users()
                     .find_by_id(Uuid::nil())
                     .await
-                    .expect("the anonymous account");
+                    .expect("look up the anonymous account");
+                assert!(
+                    anonymous.is_some(),
+                    "setup: the anonymous account exists, so the lookup caches it"
+                );
             })
             .await;
             assert_eq!(beside, alone, "{uri}: a neighbour's lookup moved the count");
