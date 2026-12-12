@@ -2237,16 +2237,23 @@ fn a_known_foreign_item_is_answered_from_the_cache() {
         let items = app.state.items();
         let first = tenant_scope::scope(on_a, items.load(b.item)).await;
         // A direct statement: no generation bump, no cache clear.
-        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+        // Authored by an account of the blog it is on, as the database requires.
+        let (author_a, author_b) = (
+            app.account_on(tenant_a, admin).await,
+            app.account_on(tenant_b, admin).await,
+        );
+        sqlx::query("UPDATE item SET tenant_id = $1, author_id = $3 WHERE id = $2")
             .bind(tenant_a)
             .bind(b.item)
+            .bind(author_a)
             .execute(&app.db)
             .await
             .expect("move B's item onto A");
         let again = tenant_scope::scope(on_a, items.load(b.item)).await;
-        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+        sqlx::query("UPDATE item SET tenant_id = $1, author_id = $3 WHERE id = $2")
             .bind(tenant_b)
             .bind(b.item)
+            .bind(author_b)
             .execute(&app.db)
             .await
             .expect("move B's item back");
