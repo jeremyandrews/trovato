@@ -349,10 +349,9 @@ mod tests {
     #[test]
     fn rp_id_elsewhere_needs_related_origins() {
         for rp in ["old.example.test", "test"] {
-            let err =
-                RelyingPartySettings::resolve("https://new.example.test", Some(rp), &[])
-                    .unwrap_err()
-                    .to_string();
+            let err = RelyingPartySettings::resolve("https://new.example.test", Some(rp), &[])
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("WEBAUTHN_RP_ID"), "{rp}: {err}");
         }
     }

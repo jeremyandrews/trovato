@@ -268,32 +268,32 @@ async fn register_finish(
             .into_response();
         }
     };
-    let credential =
-        match WebauthnCredential::create(
-            &mut *tx,
-            user.id,
-            &passkey,
-            &state.webauthn_settings().rp_id,
-            device_name,
-        )
-        .await {
-            Ok(c) => c,
-            Err(e) => {
-                // The unique constraint on `credential_id` is load-bearing here: it
-                // is how "this authenticator is already registered (possibly to
-                // another account)" is detected rather than silently rebound.
-                warn!(error = %e, user_id = %user.id, "failed to store registered passkey");
-                state
-                    .security_audit()
-                    .emit(audit_failure("credential_already_registered"))
-                    .await;
-                return crate::error::AppError::with_status(
-                    StatusCode::CONFLICT,
-                    "That authenticator is already registered.",
-                )
-                .into_response();
-            }
-        };
+    let credential = match WebauthnCredential::create(
+        &mut *tx,
+        user.id,
+        &passkey,
+        &state.webauthn_settings().rp_id,
+        device_name,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            // The unique constraint on `credential_id` is load-bearing here: it
+            // is how "this authenticator is already registered (possibly to
+            // another account)" is detected rather than silently rebound.
+            warn!(error = %e, user_id = %user.id, "failed to store registered passkey");
+            state
+                .security_audit()
+                .emit(audit_failure("credential_already_registered"))
+                .await;
+            return crate::error::AppError::with_status(
+                StatusCode::CONFLICT,
+                "That authenticator is already registered.",
+            )
+            .into_response();
+        }
+    };
 
     let recorded = state
         .security_audit()
@@ -696,6 +696,7 @@ async fn login_finish(
     }
 
     info!(user_id = %user.id, "user logged in with a passkey");
+    notify_stale_passkeys(&state, &session, user.id).await;
     state
         .security_audit()
         .emit(
@@ -1128,6 +1129,30 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
         methods: || post(remove_password),
     },
 ];
+
+/// After a sign in, tell a user who has passkeys of another RP ID (kept from
+/// before a domain move) that they no longer work, once, with a link to the
+/// passkeys page. Never deletes anything. A failure is logged and ignored: a
+/// missing notice is not a reason to fail a sign in.
+pub(crate) async fn notify_stale_passkeys(state: &AppState, session: &Session, user_id: Uuid) {
+    let active = &state.webauthn_settings().rp_id;
+    match WebauthnCredential::list_for_user(state.db(), user_id).await {
+        Ok(credentials) if credentials.iter().any(|c| !c.works_under(active)) => {
+            super::flash::set(
+                session,
+                super::flash::Level::Warning,
+                crate::i18n::UiMessage::new(
+                    "Some of your passkeys were made for the site's old domain and no longer \
+                     work here.",
+                )
+                .link("/user/passkeys", "Add a new passkey"),
+            )
+            .await;
+        }
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, %user_id, "could not check for passkeys of another domain"),
+    }
+}
 
 /// The reserved path a browser fetches for WebAuthn related origin requests.
 pub const WELL_KNOWN_PATH: &str = "/.well-known/webauthn";

@@ -2109,19 +2109,32 @@ mod config_tests {
     fn webauthn_settings_that_cannot_work_are_startup_errors() {
         let cases: [(&[(&str, &str)], &str); 4] = [
             (
-                &[("SITE_URL", "https://new.example.test"), ("WEBAUTHN_RP_ID", "old.example.test")],
+                &[
+                    ("SITE_URL", "https://new.example.test"),
+                    ("WEBAUTHN_RP_ID", "old.example.test"),
+                ],
                 "WEBAUTHN_RP_ID",
             ),
             (
-                &[("SITE_URL", "https://example.test"), ("WEBAUTHN_RP_ID", "10.1.2.3"), ("WEBAUTHN_RELATED_ORIGINS", "https://a.example.test")],
+                &[
+                    ("SITE_URL", "https://example.test"),
+                    ("WEBAUTHN_RP_ID", "10.1.2.3"),
+                    ("WEBAUTHN_RELATED_ORIGINS", "https://a.example.test"),
+                ],
                 "WEBAUTHN_RP_ID",
             ),
             (
-                &[("SITE_URL", "https://example.test"), ("WEBAUTHN_RELATED_ORIGINS", "http://a.example.test")],
+                &[
+                    ("SITE_URL", "https://example.test"),
+                    ("WEBAUTHN_RELATED_ORIGINS", "http://a.example.test"),
+                ],
                 "WEBAUTHN_RELATED_ORIGINS",
             ),
             (
-                &[("SITE_URL", "https://example.test"), ("WEBAUTHN_RELATED_ORIGINS", "not an origin")],
+                &[
+                    ("SITE_URL", "https://example.test"),
+                    ("WEBAUTHN_RELATED_ORIGINS", "not an origin"),
+                ],
                 "WEBAUTHN_RELATED_ORIGINS",
             ),
         ];
