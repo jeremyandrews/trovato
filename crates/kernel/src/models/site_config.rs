@@ -426,7 +426,9 @@ impl SiteConfig {
         Self::set(pool, "installed", serde_json::json!(true)).await
     }
 
-    /// Get the site name.
+    /// The network's own site name (the default tenant's row), whatever the
+    /// scope: for the network's settings form and boot. A page, mail or
+    /// prompt naming the site reads [`Self::site_name_here`].
     pub async fn site_name<'e>(pool: impl sqlx::PgExecutor<'e>) -> Result<String> {
         let value =
             Self::get_own_for_tenant(pool, "site_name", crate::models::tenant::DEFAULT_TENANT_ID)
@@ -436,12 +438,59 @@ impl SiteConfig {
             .unwrap_or_else(|| "Trovato".to_string()))
     }
 
+    /// `key` as the current scope shows it (BG52a): on a blog's own host, or
+    /// in a job of a blog, the blog's own row of a [`BLOG_SHOWN_KEYS`] key
+    /// when it has one, else the network's; everywhere else, and for every
+    /// other key, the network's row exactly as [`Self::site_name`] reads it,
+    /// one statement either way.
+    async fn shown_here<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let default = crate::models::tenant::DEFAULT_TENANT_ID;
+        match crate::tenant_scope::blog_host_tenant()
+            .filter(|blog| *blog != default && BLOG_SHOWN_KEYS.contains(&key))
+        {
+            Some(blog) => sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT value FROM site_config WHERE key = $1 AND tenant_id IN ($2, $3) \
+                 ORDER BY tenant_id = $2 DESC LIMIT 1",
+            )
+            .bind(key)
+            .bind(blog)
+            .bind(default)
+            .fetch_optional(executor)
+            .await
+            .context("failed to get a blog's site config"),
+            None => Self::get_own_for_tenant(executor, key, default).await,
+        }
+    }
+
+    /// The site name the current request or job shows: a blog's own on its
+    /// host or in its job, else the network's ([`Self::shown_here`]). What
+    /// every page, mail and prompt naming the site reads; [`Self::site_name`]
+    /// is the network's own, for the network's settings form.
+    pub async fn site_name_here<'e>(pool: impl sqlx::PgExecutor<'e>) -> Result<String> {
+        Ok(Self::shown_here(pool, "site_name")
+            .await?
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "Trovato".to_string()))
+    }
+
+    /// The slogan the current request or job shows, as
+    /// [`Self::site_name_here`] reads the name.
+    pub async fn site_slogan_here(pool: &PgPool) -> Result<String> {
+        Ok(Self::shown_here(pool, "site_slogan")
+            .await?
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default())
+    }
+
     /// Set the site name.
     pub async fn set_site_name(pool: &PgPool, name: &str) -> Result<()> {
         Self::set(pool, "site_name", serde_json::json!(name)).await
     }
 
-    /// Get the site slogan.
+    /// The network's own site slogan; see [`Self::site_slogan_here`].
     pub async fn site_slogan(pool: &PgPool) -> Result<String> {
         let value = Self::get(pool, "site_slogan").await?;
         Ok(value
@@ -536,6 +585,20 @@ impl SiteConfig {
 /// The settings a blog's own pages show from the blog's own row when it has
 /// one ([`SiteConfig::all_shown_here`]): its name and slogan.
 pub const BLOG_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan"];
+
+/// The site settings a blog holds its own row of in its config (BG52a): what
+/// `trovato config import --blog` stores on the blog and `config export
+/// --blog` writes, beside the theme keys of [`SiteConfig::blog_role_may_write`]
+/// and the variables of the plugins the blog runs
+/// ([`crate::config_storage::blog::variable_not_per_blog`]).
+///
+/// An import and export rule, not a write right: a blog role may still write
+/// only [`BLOG_ROLE_KEYS`] and [`BLOG_ROLE_KEY_PREFIXES`] from a screen. The
+/// network loads a blog's name and front page (a hosted move); a screen for a
+/// blog's owner to change them is a later part, and widening the role list
+/// here would let every blog role write them before that screen decides who
+/// may.
+pub const BLOG_CONFIG_KEYS: &[&str] = &["site_name", "site_slogan", "site_front_page"];
 
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.

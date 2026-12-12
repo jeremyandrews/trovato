@@ -1061,6 +1061,16 @@ async fn narrow_to_blog(
     result: &mut ConfigOpResult,
     failures: &mut Vec<ConfigImportFailure>,
 ) -> Result<()> {
+    // Read only when the set holds a plugin's variable.
+    let runs = if parsed.get(entity_types::VARIABLE).is_some_and(|vars| {
+        vars.iter().any(|pe| {
+            matches!(&pe.entity, ConfigEntity::Variable { key, .. } if key.starts_with("plugin."))
+        })
+    }) {
+        super::blog::plugins_run_by(pool, blog).await?
+    } else {
+        HashSet::new()
+    };
     for (entity_type, entities) in parsed.iter_mut() {
         let shape = if storage
             .plugins()
@@ -1076,8 +1086,10 @@ async fn narrow_to_blog(
             .map(|_| "this plugin table names no blog, so its rows are the network's");
         let mut kept = Vec::new();
         for mut pe in std::mem::take(entities) {
-            let reason = type_reason.or(match &pe.entity {
-                ConfigEntity::Variable { key, .. } => super::blog::variable_not_per_blog(key),
+            let reason = type_reason.map(str::to_string).or(match &pe.entity {
+                ConfigEntity::Variable { key, .. } => {
+                    super::blog::variable_not_per_blog(key, &runs)
+                }
                 _ => None,
             });
             if let Some(reason) = reason {
@@ -1312,14 +1324,15 @@ async fn blog_rows(
     }
     // A blog's variables are read from its own settings already.
     if entity_type == entity_types::VARIABLE {
+        let runs = super::blog::plugins_run_by(pool, blog).await?;
         return Ok(entities
             .into_iter()
             .filter(|entity| {
                 let ConfigEntity::Variable { key, .. } = entity else {
                     return true;
                 };
-                let reason = super::blog::variable_not_per_blog(key);
-                if let Some(reason) = reason
+                let reason = super::blog::variable_not_per_blog(key, &runs);
+                if let Some(reason) = &reason
                     && !RUNTIME_STATE_KEYS.contains(&key.as_str())
                 {
                     warnings.push(format!("not exported: variable '{key}': {reason}"));
