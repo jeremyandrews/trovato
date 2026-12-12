@@ -155,6 +155,8 @@ trovato-kernel::field_access_plugin_test 4.8
 trovato-kernel::field_access_rest_test 14.8 0.4
 trovato-kernel::field_access_seam_test 4.0
 trovato-kernel::field_access_write_test 6.6
+trovato-kernel::field_access_rules_test 4.0
+trovato-kernel::field_access_screen_test 4.0
 trovato-kernel::field_index_template_test 1.2
 trovato-kernel::field_index_test 103.8
 trovato-kernel::field_kinds_check_test 0.0

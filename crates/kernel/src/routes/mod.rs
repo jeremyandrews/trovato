@@ -19,6 +19,7 @@ pub mod admin_dashboard;
 #[cfg(test)]
 mod admin_design_tests;
 pub mod admin_embed;
+pub mod admin_field_access;
 pub mod admin_form;
 pub mod admin_language;
 pub mod admin_list;

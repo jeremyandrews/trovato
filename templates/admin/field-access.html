@@ -1,0 +1,77 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/form.html" as f %}
+
+{% block page_title %}{{ t(s="Field access: {type}", type=content_type.label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Who can see and who can change each field of this content type. A field nobody limits is open to anyone who can see the item.") }}</p>{% endblock page_intro %}
+{% block page_actions %}
+<a href="/admin/structure/types/{{ content_type.machine_name }}/fields" class="button button--secondary">{{ t(s="Manage fields") }}</a>
+<a href="/admin/structure/types/{{ content_type.machine_name }}/edit" class="button button--secondary">{{ t(s="Edit content type") }}</a>
+{% endblock page_actions %}
+
+{% block content %}
+{{ f::error_summary(errors=errors) }}
+
+{% if not rows %}
+<p>{{ t(s="No custom fields defined.") }} <a href="/admin/structure/types/{{ content_type.machine_name }}/fields">{{ t(s="Add fields first") }}</a></p>
+{% else %}
+<p class="description">{{ t(s="Administrators can always see and change every field. Untick the first column to limit a row to the roles you tick. A role that may change a field must also be able to see it.") }}</p>
+
+{#- The boxes are not form elements: each joins the pipeline form `form`
+    (routes::admin_field_access, its id `form_id`) through its `form`
+    attribute, and the form holds only the button, as on the permission grid. -#}
+<div class="admin-card field-access">
+    <div class="table-scroll" role="region" aria-labelledby="field-access-caption" tabindex="0">
+        <table class="table table--stack field-access__table">
+            <caption id="field-access-caption">{{ t(s="Who can see and change each field of {type}", type=content_type.label) }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Field") }}</th>
+                    <th scope="col">{{ t(s="Anyone who can see the item") }}</th>
+                    {% for role in roles %}
+                    <th scope="col">{{ role }}</th>
+                    {% endfor %}
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in rows %}
+                <tr>
+                    <th scope="row"><span id="row-{{ row.key }}">{{ row.label }}</span>: {{ t(s=row.verb) }}</th>
+                    {% set_global anyone_bad = false %}
+                    {% for e in errors %}{% if e.field == row.anyone_id %}{% set_global anyone_bad = true %}{% set_global anyone_msg = e %}{% endif %}{% endfor %}
+                    <td>
+                        <input type="checkbox" form="{{ form_id }}" id="{{ row.anyone_id }}" name="{{ row.anyone_name }}" value="1"{% if row.anyone %} checked{% endif %}{% if anyone_bad %} aria-invalid="true" aria-describedby="{{ row.anyone_id }}-error"{% endif %}>
+                        <label class="visually-hidden" for="{{ row.anyone_id }}">{{ t(s="Anyone who can see the item: {action} {field}", action=t(s=row.verb), field=row.label) }}</label>
+                        {% if anyone_bad %}<p class="form-item__error" id="{{ row.anyone_id }}-error"><span class="visually-hidden">{{ t(s="Error:") }}</span> {{ t_message(m=anyone_msg) }}</p>{% endif %}
+                    </td>
+                    {% for cell in row.cells %}
+                    {% set_global bad = false %}
+                    {% for e in errors %}{% if e.field == cell.id %}{% set_global bad = true %}{% set_global bad_msg = e %}{% endif %}{% endfor %}
+                    <td>
+                        <input type="checkbox" form="{{ form_id }}" id="{{ cell.id }}" name="{{ cell.name }}" value="1" data-disabled-by="{{ row.anyone_id }}"{% if cell.checked %} checked{% endif %}{% if bad %} aria-invalid="true" aria-describedby="{{ cell.id }}-error"{% endif %}>
+                        <label class="visually-hidden" for="{{ cell.id }}">{{ t(s="{role}: {action} {field}", role=cell.role, action=t(s=row.verb), field=row.label) }}</label>
+                        {% if bad %}<p class="form-item__error" id="{{ cell.id }}-error"><span class="visually-hidden">{{ t(s="Error:") }}</span> {{ t_message(m=bad_msg) }}</p>{% endif %}
+                    </td>
+                    {% endfor %}
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <div class="field-access__summary">
+        <p><strong>{{ t(s="What this changes:") }}</strong></p>
+        {% if summary %}
+        <ul>
+            {% for s in summary %}
+            <li>{% if s.who %}{{ t(s="{field} is {verb} only by administrators and {who}.", field=s.label, verb=t(s=s.verb), who=s.who) }}{% else %}{{ t(s="{field} is {verb} only by administrators.", field=s.label, verb=t(s=s.verb)) }}{% endif %}</li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p>{{ t(s="Nothing is limited: every field is open to anyone who can see the item.") }}</p>
+        {% endif %}
+    </div>
+
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endif %}
+{% endblock content %}

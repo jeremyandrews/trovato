@@ -1747,6 +1747,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/media", get(media_library))
         // Content type and search configuration management
         .merge(super::admin_content_type::router())
+        .merge(super::admin_field_access::router())
         .merge(super::admin_record_type::router())
         // URL Alias management
         .merge(super::admin_alias::router())

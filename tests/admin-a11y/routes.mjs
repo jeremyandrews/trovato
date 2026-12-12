@@ -81,6 +81,7 @@ const SOURCES = {
   '/admin/people/{id}/cancel': '/admin/people/{id}/delete',
   '/admin/content/{id}/translate': '/admin/content/{id}/edit',
   '/admin/structure/types/{type}/search': '/admin/structure/types/{type}/edit',
+  '/admin/structure/types/{type}/access': '/admin/structure/types/{type}/fields',
   '/admin/structure/categories/{id}/tags/add': '/admin/structure/categories/{id}/tags',
   '/admin/system/ai-budgets/user/{id}': '/admin/people/{id}/edit',
 };

@@ -1483,6 +1483,20 @@ async fn preload_widget_data(
             }
             ExposedWidget::DynamicOptions { source_field, .. } => {
                 if !dynamic_options.contains_key(source_field) {
+                    // No values of a field the viewer may not see (B531).
+                    if let Some(viewer) = viewer
+                        && let Some(name) = source_field.strip_prefix("fields.")
+                    {
+                        let asked = [name.to_string()];
+                        let seen = state
+                            .items()
+                            .field_access_decisions(viewer, item_type, &asked, "view")
+                            .await;
+                        if seen.get(name) == Some(&false) {
+                            dynamic_options.insert(source_field.clone(), Vec::new());
+                            continue;
+                        }
+                    }
                     let values = state
                         .gather()
                         .fetch_faceted_distinct_values(

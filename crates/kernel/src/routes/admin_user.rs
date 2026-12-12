@@ -2393,6 +2393,36 @@ async fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
         }
     }
 
+    // The permissions of every limited field (B531), from the field itself:
+    // one for a limited "see" and one for a limited "change", so a field that
+    // is gone or open lists nothing.
+    let mut types = state.content_types().list();
+    types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
+    for content_type in &types {
+        for field in &content_type.fields {
+            let limits = crate::content::field_limits::FieldLimits::from_settings(&field.settings);
+            for (operation, limited, verb) in [
+                ("view", limits.view, "See"),
+                ("edit", limits.edit, "Change"),
+            ] {
+                if limited {
+                    rows.push(GridPermission {
+                        name: crate::content::field_limits::permission(
+                            operation,
+                            &content_type.machine_name,
+                            &field.field_name,
+                        ),
+                        provider: "Field access".to_string(),
+                        description: format!(
+                            "{verb} the {} field of {}.",
+                            field.label, content_type.label
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     for declared in state.plugin_permissions().permissions() {
         rows.push(GridPermission {
             name: declared.name.clone(),
