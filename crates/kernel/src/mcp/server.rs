@@ -82,6 +82,18 @@ pub fn to_mcp_error(error: &ToolError) -> McpError {
     }
 }
 
+/// Run `future` in the tenant scope of the HTTP request the handler serves.
+pub async fn scoped<F: std::future::Future>(extensions: &Extensions, future: F) -> F::Output {
+    let scope = extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<super::RequestScope>())
+        .and_then(|s| s.0);
+    match scope {
+        Some(scope) => crate::tenant_scope::scope(scope, future).await,
+        None => future.await,
+    }
+}
+
 /// The token holder the `/mcp` route authenticated for this request.
 fn holder_of(extensions: &Extensions) -> Option<TokenHolder> {
     extensions
@@ -194,11 +206,14 @@ fn object_of(schema: serde_json::Value) -> rmcp::model::JsonObject {
 
 /// What a caller may call, as a comparable value: the tool names the catalog
 /// lists for them now. A role change shows up here and nowhere in the registry.
-async fn visible_tools(state: &AppState, principal: &Principal) -> Option<Vec<String>> {
+///
+/// `Err(true)` means the credential no longer stands (the watcher ends),
+/// `Err(false)` a failure that says nothing about what the caller may call.
+async fn visible_tools(state: &AppState, principal: &Principal) -> Result<Vec<String>, bool> {
     crate::tools::catalog(state, principal)
         .await
-        .ok()
         .map(|tools| tools.into_iter().map(|t| t.name).collect())
+        .map_err(|e| matches!(e, ToolError::Unauthenticated))
 }
 
 /// Tell the client when the tools it may call change.
@@ -209,11 +224,16 @@ async fn visible_tools(state: &AppState, principal: &Principal) -> Option<Vec<St
 async fn watch_tool_list(state: AppState, holder: TokenHolder, peer: rmcp::Peer<RoleServer>) {
     let principal = Principal::api_token(holder.user.id, holder.token_id);
     let mut registry = state.plugin_tools().change_count();
-    let mut visible = visible_tools(&state, &principal).await;
+    let mut visible = visible_tools(&state, &principal).await.ok();
     let mut tick = 0u32;
     loop {
         tokio::time::sleep(REGISTRY_POLL).await;
         if peer.is_transport_closed() {
+            return;
+        }
+        // Once the site turns `/mcp` or external agents off, nothing more is
+        // announced.
+        if !super::enabled(&state).await {
             return;
         }
         tick = tick.wrapping_add(1);
@@ -221,9 +241,17 @@ async fn watch_tool_list(state: AppState, holder: TokenHolder, peer: rmcp::Peer<
         let mut changed = counter != registry;
         registry = counter;
         if changed || tick.is_multiple_of(RIGHTS_EVERY) {
-            let now = visible_tools(&state, &principal).await;
-            changed |= now != visible;
-            visible = now;
+            match visible_tools(&state, &principal).await {
+                Ok(now) => {
+                    changed |= visible.as_ref() != Some(&now);
+                    visible = Some(now);
+                }
+                // A revoked or blocked credential ends the watch.
+                Err(true) => return,
+                // A transient failure announces nothing and keeps the last
+                // known list.
+                Err(false) => {}
+            }
         }
         if changed && peer.notify_tool_list_changed().await.is_err() {
             return;
@@ -251,7 +279,20 @@ impl ServerHandler for TrovatoMcpServer {
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         if let Some(holder) = holder_of(&context.extensions) {
-            tokio::spawn(watch_tool_list(self.state.clone(), holder, context.peer));
+            let state = self.state.clone();
+            let peer = context.peer;
+            let scope = context
+                .extensions
+                .get::<axum::http::request::Parts>()
+                .and_then(|parts| parts.extensions.get::<super::RequestScope>())
+                .and_then(|s| s.0);
+            tokio::spawn(async move {
+                let watch = watch_tool_list(state, holder, peer);
+                match scope {
+                    Some(scope) => crate::tenant_scope::scope(scope, watch).await,
+                    None => watch.await,
+                }
+            });
         }
     }
 
@@ -277,10 +318,13 @@ impl ServerHandler for TrovatoMcpServer {
         _request: Option<PaginatedRequestParams>,
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let principal = self.principal(&context.extensions).await?;
-        Ok(ListToolsResult::with_all_items(
-            self.tool_models(&principal).await?,
-        ))
+        scoped(&context.extensions, async {
+            let principal = self.principal(&context.extensions).await?;
+            Ok(ListToolsResult::with_all_items(
+                self.tool_models(&principal).await?,
+            ))
+        })
+        .await
     }
 
     async fn call_tool(
@@ -288,11 +332,14 @@ impl ServerHandler for TrovatoMcpServer {
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let principal = self.principal(&context.extensions).await?;
-        let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
-        self.call_named(&principal, &request.name, arguments)
-            .await
-            .map(Into::into)
+        scoped(&context.extensions, async {
+            let principal = self.principal(&context.extensions).await?;
+            let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
+            self.call_named(&principal, &request.name, arguments)
+                .await
+                .map(Into::into)
+        })
+        .await
     }
 
     async fn list_resources(
@@ -300,11 +347,14 @@ impl ServerHandler for TrovatoMcpServer {
         _request: Option<PaginatedRequestParams>,
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let principal = self.principal(&context.extensions).await?;
-        if !self.may_read_resources(&principal).await? {
-            return Ok(ListResourcesResult::with_all_items(Vec::new()));
-        }
-        resources::list_resources()
+        scoped(&context.extensions, async {
+            let principal = self.principal(&context.extensions).await?;
+            if !self.may_read_resources(&principal).await? {
+                return Ok(ListResourcesResult::with_all_items(Vec::new()));
+            }
+            resources::list_resources()
+        })
+        .await
     }
 
     async fn list_resource_templates(
@@ -312,11 +362,14 @@ impl ServerHandler for TrovatoMcpServer {
         _request: Option<PaginatedRequestParams>,
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        let principal = self.principal(&context.extensions).await?;
-        if !self.may_read_resources(&principal).await? {
-            return Ok(ListResourceTemplatesResult::with_all_items(Vec::new()));
-        }
-        resources::list_resource_templates()
+        scoped(&context.extensions, async {
+            let principal = self.principal(&context.extensions).await?;
+            if !self.may_read_resources(&principal).await? {
+                return Ok(ListResourceTemplatesResult::with_all_items(Vec::new()));
+            }
+            resources::list_resource_templates()
+        })
+        .await
     }
 
     async fn read_resource(
@@ -324,13 +377,16 @@ impl ServerHandler for TrovatoMcpServer {
         request: ReadResourceRequestParams,
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let principal = self.principal(&context.extensions).await?;
-        let user_ctx = crate::tools::user_context(&self.state, &principal)
-            .await
-            .map_err(|e| to_mcp_error(&e))?;
-        resources::read_resource(&self.state, &user_ctx, request)
-            .await
-            .map(Into::into)
+        scoped(&context.extensions, async {
+            let principal = self.principal(&context.extensions).await?;
+            let user_ctx = crate::tools::user_context(&self.state, &principal)
+                .await
+                .map_err(|e| to_mcp_error(&e))?;
+            resources::read_resource(&self.state, &user_ctx, request)
+                .await
+                .map(Into::into)
+        })
+        .await
     }
 }
 

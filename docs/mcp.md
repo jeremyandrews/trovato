@@ -41,9 +41,10 @@ claude mcp add --transport http mysite https://example.com/mcp \
 
 ## Claude Desktop
 
-Settings, Connectors, add a custom connector with the URL
-`https://example.com/mcp`, or, in `claude_desktop_config.json`, through the
-`mcp-remote` bridge (Claude Desktop starts STDIO servers):
+The custom connector form takes only a URL and has no field for an API token,
+so it cannot reach `/mcp` until OAuth is supported. Use the `mcp-remote` bridge
+in `claude_desktop_config.json`, which sends the token (Claude Desktop starts
+STDIO servers):
 
 ```json
 {
@@ -124,3 +125,12 @@ ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value;
 ```
 
 OAuth sign in for clients that cannot hold a token is not part of this release.
+
+## Limits
+
+`notifications/tools/list_changed` is sent by the instance that served the
+session's `initialized` notification. A session later served by another
+instance still lists and calls correctly, but a client there learns of a
+changed tool list by calling `tools/list` again, which it does on reconnect.
+Host header validation is left to the site's tenant resolution; `Origin` is
+checked strictly.

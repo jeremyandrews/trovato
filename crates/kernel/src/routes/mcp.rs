@@ -68,7 +68,38 @@ async fn handle(state: AppState, service: Arc<McpService>, mut request: Request)
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    // The per user HTTP allowance the session middleware charges a cookie user
+    // is charged to the token owner here, whatever address the call comes from.
+    {
+        use crate::middleware::rate_limit::{RateLimitCaller, categorize_path_with};
+        let category = categorize_path_with(
+            PATH,
+            request.method().as_str(),
+            state.rate_limiter().static_prefixes(),
+        );
+        let roles = state
+            .permissions()
+            .user_role_names(holder.user.id)
+            .await
+            .unwrap_or_default();
+        let key = format!("user:{}", holder.user.id);
+        if let Err(retry_after) = state
+            .rate_limiter()
+            .check_as(category, &key, RateLimitCaller::User(&roles))
+            .await
+        {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                "rate limit exceeded",
+            )
+                .into_response();
+        }
+    }
     request.extensions_mut().insert(holder);
+    request
+        .extensions_mut()
+        .insert(crate::mcp::RequestScope(crate::tenant_scope::current()));
     let response = service.handle(request).await;
     let (parts, body) = response.into_parts();
     let mut response = Response::from_parts(parts, Body::new(body));
@@ -105,15 +136,40 @@ fn unauthorized() -> Response {
 
 /// The host of an origin or URL, lowercased, without scheme, userinfo or port.
 fn host_of(origin: &str) -> Option<String> {
-    let rest = origin.split_once("://")?.1;
+    let (scheme, rest) = origin.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return None;
+    }
     let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit('@').next()?;
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next()?
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed.split_once(']')?;
+        if !host
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return None;
+        }
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':')?),
+        };
+        (host, port)
     } else {
-        authority.split(':').next()?
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
     };
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    let host_ok = !host.is_empty()
+        && (host.contains(':')
+            || host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'));
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    (host_ok && port_ok).then(|| host.to_ascii_lowercase())
 }
 
 /// Whether `origin` is the site itself: the host of `SITE_URL`, or the address
@@ -147,6 +203,11 @@ mod tests {
             Some("a.example")
         );
         assert_eq!(host_of("null"), None);
+        assert_eq!(host_of("ftp://example.com"), None);
+        assert_eq!(host_of("https://evil@example.com"), None);
+        assert_eq!(host_of("https://example.com:x"), None);
+        assert_eq!(host_of("https://exa mple.com"), None);
+        assert_eq!(host_of("http://[::1"), None);
         assert_eq!(host_of("https://"), None);
     }
 }

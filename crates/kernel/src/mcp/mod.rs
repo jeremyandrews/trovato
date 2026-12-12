@@ -67,3 +67,9 @@ pub fn service(state: &AppState) -> McpService {
         config,
     )
 }
+
+/// The tenant scope of the HTTP request, carried in its extensions because
+/// rmcp runs a session's handlers on tasks of its own, outside the request's
+/// task local scope. Handlers re-enter it with [`server::scoped`].
+#[derive(Debug, Clone, Copy)]
+pub struct RequestScope(pub Option<crate::tenant_scope::Scope>);

@@ -14,19 +14,24 @@ use crate::mcp::support::to_json;
 
 /// Read public site configuration.
 pub async fn read_site_config(state: &AppState) -> Result<ReadResourceResult, McpError> {
-    let site_name = SiteConfig::get(state.db(), "site_name")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "Trovato".to_string());
+    let site_name =
+        SiteConfig::get_for_tenant(state.db(), "site_name", crate::tenant_scope::write_tenant())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "Trovato".to_string());
 
-    let slogan = SiteConfig::get(state.db(), "site_slogan")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_default();
+    let slogan = SiteConfig::get_for_tenant(
+        state.db(),
+        "site_slogan",
+        crate::tenant_scope::write_tenant(),
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| v.as_str().map(|s| s.to_string()))
+    .unwrap_or_default();
 
     let language = state.default_language().to_string();
 

@@ -12,16 +12,35 @@ use trovato_kernel::auth_scope::TokenGrant;
 use trovato_kernel::models::{SiteConfig, api_token::ApiToken};
 
 async fn post(base: &str, raw: &str, body: Value) -> (reqwest::StatusCode, String) {
-    let response = reqwest::Client::new()
+    let (status, _, text) = post_in(base, raw, None, body).await;
+    (status, text)
+}
+
+/// A post inside a session; returns the session id the server named.
+async fn post_in(
+    base: &str,
+    raw: &str,
+    session: Option<&str>,
+    body: Value,
+) -> (reqwest::StatusCode, Option<String>, String) {
+    let mut request = reqwest::Client::new()
         .post(format!("{base}/mcp"))
         .header("accept", "application/json, text/event-stream")
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {raw}"))
-        .body(body.to_string())
-        .send()
-        .await
-        .unwrap();
-    (response.status(), response.text().await.unwrap())
+        .body(body.to_string());
+    if let Some(id) = session {
+        request = request
+            .header("mcp-session-id", id)
+            .header("mcp-protocol-version", "2025-11-25");
+    }
+    let response = request.send().await.unwrap();
+    let id = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    (response.status(), id, response.text().await.unwrap())
 }
 
 fn initialize() -> Value {
@@ -70,6 +89,34 @@ fn the_site_setting_and_the_ai_switch_each_turn_the_endpoint_off() {
         restore(&app, "mcp_enabled", previous).await;
         assert_eq!(off, 404);
         assert_eq!(post(&served.base_url, &raw, initialize()).await.0, 200);
+
+        // A session opened while the feature was on stops working when it is off.
+        let (_, session, _) = post_in(&served.base_url, &raw, None, initialize()).await;
+        let session = session.expect("a session id");
+        let _ = post_in(
+            &served.base_url,
+            &raw,
+            Some(&session),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+        let (_, _, before) = post_in(&served.base_url, &raw, Some(&session), list.clone()).await;
+        assert!(before.contains("\"tools\""), "{before}");
+        let previous = SiteConfig::get(&app.db, "ai_switch").await.unwrap();
+        SiteConfig::set(
+            &app.db,
+            "ai_switch",
+            json!({"features_off": ["external_agents"]}),
+        )
+        .await
+        .unwrap();
+        let (_, _, during) = post_in(&served.base_url, &raw, Some(&session), list).await;
+        restore(&app, "ai_switch", previous).await;
+        assert!(
+            during.contains("AI is turned off on this site."),
+            "{during}"
+        );
 
         // The AI switch's external agents feature refuses a new session.
         let previous = SiteConfig::get(&app.db, "ai_switch").await.unwrap();
