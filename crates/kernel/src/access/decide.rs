@@ -1072,6 +1072,46 @@ mod tests {
         }
     }
 
+    fn news_facts(op: &str, perms: &[&str], author: u128) -> AccessFacts {
+        let mut f = facts(viewer(true, perms), false, StageFacts::live());
+        f.operation = op.to_string();
+        f.item.item_type = "news".to_string();
+        f.item.author_id = Uuid::from_u128(author);
+        f
+    }
+
+    /// A config only type has no plugin: its author reaches their own
+    /// unpublished item through the derived own permissions (B597).
+    #[test]
+    fn an_author_reaches_their_own_unpublished_item_of_a_config_type() {
+        for op in ["view", "edit", "delete"] {
+            let own = format!("{op} own news");
+            assert_eq!(
+                decide_item_access(&news_facts(op, &[&own], 7)),
+                AccessDecision::allow(AccessStep::RoleOwn),
+                "{op}"
+            );
+            assert_eq!(
+                decide_item_access(&news_facts(op, &[&own], 9)),
+                AccessDecision::deny(AccessStep::NoGrant),
+                "{op} on another author's item"
+            );
+        }
+    }
+
+    /// The `{op} {type} content` names grant on any author's item.
+    #[test]
+    fn the_derived_type_content_names_grant_as_they_say() {
+        for op in ["view", "edit", "delete"] {
+            let held = format!("{op} news content");
+            assert_eq!(
+                decide_item_access(&news_facts(op, &[&held], 9)),
+                AccessDecision::allow(AccessStep::RoleAny),
+                "{op}"
+            );
+        }
+    }
+
     #[test]
     fn the_published_fast_path_ignores_a_plugin_deny() {
         let mut f = facts(viewer(false, &[ACCESS_CONTENT]), true, StageFacts::live());

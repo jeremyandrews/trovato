@@ -43,6 +43,7 @@ pub mod revision_compare;
 pub mod rules;
 pub mod submission;
 pub mod text_format;
+pub mod type_permissions;
 mod type_registry;
 pub mod unique;
 pub mod view_counter;
