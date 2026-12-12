@@ -717,8 +717,11 @@ async fn site_config_submit(
     // This server serves the new front page at once; the others on the bump.
     state.front_page().clear();
 
-    // An empty text is no text: /llms.txt answers 404 again.
+    // An empty text is no text: /llms.txt answers 404 again. A form that does
+    // not carry the field leaves the stored text alone.
+    let llms_posted = posted.contains("llms_txt");
     let saved = match llms_txt_to_store(&values.llms_txt) {
+        _ if !llms_posted => Ok(()),
         None => SiteConfig::delete(pool, crate::models::site_config::LLMS_TXT_KEY)
             .await
             .map(|_| ()),

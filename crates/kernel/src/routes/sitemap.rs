@@ -108,7 +108,7 @@ pub fn reserved_path_claims(menus: &[MenuDefinition]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Startup gate: a plugin may not serve a path of the sitemap or `/robots.txt`.
+/// Startup gate: a plugin may not serve a path of the sitemap, `/robots.txt` or `/llms.txt`.
 ///
 /// # Errors
 ///
@@ -127,9 +127,9 @@ pub fn ensure_reserved_paths_unclaimed(menus: &[MenuDefinition]) -> anyhow::Resu
 
     anyhow::bail!(
         "a plugin claims a path the kernel serves and cannot yield:\n{detail}\n\
-         {} and /sitemap-items-<n>.xml are served by the kernel because they render query results under the \
-         stage and access filters, which plugin space has no seam onto. Change the \
-         plugin's menu path, or disable the plugin.",
+         {} are served by the kernel: the sitemap and /sitemap-items-<n>.xml render query results under \
+         the stage and access filters, which plugin space has no seam onto, and /robots.txt and /llms.txt \
+         are site texts the owner sets. Change the plugin's menu path, or disable the plugin.",
         RESERVED_PATHS.join(", ")
     )
 }
@@ -260,16 +260,13 @@ async fn llms_txt(State(state): State<AppState>) -> Response {
         None => SiteConfig::get(state.db(), crate::models::site_config::LLMS_TXT_KEY).await,
     };
     match read {
-        Ok(Some(value)) => match value.as_str().filter(|text| !text.trim().is_empty()) {
-            Some(text) => (
-                axum::http::StatusCode::OK,
-                [("content-type", "text/plain; charset=utf-8")],
-                text.to_string(),
-            )
-                .into_response(),
-            None => axum::http::StatusCode::NOT_FOUND.into_response(),
-        },
-        Ok(None) => axum::http::StatusCode::NOT_FOUND.into_response(),
+        Ok(Some(serde_json::Value::String(text))) if !text.trim().is_empty() => (
+            axum::http::StatusCode::OK,
+            [("content-type", "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response(),
+        Ok(Some(_) | None) => axum::http::StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!(error = %e, "failed to read llms_txt");
             axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()

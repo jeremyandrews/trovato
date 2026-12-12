@@ -384,15 +384,21 @@ struct TranslationRow {
 async fn front_page_item(state: &AppState) -> Option<Uuid> {
     let blog = crate::tenant_scope::blog_host_tenant();
     let path = state.front_page().path(state.db(), blog).await?;
+    // A configured path may carry a query string or a fragment, which the
+    // front page keeps for the request and the lookup must not see.
     let path = path.trim();
+    let path = path.split(['?', '#']).next().unwrap_or(path);
     let source = if path.starts_with("/item/") {
         path.to_string()
     } else {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
-            "SELECT source FROM url_alias WHERE alias = $1 AND stage_id = $2/*TENANT*/ LIMIT 1",
+            "SELECT source FROM url_alias WHERE alias = $1 AND stage_id = $2/*TENANT*/ \
+             ORDER BY CASE WHEN language = $3 THEN 0 WHEN language = 'en' THEN 1 ELSE 2 END, \
+             created DESC, id DESC LIMIT 1",
         )))
         .bind(path)
         .bind(LIVE_STAGE_ID)
+        .bind(state.default_language().to_string())
         .fetch_optional(state.db())
         .await
         .ok()

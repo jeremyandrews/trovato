@@ -267,13 +267,14 @@ fn llms_txt_unset_is_a_404_and_a_blog_never_reads_the_networks() {
     run_test(async {
         let app = app();
         let (host, tenant, _) = seed_blog(app, "b598-unset").await;
+        // The network's own text, put back as found.
+        let prior = SiteConfig::get(&app.db, "llms_txt").await.unwrap();
         let db = app.db.clone();
         defer_cleanup(move || async move {
-            let _ =
-                sqlx::query("DELETE FROM site_config WHERE key = 'llms_txt' AND tenant_id = $1")
-                    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
-                    .execute(&db)
-                    .await;
+            let _ = match prior {
+                Some(value) => SiteConfig::set(&db, "llms_txt", value).await,
+                None => SiteConfig::delete(&db, "llms_txt").await.map(|_| ()),
+            };
         });
 
         let (status, _, body) = get(app, &host, "/llms.txt").await;
@@ -364,6 +365,12 @@ async fn front_page_in_sitemap(label: &str, front: impl Fn(Uuid, &str) -> String
     let m = suffix();
     let id = item_on(app, tenant, &format!("Front {m}")).await;
     let other = item_on(app, tenant, &format!("Other {m}")).await;
+    // A date no other item has: 2023-11-14.
+    sqlx::query("UPDATE item SET changed = 1700000000 WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
     let alias = format!("/front-{m}");
     tenant_scope::scope(scope_of(tenant), async {
         UrlAlias::create(
@@ -401,7 +408,7 @@ async fn front_page_in_sitemap(label: &str, front: impl Fn(Uuid, &str) -> String
         .split("<url>")
         .find(|e| e.contains(&format!("{host}/</loc>")))
         .expect("the front page entry");
-    assert!(entry.contains("<lastmod>"), "{entry}");
+    assert!(entry.contains("<lastmod>2023-11-14</lastmod>"), "{entry}");
 }
 
 #[test]
@@ -415,5 +422,20 @@ fn the_front_page_item_is_listed_as_the_base_url() {
 fn a_front_page_set_by_alias_is_listed_as_the_base_url() {
     run_test(front_page_in_sitemap("b598-fp2", |_, alias| {
         alias.to_string()
+    }));
+}
+
+/// A front page path that carries a query string is still the front page.
+#[test]
+fn a_front_page_path_with_a_query_string_is_listed_as_the_base_url() {
+    run_test(front_page_in_sitemap("b598-fp3", |id, _| {
+        format!("/item/{id}?view=full")
+    }));
+}
+
+#[test]
+fn a_front_page_alias_with_a_query_string_is_listed_as_the_base_url() {
+    run_test(front_page_in_sitemap("b598-fp4", |_, alias| {
+        format!("{alias}?view=full")
     }));
 }
