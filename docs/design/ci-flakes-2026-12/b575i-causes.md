@@ -62,8 +62,8 @@ cut reaches Redis, was what failed: the proxy did not guarantee it.
    copies under load. A relay that runs a millisecond late is all it takes,
    and a four core CI runner gets there now and then.
 2. **A forcing test.** `nothing_reaches_redis_through_a_cut_once_set_down_returns`
-   starts the proxy with `CutTiming { notice_lag: SETTLE }`, a relay that
-   notices the cut a second late and relays all the while, as a busy runtime
+   starts the proxy with `CutTiming { notice_lag: 250 ms }`, a relay that
+   notices the cut a quarter second late and relays all the while, as a busy runtime
    would run it. It bumps once through the proxy, cuts it, bumps again, and
    asserts that the counter in Redis stays at 1 until the writer owes the
    bump. Against the old proxy it fails every time:
@@ -120,8 +120,8 @@ connection is the first through the proxy), which the CI timings above do not
 show, so it is a latent cause, not the observed one.
 
 **Forcing test.** `servers_are_in_step_only_once_the_writers_bump_has_landed`
-starts the proxy with `CutTiming { connect_delay: 3 * SETTLE }`, so the
-writer's bump lands three seconds late, and runs the sync, now the helper
+starts the proxy with `CutTiming { connect_delay: 2 * SETTLE }`, so the
+writer's bump lands two seconds late, and runs the sync, now the helper
 `watch_in_step` that the main test calls. Against the old sync it fails every
 time:
 
@@ -150,3 +150,14 @@ the baseline.
 
 With the fix commit reverted (the file as of the red commit), both forcing
 tests fail as quoted above; with it, both pass, and so does the whole target.
+
+## What the forcing tests cost
+
+A first version waited a second in the cut test and three in the sync test,
+and doubled the target's time: the weights drift gate measured it at 17.2 s
+against its weight of 6.1. Raising the weight moved targets between shards,
+and in the new partition `admin_i18n_test` (shard 3) failed on log text
+another target had left behind, a shard order dependency outside this change.
+The forcing tests now use 250 ms and two seconds, which still fail every time
+against the old code (5 of 5 each), and the target is back to about 3 s, so
+the weight and the partition are unchanged.

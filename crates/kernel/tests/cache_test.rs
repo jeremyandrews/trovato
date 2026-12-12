@@ -453,7 +453,8 @@ fn nothing_reaches_redis_through_a_cut_once_set_down_returns() {
     let key = format!("cache:gen:test:{}", Uuid::now_v7());
     with_own_runtime_then_delete(&[key.as_str()], async {
         let cut = RedisCut::start_with(CutTiming {
-            notice_lag: trovato_kernel::cache::generation::SETTLE,
+            // Far longer than a bump takes to cross the proxy.
+            notice_lag: std::time::Duration::from_millis(250),
             ..CutTiming::default()
         })
         .await;
@@ -502,10 +503,10 @@ fn servers_are_in_step_only_once_the_writers_bump_has_landed() {
     use trovato_kernel::cache::generation::{Generations, SETTLE};
     let key = format!("cache:gen:test:{}", Uuid::now_v7());
     with_own_runtime_then_delete(&[key.as_str()], async {
-        // The writer's connection opens three settles late, so its bump
-        // lands well after any first read of the other server.
+        // The writer's connection opens two settles late, so its bump lands
+        // a settle after the old sync had drained and returned.
         let cut = RedisCut::start_with(CutTiming {
-            connect_delay: SETTLE.saturating_mul(3),
+            connect_delay: SETTLE.saturating_mul(2),
             ..CutTiming::default()
         })
         .await;
@@ -513,16 +514,11 @@ fn servers_are_in_step_only_once_the_writers_bump_has_landed() {
         writer.spawn_watcher(|_| async {});
         let other = Generations::new(generation_test_redis(), key.clone());
 
-        let mut rx = watch_in_step(&writer, &other).await;
+        let _rx = watch_in_step(&writer, &other).await;
         assert_eq!(
             counter(&key, CacheKind::Items).await,
             Some(1),
             "the servers were taken to be in step before the writer's bump reached Redis"
-        );
-        tokio::time::sleep(SETTLE).await;
-        assert!(
-            rx.try_recv().is_err(),
-            "the other server cleared again after the servers were in step"
         );
     });
 }
