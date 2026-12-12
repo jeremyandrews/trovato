@@ -421,6 +421,15 @@ that gather and the path. A path that one value of another gather's argument
 would produce counts too: `/author/alice/feed` and `/author/{user}/feed.xml`
 both give `/author/alice/feed.atom` for Alice. Rename one of the two paths.
 
+On a hosted network (`host` mode) feed paths are unique within a blog, not
+across the install. A blog's own gather is compared with the shared gathers and
+that blog's own, so two blogs may each declare `/rss.xml` and each serves its
+own feed there. A shared gather is served on every blog, so its path is
+reserved on every blog: a shared gather is compared with every gather, and is
+refused naming the blog whose own gather holds the path. A refusal naming a
+gather of the same blog says `on this blog`. On a single site every gather is
+compared with every other.
+
 A page reached with an argument advertises only the argument feeds the router
 serves since the last start: a feed path added or changed since then is
 advertised once a restart serves it.

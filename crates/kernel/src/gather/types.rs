@@ -1329,7 +1329,7 @@ impl ExposedSort {
 /// advertising no Atom URL. Every skip is logged with both gathers named.
 /// Saving or importing a gather whose feed path or derived Atom path is
 /// another gather's is refused
-/// ([`crate::gather::GatherService::validate_feed_paths`]).
+/// ([`crate::gather::GatherService::feed_path_refusals`]).
 ///
 /// The feed carries whatever the fetching viewer's own execution of the query
 /// returns, so an anonymous aggregator sees exactly what an anonymous visitor

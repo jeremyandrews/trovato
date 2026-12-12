@@ -1364,6 +1364,18 @@ audience's routes from building, nor the server from starting. A blog's own
 gather that asks for a path a shared gather serves (a route, a feed, its
 Atom path) is left out the same way, so a blog never takes over a shared
 route on its host. In `host` mode no router holds two blogs' own gathers.
+The checks that refuse a feed path before a gather is saved (the admin form
+and `trovato config import`) compare by the same split
+(`gather::GatherAudiences`, which `routes::live` builds its audiences from):
+a blog's own gather only with the shared gathers and that blog's own, a
+shared gather with every gather, since it is served on every blog (BG55). So
+two blogs may each declare `/rss.xml`, and each serves its own feed there.
+The owner compared by is the one the save stores: on a host, the blog the
+form is saved on (or shared on the network host), whatever id is named,
+since a write to a gather another owner holds is refused; for an import, a
+stored gather's own owner, otherwise the `--blog` blog or shared. Config
+import learns the mode from the install's `TENANT_RESOLUTION_METHOD`, not from
+`--blog`. Outside `host` mode every gather is compared with every other.
 The feed autodiscovery links and the plan argument pages advertise from
 (`AppState::feeds`) are settled per audience from the same gathers and
 swapped in with the routers, where they used to be settled once at

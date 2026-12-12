@@ -478,6 +478,83 @@ pub fn feed_path_conflicts(
     display: &QueryDisplay,
     others: &[GatherQuery],
 ) -> Vec<String> {
+    feed_path_collisions(query_id, display, others)
+        .iter()
+        .map(|collision| collision.message(""))
+        .collect()
+}
+
+/// How one of a gather's feed paths collides with another gather's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedPathClash {
+    /// The other gather's feed declares the same RSS path.
+    SamePath,
+    /// Both paths derive the Atom path `atom`; the other's RSS path is
+    /// `theirs`.
+    SameAtom {
+        /// The Atom path both derive.
+        atom: String,
+        /// The other gather's RSS path.
+        theirs: String,
+    },
+    /// One gather's RSS path is the other's Atom path; the other's RSS path
+    /// is `theirs`.
+    Crossed {
+        /// The other gather's RSS path.
+        theirs: String,
+    },
+}
+
+/// One collision [`feed_path_collisions`] found: which of the saved gather's
+/// feed paths, against which other gather, and how.
+#[derive(Debug, Clone)]
+pub struct FeedPathCollision<'a> {
+    /// The gather already holding the path.
+    pub other: &'a GatherQuery,
+    /// The saved gather's feed path that collides.
+    pub path: String,
+    /// How it collides.
+    pub clash: FeedPathClash,
+}
+
+impl FeedPathCollision<'_> {
+    /// The refusal, with `place` written after the other gather's name
+    /// (`" on this blog"`, `" on blog 'x'"`, or empty for a shared gather,
+    /// whose message reads as it always has).
+    pub fn message(&self, place: &str) -> String {
+        let (path, other) = (&self.path, &self.other.query_id);
+        match &self.clash {
+            FeedPathClash::SamePath => format!(
+                "Feed path {path} is already the feed path of gather '{other}'{place}. Rename \
+                 one of the two."
+            ),
+            FeedPathClash::SameAtom { atom, theirs } => format!(
+                "Feed path {path} gives the Atom path {atom}, which gather '{other}'{place} \
+                 already gives from its feed path {theirs}. Rename one of the two paths."
+            ),
+            FeedPathClash::Crossed { theirs } if place.is_empty() => format!(
+                "Feed path {path} collides with gather '{other}''s feed path {theirs}. Rename \
+                 one of the two."
+            ),
+            FeedPathClash::Crossed { theirs } => format!(
+                "Feed path {path} collides with the feed path {theirs} of gather \
+                 '{other}'{place}. Rename one of the two."
+            ),
+        }
+    }
+}
+
+/// The collisions behind [`feed_path_conflicts`], each once, in the other
+/// gathers' query id order: what a caller that says where each other gather
+/// lives formats itself.
+pub fn feed_path_collisions<'a>(
+    query_id: &str,
+    display: &QueryDisplay,
+    others: impl IntoIterator<Item = &'a GatherQuery>,
+) -> Vec<FeedPathCollision<'a>> {
+    if display.feed.is_none() {
+        return Vec::new();
+    }
     let candidate = GatherQuery {
         query_id: query_id.to_string(),
         label: String::new(),
@@ -493,43 +570,45 @@ pub fn feed_path_conflicts(
         return Vec::new();
     }
 
-    let mut messages = Vec::new();
-    for other in by_query_id(others) {
+    let mut sorted: Vec<&GatherQuery> = others.into_iter().collect();
+    sorted.sort_by(|a, b| a.query_id.cmp(&b.query_id));
+    let mut collisions: Vec<FeedPathCollision<'a>> = Vec::new();
+    for other in sorted {
         if other.query_id == query_id {
             continue;
         }
         for theirs in usable_paths(other, false) {
             for mine in &own {
-                let message = if overlap(&mine.path_key, &theirs.path_key) {
-                    format!(
-                        "Feed path {} is already the feed path of gather '{}'. Rename one of \
-                         the two.",
-                        mine.path, other.query_id
-                    )
+                let clash = if overlap(&mine.path_key, &theirs.path_key) {
+                    FeedPathClash::SamePath
                 } else if overlap(&mine.atom_key, &theirs.atom_key) {
-                    format!(
-                        "Feed path {} gives the Atom path {}, which gather '{}' already gives \
-                         from its feed path {}. Rename one of the two paths.",
-                        mine.path, mine.atom, other.query_id, theirs.path
-                    )
+                    FeedPathClash::SameAtom {
+                        atom: mine.atom.clone(),
+                        theirs: theirs.path.clone(),
+                    }
                 } else if overlap(&mine.path_key, &theirs.atom_key)
                     || overlap(&mine.atom_key, &theirs.path_key)
                 {
-                    format!(
-                        "Feed path {} collides with gather '{}''s feed path {}. Rename one of \
-                         the two.",
-                        mine.path, other.query_id, theirs.path
-                    )
+                    FeedPathClash::Crossed {
+                        theirs: theirs.path.clone(),
+                    }
                 } else {
                     continue;
                 };
-                if !messages.contains(&message) {
-                    messages.push(message);
+                // One gather's two paths can meet another's the same way.
+                if !collisions.iter().any(|c| {
+                    c.other.query_id == other.query_id && c.path == *mine.path && c.clash == clash
+                }) {
+                    collisions.push(FeedPathCollision {
+                        other,
+                        path: mine.path.clone(),
+                        clash,
+                    });
                 }
             }
         }
     }
-    messages
+    collisions
 }
 
 /// Whether two route keys can answer one URL: the same number of segments,
@@ -2025,6 +2104,54 @@ mod tests {
             feed_path_conflicts("bob", &elsewhere.display, std::slice::from_ref(&authors))
                 .is_empty()
         );
+    }
+
+    /// BG55: a message says where the other gather lives, when it is a
+    /// blog's own; a shared one reads as before.
+    #[test]
+    fn a_collision_message_says_where_the_other_gather_lives() {
+        let own = query("own", "Own", Some(feed("/own/feed")));
+        let display = |f: GatherFeed| QueryDisplay {
+            feed: Some(f),
+            ..QueryDisplay::default()
+        };
+        let same = feed_path_collisions("mine", &display(feed("/own/feed")), [&own]);
+        assert_eq!(same.len(), 1, "{same:?}");
+        assert_eq!(
+            same[0].message(""),
+            "Feed path /own/feed is already the feed path of gather 'own'. Rename one of the two."
+        );
+        assert_eq!(
+            same[0].message(" on this blog"),
+            "Feed path /own/feed is already the feed path of gather 'own' on this blog. Rename \
+             one of the two."
+        );
+        let atom = feed_path_collisions("mine", &display(feed("/own/feed.xml")), [&own]);
+        assert_eq!(atom.len(), 1, "{atom:?}");
+        assert!(
+            atom[0]
+                .message(" on blog 'one'")
+                .contains("gather 'own' on blog 'one' already gives"),
+            "{atom:?}"
+        );
+        let crossed = FeedPathCollision {
+            other: &own,
+            path: "/x".to_string(),
+            clash: FeedPathClash::Crossed {
+                theirs: "/own/feed".to_string(),
+            },
+        };
+        assert_eq!(
+            crossed.message(""),
+            "Feed path /x collides with gather 'own''s feed path /own/feed. Rename one of the two."
+        );
+        assert_eq!(
+            crossed.message(" on blog 'one'"),
+            "Feed path /x collides with the feed path /own/feed of gather 'own' on blog 'one'. \
+             Rename one of the two."
+        );
+        let feedless = QueryDisplay::default();
+        assert!(feed_path_collisions("mine", &feedless, [&own]).is_empty());
     }
 
     #[test]

@@ -2223,7 +2223,12 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;
     let storage = config_storage::DirectConfigStorage::new(pool.clone())
         .with_files(files)
-        .with_plugins(plugins);
+        .with_plugins(plugins)
+        // Feed paths are compared per blog only where blogs are served apart.
+        .with_host_mode(matches!(
+            config.runtime.tenant_resolution,
+            trovato_kernel::middleware::TenantResolution::Host
+        ));
     // The field kinds the enabled plugins declare, so an import can check the
     // values of a plugin kind (nothing is loaded when no enabled plugin
     // declares one). An export reads no values through them, so it loads none.

@@ -651,6 +651,14 @@ pub trait ConfigStorage: Send + Sync {
         None
     }
 
+    /// Whether the install this storage writes resolves blogs by host
+    /// (`host` mode), where each blog's own gathers are served apart: what
+    /// config import compares feed paths by. `false` (a single site, every
+    /// gather compared with every other) unless the storage was told.
+    fn host_mode(&self) -> bool {
+        false
+    }
+
     /// The largest file a `file` entity may carry: the process's upload
     /// ceiling (`UPLOAD_MAX_FILE_SIZE`). A config set has no uploader, so the
     /// limits an administrator sets per role and type do not apply to it.
