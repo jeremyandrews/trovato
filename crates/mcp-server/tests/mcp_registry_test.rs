@@ -1,4 +1,4 @@
-// Tests are allowed to use unwrap/expect freely.
+// Tes!listed.iter().any(|t| t.name == "stage_publish")s are allowed to use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The MCP server serves the kernel's tool registry through the kernel's
 //! invoker (B419a): the same names and schemas as `/api/v1/tools`, and one
@@ -28,7 +28,7 @@ fn mcp_tools_list_matches_the_api_catalog_for_the_same_user() {
         let names: Vec<String> = listed.iter().map(|t| t.name.to_string()).collect();
         let expected_names: Vec<String> = expected.iter().map(|t| t.name.clone()).collect();
         assert_eq!(names, expected_names);
-        assert_eq!(names.len(), 15, "{names:?}");
+        assert_eq!(names.len(), 21, "{names:?}");
 
         for (tool, descriptor) in listed.iter().zip(expected.iter()) {
             assert_eq!(
@@ -88,8 +88,8 @@ fn a_user_without_the_permission_does_not_see_the_tool_over_mcp_and_is_refused()
 
         let err = server
             .call_named(
-                "item_create",
-                serde_json::json!({"content_type": "page", "title": "no"}),
+                "stage_publish",
+                serde_json::json!({"stage": "none", "fingerprint": "x"}),
             )
             .await
             .unwrap_err();
