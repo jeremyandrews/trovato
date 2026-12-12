@@ -1812,6 +1812,49 @@ host_interfaces = ["http"]
         assert_eq!(caps.http_max_transfer, None);
     }
 
+    fn with_blog_tables(db_tables: &str, blog_tables: &str) -> Result<PluginInfo> {
+        let toml = format!(
+            "name = \"notes\"\ndescription = \"d\"\nversion = \"1.0.0\"\n\n\
+             [capabilities]\nhost_interfaces = [\"db\"]\n\
+             db_tables = {db_tables}\nblog_tables = {blog_tables}\n"
+        );
+        PluginInfo::parse_str(&toml, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn blog_tables_parse_and_default_empty() {
+        let info = with_blog_tables(r#"["notes", "tags"]"#, r#"["notes"]"#).unwrap();
+        let caps = info.capabilities.expect("capabilities present");
+        assert_eq!(caps.blog_tables, vec!["notes"]);
+
+        let info = PluginInfo::parse_str(
+            "name = \"n\"\ndescription = \"d\"\nversion = \"1.0.0\"\n[capabilities]\n",
+            Path::new("test.toml"),
+        )
+        .unwrap();
+        assert!(info.capabilities.unwrap().blog_tables.is_empty());
+    }
+
+    #[test]
+    fn a_blog_table_must_be_a_declared_plugin_table() {
+        for (db_tables, blog_tables, why) in [
+            (r#"["notes"]"#, r#"["tags"]"#, "not in db_tables"),
+            (r#"["notes; drop"]"#, r#"["notes; drop"]"#, "not an identifier"),
+            (r#"["item"]"#, r#"["item"]"#, "a kernel per blog table"),
+            (r#"["group_type"]"#, r#"["group_type"]"#, "a kernel table that names its blog"),
+            (r#"["audit_log"]"#, r#"["audit_log"]"#, "a network only table"),
+            (r#"["users"]"#, r#"["users"]"#, "a protected table"),
+        ] {
+            assert!(
+                with_blog_tables(db_tables, blog_tables).is_err(),
+                "{blog_tables} must be refused: {why}"
+            );
+        }
+        // A plugin's own table that holds blog content, trigger stamped
+        // since hosted tenancy part 10, may be declared.
+        assert!(with_blog_tables(r#"["book_page"]"#, r#"["book_page"]"#).is_ok());
+    }
+
     #[test]
     fn raw_sql_defaults_false_when_omitted() {
         let toml = r#"

@@ -2364,4 +2364,359 @@ mod tests {
         assert!(!VALID_IDENTIFIER.is_match(""));
         assert!(!VALID_IDENTIFIER.is_match("Robert'; DROP TABLE students;--"));
     }
+
+    // ── BG54a: plugin storage per blog, in the statement builders ──────
+
+    const BLOG: uuid::Uuid = uuid::Uuid::from_u128(0x0193_a5a0_0002_7000_8000_0000_0000_00a1);
+
+    fn notes_shape() -> Arc<TableShape> {
+        Arc::new(TableShape::new(
+            [
+                ("id", "uuid", false, false),
+                ("slug", "text", true, false),
+                ("title", "text", true, false),
+                ("hits", "bigint", false, false),
+                ("tenant_id", "uuid", false, false),
+            ],
+            [vec!["id"], vec!["tenant_id", "slug"]],
+        ))
+    }
+
+    fn on_blog_ctx(shared: bool) -> Ctx {
+        Ctx {
+            scoping: Scoping::Blog { blog: BLOG, shared },
+            shape: Some(notes_shape()),
+        }
+    }
+
+    fn notes_policy() -> DbPolicy {
+        DbPolicy::from_parts(
+            "notes",
+            ["bg54_note", "group_type", "comment"].map(String::from),
+            false,
+        )
+    }
+
+    #[test]
+    fn a_select_on_a_blog_host_is_filtered_to_the_blog() {
+        let stmt = select_stmt(
+            &notes_policy(),
+            r#"{"table":"bg54_note","where":{"run":"r"},"order":[{"column":"slug"}],"limit":5}"#,
+            &on_blog_ctx(false),
+        )
+        .unwrap();
+        assert_eq!(
+            stmt.sql,
+            format!(
+                "SELECT * FROM bg54_note WHERE run = $1 AND tenant_id = '{BLOG}'::uuid \
+                 ORDER BY slug ASC LIMIT $2"
+            )
+        );
+        let bare = select_stmt(&notes_policy(), r#"{"table":"bg54_note"}"#, &on_blog_ctx(false))
+            .unwrap();
+        assert_eq!(
+            bare.sql,
+            format!("SELECT * FROM bg54_note WHERE tenant_id = '{BLOG}'::uuid")
+        );
+    }
+
+    #[test]
+    fn a_select_of_a_shared_table_also_reads_the_networks_rows() {
+        let stmt = select_stmt(
+            &notes_policy(),
+            r#"{"table":"group_type","columns":["machine_name"]}"#,
+            &on_blog_ctx(true),
+        )
+        .unwrap();
+        assert_eq!(
+            stmt.sql,
+            format!(
+                "SELECT machine_name FROM group_type \
+                 WHERE (tenant_id = '{BLOG}'::uuid OR tenant_id IS NULL)"
+            )
+        );
+    }
+
+    #[test]
+    fn an_insert_on_a_blog_host_stores_the_blog_whatever_it_says() {
+        let other = uuid::Uuid::now_v7();
+        let stmt = insert_stmt(
+            &notes_policy(),
+            "bg54_note",
+            &format!(r#"{{"slug":"a","tenant_id":"{other}"}}"#),
+            &on_blog_ctx(false),
+        )
+        .unwrap();
+        assert_eq!(
+            stmt.sql,
+            format!("INSERT INTO bg54_note (slug, tenant_id) VALUES ($1, '{BLOG}'::uuid) RETURNING *")
+        );
+        assert_eq!(stmt.params, vec![serde_json::json!("a")]);
+        // Even a shared table's insert is the blog's, never the network's.
+        let shared = insert_stmt(
+            &notes_policy(),
+            "group_type",
+            r#"{"slug":"b","tenant_id":null}"#,
+            &on_blog_ctx(true),
+        )
+        .unwrap();
+        assert!(shared.sql.ends_with(&format!("VALUES ($1, '{BLOG}'::uuid) RETURNING *")));
+    }
+
+    #[test]
+    fn insert_many_on_a_blog_host_stamps_every_row() {
+        let stmt = insert_many_stmt(
+            &notes_policy(),
+            "bg54_note",
+            r#"[{"slug":"a"},{"slug":"b"}]"#,
+            &on_blog_ctx(false),
+        )
+        .unwrap();
+        assert_eq!(
+            stmt.sql,
+            format!(
+                "INSERT INTO bg54_note (slug, tenant_id) VALUES ($1, '{BLOG}'::uuid), \
+                 ($2, '{BLOG}'::uuid)"
+            )
+        );
+    }
+
+    #[test]
+    fn an_update_on_a_blog_host_reaches_the_blogs_rows_and_never_sets_the_blog() {
+        let stmt = update_stmt(
+            &notes_policy(),
+            "bg54_note",
+            r#"{"title":"t"}"#,
+            r#"{"hits":1}"#,
+            r#"{"slug":"a"}"#,
+            &on_blog_ctx(false),
+        )
+        .unwrap();
+        assert_eq!(
+            stmt.sql,
+            format!(
+                "UPDATE bg54_note SET title = $1, hits = hits + $2 \
+                 WHERE slug = $3 AND tenant_id = '{BLOG}'::uuid"
+            )
+        );
+        // A shared table's network rows are never written: the same
+        // predicate, with no `OR tenant_id IS NULL`.
+        let shared = update_stmt(
+            &notes_policy(),
+            "group_type",
+            r#"{"label":"x"}"#,
+            "{}",
+            r#"{"machine_name":"m"}"#,
+            &on_blog_ctx(true),
+        )
+        .unwrap();
+        assert!(shared.sql.ends_with(&format!("AND tenant_id = '{BLOG}'::uuid")));
+        for (set, add) in [(r#"{"tenant_id":"x"}"#, "{}"), ("{}", r#"{"tenant_id":1}"#)] {
+            assert_eq!(
+                update_stmt(&notes_policy(), "bg54_note", set, add, r#"{"slug":"a"}"#, &on_blog_ctx(false))
+                    .err(),
+                Some(host_errors::ERR_PARAM_DESERIALIZE),
+                "{set} {add}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_delete_on_a_blog_host_reaches_the_blogs_rows_only() {
+        let stmt = delete_stmt(
+            &notes_policy(),
+            "bg54_note",
+            r#"[{"field":"slug","op":"in","value":["a","b"]}]"#,
+            &on_blog_ctx(false),
+        )
+        .unwrap();
+        assert_eq!(
+            stmt.sql,
+            format!("DELETE FROM bg54_note WHERE slug IN ($1, $2) AND tenant_id = '{BLOG}'::uuid")
+        );
+    }
+
+    #[test]
+    fn an_upsert_on_a_blog_host_conflicts_on_the_blogs_key_and_updates_its_rows_only() {
+        let stmt = upsert_stmt(
+            &notes_policy(),
+            "bg54_note",
+            r#"{"slug":"a","title":"t"}"#,
+            r#"{"target":["slug"]}"#,
+            &on_blog_ctx(false),
+        )
+        .unwrap();
+        assert_eq!(
+            stmt.sql,
+            format!(
+                "INSERT INTO bg54_note (slug, title, tenant_id) VALUES ($1, $2, '{BLOG}'::uuid) \
+                 ON CONFLICT (tenant_id, slug) DO UPDATE SET title = EXCLUDED.title \
+                 WHERE bg54_note.tenant_id = '{BLOG}'::uuid RETURNING *"
+            )
+        );
+        assert_eq!(
+            upsert_stmt(
+                &notes_policy(),
+                "bg54_note",
+                r#"{"slug":"a","tenant_id":"x"}"#,
+                r#"{"target":["slug"],"update":["tenant_id"]}"#,
+                &on_blog_ctx(false),
+            )
+            .err(),
+            Some(host_errors::ERR_PARAM_DESERIALIZE),
+            "an upsert may not update the blog"
+        );
+    }
+
+    #[test]
+    fn off_a_blog_host_an_upsert_finds_a_widened_key() {
+        let open = Ctx {
+            scoping: Scoping::Open,
+            shape: Some(notes_shape()),
+        };
+        let stmt = upsert_stmt(
+            &notes_policy(),
+            "bg54_note",
+            r#"{"slug":"a","title":"t"}"#,
+            r#"{"target":["slug"]}"#,
+            &open,
+        )
+        .unwrap();
+        assert_eq!(
+            stmt.sql,
+            "INSERT INTO bg54_note (slug, title) VALUES ($1, $2) \
+             ON CONFLICT (tenant_id, slug) DO UPDATE SET title = EXCLUDED.title RETURNING *"
+        );
+        // A key that is unique as it is stays as it is.
+        let by_id = upsert_stmt(
+            &notes_policy(),
+            "bg54_note",
+            r#"{"id":"x","title":"t"}"#,
+            r#"{"target":["id"]}"#,
+            &open,
+        )
+        .unwrap();
+        assert!(by_id.sql.contains("ON CONFLICT (id) DO UPDATE"), "{}", by_id.sql);
+    }
+
+    #[test]
+    fn off_a_blog_host_the_statements_are_as_they_were() {
+        let ctx = Ctx::default();
+        let p = notes_policy();
+        assert_eq!(
+            select_stmt(&p, r#"{"table":"bg54_note","where":{"slug":"a"},"limit":1}"#, &ctx)
+                .unwrap()
+                .sql,
+            "SELECT * FROM bg54_note WHERE slug = $1 LIMIT $2"
+        );
+        assert_eq!(
+            insert_stmt(&p, "bg54_note", r#"{"slug":"a"}"#, &ctx).unwrap().sql,
+            "INSERT INTO bg54_note (slug) VALUES ($1) RETURNING *"
+        );
+        assert_eq!(
+            update_stmt(&p, "bg54_note", r#"{"title":"t"}"#, "{}", r#"{"slug":"a"}"#, &ctx)
+                .unwrap()
+                .sql,
+            "UPDATE bg54_note SET title = $1 WHERE slug = $2"
+        );
+        assert_eq!(
+            delete_stmt(&p, "bg54_note", r#"{"slug":"a"}"#, &ctx).unwrap().sql,
+            "DELETE FROM bg54_note WHERE slug = $1"
+        );
+        assert_eq!(
+            upsert_stmt(&p, "bg54_note", r#"{"slug":"a","title":"t"}"#, r#"{"target":["slug"]}"#, &ctx)
+                .unwrap()
+                .sql,
+            "INSERT INTO bg54_note (slug, title) VALUES ($1, $2) \
+             ON CONFLICT (slug) DO UPDATE SET title = EXCLUDED.title RETURNING *"
+        );
+        assert_eq!(
+            insert_many_stmt(&p, "bg54_note", r#"[{"slug":"a"}]"#, &ctx).unwrap().sql,
+            "INSERT INTO bg54_note (slug) VALUES ($1)"
+        );
+    }
+
+    #[test]
+    fn a_text_value_for_a_column_that_is_not_text_is_cast_to_its_type() {
+        let ctx = Ctx {
+            scoping: Scoping::Open,
+            shape: Some(notes_shape()),
+        };
+        let p = notes_policy();
+        assert_eq!(
+            update_stmt(&p, "bg54_note", r#"{"hits":2,"title":"t"}"#, "{}", r#"{"id":"x"}"#, &ctx)
+                .unwrap()
+                .sql,
+            "UPDATE bg54_note SET hits = $1, title = $2 WHERE id = $3::uuid"
+        );
+        assert_eq!(
+            insert_stmt(&p, "bg54_note", r#"{"id":"x","slug":"a"}"#, &ctx).unwrap().sql,
+            "INSERT INTO bg54_note (id, slug) VALUES ($1::uuid, $2) RETURNING *"
+        );
+        assert_eq!(
+            select_stmt(&p, r#"{"table":"bg54_note","where":{"id":"x"}}"#, &ctx)
+                .unwrap()
+                .sql,
+            "SELECT * FROM bg54_note WHERE id = $1::uuid"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_scoping_of_a_table_on_a_blog_host() {
+        let notes = notes_shape();
+        let shared = Arc::new(TableShape::new(
+            [("machine_name", "character varying(64)", true, false), ("tenant_id", "uuid", false, true)],
+            [vec!["tenant_id", "machine_name"]],
+        ));
+        let untagged = Arc::new(TableShape::new([("id", "uuid", false, false)], [vec!["id"]]));
+        let policy = DbPolicy::from_parts(
+            "probe",
+            ["item", "group_type", "group_membership_role", "item_unique", "mine"].map(String::from),
+            false,
+        );
+        let blog = on_blog();
+        let answers = crate::tenant_scope::scope(blog, async {
+            (
+                scoping_for(&policy, "item", Some(&notes)),
+                scoping_for(&policy, "group_type", Some(&shared)),
+                scoping_for(&policy, "group_membership_role", Some(&untagged)),
+                scoping_for(&policy, "item_unique", Some(&notes)),
+                scoping_for(&policy, "mine", Some(&untagged)),
+            )
+        })
+        .await;
+        assert_eq!(
+            answers.0,
+            Ok(Scoping::Blog { blog: blog.tenant, shared: false })
+        );
+        assert_eq!(
+            answers.1,
+            Ok(Scoping::Blog { blog: blog.tenant, shared: true })
+        );
+        assert_eq!(
+            answers.2,
+            Err(host_errors::ERR_TABLE_NOT_DECLARED),
+            "a per blog table with no tenant_id fails closed"
+        );
+        assert_eq!(
+            answers.3,
+            Err(host_errors::ERR_TABLE_NOT_DECLARED),
+            "the kernel's own claims stay the kernel's"
+        );
+        assert_eq!(answers.4, Ok(Scoping::Open), "a plugin's network table");
+        // Off a blog host nothing is scoped.
+        assert_eq!(scoping_for(&policy, "item", Some(&notes)), Ok(Scoping::Open));
+    }
+
+    #[tokio::test]
+    async fn raw_sql_over_a_declared_blog_table_is_refused_on_a_blog_host() {
+        crate::tenant_scope::declare_plugin_blog_tables(["bg54_unit_note"]);
+        let sql = "SELECT * FROM bg54_unit_note";
+        let refused = crate::tenant_scope::scope(on_blog(), async {
+            refuse_raw_per_blog_on_blog_host(sql)
+        })
+        .await;
+        assert_eq!(refused, Err(host_errors::ERR_TABLE_NOT_DECLARED));
+        assert_eq!(refuse_raw_per_blog_on_blog_host(sql), Ok(()));
+    }
 }
