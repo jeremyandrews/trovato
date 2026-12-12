@@ -11110,6 +11110,26 @@ async fn warm_statements(app: &TestApp, host: &str, path: &str, times: usize) ->
         .expect("a sample of the usual length")
 }
 
+/// The statements of `these` left over once each of `those` has taken away
+/// one statement of the same text: what one request ran and the other did
+/// not, so a failing comparison names its extra statement.
+fn statements_missing_from(these: &[String], those: &[String]) -> Vec<String> {
+    let mut left: Vec<&String> = those.iter().collect();
+    these
+        .iter()
+        .filter(
+            |statement| match left.iter().position(|other| other == statement) {
+                Some(at) => {
+                    left.swap_remove(at);
+                    false
+                }
+                None => true,
+            },
+        )
+        .cloned()
+        .collect()
+}
+
 /// This process's resident memory in KiB.
 fn resident_kib() -> u64 {
     let out = std::process::Command::new("ps")
@@ -11342,7 +11362,11 @@ async fn scale_run(full: bool) {
         assert_eq!(
             last_item_page.len(),
             blog_item_page.len(),
-            "the statements do not grow with the number of blogs"
+            "the statements do not grow with the number of blogs: the last blog's \
+             {last_item_page:#?} against the first blog's {blog_item_page:#?}; \
+             only on the last: {:#?}; only on the first: {:#?}",
+            statements_missing_from(&last_item_page, &blog_item_page),
+            statements_missing_from(&blog_item_page, &last_item_page),
         );
         assert!(
             blog_front.len() <= single_front.len(),
