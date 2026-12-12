@@ -374,7 +374,7 @@ fn publishing_and_unpublishing_have_tools_and_the_edit_form_goes_through_the_upd
         let (status, html) = get(app, &cookies, &format!("/item/{id}/edit")).await;
         assert_eq!(status, StatusCode::OK);
         let body = format!(
-            "{}&title={}&status=1",
+            "{}&title={}&_status_rendered=1&status=1",
             form_tokens(&html),
             urlencoding::encode("B419h edited by the form")
         );
