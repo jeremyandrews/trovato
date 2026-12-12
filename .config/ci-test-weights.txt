@@ -166,6 +166,7 @@ trovato-kernel::file_record_import_s3_test 6.3
 trovato-kernel::file_record_import_test 8.8 0.5
 trovato-kernel::file_reference_import_test 1.9
 trovato-kernel::file_reference_migration_test 1.8
+trovato-kernel::file_scan_slot_test 78.8
 trovato-kernel::file_serving_access_test 10.6
 trovato-kernel::file_storage_conformance_test 21.3 0.0
 trovato-kernel::file_storage_s3_serving_test 9.5
