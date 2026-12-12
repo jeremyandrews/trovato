@@ -120,7 +120,7 @@ struct AppStateInner {
 
     /// `/api/openapi.json`, serialized beside the menu registry it reads, and
     /// again when the live routes are built and skip a plugin route
-    /// ([`Self::set_plugin_route_skips`]), so the document lists only the
+    /// (`AppState::set_plugin_route_skips`), so the document lists only the
     /// plugin routes the server serves.
     openapi: parking_lot::RwLock<Arc<str>>,
 
