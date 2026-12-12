@@ -1,0 +1,13 @@
+# The plugins a hosted network runs that are not in this repository, each
+# pinned to a full commit SHA. deploy/hosted/build-catalogue.sh builds them;
+# docs/deployment/hosted-tenancy.md ("Hosting a site on the network") says how
+# to add an entry or move a pin.
+#
+# name: the plugin's machine name (its <name>.info.toml); git: the repository;
+# rev: the commit, 40 hex characters; package: the cargo package to build.
+
+[[plugin]]
+name = "trovato_site"
+git = "https://github.com/jeremyandrews/trovato-site"
+rev = "e72e99f69f6206b824c2c0af27f24c62676585e7"
+package = "trovato_site"
