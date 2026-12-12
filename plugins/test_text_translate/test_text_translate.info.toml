@@ -1,0 +1,17 @@
+name = "test_text_translate"
+description = "B319 fixture: a text.translate provider that marks each text with the target language"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_slot_text_translate"]
+weight = 0
+
+[slots]
+provides = ["text.translate"]
+
+# `logging` is referenced by the #[plugin_tap] macro's error paths.
+[capabilities]
+host_interfaces = ["logging"]

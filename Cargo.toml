@@ -141,6 +141,7 @@ members = [
     # BG54a fixture: a plugin table declared per blog (`blog_tables`); built
     # with --target wasm32-wasip1.
     "plugins/test_blog_tables",
+    "plugins/test_text_translate",
 ]
 # B216 dev tool: decodes Pagefind indexes and proves per page tokenizing
 # matches a full CLI build. Its own workspace and lockfile, not a member: the

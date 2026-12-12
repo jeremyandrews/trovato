@@ -355,6 +355,7 @@ trovato-kernel::site_queries_test 7.1
 trovato-kernel::site_url_ip_test 4.8
 trovato-kernel::sitemap_test 4.1
 trovato-kernel::slots_test 17.1
+trovato-kernel::text_translate_slot_test 35.0
 trovato-kernel::smtp_config_source_test 9.8
 trovato-kernel::spam_moderation_test 1.9
 trovato-kernel::sqlx_listener_test 0.1
