@@ -132,6 +132,15 @@ impl SiteValues {
 // Helpers
 // =============================================================================
 
+/// The `llms.txt` text to store: a browser posts a textarea with `\r\n` line
+/// ends, which are stored as `\n`, and the text ends with one newline.
+/// `None` when it holds only white space: no text is stored.
+fn llms_txt_to_store(posted: &str) -> Option<String> {
+    let text = posted.replace("\r\n", "\n");
+    let text = text.trim_end();
+    (!text.is_empty()).then(|| format!("{text}\n"))
+}
+
 /// Basic email format validation (requires `@` with text on both sides).
 fn is_valid_email(email: &str) -> bool {
     let parts: Vec<&str> = email.splitn(2, '@').collect();
@@ -709,18 +718,18 @@ async fn site_config_submit(
     state.front_page().clear();
 
     // An empty text is no text: /llms.txt answers 404 again.
-    let llms_txt = values.llms_txt.trim_end();
-    let saved = if llms_txt.trim().is_empty() {
-        SiteConfig::delete(pool, crate::models::site_config::LLMS_TXT_KEY)
+    let saved = match llms_txt_to_store(&values.llms_txt) {
+        None => SiteConfig::delete(pool, crate::models::site_config::LLMS_TXT_KEY)
             .await
-            .map(|_| ())
-    } else {
-        SiteConfig::set(
-            pool,
-            crate::models::site_config::LLMS_TXT_KEY,
-            serde_json::json!(format!("{llms_txt}\n")),
-        )
-        .await
+            .map(|_| ()),
+        Some(text) => {
+            SiteConfig::set(
+                pool,
+                crate::models::site_config::LLMS_TXT_KEY,
+                serde_json::json!(text),
+            )
+            .await
+        }
     };
     if let Err(e) = saved {
         tracing::error!(error = %e, "failed to save llms_txt");
@@ -1467,4 +1476,25 @@ async fn media_config_submit(
     .await;
     tracing::info!("File settings updated");
     Redirect::to(MEDIA_PATH).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::llms_txt_to_store;
+
+    /// A browser posts `\r\n`; the stored text has `\n` and one final newline.
+    #[test]
+    fn the_llms_txt_text_is_stored_with_unix_line_ends() {
+        assert_eq!(
+            llms_txt_to_store("# A\r\n> b\r\n\r\n").as_deref(),
+            Some("# A\n> b\n")
+        );
+    }
+
+    /// White space alone is no text, so `/llms.txt` answers 404.
+    #[test]
+    fn white_space_alone_stores_nothing() {
+        assert_eq!(llms_txt_to_store(""), None);
+        assert_eq!(llms_txt_to_store(" \r\n\n"), None);
+    }
 }
