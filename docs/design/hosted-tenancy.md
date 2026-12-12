@@ -443,9 +443,9 @@ The decision is one in memory function, `plugin::blog_plugins::active_here`,
 answered from a snapshot loaded at startup in `host` mode and rebuilt on a
 `CacheKind::BlogPlugins` bump (and every minute, bounding a missed bump), so
 no request runs a query for it. Reloads run one at a time, so the last to
-finish holds what was stored last. Off a blog's own host (a single site, the
-network host, the CLI, a network wide job) it answers yes for everything
-enabled network wide, so nothing there changes. On a blog's host, and in a
+finish holds what was stored last. Outside a `host` mode request (a single
+site, `header` mode, the CLI, a network wide job) it answers yes for
+everything enabled network wide, so nothing there changes. On a blog's host, and in a
 job enqueued from it, these ask it: the tap registry hands out no handler of
 a plugin the blog does not run (taps, form alteration, cron and queue work
 for the blog, field access and item access), the plugin gates and plugin
@@ -457,6 +457,17 @@ locale services of those plugins. Cached field access answers carry the
 snapshot's epoch, so none made before a switch is read after it, and a
 change queues a purge of every page the edge cache holds, since a cached
 page may carry what the plugin rendered and pages carry no blog tag.
+
+**Amended in BG52b: the network host.** Part 10 answered yes for every
+plugin on the network host too, so a plugin the operator assigned to one blog
+(one site's own plugin) also ran, and served its routes, on the network's
+host. The network host now decides like a blog's host, for the network's own
+blog (the default tenant): a `blog_choice` or `operator_assigned` plugin runs
+there only when it is enabled for that blog (`trovato blog plugin enable
+default <plugin>`), while a `required` plugin runs there as everywhere and a
+`network_only` plugin runs there because that is where it belongs. The same
+`active_here` and `here` answer it, from the same snapshot, so the network
+host still runs no query for it.
 
 Not yet asked, and listed under "Left for later" in part 10: plugin timers,
 which are network wide (one per owner and name, with no blog, as part 4
@@ -591,6 +602,28 @@ with roles and assignments optionally scoped to a blog:
   settings that name roles (the per-user rate limit) read the network wide
   roles alone, so a blog role named like a network role is never mistaken
   for it there.
+- **The implicit roles are the blog's own (BG52b).** On a blog's own host
+  every visitor holds the blog's `anonymous user` role and every signed in
+  account its `authenticated user` role, two ordinary blog roles assigned to
+  nobody, in place of the network's roles of those names. So a blog decides
+  what outsiders may do on it: taking `access content` from both closes its
+  published items (the access rule's step 4 opens a published item to anyone
+  holding `access content`, and on this blog nobody outside its roles does)
+  without touching any other blog. A network only permission cannot be held
+  by a blog role, so the network's two roles still grant those (`use ai`) on
+  every blog; only what a blog role may hold moves. An account's own network
+  roles still apply on every blog, and `is_admin` is unchanged. The blog's
+  `authenticated user` role is read in the statement that reads the
+  account's assignments on the blog, and its `anonymous user` role in the
+  one statement that read the network's for the anonymous visitor, so a load
+  costs the statements it always did and a warm request none; the cache key
+  stays (blog, user). The network host, `header` mode and a single site read
+  the network's two roles exactly as before. A new blog is seeded with both,
+  each holding what the network's role of that name grants at that moment
+  that a blog role may hold, so it behaves as before until a grant is
+  removed (`services::blog_roles::remove_permissions`); the migration
+  `20261231002100_blog_implicit_roles` seeds every existing blog the same
+  way and only adds to a role of either name a blog already had.
 - **Seeded roles.** `trovato blog create` seeds `owner` (everything on the
   blog's content, its categories, comments, redirects and groups, `bypass
   group access`, `administer blog members`; not `administer group types`,

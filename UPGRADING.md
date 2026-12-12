@@ -7,6 +7,49 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Each blog's own anonymous and authenticated roles (hosted installs)
+
+**Who this affects:** installs in `host` tenancy mode only. A single site and
+`header` mode are unchanged.
+
+**What changed:** on a blog's own host, what a visitor holds for being
+anonymous and what an account holds for being signed in now come from the
+blog's own `anonymous user` and `authenticated user` roles, not the network's.
+The network's two roles still grant their network only permissions (`use ai`,
+for example) on every blog, and roles assigned to an account network wide
+still apply on every blog.
+
+**Existing blogs keep today's grants.** The upgrade's migration
+(`20261231002100_blog_implicit_roles`) gives every existing blog both roles,
+each holding what the network's role of that name grants today that a blog
+role may hold; a blog that already had a role of either name keeps what it
+held and gains the network's grants. Nothing a visitor or an account may do on
+any blog changes at the upgrade. To close a blog to outsiders afterwards, take
+`access content` (and whatever else) from its two roles with the blog role
+command or the network's admin screen for the blog's roles (both call
+`services::blog_roles::remove_permissions`). A grant given later to the
+network's `anonymous user` or `authenticated user` no longer reaches existing
+blogs: give it to each blog's role as well.
+
+**Plugins on the network host.** A plugin whose policy is `blog_choice` or
+`operator_assigned` no longer runs on the network host unless it is enabled
+for the network's own blog. **To find out before upgrading** which plugins
+that is:
+
+```sql
+SELECT plugin, policy FROM plugin_blog_policy
+WHERE policy IN ('blog_choice', 'operator_assigned') ORDER BY plugin;
+```
+
+and, for each one the network host should keep running:
+
+```sh
+trovato blog plugin enable default <plugin>
+```
+
+`required` (the default) and `network_only` plugins run on the network host as
+before.
+
 ## Page builder access
 
 **Who this affects:** every site. Fresh installations enable the
