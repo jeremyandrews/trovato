@@ -39,6 +39,9 @@ pub enum Group {
     Extend,
     Configuration,
     Reports,
+    /// A hosted network's own screens: on the network host only
+    /// ([`At::Network`]), so a single site and a blog never show it.
+    Network,
 }
 
 /// A group's name, address and purpose.
@@ -77,6 +80,7 @@ pub const ICONS: &[&str] = &[
     "plug",
     "log",
     "hourglass",
+    "globe",
 ];
 
 /// The groups, in sidebar order.
@@ -129,6 +133,13 @@ pub const GROUPS: &[GroupInfo] = &[
         title: "Reports",
         description: "What the site has been doing: its log, audit trail, scheduled tasks and searches.",
         icon: "clipboard",
+    },
+    GroupInfo {
+        group: Group::Network,
+        slug: "network",
+        title: "Network",
+        description: "The blogs this network hosts, their addresses and members, and which plugins each may run.",
+        icon: "globe",
     },
 ];
 
@@ -211,9 +222,65 @@ impl Gate {
     }
 }
 
+/// Where a page exists: a hosted network has three kinds of admin, and a page
+/// belongs to one of them or to all.
+///
+/// The filter applies to every surface built from [`offered_pages`] (sidebar,
+/// dashboard, landing pages, search), so a page that answers the not found
+/// page on a host is also absent from every list on it. It is read from the
+/// request's tenant scope ([`crate::tenant_scope::current`]), which exists in
+/// `host` mode only: no scope is a single site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    /// On every host: a single site, the network host and a blog's host.
+    Anywhere,
+    /// On the network host in `host` mode only.
+    Network,
+    /// On a blog's own host in `host` mode only.
+    Blog,
+}
+
+/// Where the current request is, as [`At::on`] asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Here {
+    Single,
+    Network,
+    Blog,
+}
+
+impl Here {
+    fn now() -> Self {
+        match crate::tenant_scope::current() {
+            None => Self::Single,
+            Some(scope) if scope.network_host => Self::Network,
+            Some(_) => Self::Blog,
+        }
+    }
+}
+
+impl At {
+    /// Whether a page that exists `self` is on a host that is `here`.
+    fn on(self, here: Here) -> bool {
+        matches!(
+            (self, here),
+            (At::Anywhere, _) | (At::Network, Here::Network) | (At::Blog, Here::Blog)
+        )
+    }
+}
+
+impl Link {
+    /// Whether this page exists on the current request's host ([`At`]):
+    /// what "Who can do this?" lists, whatever the viewer holds.
+    pub fn exists_here(&self) -> bool {
+        self.at.on(Here::now())
+    }
+}
+
 /// One administration page.
 #[derive(Debug, Clone, Copy)]
 pub struct Link {
+    /// The hosts it exists on ([`At`]).
+    pub at: At,
     /// Its group; `None` for the personal pages (Dashboard, preferences).
     pub group: Option<Group>,
     /// Its title, in the source language: the link text and the heading.
@@ -262,6 +329,7 @@ const fn page(
     description: &'static str,
 ) -> Link {
     Link {
+        at: At::Anywhere,
         group: Some(group),
         label,
         description,
@@ -278,7 +346,7 @@ const fn page(
 }
 
 use Gate::{Administrator, AnyPermission, CreatesContent, Permission};
-use Group::{Appearance, Configuration, Content, Extend, People, Reports, Structure};
+use Group::{Appearance, Configuration, Content, Extend, Network, People, Reports, Structure};
 
 /// The comments plugin, by the name `AppState::enabled_plugins` holds it under.
 ///
@@ -685,6 +753,18 @@ pub const LINKS: &[Link] = &[
     },
     // --- Configuration ---
     Link {
+        at: At::Blog,
+        icon: Some("plug"),
+        synonyms: &["plugins", "features", "turn on", "turn off", "enable", "disable"],
+        ..page(
+            Configuration,
+            "Blog plugins",
+            "/admin/config/plugins",
+            Permission("administer blog plugins"),
+            "Turn on or off the optional plugins this blog is offered.",
+        )
+    },
+    Link {
         synonyms: &[
             "name",
             "slogan",
@@ -963,6 +1043,30 @@ pub const LINKS: &[Link] = &[
             "Addresses visitors requested that the site could not find, most frequent first.",
         )
     },
+    // --- Network (a hosted network's own host only) ---
+    Link {
+        at: At::Network,
+        synonyms: &["tenants", "sites", "domains", "hostnames", "members", "new blog"],
+        ..page(
+            Network,
+            "Blogs",
+            "/admin/network/blogs",
+            Permission("administer site"),
+            "The blogs on this network: create one, and manage its addresses, members and plugins.",
+        )
+    },
+    Link {
+        at: At::Network,
+        synonyms: &["plugins per blog", "policy", "blog choice", "required", "assign"],
+        icon: Some("plug"),
+        ..page(
+            Network,
+            "Plugins per blog",
+            "/admin/network/plugins",
+            Permission("administer site"),
+            "How each plugin is offered to blogs, and the blogs it runs on.",
+        )
+    },
 ];
 
 /// A state a landing tile or dashboard card shows in one sentence: what
@@ -1180,8 +1284,14 @@ pub struct DashboardCard {
 
 /// Whether `link`'s page exists on this site and `viewer` may open it: the
 /// one test every surface applies.
-fn offered(link: &Link, viewer: &UserContext, enabled_plugins: &[String]) -> bool {
-    link.gate.admits(viewer)
+fn offered(
+    link: &Link,
+    viewer: &UserContext,
+    enabled_plugins: &[String],
+    here: Option<Here>,
+) -> bool {
+    here.is_none_or(|here| link.at.on(here))
+        && link.gate.admits(viewer)
         && link
             .plugin
             .is_none_or(|p| enabled_plugins.iter().any(|e| e == p))
@@ -1227,9 +1337,27 @@ pub fn offered_pages(
     plugin_links: &[PluginNavLink],
     plugin_cards: &[PluginNavCard],
 ) -> Vec<PageEntry> {
+    offered_pages_at(
+        viewer,
+        enabled_plugins,
+        plugin_links,
+        plugin_cards,
+        Some(Here::now()),
+    )
+}
+
+/// [`offered_pages`] for the pages that exist on `here`, or on every kind of
+/// host for `None`.
+fn offered_pages_at(
+    viewer: &UserContext,
+    enabled_plugins: &[String],
+    plugin_links: &[PluginNavLink],
+    plugin_cards: &[PluginNavCard],
+    here: Option<Here>,
+) -> Vec<PageEntry> {
     let mut pages: Vec<PageEntry> = LINKS
         .iter()
-        .filter(|l| offered(l, viewer, enabled_plugins))
+        .filter(|l| offered(l, viewer, enabled_plugins, here))
         .map(|l| PageEntry {
             group: l.group,
             label: l.label.to_string(),
@@ -1604,6 +1732,26 @@ pub fn placement(
     plugin_links: &[PluginNavLink],
     plugin_cards: &[PluginNavCard],
 ) -> Placement {
+    placement_at(path, plugin_links, plugin_cards, None)
+}
+
+/// [`placement`] for the pages that exist on this request's host only: what
+/// "Who can do this?" knows, since a page of another kind of host answers
+/// the not found page here.
+pub fn placement_here(
+    path: &str,
+    plugin_links: &[PluginNavLink],
+    plugin_cards: &[PluginNavCard],
+) -> Placement {
+    placement_at(path, plugin_links, plugin_cards, Some(Here::now()))
+}
+
+fn placement_at(
+    path: &str,
+    plugin_links: &[PluginNavLink],
+    plugin_cards: &[PluginNavCard],
+    here: Option<Here>,
+) -> Placement {
     let everyone = UserContext::administrator(uuid::Uuid::nil(), Vec::new());
     let all_plugins: Vec<String> = plugin_links.iter().map(|l| l.plugin.clone()).collect();
     let mut enabled: Vec<String> = LINKS
@@ -1611,7 +1759,7 @@ pub fn placement(
         .filter_map(|l| l.plugin.map(str::to_string))
         .collect();
     enabled.extend(all_plugins);
-    let pages = offered_pages(&everyone, &enabled, plugin_links, plugin_cards);
+    let pages = offered_pages_at(&everyone, &enabled, plugin_links, plugin_cards, here);
 
     let mut placement = Placement {
         dashboard: path == DASHBOARD,
@@ -1630,7 +1778,10 @@ pub fn placement(
         href: DASHBOARD.to_string(),
     };
 
-    if let Some(group) = landing_group(path) {
+    // A landing page of a group nothing on this host belongs to is not a page here.
+    let landing = landing_group(path)
+        .filter(|g| here.is_none() || pages.iter().any(|p| p.group == Some(*g)));
+    if let Some(group) = landing {
         let info = group.info();
         placement.group = Some(info.title.to_string());
         placement.crumbs = vec![root];
@@ -2577,13 +2728,18 @@ mod tests {
         );
         assert_eq!(
             card_titles(&all),
-            GROUPS.iter().map(|g| g.title).collect::<Vec<_>>(),
-            "the administrator sees every group"
+            GROUPS
+                .iter()
+                .filter(|g| g.group != Group::Network)
+                .map(|g| g.title)
+                .collect::<Vec<_>>(),
+            "a single site's administrator sees every group but the network's"
         );
         assert_eq!(
             card_hrefs(&all),
             GROUPS
                 .iter()
+                .filter(|g| g.group != Group::Network)
                 .map(|g| g.group.landing_href())
                 .collect::<Vec<_>>()
         );
@@ -2617,7 +2773,10 @@ mod tests {
             assert!(!seen.contains(g.group.landing_href().as_str()));
             assert!(kernel_claims(&g.group.landing_href()));
         }
-        assert!(GROUPS.len() <= 7, "at most seven groups");
+        assert!(
+            GROUPS.iter().filter(|g| g.group != Group::Network).count() <= 7,
+            "at most seven groups on any host, and the network host has one more"
+        );
     }
 
     #[test]
@@ -2976,6 +3135,60 @@ mod tests {
             active("/admin/people/who-can").is_empty(),
             "a page kept out of the sidebar that adds to no list marks nothing"
         );
+    }
+
+    // --- pages of one kind of host (BG68) ---
+
+    async fn on_host<R>(network_host: bool, f: impl FnOnce() -> R) -> R {
+        let scope = crate::tenant_scope::Scope {
+            tenant: Uuid::now_v7(),
+            network_host,
+        };
+        crate::tenant_scope::scope(scope, async { f() }).await
+    }
+
+    fn offers(href: &str) -> bool {
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        offered_pages(&admin, &[], &[], &[])
+            .iter()
+            .any(|p| p.href == href)
+    }
+
+    #[tokio::test]
+    async fn the_network_screens_exist_on_the_network_host_only() {
+        for href in ["/admin/network/blogs", "/admin/network/plugins"] {
+            assert!(on_host(true, || offers(href)).await, "{href}: network host");
+            assert!(!on_host(false, || offers(href)).await, "{href}: a blog");
+            assert!(!offers(href), "{href}: a single site");
+        }
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        let card = |cards: Vec<DashboardCard>| cards.iter().any(|c| c.group == Some(Network));
+        assert!(card(on_host(true, || dashboard(&admin, &[], &[], &[])).await));
+        assert!(!card(on_host(false, || dashboard(&admin, &[], &[], &[])).await));
+        assert!(!card(dashboard(&admin, &[], &[], &[])));
+        assert!(
+            on_host(true, || landing(&admin, &[], Network, &[], &[]))
+                .await
+                .items
+                .len()
+                == 2
+        );
+        assert!(landing(&admin, &[], Network, &[], &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_blog_plugin_page_exists_on_a_blog_only() {
+        let href = "/admin/config/plugins";
+        assert!(on_host(false, || offers(href)).await);
+        assert!(!on_host(true, || offers(href)).await);
+        assert!(!offers(href));
+        // "Who can do this?" knows it where it exists, and the design tests'
+        // unfiltered placement knows it everywhere.
+        assert!(on_host(false, || placement_here(href, &[], &[]).known).await);
+        assert!(!on_host(true, || placement_here(href, &[], &[]).known).await);
+        assert!(!placement_here(href, &[], &[]).known);
+        assert!(placement(href, &[], &[]).known);
+        assert!(!placement_here("/admin/network/overview", &[], &[]).known);
     }
 
     // --- icons (B245) ---

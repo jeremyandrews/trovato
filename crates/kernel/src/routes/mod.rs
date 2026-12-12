@@ -25,6 +25,7 @@ pub mod admin_list;
 pub mod admin_mail;
 pub mod admin_menu;
 pub mod admin_nav;
+pub mod admin_blog_plugins;
 pub mod admin_network;
 pub mod admin_pathauto;
 pub mod admin_performance;

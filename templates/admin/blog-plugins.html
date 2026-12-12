@@ -1,0 +1,54 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+{% import "admin/macros/icons.html" as icons %}
+{#- A blog's own plugin screen (routes::admin_blog_plugins), on a blog's own
+    host only. Context: plugins (name, label, description, enabled,
+    switchable), actions_form (the form every switch button joins),
+    actions_form_id. -#}
+
+{% block page_title %}{{ t(s="Blog plugins") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Turn on or off the optional plugins this blog is offered. Turning one off stops its pages and tiles on this blog; its data stays, and turning it on again brings it back.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+{{ actions_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+{% if plugins %}
+<div class="table-scroll" role="region" aria-labelledby="blog-plugins-caption" tabindex="0">
+    <table class="table">
+        <caption id="blog-plugins-caption">{{ t(s="Plugins offered to this blog") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Plugin") }}</th>
+                <th scope="col">{{ t(s="State") }}</th>
+                <th scope="col">{{ t(s="Operations") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for plugin in plugins %}
+            <tr>
+                <th scope="row"><span id="row-plugin-{{ plugin.name }}">{{ plugin.label }}</span>{% if plugin.description %}<br><span class="description">{{ plugin.description }}</span>{% endif %}</th>
+                <td>
+                    {% if plugin.switchable %}
+                        {% if plugin.enabled %}{{ list::status(label=t(s="On"), kind="done") }}{% else %}{{ list::status(label=t(s="Off"), kind="attention") }}{% endif %}
+                    {% else %}
+                        <span class="list-status list-status--done"><span class="icon-chip" aria-hidden="true">{{ icons::icon(name="lock") }}</span>{{ t(s="On, locked") }}</span>
+                        <br><span class="description">{{ t(s="The network requires this plugin on every blog.") }}</span>
+                    {% endif %}
+                </td>
+                <td class="operations">
+                    {% if plugin.switchable %}
+                        {% if plugin.enabled %}
+                        {{ list::row_button(form=actions_form_id, formaction="/admin/config/plugins/off?confirm", name="plugin", value=plugin.name, text=t(s="Turn off", ctx="row action"), id="act-off-" ~ plugin.name, row_id="row-plugin-" ~ plugin.name, btn_class="link-button link-button--danger") }}
+                        {% else %}
+                        {{ list::row_button(form=actions_form_id, formaction="/admin/config/plugins/on", name="plugin", value=plugin.name, text=t(s="Turn on", ctx="row action"), id="act-on-" ~ plugin.name, row_id="row-plugin-" ~ plugin.name) }}
+                        {% endif %}
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% else %}
+{{ list::empty(message=t(s="No plugin is offered to this blog.")) }}
+{% endif %}
+{% endblock content %}
