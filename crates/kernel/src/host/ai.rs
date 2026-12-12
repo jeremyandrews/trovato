@@ -234,13 +234,16 @@ fn chat_response(completion: ChatCompletion) -> AiResponse {
 /// `plugins/argus/src/host_ports.rs` in the jeremyandrews/argus repository).
 /// An embeddings response reports no completion tokens, so
 /// `completion_tokens` is zero rather than absent.
+/// The model named is the configured one, the name a semantic search asks
+/// under, not the name a provider reports having served: a stored vector must
+/// be found by the name the query uses.
 fn embedding_response(result: EmbeddingResult) -> AiResponse {
     // Infallible: a Vec<f32> of finite floats always serializes.
     let content = serde_json::to_string(&result.vector).unwrap_or_default();
     let cost_estimate = result.cost_estimate;
     let mut response = AiResponse::new(
         content,
-        result.served_model,
+        result.model,
         AiUsage::new(result.prompt_tokens, 0).with_total_tokens(result.total_tokens),
         result.latency_ms,
         None,

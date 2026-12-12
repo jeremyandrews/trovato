@@ -588,19 +588,7 @@ async fn do_similarity_search(
     if !VALID_IDENTIFIER.is_match(&request.table) {
         return Err(host_errors::ERR_INVALID_IDENTIFIER);
     }
-    policy.check_table(&request.table).map_err(|msg| {
-        warn!(denied = %msg, "plugin similarity search rejected: table outside allowlist");
-        host_errors::ERR_TABLE_NOT_DECLARED
-    })?;
-    // Only the semantic provider ranks embeddings: another plugin that declares
-    // a table of this name would get ids back that item access never judged.
-    if policy.plugin_name() != crate::gather::ranked::SEMANTIC_PROVIDER {
-        warn!(
-            plugin = policy.plugin_name(),
-            "plugin similarity search rejected: not the semantic provider"
-        );
-        return Err(host_errors::ERR_TABLE_NOT_DECLARED);
-    }
+    authorize_semantic_table(policy, &request.table)?;
     if request.vector.is_empty()
         || request.vector.len() > SIMILARITY_MAX_DIMENSIONS
         || request.vector.iter().any(|f| !f.is_finite())
@@ -609,15 +597,7 @@ async fn do_similarity_search(
     {
         return Err(host_errors::ERR_PARAM_DESERIALIZE);
     }
-    let literal = format!(
-        "[{}]",
-        request
-            .vector
-            .iter()
-            .map(f32::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    let literal = vector_literal(&request.vector);
     let tenant = crate::tenant_scope::current()
         .filter(|scope| !(request.network_wide && scope.network_host))
         .map(|scope| scope.tenant);
@@ -640,6 +620,37 @@ async fn do_similarity_search(
          ORDER BY embedding <=> $1::vector LIMIT ${limit_slot}"
     );
     fetch_rows_within(pool, &sql, &params, Access::ReadOnly, SIMILARITY_TIMEOUT_MS).await
+}
+
+/// Allow `table` for a vector call: it passes the plugin's allowlist and the
+/// protected floor, and only the semantic provider may use it. Another plugin
+/// that declares a table of the same name would get ids back that item access
+/// never judged, or write rows the semantic search would rank.
+fn authorize_semantic_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32> {
+    policy.check_table(table).map_err(|msg| {
+        warn!(denied = %msg, "plugin vector call rejected: table outside allowlist");
+        host_errors::ERR_TABLE_NOT_DECLARED
+    })?;
+    if policy.plugin_name() != crate::gather::ranked::SEMANTIC_PROVIDER {
+        warn!(
+            plugin = policy.plugin_name(),
+            "plugin vector call rejected: not the semantic provider"
+        );
+        return Err(host_errors::ERR_TABLE_NOT_DECLARED);
+    }
+    Ok(())
+}
+
+/// The text form of `vector` the database casts to its vector type.
+fn vector_literal(vector: &[f32]) -> String {
+    format!(
+        "[{}]",
+        vector
+            .iter()
+            .map(f32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 /// What `store-embedding` takes.
@@ -677,17 +688,7 @@ async fn do_store_embedding(
     if !VALID_IDENTIFIER.is_match(&request.table) {
         return Err(host_errors::ERR_INVALID_IDENTIFIER);
     }
-    policy.check_table(&request.table).map_err(|msg| {
-        warn!(denied = %msg, "plugin embedding store rejected: table outside allowlist");
-        host_errors::ERR_TABLE_NOT_DECLARED
-    })?;
-    if policy.plugin_name() != crate::gather::ranked::SEMANTIC_PROVIDER {
-        warn!(
-            plugin = policy.plugin_name(),
-            "plugin embedding store rejected: not the semantic provider"
-        );
-        return Err(host_errors::ERR_TABLE_NOT_DECLARED);
-    }
+    authorize_semantic_table(policy, &request.table)?;
     if request.vector.is_empty()
         || request.vector.len() > SIMILARITY_MAX_DIMENSIONS
         || request.vector.iter().any(|f| !f.is_finite())
@@ -698,15 +699,7 @@ async fn do_store_embedding(
     {
         return Err(host_errors::ERR_PARAM_DESERIALIZE);
     }
-    let literal = format!(
-        "[{}]",
-        request
-            .vector
-            .iter()
-            .map(f32::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    let literal = vector_literal(&request.vector);
     let mut params = vec![
         serde_json::Value::String(request.item_id.to_string()),
         serde_json::Value::String(request.field_name),

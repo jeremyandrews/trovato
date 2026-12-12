@@ -39,5 +39,7 @@ files = [
 [capabilities]
 host_interfaces = ["db", "logging", "ai-api", "item-api", "queue", "variables"]
 db_tables = ["item_embeddings", "item_embed_status", "item_embed_state"]
+# The state rows belong to one blog each, so a blog's admin page counts its own.
+blog_tables = ["item_embed_state"]
 ai_background = true
 item_background = true

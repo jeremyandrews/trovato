@@ -215,7 +215,8 @@ async fn cron_tick(app: &TestApp) {
     for _ in 0..60 {
         match app.state.cron().run().await {
             CronResult::Skipped => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
-            _ => return,
+            CronResult::Completed { .. } => return,
+            CronResult::Failed(error) => panic!("cron failed: {error}"),
         }
     }
     panic!("cron never ran");
@@ -244,6 +245,17 @@ fn with_the_plugin_off_nothing_embeds_on_save_or_cron() {
         use_provider(app, &base).await;
 
         let id = save_page(app, &format!("b359e off {}", Uuid::now_v7().simple())).await;
+        // Nothing is queued or recorded even for a moment: a job queued and
+        // dropped before the ticks would hide the work.
+        assert!(
+            jobs_for(app, id).await.is_empty(),
+            "no job right after the save"
+        );
+        assert_eq!(
+            state_of(app, id).await,
+            None,
+            "no state right after the save"
+        );
         cron_tick(app).await;
         // A second tick, in case the first only queued.
         cron_tick(app).await;
@@ -487,6 +499,42 @@ fn the_cron_sweep_fills_an_item_with_no_embedding() {
             .expect("the sweep saw the item");
         assert_eq!(state, "pending");
         assert_eq!(jobs_for(app, item.id).await.len(), 1);
+
+        // A pending item whose job is gone (lost, or consumed with no provider)
+        // is queued again once its row is an hour old, and not before.
+        sqlx::query("DELETE FROM plugin_queue WHERE payload->>'item_id' = $1")
+            .bind(item.id.to_string())
+            .execute(&app.db)
+            .await
+            .unwrap();
+        reset_sweep(app).await;
+        app.state
+            .cron()
+            .dispatch_background_tap("tap_cron", PLUGIN, "{}")
+            .await
+            .expect("a dispatcher");
+        assert!(
+            jobs_for(app, item.id).await.is_empty(),
+            "a fresh pending row is left alone"
+        );
+        sqlx::query(
+            "UPDATE item_embed_state SET updated_at = updated_at - 7200 WHERE item_key = $1",
+        )
+        .bind(item.id.to_string())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        reset_sweep(app).await;
+        app.state
+            .cron()
+            .dispatch_background_tap("tap_cron", PLUGIN, "{}")
+            .await
+            .expect("a dispatcher");
+        assert_eq!(
+            jobs_for(app, item.id).await.len(),
+            1,
+            "a stale pending row is queued again"
+        );
 
         drain(app).await;
         let (state, model) = state_of(app, item.id).await.expect("a state row");
