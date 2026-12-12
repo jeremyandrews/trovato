@@ -2002,8 +2002,11 @@ second is skipped, never served. The kernel registers one route per shape and
 picks the plugin per request:
 
 - on a blog's own host, the plugin that runs on that blog;
-- off a blog (the network host, `header` mode, a single site), the first by
-  plugin weight, then name, among those enabled.
+- on the network host, the first by plugin weight, then name, among those
+  the network host runs (a `blog_choice` or `operator_assigned` plugin runs
+  there only once enabled for the network's own blog, `default`);
+- elsewhere (`header` mode, a single site), the first by plugin weight, then
+  name, among those enabled.
 
 Each plugin is handed the parameters under the names it declared, so the
 plugin that wrote `:slug` reads `request.params["slug"]` whichever name the

@@ -377,8 +377,9 @@ async fn enabled_now(app: &TestApp, plugin: &str, tenant: Uuid) -> bool {
 
 /// Each blog's `/probe/x` is served by the one fixture it runs, handed the
 /// parameter under the name that fixture declared; a blog running neither
-/// answers as a path nothing serves; off a blog the first by weight, then
-/// name, serves.
+/// answers as a path nothing serves. The network host runs an operator
+/// assigned plugin only once it is enabled for the network's own blog
+/// (BG52b); running both there, the first by weight, then name, serves.
 #[test]
 fn each_blog_is_served_by_the_plugin_it_runs() {
     run_test(async {
@@ -406,10 +407,21 @@ fn each_blog_is_served_by_the_plugin_it_runs() {
             (PLUGIN_B.to_string(), json!({ "slug": "x" })),
             "blog two runs B"
         );
+        let (status, _) = get_on(app, NETWORK_HOST, "", "/probe/x").await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the network host runs neither until enabled there"
+        );
+        for plugin in [PLUGIN_A, PLUGIN_B] {
+            blog_plugins::set_for_blog(&app.db, "default", plugin, true)
+                .await
+                .expect("enable the fixture for the network's own blog");
+        }
         assert_eq!(
             probe(app, NETWORK_HOST).await,
             (PLUGIN_A.to_string(), json!({ "id": "x" })),
-            "off a blog, the first by weight then name"
+            "running both, the first by weight then name"
         );
 
         let (status, body) = get_on(app, &host_none, "", "/probe/x").await;

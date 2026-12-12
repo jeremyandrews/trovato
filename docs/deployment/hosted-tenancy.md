@@ -325,6 +325,19 @@ that belong to one blog. Every blog starts with three:
   comment.
 - `moderator`: moderate comments.
 
+Every blog also has its own `anonymous user` and `authenticated user` roles,
+which nobody is assigned: on the blog's host a visitor who is not signed in
+holds the first and every signed in account the second, in place of the network's roles of
+those names. They start with what the network's roles grant (a blog created
+later gets what they grant at that moment), so a blog behaves like every
+other until a grant is taken from one of them. Taking `access content` from
+both closes the blog's published items to everyone who holds no role
+granting it on that blog (its members with `owner`, `author` or `moderator`
+still read them; nothing changes on any other blog). Network only
+permissions, `use ai` for one, are never a blog role's: the network's two
+roles keep granting them on every blog. Roles assigned to an account network
+wide keep applying on every blog.
+
 A blog may add its own roles, and add permissions to any of its roles:
 
 ```sh
@@ -406,6 +419,12 @@ trovato plugin policy trovato_comments required
   see it, enable it or disable it, not even on a blog it runs on. A blog that
   enabled the plugin itself while it was `blog_choice` loses it when the
   operator makes it `operator_assigned`, until the operator enables it there.
+
+The network host is the network's own blog (machine name `default`) for
+`blog_choice` and `operator_assigned` plugins: they run there only once
+enabled for it (`trovato blog plugin enable default trovato_book`), and the
+network host's admin menus offer only the plugins it runs. A `required` or
+`network_only` plugin runs there with no switch.
 
 The operator switches a `blog_choice` or `operator_assigned` plugin on one
 blog with:
