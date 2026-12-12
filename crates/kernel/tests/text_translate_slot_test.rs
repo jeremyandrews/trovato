@@ -196,10 +196,23 @@ async fn point_ai_at(app: &TestApp, mock: &Mock) {
 // The site: items, editors, requests
 // ---------------------------------------------------------------------------
 
+/// Remove item `id` when the test ends: a published conference item left
+/// behind shows on the front end in the next run on this database.
+fn delete_item_later(app: &TestApp, id: Uuid) {
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+}
+
 /// A published conference item in English with real text in each field.
 async fn make_item(app: &TestApp, title: &str, status: i16, author: Uuid) -> Uuid {
     app.ensure_conference_type().await;
-    app.state
+    let id = app
+        .state
         .items()
         .create(
             CreateItem {
@@ -227,7 +240,9 @@ async fn make_item(app: &TestApp, title: &str, status: i16, author: Uuid) -> Uui
         )
         .await
         .expect("create item")
-        .id
+        .id;
+    delete_item_later(app, id);
+    id
 }
 
 struct Editor {
@@ -993,6 +1008,7 @@ fn saving_a_long_text_needs_the_text_format_of_the_original() {
             .await
             .unwrap()
             .id;
+        delete_item_later(app, item);
         remove_translation(app, item).await;
         let typed = [
             ("title", "Conferenza"),
