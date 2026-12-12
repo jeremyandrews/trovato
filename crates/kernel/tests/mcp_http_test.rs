@@ -631,11 +631,12 @@ fn mcp_lists_what_the_json_api_lists_and_refuses_what_the_user_may_not_call() {
         assert_eq!(tool_names(&client).await, api);
 
         // A tool the user may not call is not there to call.
-        assert!(!api.contains(&"item_delete".to_string()), "{api:?}");
+        assert!(!api.contains(&"stage_list".to_string()), "{api:?}");
         let refused = client
-            .call_tool(CallToolRequestParams::new("item_delete").with_arguments(
-                serde_json::Map::from_iter([("id".to_string(), json!(Uuid::nil().to_string()))]),
-            ))
+            .call_tool(
+                CallToolRequestParams::new("stage_list")
+                    .with_arguments(serde_json::Map::from_iter([("x".to_string(), json!(1))])),
+            )
             .await;
         assert!(refused.is_err(), "{refused:?}");
         let _ = client.cancel().await;
