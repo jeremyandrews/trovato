@@ -993,7 +993,7 @@ async fn add_content_submit(
                 .await;
             }
             tracing::error!(error = %e, "failed to create content");
-            render_server_error("Failed to create content.")
+            super::web_tool::failure(&e, "Failed to create content.")
         }
     }
 }
@@ -1343,7 +1343,7 @@ async fn edit_content_submit(
                 return render_forbidden("You may not edit this item.");
             }
             tracing::error!(error = %e, "failed to update content");
-            render_server_error("Failed to update content.")
+            super::web_tool::failure(&e, "Failed to update content.")
         }
     }
 }
@@ -1438,7 +1438,7 @@ async fn delete_content(
         Err(crate::tools::ToolError::NotFound { .. }) => render_not_found(),
         Err(e) => {
             tracing::error!(error = %e, "failed to delete content");
-            render_server_error("Failed to delete content.")
+            super::web_tool::failure(&e, "Failed to delete content.")
         }
     }
 }
@@ -1592,7 +1592,7 @@ async fn clone_content_submit(
                 return render_forbidden("You may not clone this item.");
             }
             tracing::error!(error = %e, "failed to clone content");
-            render_server_error("Failed to clone content.")
+            super::web_tool::failure(&e, "Failed to clone content.")
         }
     }
 }

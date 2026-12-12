@@ -2,7 +2,7 @@
 
 Status: points 1, 2, 5 and the first half of 6 are built (B419a), and point 3,
 the write policy and proposals, is built (B419b). Plugins declare tools (B419e,
-section 7). Point 4 and the later surfaces are **planned** and marked so below.
+section 7). Point 4 is implemented for items (B419h); the later domains are **planned** and marked so below.
 
 ## Words
 
@@ -234,11 +234,11 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `item_create` | write | `access content`, then `create content` or `create {type} content` in the handler |
 | `item_update` | write | `access content` (object level check in the service) |
 | `item_delete` | destructive | `access content` (object level check in the service) |
-| `item_publish` | write | `access content` (`publish content` and the object level check in the handler) |
-| `item_unpublish` | write | `access content` (as `item_publish`) |
+| `item_publish` | write | `publish content` (and the object level check in the service) |
+| `item_unpublish` | write | `publish content` (as `item_publish`) |
 | `item_revert` | write | `access content` (the object level check in the handler) |
 | `item_revision_delete` | destructive | `access content` (the object level check in the handler) |
-| `item_clone` | write | `access content` (`edit` or `create` checks in the handler) |
+| `item_clone` | write | `access content` (the service requires `may_clone` and view access to the source) |
 | `item_bulk` | destructive | `access content` (each action's own permissions, asked before it runs and again per item) |
 | `search_query` | read | `search content` (and `access content`) |
 | `content_type_list` | read | `access content` |

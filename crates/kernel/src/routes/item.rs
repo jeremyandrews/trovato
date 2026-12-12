@@ -1561,6 +1561,7 @@ async fn create_item(
     State(state): State<AppState>,
     session: Session,
     headers: HeaderMap,
+    token: Option<Extension<crate::middleware::api_token::ApiTokenAuth>>,
     Extension(lang): Extension<ResolvedLanguage>,
     Path(item_type): Path<String>,
     request: ItemSubmission,
@@ -1638,12 +1639,18 @@ async fn create_item(
         "comment_mode": request.comment_mode,
         "retention_days": retention,
     });
-    let item = super::web_tool::run(&state, user.id, "item_create", created)
-        .await
-        .map_err(|e| super::web_tool::app_error(&e))
-        .and_then(|output| {
-            super::web_tool::item_of(output).map_err(|e| super::web_tool::app_error(&e))
-        })?;
+    let item = super::web_tool::run_for(
+        &state,
+        user.id,
+        token.as_ref().map(|t| &t.0),
+        "item_create",
+        created,
+    )
+    .await
+    .map_err(|e| super::web_tool::app_error(&e))
+    .and_then(|output| {
+        super::web_tool::item_of(output).map_err(|e| super::web_tool::app_error(&e))
+    })?;
 
     if let Some(posted) = request.posted.as_ref() {
         super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
@@ -1905,6 +1912,7 @@ async fn update_item(
     State(state): State<AppState>,
     session: Session,
     headers: HeaderMap,
+    token: Option<Extension<crate::middleware::api_token::ApiTokenAuth>>,
     Path(id): Path<Uuid>,
     request: ItemSubmission,
 ) -> Result<Response, AppError> {
@@ -2007,9 +2015,15 @@ async fn update_item(
         "comment_mode": request.comment_mode,
         "retention_days": requested_retention.map(|days| days.unwrap_or(0)),
     });
-    match super::web_tool::run(&state, user.id, "item_update", updated)
-        .await
-        .and_then(super::web_tool::item_of)
+    match super::web_tool::run_for(
+        &state,
+        user.id,
+        token.as_ref().map(|t| &t.0),
+        "item_update",
+        updated,
+    )
+    .await
+    .and_then(super::web_tool::item_of)
     {
         Ok(item) => {
             release_edit_lock(&state, &user, id).await;
@@ -2214,6 +2228,7 @@ async fn delete_item(
     State(state): State<AppState>,
     session: Session,
     headers: HeaderMap,
+    token: Option<Extension<crate::middleware::api_token::ApiTokenAuth>>,
     Path(id): Path<Uuid>,
     request: axum::extract::Request,
 ) -> Result<Response, AppError> {
@@ -2241,9 +2256,10 @@ async fn delete_item(
         .await
         .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
 
-    match super::web_tool::run(
+    match super::web_tool::run_for(
         &state,
         user.id,
+        token.as_ref().map(|t| &t.0),
         "item_delete",
         serde_json::json!({ "id": id }),
     )

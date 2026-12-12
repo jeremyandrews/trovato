@@ -195,7 +195,7 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     (
         "POST",
         "/admin/preferences/nav",
-        "session plumbing: remembers the admin menu's open state in the session",
+        "the signed in person's own admin menu open state (a per user display preference, not site content)",
     ),
     (
         "POST",

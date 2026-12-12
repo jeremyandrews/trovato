@@ -115,7 +115,6 @@ fn item_publish() -> Tool {
         "publish content",
         |ctx: ToolContext, input: ItemIdInput| async move { set_status(&ctx, input.id, 1).await },
     )
-    .idempotent(true)
     .with_describe(|ctx: ToolContext, input: ItemIdInput| async move {
         describe_status(ctx, input, "Publish").await
     })
@@ -131,7 +130,6 @@ fn item_unpublish() -> Tool {
         "publish content",
         |ctx: ToolContext, input: ItemIdInput| async move { set_status(&ctx, input.id, 0).await },
     )
-    .idempotent(true)
     .with_describe(|ctx: ToolContext, input: ItemIdInput| async move {
         describe_status(ctx, input, "Unpublish").await
     })

@@ -507,14 +507,17 @@ fn item_create() -> Tool {
                 .map_err(write_error)?;
             // The item's own comment setting is not revisioned: its own write
             // once the create has succeeded.
-            if let Some(mode) = input.comment_mode.as_deref()
-                && let Err(e) = ctx
+            if let Some(mode) = input.comment_mode.as_deref() {
+                let id = item.id;
+                if let Some(reloaded) = ctx
                     .state
                     .items()
-                    .set_comment_mode(item.id, mode, &ctx.user)
+                    .set_comment_mode(id, mode, &ctx.user)
                     .await
-            {
-                tracing::error!(error = %e, item_id = %item.id, "failed to set the new item's comment status");
+                    .map_err(write_error)?
+                {
+                    item = reloaded;
+                }
             }
             ctx.state
                 .items()
@@ -700,13 +703,14 @@ fn item_update() -> Tool {
             // edit of a Live item leaves it as it is.
             let staged = is_staged_revision(input.write_stage, moves, row_stage, item.stage_id);
             if let Some(mode) = input.comment_mode.as_deref().filter(|_| !staged)
-                && let Err(e) = ctx
+                && let Some(reloaded) = ctx
                     .state
                     .items()
                     .set_comment_mode(id, mode, &ctx.user)
                     .await
+                    .map_err(|e| item_error(e, id))?
             {
-                tracing::error!(error = %e, item_id = %id, "failed to set the item's comment status");
+                item = reloaded;
             }
             ctx.state
                 .items()

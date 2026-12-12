@@ -26,21 +26,78 @@ pub async fn run(
     name: &str,
     input: Value,
 ) -> Result<Value, ToolError> {
-    match tools::invoke(
+    run_as(
         state,
         &Principal::session(user_id),
         Channel::Form,
         name,
         input,
-        Mode::Execute,
     )
-    .await?
-    {
+    .await
+}
+
+/// The caller of a JSON route: the API token when the request came with one (so
+/// its scope, tool restrictions, write policy and audit credential hold), else
+/// the browser session.
+pub fn caller(
+    user_id: Uuid,
+    token: Option<&crate::middleware::api_token::ApiTokenAuth>,
+) -> (Principal, Channel) {
+    match token {
+        Some(token) => (Principal::api_token(user_id, token.token_id), Channel::Api),
+        None => (Principal::session(user_id), Channel::Form),
+    }
+}
+
+/// [`run`] for an explicit caller and channel.
+///
+/// # Errors
+///
+/// The tool's [`ToolError`]; a stored proposal is [`ToolError::ProposalRequired`].
+pub async fn run_as(
+    state: &AppState,
+    principal: &Principal,
+    channel: Channel,
+    name: &str,
+    input: Value,
+) -> Result<Value, ToolError> {
+    match tools::invoke(state, principal, channel, name, input, Mode::Execute).await? {
         Invoked::Output(value) => Ok(value),
+        Invoked::Proposal(_) => Err(ToolError::ProposalRequired),
         other => Err(ToolError::internal(format!(
-            "a form call of {name} did not run: {other:?}"
+            "a call of {name} did not run: {other:?}"
         ))),
     }
+}
+
+/// [`run_as`] as the caller [`caller`] names.
+///
+/// # Errors
+///
+/// As [`run_as`].
+pub async fn run_for(
+    state: &AppState,
+    user_id: Uuid,
+    token: Option<&crate::middleware::api_token::ApiTokenAuth>,
+    name: &str,
+    input: Value,
+) -> Result<Value, ToolError> {
+    let (principal, channel) = caller(user_id, token);
+    run_as(state, &principal, channel, name, input).await
+}
+
+/// The page a failed form write is: 429 when the caller is rate limited, else
+/// a server error carrying `message`.
+pub fn failure(error: &ToolError, message: &str) -> Response {
+    use axum::response::IntoResponse;
+    if matches!(error, ToolError::RateLimited { .. }) {
+        return crate::error::AppError::with_status(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests.",
+        )
+        .into_response();
+    }
+    super::helpers::render_server_error(message)
 }
 
 /// The item a tool answered with.
@@ -117,6 +174,14 @@ fn interned(code: &str) -> &'static str {
     use std::collections::HashSet;
     use std::sync::{LazyLock, Mutex};
     static CODES: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
+    // A code is a short identifier; anything else (a caller's text that
+    // happened to carry the delimiters) is not kept.
+    if code.is_empty()
+        || code.len() > 40
+        || !code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    {
+        return "invalid";
+    }
     let mut codes = CODES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
