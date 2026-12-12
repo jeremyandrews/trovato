@@ -576,13 +576,15 @@ async fn render_blog(
         ))
     }
     .await;
-    let (domains, members, roles) = match loaded {
+    let (domains, members, mut roles) = match loaded {
         Ok(loaded) => loaded,
         Err(e) => {
             tracing::error!(error = %e, blog = %blog.machine_name, "failed to load a blog");
             return render_server_error("The blog could not be loaded.");
         }
     };
+    // Everyone holds the implicit roles; nobody is assigned them.
+    roles.retain(|role| !blog_roles::is_implicit(role));
     let mut plugins: Vec<BlogPluginRow> = state
         .network_enabled_plugins()
         .into_iter()
@@ -928,7 +930,10 @@ async fn add_member(
             .collect(),
     };
     let roles = match blog_roles::list_roles(state.db(), blog.id).await {
-        Ok(roles) => roles,
+        Ok(mut roles) => {
+            roles.retain(|role| !blog_roles::is_implicit(role));
+            roles
+        }
         Err(e) => {
             tracing::error!(error = %e, "failed to list a blog's roles");
             return render_server_error("The member could not be added.");
