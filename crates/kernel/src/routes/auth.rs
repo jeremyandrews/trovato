@@ -677,6 +677,7 @@ async fn attempt_login(
 
     // Create session
     setup_session(session, user.id, request.remember_me).await?;
+    super::webauthn::notify_stale_passkeys(state, session, user.id).await;
 
     if expired {
         require_password_change(session, user.id).await?;

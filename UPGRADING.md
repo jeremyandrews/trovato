@@ -567,6 +567,25 @@ release never reads the table, so a rollback needs nothing; it does not
 write the table either, so after upgrading again, run the rebuild again.
 See [docs/cli-reference.md](docs/cli-reference.md#trovato-references-rebuild).
 
+### Passkeys record their RP ID; `WEBAUTHN_RP_ID` and `WEBAUTHN_RELATED_ORIGINS`
+
+**Who is affected:** every site; it matters only to one that changes its
+domain. **What changed:** `webauthn_credentials` gains `rp_id TEXT NOT NULL
+DEFAULT ''`. The first start of the new release fills it, for every existing
+passkey, with the RP ID the running configuration gives (the host of `SITE_URL`,
+or `WEBAUTHN_RP_ID`); the migration cannot, because only the configuration
+knows it. The previous release keeps working against the new column (it inserts
+the default), so a rollback is safe. Upgrade **before** you change `SITE_URL`,
+or the backfill records the new host for passkeys made under the old one.
+Two optional variables are new: `WEBAUTHN_RP_ID` (default: the host of
+`SITE_URL`, as before) and `WEBAUTHN_RELATED_ORIGINS` (comma separated
+`https://` origins, default none). The server refuses to start, naming the
+variable, for an RP ID that is an IP address or neither the `SITE_URL` host nor
+a parent of it (unless related origins are set), or a related origin that is not
+`https://`. With neither set nothing changes, and `GET /.well-known/webauthn`
+answers 404. **Check before a move:** `trovato domain check --site-url <new>`;
+see [changing the domain](docs/operations/changing-domain.md).
+
 ## v0.106.0 — 2026-12-06
 
 ### Uploaded images lose their metadata by default (behavior change)

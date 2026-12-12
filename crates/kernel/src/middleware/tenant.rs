@@ -264,13 +264,17 @@ impl TenantDirectory {
 
 /// A request exempt from host resolution, checked before the host lookup runs
 /// at all: a `GET` or `HEAD` of `/health` (and its variants) or of the
-/// certificate-authorization endpoint, which answers from the directory
+/// certificate-authorization endpoint, or of the WebAuthn related origins
+/// document (a browser fetches it on the old domain of a moved site, a host no
+/// blog maps), which answers from the directory
 /// itself and never reaches a handler that needs a resolved tenant. Any
 /// other method on those paths is resolved like any other request, so an
 /// unknown host never gets as far as a `405` page.
 fn is_exempt(method: &axum::http::Method, path: &str) -> bool {
     matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
-        && (crate::routes::health::is_probe_path(path) || path == "/_tenant/domain-allowed")
+        && (crate::routes::health::is_probe_path(path)
+            || path == "/_tenant/domain-allowed"
+            || path == crate::routes::webauthn::WELL_KNOWN_PATH)
 }
 
 /// Resolve the tenant for the current request.
@@ -591,6 +595,7 @@ mod tests {
             assert!(is_exempt(&method, "/health"));
             assert!(is_exempt(&method, "/health/live"));
             assert!(is_exempt(&method, "/_tenant/domain-allowed"));
+            assert!(is_exempt(&method, "/.well-known/webauthn"));
             assert!(!is_exempt(&method, "/_tenant/anything-else"));
             assert!(!is_exempt(&method, "/"));
             assert!(!is_exempt(&method, "/admin"));

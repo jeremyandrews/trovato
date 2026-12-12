@@ -46,6 +46,9 @@ pub struct WebauthnCredential {
     pub flagged_at: Option<DateTime<Utc>>,
     /// Why the credential was flagged.
     pub flag_reason: Option<String>,
+    /// The RP ID the passkey was registered under. Empty only for a row
+    /// written before the column existed and not yet backfilled at startup.
+    pub rp_id: String,
     /// Registration time.
     pub created_at: DateTime<Utc>,
     /// Last successful authentication.
@@ -153,6 +156,7 @@ impl WebauthnCredential {
         pool: E,
         user_id: Uuid,
         passkey: &Passkey,
+        rp_id: &str,
         device_name: Option<&str>,
     ) -> Result<Self> {
         let facts = PasskeyFacts::extract(passkey);
@@ -163,8 +167,8 @@ impl WebauthnCredential {
             r#"
             INSERT INTO webauthn_credentials
                 (user_id, credential_id, passkey_json, sign_count, transports,
-                 aaguid, backup_eligible, backup_state, device_name)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 aaguid, backup_eligible, backup_state, device_name, rp_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             RETURNING *
             "#,
         )
@@ -177,9 +181,33 @@ impl WebauthnCredential {
         .bind(facts.backup_eligible)
         .bind(facts.backup_state)
         .bind(device_name)
+        .bind(rp_id)
         .fetch_one(pool)
         .await
         .context("failed to store webauthn credential")
+    }
+
+    /// Record the active RP ID on every credential written before the column
+    /// existed (its value is still the empty marker). Returns how many rows
+    /// changed; a second call changes none.
+    pub async fn backfill_rp_id<'e, E: sqlx::PgExecutor<'e>>(pool: E, rp_id: &str) -> Result<u64> {
+        let result = sqlx::query("UPDATE webauthn_credentials SET rp_id = $1 WHERE rp_id = ''")
+            .bind(rp_id)
+            .execute(pool)
+            .await
+            .context("failed to backfill the passkey RP ID")?;
+        Ok(result.rows_affected())
+    }
+
+    /// Whether this passkey can sign in under `active_rp_id`.
+    ///
+    /// A browser only offers a passkey to the RP ID it was created under, and a
+    /// ceremony runs under exactly one RP ID, so a passkey stored under any
+    /// other id cannot work here, whatever the related origins say. (Related
+    /// origins keep an *old* RP ID working by making it the active one.) The
+    /// empty marker of a not yet backfilled row is read as the active id.
+    pub fn works_under(&self, active_rp_id: &str) -> bool {
+        self.rp_id.is_empty() || self.rp_id == active_rp_id
     }
 
     /// All credentials for an account, newest first.
@@ -203,6 +231,45 @@ impl WebauthnCredential {
                 .await
                 .context("failed to count webauthn credentials")?;
         Ok(count)
+    }
+
+    /// How many of an account's credentials work under `active_rp_id` (see
+    /// [`Self::works_under`]). The recovery-path invariant counts these, not
+    /// every row: a passkey of another RP ID is never offered at sign in.
+    pub async fn count_working_for_user(
+        pool: &PgPool,
+        user_id: Uuid,
+        active_rp_id: &str,
+    ) -> Result<i64> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM webauthn_credentials \
+             WHERE user_id = $1 AND (rp_id = '' OR rp_id = $2)",
+        )
+        .bind(user_id)
+        .bind(active_rp_id)
+        .fetch_one(pool)
+        .await
+        .context("failed to count working webauthn credentials")?;
+        Ok(count)
+    }
+
+    /// Whether an account has any credential that does not work under
+    /// `active_rp_id`. One boolean, no credential rows.
+    pub async fn has_stale_for_user(
+        pool: &PgPool,
+        user_id: Uuid,
+        active_rp_id: &str,
+    ) -> Result<bool> {
+        let (stale,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM webauthn_credentials \
+             WHERE user_id = $1 AND rp_id <> '' AND rp_id <> $2)",
+        )
+        .bind(user_id)
+        .bind(active_rp_id)
+        .fetch_one(pool)
+        .await
+        .context("failed to check for passkeys of another RP ID")?;
+        Ok(stale)
     }
 
     /// Look one up by its row id, scoped to an owner so a handler can never
