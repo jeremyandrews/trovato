@@ -269,7 +269,14 @@ async fn register_finish(
         }
     };
     let credential =
-        match WebauthnCredential::create(&mut *tx, user.id, &passkey, device_name).await {
+        match WebauthnCredential::create(
+            &mut *tx,
+            user.id,
+            &passkey,
+            &state.webauthn_settings().rp_id,
+            device_name,
+        )
+        .await {
             Ok(c) => c,
             Err(e) => {
                 // The unique constraint on `credential_id` is load-bearing here: it
@@ -403,8 +410,12 @@ async fn login_start(
         }
     };
 
+    // A passkey registered under another RP ID cannot work here; offering it
+    // would only make the browser fail the ceremony.
+    let active_rp_id = &state.webauthn_settings().rp_id;
     let passkeys: Vec<_> = credentials
         .iter()
+        .filter(|c| c.works_under(active_rp_id))
         .filter_map(|c| c.passkey().ok())
         .collect();
     if passkeys.is_empty() {
@@ -719,11 +730,24 @@ struct CredentialView {
     backup_state: bool,
     flagged: bool,
     flag_reason: Option<String>,
+    /// The RP ID it was registered under when that is not this site's: it no
+    /// longer works here.
+    stale_rp_id: Option<String>,
+}
+
+impl CredentialView {
+    fn new(c: &WebauthnCredential, active_rp_id: &str) -> Self {
+        Self {
+            stale_rp_id: (!c.works_under(active_rp_id)).then(|| c.rp_id.clone()),
+            ..Self::from(c)
+        }
+    }
 }
 
 impl From<&WebauthnCredential> for CredentialView {
     fn from(c: &WebauthnCredential) -> Self {
         Self {
+            stale_rp_id: None,
             id: c.id.to_string(),
             device_name: c.display_name(),
             created_at: c.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
@@ -1027,7 +1051,11 @@ async fn passkeys_page(State(state): State<AppState>, session: Session) -> Respo
     let credentials = WebauthnCredential::list_for_user(state.db(), user.id)
         .await
         .unwrap_or_default();
-    let views: Vec<CredentialView> = credentials.iter().map(CredentialView::from).collect();
+    let active_rp_id = state.webauthn_settings().rp_id.clone();
+    let views: Vec<CredentialView> = credentials
+        .iter()
+        .map(|c| CredentialView::new(c, &active_rp_id))
+        .collect();
 
     let access = account_access(&state, &user).await;
 
@@ -1101,7 +1129,33 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     },
 ];
 
+/// The reserved path a browser fetches for WebAuthn related origin requests.
+pub const WELL_KNOWN_PATH: &str = "/.well-known/webauthn";
+
+/// `GET /.well-known/webauthn`: the origins allowed to use this site's RP ID.
+///
+/// A browser on a related origin fetches `https://<rp id>/.well-known/webauthn`
+/// and accepts the ceremony only when its page origin is listed. After a move
+/// that is the old domain, so this answers on whatever host asks and never
+/// consults the request's `Host`. 404 unless `WEBAUTHN_RELATED_ORIGINS` is set.
+async fn well_known(State(state): State<AppState>) -> Response {
+    match state.webauthn_settings().well_known() {
+        Some(doc) => (
+            [
+                (axum::http::header::CONTENT_TYPE, "application/json"),
+                (axum::http::header::CACHE_CONTROL, "public, max-age=3600"),
+            ],
+            doc.to_string(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 /// The WebAuthn ceremony router.
 pub fn router() -> Router<AppState> {
-    super::account::serve(Router::new(), ACCOUNT_ROUTES)
+    super::account::serve(
+        Router::new().route(WELL_KNOWN_PATH, axum::routing::get(well_known)),
+        ACCOUNT_ROUTES,
+    )
 }

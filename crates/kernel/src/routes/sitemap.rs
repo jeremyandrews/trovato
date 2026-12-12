@@ -51,7 +51,12 @@ use crate::state::AppState;
 /// boot with axum's message rather than the kernel's.
 ///
 /// An item chunk, `/sitemap-items-<n>.xml`, is reserved too (see `chunk_number`).
-pub const RESERVED_PATHS: [&str; 3] = ["/sitemap.xml", "/sitemap-pages.xml", "/robots.txt"];
+pub const RESERVED_PATHS: [&str; 4] = [
+    "/sitemap.xml",
+    "/sitemap-pages.xml",
+    "/robots.txt",
+    "/.well-known/webauthn",
+];
 
 /// `n` of an item chunk's file name `<n>.xml`, from 1.
 fn chunk_number(file: &str) -> Option<usize> {
