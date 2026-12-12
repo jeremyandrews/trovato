@@ -1885,10 +1885,22 @@ host_interfaces = ["http"]
     fn a_blog_table_must_be_a_declared_plugin_table() {
         for (db_tables, blog_tables, why) in [
             (r#"["notes"]"#, r#"["tags"]"#, "not in db_tables"),
-            (r#"["notes; drop"]"#, r#"["notes; drop"]"#, "not an identifier"),
+            (
+                r#"["notes; drop"]"#,
+                r#"["notes; drop"]"#,
+                "not an identifier",
+            ),
             (r#"["item"]"#, r#"["item"]"#, "a kernel per blog table"),
-            (r#"["group_type"]"#, r#"["group_type"]"#, "a kernel table that names its blog"),
-            (r#"["audit_log"]"#, r#"["audit_log"]"#, "a network only table"),
+            (
+                r#"["group_type"]"#,
+                r#"["group_type"]"#,
+                "a kernel table that names its blog",
+            ),
+            (
+                r#"["audit_log"]"#,
+                r#"["audit_log"]"#,
+                "a network only table",
+            ),
             (r#"["users"]"#, r#"["users"]"#, "a protected table"),
         ] {
             assert!(

@@ -84,8 +84,12 @@ async fn run_plugin_migrations_on(
         // its tables made per blog.
         if !super::blog_tables::declared(info).is_empty() {
             let mut tx = conn.begin().await?;
-            super::blog_tables::make_per_blog(&mut tx, plugin_name, info, plugin_dir).await?;
+            let changed =
+                super::blog_tables::make_per_blog(&mut tx, plugin_name, info, plugin_dir).await?;
             tx.commit().await?;
+            if changed {
+                crate::host::table_shape::forget_all();
+            }
         }
         return Ok(Vec::new());
     }

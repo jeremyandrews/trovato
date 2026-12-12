@@ -123,7 +123,10 @@ fn probe_wat(func: &str, args: &[&str], kind: Kind) -> String {
         pushes.push_str(&format!(" (i32.const {offset}) (i32.const {})", arg.len()));
         offset += arg.len();
     }
-    assert!(offset < OUT_AT, "probe arguments overflow the output buffer");
+    assert!(
+        offset < OUT_AT,
+        "probe arguments overflow the output buffer"
+    );
     let result = match kind {
         Kind::Out => {
             params.push_str(" i32 i32");
@@ -429,7 +432,13 @@ fn tenants_of(rows: &Value) -> Vec<Uuid> {
     rows.as_array()
         .expect("rows")
         .iter()
-        .map(|row| row["tenant_id"].as_str().expect("tenant_id").parse().unwrap())
+        .map(|row| {
+            row["tenant_id"]
+                .as_str()
+                .expect("tenant_id")
+                .parse()
+                .unwrap()
+        })
         .collect()
 }
 
@@ -527,7 +536,11 @@ fn the_declared_table_is_made_per_blog_with_its_unique_keys_widened() {
         .fetch_all(&app.db)
         .await
         .unwrap();
-        assert_eq!(uniques.len(), 2, "both unique keys are still there: {uniques:?}");
+        assert_eq!(
+            uniques.len(),
+            2,
+            "both unique keys are still there: {uniques:?}"
+        );
         for def in &uniques {
             assert!(
                 def.contains("(tenant_id, "),
@@ -593,14 +606,20 @@ fn on_a_blog_host_a_declared_table_is_filtered_and_stamped() {
 
         // Select: A's rows only.
         let read = on_a
-            .select(json!({"table": "bg54_note", "where": {"run": run}, "order": [{"column": "slug"}]}))
+            .select(
+                json!({"table": "bg54_note", "where": {"run": run}, "order": [{"column": "slug"}]}),
+            )
             .await;
         assert!(read.code > 0, "select on A: {read:?}");
         assert_eq!(tenants_of(&read.body), vec![a.id, a.id]);
 
         // Update: A's row of the shared slug only, and never the blog.
         let changed = on_a
-            .update("bg54_note", json!({"title": "A one"}), json!({"slug": "one", "run": run}))
+            .update(
+                "bg54_note",
+                json!({"title": "A one"}),
+                json!({"slug": "one", "run": run}),
+            )
             .await;
         assert_eq!(changed.code, 1, "update on A changes A's row: {changed:?}");
         let moved = on_a
@@ -679,13 +698,14 @@ fn on_a_blog_host_a_declared_table_is_filtered_and_stamped() {
             },
             "B's row is as it was, and every other row is A's"
         );
-        let hits: i64 =
-            sqlx::query_scalar("SELECT hits FROM bg54_note WHERE run = $1 AND tenant_id = $2 AND slug = 'one'")
-                .bind(&run)
-                .bind(b.id)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let hits: i64 = sqlx::query_scalar(
+            "SELECT hits FROM bg54_note WHERE run = $1 AND tenant_id = $2 AND slug = 'one'",
+        )
+        .bind(&run)
+        .bind(b.id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(hits, 0, "the batch's guarded add never reached B's row");
 
         // On B's host, B sees its own row and none of A's.
@@ -739,7 +759,9 @@ fn on_a_blog_host_kernel_per_blog_tables_answer_only_that_blog() {
         };
 
         let items = on_a
-            .select(json!({"table": "item", "columns": ["id", "tenant_id"], "where": {"title": title}}))
+            .select(
+                json!({"table": "item", "columns": ["id", "tenant_id"], "where": {"title": title}}),
+            )
             .await;
         assert!(items.code > 0, "select item on A: {items:?}");
         assert_eq!(items.body[0]["id"], json!(item_a.to_string()));
@@ -752,12 +774,23 @@ fn on_a_blog_host_kernel_per_blog_tables_answer_only_that_blog() {
         assert_eq!(tenants_of(&comments.body), vec![a.id]);
 
         let theirs = on_a
-            .update("comment", json!({"status": 1}), json!({"id": comment_b.to_string()}))
+            .update(
+                "comment",
+                json!({"status": 1}),
+                json!({"id": comment_b.to_string()}),
+            )
             .await;
-        assert_eq!(theirs.code, 0, "B's comment is not A's to change: {theirs:?}");
+        assert_eq!(
+            theirs.code, 0,
+            "B's comment is not A's to change: {theirs:?}"
+        );
         assert_eq!(comment_status(app, comment_b).await, 2);
         let ours = on_a
-            .update("comment", json!({"status": 1}), json!({"id": comment_a.to_string()}))
+            .update(
+                "comment",
+                json!({"status": 1}),
+                json!({"id": comment_a.to_string()}),
+            )
             .await;
         assert_eq!(ours.code, 1, "A's own comment changes: {ours:?}");
         assert_eq!(comment_status(app, comment_a).await, 1);
@@ -832,21 +865,29 @@ fn on_a_blog_host_network_rows_are_read_but_never_written() {
             let db = app.db.clone();
             let name = name.to_string();
             async move {
-                sqlx::query_scalar::<_, String>("SELECT label FROM group_type WHERE machine_name = $1")
-                    .bind(name)
-                    .fetch_one(&db)
-                    .await
-                    .unwrap()
+                sqlx::query_scalar::<_, String>(
+                    "SELECT label FROM group_type WHERE machine_name = $1",
+                )
+                .bind(name)
+                .fetch_one(&db)
+                .await
+                .unwrap()
             }
         };
         let network_write = on_a
-            .update("group_type", json!({"label": "taken"}), json!({"machine_name": network}))
+            .update(
+                "group_type",
+                json!({"label": "taken"}),
+                json!({"machine_name": network}),
+            )
             .await;
         assert_eq!(network_write.code, 0, "{network_write:?}");
         assert_eq!(label(&network).await, format!("label {tag}"));
         let guarded = on_a
-            .batch(json!([{"op": "update", "table": "group_type", "guard": true,
-                           "set": {"label": "taken"}, "where": {"machine_name": network}}]))
+            .batch(
+                json!([{"op": "update", "table": "group_type", "guard": true,
+                           "set": {"label": "taken"}, "where": {"machine_name": network}}]),
+            )
             .await;
         assert_eq!(
             guarded.code,
@@ -860,7 +901,11 @@ fn on_a_blog_host_network_rows_are_read_but_never_written() {
         assert_eq!(label(&network).await, format!("label {tag}"));
 
         let own = on_a
-            .update("group_type", json!({"label": "A's own"}), json!({"machine_name": of_a}))
+            .update(
+                "group_type",
+                json!({"label": "A's own"}),
+                json!({"machine_name": of_a}),
+            )
             .await;
         assert_eq!(own.code, 1, "{own:?}");
         assert_eq!(label(&of_a).await, "A's own");
@@ -1041,7 +1086,15 @@ fn on_a_single_site_every_call_behaves_as_before() {
             scope: None,
             plugin: FIXTURE,
         };
-        assert!(site.insert("bg54_note", json!({"slug": format!("s1-{run}"), "run": run})).await.code > 0);
+        assert!(
+            site.insert(
+                "bg54_note",
+                json!({"slug": format!("s1-{run}"), "run": run})
+            )
+            .await
+            .code
+                > 0
+        );
         let up = site
             .upsert(
                 "bg54_note",
@@ -1051,19 +1104,27 @@ fn on_a_single_site_every_call_behaves_as_before() {
             .await;
         assert!(up.code > 0, "an upsert on the declared key: {up:?}");
         assert_eq!(
-            site.insert_many("bg54_note", json!([{"slug": format!("s2-{run}"), "run": run}]))
-                .await
-                .code,
+            site.insert_many(
+                "bg54_note",
+                json!([{"slug": format!("s2-{run}"), "run": run}])
+            )
+            .await
+            .code,
             1
         );
         assert_eq!(
-            site.update("bg54_note", json!({"hits": 3}), json!({"run": run})).await.code,
+            site.update("bg54_note", json!({"hits": 3}), json!({"run": run}))
+                .await
+                .code,
             2
         );
         let read = site
             .select(json!({"table": "bg54_note", "where": {"run": run}}))
             .await;
-        assert_eq!(tenants_of(&read.body), vec![DEFAULT_TENANT_ID, DEFAULT_TENANT_ID]);
+        assert_eq!(
+            tenants_of(&read.body),
+            vec![DEFAULT_TENANT_ID, DEFAULT_TENANT_ID]
+        );
         let batch = site
             .batch(json!([{"op": "delete", "table": "bg54_note", "where": {"slug": format!("s2-{run}")}}]))
             .await;
@@ -1073,10 +1134,7 @@ fn on_a_single_site_every_call_behaves_as_before() {
             .await;
         assert!(raw.code > 0, "raw SQL runs off a blog host: {raw:?}");
         assert_eq!(raw.body, json!([{"slug": format!("s1-{run}")}]));
-        assert_eq!(
-            site.delete("bg54_note", json!({"run": run})).await.code,
-            1
-        );
+        assert_eq!(site.delete("bg54_note", json!({"run": run})).await.code, 1);
         // And the kernel tables are not filtered either.
         let comments = site
             .select(json!({"table": "comment", "columns": ["id"], "limit": 1}))
@@ -1103,7 +1161,11 @@ fn an_update_never_sets_the_blog() {
                 json!({"id": Uuid::now_v7().to_string()}),
             )
             .await;
-        assert_eq!(refused.code, i64::from(ERR_PARAM_DESERIALIZE), "{refused:?}");
+        assert_eq!(
+            refused.code,
+            i64::from(ERR_PARAM_DESERIALIZE),
+            "{refused:?}"
+        );
     });
 }
 
@@ -1198,7 +1260,11 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
             "DELETE FROM plugin_tenant WHERE plugin = $1",
             "DELETE FROM plugin_blog_policy WHERE plugin = $1",
         ] {
-            sqlx::query(sql).bind(FIXTURE).execute(&app.db).await.unwrap();
+            sqlx::query(sql)
+                .bind(FIXTURE)
+                .execute(&app.db)
+                .await
+                .unwrap();
         }
         let db = app.db.clone();
         defer_cleanup(move || async move {
@@ -1250,14 +1316,20 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
         assert!(assign(false).await.is_err(), "two blogs is not exactly A");
         // Refused: offered to blogs to choose.
         set_policy(app, "blog_choice", &[a.id]).await;
-        assert!(assign(false).await.is_err(), "a blog's choice is not the operator's");
+        assert!(
+            assign(false).await.is_err(),
+            "a blog's choice is not the operator's"
+        );
         assert_eq!(notes(app, &run).await, before, "a refusal writes nothing");
 
         set_policy(app, "operator_assigned", &[a.id]).await;
         let counted = assign(true).await.expect("a dry run");
         assert_eq!(
             counted,
-            vec![("bg54_note".to_string(), u64::try_from(network_rows).unwrap())]
+            vec![(
+                "bg54_note".to_string(),
+                u64::try_from(network_rows).unwrap()
+            )]
         );
         assert_eq!(notes(app, &run).await, before, "a dry run writes nothing");
 
@@ -1277,6 +1349,9 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
         expected.sort();
         let mut after = after;
         after.sort();
-        assert_eq!(after, expected, "the network's rows are A's now; B's is B's");
+        assert_eq!(
+            after, expected,
+            "the network's rows are A's now; B's is B's"
+        );
     });
 }

@@ -48,6 +48,11 @@ struct Changed {
 /// is there) is skipped with a warning, and stays refused on a blog host,
 /// since it has no `tenant_id`.
 ///
+/// Returns whether it changed any table, so the caller, once its
+/// transaction commits, forgets the table shapes the structured calls keep
+/// (`crate::host::table_shape::forget_all`); a start that finds every table
+/// per blog already leaves them as they are.
+///
 /// # Errors
 ///
 /// A declared table not created by the plugin's migrations, or a database
@@ -57,12 +62,13 @@ pub async fn make_per_blog(
     plugin: &str,
     info: &PluginInfo,
     plugin_dir: &std::path::Path,
-) -> Result<()> {
+) -> Result<bool> {
     let tables = declared(info);
     if tables.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut created = std::collections::HashSet::new();
+    let mut any_changed = false;
     for file in &info.migrations.files {
         if let Ok(sql) = std::fs::read_to_string(plugin_dir.join(file)) {
             created.extend(super::db_policy::extract_created_tables(&sql));
@@ -90,6 +96,7 @@ pub async fn make_per_blog(
             .await
             .with_context(|| format!("failed to make {plugin}'s table '{table}' per blog"))?;
         if changed.added_column || changed.added_index || !changed.widened.is_empty() {
+            any_changed = true;
             info!(
                 plugin,
                 table,
@@ -100,8 +107,7 @@ pub async fn make_per_blog(
             );
         }
     }
-    crate::host::table_shape::forget_all();
-    Ok(())
+    Ok(any_changed)
 }
 
 /// [`make_per_blog`] for one table that exists. `table` is a declared

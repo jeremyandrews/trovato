@@ -962,6 +962,42 @@ fn create_engine(config: &PluginConfig) -> Result<Engine> {
 /// which host interfaces it needs.
 const KERNEL_IMPORT_PREFIX: &str = "trovato:kernel/";
 
+/// Load-time DB-capability coherence pre-check (WASM-2 / D-19 §6). A manifest
+/// that declares a DB-scoping field (`raw_sql = true` or a non-empty
+/// `db_tables`) without granting the `db` host interface is incoherent: the
+/// per-plugin linker will never link `db`, so the declaration can never take
+/// effect. Surface it as a declarative startup error, mirroring the
+/// unknown-import pre-check, rather than letting it pass silently.
+///
+/// A `db_tables` entry that is also in `blog_tables` does take effect without
+/// `db` (BG54a): the kernel makes the plugin's table per blog and scopes every
+/// other plugin's structured call over it, so a plugin whose tables only the
+/// kernel reads and writes declares them per blog without the `db` interface.
+fn check_db_coherence(info: &PluginInfo) -> Result<()> {
+    if let Some(caps) = &info.capabilities {
+        let declares_db = caps.host_interfaces.iter().any(|i| i == "db");
+        if caps.raw_sql && !declares_db {
+            anyhow::bail!(
+                "plugin '{}' declares raw_sql = true but does not declare \
+                 host_interfaces = [..., \"db\"] in its [capabilities] manifest",
+                info.name
+            );
+        }
+        let accessed = caps
+            .db_tables
+            .iter()
+            .any(|table| !caps.blog_tables.contains(table));
+        if accessed && !declares_db {
+            anyhow::bail!(
+                "plugin '{}' declares db_tables but does not declare \
+                 host_interfaces = [..., \"db\"] in its [capabilities] manifest",
+                info.name
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Build the per-plugin linker (WASM-1, deny-unless-declared).
 ///
 /// Exposes only the host interfaces the plugin declares under
@@ -1011,29 +1047,7 @@ fn build_plugin_linker(
         );
     }
 
-    // Load-time DB-capability coherence pre-check (WASM-2 / D-19 §6). A manifest
-    // that declares a DB-scoping field (`raw_sql = true` or a non-empty
-    // `db_tables`) without granting the `db` host interface is incoherent: the
-    // per-plugin linker will never link `db`, so the declaration can never take
-    // effect. Surface it as a declarative startup error, mirroring the
-    // unknown-import pre-check above, rather than letting it pass silently.
-    if let Some(caps) = &info.capabilities {
-        let declares_db = caps.host_interfaces.iter().any(|i| i == "db");
-        if caps.raw_sql && !declares_db {
-            anyhow::bail!(
-                "plugin '{}' declares raw_sql = true but does not declare \
-                 host_interfaces = [..., \"db\"] in its [capabilities] manifest",
-                info.name
-            );
-        }
-        if !caps.db_tables.is_empty() && !declares_db {
-            anyhow::bail!(
-                "plugin '{}' declares db_tables but does not declare \
-                 host_interfaces = [..., \"db\"] in its [capabilities] manifest",
-                info.name
-            );
-        }
-    }
+    check_db_coherence(info)?;
 
     let mut linker = Linker::new(engine);
 
@@ -1225,6 +1239,36 @@ mod tests {
         };
         let runtime = PluginRuntime::new(&config);
         assert!(runtime.is_ok());
+    }
+
+    // --- DB capability coherence ---
+
+    fn manifest(capabilities: &str) -> PluginInfo {
+        let toml = format!(
+            "name = \"notes\"\ndescription = \"d\"\nversion = \"1.0.0\"\n\n\
+             [capabilities]\n{capabilities}\n"
+        );
+        PluginInfo::parse_str(&toml, Path::new("test.toml")).unwrap()
+    }
+
+    #[test]
+    fn a_declared_table_needs_the_db_interface_unless_it_is_only_declared_per_blog() {
+        let refused = [
+            "host_interfaces = []\nraw_sql = true",
+            "host_interfaces = []\ndb_tables = [\"notes\"]",
+            "host_interfaces = []\ndb_tables = [\"notes\", \"tags\"]\nblog_tables = [\"notes\"]",
+        ];
+        for caps in refused {
+            assert!(check_db_coherence(&manifest(caps)).is_err(), "{caps}");
+        }
+        let admitted = [
+            "host_interfaces = [\"db\"]\ndb_tables = [\"notes\"]",
+            "host_interfaces = [\"db\"]\ndb_tables = [\"notes\"]\nblog_tables = [\"notes\"]",
+            "host_interfaces = []\ndb_tables = [\"notes\"]\nblog_tables = [\"notes\"]",
+        ];
+        for caps in admitted {
+            assert!(check_db_coherence(&manifest(caps)).is_ok(), "{caps}");
+        }
     }
 
     // --- Plugin search path ---

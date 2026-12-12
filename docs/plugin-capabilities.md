@@ -89,7 +89,10 @@ rows that each belong to one blog, and the kernel keeps them apart:
   SQL is scoped too.
 
 Each listed table must also be in `db_tables` and be created by the plugin's
-own migrations; a kernel table cannot be listed. A unique key widens to
+own migrations; a kernel table cannot be listed. A table in `db_tables`
+needs the `db` host interface unless it is also in `blog_tables`: a plugin
+whose tables only the kernel reads and writes declares them per blog without
+`db`, as `trovato_content_translation` does. A unique key widens to
 `(tenant_id, ...)`, so the plugin's own raw `ON CONFLICT (...)` over such a
 key must name `tenant_id` too; a structured upsert finds the widened key by
 itself.

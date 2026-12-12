@@ -2132,8 +2132,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             let (info, _dir) = discovered
                 .get(&name)
                 .with_context(|| format!("plugin '{name}' not found"))?;
-            let moved =
-                plugin::blog_tables::assign_to_blog(&pool, info, &assign, dry_run).await?;
+            let moved = plugin::blog_tables::assign_to_blog(&pool, info, &assign, dry_run).await?;
             for row in &moved {
                 if dry_run {
                     println!(
