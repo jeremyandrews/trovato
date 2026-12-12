@@ -273,7 +273,7 @@ fn a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server() {
 ///
 /// The cut is synchronous: [`Self::set_down`] returns only once every relay
 /// has ended and dropped both its sockets, so nothing a client sends after
-/// that reaches Redis. Signalling the relays and returning was not enough: a
+/// that, while the proxy stays down, reaches Redis. Signalling the relays and returning was not enough: a
 /// relay's task runs when the runtime gets to it, and until then it went on
 /// relaying, so a bump sent just after the cut could reach Redis while its
 /// reply was dropped (B575i).
@@ -347,7 +347,8 @@ impl RedisCut {
     }
 
     /// Cut the proxy (`true`) or restore it. A cut returns once every relay
-    /// has noticed it and ended, its sockets dropped.
+    /// has noticed it and ended, its sockets dropped. Await it to the end: a
+    /// cut dropped part way has taken relays it no longer waits for.
     async fn set_down(&self, down: bool) {
         let relays = {
             let mut relays = self.relays.lock().unwrap();
