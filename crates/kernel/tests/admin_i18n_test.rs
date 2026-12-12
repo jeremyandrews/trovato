@@ -385,7 +385,10 @@ fn front_end_links(html: &str) -> Vec<String> {
             && !bare.ends_with("/feed")
             && !bare.ends_with("/rss")
             && !bare.ends_with("/atom");
-        if page {
+        // A link longer than any server takes (a page address a link carries
+        // into the next page grows with each hop) ends the crawl at it: the
+        // request could not even be built.
+        if page && href.len() <= 2048 {
             out.push(href);
         }
     }
