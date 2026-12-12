@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::TestApp;
 use uuid::Uuid;
-use webauthn_authenticator_rs::WebauthnAuthenticator;
+use webauthn_authenticator_rs::AuthenticatorBackend;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 
 async fn json_body(response: axum::response::Response) -> serde_json::Value {
@@ -52,13 +52,9 @@ async fn csrf_token(app: &TestApp, cookies: &str) -> String {
     html[start..end].to_string()
 }
 
-async fn register_passkey(
-    app: &TestApp,
-    cookies: &str,
-    origin: url::Url,
-) -> WebauthnAuthenticator<SoftPasskey> {
+async fn register_passkey(app: &TestApp, cookies: &str, origin: url::Url) -> SoftPasskey {
     let csrf = csrf_token(app, cookies).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let start = app
         .request_with_cookies(
             Request::post("/user/webauthn/register/start")
@@ -73,7 +69,12 @@ async fn register_passkey(
     let finish_csrf = started["csrf_token"].as_str().unwrap().to_string();
     let challenge: webauthn_rs::prelude::CreationChallengeResponse =
         serde_json::from_value(started["options"].clone()).unwrap();
-    let credential = authenticator.do_registration(origin, challenge).unwrap();
+    // The backend directly, not `WebauthnAuthenticator`, which enforces the
+    // browser rule that the RP ID is a suffix of the origin: a browser lifts it
+    // for a related origin once /.well-known/webauthn lists the origin.
+    let credential = authenticator
+        .perform_register(origin, challenge.public_key, 60_000)
+        .unwrap();
     let finish = app
         .request_with_cookies(
             Request::post("/user/webauthn/register/finish")
@@ -105,10 +106,7 @@ async fn login_start(app: &TestApp, username: &str, ip: &str) -> axum::response:
 }
 
 /// A user with a password and one registered passkey; removed when the test ends.
-async fn user_with_passkey(
-    app: &TestApp,
-    origin: url::Url,
-) -> (String, Uuid, String, WebauthnAuthenticator<SoftPasskey>) {
+async fn user_with_passkey(app: &TestApp, origin: url::Url) -> (String, Uuid, String, SoftPasskey) {
     let name = format!("dm_{}", &Uuid::now_v7().simple().to_string()[20..]);
     let cookies = app
         .create_and_login_user(&name, "test-password-123", &format!("{name}@example.com"))
@@ -172,7 +170,7 @@ fn default_settings_keep_todays_relying_party_and_no_well_known() {
             serde_json::from_value(json_body(start).await).unwrap();
         assert!(
             authenticator
-                .do_authentication(first_origin(&app), challenge)
+                .perform_auth(first_origin(&app), challenge.public_key, 60_000)
                 .is_ok()
         );
     });
@@ -332,7 +330,7 @@ fn a_passkey_of_the_old_rp_id_signs_in_from_the_new_origin_through_related_origi
         let challenge: webauthn_rs::prelude::RequestChallengeResponse =
             serde_json::from_value(json_body(start).await).unwrap();
         let assertion = authenticator
-            .do_authentication(new_origin, challenge)
+            .perform_auth(new_origin, challenge.public_key, 60_000)
             .expect("the soft passkey signs");
         let finish = after
             .request_with_cookies(
