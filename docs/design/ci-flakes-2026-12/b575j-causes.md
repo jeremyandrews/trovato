@@ -48,7 +48,12 @@ kinds add statements to the next request and none to the one after:
 | `Menus` | `select ... from menu_link where stage_id = $? and tenant_id = ?::uuid ...` |
 | `SiteConfig` | `select value from site_config where key = $? and tenant_id = $?` |
 
-Every other kind adds nothing to this page.
+Every other kind adds nothing to this page by being cleared. One more
+statement comes from data rather than a cache: while a network group type
+holds the page's item type, the page reads that item's group facts
+(`select gc.target_id as item_id, ... from group_relationship ...`), found when
+the first version of the fix ran the measurement in a process of its own
+(below).
 
 ## What the samples saw
 
