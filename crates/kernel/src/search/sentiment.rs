@@ -123,10 +123,10 @@ async fn classify(job: Job, search: &SearchService, ai: &AiProviderService, pool
     let Ok(Some(resolved)) = ai.resolve_provider(AiOperationType::Chat, None).await else {
         return;
     };
-    let site_name = SiteConfig::site_name(pool)
+    let site_name = SiteConfig::site_name_here(pool)
         .await
         .unwrap_or_else(|_| "Trovato".to_string());
-    let site_slogan = SiteConfig::site_slogan(pool).await.unwrap_or_default();
+    let site_slogan = SiteConfig::site_slogan_here(pool).await.unwrap_or_default();
     let system_prompt = prompts::resolve(prompts::CLASSIFY_SENTIMENT, &site_name, &site_slogan);
     let user_prompt = format!(
         "Previous answer:\n{}\n\nVisitor's follow-up:\n{}",

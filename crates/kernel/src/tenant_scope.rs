@@ -83,6 +83,19 @@ pub async fn for_job<F: Future>(tenant: Option<Uuid>, future: F) -> F::Output {
     }
 }
 
+/// Run `future` in `scope`, or as it is for `None`: how a task spawned off
+/// a request (a mail sent after the response) keeps the request's blog,
+/// since a spawned task does not inherit the request's scope. Pair with
+/// [`current`] read before spawning. `None` does not leave a scope already
+/// entered: a task-local cannot be unset, so call this at the start of a
+/// spawned task, which has none.
+pub async fn within<F: Future>(scope: Option<Scope>, future: F) -> F::Output {
+    match scope {
+        Some(scope) => SCOPE.scope(scope, future).await,
+        None => future.await,
+    }
+}
+
 /// The scope a command run with `--blog <machine_name>` runs in: the blog's,
 /// as a request on its own host, or the network host's when the name is the
 /// network's own site. A name no blog has is an error naming it.

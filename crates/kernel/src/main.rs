@@ -162,6 +162,11 @@ enum Commands {
         #[command(subcommand)]
         action: QueueRunnerAction,
     },
+    /// Moving the site to another domain.
+    Domain {
+        #[command(subcommand)]
+        action: DomainAction,
+    },
     /// Static search index commands.
     Search {
         #[command(subcommand)]
@@ -634,6 +639,25 @@ enum SearchAction {
 }
 
 #[derive(Subcommand)]
+enum DomainAction {
+    /// Before a domain move: how many passkeys would stop working, and which
+    /// accounts would be left with no way to sign in (no password, no usable
+    /// passkey). Read only; exits 1 when that list is not empty.
+    Check {
+        /// The `SITE_URL` the site would have after the move.
+        #[arg(long)]
+        site_url: String,
+        /// The `WEBAUTHN_RP_ID` after the move. Default: the host of
+        /// `--site-url`, as when the variable is unset.
+        #[arg(long)]
+        rp_id: Option<String>,
+        /// The `WEBAUTHN_RELATED_ORIGINS` after the move, comma separated.
+        #[arg(long, value_delimiter = ',')]
+        related_origins: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ReferencesAction {
     /// Rewrite every item's rows of the item reference index from its
     /// fields and its open stage revisions, 1,000 items per transaction.
@@ -982,6 +1006,7 @@ async fn main() -> Result<()> {
         Some(Commands::Mail { action }) => run_mail_command(action).await,
         Some(Commands::Message { action }) => run_message_command(action).await,
         Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
+        Some(Commands::Domain { action }) => run_domain_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::References { action }) => run_references_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
@@ -3685,6 +3710,36 @@ async fn run_search_command(action: SearchAction) -> Result<()> {
                  (if the trovato_search plugin is installed)."
             );
         }
+    }
+    Ok(())
+}
+
+/// `trovato domain check`: report, change nothing, exit 1 when an account
+/// would be locked out.
+async fn run_domain_command(action: DomainAction) -> Result<()> {
+    let DomainAction::Check {
+        site_url,
+        rp_id,
+        related_origins,
+    } = action;
+    let config = Config::from_env().context("failed to load configuration")?;
+    let current = services::webauthn::RelyingPartySettings::resolve(
+        &config.site_url,
+        config.webauthn_rp_id.as_deref(),
+        &config.webauthn_related_origins,
+    )?;
+    let new = services::webauthn::RelyingPartySettings::resolve(
+        &site_url,
+        rp_id.as_deref(),
+        &related_origins,
+    )?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    let report = services::domain_check::check(&pool, &current.rp_id, &new.rp_id).await?;
+    print!("{}", report.render());
+    if report.exit_code() != 0 {
+        std::process::exit(report.exit_code());
     }
     Ok(())
 }

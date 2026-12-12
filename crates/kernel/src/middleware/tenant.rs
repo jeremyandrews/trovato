@@ -264,13 +264,17 @@ impl TenantDirectory {
 
 /// A request exempt from host resolution, checked before the host lookup runs
 /// at all: a `GET` or `HEAD` of `/health` (and its variants) or of the
-/// certificate-authorization endpoint, which answers from the directory
+/// certificate-authorization endpoint, or of the WebAuthn related origins
+/// document (a browser fetches it on the old domain of a moved site, a host no
+/// blog maps), which answers from the directory
 /// itself and never reaches a handler that needs a resolved tenant. Any
 /// other method on those paths is resolved like any other request, so an
 /// unknown host never gets as far as a `405` page.
 fn is_exempt(method: &axum::http::Method, path: &str) -> bool {
     matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
-        && (crate::routes::health::is_probe_path(path) || path == "/_tenant/domain-allowed")
+        && (crate::routes::health::is_probe_path(path)
+            || path == "/_tenant/domain-allowed"
+            || path == crate::routes::webauthn::WELL_KNOWN_PATH)
 }
 
 /// Resolve the tenant for the current request.
@@ -308,6 +312,23 @@ pub async fn resolve_tenant(
 
     request.extensions_mut().insert(tenant_context);
     next.run(request).await
+}
+
+/// The blog whose own host `request` is for, as [`resolve_tenant`] will
+/// resolve it, for a wrapper that runs before it (the front page rewrite,
+/// `routes::front`): the same `Host` lookup in the same [`TenantDirectory`].
+/// `None` outside `host` mode, on the network host, for an exempt probe, for
+/// an unknown host (which [`resolve_tenant`] then refuses), and for a domain
+/// of the default tenant (the `BASE_DOMAIN` apex), which is the network's.
+pub fn blog_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::Uuid> {
+    if state.runtime().tenant_resolution != TenantResolution::Host
+        || is_exempt(request.method(), request.uri().path())
+    {
+        return None;
+    }
+    resolve_from_host(state, request)
+        .filter(|(context, network_host)| !network_host && context.id != DEFAULT_TENANT_ID)
+        .map(|(context, _)| context.id)
 }
 
 /// The disable gate (hosted tenancy part 8): a request for a disabled blog
@@ -574,6 +595,7 @@ mod tests {
             assert!(is_exempt(&method, "/health"));
             assert!(is_exempt(&method, "/health/live"));
             assert!(is_exempt(&method, "/_tenant/domain-allowed"));
+            assert!(is_exempt(&method, "/.well-known/webauthn"));
             assert!(!is_exempt(&method, "/_tenant/anything-else"));
             assert!(!is_exempt(&method, "/"));
             assert!(!is_exempt(&method, "/admin"));

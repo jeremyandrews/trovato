@@ -677,6 +677,7 @@ async fn attempt_login(
 
     // Create session
     setup_session(session, user.id, request.remember_me).await?;
+    super::webauthn::notify_stale_passkeys(state, session, user.id).await;
 
     if expired {
         require_password_change(session, user.id).await?;
@@ -1262,7 +1263,9 @@ async fn do_register(
 
     let email = state.account_mail();
     let mail_settings = if let Some(email_service) = email {
-        let site_name = SiteConfig::site_name(state.db()).await.unwrap_or_default();
+        let site_name = SiteConfig::site_name_here(state.db())
+            .await
+            .unwrap_or_default();
         let notify_admin = SiteConfig::get(state.db(), "notify_admin_on_register")
             .await
             .ok()
@@ -2239,7 +2242,9 @@ async fn profile_update(
                 // Queue the confirmation; the worker mints the token when it
                 // sends, so it is never stored in the clear (BG18).
                 if let Some(email_service) = state.account_mail() {
-                    let site_name = SiteConfig::site_name(state.db()).await.unwrap_or_default();
+                    let site_name = SiteConfig::site_name_here(state.db())
+                        .await
+                        .unwrap_or_default();
                     let verify_url = format!(
                         "{}/user/verify-email/{}",
                         email_service.site_url(),

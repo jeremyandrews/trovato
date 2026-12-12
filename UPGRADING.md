@@ -7,6 +7,34 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A blog's own name, slogan, front page and plugin settings (hosted installs)
+
+**Who this affects:** installs in `host` tenancy mode only. A single site and
+`header` mode are unchanged.
+
+**What changed:** a blog's `/` serves the blog's own `site_front_page`, and
+with none the blog's own promoted items. It no longer tries the network's
+`site_front_page` first, so a blog that showed the network's front page
+(an alias that also exists on the blog) shows its own listing after the
+upgrade. `trovato config import --blog` now stores a blog's `site_name`,
+`site_slogan`, `site_front_page` and the variables of the plugins it runs,
+which it skipped before; mail sent from a blog carries the blog's name.
+
+**Check before upgrading:** for each blog, ask a server on the current
+release for the blog's `/`, sending the blog's host name, and compare it
+with the network's:
+
+```sh
+curl -s -H 'Host: myblog.example.com' http://127.0.0.1:3000/ | grep -o '<title>[^<]*'
+curl -s -H 'Host: trovato.site' http://127.0.0.1:3000/ | grep -o '<title>[^<]*'
+```
+
+(the server's own address and port; through the proxy,
+`curl -s https://myblog.example.com/` does the same). If a blog shows the
+network's front page and should keep it, give the blog its own
+`site_front_page` with `trovato config import <dir> --blog <machine_name>`
+after upgrading.
+
 ## Each blog's own anonymous and authenticated roles (hosted installs)
 
 **Who this affects:** installs in `host` tenancy mode only. A single site and
@@ -538,6 +566,25 @@ index yet, so until it has run nothing behaves differently. The previous
 release never reads the table, so a rollback needs nothing; it does not
 write the table either, so after upgrading again, run the rebuild again.
 See [docs/cli-reference.md](docs/cli-reference.md#trovato-references-rebuild).
+
+### Passkeys record their RP ID; `WEBAUTHN_RP_ID` and `WEBAUTHN_RELATED_ORIGINS`
+
+**Who is affected:** every site; it matters only to one that changes its
+domain. **What changed:** `webauthn_credentials` gains `rp_id TEXT NOT NULL
+DEFAULT ''`. The first start of the new release fills it, for every existing
+passkey, with the RP ID the running configuration gives (the host of `SITE_URL`,
+or `WEBAUTHN_RP_ID`); the migration cannot, because only the configuration
+knows it. The previous release keeps working against the new column (it inserts
+the default), so a rollback is safe. Upgrade **before** you change `SITE_URL`,
+or the backfill records the new host for passkeys made under the old one.
+Two optional variables are new: `WEBAUTHN_RP_ID` (default: the host of
+`SITE_URL`, as before) and `WEBAUTHN_RELATED_ORIGINS` (comma separated
+`https://` origins, default none). The server refuses to start, naming the
+variable, for an RP ID that is an IP address or neither the `SITE_URL` host nor
+a parent of it (unless related origins are set), or a related origin that is not
+`https://`. With neither set nothing changes, and `GET /.well-known/webauthn`
+answers 404. **Check before a move:** `trovato domain check --site-url <new>`;
+see [changing the domain](docs/operations/changing-domain.md).
 
 ## v0.106.0 — 2026-12-06
 

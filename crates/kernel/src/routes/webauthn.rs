@@ -268,25 +268,32 @@ async fn register_finish(
             .into_response();
         }
     };
-    let credential =
-        match WebauthnCredential::create(&mut *tx, user.id, &passkey, device_name).await {
-            Ok(c) => c,
-            Err(e) => {
-                // The unique constraint on `credential_id` is load-bearing here: it
-                // is how "this authenticator is already registered (possibly to
-                // another account)" is detected rather than silently rebound.
-                warn!(error = %e, user_id = %user.id, "failed to store registered passkey");
-                state
-                    .security_audit()
-                    .emit(audit_failure("credential_already_registered"))
-                    .await;
-                return crate::error::AppError::with_status(
-                    StatusCode::CONFLICT,
-                    "That authenticator is already registered.",
-                )
-                .into_response();
-            }
-        };
+    let credential = match WebauthnCredential::create(
+        &mut *tx,
+        user.id,
+        &passkey,
+        &state.webauthn_settings().rp_id,
+        device_name,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            // The unique constraint on `credential_id` is load-bearing here: it
+            // is how "this authenticator is already registered (possibly to
+            // another account)" is detected rather than silently rebound.
+            warn!(error = %e, user_id = %user.id, "failed to store registered passkey");
+            state
+                .security_audit()
+                .emit(audit_failure("credential_already_registered"))
+                .await;
+            return crate::error::AppError::with_status(
+                StatusCode::CONFLICT,
+                "That authenticator is already registered.",
+            )
+            .into_response();
+        }
+    };
 
     let recorded = state
         .security_audit()
@@ -403,8 +410,12 @@ async fn login_start(
         }
     };
 
+    // A passkey registered under another RP ID cannot work here; offering it
+    // would only make the browser fail the ceremony.
+    let active_rp_id = &state.webauthn_settings().rp_id;
     let passkeys: Vec<_> = credentials
         .iter()
+        .filter(|c| c.works_under(active_rp_id))
         .filter_map(|c| c.passkey().ok())
         .collect();
     if passkeys.is_empty() {
@@ -685,6 +696,7 @@ async fn login_finish(
     }
 
     info!(user_id = %user.id, "user logged in with a passkey");
+    notify_stale_passkeys(&state, &session, user.id).await;
     state
         .security_audit()
         .emit(
@@ -719,11 +731,15 @@ struct CredentialView {
     backup_state: bool,
     flagged: bool,
     flag_reason: Option<String>,
+    /// The RP ID it was registered under when that is not this site's: it no
+    /// longer works here.
+    stale_rp_id: Option<String>,
 }
 
-impl From<&WebauthnCredential> for CredentialView {
-    fn from(c: &WebauthnCredential) -> Self {
+impl CredentialView {
+    fn new(c: &WebauthnCredential, active_rp_id: &str) -> Self {
         Self {
+            stale_rp_id: (!c.works_under(active_rp_id)).then(|| c.rp_id.clone()),
             id: c.id.to_string(),
             device_name: c.display_name(),
             created_at: c.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
@@ -747,10 +763,16 @@ pub(crate) async fn account_access(
     state: &AppState,
     user: &crate::models::User,
 ) -> crate::services::account_access::AccountAccess {
-    let passkey_count = WebauthnCredential::count_for_user(state.db(), user.id)
-        .await
-        .unwrap_or(0)
-        .max(0) as usize;
+    // Only passkeys that work under the active RP ID count: the others are
+    // never offered at sign in, so they are no path into the account.
+    let passkey_count = WebauthnCredential::count_working_for_user(
+        state.db(),
+        user.id,
+        &state.webauthn_settings().rp_id,
+    )
+    .await
+    .unwrap_or(0)
+    .max(0) as usize;
 
     crate::services::account_access::AccountAccess {
         has_password: !user.pass.is_empty(),
@@ -863,8 +885,8 @@ async fn revoke_credential(
 
     // Confirm ownership before doing anything else, so a bad id is a 404 rather
     // than an invariant question about someone else's account.
-    match WebauthnCredential::find_owned(state.db(), id, user.id).await {
-        Ok(Some(_)) => {}
+    let target_works = match WebauthnCredential::find_owned(state.db(), id, user.id).await {
+        Ok(Some(c)) => c.works_under(&state.webauthn_settings().rp_id),
         Ok(None) => {
             return crate::error::AppError::with_status(StatusCode::NOT_FOUND, "No such passkey.")
                 .into_response();
@@ -877,10 +899,15 @@ async fn revoke_credential(
             )
             .into_response();
         }
-    }
+    };
 
     let access = account_access(&state, &user).await;
-    if let Err(blocked) = access.can_remove_passkey() {
+    // A passkey of another RP ID is no way in (it is never offered), so
+    // removing it takes nothing away and is always allowed.
+    if let Err(blocked) = access
+        .can_remove_passkey()
+        .or_else(|e| if target_works { Err(e) } else { Ok(()) })
+    {
         state
             .security_audit()
             .emit(
@@ -1027,7 +1054,11 @@ async fn passkeys_page(State(state): State<AppState>, session: Session) -> Respo
     let credentials = WebauthnCredential::list_for_user(state.db(), user.id)
         .await
         .unwrap_or_default();
-    let views: Vec<CredentialView> = credentials.iter().map(CredentialView::from).collect();
+    let active_rp_id = state.webauthn_settings().rp_id.clone();
+    let views: Vec<CredentialView> = credentials
+        .iter()
+        .map(|c| CredentialView::new(c, &active_rp_id))
+        .collect();
 
     let access = account_access(&state, &user).await;
 
@@ -1101,7 +1132,57 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     },
 ];
 
+/// After a sign in, tell a user who has passkeys of another RP ID (kept from
+/// before a domain move) that they no longer work, once, with a link to the
+/// passkeys page. Never deletes anything. A failure is logged and ignored: a
+/// missing notice is not a reason to fail a sign in.
+pub(crate) async fn notify_stale_passkeys(state: &AppState, session: &Session, user_id: Uuid) {
+    let active = &state.webauthn_settings().rp_id;
+    match WebauthnCredential::has_stale_for_user(state.db(), user_id, active).await {
+        Ok(true) => {
+            super::flash::set(
+                session,
+                super::flash::Level::Warning,
+                crate::i18n::UiMessage::new(
+                    "Some of your passkeys were made for the site's old domain and no longer \
+                     work here.",
+                )
+                .link("/user/passkeys", "Add a new passkey"),
+            )
+            .await;
+        }
+        Ok(false) => {}
+        Err(e) => warn!(error = %e, %user_id, "could not check for passkeys of another domain"),
+    }
+}
+
+/// The reserved path a browser fetches for WebAuthn related origin requests.
+pub const WELL_KNOWN_PATH: &str = "/.well-known/webauthn";
+
+/// `GET /.well-known/webauthn`: the origins allowed to use this site's RP ID.
+///
+/// A browser on a related origin fetches `https://<rp id>/.well-known/webauthn`
+/// and accepts the ceremony only when its page origin is listed. After a move
+/// that is the old domain, so this answers on whatever host asks and never
+/// consults the request's `Host`. 404 unless `WEBAUTHN_RELATED_ORIGINS` is set.
+async fn well_known(State(state): State<AppState>) -> Response {
+    match state.webauthn_settings().well_known_body() {
+        Some(body) => (
+            [
+                (axum::http::header::CONTENT_TYPE, "application/json"),
+                (axum::http::header::CACHE_CONTROL, "public, max-age=3600"),
+            ],
+            body.to_owned(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 /// The WebAuthn ceremony router.
 pub fn router() -> Router<AppState> {
-    super::account::serve(Router::new(), ACCOUNT_ROUTES)
+    super::account::serve(
+        Router::new().route(WELL_KNOWN_PATH, axum::routing::get(well_known)),
+        ACCOUNT_ROUTES,
+    )
 }
