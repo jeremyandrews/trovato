@@ -282,7 +282,7 @@ fn a_passkey_of_another_rp_id_is_left_out_shown_and_never_deleted() {
         )
         .await;
         assert!(
-            next.contains("/user/passkeys"),
+            next.contains("&#x2F;user&#x2F;passkeys\">Add a new passkey</a>"),
             "notice links to the page: {next}"
         );
         assert!(next.contains("no longer work here"));
