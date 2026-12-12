@@ -73,8 +73,10 @@ exactly the failure.
 
 ## The cause
 
-The measurement shared its process and its Redis with the 75 other tests of
-the binary, which run four at a time beside it and write all the time.
+The measurement shared its process, its Redis and its fixture item type with
+the 75 other tests of the binary, which run four at a time beside it and write
+all the time. Any of three things they do makes the measured page run one
+statement more for as long as it lasts:
 
 1. **The config menu cache is one per process.** `CONFIG_MENUS` in
    `crates/kernel/src/menu/navigation.rs` is a `static`, shared by every app a
@@ -82,37 +84,67 @@ the binary, which run four at a time beside it and write all the time.
    alias write and menu link write calls `invalidate_config_menus()`
    (`models/item.rs`, `content/item_service.rs`, `models/url_alias.rs`,
    `models/menu_link.rs` and others), which empties it at once, with no
-   throttle. Every item page reads it for its navigation. So each write by a
-   neighbouring test makes the measured app's next request read `menu_link`
-   again: exactly one statement, the 15 against 14. The neighbours write in
-   bursts (a test seeding a blog's posts, a cleanup), and a burst that lasted
-   through the last blog's samples, each 100 ms or more on a CI runner, gave
-   most of them the extra read.
+   throttle. Every item page reads it for its navigation, so each such write
+   by a neighbour makes the measured app's next request read `menu_link`
+   again. The neighbours write in bursts (a test seeding posts, a cleanup):
+   run 2 above.
 2. **The cache generations are one Redis hash.** The same writes, and every
    other write of the other tests, bump `cache:gen` in the Redis the measured
-   apps also poll every 250 ms, and each poll that saw a bump clears that kind
-   in the measured apps too: the whole-kind waves above.
+   apps also poll every 250 ms; each poll that saw a bump clears that kind in
+   the measured apps too: the whole-kind waves above.
+3. **The fixture item type is shared, and the group tests govern it.** The
+   scale test's posts were of `ITEM_TYPE`, the file's fixture type. The group
+   tests of this file (BG4k) save a public *network* group type holding that
+   type and remove it when they end, seconds later. While one exists, every
+   blog's item page of that type reads its group facts
+   (`GroupRules::facts`, `select gc.target_id as item_id, g.type as
+   group_type ... from group_relationship ...`): one statement, on every
+   request, for the whole life of that test. The measured apps hear of the
+   type through the `GroupTypes` generation and reload.
 
-Neither is a product bug in itself: a write must clear the menus, and a bump
-must reach every server. What was wrong was the measurement: it compared warm
-requests while other writers were allowed to make them cold. Which blog's
-samples a burst landed on was thread timing, so the test failed now and then,
-and more on a busy runner. Both failures came in a second pass; that pass
-runs prebuilt and so interleaves the tests differently, but nothing here
-needs a second pass, and the forcing test below fails without one.
+Each is exactly one statement on the measured page, the 15 against 14, and
+each can last through most of one blog's twenty samples (the group type for
+seconds; a write burst through samples of 100 ms or more on a CI runner)
+while missing the other blog's. The third fits the CI signature most closely
+(a single persistent statement on the last blog, the single site and the
+first blog equal), but the failure printed counts only, so which of the three
+CI hit is not known; the fix removes all three.
+
+None is a product bug: a write must clear the menus, a bump must reach every
+server, and a group type over a content type governs its pages. What was
+wrong was the measurement: it compared warm requests while other tests were
+allowed to change what those requests run. Which blog's samples that landed
+on was thread timing, so the test failed now and then, and more on a busy
+runner. Both failures came in a second pass; that pass runs prebuilt and so
+interleaves the tests differently, but nothing here needs a second pass, and
+the forcing test below fails without one.
 
 ## The proof
 
 `a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement` runs
-the same measurement while a neighbour, in the process the other tests run
-in, calls `invalidate_config_menus()` every 5 ms (what an item update does),
-and requires every warm page the measurement kept to have read its menus from
-the cache. Committed red with the measurement still in the binary's process,
-it failed on the first page:
+the same measurement with two neighbours in the process the other tests run
+in, for as long as it runs: one calls `invalidate_config_menus()` every 5 ms
+(what an item update does), the other holds a public network group type over
+the fixture item type (what the BG4k tests do). Every warm page the
+measurement kept must have read its menus from the cache, and every page
+showing only the measurement's own posts must have read no group facts. (The
+single site's front page lists every promoted item of the single site, the
+other tests' included, so whether it reads group facts is theirs to decide.)
+
+It was committed red twice. With only the menu neighbour and the measurement
+still in the binary's process (`f91f35e66`):
 
 ```
 test a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement ... FAILED
 the warm single site item page read its menus again, so a neighbour's cache clear reached the measurement: [
+```
+
+With the measurement in its own process but its posts still of the fixture
+type, and the group neighbour added (`397de3976`):
+
+```
+test a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement ... FAILED
+the warm single site item page read group facts, so a neighbour's group type reached the measurement: [
 ```
 
 With the fix it passes. In the process measuring alone the generation watcher
@@ -125,13 +157,26 @@ every sample; none does.
 starts its own binary again for itself alone (`--exact`, one test thread,
 named under the bundle's module in a CI shard bundle), passes when that
 process passes, and prints that process's output either way, so a failure
-still shows both statement lists and their difference. The measured apps use
-a Redis database of their own (14, and 15 for the forcing test, which runs at
-the same time; not the generation tests' 12 nor the performance tests' 13),
-emptied before it starts and after it ends, so no other test's generation
-bump reaches them. (The measuring process's watcher can write the generation
-hash's epoch back in the moment before the process exits; the next run empties
-the database first.)
+still shows both statement lists and their difference.
+
+- No neighbour shares its process, so no in-process clear reaches it.
+- The measured apps use a Redis database of their own (14, and 15 for the
+  forcing test, which runs at the same time; not the generation tests' 12 nor
+  the performance tests' 13), emptied before it starts and after it ends, so
+  no other test's generation bump reaches them. (The measuring process's
+  watcher can write the generation hash's epoch back in the moment before the
+  process exits; the next run empties the database first.)
+- Its posts are of an item type of its own, `bg4j_scale_<random>`, made per
+  measuring process and removed after its posts, so no group type of another
+  test holds them. This also keeps the measuring process from removing the
+  shared fixture type: the file counts that type's users per process, and the
+  measuring process, counting only itself, would delete it under the others.
+
+A fresh scratch database for the measuring process was tried and rejected:
+migrating one took 31.7 s on the Mac Studio (169 kernel and 35 plugin
+migrations), and CI's performance tests, which do that, take 20 to 26 s a
+test, so it would break the 30 s per test budget.
+
 Nothing is serialised: the other tests keep running beside it, and the
 measurement keeps its 20 samples and its most common count. The assertion that
 the last blog runs the first blog's count is unchanged, and on failure now
