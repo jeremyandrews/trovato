@@ -172,7 +172,29 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
     if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>()
         && let Some((field, _)) = invalid.0.first()
     {
-        return ToolError::invalid(format!("/fields/{field}"), invalid.to_string());
+        // One `pointer (code): message` segment per refused value, the pointer
+        // naming the component field, so a caller can show each at its place.
+        let message = invalid
+            .0
+            .iter()
+            .map(|(name, error)| {
+                let mut pointer = format!("/fields/{name}");
+                for part in [&error.location, &error.field] {
+                    if !part.is_empty() {
+                        pointer.push('/');
+                        pointer.push_str(&part.replace('.', "/"));
+                    }
+                }
+                let text = if error.component.is_empty() {
+                    error.message.clone()
+                } else {
+                    format!("{}: {}", error.component, error.message)
+                };
+                format!("{pointer} (invalid): {text}")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return ToolError::invalid(format!("/fields/{field}"), message);
     }
     if let Some(invalid) = e.downcast_ref::<crate::content::InvalidFieldValues>()
         && let Some(first) = invalid.0.first()
@@ -503,6 +525,19 @@ fn item_create() -> Tool {
             ))
         },
     )
+    .with_input_gate(|user, input| {
+        let kind = input
+            .get("content_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if user.can("create content") || user.can(&format!("create {kind} content")) {
+            Ok(())
+        } else if user.authenticated {
+            Err(ToolError::forbidden("create content"))
+        } else {
+            Err(ToolError::Unauthenticated)
+        }
+    })
     .with_describe(|ctx: ToolContext, input: ItemCreateInput| async move {
         check_title(&input.title)?;
         if ctx.state.content_types().get(&input.content_type).is_none() {
