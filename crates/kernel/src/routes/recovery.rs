@@ -874,6 +874,7 @@ async fn recover_reset(
     }
 
     info!(user_id = %grant.user_id, "recovery completed");
+    crate::routes::webauthn::notify_stale_passkeys(&state, &session, grant.user_id).await;
 
     notify(
         &state,

@@ -50,6 +50,11 @@
                     {% if credential.backup_state %}
                     <span class="account-table__tag" title="{{ t(s='Synced across your devices') }}">{{ t(s="(synced)") }}</span>
                     {% endif %}
+                    {% if credential.stale_rp_id %}
+                    <div class="account-table__flag">
+                        {{ t(s="Created on {rp_id}. It no longer works here; add a new passkey.", rp_id=credential.stale_rp_id) }}
+                    </div>
+                    {% endif %}
                     {% if credential.flagged %}
                     <div class="account-table__flag">
                         {% if credential.flag_reason %}{{ t(s="Flagged: {reason}.", reason=credential.flag_reason) }}{% else %}{{ t(s="Flagged: unusual activity.") }}{% endif %}

@@ -3218,3 +3218,154 @@ async fn item_delete_hands_the_edge_cache_purge_to_a_purge_plugin() {
         ran.all()
     );
 }
+
+// =============================================================================
+// trovato domain check (B391)
+// =============================================================================
+
+async fn seed_account(pool: &PgPool, name: &str, pass: &str, passkey_rp_id: Option<&str>) {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO users (id, name, pass, mail, status) VALUES ($1, $2, $3, $4, 1)")
+        .bind(id)
+        .bind(name)
+        .bind(pass)
+        .bind(format!("{name}@example.com"))
+        .execute(pool)
+        .await
+        .unwrap();
+    if let Some(rp_id) = passkey_rp_id {
+        sqlx::query(
+            "INSERT INTO webauthn_credentials (user_id, credential_id, passkey_json, rp_id)
+             VALUES ($1, $2, '{}'::jsonb, $3)",
+        )
+        .bind(id)
+        .bind(format!("cred-{}", Uuid::now_v7()))
+        .bind(rp_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn domain_check_names_the_passwordless_accounts_a_move_would_lock_out() {
+    let db = migrated("cli_domain_check").await;
+    // The CLI's current config is SITE_URL http://localhost:3000, RP ID localhost.
+    seed_account(db.pool(), "dc_alice", "", Some("")).await; // not yet backfilled
+    seed_account(db.pool(), "dc_bob", "", Some("localhost")).await;
+    seed_account(
+        db.pool(),
+        "dc_carol",
+        "$argon2-placeholder",
+        Some("localhost"),
+    )
+    .await;
+    seed_account(db.pool(), "dc_dave", "", Some("new.example.test")).await;
+
+    // A new RP ID: every localhost passkey stops working; dave's is the only one
+    // that keeps working.
+    let ran = run(
+        &db.url(),
+        &["domain", "check", "--site-url", "https://new.example.test"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(1), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("3 of 4 passkeys would stop working"),
+        "{}",
+        ran.all()
+    );
+    assert!(ran.stdout.contains("dc_alice"), "{}", ran.all());
+    assert!(ran.stdout.contains("dc_bob"), "{}", ran.all());
+    assert!(
+        !ran.stdout.contains("dc_carol"),
+        "carol has a password: {}",
+        ran.all()
+    );
+    assert!(
+        !ran.stdout.contains("dc_dave"),
+        "dave's passkey keeps working: {}",
+        ran.all()
+    );
+
+    // It changed nothing.
+    let rp: String = sqlx::query_scalar(
+        "SELECT c.rp_id FROM webauthn_credentials c JOIN users u ON u.id = c.user_id
+         WHERE u.name = 'dc_alice'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(rp, "", "a read only check never backfills");
+
+    // Keeping the old RP ID with the new origin related: the localhost passkeys
+    // keep working. Only dave's, for another id, would stop; remove him.
+    sqlx::query("DELETE FROM users WHERE name = 'dc_dave'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let ran = run(
+        &db.url(),
+        &[
+            "domain",
+            "check",
+            "--site-url",
+            "https://new.example.test",
+            "--rp-id",
+            "localhost",
+            "--related-origins",
+            "https://new.example.test",
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("0 of 3 passkeys would stop working"),
+        "{}",
+        ran.all()
+    );
+
+    // A key already of another RP ID is not a new loss: checking the settings
+    // the site runs today reports none.
+    seed_account(
+        db.pool(),
+        "dc_erin",
+        "$argon2-placeholder",
+        Some("old.example.test"),
+    )
+    .await;
+    let ran = run(
+        &db.url(),
+        &["domain", "check", "--site-url", "http://localhost:3000"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("0 of 4 passkeys would stop working"),
+        "{}",
+        ran.all()
+    );
+}
+
+#[tokio::test]
+async fn domain_check_refuses_settings_that_cannot_work() {
+    let db = migrated("cli_domain_check_bad").await;
+    let ran = run(
+        &db.url(),
+        &[
+            "domain",
+            "check",
+            "--site-url",
+            "https://new.example.test",
+            "--rp-id",
+            "old.example.test",
+        ],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.all().contains("WEBAUTHN_RP_ID"), "{}", ran.all());
+}

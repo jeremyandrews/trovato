@@ -269,6 +269,11 @@ struct AppStateInner {
     /// [`services::webauthn::build_webauthn`].
     webauthn: Option<Arc<webauthn_rs::Webauthn>>,
 
+    /// The resolved relying party settings (`WEBAUTHN_RP_ID`,
+    /// `WEBAUTHN_RELATED_ORIGINS`): the active RP ID and the related origins,
+    /// also when passkeys are disabled.
+    webauthn_settings: services::webauthn::RelyingPartySettings,
+
     /// Encryption at rest for small secrets (B350), built from
     /// `ENCRYPTION_KEY`. `None` when that is unset, which disables every
     /// feature that needs it (TOTP enrolment is the first) rather than
@@ -1613,7 +1618,13 @@ impl AppState {
         let site_name = crate::models::SiteConfig::site_name(&db)
             .await
             .unwrap_or_else(|_| "Trovato".to_string());
-        let webauthn = match services::webauthn::build_webauthn(&config.site_url, &site_name) {
+        let webauthn_settings = services::webauthn::RelyingPartySettings::resolve(
+            &config.site_url,
+            config.webauthn_rp_id.as_deref(),
+            &config.webauthn_related_origins,
+        )?;
+        let webauthn = match services::webauthn::build_webauthn_with(&webauthn_settings, &site_name)
+        {
             Ok(w) => Some(Arc::new(w)),
             Err(e) => {
                 tracing::warn!(
@@ -1626,6 +1637,26 @@ impl AppState {
                 None
             }
         };
+
+        // Credentials stored before `rp_id` existed carry the empty marker the
+        // migration defaults to. Only the running config knows which RP ID they
+        // were registered under (the host of SITE_URL, until this release), so
+        // the first start after the upgrade records it. Idempotent: it touches
+        // only unmarked rows. A failure (an unmigrated database under
+        // `MIGRATE_ON_START=false`) is logged; the next start retries.
+        if webauthn.is_some() {
+            match crate::models::WebauthnCredential::backfill_rp_id(&db, &webauthn_settings.rp_id)
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(
+                    count = n,
+                    rp_id = %webauthn_settings.rp_id,
+                    "recorded the WebAuthn RP ID on passkeys registered before it was stored"
+                ),
+                Err(e) => tracing::warn!(error = %e, "could not backfill the passkey RP ID"),
+            }
+        }
 
         let secret_box = config
             .encryption_key
@@ -1884,6 +1915,7 @@ impl AppState {
                 menu_links,
                 security_audit,
                 webauthn,
+                webauthn_settings,
                 secret_box,
                 session_registry,
                 recovery_flows,
@@ -2668,6 +2700,12 @@ impl AppState {
     /// for this run.
     pub fn webauthn(&self) -> Option<&Arc<webauthn_rs::Webauthn>> {
         self.inner.webauthn.as_ref()
+    }
+
+    /// The resolved relying party settings: the active RP ID and related
+    /// origins. Passkeys stored under another RP ID do not work here.
+    pub fn webauthn_settings(&self) -> &services::webauthn::RelyingPartySettings {
+        &self.inner.webauthn_settings
     }
 
     /// Encryption at rest for small secrets (B350), or `None` when

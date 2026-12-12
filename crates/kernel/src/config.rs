@@ -629,6 +629,22 @@ pub struct Config {
     /// Public site URL for constructing links in emails.
     pub site_url: String,
 
+    /// `WEBAUTHN_RP_ID`: the WebAuthn relying party id passkeys are bound to.
+    ///
+    /// Unset means the host of `SITE_URL`, which is what the kernel always
+    /// did. Keep the old id after a move to a new domain so the passkeys
+    /// registered under it keep working, with `webauthn_related_origins` naming
+    /// the new origin. Startup refuses an id that is neither the `SITE_URL`
+    /// host nor a registrable parent of it unless related origins are set, and
+    /// an IP address.
+    pub webauthn_rp_id: Option<String>,
+
+    /// `WEBAUTHN_RELATED_ORIGINS`: comma separated `https://` origins besides
+    /// `SITE_URL` a passkey ceremony may run from (WebAuthn related origin
+    /// requests). Non empty turns on `GET /.well-known/webauthn`. Empty by
+    /// default.
+    pub webauthn_related_origins: Vec<String>,
+
     /// Maximum allowed `per_page` for Gather queries (default: 100).
     ///
     /// Runtime request parameters are clamped to this value. Gather
@@ -1138,6 +1154,25 @@ impl Config {
 
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
 
+        // The WebAuthn relying party. A wrong value is a hard error naming the
+        // variable: a quietly dropped one would strand every registered passkey.
+        let webauthn_rp_id = get("WEBAUTHN_RP_ID")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let webauthn_related_origins: Vec<String> = get("WEBAUTHN_RELATED_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|o| o.trim().to_string())
+            .filter(|o| !o.is_empty())
+            .collect();
+        if webauthn_rp_id.is_some() || !webauthn_related_origins.is_empty() {
+            crate::services::webauthn::RelyingPartySettings::resolve(
+                &site_url,
+                webauthn_rp_id.as_deref(),
+                &webauthn_related_origins,
+            )?;
+        }
+
         let gather_max_page_size = parse_or(get, "GATHER_MAX_PAGE_SIZE", 100);
 
         let language_negotiation_methods = settings.csv(
@@ -1327,6 +1362,8 @@ impl Config {
             slots,
             geocode_cache_days,
             site_url,
+            webauthn_rp_id,
+            webauthn_related_origins,
             gather_max_page_size,
             language_negotiation_methods,
             templates_dirs,
@@ -2036,6 +2073,77 @@ mod config_tests {
             config.runtime.gather_access,
             crate::gather::GatherAccessConfig::default()
         );
+    }
+
+    /// `WEBAUTHN_RP_ID` and `WEBAUTHN_RELATED_ORIGINS` are unset by default, and
+    /// then the relying party is exactly the one `SITE_URL` gives.
+    #[test]
+    fn webauthn_settings_default_to_the_site_url_relying_party() {
+        let config = with_db(&[("SITE_URL", "https://example.com")]);
+        assert_eq!(config.webauthn_rp_id, None);
+        assert!(config.webauthn_related_origins.is_empty());
+    }
+
+    #[test]
+    fn webauthn_settings_are_read_and_trimmed() {
+        let config = with_db(&[
+            ("SITE_URL", "https://new.example.test"),
+            ("WEBAUTHN_RP_ID", " old.example.test "),
+            (
+                "WEBAUTHN_RELATED_ORIGINS",
+                "https://new.example.test, https://www.new.example.test,",
+            ),
+        ]);
+        assert_eq!(config.webauthn_rp_id.as_deref(), Some("old.example.test"));
+        assert_eq!(
+            config.webauthn_related_origins,
+            vec![
+                "https://new.example.test".to_string(),
+                "https://www.new.example.test".to_string()
+            ]
+        );
+    }
+
+    /// Each bad value stops startup and the error names the variable.
+    #[test]
+    fn webauthn_settings_that_cannot_work_are_startup_errors() {
+        let cases: [(&[(&str, &str)], &str); 4] = [
+            (
+                &[
+                    ("SITE_URL", "https://new.example.test"),
+                    ("WEBAUTHN_RP_ID", "old.example.test"),
+                ],
+                "WEBAUTHN_RP_ID",
+            ),
+            (
+                &[
+                    ("SITE_URL", "https://example.test"),
+                    ("WEBAUTHN_RP_ID", "10.1.2.3"),
+                    ("WEBAUTHN_RELATED_ORIGINS", "https://a.example.test"),
+                ],
+                "WEBAUTHN_RP_ID",
+            ),
+            (
+                &[
+                    ("SITE_URL", "https://example.test"),
+                    ("WEBAUTHN_RELATED_ORIGINS", "http://a.example.test"),
+                ],
+                "WEBAUTHN_RELATED_ORIGINS",
+            ),
+            (
+                &[
+                    ("SITE_URL", "https://example.test"),
+                    ("WEBAUTHN_RELATED_ORIGINS", "not an origin"),
+                ],
+                "WEBAUTHN_RELATED_ORIGINS",
+            ),
+        ];
+        for (extra, variable) in cases {
+            let mut pairs = vec![("DATABASE_URL", "postgres://localhost/x")];
+            pairs.extend_from_slice(extra);
+            let err = config_from(&pairs).expect_err("must refuse");
+            assert!(err.to_string().contains(variable), "{extra:?}: {err}");
+        }
     }
 
     /// `SITE_URL` defaults to the *configured* port, not the default port.

@@ -801,3 +801,15 @@ source database is only read (every session is read only), and `DATABASE_URL`
 is never touched. Ids are derived from `--site-key` (default: the source
 database name), so a rerun writes identical files. What maps to what is in
 [`docs/design/drupal-migrator.md`](design/drupal-migrator.md).
+
+## `trovato domain check`
+
+```sh
+trovato domain check --site-url <new url> [--rp-id <id>] [--related-origins <a,b>]
+```
+
+Before a domain move: how many passkeys would stop working under the given
+`SITE_URL`, `WEBAUTHN_RP_ID` and `WEBAUTHN_RELATED_ORIGINS`, and which active
+accounts, by username, would have no password and no usable passkey. Read only;
+exit code 1 when that list is not empty. See
+[changing the domain](operations/changing-domain.md).
