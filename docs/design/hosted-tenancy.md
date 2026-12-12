@@ -1339,6 +1339,7 @@ these places, and the code was followed (each amended above):
 | Feed channel, self and entry links | `routes/feed.rs` `serve_feed` | per blog |
 | Sitemap `<loc>` and alternates | `routes/sitemap.rs` `sitemap_xml` | per blog |
 | `robots.txt` `Sitemap:` line | `routes/sitemap.rs` `robots_txt` | per blog |
+| `/llms.txt` | `routes/sitemap.rs` `llms_txt` | per blog, its own `llms_txt` only |
 | Item page canonical and Open Graph links | `routes/item.rs` (`PageMeta::for_item`) | per blog |
 | Front page canonical link | `routes/helpers.rs` (`PageMeta::for_path`) | per blog |
 | Comment notice item link | `routes/comment.rs` `comment_mail_context` | per blog |

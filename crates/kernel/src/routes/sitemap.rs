@@ -51,10 +51,11 @@ use crate::state::AppState;
 /// boot with axum's message rather than the kernel's.
 ///
 /// An item chunk, `/sitemap-items-<n>.xml`, is reserved too (see `chunk_number`).
-pub const RESERVED_PATHS: [&str; 4] = [
+pub const RESERVED_PATHS: [&str; 5] = [
     "/sitemap.xml",
     "/sitemap-pages.xml",
     "/robots.txt",
+    "/llms.txt",
     "/.well-known/webauthn",
 ];
 
@@ -242,6 +243,40 @@ async fn robots_txt(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+/// Serve the site's `/llms.txt`: the text of the `llms_txt` setting, as plain text.
+///
+/// A blog answers its own text only, never the network's, the way a blog's
+/// front page is its own. With no text, or an empty one, the answer is 404.
+async fn llms_txt(State(state): State<AppState>) -> Response {
+    let read = match crate::tenant_scope::blog_host_tenant() {
+        Some(blog) => {
+            SiteConfig::get_own_for_tenant(
+                state.db(),
+                crate::models::site_config::LLMS_TXT_KEY,
+                blog,
+            )
+            .await
+        }
+        None => SiteConfig::get(state.db(), crate::models::site_config::LLMS_TXT_KEY).await,
+    };
+    match read {
+        Ok(Some(value)) => match value.as_str().filter(|text| !text.trim().is_empty()) {
+            Some(text) => (
+                axum::http::StatusCode::OK,
+                [("content-type", "text/plain; charset=utf-8")],
+                text.to_string(),
+            )
+                .into_response(),
+            None => axum::http::StatusCode::NOT_FOUND.into_response(),
+        },
+        Ok(None) => axum::http::StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read llms_txt");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 async fn sitemap_index(State(state): State<AppState>) -> Response {
     index_xml(&state, chunk_size(&state)).await
 }
@@ -258,13 +293,14 @@ async fn sitemap_item_chunk(State(state): State<AppState>, Path(file): Path<Stri
     }
 }
 
-/// Build the sitemap/robots router.
+/// Build the sitemap, robots.txt and llms.txt router.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/sitemap.xml", get(sitemap_index))
         .route("/sitemap-pages.xml", get(sitemap_pages))
         .route("/sitemap-items-{file}", get(sitemap_item_chunk))
         .route("/robots.txt", get(robots_txt))
+        .route("/llms.txt", get(llms_txt))
 }
 
 #[cfg(test)]

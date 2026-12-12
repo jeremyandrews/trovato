@@ -48,6 +48,7 @@ struct SiteValues {
     site_slogan: String,
     site_mail: String,
     front_page: String,
+    llms_txt: String,
     items_per_page: String,
     registration_mode: String,
     audit_handling: Option<String>,
@@ -70,6 +71,12 @@ impl SiteValues {
                 .await
                 .ok()
                 .flatten()
+                .unwrap_or_default(),
+            llms_txt: SiteConfig::get(pool, crate::models::site_config::LLMS_TXT_KEY)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_default(),
             items_per_page: SiteConfig::get(pool, "items_per_page")
                 .await
@@ -108,6 +115,7 @@ impl SiteValues {
             site_slogan: text("site_slogan"),
             site_mail: text("site_mail"),
             front_page: text("front_page"),
+            llms_txt: text("llms_txt"),
             items_per_page: text("items_per_page"),
             registration_mode: text("registration_mode"),
             audit_handling: posted
@@ -350,6 +358,20 @@ fn site_form(
                         .attribute("max", "100")
                         .weight(1),
                 ),
+        )
+        .element(
+            "llms",
+            FormElement::fieldset().title("For language models").weight(1).child(
+                "llms_txt",
+                FormElement::textarea(10)
+                    .title("llms.txt")
+                    .description(
+                        "The text served at /llms.txt, as plain text. Leave empty and /llms.txt answers 404.",
+                    )
+                    .default_value(values.llms_txt.clone())
+                    .attribute("spellcheck", "false")
+                    .weight(0),
+            ),
         )
         .element(
             "registration_mode",
@@ -685,6 +707,25 @@ async fn site_config_submit(
     }
     // This server serves the new front page at once; the others on the bump.
     state.front_page().clear();
+
+    // An empty text is no text: /llms.txt answers 404 again.
+    let llms_txt = values.llms_txt.trim_end();
+    let saved = if llms_txt.trim().is_empty() {
+        SiteConfig::delete(pool, crate::models::site_config::LLMS_TXT_KEY)
+            .await
+            .map(|_| ())
+    } else {
+        SiteConfig::set(
+            pool,
+            crate::models::site_config::LLMS_TXT_KEY,
+            serde_json::json!(format!("{llms_txt}\n")),
+        )
+        .await
+    };
+    if let Err(e) = saved {
+        tracing::error!(error = %e, "failed to save llms_txt");
+        return render_server_error("Failed to save site settings.");
+    }
 
     let ipp = if items_per_page.is_empty() {
         DEFAULT_ITEMS_PER_PAGE

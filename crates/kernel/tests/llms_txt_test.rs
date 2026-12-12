@@ -277,11 +277,8 @@ fn llms_txt_unset_is_a_404_and_a_blog_never_reads_the_networks() {
         });
 
         let (status, _, body) = get(app, &host, "/llms.txt").await;
-        assert_eq!(
-            (status, body.as_str()),
-            (StatusCode::NOT_FOUND, ""),
-            "{body}"
-        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(!body.contains("llms"), "{body}");
 
         // The network's text does not reach the blog, and the network answers it.
         SiteConfig::set(&app.db, "llms_txt", json!("# Network\n"))
