@@ -5,7 +5,9 @@
 //!
 //! Structured calls (`select`/`insert`/`update`/`delete`) are confined to the
 //! plugin's effective table allowlist, under the protected-table floor in
-//! [`crate::plugin::db_policy`]. Raw calls are parsed and judged as a tree by
+//! [`crate::plugin::db_policy`]. On a blog's own host a structured call over a
+//! table that holds blog rows is filtered and stamped by the request's blog
+//! (BG54a, `docs/design/hosted-tenancy.md`, "Plugin storage per blog"). Raw calls are parsed and judged as a tree by
 //! [`super::sql_guard`], and `query-raw` additionally runs inside a read-only
 //! transaction, which is the control that does not depend on the parser being
 //! right.
@@ -14,12 +16,14 @@ use anyhow::Result;
 use regex::Regex;
 use sqlx::postgres::PgArguments;
 use sqlx::{AssertSqlSafe, Column, Executor, PgPool, Row, TypeInfo};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use tracing::warn;
+use uuid::Uuid;
 use trovato_sdk::host_errors;
 use wasmtime::Linker;
 
 use super::sql_guard;
+use super::table_shape::{self, TableShape};
 use super::trace::TracedLinker;
 
 use crate::cache::generation::CacheKind;
@@ -143,6 +147,7 @@ async fn do_query_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_query_raw(sql))?;
+    refuse_raw_per_blog_on_blog_host(sql)?;
     run_query(pool, sql, params).await
 }
 
@@ -168,8 +173,6 @@ async fn run_query(
     sql: &str,
     params: &[serde_json::Value],
 ) -> std::result::Result<String, i32> {
-    refuse_raw_per_blog_on_blog_host(sql)?;
-
     // Read only from the transaction's first statement. The parser above is the
     // first control and this is the second: a write the parser somehow blessed
     // is refused by the server, which does not depend on this kernel being
@@ -304,6 +307,7 @@ async fn do_execute_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_execute_raw(sql))?;
+    refuse_raw_per_blog_on_blog_host(sql)?;
     run_execute(pool, sql, params).await
 }
 
@@ -325,8 +329,6 @@ async fn run_execute(
     sql: &str,
     params: &[serde_json::Value],
 ) -> std::result::Result<u64, i32> {
-    refuse_raw_per_blog_on_blog_host(sql)?;
-
     let mut conn = pool.acquire().await.map_err(|e| {
         warn!(error = %e, "failed to acquire DB connection for plugin execute");
         host_errors::ERR_SQL_FAILED
@@ -390,33 +392,35 @@ async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
 
 /// Reject a structured call whose target table is outside the plugin's effective
 /// allowlist (WASM-2 / D-19). Logs the declarative `table-not-declared` detail
-/// and maps to the numeric ABI code.
+/// and maps to the numeric ABI code. What a call may reach on a blog's host is
+/// decided after this, by [`scoping_for`].
 fn enforce_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32> {
     policy.check_table(table).map_err(|msg| {
         warn!(denied = %msg, "plugin db call rejected: table outside allowlist");
         host_errors::ERR_TABLE_NOT_DECLARED
-    })?;
-    refuse_per_blog_on_blog_host([table])
+    })
 }
 
-/// Refuse a plugin statement naming a per blog table on a blog host in
-/// `host` resolution mode (hosted tenancy part 2).
+/// Refuse a plugin's raw statement naming a table that holds blog rows on a
+/// blog host in `host` resolution mode (hosted tenancy part 2, BG54a).
 ///
-/// Plugin SQL is written without a tenant, so on a blog's host it would read
-/// or change every blog's rows (a series' sibling titles, a book's pages).
-/// Until plugin storage is scoped per blog it fails closed there, with the
-/// code an undeclared table already returns, so the SDK is unchanged. Outside
-/// a `host` mode request, and on the network host, nothing changes.
+/// Raw SQL is written without a tenant and the kernel does not rewrite it, so
+/// on a blog's host it would read or change every blog's rows (a series'
+/// sibling titles, a book's pages). Until raw SQL is scoped (BG54b) it fails
+/// closed there, with the code an undeclared table already returns, so the
+/// SDK is unchanged: over the kernel's per blog and blog tagged tables, and
+/// over every table a plugin declares per blog except the trigger stamped
+/// plugin blog content tables ([`crate::tenant_scope::is_raw_refused_on_blog_host`]).
+/// Outside a `host` mode request, and on the network host, nothing changes.
 fn refuse_per_blog_on_blog_host<'a>(
     tables: impl IntoIterator<Item = &'a str>,
 ) -> std::result::Result<(), i32> {
     if !crate::tenant_scope::on_blog_host() {
         return Ok(());
     }
-    match tables
-        .into_iter()
-        .find(|table| crate::tenant_scope::is_refused_on_blog_host(&table.to_ascii_lowercase()))
-    {
+    match tables.into_iter().find(|table| {
+        crate::tenant_scope::is_raw_refused_on_blog_host(&table.to_ascii_lowercase())
+    }) {
         Some(table) => {
             warn!(
                 table,
@@ -446,13 +450,27 @@ async fn do_select(
 ) -> std::result::Result<String, i32> {
     let query: SelectQuery =
         serde_json::from_str(query_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
-
-    if !VALID_IDENTIFIER.is_match(&query.table) {
-        return Err(host_errors::ERR_INVALID_IDENTIFIER);
-    }
-
     // WASM-2 allowlist gate (before any pool work).
-    enforce_table(policy, &query.table)?;
+    checked_table(policy, &query.table)?;
+    let texts = query
+        .where_clause
+        .as_ref()
+        .is_some_and(|w| w.values().any(binds_as_text));
+    let ctx = context(policy, pool, &query.table, texts, false).await?;
+    let stmt = select_stmt(policy, query_json, &ctx)?;
+    do_query_structured(pool, &stmt.sql, &stmt.params).await
+}
+
+/// A structured SELECT: the columns, `where` as equality on each key, the
+/// order and the limit, and on a blog host the blog's rows only.
+fn select_stmt(
+    policy: &DbPolicy,
+    query_json: &str,
+    ctx: &Ctx,
+) -> std::result::Result<Stmt, i32> {
+    let query: SelectQuery =
+        serde_json::from_str(query_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
+    checked_table(policy, &query.table)?;
 
     // Build column list
     let columns = if query.columns.is_empty() || query.columns.iter().any(|c| c == "*") {
@@ -468,23 +486,25 @@ async fn do_select(
 
     let mut sql = format!("SELECT {columns} FROM {}", query.table);
     let mut params: Vec<serde_json::Value> = Vec::new();
-    let mut param_idx = 1;
 
     // WHERE clause
-    if let Some(ref where_map) = query.where_clause {
-        let mut conditions = Vec::new();
+    let mut conditions = Vec::new();
+    if let Some(where_map) = query.where_clause {
         for (col, val) in where_map {
-            if !VALID_IDENTIFIER.is_match(col) {
+            if !VALID_IDENTIFIER.is_match(&col) {
                 return Err(host_errors::ERR_INVALID_IDENTIFIER);
             }
-            conditions.push(format!("{col} = ${param_idx}"));
-            params.push(val.clone());
-            param_idx += 1;
+            let hole = ctx.hole(&col, params.len() + 1, &val);
+            conditions.push(format!("{col} = {hole}"));
+            params.push(val);
         }
-        if !conditions.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&conditions.join(" AND "));
-        }
+    }
+    if let Some(blog) = ctx.read_filter() {
+        conditions.push(blog);
+    }
+    if !conditions.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&conditions.join(" AND "));
     }
 
     // ORDER BY
@@ -509,11 +529,15 @@ async fn do_select(
 
     // LIMIT
     if let Some(limit) = query.limit {
-        sql.push_str(&format!(" LIMIT ${param_idx}"));
+        sql.push_str(&format!(" LIMIT ${}", params.len() + 1));
         params.push(serde_json::json!(limit));
     }
 
-    do_query_structured(pool, &sql, &params).await
+    Ok(Stmt {
+        sql,
+        params,
+        table: query.table,
+    })
 }
 
 /// The most results one similarity search may return. Each row is about 54
@@ -553,7 +577,7 @@ struct SimilarityRequest {
 /// request supplies is a bound parameter. The blog scope is applied here, not
 /// by the plugin: a request on a blog's host ranks that blog's items only, and
 /// only a network wide search on the network host spans every blog. The blog
-/// host refusal of [`enforce_table`] is not asked of the semantic provider (it
+/// scoping of [`scoping_for`] is not asked of the semantic provider (it
 /// exists because plugin SQL names no blog, and this statement always does).
 /// The call answers that one plugin only; any other is refused whatever tables
 /// it declares.
@@ -630,6 +654,170 @@ struct Stmt {
     table: String,
 }
 
+/// How a structured statement is confined to a blog (BG54a).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Scoping {
+    /// Not confined: off a blog's host, or a table that holds no blog's rows.
+    #[default]
+    Open,
+    /// The blog's rows only, and every write stores the blog. `shared` when
+    /// the table's `NULL` rows are the network's: read by every blog, written
+    /// by none.
+    Blog { blog: Uuid, shared: bool },
+}
+
+/// What a statement builder knows besides the plugin's input: how the
+/// statement is confined, and the table's shape when it was read.
+#[derive(Debug, Clone, Default)]
+struct Ctx {
+    scoping: Scoping,
+    shape: Option<Arc<TableShape>>,
+}
+
+impl Ctx {
+    /// The placeholder `$n` for `value` bound to `column`: cast to the
+    /// column's type when the value binds as text and the column is not text,
+    /// which is the comparison or assignment PostgreSQL refuses uncast
+    /// (`uuid = text`).
+    fn hole(&self, column: &str, n: usize, value: &serde_json::Value) -> String {
+        match self.shape.as_ref().and_then(|shape| shape.cast_for(column)) {
+            Some(sql_type) if binds_as_text(value) => format!("${n}::{sql_type}"),
+            _ => format!("${n}"),
+        }
+    }
+
+    /// The blog, when the statement is confined to one.
+    fn blog(&self) -> Option<Uuid> {
+        match self.scoping {
+            Scoping::Open => None,
+            Scoping::Blog { blog, .. } => Some(blog),
+        }
+    }
+
+    /// The condition a read adds: the blog's rows, and the network's where
+    /// `NULL` is the network's. The blog is a printed [`Uuid`], inlined as
+    /// [`crate::tenant_scope::sql_filter`] inlines it.
+    fn read_filter(&self) -> Option<String> {
+        match self.scoping {
+            Scoping::Open => None,
+            Scoping::Blog {
+                blog,
+                shared: false,
+            } => Some(format!("tenant_id = '{blog}'::uuid")),
+            Scoping::Blog { blog, shared: true } => Some(format!(
+                "(tenant_id = '{blog}'::uuid OR tenant_id IS NULL)"
+            )),
+        }
+    }
+
+    /// The condition a write adds: the blog's own rows, never the network's.
+    fn write_filter(&self) -> Option<String> {
+        self.blog()
+            .map(|blog| format!("tenant_id = '{blog}'::uuid"))
+    }
+
+    /// Take `tenant_id` out of a row a plugin writes on a blog host: the
+    /// blog is stored instead, whatever the plugin sent (logged when it sent
+    /// another).
+    fn unstamp(&self, table: &str, row: &mut serde_json::Map<String, serde_json::Value>) {
+        let Some(blog) = self.blog() else {
+            return;
+        };
+        if let Some(sent) = row.remove("tenant_id")
+            && sent.as_str() != Some(blog.to_string().as_str())
+        {
+            warn!(
+                table,
+                sent = %sent,
+                blog = %blog,
+                "plugin write named another tenant_id on a blog host; storing the blog's"
+            );
+        }
+    }
+}
+
+/// Whether `value` binds as text (see [`bind_json_params`]): a string, a
+/// null, an array or an object.
+fn binds_as_text(value: &serde_json::Value) -> bool {
+    !matches!(
+        value,
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_)
+    )
+}
+
+/// How a structured call over `table` is confined, given the table's shape.
+///
+/// Off a blog's own host nothing is. On one, a table that holds blog rows
+/// ([`crate::tenant_scope::is_scoped_on_blog_host`], or declared per blog by
+/// this plugin) is confined to the request's blog, the network's `NULL` rows
+/// readable where its `tenant_id` may be `NULL`. A table the kernel alone
+/// writes ([`crate::tenant_scope::KERNEL_WRITTEN_TABLES`]), and one that
+/// should be scoped but has no `tenant_id`, are refused there: fail closed.
+fn scoping_for(
+    policy: &DbPolicy,
+    table: &str,
+    shape: Option<&Arc<TableShape>>,
+) -> std::result::Result<Scoping, i32> {
+    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        return Ok(Scoping::Open);
+    };
+    // PostgreSQL folds an unquoted name: `Item` is `item`.
+    let table = table.to_ascii_lowercase();
+    let table = table.as_str();
+    let refused = |why: &str| {
+        warn!(table, why, "plugin db call refused on a blog host");
+        host_errors::ERR_TABLE_NOT_DECLARED
+    };
+    if crate::tenant_scope::KERNEL_WRITTEN_TABLES.contains(&table) {
+        return Err(refused("the kernel alone writes it"));
+    }
+    if !(crate::tenant_scope::is_scoped_on_blog_host(table) || policy.declares_blog_table(table)) {
+        return Ok(Scoping::Open);
+    }
+    match shape.and_then(|shape| shape.tenant()) {
+        Some(tenant) => Ok(Scoping::Blog {
+            blog,
+            shared: tenant.nullable,
+        }),
+        None => Err(refused("it holds blog rows but has no tenant_id")),
+    }
+}
+
+/// The [`Ctx`] of a structured call over `table`, reading the table's shape
+/// when the statement needs it: on a blog host for a table that holds blog
+/// rows, when a value binds as text (`texts`, for its cast), and for an
+/// upsert (`upsert`, for its conflict key). Off a blog host a call that
+/// needs none of these reads nothing.
+async fn context(
+    policy: &DbPolicy,
+    pool: &PgPool,
+    table: &str,
+    texts: bool,
+    upsert: bool,
+) -> std::result::Result<Ctx, i32> {
+    let folded = table.to_ascii_lowercase();
+    let scoped_here = crate::tenant_scope::on_blog_host()
+        && (crate::tenant_scope::is_scoped_on_blog_host(&folded)
+            || crate::tenant_scope::KERNEL_WRITTEN_TABLES.contains(&folded.as_str())
+            || policy.declares_blog_table(&folded));
+    let shape = if scoped_here || texts || upsert {
+        let failed = |e: sqlx::Error| {
+            warn!(error = %e, table, "plugin db call could not read the table's shape");
+            host_errors::ERR_SQL_FAILED
+        };
+        let mut shape = table_shape::of(pool, table).await.map_err(failed)?;
+        // A shape kept from before another server made the table per blog.
+        if scoped_here && shape.as_ref().is_some_and(|shape| shape.tenant().is_none()) {
+            shape = table_shape::refresh(pool, table).await.map_err(failed)?;
+        }
+        shape
+    } else {
+        None
+    };
+    let scoping = scoping_for(policy, table, shape.as_ref())?;
+    Ok(Ctx { scoping, shape })
+}
+
 /// Check `table` as every structured call does, before any pool work.
 fn checked_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32> {
     if !VALID_IDENTIFIER.is_match(table) {
@@ -648,22 +836,70 @@ fn column_map(json: &str) -> std::result::Result<serde_json::Map<String, serde_j
     Ok(map)
 }
 
+/// Whether any value of a JSON object binds as text.
+fn any_text(json: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Object(map)) => map.values().any(binds_as_text),
+        Ok(serde_json::Value::Array(items)) => items.iter().any(|item| match item {
+            serde_json::Value::Object(map) => map.values().any(binds_as_text),
+            // An array `where` condition: its value, or each of its `in` list.
+            other => other.get("value").is_some_and(|value| match value {
+                serde_json::Value::Array(values) => values.iter().any(binds_as_text),
+                value => binds_as_text(value),
+            }),
+        }),
+        _ => false,
+    }
+}
+
+/// The columns and placeholders of one row an insert writes, `params`
+/// extended with its values; on a blog host the blog takes `tenant_id`'s
+/// place, inlined.
+fn row_values(
+    ctx: &Ctx,
+    table: &str,
+    mut row: serde_json::Map<String, serde_json::Value>,
+    params: &mut Vec<serde_json::Value>,
+) -> (Vec<String>, Vec<String>) {
+    ctx.unstamp(table, &mut row);
+    let mut columns = Vec::with_capacity(row.len() + 1);
+    let mut holes = Vec::with_capacity(row.len() + 1);
+    for (col, val) in row {
+        holes.push(ctx.hole(&col, params.len() + 1, &val));
+        columns.push(col);
+        params.push(val);
+    }
+    if let Some(blog) = ctx.blog() {
+        columns.push("tenant_id".to_string());
+        holes.push(format!("'{blog}'::uuid"));
+    }
+    (columns, holes)
+}
+
 /// A structured INSERT returning the row.
-fn insert_stmt(policy: &DbPolicy, table: &str, data_json: &str) -> std::result::Result<Stmt, i32> {
+fn insert_stmt(
+    policy: &DbPolicy,
+    table: &str,
+    data_json: &str,
+    ctx: &Ctx,
+) -> std::result::Result<Stmt, i32> {
     checked_table(policy, table)?;
     let data = column_map(data_json)?;
     if data.is_empty() {
         return Err(host_errors::ERR_PARAM_DESERIALIZE);
     }
-    let columns: Vec<&str> = data.keys().map(String::as_str).collect();
-    let holes: Vec<String> = (1..=data.len()).map(|i| format!("${i}")).collect();
+    let mut params = Vec::with_capacity(data.len());
+    let (columns, holes) = row_values(ctx, table, data, &mut params);
+    if columns.is_empty() {
+        return Err(host_errors::ERR_PARAM_DESERIALIZE);
+    }
     Ok(Stmt {
         sql: format!(
             "INSERT INTO {table} ({}) VALUES ({}) RETURNING *",
             columns.join(", "),
             holes.join(", ")
         ),
-        params: data.into_iter().map(|(_, v)| v).collect(),
+        params,
         table: table.to_string(),
     })
 }
@@ -675,7 +911,9 @@ async fn do_insert(
     table: &str,
     data_json: &str,
 ) -> std::result::Result<String, i32> {
-    let stmt = insert_stmt(policy, table, data_json)?;
+    checked_table(policy, table)?;
+    let ctx = context(policy, pool, table, any_text(data_json), false).await?;
+    let stmt = insert_stmt(policy, table, data_json, &ctx)?;
     // Bypass read-only guard since INSERT RETURNING needs row results.
     let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
     clear_and_bump_tables([table]).await;
@@ -683,13 +921,15 @@ async fn do_insert(
 }
 
 /// A structured UPDATE: `set` columns to values, `add` columns to themselves
-/// plus an integer (`col = col + $n`), rows chosen by `where_json`.
+/// plus an integer (`col = col + $n`), rows chosen by `where_json`. On a blog
+/// host only the blog's rows, and never `tenant_id` itself.
 fn update_stmt(
     policy: &DbPolicy,
     table: &str,
     set_json: &str,
     add_json: &str,
     where_json: &str,
+    ctx: &Ctx,
 ) -> std::result::Result<Stmt, i32> {
     let bad = host_errors::ERR_PARAM_DESERIALIZE;
     checked_table(policy, table)?;
@@ -701,18 +941,23 @@ fn update_stmt(
     {
         return Err(bad);
     }
+    if ctx.blog().is_some() && (set.contains_key("tenant_id") || add.contains_key("tenant_id")) {
+        warn!(table, "plugin update refused on a blog host: it sets tenant_id");
+        return Err(bad);
+    }
 
     let mut params = Vec::new();
     let mut parts = Vec::new();
     for (col, val) in set {
+        let hole = ctx.hole(&col, params.len() + 1, &val);
+        parts.push(format!("{col} = {hole}"));
         params.push(val);
-        parts.push(format!("{col} = ${}", params.len()));
     }
     for (col, delta) in add {
         params.push(delta);
         parts.push(format!("{col} = {col} + ${}", params.len()));
     }
-    let where_sql = where_sql(where_json, &mut params)?;
+    let where_sql = where_sql(where_json, &mut params, ctx)?;
     Ok(Stmt {
         sql: format!("UPDATE {table} SET {} WHERE {where_sql}", parts.join(", ")),
         params,
@@ -728,7 +973,10 @@ async fn do_update(
     data_json: &str,
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
-    let stmt = update_stmt(policy, table, data_json, "{}", where_json)?;
+    checked_table(policy, table)?;
+    let texts = any_text(data_json) || any_text(where_json);
+    let ctx = context(policy, pool, table, texts, false).await?;
+    let stmt = update_stmt(policy, table, data_json, "{}", where_json, &ctx)?;
     do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
 
@@ -742,7 +990,8 @@ struct Condition {
     value: serde_json::Value,
 }
 
-/// A `where` as SQL, its values appended to `params` as placeholders.
+/// A `where` as SQL, its values appended to `params` as placeholders, and on
+/// a blog host the blog's rows only ([`Ctx::write_filter`]).
 ///
 /// A map means equality on each key, as it always has. An array is
 /// `{"field", "op", "value"}` conditions, ANDed, with `op` one of `=`, `!=`,
@@ -752,7 +1001,21 @@ struct Condition {
 fn where_sql(
     where_json: &str,
     params: &mut Vec<serde_json::Value>,
+    ctx: &Ctx,
 ) -> std::result::Result<String, i32> {
+    let mut parts = where_parts(where_json, params, ctx)?;
+    if let Some(blog) = ctx.write_filter() {
+        parts.push(blog);
+    }
+    Ok(parts.join(" AND "))
+}
+
+/// The plugin's own conditions of [`where_sql`].
+fn where_parts(
+    where_json: &str,
+    params: &mut Vec<serde_json::Value>,
+    ctx: &Ctx,
+) -> std::result::Result<Vec<String>, i32> {
     let bad = host_errors::ERR_PARAM_DESERIALIZE;
     let parsed: serde_json::Value = serde_json::from_str(where_json).map_err(|_| bad)?;
     let conditions: Vec<Condition> = match parsed {
@@ -766,10 +1029,11 @@ fn where_sql(
                 if !VALID_IDENTIFIER.is_match(&col) {
                     return Err(host_errors::ERR_INVALID_IDENTIFIER);
                 }
+                let hole = ctx.hole(&col, params.len() + 1, &val);
+                parts.push(format!("{col} = {hole}"));
                 params.push(val);
-                parts.push(format!("{col} = ${}", params.len()));
             }
-            return Ok(parts.join(" AND "));
+            return Ok(parts);
         }
         array @ serde_json::Value::Array(_) => serde_json::from_value(array).map_err(|_| bad)?,
         _ => return Err(bad),
@@ -788,9 +1052,10 @@ fn where_sql(
                 if !is_scalar(&value) {
                     return Err(bad);
                 }
+                let hole = ctx.hole(&field, params.len() + 1, &value);
                 params.push(value);
                 let op = if op == "!=" { "<>" } else { op.as_str() };
-                format!("{field} {op} ${}", params.len())
+                format!("{field} {op} {hole}")
             }
             "in" | "not_in" => {
                 let serde_json::Value::Array(values) = value else {
@@ -801,8 +1066,8 @@ fn where_sql(
                 }
                 let mut holes = Vec::with_capacity(values.len());
                 for v in values {
+                    holes.push(ctx.hole(&field, params.len() + 1, &v));
                     params.push(v);
-                    holes.push(format!("${}", params.len()));
                 }
                 let not = if op == "in" { "" } else { "NOT " };
                 format!("{field} {not}IN ({})", holes.join(", "))
@@ -813,7 +1078,7 @@ fn where_sql(
         };
         parts.push(part);
     }
-    Ok(parts.join(" AND "))
+    Ok(parts)
 }
 
 /// A value a comparison can bind: not null, not an array, not an object.
@@ -824,11 +1089,16 @@ fn is_scalar(value: &serde_json::Value) -> bool {
     )
 }
 
-/// A structured DELETE.
-fn delete_stmt(policy: &DbPolicy, table: &str, where_json: &str) -> std::result::Result<Stmt, i32> {
+/// A structured DELETE; on a blog host of the blog's rows only.
+fn delete_stmt(
+    policy: &DbPolicy,
+    table: &str,
+    where_json: &str,
+    ctx: &Ctx,
+) -> std::result::Result<Stmt, i32> {
     checked_table(policy, table)?;
     let mut params = Vec::new();
-    let where_sql = where_sql(where_json, &mut params)?;
+    let where_sql = where_sql(where_json, &mut params, ctx)?;
     Ok(Stmt {
         sql: format!("DELETE FROM {table} WHERE {where_sql}"),
         params,
@@ -843,7 +1113,9 @@ async fn do_delete(
     table: &str,
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
-    let stmt = delete_stmt(policy, table, where_json)?;
+    checked_table(policy, table)?;
+    let ctx = context(policy, pool, table, any_text(where_json), false).await?;
+    let stmt = delete_stmt(policy, table, where_json, &ctx)?;
     do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
 
@@ -861,11 +1133,18 @@ struct Conflict {
 /// The row comes back either way. When the update set is empty (every column
 /// is in the target) the first target column is set to itself, which changes
 /// nothing and still returns the row, where `DO NOTHING` would return none.
+///
+/// A target that is a unique key only with `tenant_id` added (a key the
+/// kernel widened on a table declared per blog) gains `tenant_id`, on any
+/// host. On a blog host the row stores the blog as an insert does, the
+/// update may not name `tenant_id`, and the update reaches the blog's row
+/// only: a conflict with another blog's or the network's row changes nothing.
 fn upsert_stmt(
     policy: &DbPolicy,
     table: &str,
     data_json: &str,
     conflict_json: &str,
+    ctx: &Ctx,
 ) -> std::result::Result<Stmt, i32> {
     let bad = host_errors::ERR_PARAM_DESERIALIZE;
     checked_table(policy, table)?;
@@ -883,7 +1162,7 @@ fn upsert_stmt(
     }
     let update = conflict.update.unwrap_or_else(|| {
         data.keys()
-            .filter(|c| !conflict.target.contains(c))
+            .filter(|c| !conflict.target.contains(c) && !(ctx.blog().is_some() && *c == "tenant_id"))
             .cloned()
             .collect()
     });
@@ -897,27 +1176,51 @@ fn upsert_stmt(
     {
         return Err(bad);
     }
+    if ctx.blog().is_some() && update.iter().any(|c| c == "tenant_id") {
+        warn!(table, "plugin upsert refused on a blog host: it updates tenant_id");
+        return Err(bad);
+    }
 
-    let columns: Vec<&str> = data.keys().map(String::as_str).collect();
-    let holes: Vec<String> = (1..=data.len()).map(|i| format!("${i}")).collect();
+    let first = conflict.target[0].clone();
+    let mut target = conflict.target;
+    if let Some(shape) = &ctx.shape
+        && !target.iter().any(|c| c == "tenant_id")
+        && shape.tenant().is_some()
+        && !shape.has_unique_key(target.iter().map(String::as_str))
+        && shape.has_unique_key(
+            target
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once("tenant_id")),
+        )
+    {
+        target.insert(0, "tenant_id".to_string());
+    }
+
+    let mut params = Vec::with_capacity(data.len());
+    let (columns, holes) = row_values(ctx, table, data, &mut params);
     let set: Vec<String> = if update.is_empty() {
-        vec![format!("{0} = EXCLUDED.{0}", conflict.target[0])]
+        vec![format!("{first} = EXCLUDED.{first}")]
     } else {
         update
             .iter()
             .map(|c| format!("{c} = EXCLUDED.{c}"))
             .collect()
     };
+    let guard = ctx
+        .write_filter()
+        .map(|blog| format!(" WHERE {table}.{blog}"))
+        .unwrap_or_default();
     let sql = format!(
-        "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {} RETURNING *",
+        "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {}{guard} RETURNING *",
         columns.join(", "),
         holes.join(", "),
-        conflict.target.join(", "),
+        target.join(", "),
         set.join(", ")
     );
     Ok(Stmt {
         sql,
-        params: data.into_iter().map(|(_, v)| v).collect(),
+        params,
         table: table.to_string(),
     })
 }
@@ -930,7 +1233,9 @@ async fn do_upsert(
     data_json: &str,
     conflict_json: &str,
 ) -> std::result::Result<String, i32> {
-    let stmt = upsert_stmt(policy, table, data_json, conflict_json)?;
+    checked_table(policy, table)?;
+    let ctx = context(policy, pool, table, any_text(data_json), true).await?;
+    let stmt = upsert_stmt(policy, table, data_json, conflict_json, &ctx)?;
     let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
     clear_and_bump_tables([table]).await;
     Ok(rows)
@@ -983,48 +1288,68 @@ struct Planned {
     answer: Answer,
 }
 
-/// Run an op through the same builder as its single call.
-fn plan_op(policy: &DbPolicy, op: serde_json::Value) -> std::result::Result<Planned, i32> {
+/// Run an op through the same builder as its single call, under the same
+/// scoping.
+async fn plan_op(
+    policy: &DbPolicy,
+    pool: &PgPool,
+    op: serde_json::Value,
+) -> std::result::Result<Planned, i32> {
     let op: BatchOp = serde_json::from_value(op).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
     let json_or =
         |v: Option<serde_json::Value>| v.map_or_else(|| "{}".to_string(), |v| v.to_string());
     Ok(match op {
-        BatchOp::Insert { table, data } => Planned {
-            stmt: insert_stmt(policy, &table, &data.to_string())?,
-            answer: Answer::Row,
-        },
+        BatchOp::Insert { table, data } => {
+            let data = data.to_string();
+            checked_table(policy, &table)?;
+            let ctx = context(policy, pool, &table, any_text(&data), false).await?;
+            Planned {
+                stmt: insert_stmt(policy, &table, &data, &ctx)?,
+                answer: Answer::Row,
+            }
+        }
         BatchOp::Update {
             table,
             set,
             add,
             where_,
             guard,
-        } => Planned {
-            stmt: update_stmt(
-                policy,
-                &table,
-                &json_or(set),
-                &json_or(add),
-                &where_.to_string(),
-            )?,
-            answer: Answer::Rows { guard },
-        },
+        } => {
+            let (set, add, where_) = (json_or(set), json_or(add), where_.to_string());
+            checked_table(policy, &table)?;
+            let texts = any_text(&set) || any_text(&where_);
+            let ctx = context(policy, pool, &table, texts, false).await?;
+            Planned {
+                stmt: update_stmt(policy, &table, &set, &add, &where_, &ctx)?,
+                answer: Answer::Rows { guard },
+            }
+        }
         BatchOp::Delete {
             table,
             where_,
             guard,
-        } => Planned {
-            stmt: delete_stmt(policy, &table, &where_.to_string())?,
-            answer: Answer::Rows { guard },
-        },
+        } => {
+            let where_ = where_.to_string();
+            checked_table(policy, &table)?;
+            let ctx = context(policy, pool, &table, any_text(&where_), false).await?;
+            Planned {
+                stmt: delete_stmt(policy, &table, &where_, &ctx)?,
+                answer: Answer::Rows { guard },
+            }
+        }
         BatchOp::Upsert {
             table,
             data,
             conflict,
-        } => Planned {
-            stmt: upsert_stmt(policy, &table, &data.to_string(), &conflict.to_string())?,
-            answer: Answer::Row,
-        },
+        } => {
+            let (data, conflict) = (data.to_string(), conflict.to_string());
+            checked_table(policy, &table)?;
+            let ctx = context(policy, pool, &table, any_text(&data), true).await?;
+            Planned {
+                stmt: upsert_stmt(policy, &table, &data, &conflict, &ctx)?,
+                answer: Answer::Row,
+            }
+        }
     })
 }
 
@@ -1094,13 +1419,14 @@ async fn do_batch(
     if ops.len() > MAX_BATCH_OPS {
         return Err(host_errors::ERR_DB_BATCH_TOO_LARGE);
     }
-    let plan = ops
-        .into_iter()
-        .enumerate()
-        .map(|(i, op)| {
-            plan_op(policy, op).inspect_err(|code| warn!(op = i, code, "plugin batch refused"))
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut plan = Vec::with_capacity(ops.len());
+    for (i, op) in ops.into_iter().enumerate() {
+        plan.push(
+            plan_op(policy, pool, op)
+                .await
+                .inspect_err(|code| warn!(op = i, code, "plugin batch refused"))?,
+        );
+    }
 
     let failed = |e: sqlx::Error| {
         warn!(error = %e, "plugin batch could not start");
@@ -1159,11 +1485,22 @@ async fn do_insert_many(
     table: &str,
     rows_json: &str,
 ) -> std::result::Result<u64, i32> {
+    checked_table(policy, table)?;
+    let ctx = context(policy, pool, table, any_text(rows_json), false).await?;
+    let stmt = insert_many_stmt(policy, table, rows_json, &ctx)?;
+    do_execute_structured(pool, &stmt.sql, &stmt.params).await
+}
+
+/// The multi-row INSERT of [`do_insert_many`]; on a blog host every row
+/// stores the blog.
+fn insert_many_stmt(
+    policy: &DbPolicy,
+    table: &str,
+    rows_json: &str,
+    ctx: &Ctx,
+) -> std::result::Result<Stmt, i32> {
     let bad = host_errors::ERR_PARAM_DESERIALIZE;
-    if !VALID_IDENTIFIER.is_match(table) {
-        return Err(host_errors::ERR_INVALID_IDENTIFIER);
-    }
-    enforce_table(policy, table)?;
+    checked_table(policy, table)?;
 
     let rows: Vec<serde_json::Map<String, serde_json::Value>> =
         serde_json::from_str(rows_json).map_err(|_| bad)?;
@@ -1185,26 +1522,35 @@ async fn do_insert_many(
 
     let mut params = Vec::with_capacity(rows.len() * columns.len());
     let mut tuples = Vec::with_capacity(rows.len());
-    for mut row in rows {
-        if row.len() != columns.len() {
+    let mut names = Vec::new();
+    for row in rows {
+        if row.len() != columns.len() || columns.iter().any(|col| !row.contains_key(col)) {
             return Err(bad);
         }
-        let mut holes = Vec::with_capacity(columns.len());
+        // Each row in the first row's column order.
+        let mut ordered = serde_json::Map::with_capacity(row.len());
+        let mut row = row;
         for col in &columns {
-            let Some(value) = row.remove(col) else {
-                return Err(bad);
-            };
-            params.push(value);
-            holes.push(format!("${}", params.len()));
+            if let Some(value) = row.remove(col) {
+                ordered.insert(col.clone(), value);
+            }
         }
+        let (row_columns, holes) = row_values(ctx, table, ordered, &mut params);
+        if row_columns.is_empty() {
+            return Err(bad);
+        }
+        names = row_columns;
         tuples.push(format!("({})", holes.join(", ")));
     }
-    let sql = format!(
-        "INSERT INTO {table} ({}) VALUES {}",
-        columns.join(", "),
-        tuples.join(", ")
-    );
-    do_execute_structured(pool, &sql, &params).await
+    Ok(Stmt {
+        sql: format!(
+            "INSERT INTO {table} ({}) VALUES {}",
+            names.join(", "),
+            tuples.join(", ")
+        ),
+        params,
+        table: table.to_string(),
+    })
 }
 
 /// Structured SELECT query format.
@@ -2123,28 +2469,52 @@ mod tests {
         );
     }
 
+    /// A batch op naming a per blog table in any case is scoped to the blog
+    /// on a blog host (BG54a; refused before): PostgreSQL folds `Item` to
+    /// `item`, and so does the scoping.
     #[tokio::test]
     async fn a_batch_op_names_a_per_blog_table_in_any_case_on_a_blog_host() {
         let policy = DbPolicy::from_parts("probe", ["Item".to_string()], false);
+        let shape = Arc::new(TableShape::new(
+            [("title", "text", true, false), ("tenant_id", "uuid", false, false)],
+            [],
+        ));
+        let blog = on_blog();
+        let scoping = crate::tenant_scope::scope(blog, async {
+            scoping_for(&policy, "Item", Some(&shape))
+        })
+        .await;
+        assert_eq!(
+            scoping,
+            Ok(Scoping::Blog {
+                blog: blog.tenant,
+                shared: false
+            })
+        );
+        // Scoping it needs the table's shape: with no database the batch
+        // gets that far, and no further.
         let ops = r#"[{"op":"insert","table":"Item","data":{"title":"x"}}]"#;
-        let refused = crate::tenant_scope::scope(on_blog(), async {
+        let failed = crate::tenant_scope::scope(blog, async {
             do_batch(&policy, &lazy_pool(), ops, 1024)
                 .await
                 .unwrap_err()
         })
         .await;
-        assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
+        assert_eq!(failed, host_errors::ERR_SQL_FAILED);
     }
 
+    /// A structured call on a per blog table is no longer refused on a blog
+    /// host (BG54a): it is scoped, which needs the table's shape, so with no
+    /// database it gets as far as the database.
     #[tokio::test]
-    async fn a_structured_call_on_a_per_blog_table_is_refused_on_a_blog_host() {
+    async fn a_structured_call_on_a_per_blog_table_is_scoped_on_a_blog_host() {
         let policy = DbPolicy::from_parts("probe", ["item".to_string()], false);
         let q = r#"{"table":"item","columns":["id"]}"#;
-        let refused = crate::tenant_scope::scope(on_blog(), async {
+        let failed = crate::tenant_scope::scope(on_blog(), async {
             do_select(&policy, &lazy_pool(), q).await.unwrap_err()
         })
         .await;
-        assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
+        assert_eq!(failed, host_errors::ERR_SQL_FAILED);
     }
 
     /// A plugin that merely declares `item_embeddings` gets no similarity search
@@ -2180,8 +2550,12 @@ mod tests {
         assert_eq!(reached_the_database, host_errors::ERR_SQL_FAILED);
     }
 
+    /// A plugin's raw SQL over a blog tagged kernel table is refused on a
+    /// blog host; its structured select is no longer refused (BG54a) but
+    /// scoped, which needs the table's shape, so with no database it gets as
+    /// far as the database.
     #[tokio::test]
-    async fn a_plugin_reads_no_blog_tagged_kernel_table_on_a_blog_host() {
+    async fn a_plugins_raw_sql_reads_no_blog_tagged_kernel_table_on_a_blog_host() {
         for table in ["plugin_queue", "config_revision"] {
             let policy = DbPolicy::from_parts("probe", [table.to_string()], false);
             let q = format!(r#"{{"table":"{table}","columns":["id"]}}"#);
@@ -2192,7 +2566,7 @@ mod tests {
                 )
             })
             .await;
-            assert_eq!(structured, host_errors::ERR_TABLE_NOT_DECLARED, "{table}");
+            assert_eq!(structured, host_errors::ERR_SQL_FAILED, "{table}");
             assert_eq!(raw, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
             // Off a blog host, as before.
             assert_eq!(
