@@ -604,25 +604,8 @@ async fn render(
             Err(response) => return response,
         };
 
-    let embed_types: Vec<super::admin_embed::EmbedTypeRow> = cx
-        .types
-        .iter()
-        .map(|t| super::admin_embed::EmbedTypeRow {
-            machine_name: t.machine_name.clone(),
-            label: t.label.clone(),
-        })
-        .collect();
-    let policy = crate::services::embed_index::EmbedPolicy::load(state.db()).await;
-    let embedding_form =
-        super::admin_embed::embedding_form(&embed_types, &policy, |s, a| cx.words(s, a));
-    let embedding_html = match admin_form::render(state, session, user, embedding_form, &[]).await {
-        Ok(html) => html,
-        Err(response) => return response,
-    };
-
     let mut context = tera::Context::new();
     context.insert("form", &form_html);
-    context.insert("embedding_form", &embedding_html);
     context.insert("path", PATH);
 
     render_admin_template(

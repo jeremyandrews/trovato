@@ -345,8 +345,6 @@ pub fn gather_service(pool: PgPool) -> Arc<GatherService> {
         dispatcher,
         services,
         Duration::from_secs(60),
-        None,
-        None,
         Default::default(),
     ));
     let categories =
@@ -360,7 +358,6 @@ pub fn gather_service(pool: PgPool) -> Arc<GatherService> {
             max_page_size: 100,
             access: trovato_kernel::gather::GatherAccessConfig::default(),
         },
-        None,
         None,
         Default::default(),
     );

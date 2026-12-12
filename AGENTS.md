@@ -135,7 +135,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `ai-api`: `ai-request`
   - `cache-api`: `get`, `invalidate-tag`, `set`
   - `crypto-api`: `constant-time-eq`, `hmac-sha256`, `random-bytes`, `sha256`, `sign-jwt-es256`
-  - `db`: `batch`, `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `similarity-search`, `update`, `upsert`
+  - `db`: `batch`, `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `similarity-search`, `store-embedding`, `update`, `upsert`
   - `doc-convert`: `convert-file`
   - `geo`: `geocode`
   - `group-api`: `add-relationship`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`

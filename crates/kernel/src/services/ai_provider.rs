@@ -230,7 +230,6 @@ pub(crate) enum KernelAiSource {
     WritingAssist,
     Search,
     Sentiment,
-    ItemEmbedding,
     SemanticFilter,
     Translate,
 }
@@ -245,19 +244,17 @@ impl KernelAiSource {
             Self::WritingAssist => ("trovato_ai", AiFeature::Generation),
             Self::Search => ("kernel_search", AiFeature::Search),
             Self::Sentiment => ("kernel_search_sentiment", AiFeature::Search),
-            Self::ItemEmbedding => ("__kernel_embed", AiFeature::Search),
             Self::SemanticFilter => ("kernel_semantic_search", AiFeature::Search),
             Self::Translate => ("translate", AiFeature::Generation),
         }
     }
 
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::VisitorChat,
         Self::Assistant,
         Self::WritingAssist,
         Self::Search,
         Self::Sentiment,
-        Self::ItemEmbedding,
         Self::SemanticFilter,
         Self::Translate,
     ];
@@ -273,7 +270,7 @@ pub enum AiPrincipal {
     /// A plugin's background call (cron, queue worker): held to the plugin's
     /// background token and currency budgets.
     Plugin,
-    /// The kernel's own housekeeping, such as indexing an item's embedding.
+    /// The kernel's own housekeeping, such as its search features.
     Kernel,
 }
 
@@ -1304,18 +1301,6 @@ impl AiProviderService {
         }))
     }
 
-    /// The model string the active embedding provider resolves to, without
-    /// making a provider call (P11f backfill). `None` when no embedding provider
-    /// is configured. Used to key the backfill gap query so a model change
-    /// re-enqueues items embedded under the previous model.
-    pub async fn embedding_model(&self) -> Option<String> {
-        self.resolve_provider(AiOperationType::Embedding, None)
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.model)
-    }
-
     /// Resolve the API key from the environment variable referenced by the config.
     pub fn resolve_api_key(config: &AiProviderConfig) -> Option<String> {
         if config.api_key_env.is_empty() {
@@ -2275,7 +2260,6 @@ mod tests {
                             AiFeature::Generation
                         }
                         KernelAiSource::Search
-                        | KernelAiSource::ItemEmbedding
                         | KernelAiSource::SemanticFilter
                         | KernelAiSource::Sentiment => AiFeature::Search,
                     },

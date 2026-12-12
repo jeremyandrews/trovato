@@ -515,8 +515,6 @@ async fn plugin_round_trip(app: &TestApp, item_type: &str, title: &str) -> Value
         Arc::clone(&dispatcher),
         services.clone(),
         std::time::Duration::from_secs(60),
-        None,
-        None,
         Default::default(),
     ));
     services.set_item_service(&items);

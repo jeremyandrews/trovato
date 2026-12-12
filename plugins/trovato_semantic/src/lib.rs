@@ -1,19 +1,42 @@
 //! Semantic search for Trovato.
 //!
 //! This plugin owns the embedding tables, `item_embeddings` and
-//! `item_embed_status`, and answers semantic Gather filters from them.
+//! `item_embed_state`. It writes the embeddings, and answers semantic Gather
+//! filters from them. With it off nothing about embeddings runs: no job is
+//! queued on a save, no sweep runs on cron and no embedding request leaves for
+//! the AI provider.
 //!
-//! # Flow
+//! # Writing embeddings
+//!
+//! `tap_item_update_index` fires after an item is saved, a create or an
+//! update. The plugin records the item `pending` in `item_embed_state` and
+//! queues one job on its own `embed` queue; the save never waits on the AI
+//! provider. The queue worker loads the item as it is now, drops the job when
+//! the item is gone or a newer save changed its text (that save queued its own
+//! job), asks the AI provider for an embedding through the `ai-request` host
+//! call, and stores the vector with `db.store-embedding`, which takes the
+//! item's blog from the item row. The status becomes `indexed`. A provider
+//! failure fails the job, so the queue retries it with backoff and finally
+//! dead letters it; the status shows `failed` with the error until a later
+//! attempt lands. No provider configured, or the AI feature off, leaves the
+//! item `pending` and drops the job: a missing setting is not a failure.
+//!
+//! `tap_cron` sweeps a page of items on each tick for ones this plugin has
+//! never seen, which is how items saved before the plugin was enabled get
+//! their embedding. The admin screen's backfill, for a changed embedding model
+//! or after failures, queues the items that are not `indexed` under the
+//! model in use.
+//!
+//! # Answering filters
 //!
 //! A Gather filter that names this provider (the `semantic_similarity`
 //! operator, or `{"ranked": "trovato_semantic"}`) is resolved in two steps. The
-//! kernel embeds the filter's text with the site's embedding provider, so the
-//! plugin needs no network access and no AI interface. It then calls
-//! `tap_ranked_candidates` on this plugin alone, with the vector. The plugin
-//! runs the similarity query through the kernel's `db.similarity-search` host
-//! call, which refuses any table this plugin does not own and scopes the search
-//! to the request's blog, and answers the item ids nearest the vector, best
-//! first.
+//! kernel embeds the filter's text with the site's embedding provider, then
+//! calls `tap_ranked_candidates` on this plugin alone, with the vector. The
+//! plugin runs the similarity query through the kernel's
+//! `db.similarity-search` host call, which refuses any table this plugin does
+//! not own and scopes the search to the request's blog, and answers the item
+//! ids nearest the vector, best first.
 //!
 //! The ids only narrow a Gather. Item access applies to every row it lists, as
 //! for any other filter, so a provider can never show a row the viewer may not
@@ -21,22 +44,18 @@
 //!
 //! With this plugin disabled a semantic filter fails loudly: an administrator
 //! sees an error naming this plugin, and everyone else sees no rows.
-//!
-//! # What stays in the kernel
-//!
-//! The kernel still writes the embeddings (on save, and the embed sweep), and
-//! the embedding policy, the backfill and the status counts that drive that
-//! write path stay with it until the writes move.
 
-use serde_json::json;
+mod embed;
+
+use serde_json::{Value, json};
 use trovato_sdk::host::{self, db};
 use trovato_sdk::host_errors;
-use trovato_sdk::plugin_tap;
 use trovato_sdk::render::escape_html;
 use trovato_sdk::types::{
-    ApiRequest, ApiResponse, MenuRoute, RANKED_CANDIDATES_REQUEST_VERSION, RankedCandidatesRequest,
-    RankedCandidatesResponse,
+    AiRequest, ApiRequest, ApiResponse, Item, MenuRoute, RANKED_CANDIDATES_REQUEST_VERSION,
+    RankedCandidatesRequest, RankedCandidatesResponse,
 };
+use trovato_sdk::{plugin_tap, plugin_tap_result};
 
 /// This plugin's name: the provider it answers for, and the log trail.
 const PLUGIN: &str = "trovato_semantic";
@@ -44,11 +63,39 @@ const PLUGIN: &str = "trovato_semantic";
 /// The table the similarity query ranks.
 const EMBEDDINGS_TABLE: &str = "item_embeddings";
 
+/// The table that records each item's embedding state, keyed by the item's id
+/// as text (see its migration for why).
+const STATUS_TABLE: &str = "item_embed_state";
+
+/// The queue the embed jobs run on.
+const QUEUE: &str = "embed";
+
+/// The variable holding where the cron sweep resumes.
+const SWEEP_CURSOR: &str = "trovato_semantic_sweep_cursor";
+
+/// How many items one cron tick looks at.
+const SWEEP_PAGE: u64 = 25;
+
+/// How many items one backfill looks at, in pages of [`BACKFILL_PAGE`].
+const BACKFILL_ITEMS: u64 = 500;
+
+/// The page size of a backfill's item listing (the listing's own cap).
+const BACKFILL_PAGE: u64 = 100;
+
 /// The admin screen's path.
 const ADMIN_PATH: &str = "/admin/config/search/semantic";
 
+/// Where the backfill form posts.
+const BACKFILL_PATH: &str = "/admin/config/search/semantic/backfill";
+
+/// The backfill form's id.
+const BACKFILL_FORM: &str = "semantic_backfill";
+
 /// The permission the screen asks, the one the search settings screen takes.
 const ADMIN_PERMISSION: &str = "administer site";
+
+/// The most rows the admin screen counts for one state.
+const COUNT_CAP: u64 = 5000;
 
 /// Answer a ranked candidate filter: the item ids nearest the vector.
 ///
@@ -93,7 +140,284 @@ fn ids_in_order(rows: &[serde_json::Value]) -> Vec<String> {
         .collect()
 }
 
-/// The admin screen's route.
+// ─── Embedding on save ───────────────────────────────────────────────
+
+/// Record the item `pending` and queue its embed job.
+///
+/// Fired after a create or an update. Where the embedding table is not there
+/// (pgvector is not installed) the item stays pending and nothing is queued: there is nowhere to store
+/// the result.
+#[plugin_tap]
+pub fn tap_item_update_index(item: Item) -> Value {
+    let text = embed::embedding_text(&item.title, &item.fields);
+    if text.trim().is_empty() {
+        return json!({});
+    }
+    let _ = queue_item(&item.id.to_string(), &embed::content_hash(&text));
+    json!({})
+}
+
+/// A deleted item takes its state row with it: the table has no foreign key.
+#[plugin_tap]
+pub fn tap_item_delete(item: Item) -> Value {
+    forget(&item.id.to_string());
+    json!({})
+}
+
+/// Remove the state row of `item_id`, which no longer exists.
+fn forget(item_id: &str) {
+    let _ = db::delete(STATUS_TABLE, &json!({"item_key": item_id}));
+}
+
+/// Mark `item_id` pending under `hash` and queue its job. An error when the
+/// status table cannot be written or the job cannot be queued.
+fn queue_item(item_id: &str, hash: &str) -> Result<(), i32> {
+    mark(item_id, "pending", None, Some(hash), None).inspect_err(|code| {
+        host::log(
+            "debug",
+            PLUGIN,
+            &format!("could not record the embedding state: host error {code}"),
+        );
+    })?;
+    // Without pgvector there is nowhere to store a vector: the item stays
+    // pending and no job is queued.
+    if !table_readable() {
+        return Ok(());
+    }
+    host::queue_push(QUEUE, &json!({"item_id": item_id, "content_hash": hash})).inspect_err(
+        |code| {
+            host::log(
+                "warn",
+                PLUGIN,
+                &format!("could not queue an embed job: host error {code}"),
+            );
+        },
+    )
+}
+
+/// Write an item's row in `item_embed_status`.
+///
+/// `pending` keeps the model and time of an earlier embedding, so the old
+/// vector stays findable until the new one lands; `indexed` and `failed`
+/// record what happened.
+fn mark(
+    item_id: &str,
+    state: &str,
+    model: Option<&str>,
+    hash: Option<&str>,
+    error: Option<&str>,
+) -> Result<(), i32> {
+    let now = now_seconds();
+    let mut data = json!({
+        "item_key": item_id,
+        "state": state,
+        "last_error": error,
+        "updated_at": now,
+    });
+    let mut update = vec!["state", "last_error", "updated_at"];
+    if let Some(hash) = hash {
+        data["content_hash"] = json!(hash);
+        update.push("content_hash");
+    }
+    if let Some(model) = model {
+        data["model"] = json!(model);
+        data["embedded_at"] = json!(now);
+        update.push("model");
+        update.push("embedded_at");
+    }
+    db::upsert(
+        STATUS_TABLE,
+        &data,
+        &json!({"target": ["item_key"], "update": update}),
+    )
+    .map(|_| ())
+}
+
+/// The time, in seconds since the epoch.
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// What the queue asks of this plugin: one queue.
+#[plugin_tap]
+pub fn tap_queue_info() -> Value {
+    json!([{"name": QUEUE, "concurrency": 2}])
+}
+
+/// Embed one item.
+///
+/// `Ok` consumes the job: the embedding landed, or the job no longer applies
+/// (the item is gone, a newer save superseded it, or there is no provider to
+/// ask). `Err` fails it, and the queue retries it and finally dead letters it.
+#[plugin_tap_result]
+pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
+    let (Some(item_id), Some(job_hash)) = (job["item_id"].as_str(), job["content_hash"].as_str())
+    else {
+        return Ok(json!({"status": "discarded"}));
+    };
+    let item = match host::get_item(item_id) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            forget(item_id);
+            return Ok(json!({"status": "item gone"}));
+        }
+        Err(code) => return Err(format!("load item: host error {code}")),
+    };
+    let text = embed::embedding_text(&item.title, &item.fields);
+    if text.trim().is_empty() || embed::content_hash(&text) != job_hash {
+        return Ok(json!({"status": "superseded"}));
+    }
+    let response = match host::ai_request(&AiRequest::embedding(embed::capped(&text))) {
+        Ok(response) => response,
+        Err(code) if skips(code) => return Ok(json!({"status": "no provider"})),
+        Err(code) => return fail(item_id, format!("embedding request: host error {code}")),
+    };
+    let Ok(vector) = serde_json::from_str::<Vec<f32>>(&response.content) else {
+        return fail(
+            item_id,
+            "the provider's answer was not a vector".to_string(),
+        );
+    };
+    match db::store_embedding(&json!({
+        "table": EMBEDDINGS_TABLE,
+        "item_id": item_id,
+        "field_name": embed::INDEX_FIELD,
+        "model": response.model,
+        "vector": vector,
+    })) {
+        Ok(rows) if rows.is_empty() => {
+            forget(item_id);
+            Ok(json!({"status": "item gone"}))
+        }
+        Ok(_) => {
+            let _ = mark(
+                item_id,
+                "indexed",
+                Some(&response.model),
+                Some(job_hash),
+                None,
+            );
+            Ok(json!({"status": "indexed"}))
+        }
+        // Without pgvector there is no table to store into: leave the item pending.
+        Err(code) if code == host_errors::ERR_SQL_FAILED && !table_readable() => {
+            Ok(json!({"status": "no vector table"}))
+        }
+        Err(code) => fail(item_id, format!("store embedding: host error {code}")),
+    }
+}
+
+/// Whether a host error from the AI call means there is nothing to embed with
+/// (no provider, or the AI feature is off), not that a provider failed.
+fn skips(code: i32) -> bool {
+    code == host_errors::ERR_AI_NO_PROVIDER || code == host_errors::ERR_AI_DISABLED
+}
+
+/// Record a failed attempt and fail the job.
+fn fail(item_id: &str, error: String) -> Result<Value, String> {
+    let _ = mark(item_id, "failed", None, None, Some(&error));
+    Err(error)
+}
+
+/// Whether the embedding table can be read at all from here.
+fn table_readable() -> bool {
+    !matches!(table_state(), TableState::Unreadable)
+}
+
+// ─── The sweep and the backfill ──────────────────────────────────────
+
+/// Look at a page of items for ones this plugin has never seen.
+///
+/// Each tick takes the next page after where the last one stopped, and starts
+/// over at the end, so every item is looked at in time. An item with a status
+/// row is left alone, whatever the row says: a failed or pending one is the
+/// backfill's, so the sweep cannot queue the same failing item every tick.
+#[plugin_tap]
+pub fn tap_cron(_input: Value) -> Value {
+    let cursor: u64 = host::variables_get(SWEEP_CURSOR, "0")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let items =
+        host::query_items(&json!({"limit": SWEEP_PAGE, "offset": cursor})).unwrap_or_default();
+    let next = if (items.len() as u64) < SWEEP_PAGE {
+        0
+    } else {
+        cursor + SWEEP_PAGE
+    };
+    let _ = host::variables_set(SWEEP_CURSOR, &next.to_string());
+    let queued = items
+        .iter()
+        .filter(|item| !has_status(&item.id.to_string()))
+        .filter(|item| queue_if_text(item))
+        .count();
+    json!({"queued": queued})
+}
+
+/// Queue `item` when it has text to embed.
+fn queue_if_text(item: &Item) -> bool {
+    let text = embed::embedding_text(&item.title, &item.fields);
+    !text.trim().is_empty() && queue_item(&item.id.to_string(), &embed::content_hash(&text)).is_ok()
+}
+
+/// Whether `item_id` has a row in the status table.
+fn has_status(item_id: &str) -> bool {
+    // A table that cannot be read counts as seen, so a site without pgvector
+    // queues nothing.
+    db::select(&json!({
+        "table": STATUS_TABLE,
+        "columns": ["item_key"],
+        "where": {"item_key": item_id},
+        "limit": 1,
+    }))
+    .map(|rows| !rows.is_empty())
+    .unwrap_or(true)
+}
+
+/// The model in use, learned by embedding a word: the answer names it.
+fn active_model() -> Result<String, i32> {
+    host::ai_request(&AiRequest::embedding("model probe")).map(|response| response.model)
+}
+
+/// Queue the items that are not `indexed` under `model`, up to
+/// [`BACKFILL_ITEMS`] looked at. Returns how many were queued.
+fn backfill(model: &str) -> usize {
+    let mut queued = 0;
+    for page in 0..(BACKFILL_ITEMS / BACKFILL_PAGE) {
+        let items =
+            host::query_items(&json!({"limit": BACKFILL_PAGE, "offset": page * BACKFILL_PAGE}))
+                .unwrap_or_default();
+        for item in &items {
+            if !indexed_under(&item.id.to_string(), model) && queue_if_text(item) {
+                queued += 1;
+            }
+        }
+        if (items.len() as u64) < BACKFILL_PAGE {
+            break;
+        }
+    }
+    queued
+}
+
+/// Whether `item_id` is `indexed` under `model`.
+fn indexed_under(item_id: &str, model: &str) -> bool {
+    db::select(&json!({
+        "table": STATUS_TABLE,
+        "columns": ["item_key"],
+        "where": {"item_key": item_id, "state": "indexed", "model": model},
+        "limit": 1,
+    }))
+    .map(|rows| !rows.is_empty())
+    .unwrap_or(false)
+}
+
+// ─── The admin screen ────────────────────────────────────────────────
+
+/// The admin screen's routes.
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
     vec![
@@ -101,6 +425,9 @@ pub fn tap_menu() -> Vec<MenuRoute> {
             .title("Semantic search")
             .permission(ADMIN_PERMISSION)
             .parent("/admin/config/search"),
+        MenuRoute::route("POST", BACKFILL_PATH, "backfill")
+            .title("Embed items again")
+            .permission(ADMIN_PERMISSION),
     ]
 }
 
@@ -108,7 +435,21 @@ pub fn tap_menu() -> Vec<MenuRoute> {
 #[plugin_tap]
 pub fn tap_page(request: ApiRequest) -> ApiResponse {
     match request.callback.as_str() {
-        "status" => status_page(),
+        "status" => status_page(None),
+        "backfill" => {
+            // A post that did not come from the kernel built form changes nothing.
+            if request.form_values.is_none() {
+                return status_page(None);
+            }
+            let notice = match active_model() {
+                Ok(model) => format!("{} items queued to be embedded.", backfill(&model)),
+                Err(code) if skips(code) => {
+                    "No embedding provider is configured; nothing was queued.".to_string()
+                }
+                Err(code) => format!("The embedding provider failed (host error {code})."),
+            };
+            status_page(Some(notice))
+        }
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
     }
 }
@@ -135,18 +476,62 @@ fn table_state() -> TableState {
     }
 }
 
-/// The admin page.
-fn status_page() -> ApiResponse {
-    ApiResponse::themed("Semantic search", render_status(&table_state()))
+/// How many items are in `state`, up to [`COUNT_CAP`], as text.
+fn count_state(state: &str) -> String {
+    let rows = db::select(&json!({
+        "table": STATUS_TABLE,
+        "columns": ["item_key"],
+        "where": {"state": state},
+        "limit": COUNT_CAP + 1,
+    }))
+    .unwrap_or_default();
+    if rows.len() as u64 > COUNT_CAP {
+        format!("{COUNT_CAP}+")
+    } else {
+        rows.len().to_string()
+    }
 }
 
-/// The page body for a table state.
-fn render_status(state: &TableState) -> String {
+/// The admin page.
+fn status_page(notice: Option<String>) -> ApiResponse {
+    let state = table_state();
+    let counts = (state == TableState::Present).then(|| {
+        (
+            count_state("pending"),
+            count_state("indexed"),
+            count_state("failed"),
+        )
+    });
+    let mut response =
+        ApiResponse::themed("Semantic search", render_status(&state, counts, notice));
+    if state == TableState::Present {
+        response = response.with_form(json!({
+            "form_id": BACKFILL_FORM,
+            "action": BACKFILL_PATH,
+            "title": "Embed items again",
+            "description": "Queues the items that are not embedded under the model now in \
+                            use, up to 500 at a time. Use it after changing the embedding \
+                            model or when items failed.",
+            "elements": {
+                "go": {"type": "submit", "value": "Queue items", "weight": 10}
+            }
+        }));
+    }
+    response
+}
+
+/// The page body for a table state, the counts of items by embedding state
+/// (pending, indexed, failed) and a notice from the last action.
+fn render_status(
+    state: &TableState,
+    counts: Option<(String, String, String)>,
+    notice: Option<String>,
+) -> String {
     let (heading, detail) = match state {
         TableState::Present => (
             "pgvector is installed",
-            "Semantic Gather filters are answered by this plugin from the embeddings \
-             stored on this site.",
+            "This plugin embeds items when they are saved and answers semantic Gather \
+             filters from the embeddings stored on this site.",
         ),
         TableState::Unreadable => (
             "The embedding table could not be read",
@@ -164,13 +549,24 @@ fn render_status(state: &TableState) -> String {
              only.",
         ),
     };
-    format!(
-        "<h2>{}</h2><p>{}</p><p>Embeddings are still written by the kernel. Their \
-         state is at <a href=\"/admin/embed/status\">{}</a>.</p>",
+    let mut html = String::new();
+    if let Some(notice) = notice {
+        html.push_str(&format!("<p><strong>{}</strong></p>", escape_html(&notice)));
+    }
+    html.push_str(&format!(
+        "<h2>{}</h2><p>{}</p>",
         escape_html(heading),
         escape_html(detail),
-        escape_html("/admin/embed/status"),
-    )
+    ));
+    if let Some((pending, indexed, failed)) = counts {
+        html.push_str(&format!(
+            "<ul><li>Pending: {}</li><li>Indexed: {}</li><li>Failed: {}</li></ul>",
+            escape_html(&pending),
+            escape_html(&indexed),
+            escape_html(&failed),
+        ));
+    }
+    html
 }
 
 #[cfg(test)]
@@ -221,18 +617,21 @@ mod tests {
     #[test]
     fn the_menu_route_asks_the_search_settings_permission() {
         let routes = __inner_tap_menu();
-        assert_eq!(routes.len(), 1);
+        assert_eq!(routes.len(), 2);
+        for route in &routes {
+            assert_eq!(route.permission, ADMIN_PERMISSION);
+            assert_eq!(route.handler_type, "route");
+        }
         assert_eq!(routes[0].path, ADMIN_PATH);
-        assert_eq!(routes[0].permission, ADMIN_PERMISSION);
-        assert_eq!(routes[0].handler_type, "route");
+        assert_eq!(routes[1].path, BACKFILL_PATH);
     }
 
     #[test]
     fn the_page_says_plainly_when_pgvector_is_missing() {
-        let page = render_status(&TableState::Unreadable);
+        let page = render_status(&TableState::Unreadable, None, None);
         assert!(page.contains("pgvector"), "{page}");
         assert!(page.contains("DELETE FROM plugin_migration"), "{page}");
         assert!(page.contains("could not be read"), "{page}");
-        assert!(render_status(&TableState::Present).contains("pgvector is installed"));
+        assert!(render_status(&TableState::Present, None, None).contains("pgvector is installed"));
     }
 }

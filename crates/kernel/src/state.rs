@@ -1220,19 +1220,13 @@ impl AppState {
             Arc::new(registry)
         };
 
-        // Create AI provider service (also backs gather semantic search and
-        // item-index embedding generation, so it is built before both).
+        // Create AI provider service (also backs gather semantic search,
+        // so it is built before it).
         let ai_providers = Arc::new(services::ai_provider::AiProviderService::with_operator(
             db.clone(),
             &config.ai_operator,
         )?);
         tracing::info!(operator = %config.ai_operator, "loaded TROVATO_AI");
-
-        // Create the pgvector store. Always constructable; it self-reports
-        // availability (false when the extension is absent) and degrades
-        // gracefully. Shared by gather (read) and item index (write) so both
-        // sides see the same embeddings.
-        let vector_store = services::vector_store::create_default_vector_store(db.clone()).await;
 
         // Create gather service and load queries
         let gather = GatherService::new(
@@ -1245,7 +1239,6 @@ impl AppState {
                 access: config.runtime.gather_access,
             },
             Some(ai_providers.clone()),
-            Some(vector_store.clone()),
             metrics.clone(),
         );
         gather
@@ -1355,7 +1348,7 @@ impl AppState {
             db.clone(),
         ));
 
-        // (ai_providers and vector_store were created earlier, before the
+        // (ai_providers was created earlier, before the
         // gather service, since gather semantic search depends on them.)
 
         // Create AI token budget service
@@ -1412,16 +1405,12 @@ impl AppState {
         tap_services = tap_services.with_message(message.clone());
         let tap_services = tap_services;
 
-        // Create item service (needs tap_services for presave/insert/update taps;
-        // ai_providers + vector_store drive kernel embedding regeneration on
-        // tap_item_update_index).
+        // Create item service (needs tap_services for presave/insert/update taps).
         let items = Arc::new(ItemService::new(
             db.clone(),
             tap_dispatcher.clone(),
             tap_services.clone(),
             cache_config.ttl_items,
-            Some(ai_providers.clone()),
-            Some(vector_store.clone()),
             metrics.clone(),
         ));
         let groups = Arc::new(crate::group::GroupService::new(
@@ -1750,9 +1739,6 @@ impl AppState {
         cron.set_tap_dispatcher(tap_dispatcher.clone());
         cron.set_ai_providers(ai_providers.clone());
         cron.set_ai_budgets(ai_budgets.clone());
-        // P11f: the native embed drain writes item embeddings into the same
-        // pgvector store the gather read path and sync index path share.
-        cron.set_vector_store(vector_store.clone());
         cron.set_search_service(search.clone());
         cron.set_pagefind_enabled(enabled_set.contains("trovato_search"));
         // The security-audit retention window and the Pagefind index destination

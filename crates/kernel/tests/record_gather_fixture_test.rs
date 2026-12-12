@@ -92,8 +92,6 @@ async fn wire(pool: sqlx::PgPool) -> Arc<GatherService> {
         Arc::clone(&dispatcher),
         services,
         Duration::from_secs(60),
-        None,
-        None,
         Default::default(),
     ));
 
@@ -108,7 +106,6 @@ async fn wire(pool: sqlx::PgPool) -> Arc<GatherService> {
             max_page_size: 100,
             access: trovato_kernel::gather::GatherAccessConfig::default(),
         },
-        None,
         None,
         Default::default(),
     );

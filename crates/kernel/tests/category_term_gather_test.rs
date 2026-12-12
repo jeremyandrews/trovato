@@ -56,7 +56,6 @@ fn wire(pool: sqlx::PgPool) -> Arc<GatherService> {
             access: trovato_kernel::gather::GatherAccessConfig::default(),
         },
         None,
-        None,
         Default::default(),
     );
     gather.set_record_types(Arc::new(registry));

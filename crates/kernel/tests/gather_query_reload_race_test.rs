@@ -46,7 +46,6 @@ async fn gather_with_ttl(label: &str, ttl: Duration) -> (ScratchDb, Arc<GatherSe
             access: Default::default(),
         },
         None,
-        None,
         Default::default(),
     );
     (db, gather)

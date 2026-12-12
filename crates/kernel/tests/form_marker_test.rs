@@ -124,7 +124,6 @@ fn drop_blocks(html: &str) -> String {
 fn skip(path: &str) -> bool {
     path.ends_with("/screenshot")
         || path == "/admin/stage/current"
-        || path.starts_with("/admin/embed/")
         || path.ends_with(".json")
         || path.ends_with(".xml")
         || path.contains("/export")

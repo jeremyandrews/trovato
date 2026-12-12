@@ -142,7 +142,6 @@ trovato-kernel::e2e_invocation_test 4.5
 trovato-kernel::edge_cache_lean_differential_test 0.0
 trovato-kernel::edge_cache_test 44.8
 trovato-kernel::edit_form_access_test 5.6
-trovato-kernel::embed_async_test 5.4
 trovato-kernel::erasure_rows_test 6.2
 trovato-kernel::error_page_test 4.2
 trovato-kernel::error_shape_test 4.0
@@ -401,7 +400,6 @@ trovato-kernel::user_display_name_test 10.8
 trovato-kernel::user_role_assignment_test 5.6
 trovato-kernel::user_without_mail_test 11.5
 trovato-kernel::user_write_cache_test 6.3 0.7
-trovato-kernel::vector_store_test 3.9
 trovato-kernel::version_sync 0.0
 trovato-kernel::viewer_name_test 4.2
 trovato-kernel::webauthn_authentication_test 4.6

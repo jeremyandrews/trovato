@@ -4,7 +4,7 @@
 //! PF-4 / D-5.
 //!
 //! These exercise the **gather** and **item-lifecycle** layers — above the
-//! storage layer covered by `vector_store_test.rs`. The query-embedding HTTP
+//! storage layer covered by the semantic embed test. The query-embedding HTTP
 //! call requires a live embedding provider (and a non-local base URL, which
 //! `validate_base_url` enforces for SSRF), so the full embed→search chain is
 //! not exercised end to end here. Its halves are covered by unit tests
@@ -21,7 +21,6 @@ use trovato_kernel::gather::{
 };
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{CreateItem, UpdateItem};
-use trovato_kernel::services::vector_store::{PgVectorStore, VectorStore};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -276,8 +275,7 @@ fn item_create_and_update_run_index_best_effort() {
 fn embedding_search_feeds_gather_when_pgvector_available() {
     run_test(async {
         let app = shared_app().await;
-        let store = PgVectorStore::new(app.db.clone()).await;
-        if !store.is_available().await {
+        if !common::semantic::pgvector_available(&app.db).await {
             println!("pgvector unavailable — skipping store→gather composition test");
             return;
         }
@@ -293,10 +291,7 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
 
         let model = "pf4-test-model";
         let embedding = vec![0.10_f32, 0.20, 0.30, 0.40];
-        store
-            .store_embedding(target, "_content", model, &embedding)
-            .await
-            .expect("store embedding");
+        common::semantic::store_embedding(&app.db, target, "_content", model, &embedding).await;
 
         // The ranking is the `trovato_semantic` plugin's, asked as the kernel asks.
         let ids = common::semantic::candidates(&app.db, &embedding, model, 100, false).await;
@@ -338,7 +333,11 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
             "target item should be returned via the id-set gather"
         );
 
-        store.delete_embeddings(target).await.ok();
+        sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
+            .bind(target)
+            .execute(&app.db)
+            .await
+            .ok();
     });
 }
 
@@ -356,8 +355,7 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
 fn semantic_relevance_order_default_and_sort_override() {
     run_test(async {
         let app = shared_app().await;
-        let store = PgVectorStore::new(app.db.clone()).await;
-        if !store.is_available().await {
+        if !common::semantic::pgvector_available(&app.db).await {
             println!("pgvector unavailable — skipping relevance-order test");
             return;
         }
@@ -408,10 +406,7 @@ fn semantic_relevance_order_default_and_sort_override() {
             (mike, vec![0.5_f32, 0.5, 0.0, 0.0]),
             (alpha, vec![0.0_f32, 1.0, 0.0, 0.0]),
         ] {
-            store
-                .store_embedding(id, "_content", model, &vector)
-                .await
-                .expect("store embedding");
+            common::semantic::store_embedding(&app.db, id, "_content", model, &vector).await;
         }
 
         // The ranked order the semantic pre-pass would produce.
@@ -493,7 +488,11 @@ fn semantic_relevance_order_default_and_sort_override() {
 
         // Cleanup.
         for id in &item_ids {
-            store.delete_embeddings(*id).await.ok();
+            sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
+                .bind(*id)
+                .execute(&app.db)
+                .await
+                .ok();
             sqlx::query("DELETE FROM item WHERE id = $1")
                 .bind(id)
                 .execute(&app.db)

@@ -15,7 +15,6 @@
 
 use super::types::{FilterOperator, QueryDefinition, QueryFilter};
 use crate::services::ai_provider::{AiCaller, AiProviderService, KernelAiSource};
-use crate::services::vector_store::{PgVectorStore, VectorStore};
 use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
 use std::future::Future;
 use std::pin::Pin;
@@ -121,7 +120,6 @@ pub fn unregistered_message(field: &str, name: &str) -> String {
 #[derive(Clone, Default)]
 pub struct RankedProviders {
     ai: Option<Arc<AiProviderService>>,
-    store: Option<Arc<PgVectorStore>>,
     search_max: u32,
     plugins: Arc<OnceLock<PluginSide>>,
 }
@@ -134,15 +132,10 @@ struct PluginSide {
 
 impl RankedProviders {
     /// The providers: the semantic one, which degrades to no match when `ai`
-    /// or `store` is absent. `store` is asked only whether pgvector is there.
-    pub fn new(
-        ai: Option<Arc<AiProviderService>>,
-        store: Option<Arc<PgVectorStore>>,
-        search_max: u32,
-    ) -> Self {
+    /// is absent.
+    pub fn new(ai: Option<Arc<AiProviderService>>, search_max: u32) -> Self {
         Self {
             ai,
-            store,
             search_max,
             plugins: Arc::default(),
         }
@@ -187,7 +180,6 @@ impl RankedProviders {
         Some(Arc::new(SemanticProvider {
             name: name.to_string(),
             ai: self.ai.clone(),
-            store: self.store.clone(),
             search_max: self.search_max,
             plugin,
         }))
@@ -198,7 +190,6 @@ impl RankedProviders {
 struct SemanticProvider {
     name: String,
     ai: Option<Arc<AiProviderService>>,
-    store: Option<Arc<PgVectorStore>>,
     search_max: u32,
     /// The plugin's dispatcher and services, `None` when the plugin is not
     /// there to ask.
@@ -221,14 +212,7 @@ impl SemanticProvider {
         network_wide: bool,
     ) -> Option<Vec<Uuid>> {
         let (dispatcher, services) = plugin;
-        let (Some(ai), Some(store)) = (&self.ai, &self.store) else {
-            return None;
-        };
-
-        // pgvector unavailable: graceful no-match.
-        if !store.is_available().await {
-            return None;
-        }
+        let ai = self.ai.as_ref()?;
 
         let query_text = filter.value.as_string()?;
         let query_text = query_text.trim();
@@ -341,7 +325,7 @@ mod tests {
     /// which answers `Unregistered` while its plugin is not bound.
     #[tokio::test]
     async fn a_known_name_without_its_plugin_is_unregistered() {
-        let providers = RankedProviders::new(None, None, 1);
+        let providers = RankedProviders::new(None, 1);
         assert!(providers.get("trovato_no_such_provider").is_none());
         let provider = providers.get(SEMANTIC_PROVIDER).expect("a known name");
         let filter = QueryFilter {
@@ -366,7 +350,7 @@ mod tests {
     async fn a_missing_plugin_is_unregistered_whatever_the_search_switch_says() {
         let pool = sqlx::PgPool::connect_lazy("postgres://localhost/trovato").expect("lazy pool");
         let ai = Arc::new(AiProviderService::new(pool));
-        let providers = RankedProviders::new(Some(ai), None, 1);
+        let providers = RankedProviders::new(Some(ai), 1);
         assert!(!providers.is_available(SEMANTIC_PROVIDER));
         let provider = providers.get(SEMANTIC_PROVIDER).expect("a known name");
         let filter = QueryFilter {

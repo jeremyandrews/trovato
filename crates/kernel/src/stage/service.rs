@@ -413,15 +413,6 @@ impl StageService {
                 .execute(&mut *tx)
                 .await
                 .context("failed to discard staged items")?;
-            let ids: Vec<String> = removed.items.iter().map(Uuid::to_string).collect();
-            sqlx::query(
-                "DELETE FROM plugin_queue WHERE plugin_name = $1 AND payload->>'item_id' = ANY($2)",
-            )
-            .bind(crate::services::embed_index::KERNEL_EMBED_PLUGIN)
-            .bind(&ids)
-            .execute(&mut *tx)
-            .await
-            .context("failed to discard staged items' embed jobs")?;
         }
         if let DiscardTarget::Deletion {
             entity_type,

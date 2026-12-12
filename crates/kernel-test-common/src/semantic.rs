@@ -165,3 +165,63 @@ async fn build_app() -> super::TestApp {
     })
     .await
 }
+
+/// Whether pgvector is installed and the embedding table is there.
+pub async fn pgvector_available(db: &PgPool) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pg_type WHERE typname = 'vector') \
+         AND to_regclass('item_embeddings') IS NOT NULL",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap_or(false)
+}
+
+/// Write one embedding row directly, as the plugin's host call does: the
+/// row takes the item's blog. For a test that seeds vectors to rank.
+///
+/// # Panics
+///
+/// When the write fails, which includes pgvector not being installed: ask
+/// [`pgvector_available`] first.
+pub async fn store_embedding(
+    db: &PgPool,
+    item_id: Uuid,
+    field_name: &str,
+    model: &str,
+    vector: &[f32],
+) {
+    let literal = format!(
+        "[{}]",
+        vector
+            .iter()
+            .map(f32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    sqlx::query(
+        "INSERT INTO item_embeddings (item_id, field_name, model, dimensions, embedding, tenant_id) \
+         SELECT id, $2, $3, $4, $5::vector, tenant_id FROM item WHERE id = $1 \
+         ON CONFLICT (item_id, field_name, model) DO UPDATE SET \
+         dimensions = EXCLUDED.dimensions, embedding = EXCLUDED.embedding",
+    )
+    .bind(item_id)
+    .bind(field_name)
+    .bind(model)
+    .bind(vector.len() as i32)
+    .bind(literal)
+    .execute(db)
+    .await
+    .expect("store an embedding");
+}
+
+/// An item's embedding state row: its state and model, `None` when it has none.
+pub async fn embed_status(db: &PgPool, item_id: Uuid) -> Option<(String, Option<String>)> {
+    sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT state, model FROM item_embed_state WHERE item_key = $1",
+    )
+    .bind(item_id.to_string())
+    .fetch_optional(db)
+    .await
+    .expect("read the embed status")
+}

@@ -642,6 +642,103 @@ async fn do_similarity_search(
     fetch_rows_within(pool, &sql, &params, Access::ReadOnly, SIMILARITY_TIMEOUT_MS).await
 }
 
+/// What `store-embedding` takes.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreEmbeddingRequest {
+    /// An embedding table the plugin owns.
+    table: String,
+    /// The item the vector describes.
+    item_id: uuid::Uuid,
+    /// Which part of the item it describes.
+    field_name: String,
+    /// The model that made the vector.
+    model: String,
+    /// The vector.
+    vector: Vec<f32>,
+}
+
+/// Store one embedding in a table the plugin owns, replacing the row of the
+/// same item, field and model.
+///
+/// The same checks as [`do_similarity_search`]: the table passes the plugin's
+/// allowlist and the protected floor, only the semantic provider may call it,
+/// and every value is a bound parameter. The row's blog is the item's, read
+/// from the item row here, never supplied; on a blog's host an item of another
+/// blog is not found, and nothing is written. Answers the rows written, a
+/// JSON array that is empty when the item does not exist in this scope.
+async fn do_store_embedding(
+    policy: &DbPolicy,
+    pool: &PgPool,
+    request_json: &str,
+) -> std::result::Result<String, i32> {
+    let request: StoreEmbeddingRequest =
+        serde_json::from_str(request_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
+    if !VALID_IDENTIFIER.is_match(&request.table) {
+        return Err(host_errors::ERR_INVALID_IDENTIFIER);
+    }
+    policy.check_table(&request.table).map_err(|msg| {
+        warn!(denied = %msg, "plugin embedding store rejected: table outside allowlist");
+        host_errors::ERR_TABLE_NOT_DECLARED
+    })?;
+    if policy.plugin_name() != crate::gather::ranked::SEMANTIC_PROVIDER {
+        warn!(
+            plugin = policy.plugin_name(),
+            "plugin embedding store rejected: not the semantic provider"
+        );
+        return Err(host_errors::ERR_TABLE_NOT_DECLARED);
+    }
+    if request.vector.is_empty()
+        || request.vector.len() > SIMILARITY_MAX_DIMENSIONS
+        || request.vector.iter().any(|f| !f.is_finite())
+        || request.field_name.is_empty()
+        || request.field_name.len() > 128
+        || request.model.is_empty()
+        || request.model.len() > 128
+    {
+        return Err(host_errors::ERR_PARAM_DESERIALIZE);
+    }
+    let literal = format!(
+        "[{}]",
+        request
+            .vector
+            .iter()
+            .map(f32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let mut params = vec![
+        serde_json::Value::String(request.item_id.to_string()),
+        serde_json::Value::String(request.field_name),
+        serde_json::Value::String(request.model),
+        serde_json::json!(request.vector.len()),
+        serde_json::Value::String(literal),
+    ];
+    let mut filter = String::new();
+    if let Some(scope) = crate::tenant_scope::current() {
+        params.push(serde_json::Value::String(scope.tenant.to_string()));
+        filter = " AND i.tenant_id = $6::uuid".to_string();
+    }
+    let table = &request.table;
+    let sql = format!(
+        "INSERT INTO {table} (item_id, field_name, model, dimensions, embedding, tenant_id) \
+         SELECT i.id, $2, $3, $4::int, $5::vector, i.tenant_id FROM item i \
+         WHERE i.id = $1::uuid{filter} \
+         ON CONFLICT (item_id, field_name, model) DO UPDATE SET \
+         tenant_id = EXCLUDED.tenant_id, dimensions = EXCLUDED.dimensions, \
+         embedding = EXCLUDED.embedding, created_at = EXTRACT(EPOCH FROM now())::BIGINT \
+         RETURNING item_id"
+    );
+    fetch_rows_within(
+        pool,
+        &sql,
+        &params,
+        Access::ReadWrite,
+        SIMILARITY_TIMEOUT_MS,
+    )
+    .await
+}
+
 /// One statement a structured call builds: SQL over placeholders, the values
 /// they bind, and the table it writes. The single calls and `batch` both run
 /// what these builders return, so what a write may say is decided in one place.
@@ -2002,6 +2099,42 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     };
                     let pool = services.db.clone();
                     match do_similarity_search(&policy, &pool, &request).await {
+                        Ok(result) => write_string_to_memory(
+                            &memory,
+                            &mut caller,
+                            out_ptr,
+                            out_max_len,
+                            &result,
+                        )
+                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT),
+                        Err(code) => code,
+                    }
+                })
+            },
+        )
+        .into_anyhow()?;
+
+    // store-embedding(request_json, out) -> i32 (bytes written or error)
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/db",
+            "store-embedding",
+            |mut caller: wasmtime::Caller<'_, PluginState>,
+             (req_ptr, req_len, out_ptr, out_max_len): (i32, i32, i32, i32)| {
+                Box::new(async move {
+                    let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
+                        return host_errors::ERR_MEMORY_MISSING;
+                    };
+                    let Ok(request) = read_string_from_memory(&memory, &caller, req_ptr, req_len)
+                    else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
+                    let policy = caller.data().db_policy.clone();
+                    let Some(services) = caller.data().request.services() else {
+                        return host_errors::ERR_NO_SERVICES;
+                    };
+                    let pool = services.db.clone();
+                    match do_store_embedding(&policy, &pool, &request).await {
                         Ok(result) => write_string_to_memory(
                             &memory,
                             &mut caller,
