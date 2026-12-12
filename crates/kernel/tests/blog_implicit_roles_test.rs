@@ -374,6 +374,28 @@ async fn blog_role_grants(app: &TestApp, tenant: Uuid, name: &str) -> Option<BTr
     )
 }
 
+/// [`blog_role_grants`] read on `conn`, inside its transaction.
+async fn blog_role_grants_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    name: &str,
+) -> Option<BTreeSet<String>> {
+    let rows: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT rp.permission FROM roles r \
+         LEFT JOIN role_permissions rp ON rp.role_id = r.id \
+         WHERE r.tenant_id = $1 AND r.local_name = $2",
+    )
+    .bind(tenant)
+    .bind(name)
+    .fetch_all(conn)
+    .await
+    .expect("read the blog role's grants");
+    if rows.is_empty() {
+        return None;
+    }
+    Some(rows.into_iter().flatten().collect())
+}
+
 /// What the network role `role` grants that a blog role may hold.
 async fn blog_holdable_grants_of(app: &TestApp, role: Uuid) -> BTreeSet<String> {
     Role::get_permissions(&app.db, role)
@@ -517,25 +539,40 @@ fn the_migration_seeds_existing_blogs_and_keeps_what_their_roles_held() {
         let sql = std::fs::read_to_string(&migration).expect("read the migration");
         let anonymous_before = blog_holdable_grants_of(app, ANONYMOUS_ROLE_ID).await;
         let authenticated_before = blog_holdable_grants_of(app, AUTHENTICATED_ROLE_ID).await;
+        // Run (twice, to show a rerun changes nothing) inside a transaction
+        // that is rolled back: the migration seeds every blog in the
+        // database, and committed it would give back a grant another test
+        // running at the same time has just removed from its own blog.
+        let mut tx = app.db.begin().await.expect("begin");
         for _ in 0..2 {
-            let mut tx = app.db.begin().await.expect("begin");
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
                 .execute(&mut *tx)
                 .await
                 .expect("run the migration");
-            tx.commit().await.expect("commit");
+            // Its lists are temporary tables dropped at commit; this
+            // transaction does not commit, so drop them for the rerun.
+            sqlx::query("DROP TABLE blog_implicit_network_only, blog_implicit_usable_format")
+                .execute(&mut *tx)
+                .await
+                .expect("drop the migration's temporary tables");
         }
+        let bare_anonymous = blog_role_grants_in(&mut tx, bare, ANONYMOUS).await;
+        let bare_authenticated = blog_role_grants_in(&mut tx, bare, AUTHENTICATED).await;
+        let kept_anonymous = blog_role_grants_in(&mut tx, kept, ANONYMOUS).await;
+        let kept_authenticated = blog_role_grants_in(&mut tx, kept, AUTHENTICATED).await;
+        let network_blog = blog_role_grants_in(&mut tx, DEFAULT_TENANT_ID, ANONYMOUS).await;
+        tx.rollback().await.expect("roll the migration back");
 
         let anonymous = blog_holdable_grants_of(app, ANONYMOUS_ROLE_ID).await;
         let authenticated = blog_holdable_grants_of(app, AUTHENTICATED_ROLE_ID).await;
         assert_seeded(
-            blog_role_grants(app, bare, ANONYMOUS).await,
+            bare_anonymous,
             &anonymous_before,
             &anonymous,
             "an existing blog's anonymous user role",
         );
         assert_seeded(
-            blog_role_grants(app, bare, AUTHENTICATED).await,
+            bare_authenticated,
             &authenticated_before,
             &authenticated,
             "an existing blog's authenticated user role",
@@ -544,7 +581,7 @@ fn the_migration_seeds_existing_blogs_and_keeps_what_their_roles_held() {
         kept_before.insert("bg52b kept grant".to_string());
         let mut kept_after = anonymous.clone();
         kept_after.insert("bg52b kept grant".to_string());
-        let held = blog_role_grants(app, kept, ANONYMOUS).await;
+        let held = kept_anonymous;
         assert!(
             held.as_ref()
                 .is_some_and(|h| h.contains("bg52b kept grant")),
@@ -557,14 +594,13 @@ fn the_migration_seeds_existing_blogs_and_keeps_what_their_roles_held() {
             "an anonymous user role the blog had",
         );
         assert_seeded(
-            blog_role_grants(app, kept, AUTHENTICATED).await,
+            kept_authenticated,
             &authenticated_before,
             &authenticated,
             "the kept blog's authenticated user role",
         );
         assert_eq!(
-            blog_role_grants(app, DEFAULT_TENANT_ID, ANONYMOUS).await,
-            None,
+            network_blog, None,
             "the network's own blog has the network's roles, no blog role"
         );
     });
