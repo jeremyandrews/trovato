@@ -235,15 +235,7 @@ pub async fn seed_blog_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uu
             owner_role = Some(id);
         }
     }
-    for (name, network_role) in IMPLICIT_ROLES {
-        let grants: Vec<String> = crate::models::Role::get_permissions(&mut *conn, network_role)
-            .await?
-            .into_iter()
-            .filter(|p| !is_network_only(p))
-            .collect();
-        let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
-        create_role_in(conn, tenant, name, &grants).await?;
-    }
+    seed_implicit_roles_in(conn, tenant).await?;
     let owner_role = owner_role.context("the owner role was not seeded")?;
     sqlx::query(
         "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3) \
@@ -255,6 +247,23 @@ pub async fn seed_blog_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uu
     .execute(&mut *conn)
     .await
     .context("failed to assign the owner role")?;
+    Ok(())
+}
+
+/// Seed the blog `tenant`'s [`IMPLICIT_ROLES`] on `conn`, each holding what
+/// the network's role of that name grants now that a blog role may hold, as
+/// well as anything it already holds. Part of [`seed_blog_in`]; called alone
+/// for a blog made some other way.
+pub async fn seed_implicit_roles_in(conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> {
+    for (name, network_role) in IMPLICIT_ROLES {
+        let grants: Vec<String> = crate::models::Role::get_permissions(&mut *conn, network_role)
+            .await?
+            .into_iter()
+            .filter(|p| !is_network_only(p))
+            .collect();
+        let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
+        create_role_in(conn, tenant, name, &grants).await?;
+    }
     Ok(())
 }
 

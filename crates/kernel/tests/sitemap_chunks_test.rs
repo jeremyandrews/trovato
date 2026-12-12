@@ -39,6 +39,13 @@ async fn blog(app: &TestApp) -> Uuid {
         .execute(&app.db)
         .await
         .expect("create a blog");
+    // The roles every blog has: an anonymous read on it reads the blog's own
+    // `anonymous user` role. Deleted with the blog.
+    let mut conn = app.db.acquire().await.expect("a connection");
+    trovato_kernel::services::blog_roles::seed_implicit_roles_in(&mut conn, id)
+        .await
+        .expect("seed the blog's implicit roles");
+    drop(conn);
     let db = app.db.clone();
     defer_cleanup(move || async move {
         for sql in [
