@@ -478,6 +478,19 @@ pub fn feed_path_conflicts(
     display: &QueryDisplay,
     others: &[GatherQuery],
 ) -> Vec<String> {
+    let located: Vec<(&GatherQuery, String)> =
+        others.iter().map(|other| (other, String::new())).collect();
+    feed_path_conflicts_located(query_id, display, &located)
+}
+
+/// [`feed_path_conflicts`], each other gather with where it lives, written
+/// after its name in a message (`" on this blog"`, `" on blog 'x'"`, or empty
+/// for a shared gather, whose message reads as it always has).
+pub fn feed_path_conflicts_located(
+    query_id: &str,
+    display: &QueryDisplay,
+    others: &[(&GatherQuery, String)],
+) -> Vec<String> {
     let candidate = GatherQuery {
         query_id: query_id.to_string(),
         label: String::new(),
@@ -493,8 +506,10 @@ pub fn feed_path_conflicts(
         return Vec::new();
     }
 
+    let mut sorted: Vec<&(&GatherQuery, String)> = others.iter().collect();
+    sorted.sort_by(|a, b| a.0.query_id.cmp(&b.0.query_id));
     let mut messages = Vec::new();
-    for other in by_query_id(others) {
+    for (other, place) in sorted {
         if other.query_id == query_id {
             continue;
         }
@@ -502,24 +517,32 @@ pub fn feed_path_conflicts(
             for mine in &own {
                 let message = if overlap(&mine.path_key, &theirs.path_key) {
                     format!(
-                        "Feed path {} is already the feed path of gather '{}'. Rename one of \
-                         the two.",
+                        "Feed path {} is already the feed path of gather '{}'{place}. Rename one \
+                         of the two.",
                         mine.path, other.query_id
                     )
                 } else if overlap(&mine.atom_key, &theirs.atom_key) {
                     format!(
-                        "Feed path {} gives the Atom path {}, which gather '{}' already gives \
-                         from its feed path {}. Rename one of the two paths.",
+                        "Feed path {} gives the Atom path {}, which gather '{}'{place} already \
+                         gives from its feed path {}. Rename one of the two paths.",
                         mine.path, mine.atom, other.query_id, theirs.path
                     )
                 } else if overlap(&mine.path_key, &theirs.atom_key)
                     || overlap(&mine.atom_key, &theirs.path_key)
                 {
-                    format!(
-                        "Feed path {} collides with gather '{}''s feed path {}. Rename one of \
-                         the two.",
-                        mine.path, other.query_id, theirs.path
-                    )
+                    if place.is_empty() {
+                        format!(
+                            "Feed path {} collides with gather '{}''s feed path {}. Rename one \
+                             of the two.",
+                            mine.path, other.query_id, theirs.path
+                        )
+                    } else {
+                        format!(
+                            "Feed path {} collides with the feed path {} of gather '{}'{place}. \
+                             Rename one of the two.",
+                            mine.path, theirs.path, other.query_id
+                        )
+                    }
                 } else {
                     continue;
                 };
@@ -2024,6 +2047,47 @@ mod tests {
         assert!(
             feed_path_conflicts("bob", &elsewhere.display, std::slice::from_ref(&authors))
                 .is_empty()
+        );
+    }
+
+    /// BG55: a message says where the other gather lives, when it is a
+    /// blog's own; a shared one reads as before.
+    #[test]
+    fn a_located_conflict_names_where_the_other_gather_lives() {
+        let shared = query("shared", "Shared", Some(feed("/shared/feed")));
+        let own = query("own", "Own", Some(feed("/own/feed")));
+        let display = |f: GatherFeed| QueryDisplay {
+            feed: Some(f),
+            ..QueryDisplay::default()
+        };
+        let others = [
+            (&shared, String::new()),
+            (&own, " on this blog".to_string()),
+        ];
+
+        let refused = feed_path_conflicts_located("mine", &display(feed("/shared/feed")), &others);
+        assert_eq!(
+            refused,
+            [
+                "Feed path /shared/feed is already the feed path of gather 'shared'. Rename one of \
+              the two."
+            ]
+        );
+        let refused = feed_path_conflicts_located("mine", &display(feed("/own/feed")), &others);
+        assert_eq!(
+            refused,
+            [
+                "Feed path /own/feed is already the feed path of gather 'own' on this blog. Rename \
+              one of the two."
+            ]
+        );
+        let elsewhere = [(&own, " on blog 'one'".to_string())];
+        let refused =
+            feed_path_conflicts_located("mine", &display(feed("/own/feed.xml")), &elsewhere);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].contains("gather 'own' on blog 'one' already gives"),
+            "{refused:?}"
         );
     }
 

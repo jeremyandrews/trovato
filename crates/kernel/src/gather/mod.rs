@@ -8,6 +8,7 @@
 //! - Types: QueryDefinition, QueryDisplay, FilterOperator, etc.
 
 mod access;
+pub mod audience;
 mod category_service;
 pub mod extension;
 pub mod field_index;
@@ -22,6 +23,7 @@ pub mod types;
 
 #[allow(unused_imports)]
 pub use access::{GatherAccessConfig, GatherDenied, authorize_gather};
+pub use audience::GatherAudiences;
 #[allow(unused_imports)]
 pub use category_service::CategoryService;
 #[allow(unused_imports)]

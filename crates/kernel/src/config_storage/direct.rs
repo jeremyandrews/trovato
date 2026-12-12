@@ -65,6 +65,13 @@ impl DirectConfigStorage {
         self
     }
 
+    /// The blog a gather this storage writes for the first time belongs to:
+    /// the `--blog` blog, `None` (shared) otherwise. A stored gather keeps
+    /// its owner. Config import checks feed paths by the same owner.
+    pub fn new_gather_owner() -> Option<Uuid> {
+        crate::tenant_scope::blog_host_tenant()
+    }
+
     /// Whether `entity_type` is a table a plugin on disk declares.
     fn is_plugin_table(&self, entity_type: &str) -> bool {
         self.plugins
@@ -800,8 +807,8 @@ impl DirectConfigStorage {
         .bind(now)
         .bind(now)
         // A blog's own gather under `--blog`; shared (`NULL`) otherwise.
-        .bind(crate::tenant_scope::blog_host_tenant())
-        .bind(crate::tenant_scope::blog_host_tenant().is_some())
+        .bind(Self::new_gather_owner())
+        .bind(Self::new_gather_owner().is_some())
         .execute(&self.pool)
         .await
         .context("failed to save gather query")?;

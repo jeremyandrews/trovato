@@ -763,7 +763,12 @@ fn read_query(
 /// A feed path of `display` that another gather's feed already declares, or
 /// whose derived Atom path another gather's already derives: refused here,
 /// naming that gather, rather than skipped by the router at the next start.
-fn feed_path_errors(
+///
+/// Compared by audience, as the live routes serve them (BG55): in `host`
+/// mode a blog's own gather only with the shared gathers and that blog's own,
+/// a shared gather with every gather. The owner is the one the save will
+/// store ([`GatherService::owner_on_save`]).
+async fn feed_path_errors(
     state: &AppState,
     query_id: &str,
     display: &QueryDisplay,
@@ -773,10 +778,31 @@ fn feed_path_errors(
     if display.feed.is_none() {
         return Vec::new();
     }
-    GatherService::validate_feed_paths(query_id, display, &state.gather().list_queries())
-        .into_iter()
-        .map(ValidationError::form)
-        .collect()
+    let gather = state.gather();
+    let owner = gather.owner_on_save(query_id);
+    let audiences = gather.audiences();
+    let host_mode = super::live::is_host_mode(state);
+    let check = |names: &std::collections::HashMap<uuid::Uuid, String>| {
+        GatherService::validate_feed_paths_beside(
+            query_id,
+            display,
+            owner,
+            &audiences,
+            host_mode,
+            &|blog| {
+                names
+                    .get(&blog)
+                    .cloned()
+                    .unwrap_or_else(|| blog.to_string())
+            },
+        )
+    };
+    let mut errors = check(&std::collections::HashMap::new());
+    // Only a refusal reads the blogs' names, to name them.
+    if !errors.is_empty() && !audiences.owned.is_empty() {
+        errors = check(&GatherService::blog_names(state.db(), &audiences).await);
+    }
+    errors.into_iter().map(ValidationError::form).collect()
 }
 
 // =============================================================================
@@ -953,7 +979,7 @@ async fn create_submit(
             .into_iter()
             .map(ValidationError::form),
     );
-    errors.extend(feed_path_errors(&state, &values.query_id, &display));
+    errors.extend(feed_path_errors(&state, &values.query_id, &display).await);
 
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, QUERY_FORM_ID, errors).await {
@@ -1082,7 +1108,7 @@ async fn save_submit(
             .into_iter()
             .map(ValidationError::form),
     );
-    errors.extend(feed_path_errors(&state, &id, &display));
+    errors.extend(feed_path_errors(&state, &id, &display).await);
 
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, QUERY_FORM_ID, errors).await {
