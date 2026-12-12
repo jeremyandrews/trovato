@@ -326,6 +326,12 @@ async fn run<'r>(
         return Err(fail(&tool, error));
     }
 
+    if let Some(gate) = tool.input_gate
+        && let Err(error) = gate(&user, input)
+    {
+        return Err(fail(&tool, error));
+    }
+
     // 5. Check the credential grant.
     if let Err(error) = credential_grant(&tool, grant.as_ref()) {
         return Err(fail(&tool, error));

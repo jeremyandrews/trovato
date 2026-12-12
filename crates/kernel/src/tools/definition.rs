@@ -79,7 +79,12 @@ pub struct Tool {
     pub(super) output_validator: Option<Arc<jsonschema::Validator>>,
     execute: ExecuteFn,
     describe: Option<DescribeFn>,
+    pub(super) input_gate: Option<InputGate>,
 }
+
+/// A check of the caller against the input, run after the permission check and
+/// before a write is stored as a proposal.
+pub(super) type InputGate = fn(&UserContext, &Value) -> Result<(), ToolError>;
 
 impl std::fmt::Debug for Tool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -172,7 +177,16 @@ impl Tool {
             output_schema,
             execute,
             describe: None,
+            input_gate: None,
         }
+    }
+
+    /// Add a check of the caller against the input, for a permission that
+    /// depends on it (a content type's own create permission).
+    #[must_use]
+    pub(super) fn with_input_gate(mut self, gate: InputGate) -> Self {
+        self.input_gate = Some(gate);
+        self
     }
 
     /// Mark the tool idempotent (or not): calling it twice with the same
@@ -347,6 +361,7 @@ impl Tool {
             output_schema: declared.output_schema,
             execute,
             describe,
+            input_gate: None,
         })
     }
 }

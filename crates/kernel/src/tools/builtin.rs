@@ -45,6 +45,7 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     registry.register(stage_publish())?;
     registry.register(stage_discard())?;
     registry.register(proposal_get())?;
+    super::item_ops::register(registry)?;
     Ok(())
 }
 
@@ -69,7 +70,7 @@ impl JsonSchema for Obj {
 /// A content item with all its fields.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
-struct ItemOut(Value);
+pub(super) struct ItemOut(pub(super) Value);
 
 impl JsonSchema for ItemOut {
     fn schema_name() -> Cow<'static, str> {
@@ -162,21 +163,54 @@ fn window(
 }
 
 /// A service failure the caller cannot act on.
-fn internal(e: anyhow::Error) -> ToolError {
+pub(super) fn internal(e: anyhow::Error) -> ToolError {
     ToolError::internal(format!("{e:#}"))
 }
 
 /// A write one of the item write gates refused, or the error as it is.
-fn write_error(e: anyhow::Error) -> ToolError {
+pub(super) fn write_error(e: anyhow::Error) -> ToolError {
     if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>()
         && let Some((field, _)) = invalid.0.first()
     {
-        return ToolError::invalid(format!("/fields/{field}"), invalid.to_string());
+        // One `pointer (code): message` segment per refused value, the pointer
+        // naming the component field, so a caller can show each at its place.
+        let message = invalid
+            .0
+            .iter()
+            .map(|(name, error)| {
+                let mut pointer = format!("/fields/{name}");
+                for part in [&error.location, &error.field] {
+                    if !part.is_empty() {
+                        pointer.push('/');
+                        pointer.push_str(&part.replace('.', "/"));
+                    }
+                }
+                let text = if error.component.is_empty() {
+                    error.message.clone()
+                } else {
+                    format!("{}: {}", error.component, error.message)
+                };
+                format!("{pointer} (invalid): {text}")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return ToolError::invalid(format!("/fields/{field}"), message);
     }
     if let Some(invalid) = e.downcast_ref::<crate::content::InvalidFieldValues>()
         && let Some(first) = invalid.0.first()
     {
         return invalid_field_values(invalid, &first.field);
+    }
+    if let Some(not_owned) = e.downcast_ref::<owned_vocabulary::TermsNotOwned>()
+        && let Some((first, _)) = not_owned.0.first()
+    {
+        let message = not_owned
+            .0
+            .iter()
+            .map(|(field, message)| format!("/fields/{field} (terms_not_owned): {message}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return ToolError::invalid(format!("/fields/{first}"), message);
     }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
@@ -210,7 +244,7 @@ fn invalid_field_values(invalid: &crate::content::InvalidFieldValues, first: &st
 
 /// A retention window must be a whole number of days in range; `zero_clears`
 /// lets an update spell "keep it" as 0.
-fn check_retention(days: Option<i32>, zero_clears: bool) -> Result<(), ToolError> {
+pub(super) fn check_retention(days: Option<i32>, zero_clears: bool) -> Result<(), ToolError> {
     match days {
         Some(0) if zero_clears => Ok(()),
         Some(d) if !(1..=crate::content::MAX_RETENTION_DAYS).contains(&d) => {
@@ -225,9 +259,10 @@ fn check_retention(days: Option<i32>, zero_clears: bool) -> Result<(), ToolError
 
 /// An item-level access denial answers as "not found" so existence is not
 /// revealed; a write gate or field check refusal is the error it is.
-fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
+pub(super) fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
     if e.is::<WriteDenied>()
         || e.is::<crate::content::PageBuilderInvalid>()
+        || e.is::<owned_vocabulary::TermsNotOwned>()
         || e.is::<crate::content::InvalidFieldValues>()
     {
         return write_error(e);
@@ -250,9 +285,9 @@ fn machine_name(name: &str, param: &str) -> Result<(), ToolError> {
 }
 
 /// An object schema for a free form `fields` map.
-type FieldsMap = Option<serde_json::Map<String, Value>>;
+pub(super) type FieldsMap = Option<serde_json::Map<String, Value>>;
 
-fn fields_value(fields: FieldsMap) -> Option<Value> {
+pub(super) fn fields_value(fields: FieldsMap) -> Option<Value> {
     fields.map(Value::Object)
 }
 
@@ -384,9 +419,27 @@ struct ItemCreateInput {
     retention_days: Option<i32>,
     /// Dynamic fields as a JSON object (content type specific).
     fields: FieldsMap,
+    /// Revision log message. Omit it and the channel names itself.
+    log: Option<String>,
+    /// Show on the front page: 1 or 0. Needs the permission to publish.
+    promote: Option<i16>,
+    /// Stick to the top of lists: 1 or 0. Needs the permission to publish.
+    sticky: Option<i16>,
+    /// The author, when not the caller. Needs `administer content`.
+    author_id: Option<Uuid>,
+    /// Authored on, a Unix timestamp. Needs `administer content`.
+    created: Option<i64>,
+    /// The language code; omit it for the site's default.
+    language: Option<String>,
+    /// Create in this stage rather than the default stage.
+    stage_id: Option<Uuid>,
+    /// The workflow state to start in, for a type with a moderation workflow.
+    moderation_state: Option<String>,
+    /// The item's own comment setting: `open`, `closed` or `hidden`.
+    comment_mode: Option<String>,
 }
 
-fn check_title(title: &str) -> Result<(), ToolError> {
+pub(super) fn check_title(title: &str) -> Result<(), ToolError> {
     if title.len() > MAX_TITLE_LENGTH {
         return Err(ToolError::invalid(
             "/title",
@@ -403,8 +456,20 @@ fn item_create() -> Tool {
         "Create a new content item. Requires the content type and a title. Dynamic fields depend \
          on the content type schema. Returns the created item.",
         Effect::Write,
-        "create content",
+        ACCESS_CONTENT,
         |ctx: ToolContext, input: ItemCreateInput| async move {
+            // The type's own permission is as good as the site wide one, as the
+            // forms have always taken it.
+            if !ctx.user.authenticated {
+                return Err(ToolError::Unauthenticated);
+            }
+            if !(ctx.user.can("create content")
+                || ctx
+                    .user
+                    .can(&format!("create {} content", input.content_type)))
+            {
+                return Err(ToolError::forbidden("create content"));
+            }
             check_title(&input.title)?;
             check_retention(input.retention_days, false)?;
             if ctx.state.content_types().get(&input.content_type).is_none() {
@@ -416,23 +481,41 @@ fn item_create() -> Tool {
             let create = CreateItem {
                 item_type: input.content_type,
                 title: input.title,
-                author_id: ctx.user.id,
+                author_id: input.author_id.unwrap_or(ctx.user.id),
                 status: input.status,
-                promote: None,
-                sticky: None,
+                promote: input.promote,
+                sticky: input.sticky,
                 fields: fields_value(input.fields),
-                stage_id: None,
-                language: None,
-                log: Some(format!("Created via {}", ctx.channel.as_str())),
+                stage_id: input.stage_id,
+                language: input.language,
+                log: input
+                    .log
+                    .or_else(|| Some(format!("Created via {}", ctx.channel.as_str()))),
             };
             // The service runs the field and publish gates.
-            let item = ctx
+            let mut item = ctx
                 .state
                 .items()
-                .create_retained(create, None, None, input.retention_days, &ctx.user)
+                .create_retained(
+                    create,
+                    input.created,
+                    input.moderation_state.as_deref(),
+                    input.retention_days,
+                    &ctx.user,
+                )
                 .await
                 .map_err(write_error)?;
-            let mut item = item;
+            // The item's own comment setting is not revisioned: its own write
+            // once the create has succeeded.
+            if let Some(mode) = input.comment_mode.as_deref()
+                && let Err(e) = ctx
+                    .state
+                    .items()
+                    .set_comment_mode(item.id, mode, &ctx.user)
+                    .await
+            {
+                tracing::error!(error = %e, item_id = %item.id, "failed to set the new item's comment status");
+            }
             ctx.state
                 .items()
                 .filter_item_fields(&mut item, &ctx.user, "view")
@@ -442,6 +525,19 @@ fn item_create() -> Tool {
             ))
         },
     )
+    .with_input_gate(|user, input| {
+        let kind = input
+            .get("content_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if user.can("create content") || user.can(&format!("create {kind} content")) {
+            Ok(())
+        } else if user.authenticated {
+            Err(ToolError::forbidden("create content"))
+        } else {
+            Err(ToolError::Unauthenticated)
+        }
+    })
     .with_describe(|ctx: ToolContext, input: ItemCreateInput| async move {
         check_title(&input.title)?;
         if ctx.state.content_types().get(&input.content_type).is_none() {
@@ -490,6 +586,37 @@ struct ItemUpdateInput {
     /// Delete the item this many days after it was created (1 to 36500), or 0 to keep it
     /// indefinitely. Needs the `set item retention` permission. Omit to leave it.
     retention_days: Option<i32>,
+    /// Show on the front page: 1 or 0. Needs the permission to publish.
+    promote: Option<i16>,
+    /// Stick to the top of lists: 1 or 0. Needs the permission to publish.
+    sticky: Option<i16>,
+    /// A new author. Needs `administer content`.
+    author_id: Option<Uuid>,
+    /// A new authored on time, a Unix timestamp. Needs `administer content`.
+    created: Option<i64>,
+    /// Move the item to this stage.
+    stage_id: Option<Uuid>,
+    /// Save as a revision pending in this stage, over the stage's version of the item.
+    write_stage: Option<Uuid>,
+    /// The workflow state to move to, for a type with a moderation workflow.
+    moderation_state: Option<String>,
+    /// The item's own comment setting: `open`, `closed` or `hidden`.
+    comment_mode: Option<String>,
+}
+
+/// Whether a save was a revision pending in a stage rather than a change to
+/// the item's row: the save was in a stage, did not move the item, the item's
+/// row is on another stage, and the saved version is in the stage written.
+pub fn is_staged_revision(
+    write_stage: Option<Uuid>,
+    moves: bool,
+    row_stage: Uuid,
+    saved_stage: Uuid,
+) -> bool {
+    write_stage.is_some()
+        && !moves
+        && Some(row_stage) != write_stage
+        && Some(saved_stage) == write_stage
 }
 
 fn item_update() -> Tool {
@@ -506,35 +633,81 @@ fn item_update() -> Tool {
             }
             check_retention(input.retention_days, true)?;
             let id = input.id;
+            let live_write = input
+                .write_stage
+                .is_none_or(|s| s == crate::models::stage::LIVE_STAGE_ID);
+            // A save in a stage is built over the stage's version of the item.
+            let stored = ctx
+                .state
+                .items()
+                .load_in_stage(id, input.write_stage)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ToolError::not_found(format!("item not found: {id}")))?;
+            let row_stage = stored.stage_id;
+            // The window is on the item row, not in a stage: a different one
+            // asked for from a stage is refused rather than dropped.
+            if let Some(days) = input.retention_days
+                && !live_write
+                && stored.retention_days != (days != 0).then_some(days)
+            {
+                return Err(ToolError::invalid(
+                    "/retention_days",
+                    "The retention window can only be changed on the live site, not in a stage.",
+                ));
+            }
             // Set first, so the save's new revision carries the window.
-            if let Some(days) = input.retention_days {
+            if let Some(days) = input.retention_days
+                && live_write
+            {
                 ctx.state
                     .items()
                     .set_retention(id, (days != 0).then_some(days), &ctx.user)
                     .await
-                    .map_err(|e| item_error(e, id))?;
+                    .map_err(|e| match e.downcast_ref::<WriteDenied>() {
+                        Some(_) => write_error(e),
+                        None => item_error(e, id),
+                    })?;
             }
+            let moves = input.stage_id.is_some_and(|to| to != row_stage);
             let update = UpdateItem {
-                author_id: None,
-                created: None,
-                stage_id: None,
+                author_id: input.author_id,
+                created: input.created,
+                stage_id: input.stage_id,
                 title: input.title,
                 status: input.status,
-                promote: None,
-                sticky: None,
+                promote: input.promote,
+                sticky: input.sticky,
                 fields: fields_value(input.fields),
                 log: input
                     .log
                     .or_else(|| Some(format!("Updated via {}", ctx.channel.as_str()))),
             };
-            let item = ctx
+            let mut item = ctx
                 .state
                 .items()
-                .update(id, update, &ctx.user)
+                .update_moderated_in(
+                    id,
+                    update,
+                    input.moderation_state.as_deref(),
+                    input.write_stage,
+                    &ctx.user,
+                )
                 .await
                 .map_err(|e| item_error(e, id))?
                 .ok_or_else(|| ToolError::not_found(format!("item not found: {id}")))?;
-            let mut item = item;
+            // The comment setting is on the item row, not revisioned: a stage's
+            // edit of a Live item leaves it as it is.
+            let staged = is_staged_revision(input.write_stage, moves, row_stage, item.stage_id);
+            if let Some(mode) = input.comment_mode.as_deref().filter(|_| !staged)
+                && let Err(e) = ctx
+                    .state
+                    .items()
+                    .set_comment_mode(id, mode, &ctx.user)
+                    .await
+            {
+                tracing::error!(error = %e, item_id = %id, "failed to set the item's comment status");
+            }
             ctx.state
                 .items()
                 .filter_item_fields(&mut item, &ctx.user, "view")
