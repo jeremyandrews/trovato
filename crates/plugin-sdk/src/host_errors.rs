@@ -461,6 +461,11 @@ pub const ERR_AI_OPERATION_UNSUPPORTED: i32 = -41;
 /// `get-item` does **not** return this: a denied read is indistinguishable from
 /// a missing item there, and writes `null` exactly as a missing id does, so a
 /// plugin cannot use the error to confirm that a draft exists.
+///
+/// The structured `db` writes return it too, on a blog's own host, for a row
+/// of a table that takes its item's blog (`book_page`, `item_translation`,
+/// `editing_lock`, `doc_ingest_status`) that names an item the blog does not
+/// hold.
 pub const ERR_ITEM_ACCESS_DENIED: i32 = -60;
 
 /// An `item-api` call was made from a **background** dispatch context — cron

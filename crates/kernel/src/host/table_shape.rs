@@ -31,9 +31,9 @@ pub struct Column {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableShape {
     columns: HashMap<String, Column>,
-    /// The column sets of every unique index over plain columns with no
-    /// predicate, primary key included: the keys an `ON CONFLICT (...)` can
-    /// name.
+    /// The key column sets of every unique index over plain columns with no
+    /// predicate, primary key included (an INCLUDE column is not part of
+    /// the key): the keys an `ON CONFLICT (...)` can name.
     unique_keys: Vec<BTreeSet<String>>,
 }
 
@@ -102,7 +102,8 @@ const SHAPE_SQL: &str = "SELECT \
               FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
               WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '[]'::jsonb), \
     COALESCE((SELECT jsonb_agg(k.cols) FROM ( \
-                SELECT (SELECT jsonb_agg(a.attname) FROM unnest(i.indkey::int2[]) AS n(attnum) \
+                SELECT (SELECT jsonb_agg(a.attname) \
+                        FROM unnest((i.indkey::int2[])[0:i.indnkeyatts - 1]) AS n(attnum) \
                         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = n.attnum) AS cols \
                 FROM pg_index i \
                 WHERE i.indrelid = c.oid AND i.indisunique AND i.indpred IS NULL \

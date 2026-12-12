@@ -59,7 +59,8 @@ underscores, starting with a letter.
 - A table of the plugin's own whose rows each belong to one blog goes in
   `blog_tables` as well as `db_tables`: on a blog's host the structured `db`
   calls then read and store that blog only, and raw SQL naming it is refused
-  there (`docs/plugin-capabilities.md#blog_tables`).
+  there, except over the four tables stamped with their item's blog
+  (`docs/plugin-capabilities.md#blog_tables`).
 - The migrations the manifest lists follow the kernel's rule: each leaves the
   previous release working (`docs/design/upgrades-and-probes.md`, section 3).
 

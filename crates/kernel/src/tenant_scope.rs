@@ -225,6 +225,24 @@ pub const PLUGIN_BLOG_TABLES: &[&str] = &[
     "doc_ingest_status",
 ];
 
+/// The column of each [`PLUGIN_BLOG_TABLES`] table that names the item
+/// whose blog its trigger stores in `tenant_id`.
+pub const PLUGIN_BLOG_ITEM_COLUMNS: &[(&str, &str)] = &[
+    ("book_page", "item_id"),
+    ("item_translation", "item_id"),
+    ("editing_lock", "entity_id"),
+    ("doc_ingest_status", "item_id"),
+];
+
+/// The column naming the item whose blog a trigger stamps on `table`'s rows,
+/// for a [`PLUGIN_BLOG_TABLES`] table.
+pub fn plugin_blog_item_column(table: &str) -> Option<&'static str> {
+    PLUGIN_BLOG_ITEM_COLUMNS
+        .iter()
+        .find(|(name, _)| *name == table)
+        .map(|(_, column)| *column)
+}
+
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a
 /// per blog table ([`PER_BLOG_TABLES`]) or one whose rows name their blog
 /// ([`BLOG_TAGGED_TABLES`]).
@@ -310,6 +328,15 @@ pub fn is_network_only_table(table: &str) -> bool {
 /// Whether `table` holds one blog's rows (see [`PER_BLOG_TABLES`]).
 pub fn is_per_blog_table(table: &str) -> bool {
     PER_BLOG_TABLES.contains(&table)
+}
+
+/// Whether a gather, or a plugin's `query` call, over `table` lists only the
+/// request's blog's rows: a kernel per blog table (see [`is_per_blog_table`]),
+/// and, on a blog's own host, a table a loaded plugin declares per blog
+/// (BG54a). Off a blog's host a declared table is read as it was.
+pub fn gathers_per_blog(table: &str) -> bool {
+    is_per_blog_table(table)
+        || (on_blog_host() && is_declared_blog_table(&table.to_ascii_lowercase()))
 }
 
 /// `"{column} = '{tenant}'"` in a scope, `None` outside one: the tenant

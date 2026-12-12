@@ -809,7 +809,7 @@ impl GatherQueryBuilder {
     /// `exists` subqueries alike.
     fn tenant_visibility(&self, rel: &QueryRelationship) -> Option<Cond> {
         let tid = self.join_tenant_id?;
-        if !crate::tenant_scope::is_per_blog_table(&rel.target_table) {
+        if !crate::tenant_scope::gathers_per_blog(&rel.target_table) {
             return None;
         }
         let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));

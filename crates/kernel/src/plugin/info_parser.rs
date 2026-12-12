@@ -816,6 +816,17 @@ impl PluginInfo {
                         self.name
                     );
                 }
+                // The kernel names the table unquoted in its DDL and the
+                // backfill, where PostgreSQL folds it to lowercase: `Item`
+                // would be the kernel's `item`. A lowercase name is checked
+                // against the kernel's tables as PostgreSQL will read it.
+                if table.as_str() != table.to_ascii_lowercase() {
+                    anyhow::bail!(
+                        "plugin '{}' declares '{table}' in blog_tables: a table declared per \
+                         blog is named in lowercase",
+                        self.name
+                    );
+                }
                 if !caps.db_tables.contains(table) {
                     anyhow::bail!(
                         "plugin '{}' declares '{table}' in blog_tables but not in db_tables",
@@ -1903,6 +1914,12 @@ host_interfaces = ["http"]
                 "a network only table",
             ),
             (r#"["users"]"#, r#"["users"]"#, "a protected table"),
+            (
+                r#"["Item"]"#,
+                r#"["Item"]"#,
+                "a kernel table spelled in capitals, which PostgreSQL folds to item",
+            ),
+            (r#"["Notes"]"#, r#"["Notes"]"#, "not lowercase"),
         ] {
             assert!(
                 with_blog_tables(db_tables, blog_tables).is_err(),

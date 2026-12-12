@@ -772,9 +772,12 @@ fn scoping_for(
         return Ok(Scoping::Open);
     }
     match shape.and_then(|shape| shape.tenant()) {
+        // A `NULL` blog is the network's, read by every blog, only on the
+        // kernel's tables that say so (group types, gathers); a plugin's
+        // table whose `tenant_id` may be `NULL` keeps those rows from a blog.
         Some(tenant) => Ok(Scoping::Blog {
             blog,
-            shared: tenant.nullable,
+            shared: tenant.nullable && crate::tenant_scope::is_refused_on_blog_host(table),
         }),
         None => Err(refused("it holds blog rows but has no tenant_id")),
     }
@@ -803,8 +806,7 @@ async fn context(
             host_errors::ERR_SQL_FAILED
         };
         let mut shape = table_shape::of(pool, table).await.map_err(failed)?;
-        // A shape kept from before another server made the table per blog.
-        if scoped_here && shape.as_ref().is_some_and(|shape| shape.tenant().is_none()) {
+        if scoped_here && wants_fresh_shape(&folded, shape.as_deref()) {
             shape = table_shape::refresh(pool, table).await.map_err(failed)?;
         }
         shape
@@ -813,6 +815,81 @@ async fn context(
     };
     let scoping = scoping_for(policy, table, shape.as_ref())?;
     Ok(Ctx { scoping, shape })
+}
+
+/// Whether the kept shape of a table scoped on a blog host is worth reading
+/// again: a plugin's declared table with no `tenant_id` yet, which another
+/// server's migration may have made per blog since. A kernel table's columns
+/// change only with a kernel release, so one with no `tenant_id`
+/// (`group_membership_role`) is refused without asking the catalog again.
+fn wants_fresh_shape(table: &str, shape: Option<&TableShape>) -> bool {
+    shape.is_some_and(|shape| shape.tenant().is_none())
+        && !crate::tenant_scope::is_kernel_scoped_table(table)
+}
+
+/// On a blog host, refuse a write to a trigger stamped table
+/// ([`crate::tenant_scope::PLUGIN_BLOG_TABLES`]) that names an item the blog
+/// does not hold. Their triggers store each row's item's blog over whatever
+/// the statement stamped, so a row naming another blog's item (or no item)
+/// would land on another blog. `values` is the row, or rows, written; with
+/// `required` every row must name its item (an insert), otherwise only a row
+/// that sets it is checked (an update, whose rows are the blog's already).
+async fn check_item_blog(
+    pool: &PgPool,
+    ctx: &Ctx,
+    table: &str,
+    values: &str,
+    required: bool,
+) -> std::result::Result<(), i32> {
+    let Some(blog) = ctx.blog() else {
+        return Ok(());
+    };
+    let Some(column) = crate::tenant_scope::plugin_blog_item_column(&table.to_ascii_lowercase())
+    else {
+        return Ok(());
+    };
+    let values: serde_json::Value =
+        serde_json::from_str(values).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
+    let rows: Vec<&serde_json::Value> = match &values {
+        serde_json::Value::Array(rows) => rows.iter().collect(),
+        row => vec![row],
+    };
+    let denied = || {
+        warn!(
+            table,
+            "plugin db write refused on a blog host: it names an item the blog does not hold"
+        );
+        host_errors::ERR_ITEM_ACCESS_DENIED
+    };
+    let mut items = std::collections::BTreeSet::new();
+    for row in rows {
+        match row.get(column) {
+            Some(serde_json::Value::String(item)) => {
+                items.insert(item.to_ascii_lowercase());
+            }
+            None if !required => {}
+            _ => return Err(denied()),
+        }
+    }
+    if items.is_empty() {
+        return Ok(());
+    }
+    let wanted: Vec<String> = items.into_iter().collect();
+    let held: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM item WHERE id::text = ANY($1) AND tenant_id = $2")
+            .bind(&wanted)
+            .bind(blog)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, table, "plugin db write could not check its items' blog");
+                host_errors::ERR_SQL_FAILED
+            })?;
+    if usize::try_from(held).ok() == Some(wanted.len()) {
+        Ok(())
+    } else {
+        Err(denied())
+    }
 }
 
 /// Check `table` as every structured call does, before any pool work.
@@ -910,6 +987,7 @@ async fn do_insert(
 ) -> std::result::Result<String, i32> {
     checked_table(policy, table)?;
     let ctx = context(policy, pool, table, any_text(data_json), false).await?;
+    check_item_blog(pool, &ctx, table, data_json, true).await?;
     let stmt = insert_stmt(policy, table, data_json, &ctx)?;
     // Bypass read-only guard since INSERT RETURNING needs row results.
     let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
@@ -976,6 +1054,7 @@ async fn do_update(
     checked_table(policy, table)?;
     let texts = any_text(data_json) || any_text(where_json);
     let ctx = context(policy, pool, table, texts, false).await?;
+    check_item_blog(pool, &ctx, table, data_json, false).await?;
     let stmt = update_stmt(policy, table, data_json, "{}", where_json, &ctx)?;
     do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
@@ -1240,6 +1319,7 @@ async fn do_upsert(
 ) -> std::result::Result<String, i32> {
     checked_table(policy, table)?;
     let ctx = context(policy, pool, table, any_text(data_json), true).await?;
+    check_item_blog(pool, &ctx, table, data_json, true).await?;
     let stmt = upsert_stmt(policy, table, data_json, conflict_json, &ctx)?;
     let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
     clear_and_bump_tables([table]).await;
@@ -1308,6 +1388,7 @@ async fn plan_op(
             let data = data.to_string();
             checked_table(policy, &table)?;
             let ctx = context(policy, pool, &table, any_text(&data), false).await?;
+            check_item_blog(pool, &ctx, &table, &data, true).await?;
             Planned {
                 stmt: insert_stmt(policy, &table, &data, &ctx)?,
                 answer: Answer::Row,
@@ -1324,6 +1405,7 @@ async fn plan_op(
             checked_table(policy, &table)?;
             let texts = any_text(&set) || any_text(&where_);
             let ctx = context(policy, pool, &table, texts, false).await?;
+            check_item_blog(pool, &ctx, &table, &set, false).await?;
             Planned {
                 stmt: update_stmt(policy, &table, &set, &add, &where_, &ctx)?,
                 answer: Answer::Rows { guard },
@@ -1350,6 +1432,7 @@ async fn plan_op(
             let (data, conflict) = (data.to_string(), conflict.to_string());
             checked_table(policy, &table)?;
             let ctx = context(policy, pool, &table, any_text(&data), true).await?;
+            check_item_blog(pool, &ctx, &table, &data, true).await?;
             Planned {
                 stmt: upsert_stmt(policy, &table, &data, &conflict, &ctx)?,
                 answer: Answer::Row,
@@ -1492,6 +1575,7 @@ async fn do_insert_many(
 ) -> std::result::Result<u64, i32> {
     checked_table(policy, table)?;
     let ctx = context(policy, pool, table, any_text(rows_json), false).await?;
+    check_item_blog(pool, &ctx, table, rows_json, true).await?;
     let stmt = insert_many_stmt(policy, table, rows_json, &ctx)?;
     do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
@@ -2498,16 +2582,20 @@ mod tests {
                 shared: false
             })
         );
-        // Scoping it needs the table's shape: with no database the batch
-        // gets that far, and no further.
-        let ops = r#"[{"op":"insert","table":"Item","data":{"title":"x"}}]"#;
-        let failed = crate::tenant_scope::scope(blog, async {
-            do_batch(&policy, &lazy_pool(), ops, 1024)
-                .await
-                .unwrap_err()
-        })
-        .await;
-        assert_eq!(failed, host_errors::ERR_SQL_FAILED);
+        // The statement a batch op over `Item` runs stores the blog, as one
+        // over `item` does.
+        let ctx = Ctx {
+            scoping: scoping.unwrap(),
+            shape: Some(shape),
+        };
+        let stmt = insert_stmt(&policy, "Item", r#"{"title":"x"}"#, &ctx).unwrap();
+        assert_eq!(
+            stmt.sql,
+            format!(
+                "INSERT INTO Item (title, tenant_id) VALUES ($1, '{}'::uuid) RETURNING *",
+                blog.tenant
+            )
+        );
     }
 
     /// A structured call on a per blog table is no longer refused on a blog
@@ -3165,6 +3253,45 @@ mod tests {
         assert_eq!(
             scoping_for(&policy, "item", Some(&notes)),
             Ok(Scoping::Open)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declared_table_never_shares_its_null_rows_with_a_blog() {
+        crate::tenant_scope::declare_plugin_blog_tables(["bg54_unit_nullable"]);
+        let nullable = Arc::new(TableShape::new(
+            [
+                ("slug", "text", true, false),
+                ("tenant_id", "uuid", false, true),
+            ],
+            [vec!["tenant_id", "slug"]],
+        ));
+        let policy = DbPolicy::from_parts("probe", ["bg54_unit_nullable".to_string()], false);
+        let blog = on_blog();
+        let answer = crate::tenant_scope::scope(blog, async {
+            scoping_for(&policy, "bg54_unit_nullable", Some(&nullable))
+        })
+        .await;
+        assert_eq!(
+            answer,
+            Ok(Scoping::Blog {
+                blog: blog.tenant,
+                shared: false
+            }),
+            "a plugin table's NULL tenant is no blog's, not every blog's"
+        );
+    }
+
+    #[test]
+    fn only_a_declared_table_without_tenant_id_is_read_from_the_catalog_again() {
+        let untagged = TableShape::new([("id", "uuid", false, false)], [vec!["id"]]);
+        let tagged = notes_shape();
+        assert!(wants_fresh_shape("bg54_unit_note", Some(&untagged)));
+        assert!(!wants_fresh_shape("bg54_unit_note", Some(&tagged)));
+        assert!(!wants_fresh_shape("bg54_unit_note", None));
+        assert!(
+            !wants_fresh_shape("group_membership_role", Some(&untagged)),
+            "a kernel table gains tenant_id only with a kernel release"
         );
     }
 

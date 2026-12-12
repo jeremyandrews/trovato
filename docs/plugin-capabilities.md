@@ -86,16 +86,26 @@ rows that each belong to one blog, and the kernel keeps them apart:
   only and may not set `tenant_id` (-14), and an upsert's conflict is the
   blog's row of the key. Off a blog's host nothing changes.
 - On a blog's own host, raw SQL naming the table is refused (-16) until raw
-  SQL is scoped too.
+  SQL is scoped too (BG54b). The exception is the four tables whose triggers
+  store each row's item's blog (`book_page`, `item_translation`,
+  `editing_lock`, `doc_ingest_status`): their plugins' raw SQL reads and
+  writes them by item on a blog's host as it did before they were declared.
+- On a blog's own host, a structured write to one of those four tables that
+  names an item the blog does not hold is refused (-60): the trigger would
+  store that item's blog.
 
 Each listed table must also be in `db_tables` and be created by the plugin's
-own migrations; a kernel table cannot be listed. A table in `db_tables`
+own migrations, in lowercase; a kernel table cannot be listed. A table in `db_tables`
 needs the `db` host interface unless it is also in `blog_tables`: a plugin
 whose tables only the kernel reads and writes declares them per blog without
 `db`, as `trovato_content_translation` does. A unique key widens to
 `(tenant_id, ...)`, so the plugin's own raw `ON CONFLICT (...)` over such a
 key must name `tenant_id` too; a structured upsert finds the widened key by
-itself.
+itself. The old key is gone once the kernel widens it, so a release that
+first lists a table with a unique key also ships its raw conflict targets
+with `tenant_id`, and the previous release of the plugin, which names the
+old key, cannot run against the widened table: list such a table in a
+release that is not served beside the one before it.
 
 The kernel's own per blog tables (items, comments, categories, aliases,
 menus, tiles, files, redirects, group types and the rest) are scoped the

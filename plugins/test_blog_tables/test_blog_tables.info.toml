@@ -22,4 +22,4 @@ blog_tables = ["bg54_note"]
 raw_sql = true
 
 [migrations]
-files = ["migrations/001_bg54_note.sql"]
+files = ["migrations/001_bg54_note.sql", "migrations/002_bg54_note_code.sql"]

@@ -133,8 +133,9 @@ async fn make_table_per_blog(conn: &mut PgConnection, table: &str) -> Result<Cha
         changed.added_column = true;
     }
 
-    // Every unique key that does not include tenant_id, rebuilt leading with
-    // it. A primary key is the row's identity and is left as it is, as is a
+    // Every unique key that does not include tenant_id among its key
+    // columns (a column an index only INCLUDEs makes nothing unique), rebuilt
+    // leading with it. A primary key is the row's identity and is left as it is, as is a
     // unique key a foreign key depends on (logged: rebuilding it would drop
     // the foreign key).
     let widen: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -163,7 +164,7 @@ async fn make_table_per_blog(conn: &mut PgConnection, table: &str) -> Result<Cha
                   END \
            FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid, t, tenant \
            WHERE i.indrelid = t.oid AND i.indisunique AND NOT i.indisprimary \
-             AND NOT tenant.attnum = ANY (i.indkey::int2[]) \
+             AND NOT tenant.attnum = ANY ((i.indkey::int2[])[0:i.indnkeyatts - 1]) \
              AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid) \
          ) keys ORDER BY name",
     )
@@ -221,9 +222,10 @@ pub struct AssignedRows {
 /// `dry_run` the rows are counted and nothing is written.
 ///
 /// Refused unless the plugin is `operator_assigned` and enabled on exactly
-/// that blog: only then are all its rows that blog's. A table whose trigger
-/// stores each row's blog itself (a book's pages take their item's) keeps
-/// what the trigger stores.
+/// that blog by the operator: only then are all its rows that blog's. A
+/// table whose trigger stores each row's blog itself (a book's pages take
+/// their item's) keeps what the trigger stores, and such a row is not
+/// counted as moved.
 ///
 /// # Errors
 ///
@@ -244,8 +246,11 @@ pub async fn assign_to_blog(
     let blog = crate::services::blog_roles::find_blog(pool, machine_name).await?;
 
     let mut tx = pool.begin().await?;
+    // Held exclusively until the commit: an operator's switch of the plugin
+    // on another blog, or a policy change, takes this row too, so none lands
+    // while the rows move.
     let policy: Option<String> =
-        sqlx::query_scalar("SELECT policy FROM plugin_blog_policy WHERE plugin = $1 FOR SHARE")
+        sqlx::query_scalar("SELECT policy FROM plugin_blog_policy WHERE plugin = $1 FOR UPDATE")
             .bind(plugin)
             .fetch_optional(&mut *tx)
             .await?;
@@ -257,9 +262,12 @@ pub async fn assign_to_blog(
             policy.as_deref().unwrap_or("required")
         );
     }
+    // An operator assigned plugin runs where the operator's own rows enable
+    // it; a row a blog's member set is kept across a policy change but runs
+    // nothing (`blog_plugins`).
     let blogs: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT tenant_id FROM plugin_tenant WHERE plugin = $1 AND enabled ORDER BY tenant_id \
-         FOR SHARE",
+        "SELECT tenant_id FROM plugin_tenant \
+         WHERE plugin = $1 AND enabled AND set_by = 'operator' ORDER BY tenant_id FOR SHARE",
     )
     .bind(plugin)
     .fetch_all(&mut *tx)
@@ -272,31 +280,23 @@ pub async fn assign_to_blog(
         );
     }
 
+    // Each row is moved, and counted only when it holds the blog afterwards:
+    // a table whose trigger stores each row's item's blog keeps a row of a
+    // network item on the network. A dry run moves them the same way and
+    // rolls back, so it counts exactly what the run would move.
     let mut moved = Vec::with_capacity(tables.len());
     for table in tables {
-        let rows = if dry_run {
-            let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT count(*) FROM {table} WHERE tenant_id = $1"
-            )))
-            .bind(DEFAULT_TENANT_ID)
-            .fetch_one(&mut *tx)
-            .await
-            .with_context(|| format!("failed to count the network's rows of '{table}'"))?;
-            u64::try_from(n).unwrap_or(0)
-        } else {
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {table} SET tenant_id = $1 WHERE tenant_id = $2"
-            )))
-            .bind(blog.id)
-            .bind(DEFAULT_TENANT_ID)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("failed to move the network's rows of '{table}'"))?
-            .rows_affected()
-        };
+        let landed: Vec<bool> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "UPDATE {table} SET tenant_id = $1 WHERE tenant_id = $2 RETURNING tenant_id = $1"
+        )))
+        .bind(blog.id)
+        .bind(DEFAULT_TENANT_ID)
+        .fetch_all(&mut *tx)
+        .await
+        .with_context(|| format!("failed to move the network's rows of '{table}'"))?;
         moved.push(AssignedRows {
             table: table.clone(),
-            rows,
+            rows: landed.iter().filter(|landed| **landed).count() as u64,
         });
     }
     if dry_run {

@@ -34,7 +34,7 @@ use trovato_kernel::plugin::{DbPolicy, PluginConfig, PluginInfo, PluginRuntime, 
 use trovato_kernel::tap::{RequestState, TapDispatcher, TapRegistry, UserContext};
 use trovato_kernel::tenant_scope::{self, Scope};
 use trovato_sdk::host_errors::{
-    ERR_DB_GUARD_UNMATCHED, ERR_PARAM_DESERIALIZE, ERR_TABLE_NOT_DECLARED,
+    ERR_DB_GUARD_UNMATCHED, ERR_ITEM_ACCESS_DENIED, ERR_PARAM_DESERIALIZE, ERR_TABLE_NOT_DECLARED,
 };
 use uuid::Uuid;
 use wasmtime::{Engine, Linker, Module, Store};
@@ -110,8 +110,10 @@ enum Kind {
 const OUT_AT: usize = 524_288;
 const OUT_MAX: usize = 262_144;
 
-/// A module that calls `trovato:kernel/db` `func` once with `args`.
+/// A module that calls `trovato:kernel/db` `func` once with `args`, or the
+/// function of another interface named `interface/func` (`query/run`).
 fn probe_wat(func: &str, args: &[&str], kind: Kind) -> String {
+    let (interface, func) = func.split_once('/').unwrap_or(("db", func));
     let mut data = String::new();
     let mut params = String::new();
     let mut pushes = String::new();
@@ -136,7 +138,7 @@ fn probe_wat(func: &str, args: &[&str], kind: Kind) -> String {
         Kind::Count => "i64",
     };
     format!(
-        "(module\n  (import \"trovato:kernel/db\" \"{func}\" (func $f (param{params}) (result {result})))\n  \
+        "(module\n  (import \"trovato:kernel/{interface}\" \"{func}\" (func $f (param{params}) (result {result})))\n  \
          (memory (export \"memory\") 16)\n{data}  (func (export \"run\") (result {result})\n    \
          (call $f{pushes})))"
     )
@@ -295,6 +297,19 @@ impl Calls<'_> {
             self.plugin,
             "batch",
             &[&ops.to_string()],
+            Kind::Out,
+        )
+        .await
+    }
+
+    /// `query.run` of a Gather definition, first page.
+    async fn query_run(&self, definition: Value) -> Answer {
+        call_in(
+            self.app,
+            self.scope,
+            self.plugin,
+            "query/run",
+            &[&definition.to_string(), "{}"],
             Kind::Out,
         )
         .await
@@ -538,8 +553,8 @@ fn the_declared_table_is_made_per_blog_with_its_unique_keys_widened() {
         .unwrap();
         assert_eq!(
             uniques.len(),
-            2,
-            "both unique keys are still there: {uniques:?}"
+            3,
+            "every unique key is still there: {uniques:?}"
         );
         for def in &uniques {
             assert!(
@@ -547,6 +562,13 @@ fn the_declared_table_is_made_per_blog_with_its_unique_keys_widened() {
                 "every unique key leads with tenant_id: {def}"
             );
         }
+        // A column the key only INCLUDEs stays out of the key.
+        assert!(
+            uniques
+                .iter()
+                .any(|def| def.contains("(tenant_id, code) INCLUDE (hits)")),
+            "the INCLUDE key widens on its key column: {uniques:?}"
+        );
         // The primary key is the row's identity and stays as it was.
         let pk: String = sqlx::query_scalar(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
@@ -766,6 +788,14 @@ fn on_a_blog_host_kernel_per_blog_tables_answer_only_that_blog() {
         assert!(items.code > 0, "select item on A: {items:?}");
         assert_eq!(items.body[0]["id"], json!(item_a.to_string()));
         assert_eq!(tenants_of(&items.body), vec![a.id]);
+        // A name spelled in another case is outside the plugin's allowlist,
+        // which names `item`: refused, never read unscoped.
+        let folded = on_a
+            .select(
+                json!({"table": "Item", "columns": ["id", "tenant_id"], "where": {"title": title}}),
+            )
+            .await;
+        assert_eq!(folded.code, i64::from(ERR_TABLE_NOT_DECLARED), "{folded:?}");
 
         let comments = on_a
             .select(json!({"table": "comment", "columns": ["id", "tenant_id"], "where": {"body": body}}))
@@ -1215,19 +1245,25 @@ async fn cli(args: &[&str]) -> Result<Vec<(String, u64)>, String> {
 }
 
 async fn set_policy(app: &TestApp, policy: &str, blogs: &[Uuid]) {
+    set_policy_of(app, FIXTURE, policy, blogs).await;
+}
+
+/// Store `plugin`'s blog policy and the operator's rows enabling it on
+/// `blogs`, replacing any it had.
+async fn set_policy_of(app: &TestApp, plugin: &str, policy: &str, blogs: &[Uuid]) {
     let now = chrono::Utc::now().timestamp();
     sqlx::query(
         "INSERT INTO plugin_blog_policy (plugin, policy, updated_at) VALUES ($1, $2, $3) \
          ON CONFLICT (plugin) DO UPDATE SET policy = EXCLUDED.policy",
     )
-    .bind(FIXTURE)
+    .bind(plugin)
     .bind(policy)
     .bind(now)
     .execute(&app.db)
     .await
     .unwrap();
     sqlx::query("DELETE FROM plugin_tenant WHERE plugin = $1")
-        .bind(FIXTURE)
+        .bind(plugin)
         .execute(&app.db)
         .await
         .unwrap();
@@ -1236,7 +1272,7 @@ async fn set_policy(app: &TestApp, policy: &str, blogs: &[Uuid]) {
             "INSERT INTO plugin_tenant (plugin, tenant_id, enabled, set_by, updated_at) \
              VALUES ($1, $2, true, 'operator', $3)",
         )
-        .bind(FIXTURE)
+        .bind(plugin)
         .bind(blog)
         .bind(now)
         .execute(&app.db)
@@ -1320,6 +1356,22 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
             assign(false).await.is_err(),
             "a blog's choice is not the operator's"
         );
+        // Refused: operator assigned, but A's only row is one a member set,
+        // which runs nothing under that policy.
+        set_policy(app, "operator_assigned", &[]).await;
+        sqlx::query(
+            "INSERT INTO plugin_tenant (plugin, tenant_id, enabled, set_by, updated_at) \
+             VALUES ($1, $2, true, 'blog', 0)",
+        )
+        .bind(FIXTURE)
+        .bind(a.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert!(
+            assign(false).await.is_err(),
+            "a member's row is not the operator's assignment"
+        );
         assert_eq!(notes(app, &run).await, before, "a refusal writes nothing");
 
         set_policy(app, "operator_assigned", &[a.id]).await;
@@ -1353,5 +1405,318 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
             after, expected,
             "the network's rows are A's now; B's is B's"
         );
+    });
+}
+
+// ── Tables stamped with their item's blog ─────────────────────────────
+
+/// A `book_page` row takes its item's blog from its trigger, so on A's host
+/// a structured write naming B's item (or no item) would put a row on B: it
+/// is refused, whichever call makes it, and one naming A's item is A's.
+#[test]
+fn a_structured_write_naming_another_blogs_item_is_refused_on_a_blog_host() {
+    run_test(async {
+        let app = host_app();
+        let (a, b, author) = two_blogs(app).await;
+        let title = format!("bg54a page {}", Uuid::now_v7().simple());
+        let item_a = item_on(app, a.id, &title, author).await;
+        let item_b = item_on(app, b.id, &title, author).await;
+        let on_a = Calls {
+            app,
+            scope: Some(on_host_of(a.id)),
+            plugin: "trovato_book",
+        };
+        let page = |item: Uuid| json!({"item_id": item.to_string(), "book_id": item.to_string(), "weight": 0});
+        let pages_of = |item: Uuid| async move {
+            let rows: Vec<Uuid> =
+                sqlx::query_scalar("SELECT tenant_id FROM book_page WHERE item_id = $1")
+                    .bind(item)
+                    .fetch_all(&app.db)
+                    .await
+                    .unwrap();
+            rows
+        };
+
+        let theirs = on_a.insert("book_page", page(item_b)).await;
+        assert_eq!(theirs.code, i64::from(ERR_ITEM_ACCESS_DENIED), "{theirs:?}");
+        let none = on_a
+            .insert(
+                "book_page",
+                json!({"book_id": item_a.to_string(), "weight": 0}),
+            )
+            .await;
+        assert_eq!(none.code, i64::from(ERR_ITEM_ACCESS_DENIED), "{none:?}");
+        let upserted = on_a
+            .upsert("book_page", page(item_b), json!({"target": ["item_id"]}))
+            .await;
+        assert_eq!(
+            upserted.code,
+            i64::from(ERR_ITEM_ACCESS_DENIED),
+            "{upserted:?}"
+        );
+        let many = on_a
+            .insert_many("book_page", json!([page(item_a), page(item_b)]))
+            .await;
+        assert_eq!(many.code, i64::from(ERR_ITEM_ACCESS_DENIED), "{many:?}");
+        let batch = on_a
+            .batch(json!([{"op": "insert", "table": "book_page", "data": page(item_b)}]))
+            .await;
+        assert_eq!(batch.code, i64::from(ERR_ITEM_ACCESS_DENIED), "{batch:?}");
+        assert!(pages_of(item_b).await.is_empty(), "nothing landed on B");
+        assert!(pages_of(item_a).await.is_empty(), "nor half a batch on A");
+
+        let ours = on_a.insert("book_page", page(item_a)).await;
+        assert!(ours.code > 0, "A's own item's page: {ours:?}");
+        assert_eq!(pages_of(item_a).await, vec![a.id]);
+
+        // Moving A's page onto B's item would move it to B.
+        let moved = on_a
+            .update(
+                "book_page",
+                json!({"item_id": item_b.to_string()}),
+                json!({"item_id": item_a.to_string()}),
+            )
+            .await;
+        assert_eq!(moved.code, i64::from(ERR_ITEM_ACCESS_DENIED), "{moved:?}");
+        let weighed = on_a
+            .update(
+                "book_page",
+                json!({"weight": 3}),
+                json!({"item_id": item_a.to_string()}),
+            )
+            .await;
+        assert_eq!(
+            weighed.code, 1,
+            "an update that keeps its item: {weighed:?}"
+        );
+        assert_eq!(pages_of(item_a).await, vec![a.id]);
+        assert!(pages_of(item_b).await.is_empty());
+    });
+}
+
+// ── Gathers over a declared table ─────────────────────────────────────
+
+/// A plugin's `query.run` over its declared table lists the request's
+/// blog's rows on a blog's host, and every row off it, as before.
+#[test]
+fn a_query_over_a_declared_table_lists_only_the_blogs_rows_on_its_host() {
+    run_test(async {
+        let app = host_app();
+        // The backfill moves the network's rows; this one is counted below.
+        let turn = NETWORK_ROWS.lock().await;
+        common::hold_until_cleanup(turn);
+        let (a, b, _) = two_blogs(app).await;
+        let run = run_marker(app);
+        for (slug, tenant) in [("net", DEFAULT_TENANT_ID), ("a", a.id), ("b", b.id)] {
+            sqlx::query("INSERT INTO bg54_note (slug, run, tenant_id) VALUES ($1, $2, $3)")
+                .bind(format!("{slug}-{run}"))
+                .bind(&run)
+                .bind(tenant)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        let definition = json!({
+            "base_table": "bg54_note",
+            "stage_aware": false,
+            "fields": [{"field_name": "slug"}],
+            "filters": [{"field": "run", "operator": "equals", "value": run}],
+            "sorts": [{"field": "slug", "direction": "asc"}],
+        });
+        let slugs = |answer: &Answer| -> Vec<String> {
+            assert!(answer.code > 0, "query.run: {answer:?}");
+            let mut slugs: Vec<String> = answer.body["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|row| row["slug"].as_str().expect("slug").to_string())
+                .collect();
+            slugs.sort();
+            slugs
+        };
+        let on_a = Calls {
+            app,
+            scope: Some(on_host_of(a.id)),
+            plugin: FIXTURE,
+        };
+        assert_eq!(
+            slugs(&on_a.query_run(definition.clone()).await),
+            vec![format!("a-{run}")]
+        );
+        let single_site = Calls {
+            app,
+            scope: None,
+            plugin: FIXTURE,
+        };
+        assert_eq!(
+            slugs(&single_site.query_run(definition).await),
+            vec![format!("a-{run}"), format!("b-{run}"), format!("net-{run}")]
+        );
+    });
+}
+
+// ── Unique keys with INCLUDE columns ───────────────────────────────────
+
+/// A key widened on its key column alone holds one row per blog, and a
+/// structured upsert on that column finds it, the INCLUDE column aside.
+#[test]
+fn a_widened_key_with_an_include_column_is_one_per_blog_and_found_by_upsert() {
+    run_test(async {
+        let app = host_app();
+        let (a, b, _) = two_blogs(app).await;
+        let run = run_marker(app);
+        let code = format!("code-{run}");
+        for blog in [a.id, b.id] {
+            let on = Calls {
+                app,
+                scope: Some(on_host_of(blog)),
+                plugin: FIXTURE,
+            };
+            let made = on
+                .insert(
+                    "bg54_note",
+                    json!({"slug": format!("{blog}-{run}"), "run": run, "code": code}),
+                )
+                .await;
+            assert!(made.code > 0, "one code on each blog: {made:?}");
+        }
+        let on_a = Calls {
+            app,
+            scope: Some(on_host_of(a.id)),
+            plugin: FIXTURE,
+        };
+        let upserted = on_a
+            .upsert(
+                "bg54_note",
+                json!({"slug": format!("{}-{run}", a.id), "run": run, "code": code, "hits": 5}),
+                json!({"target": ["code"], "update": ["hits"]}),
+            )
+            .await;
+        assert!(upserted.code > 0, "upsert on code: {upserted:?}");
+        let hits: Vec<(Uuid, i64)> =
+            sqlx::query_as("SELECT tenant_id, hits FROM bg54_note WHERE code = $1 ORDER BY hits")
+                .bind(&code)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(hits, vec![(b.id, 0), (a.id, 5)], "A's row only");
+    });
+}
+
+/// A unique index that only INCLUDEs `tenant_id` is still global, so the
+/// kernel widens it on its key columns.
+#[test]
+fn a_unique_key_that_only_includes_tenant_id_is_widened() {
+    run_test(async {
+        let app = host_app();
+        let table = format!("bg54_inc_{}", &Uuid::now_v7().simple().to_string()[24..]);
+        let dir = std::env::temp_dir().join(&table);
+        std::fs::create_dir_all(&dir).unwrap();
+        let migration = format!(
+            "CREATE TABLE {table} (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), slug TEXT, \
+             tenant_id UUID NOT NULL DEFAULT '{DEFAULT_TENANT_ID}');\n\
+             CREATE UNIQUE INDEX {table}_slug_uq ON {table} (slug) INCLUDE (tenant_id);\n"
+        );
+        std::fs::write(dir.join("001.sql"), &migration).unwrap();
+        let (db, dropped, scratch) = (app.db.clone(), table.clone(), dir.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP TABLE IF EXISTS {dropped}"
+            )))
+            .execute(&db)
+            .await;
+            let _ = std::fs::remove_dir_all(scratch);
+        });
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration.clone()))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let info = PluginInfo::parse_str(
+            &format!(
+                "name = \"bg54_probe\"\ndescription = \"d\"\nversion = \"1.0.0\"\n\n\
+                 [migrations]\nfiles = [\"001.sql\"]\n\n\
+                 [capabilities]\nhost_interfaces = [\"db\"]\n\
+                 db_tables = [\"{table}\"]\nblog_tables = [\"{table}\"]\n"
+            ),
+            &dir.join("bg54_probe.info.toml"),
+        )
+        .expect("probe manifest");
+        let mut conn = app.db.acquire().await.unwrap();
+        let changed = trovato_kernel::plugin::blog_tables::make_per_blog(
+            &mut conn,
+            "bg54_probe",
+            &info,
+            &dir,
+        )
+        .await
+        .expect("make per blog");
+        assert!(changed, "the key was widened");
+        let def: String = sqlx::query_scalar("SELECT pg_get_indexdef($1::regclass)")
+            .bind(format!("{table}_slug_uq"))
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert!(
+            def.contains("(tenant_id, slug) INCLUDE (tenant_id)"),
+            "the key leads with tenant_id: {def}"
+        );
+    });
+}
+
+// ── The backfill and trigger stamped tables ───────────────────────────
+
+/// A book page takes its item's blog: the backfill cannot move a page of a
+/// network item onto a blog, and does not count it as moved.
+#[test]
+fn the_backfill_counts_only_rows_that_land_on_the_blog() {
+    run_test(async {
+        let app = host_app();
+        let turn = NETWORK_ROWS.lock().await;
+        common::hold_until_cleanup(turn);
+        let (a, _, author) = two_blogs(app).await;
+        let title = format!("bg54a network page {}", Uuid::now_v7().simple());
+        let item = item_on(app, DEFAULT_TENANT_ID, &title, author).await;
+        sqlx::query(
+            "INSERT INTO book_page (item_id, book_id, parent_item_id, weight) \
+             VALUES ($1, $1, NULL, 0)",
+        )
+        .bind(item)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM plugin_tenant WHERE plugin = 'trovato_book'",
+                "DELETE FROM plugin_blog_policy WHERE plugin = 'trovato_book'",
+            ] {
+                let _ = sqlx::query(sql).execute(&db).await;
+            }
+        });
+        set_policy_of(app, "trovato_book", "operator_assigned", &[a.id]).await;
+        for dry_run in [true, false] {
+            let mut args = vec![
+                "plugin",
+                "blog-tables",
+                "trovato_book",
+                "--assign",
+                a.machine_name.as_str(),
+            ];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let counted = cli(&args).await.expect("the backfill runs");
+            assert_eq!(
+                counted,
+                vec![("book_page".to_string(), 0)],
+                "a page of a network item stays the network's (dry run: {dry_run})"
+            );
+        }
+        let tenant: Uuid = sqlx::query_scalar("SELECT tenant_id FROM book_page WHERE item_id = $1")
+            .bind(item)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(tenant, DEFAULT_TENANT_ID);
     });
 }

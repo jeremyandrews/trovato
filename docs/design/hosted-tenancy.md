@@ -520,7 +520,9 @@ from the catalog, once per table per process (`host::table_shape`):
   `NULL` means network wide (`group_type`, `gather_query`, `plugin_queue`
   and the other `BLOG_TAGGED_TABLES` whose column is nullable), it adds
   `(tenant_id = '<blog>' OR tenant_id IS NULL)`: the network's rows are
-  every blog's to read.
+  every blog's to read. Only the kernel's tables say so: a declared plugin
+  table whose `tenant_id` may be `NULL` keeps its `NULL` rows from every
+  blog.
 - An insert (and every row of `insert-many`) stores `tenant_id = '<blog>'`,
   whatever the plugin sent; a different value is overridden and logged.
 - An update or delete adds `tenant_id = '<blog>'` to its conditions, with no
@@ -545,7 +547,8 @@ same text.
 `[capabilities] blog_tables`, lists the plugin's own tables whose rows each
 belong to one blog. Adding a key is allowed by the frozen contract; no
 existing key changes. Each listed table must also be in `db_tables`, be a
-valid identifier and not be a kernel table (a per blog, blog tagged,
+valid identifier in lowercase (the kernel's DDL names it unquoted, where
+PostgreSQL folds `Item` to the kernel's `item`) and not be a kernel table (a per blog, blog tagged,
 network only or protected table), checked when the manifest loads, and must
 be created by the plugin's own migrations, checked when they run. After the
 plugin's migrations, on every start, the kernel makes each declared table
@@ -556,8 +559,8 @@ already per blog takes no lock:
 - `tenant_id UUID NOT NULL DEFAULT '<network tenant>'` (the kernel's
   `DEFAULT_TENANT_ID`) when the table has none, so every existing row, and
   every row of a single site, is the network's, as before;
-- every unique constraint and unique index that does not include
-  `tenant_id`, rebuilt from its own definition with `tenant_id` first, so two
+- every unique constraint and unique index that does not have `tenant_id`
+  among its key columns (an `INCLUDE` column makes nothing unique), rebuilt from its own definition with `tenant_id` first, so two
   blogs may each hold a row of one key. A primary key is the row's identity
   and stays as it is (a plugin keys rows by a generated id or by an item's,
   which no two blogs share), as does a unique key a foreign key depends on;
@@ -568,16 +571,31 @@ the same way (`ON CONFLICT (tenant_id, slug)`, the row's `tenant_id` the
 network's), so a single site's upsert keeps working after the key widens.
 A plugin's own raw SQL naming a widened key in `ON CONFLICT` must name
 `tenant_id` too: declaring a table with a non primary unique key is a change
-its raw SQL has to follow. No in tree plugin declares such a table.
+its raw SQL has to follow, and the plugin's previous release, which names
+the old key, cannot run against the widened table: such a declaration ships
+in a release that is not served beside the one before it. No in tree plugin
+declares such a table.
+
+**Gathers and `query.run`.** On a blog's own host a gather, and a plugin's
+`query.run`, over a declared table, as the base or a join, lists the
+request's blog's rows only, as over the kernel's per blog tables
+(`tenant_scope::gathers_per_blog`). Off a blog's host they read it as
+before.
 
 **The four plugin blog content tables** (`book_page`, `item_translation`,
 `editing_lock`, `doc_ingest_status`) stay trigger stamped: their triggers
 store the item's blog whatever writes the row. Their plugins declare them in
 `blog_tables` too, so one rule covers every table; the helper finds the
 column there and adds the index. Structured calls over them are now filtered
-by blog. Raw SQL over them stays open on a blog host, as part 10 left it,
-because the trigger stores the right blog and their plugins (the book, the
-document ingest) write them by raw SQL there.
+by blog. A structured write to one of them on a blog host that names an
+item the blog does not hold (or none) is refused with
+`ERR_ITEM_ACCESS_DENIED`: the trigger would store that item's blog, putting
+the row on another blog. Raw SQL over them stays open on a blog host, as
+part 10 left it: their plugins write them by raw SQL there (the book's
+outline, the document ingest's status on every item save), and refusing it
+would break both on a blog. That leaves a plugin's raw read of these four
+able to see another blog's rows, as it could before this part; closing it
+is raw SQL scoping's (BG54b).
 
 **Raw SQL (BG54b).** `query-raw` and `execute-raw` are not rewritten.
 `refuse_raw_per_blog_on_blog_host` refuses, on a blog host, raw SQL naming a
@@ -593,10 +611,13 @@ it declared its tables moves the network's rows onto that blog:
 `trovato plugin blog-tables <plugin> --assign <blog>` sets `tenant_id` to
 the blog on every row of the plugin's declared tables that holds the
 network tenant, in one transaction, and prints the count per table;
-`--dry-run` prints the counts and writes nothing. It refuses unless the
-plugin is `operator_assigned` and enabled on exactly that blog, because only
-then are all its rows that blog's. A trigger stamped table keeps what its
-trigger stores.
+`--dry-run` makes the same moves, counts them and rolls back. It refuses
+unless the plugin is `operator_assigned` and the operator's own rows enable
+it on exactly that blog (a member's row runs nothing under that policy),
+because only then are all its rows that blog's; it holds the policy row
+exclusively until it commits, so no switch lands meanwhile. A trigger
+stamped table keeps what its trigger stores, and a row the trigger keeps on
+the network is not counted as moved.
 
 **Left for later.** Raw SQL scoping and its property test (BG54b). Plugin
 timers, a plugin's network wide `tap_cron`, the startup registries, and the

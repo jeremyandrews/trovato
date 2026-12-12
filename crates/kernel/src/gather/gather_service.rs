@@ -1865,11 +1865,17 @@ impl GatherService {
         // stages, which the category API also shows a blog, are not listed
         // on a blog: failing closed.)
         let tenant_filter = crate::tenant_scope::current().filter(|scope| {
-            record_ctx
+            let kernel_table = record_ctx
                 .as_ref()
                 .is_none_or(|rc| rc.name == CATEGORY_TERM_RECORD_TYPE)
-                && crate::tenant_scope::is_per_blog_table(&builder_def.base_table)
-                && !(builder_def.network_wide && scope.network_host)
+                && crate::tenant_scope::is_per_blog_table(&builder_def.base_table);
+            // A plugin table declared per blog, a record type's included, is
+            // the request's blog's on a blog's own host (BG54a).
+            let declared = !scope.network_host
+                && crate::tenant_scope::is_declared_blog_table(
+                    &builder_def.base_table.to_ascii_lowercase(),
+                );
+            (kernel_table || declared) && !(builder_def.network_wide && scope.network_host)
         });
         // Joins onto a per blog table are the request's blog's whatever the
         // base table is: a shared base row (a redirect, a record) must not

@@ -448,7 +448,8 @@ let out = db::batch(&ops)?;                                       // ≤ 50 ops,
 ```
 A table whose rows each belong to one blog goes in `blog_tables` (and
 `db_tables`): on a blog's host the structured calls read and store that blog
-only, and raw SQL naming it is refused (-16).
+only, and raw SQL naming it is refused (-16), except over the four tables
+stamped with their item's blog ([plugin-capabilities.md](plugin-capabilities.md#blog_tables)).
 `raw_sql = true` opens `host::query_raw`/`execute_raw` with no viewer, stage or
 language; the admin listing and the boot log name every holder. Before asking
 for it, read [plugin-capabilities.md](plugin-capabilities.md#raw_sql).
