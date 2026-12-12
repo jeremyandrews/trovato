@@ -11134,6 +11134,83 @@ fn statements_missing_from(these: &[String], those: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The item type of the measured posts, one per measuring process. Not the
+/// fixture type the other tests share: the group tests hold network group
+/// types over that one, which make every item page of it on every blog read
+/// its group facts while they last, and the last test of a process to use it
+/// removes it, which a process measuring alone would do under the others.
+static SCALE_ITEM_TYPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// [`SCALE_ITEM_TYPE`]'s name, made on first use.
+fn scale_item_type() -> &'static str {
+    SCALE_ITEM_TYPE
+        .get_or_init(|| format!("bg4j_scale_{}", &Uuid::now_v7().simple().to_string()[24..]))
+}
+
+/// [`scale_item_type`] stored and known to each of `apps`, removed when the
+/// test ends, after the posts made later.
+async fn ensure_scale_item_type(apps: &[&TestApp]) {
+    let name = scale_item_type();
+    let Some(first) = apps.first() else {
+        return;
+    };
+    let db = first.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(name)
+            .execute(&db)
+            .await;
+    });
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+         VALUES ($1, 'BG4j scale post', 'Thousand blogs fixture type', true, 'Title', 'core', \
+         '{}'::jsonb) ON CONFLICT (type) DO NOTHING",
+    )
+    .bind(name)
+    .execute(&first.db)
+    .await
+    .expect("seed the scale item type");
+    for app in apps {
+        app.state
+            .content_types()
+            .replace(
+                name,
+                "BG4j scale post",
+                Some("Thousand blogs fixture type"),
+                json!({ "fields": [] }),
+            )
+            .await
+            .ok();
+    }
+}
+
+/// A published post of [`scale_item_type`] by `author` on `blog`, or on the
+/// single site (promoted, as [`create_item`] makes them) with `None`.
+async fn scale_post(app: &TestApp, blog: Option<Uuid>, title: &str, author: Uuid) -> Uuid {
+    let context = admin_context();
+    let create = app.state.items().create(
+        CreateItem {
+            item_type: scale_item_type().to_string(),
+            title: title.to_string(),
+            author_id: author,
+            status: Some(1),
+            promote: Some(i16::from(blog.is_none())),
+            sticky: Some(0),
+            fields: Some(json!({})),
+            stage_id: Some(LIVE_STAGE_ID),
+            language: Some("en".to_string()),
+            log: Some("tenant isolation test".to_string()),
+        },
+        &context,
+    );
+    match blog {
+        Some(blog) => tenant_scope::scope(scope_of(blog), create).await,
+        None => create.await,
+    }
+    .expect("a scale post")
+    .id
+}
+
 /// This process's resident memory in KiB.
 fn resident_kib() -> u64 {
     let out = std::process::Command::new("ps")
@@ -11218,10 +11295,11 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
 ///   item page of that type on every blog read its group facts.
 ///
 /// Every warm page the measurement keeps must have read its menus from the
-/// cache and no group facts. It failed with every warm page reading
-/// `menu_link` while the measurement shared the process and the Redis of the
-/// tests beside it, and with the blog pages reading group facts while it
-/// shared their database (B575j).
+/// cache, and every page showing only its own posts no group facts. It failed
+/// with every warm page reading `menu_link` while the measurement shared the
+/// process and the Redis of the tests beside it, and with the pages of its
+/// posts reading group facts while those posts were of the fixture item type
+/// the group tests use (B575j).
 #[test]
 fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
     const NAME: &str = NEIGHBOUR_TEST;
@@ -11272,6 +11350,13 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
                     "the warm {page} read its menus again, so a neighbour's cache \
                      clear reached the measurement: {statements:#?}"
                 );
+                // The single site's front page lists every promoted item of
+                // the single site, the other tests' among them, so whether it
+                // reads group facts is theirs to decide; every other page
+                // shows only the measurement's own posts.
+                if page == SINGLE_SITE_FRONT_PAGE {
+                    continue;
+                }
                 assert!(
                     !statements
                         .iter()
@@ -11302,6 +11387,9 @@ fn measure_a_thousand_blogs() {
     run_test(scale_measurement("measure_a_thousand_blogs", true, |_| {}));
 }
 
+/// [`ScaleStatements::warm_pages`]'s name for the single site's front page.
+const SINGLE_SITE_FRONT_PAGE: &str = "single site front page";
+
 /// The warm statements [`scale_run`] compared.
 struct ScaleStatements {
     single_item_page: Vec<String>,
@@ -11316,7 +11404,7 @@ impl ScaleStatements {
     fn warm_pages(&self) -> [(&'static str, &Vec<String>); 5] {
         [
             ("single site item page", &self.single_item_page),
-            ("single site front page", &self.single_front),
+            (SINGLE_SITE_FRONT_PAGE, &self.single_front),
             ("first blog's item page", &self.blog_item_page),
             ("first blog's front page", &self.blog_front),
             ("last blog's item page", &self.last_item_page),
@@ -11385,15 +11473,18 @@ fn measuring_alone(name: &str) -> bool {
 /// The thousand blogs measurement for the test `name`: [`scale_run`], then
 /// `check` on the statements it compared, in a process of its own.
 ///
-/// The measurement compares warm requests, so it must see no cache clear but
-/// its own. In this binary's process it could not: the config menu cache is
-/// one per process and every item update, URL alias and menu write of the
-/// tests beside it empties it at once, and their writes bump the cache
-/// generations in the Redis they share, which the measured apps' watchers
-/// act on. A burst of them during the last blog's samples made that blog's
-/// page read `menu_link` on most of them (B575j). So the test starts this
-/// binary again for itself alone (`--exact`, one thread), with its apps on a
-/// Redis database of their own, and fails with that process's output when
+/// The measurement compares warm requests, so nothing but its own requests
+/// may change what they run. Beside the other tests of this binary that
+/// failed three ways (B575j): the config menu cache is one per process, and
+/// every item update, URL alias and menu write of theirs empties it at once;
+/// their writes bump the cache generations in the Redis they share, which the
+/// measured apps' watchers act on; and a network group type the group tests
+/// hold over the fixture item type makes every blog's item page of that type
+/// read its group facts. Any of them lasting through the last blog's samples
+/// made that blog's page one statement longer on most of them. So the test
+/// starts this binary again for itself alone (`--exact`, one thread), with its
+/// apps on a Redis database of their own and its posts of an item type of
+/// their own ([`scale_item_type`]), and fails with that process's output when
 /// it fails.
 async fn scale_measurement(name: &str, full: bool, check: fn(&ScaleStatements)) {
     if measuring_alone(name) {
@@ -11451,11 +11542,10 @@ async fn scale_run(full: bool) -> ScaleStatements {
         let host = scale_app(true);
         let single = scale_app(false);
         let (admin, _) = admin_on(host, SCALE_NETWORK_HOST).await;
-        ensure_item_type(host).await;
-        ensure_item_type(single).await;
+        ensure_scale_item_type(&[host, single]).await;
 
         // The single site's own item: the statements a request costs today.
-        let single_item = create_item(single, "bg4j scale single site item", admin).await;
+        let single_item = scale_post(single, None, "bg4j scale single site item", admin).await;
         {
             let db = single.db.clone();
             defer_cleanup(move || async move {
@@ -11551,9 +11641,8 @@ async fn scale_run(full: bool) -> ScaleStatements {
         let mut items = vec![Uuid::nil(); SCALE_BLOGS];
         for (n, id) in ids.iter().enumerate() {
             if full || n == 0 || n == SCALE_BLOGS - 1 {
-                items[n] = item_on(host, *id, &format!("bg4j scale post {n}"), admin, json!({}))
-                    .await
-                    .expect("a post on each blog");
+                items[n] =
+                    scale_post(host, Some(*id), &format!("bg4j scale post {n}"), admin).await;
             }
         }
 
@@ -11649,7 +11738,7 @@ async fn scale_run(full: bool) -> ScaleStatements {
         // The same load on a single site of as many posts, for comparison.
         let mut single_items = Vec::with_capacity(SCALE_BLOGS);
         for n in 0..SCALE_BLOGS {
-            let id = create_item(single, &format!("bg4j scale single post {n}"), admin).await;
+            let id = scale_post(single, None, &format!("bg4j scale single post {n}"), admin).await;
             let db = single.db.clone();
             defer_cleanup(move || async move {
                 // The audit trail its create and the load's updates wrote.
