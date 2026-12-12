@@ -13,9 +13,7 @@ const PLUGIN: &str = env!("CARGO_PKG_NAME");
 /// Declare the shared route.
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuRoute> {
-    vec![
-        MenuRoute::route("GET", "/probe/:slug", "probe").title("Probe"),
-    ]
+    vec![MenuRoute::route("GET", "/probe/:slug", "probe").title("Probe")]
 }
 
 /// Answer with this plugin's name and the parameters it was handed.

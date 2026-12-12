@@ -415,7 +415,12 @@ fn a_second_plugin_of_one_shape_on_a_blog_is_refused() {
             .expect("A on the blog");
 
         let ran = trovato(&["blog", "plugin", "enable", &one, PLUGIN_B]).await;
-        assert_ne!(ran.code, Some(0), "enabling B was not refused: {}", ran.all());
+        assert_ne!(
+            ran.code,
+            Some(0),
+            "enabling B was not refused: {}",
+            ran.all()
+        );
         let said = format!("{}{}", ran.stdout, ran.stderr);
         assert!(
             said.contains(PLUGIN_A) && said.contains("/probe/") && said.contains("already serves"),
@@ -592,9 +597,9 @@ fn blog_domains_switch_and_go_from_the_cli() {
         let refused = trovato(&["blog", "domain", "remove", &machine, &custom]).await;
         assert_ne!(refused.code, Some(0), "{}", refused.all());
         assert!(
-            refused
-                .stderr
-                .contains("The primary domain cannot be removed. Make another domain primary first."),
+            refused.stderr.contains(
+                "The primary domain cannot be removed. Make another domain primary first."
+            ),
             "the screen's refusal: {}",
             refused.all()
         );

@@ -258,7 +258,7 @@ const REFUSED_PATH: &str =
 /// `/group/:slug` from another are one route to axum, which panics when asked
 /// to register both. [`served_api_entries`] groups them, this registers one
 /// route per shape, and the route picks the plugin per request
-/// ([`SharedRoute::choose`]): the one that runs on the request's blog, and
+/// (`SharedRoute::choose`): the one that runs on the request's blog, and
 /// off a blog the first in registry order (plugin weight, then name). Each
 /// plugin is handed the parameters under the names it declared.
 ///
@@ -843,12 +843,16 @@ fn registered_path(declared: &str, names: &mut HashMap<String, String>) -> Strin
             }
             Segment::Param(name) => {
                 prefix.push_str("{}");
-                let name = names.entry(prefix.clone()).or_insert_with(|| name.to_string());
+                let name = names
+                    .entry(prefix.clone())
+                    .or_insert_with(|| name.to_string());
                 out.push(format!("{{{name}}}"));
             }
             Segment::CatchAll(name) => {
                 prefix.push_str("{*}");
-                let name = names.entry(prefix.clone()).or_insert_with(|| name.to_string());
+                let name = names
+                    .entry(prefix.clone())
+                    .or_insert_with(|| name.to_string());
                 out.push(format!("{{*{name}}}"));
             }
         }
@@ -2447,10 +2451,17 @@ mod tests {
             .iter()
             .map(|(menu, reason)| format!("{} {}: {reason}", menu.plugin, menu.path))
             .collect();
-        assert!(skipped.is_empty(), "a shared shape is not skipped: {skipped:?}");
+        assert!(
+            skipped.is_empty(),
+            "a shared shape is not skipped: {skipped:?}"
+        );
         let paths: Vec<_> = served.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths.len(), 1, "one shape is one route: {paths:?}");
-        let plugins: Vec<_> = served[0].entries.iter().map(|m| m.plugin.as_str()).collect();
+        let plugins: Vec<_> = served[0]
+            .entries
+            .iter()
+            .map(|m| m.plugin.as_str())
+            .collect();
         assert_eq!(plugins, ["plugin_a", "plugin_b"], "both, in registry order");
         assert_eq!(served[0].shape, "/group/{}");
         assert_eq!(served[0].path, "/group/{id}", "named as first registered");
@@ -2510,12 +2521,19 @@ mod tests {
     /// path (405), but not a literal beside a parameter.
     #[test]
     fn the_kernel_probe_answers_for_the_kernels_paths() {
-        let probe = KernelProbe::new(&kernel_of(&["/user/login", "/item/{id}", "/static/{*path}"]));
+        let probe = KernelProbe::new(&kernel_of(&[
+            "/user/login",
+            "/item/{id}",
+            "/static/{*path}",
+        ]));
         assert!(probe.claims("GET", "/user/login"));
         assert!(probe.claims("POST", "/user/login"), "another method: 405");
         assert!(probe.claims("GET", "/item/{slug}"), "one shape");
         assert!(probe.claims("GET", "/static/{name}"), "under a catch all");
-        assert!(!probe.claims("GET", "/user/{name}"), "a literal is not a shape");
+        assert!(
+            !probe.claims("GET", "/user/{name}"),
+            "a literal is not a shape"
+        );
         assert!(!probe.claims("GET", "/free/{x}"));
         assert!(!KernelProbe::new(&Router::new()).claims("GET", "/user/login"));
     }
@@ -2651,7 +2669,10 @@ mod tests {
                 vec![declared("a", "GET", "/old/*rest")],
             ),
             ("a bare colon", vec![declared("a", "GET", "/bare/:")]),
-            ("an empty parameter", vec![declared("a", "GET", "/empty/{}")]),
+            (
+                "an empty parameter",
+                vec![declared("a", "GET", "/empty/{}")],
+            ),
             (
                 "a parameter inside a segment",
                 vec![
