@@ -1167,6 +1167,19 @@ fn the_ai_switch_hides_the_built_in_action_and_stops_the_call() {
         let who = b.editor().await;
         let path = format!("/admin/content/{item}/translate/it");
 
+        // The switch writes a site log row for each change; leave none behind,
+        // because the second run on this database would show them on
+        // `/admin/reports/log` (B597).
+        let log_pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query(
+                "DELETE FROM system_log WHERE log_type = 'ai_switch' \
+                 AND context->>'changed_by' = 'b319 test'",
+            )
+            .execute(&log_pool)
+            .await;
+        });
+
         let feature = trovato_kernel::services::ai_switch::AiFeature::Generation;
         app.state
             .ai_providers()
