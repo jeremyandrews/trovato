@@ -392,6 +392,7 @@ trovato-kernel::url_alias_test 4.5
 trovato-kernel::user_context_test 4.8
 trovato-kernel::user_data_coverage_test 4.6
 trovato-kernel::user_data_export_test 12.7
+trovato-kernel::user_export_plugins_test 38.2
 trovato-kernel::user_directory_by_name_host_test 0.5
 trovato-kernel::user_directory_host_test 0.3
 trovato-kernel::user_directory_test 10.4

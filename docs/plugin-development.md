@@ -617,6 +617,13 @@ See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
 | `tap_item_delete` | the item being deleted | ignored | Notification before the row is removed. It cannot abort the delete |
 | `tap_item_access` | `ItemAccessInput` | `AccessResult` | Control item visibility |
 
+#### Accounts
+
+| Tap | Input | Output | Description |
+|-----|-------|--------|-------------|
+| `tap_user_delete` | `{"user_id": "<uuid>"}` | `{"erase_column": "table.column"}` or nothing | Fires before the account row goes, so a plugin can name the column that keys its rows to the account and the kernel erases them in the same transaction |
+| `tap_user_export` | `{"user_id": "<uuid>"}` | a JSON array of `UserExportData` (`plugin_name`, `data_type`, `records`) | Called by the account data export job on every enabled plugin that implements it. Return only the asking account's rows. The kernel files the answer under the plugin's own name in `export.json`; a failing plugin is listed in `plugin_errors` and does not fail the export. See [user-data-export.md](user-data-export.md) |
+
 #### Forms
 
 | Tap | Input | Output | Description |

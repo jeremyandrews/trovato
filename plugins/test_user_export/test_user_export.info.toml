@@ -1,0 +1,13 @@
+name = "test_user_export"
+description = "B382b fixture: tap_user_export test double"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_user_export"]
+weight = 0
+
+[capabilities]
+host_interfaces = ["logging"]
