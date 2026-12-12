@@ -13,6 +13,7 @@ names. The struct is `PluginCapabilities` (`crates/kernel/src/plugin/info_parser
 [capabilities]
 host_interfaces = ["logging", "query", "item-api"]
 db_tables       = []         # tables beyond the ones the plugin's migrations create
+blog_tables     = []         # own tables whose rows each belong to one blog
 raw_sql         = false
 item_background = false
 ```
@@ -23,6 +24,7 @@ item_background = false
 |---|---|---|
 | `host_interfaces` | `[]` | The host interfaces the plugin's linker exposes. A call to one it did not declare cannot link. The names are in [the list below](#host-interfaces). |
 | `db_tables` | `[]` | Tables the `db` calls and `query` may reach beyond the ones the plugin's own migrations create. The kernel's protected tables (users, roles, tokens, site config, the plugin registry and the rest of the protected floor, `PROTECTED_TABLES` in `plugin/db_policy.rs`) are refused whatever this says. Content tables do not belong here: read content with `query`, write it with `item-api`. |
+| `blog_tables` | `[]` | The plugin's own tables whose rows each belong to one blog. See [`blog_tables`](#blog_tables). Added in 0.107.0 (BG54a). |
 | `raw_sql` | `false` | `db.query-raw` and `db.execute-raw`. See [`raw_sql`](#raw_sql). |
 | `item_background` | `false` | `item-api` and content reads through `query` from cron and the queue worker, where there is no user, with kernel authority. Without it those calls are refused (-61). |
 | `ai_background` | `false` | `ai-request` from cron and the queue worker, charged to the plugin's own budget. |
@@ -66,6 +68,44 @@ with conditions, `upsert`, `insert-many` up to 500 rows, and `batch`, up to 50 w
 kernel calls `tap_timer` when one is due. Its table, `scheduled_timer`, is on
 the protected floor: no `raw_sql` plugin reads or writes another owner's
 timers. See [plugin-timers.md](plugin-timers.md).
+
+## `blog_tables`
+
+On a hosted network one install serves many blogs. A table listed here holds
+rows that each belong to one blog, and the kernel keeps them apart:
+
+- After the plugin's migrations run, on every start, the kernel gives each
+  listed table a `tenant_id` column (the network tenant by default, so every
+  existing row and every row of a single site is the network's, as before),
+  an index on it, and every unique key and unique index rebuilt to lead with
+  it. The primary key is left as it is.
+- On a blog's own host, a structured `db` call (`select`, `insert`,
+  `insert-many`, `update`, `delete`, `upsert`, `batch`) over the table reads
+  only that blog's rows and stores that blog: an insert's `tenant_id` is the
+  blog's whatever the plugin sent, an update or delete reaches the blog's rows
+  only and may not set `tenant_id` (-14), and an upsert's conflict is the
+  blog's row of the key. Off a blog's host nothing changes.
+- On a blog's own host, raw SQL naming the table is refused (-16) until raw
+  SQL is scoped too.
+
+Each listed table must also be in `db_tables` and be created by the plugin's
+own migrations; a kernel table cannot be listed. A unique key widens to
+`(tenant_id, ...)`, so the plugin's own raw `ON CONFLICT (...)` over such a
+key must name `tenant_id` too; a structured upsert finds the widened key by
+itself.
+
+The kernel's own per blog tables (items, comments, categories, aliases,
+menus, tiles, files, redirects, group types and the rest) are scoped the
+same way on a blog's host without being listed, where a group type or a
+gather whose `tenant_id` is `NULL` is the network's: read by every blog,
+written by none.
+
+An operator whose plugin ran on one blog before it listed a table moves the
+network's rows onto that blog with
+`trovato plugin blog-tables <plugin> --assign <blog>` (`--dry-run` counts
+and writes nothing), allowed when the plugin is `operator_assigned` to that
+blog alone. The design is "Plugin storage per blog" in
+[hosted-tenancy.md](design/hosted-tenancy.md#plugin-storage-per-blog).
 
 ## `raw_sql`
 

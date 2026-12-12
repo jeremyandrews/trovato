@@ -459,6 +459,23 @@ pub struct PluginCapabilities {
     /// holding the `plugin-api` host capability may call any published function.
     #[serde(default)]
     pub public_functions: Vec<String>,
+
+    /// The plugin's own tables whose rows each belong to one blog (BG54a,
+    /// `docs/design/hosted-tenancy.md`, "Plugin storage per blog"). Optional;
+    /// absent or empty declares none.
+    ///
+    /// Each must also be in [`Self::db_tables`], be a valid SQL identifier and
+    /// not be a kernel table, checked when the manifest loads, and must be
+    /// created by the plugin's own migrations, checked when they run. After
+    /// the plugin's migrations the kernel gives each one a `tenant_id` (the
+    /// network tenant by default, so a single site is unchanged), an index on
+    /// it and every unique key led by it
+    /// ([`crate::plugin::blog_tables::make_per_blog`]). On a blog's own host
+    /// the structured `db` calls then read only that blog's rows of it and
+    /// store that blog, and raw SQL naming it is refused there until raw SQL
+    /// is scoped too (BG54b).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blog_tables: Vec<String>,
 }
 
 /// Configuration for plugin-declared SQL migrations.
@@ -782,6 +799,35 @@ impl PluginInfo {
                         self.name,
                         iface,
                         KNOWN_HOST_INTERFACES.join(", ")
+                    );
+                }
+            }
+        }
+
+        // Tables declared per blog (BG54a): the plugin's own, declared, and
+        // named so the kernel's DDL on them can name them.
+        if let Some(caps) = &self.capabilities {
+            for table in &caps.blog_tables {
+                if !is_valid_sql_identifier(table) {
+                    anyhow::bail!(
+                        "plugin '{}' declares '{table}' in blog_tables, which is not a valid \
+                         table name",
+                        self.name
+                    );
+                }
+                if !caps.db_tables.contains(table) {
+                    anyhow::bail!(
+                        "plugin '{}' declares '{table}' in blog_tables but not in db_tables",
+                        self.name
+                    );
+                }
+                if crate::tenant_scope::is_kernel_scoped_table(table)
+                    || crate::plugin::db_policy::is_protected_table(table)
+                {
+                    anyhow::bail!(
+                        "plugin '{}' declares '{table}' in blog_tables, which is a kernel \
+                         table: only a plugin's own tables are declared per blog",
+                        self.name
                     );
                 }
             }

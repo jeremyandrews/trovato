@@ -211,10 +211,11 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
 /// the item's blog, stored by a trigger whatever writes it, so the owning
 /// plugin's own SQL stores each row on the right blog without naming one.
 /// The plugins read and write them by item id, an item the request already
-/// reached on its blog, so unlike [`PER_BLOG_TABLES`] they stay open to
-/// their plugin on a blog host: refusing them would stop a book's outline
-/// or a document's conversion status from saving there. Filtering plugin
-/// SQL over them by blog waits for the host to scope plugin storage itself.
+/// reached on its blog, so unlike [`PER_BLOG_TABLES`] their raw SQL stays
+/// open to their plugin on a blog host: refusing it would stop a book's
+/// outline or a document's conversion status from saving there. A
+/// structured call over them is filtered by blog since BG54a
+/// ([`is_scoped_on_blog_host`]); raw SQL over them is scoped in BG54b.
 /// (`redirect`, the other plugin table that holds blog content, is in
 /// [`PER_BLOG_TABLES`] since part 3.)
 pub const PLUGIN_BLOG_TABLES: &[&str] = &[
@@ -229,6 +230,62 @@ pub const PLUGIN_BLOG_TABLES: &[&str] = &[
 /// ([`BLOG_TAGGED_TABLES`]).
 pub fn is_refused_on_blog_host(table: &str) -> bool {
     is_per_blog_table(table) || BLOG_TAGGED_TABLES.contains(&table)
+}
+
+/// Kernel tables keyed by blog that only the kernel's item writes change:
+/// the unique field claims (`item_unique`, BG11p4) and the item reference
+/// index (`item_reference`, BG15b). A plugin's structured call over them
+/// stays refused on a blog host (BG54a scopes the others instead).
+pub const KERNEL_WRITTEN_TABLES: &[&str] = &["item_unique", "item_reference"];
+
+/// The tables loaded plugins declare per blog (`[capabilities]
+/// blog_tables`, BG54a), every plugin's together: a table one plugin
+/// declares holds one blog's rows whichever plugin reaches it.
+static DECLARED_BLOG_TABLES: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Record `tables` as declared per blog by a loaded plugin. Only ever adds.
+pub fn declare_plugin_blog_tables<S: AsRef<str>>(tables: impl IntoIterator<Item = S>) {
+    let mut declared = DECLARED_BLOG_TABLES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for table in tables {
+        declared.insert(table.as_ref().to_ascii_lowercase());
+    }
+}
+
+/// Whether a loaded plugin declares `table` per blog.
+pub fn is_declared_blog_table(table: &str) -> bool {
+    DECLARED_BLOG_TABLES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(table)
+}
+
+/// Whether `table` is one of the kernel's tables that hold or name a blog,
+/// or that answer on the network only: never a plugin's to declare per
+/// blog.
+pub fn is_kernel_scoped_table(table: &str) -> bool {
+    is_refused_on_blog_host(table) || is_network_only_table(table)
+}
+
+/// Whether a plugin's structured call over `table` is filtered and stamped
+/// by the blog on a blog host (BG54a): the per blog, blog tagged and plugin
+/// blog content tables, and every table a loaded plugin declares per blog.
+pub fn is_scoped_on_blog_host(table: &str) -> bool {
+    is_refused_on_blog_host(table)
+        || PLUGIN_BLOG_TABLES.contains(&table)
+        || is_declared_blog_table(table)
+}
+
+/// Whether a plugin's raw SQL naming `table` is refused on a blog host:
+/// what [`is_refused_on_blog_host`] refuses, and every table a loaded plugin
+/// declares per blog except the trigger stamped [`PLUGIN_BLOG_TABLES`],
+/// until raw SQL is scoped itself (BG54b).
+pub fn is_raw_refused_on_blog_host(table: &str) -> bool {
+    is_refused_on_blog_host(table)
+        || (is_declared_blog_table(table) && !PLUGIN_BLOG_TABLES.contains(&table))
 }
 
 /// Network tables that record every blog's activity but carry no

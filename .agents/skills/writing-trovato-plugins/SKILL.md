@@ -56,6 +56,10 @@ underscores, starting with a letter.
   its `version` (`docs/design/Versioning.md`, "Plugin manifests").
 - Content tables do not belong in `db_tables`: read content with `query` and
   write it with `item-api` (`docs/plugin-capabilities.md`).
+- A table of the plugin's own whose rows each belong to one blog goes in
+  `blog_tables` as well as `db_tables`: on a blog's host the structured `db`
+  calls then read and store that blog only, and raw SQL naming it is refused
+  there (`docs/plugin-capabilities.md#blog_tables`).
 - The migrations the manifest lists follow the kernel's rule: each leaves the
   previous release working (`docs/design/upgrades-and-probes.md`, section 3).
 
