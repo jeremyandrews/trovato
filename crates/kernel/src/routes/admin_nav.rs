@@ -1214,8 +1214,11 @@ pub async fn status_line_at(
             })
         }
         Status::BlockedAccounts => {
-            let n = count("SELECT COUNT(*) FROM users WHERE status = 0")
-                .fetch_one(state.db())
+            let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM users WHERE status = 0{}",
+                crate::tenant_scope::sql_filter("tenant_id")
+            )))
+            .fetch_one(state.db())
                 .await
                 .map_err(failed)
                 .ok()?;

@@ -86,16 +86,23 @@ impl StoredUser {
     }
 }
 
-/// Refuse an account record in a run for one blog. Accounts are the whole
-/// network's, not one blog's (`users` has no `tenant_id`): a job for blog A
-/// that could create, change or delete an account could change one blog B's
-/// people sign in with. Accounts are imported in a run for the network's own
-/// site, the default tenant, which is what `trovato import` is without a blog.
-pub(crate) fn require_network(run: &Run<'_>) -> Result<()> {
-    if run.tenant != crate::models::tenant::DEFAULT_TENANT_ID {
+/// Refuse an account held by another tenant than the run's: a record names
+/// only the run's own accounts, as every other record names only its own
+/// site's rows. The refusal names the tenant that holds the id.
+async fn refuse_other_tenant(run: &mut Run<'_>, id: Uuid) -> Result<()> {
+    let holder: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT u.tenant_id, t.machine_name FROM users u \
+         JOIN tenant t ON t.id = u.tenant_id WHERE u.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up the user's tenant")?;
+    if let Some((tenant, name)) = holder
+        && tenant != run.tenant
+    {
         anyhow::bail!(
-            "accounts belong to the whole network, not one blog; import user records for the \
-             network's own site"
+            "user {id} belongs to the site '{name}', and an import writes only its own accounts"
         );
     }
     Ok(())
@@ -104,7 +111,7 @@ pub(crate) fn require_network(run: &Run<'_>) -> Result<()> {
 /// Import one `user` record.
 pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
-    require_network(run)?;
+    refuse_other_tenant(run, r.id).await?;
     let name = r.name.trim().to_string();
     let mail = r.mail.trim().to_string();
     let display_name = r.display_name.trim().to_string();
@@ -142,9 +149,12 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     .context("failed to look up the user")?;
 
     let taken: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM users WHERE lower(name) = lower($1) AND id <> $2")
-            .bind(&name)
-            .bind(r.id)
+        sqlx::query_scalar(
+            "SELECT id FROM users WHERE lower(name) = lower($1) AND id <> $2 AND tenant_id = $3",
+        )
+        .bind(&name)
+        .bind(r.id)
+        .bind(run.tenant)
             .fetch_optional(&mut *run.tx)
             .await
             .context("failed to look up the name")?;
@@ -156,9 +166,12 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     let taken: Option<Uuid> = if mail.is_empty() {
         None
     } else {
-        sqlx::query_scalar("SELECT id FROM users WHERE lower(mail) = lower($1) AND id <> $2")
-            .bind(&mail)
-            .bind(r.id)
+        sqlx::query_scalar(
+            "SELECT id FROM users WHERE lower(mail) = lower($1) AND id <> $2 AND tenant_id = $3",
+        )
+        .bind(&mail)
+        .bind(r.id)
+        .bind(run.tenant)
             .fetch_optional(&mut *run.tx)
             .await
             .context("failed to look up the email address")?
@@ -169,11 +182,20 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 
     let mut roles = Vec::new();
     for role in &r.roles {
-        let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM roles WHERE name = $1")
-            .bind(role)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up a role")?;
+        let id: Option<Uuid> = if run.tenant == crate::models::tenant::DEFAULT_TENANT_ID {
+            sqlx::query_scalar("SELECT id FROM roles WHERE name = $1 AND tenant_id IS NULL")
+                .bind(role)
+                .fetch_optional(&mut *run.tx)
+                .await
+        } else {
+            // A blog's account holds the blog's own roles.
+            sqlx::query_scalar("SELECT id FROM roles WHERE local_name = $1 AND tenant_id = $2")
+                .bind(role)
+                .bind(run.tenant)
+                .fetch_optional(&mut *run.tx)
+                .await
+        }
+        .context("failed to look up a role")?;
         match id {
             Some(id) => roles.push(id),
             None => anyhow::bail!("Role '{role}' not found."),
@@ -197,11 +219,14 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     };
     let missing_roles: Vec<Uuid> = {
         let held: Vec<Uuid> =
-            sqlx::query_scalar("SELECT role_id FROM user_roles WHERE user_id = $1")
-                .bind(r.id)
-                .fetch_all(&mut *run.tx)
-                .await
-                .context("failed to read the user's roles")?;
+            sqlx::query_scalar(
+                "SELECT role_id FROM user_roles WHERE user_id = $1 \
+                 UNION SELECT role_id FROM user_tenant_role WHERE user_id = $1",
+            )
+            .bind(r.id)
+            .fetch_all(&mut *run.tx)
+            .await
+            .context("failed to read the user's roles")?;
         roles.into_iter().filter(|r| !held.contains(r)).collect()
     };
     if stored.as_ref() == Some(&wanted) && missing_roles.is_empty() {
@@ -234,9 +259,9 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     } else {
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, is_admin, status, created, display_name, \
-             pass_changed) \
+             pass_changed, tenant_id) \
              VALUES ($1, $2, $3, $4, false, $5, to_timestamp($6), $7, \
-                      CASE WHEN $3 = '' THEN NULL ELSE NOW() END)",
+                      CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $8)",
         )
         .bind(r.id)
         .bind(&wanted.name)
@@ -245,9 +270,21 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .bind(wanted.status)
         .bind(wanted.created as f64)
         .bind(&wanted.display_name)
+        .bind(run.tenant)
         .execute(&mut *run.tx)
         .await
         .context("failed to insert the user")?;
+    }
+    if run.tenant != crate::models::tenant::DEFAULT_TENANT_ID {
+        // An account of a blog is a member of it.
+        sqlx::query(
+            "INSERT INTO user_tenant (user_id, tenant_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(r.id)
+        .bind(run.tenant)
+        .execute(&mut *run.tx)
+        .await
+        .context("failed to make the user a member")?;
     }
     // The security events every other path writes for the same changes,
     // built by the same functions, and queued for after the commit.
@@ -276,11 +313,21 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         )),
     }
     for role in missing_roles {
-        let granted = sqlx::query(
-            "INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
+        let granted = if run.tenant == crate::models::tenant::DEFAULT_TENANT_ID {
+            sqlx::query(
+                "INSERT INTO user_roles (user_id, role_id) SELECT $1, $2 \
+                 WHERE $3::uuid IS NOT NULL ON CONFLICT DO NOTHING",
+            )
+        } else {
+            // A blog account holds its blog's roles by its membership.
+            sqlx::query(
+                "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) \
+                 VALUES ($1, $3, $2) ON CONFLICT DO NOTHING",
+            )
+        }
         .bind(r.id)
         .bind(role)
+        .bind(run.tenant)
         .execute(&mut *run.tx)
         .await
         .context("failed to grant a role")?;
@@ -316,7 +363,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 /// is idempotent.
 pub(crate) async fn delete_user(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    require_network(run)?;
+    refuse_other_tenant(run, id).await?;
     let stored: Option<(bool, i16)> =
         sqlx::query_as("SELECT is_admin, status FROM users WHERE id = $1 FOR UPDATE")
             .bind(id)

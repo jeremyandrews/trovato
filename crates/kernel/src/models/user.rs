@@ -44,6 +44,11 @@ pub struct User {
     pub language: Option<String>,
     pub data: serde_json::Value,
 
+    /// The tenant the account belongs to: a blog, or the default tenant (the
+    /// network itself). An account signs in on its own tenant's host only.
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: Uuid,
+
     /// The grant of the API token this request came in by, set by
     /// `routes::helpers::session_user` and never stored: `None` for a person at a
     /// browser. [`crate::routes::helpers::user_context_for`] applies it.
@@ -80,6 +85,11 @@ pub struct User {
     /// [`crate::models::PasswordPolicy::expired`] reads it.
     #[serde(default, skip_serializing)]
     pub pass_changed: Option<DateTime<Utc>>,
+}
+
+/// The tenant an account belongs to when nothing else says: the network's.
+fn default_tenant_id() -> Uuid {
+    crate::models::tenant::DEFAULT_TENANT_ID
 }
 
 /// Input for creating a new user.
@@ -139,6 +149,14 @@ impl AccountBefore {
 }
 
 impl User {
+    /// Whether this account may be seen from the current request: it belongs to
+    /// the request's tenant, or is the anonymous account, which every tenant
+    /// has. Always true outside a `host` mode request. A session naming an
+    /// account for which this is false is signed out on that host.
+    pub fn in_scope(&self) -> bool {
+        self.id == ANONYMOUS_USER_ID || crate::tenant_scope::admits(self.tenant_id)
+    }
+
     /// Check if this is the anonymous user.
     pub fn is_anonymous(&self) -> bool {
         self.id == ANONYMOUS_USER_ID
@@ -151,11 +169,13 @@ impl User {
 
     /// Find a user by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .context("failed to fetch user by id")?;
+        let user = sqlx::query_as::<_, User>(AssertSqlSafe(crate::tenant_scope::scoped_account_sql(
+            "SELECT * FROM users WHERE id = $1/*ACCOUNT*/",
+        )))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch user by id")?;
 
         Ok(user)
     }
@@ -165,8 +185,10 @@ impl User {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ANY($1)")
-            .bind(ids)
+        sqlx::query_as::<_, User>(AssertSqlSafe(crate::tenant_scope::scoped_account_sql(
+            "SELECT * FROM users WHERE id = ANY($1)/*ACCOUNT*/",
+        )))
+        .bind(ids)
             .fetch_all(pool)
             .await
             .context("failed to fetch users by id")
@@ -185,8 +207,10 @@ impl User {
             return Ok(std::collections::HashMap::new());
         }
         let rows: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT id, name FROM users WHERE id = ANY($1)")
-                .bind(ids)
+            sqlx::query_as(AssertSqlSafe(crate::tenant_scope::scoped_account_sql(
+                "SELECT id, name FROM users WHERE id = ANY($1)/*ACCOUNT*/",
+            )))
+            .bind(ids)
                 .fetch_all(pool)
                 .await
                 .context("failed to fetch user names")?;
@@ -195,8 +219,9 @@ impl User {
 
     /// Find a user by username (case-insensitive).
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
-        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE LOWER(name) = LOWER($1)")
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE LOWER(name) = LOWER($1) AND tenant_id = $2")
             .bind(name)
+            .bind(crate::tenant_scope::write_tenant())
             .fetch_optional(pool)
             .await
             .context("failed to fetch user by name")?;
@@ -214,8 +239,9 @@ impl User {
         if mail.trim().is_empty() {
             return Ok(None);
         }
-        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE LOWER(mail) = LOWER($1)")
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE LOWER(mail) = LOWER($1) AND tenant_id = $2")
             .bind(mail)
+            .bind(crate::tenant_scope::write_tenant())
             .fetch_optional(pool)
             .await
             .context("failed to fetch user by mail")?;
@@ -230,8 +256,8 @@ impl User {
 
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin, display_name, pass_changed)
-            VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 = '' THEN NULL ELSE NOW() END)
+            INSERT INTO users (id, name, pass, mail, is_admin, display_name, pass_changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $7)
             RETURNING *
             "#,
         )
@@ -241,6 +267,7 @@ impl User {
         .bind(&input.mail)
         .bind(input.is_admin)
         .bind(&input.display_name)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
         .await
         .context("failed to create user")?;
@@ -271,8 +298,8 @@ impl User {
         let id = Uuid::now_v7();
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin, status, display_name, pass_changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $3 = '' THEN NULL ELSE NOW() END)
+            INSERT INTO users (id, name, pass, mail, is_admin, status, display_name, pass_changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $8)
             RETURNING *
             "#,
         )
@@ -283,6 +310,7 @@ impl User {
         .bind(input.is_admin)
         .bind(status)
         .bind(&input.display_name)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(executor)
         .await
         .context("failed to create user")?;
@@ -517,7 +545,9 @@ impl User {
 
     /// List all users.
     pub async fn list(pool: &PgPool) -> Result<Vec<Self>> {
-        let users = sqlx::query_as::<_, User>("SELECT * FROM users ORDER BY name")
+        let users = sqlx::query_as::<_, User>(AssertSqlSafe(crate::tenant_scope::scoped_sql(
+            "SELECT * FROM users WHERE 1=1/*TENANT*/ ORDER BY name",
+        )))
             .fetch_all(pool)
             .await
             .context("failed to list users")?;
@@ -541,7 +571,7 @@ impl User {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Self>, i64)> {
-        let mut condition = String::from(" WHERE 1=1");
+        let mut condition = format!(" WHERE 1=1{}", crate::tenant_scope::sql_filter("tenant_id"));
         let mut n = 0;
         if like.is_some() {
             n += 1;
@@ -601,8 +631,10 @@ impl User {
     /// List users with pagination.
     pub async fn list_paginated(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
         let users =
-            sqlx::query_as::<_, User>("SELECT * FROM users ORDER BY name LIMIT $1 OFFSET $2")
-                .bind(limit)
+            sqlx::query_as::<_, User>(AssertSqlSafe(crate::tenant_scope::scoped_sql(
+                "SELECT * FROM users WHERE 1=1/*TENANT*/ ORDER BY name LIMIT $1 OFFSET $2",
+            )))
+            .bind(limit)
                 .bind(offset)
                 .fetch_all(pool)
                 .await
@@ -613,7 +645,9 @@ impl User {
 
     /// Count all users.
     pub async fn count(pool: &PgPool) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(crate::tenant_scope::scoped_sql(
+            "SELECT COUNT(*) FROM users WHERE 1=1/*TENANT*/",
+        )))
             .fetch_one(pool)
             .await
             .context("failed to count users")?;
@@ -993,6 +1027,7 @@ mod tests {
             consent_version: None,
             data_retention_days: None,
             pass_changed: None,
+            tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,
             credential_grant: None,
             underlying_admin: false,
         }

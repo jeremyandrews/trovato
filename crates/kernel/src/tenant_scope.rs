@@ -378,6 +378,27 @@ pub fn scoped_sql(sql: &str) -> String {
     sql.replace("/*TENANT*/", &sql_filter("tenant_id"))
 }
 
+
+/// `sql` with [`sql_filter_account`] where the marker `/*ACCOUNT*/` stands.
+pub fn scoped_account_sql(sql: &str) -> String {
+    sql.replace("/*ACCOUNT*/", &sql_filter_account(""))
+}
+
+/// `" AND ({prefix}tenant_id = '{tenant}' OR {prefix}id = anonymous)"` in a
+/// scope, `""` outside one: the filter that keeps an account read to the
+/// accounts of the request's tenant. The anonymous account (the nil id, one
+/// row on the default tenant) is every tenant's, as it is the author of
+/// content with no owner. `prefix` is `""` or a table alias with its dot.
+pub fn sql_filter_account(prefix: &str) -> String {
+    match tenant() {
+        Some(tenant) => format!(
+            " AND ({prefix}tenant_id = '{tenant}'::uuid OR {prefix}id = '{}'::uuid)",
+            Uuid::nil()
+        ),
+        None => String::new(),
+    }
+}
+
 /// The tags the current request's blog sees, as an `AND` condition on
 /// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags, and
 /// the workflow stages (tags of the `stages` vocabulary), which every blog

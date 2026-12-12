@@ -122,15 +122,16 @@ impl ApiToken {
     pub async fn find_by_token(pool: &PgPool, raw_token: &str) -> Result<Option<Self>> {
         let token_hash = hash_token(raw_token);
 
-        let token = sqlx::query_as::<_, ApiToken>(
+        let token = sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT t.* FROM api_tokens t
             JOIN users u ON u.id = t.user_id
             WHERE t.token_hash = $1
               AND t.expires_at > NOW()
-              AND u.status = 1
+              AND u.status = 1{}
             "#,
-        )
+            crate::tenant_scope::sql_filter_account("u.")
+        )))
         .bind(&token_hash)
         .fetch_optional(pool)
         .await
@@ -143,15 +144,16 @@ impl ApiToken {
     /// owner is active. Asked on every call by the invoker, so a token revoked or
     /// expired a moment ago is refused now, with no cache to age out.
     pub async fn find_live(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result<Option<Self>> {
-        sqlx::query_as::<_, ApiToken>(
+        sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT t.* FROM api_tokens t
             JOIN users u ON u.id = t.user_id
             WHERE t.id = $1 AND t.user_id = $2
               AND t.expires_at > NOW()
-              AND u.status = 1
+              AND u.status = 1{}
             "#,
-        )
+            crate::tenant_scope::sql_filter_account("u.")
+        )))
         .bind(id)
         .bind(user_id)
         .fetch_optional(pool)

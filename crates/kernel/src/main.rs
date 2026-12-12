@@ -334,9 +334,14 @@ enum BlogAction {
         /// Human-readable name shown in network administration.
         #[arg(long)]
         name: Option<String>,
-        /// Username of the account that owns this blog.
+        /// Username of the blog's owner: an account made on the new blog,
+        /// holding the blog's owner role, with no password until one is set
+        /// with `trovato user reset-password --blog`.
         #[arg(long)]
         owner: String,
+        /// The owner account's email address (optional).
+        #[arg(long)]
+        owner_mail: Option<String>,
         /// An additional custom domain for this blog (added by a network
         /// administrator only, see `docs/design/hosted-tenancy.md`).
         #[arg(long)]
@@ -698,6 +703,25 @@ enum ExportAction {
         /// Write the records here instead of standard output.
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
+        /// Export this blog's groups (its machine name) rather than the
+        /// network's own site's.
+        #[arg(long)]
+        blog: Option<String>,
+    },
+    /// Write a blog's own accounts as `user` import records: id, name,
+    /// address, display name, status and creation date, with no password and
+    /// no roles. With `--blog`, that blog's accounts; without it, the
+    /// network's own (the default tenant's).
+    ///
+    /// Importing the file into the same blog (`trovato import --blog`)
+    /// reproduces the accounts, and importing it again changes nothing.
+    Users {
+        /// Write the records here instead of standard output.
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
+        /// Export this blog's accounts (its machine name).
+        #[arg(long)]
+        blog: Option<String>,
     },
 }
 
@@ -756,6 +780,11 @@ enum UserAction {
         /// New password (checked against the site's password policy). If
         /// omitted, reads from stdin.
         password: Option<String>,
+        /// The account of this blog (its machine name), not the network's.
+        /// An account belongs to one blog, or to the network; the same
+        /// username may be on both.
+        #[arg(long)]
+        blog: Option<String>,
     },
     /// Give a user a role.
     RoleAdd {
@@ -2347,7 +2376,11 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             };
             create_user_from_cli(&config, account, password).await?;
         }
-        UserAction::ResetPassword { username, password } => {
+        UserAction::ResetPassword {
+            username,
+            password,
+            blog,
+        } => {
             let password = match password {
                 Some(p) => p,
                 None => password_prompt::read_password_from_stdin("New password: ")?,
@@ -2360,7 +2393,8 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 anyhow::bail!("{msg}");
             }
 
-            let user = models::User::find_by_name(&pool, &username)
+            let scope = export_scope(&pool, blog.as_deref()).await?;
+            let user = tenant_scope::scope(scope, models::User::find_by_name(&pool, &username))
                 .await?
                 .context(format!("User '{username}' not found."))?;
 
@@ -2509,24 +2543,23 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
             machine_name,
             name,
             owner,
+            owner_mail,
             domain,
         } => {
-            let owner_user = models::User::find_by_name(&pool, &owner)
-                .await?
-                .with_context(|| format!("no such user: {owner}"))?;
-            let blog = services::tenant_service::create_blog(
+            let blog = services::tenant_service::create_blog_with_new_owner(
                 &pool,
                 name.as_deref().unwrap_or(&machine_name),
                 &machine_name,
-                owner_user.id,
+                &owner,
+                owner_mail.as_deref().unwrap_or_default(),
                 config.runtime.base_domain.as_deref(),
                 config.runtime.network_host.as_deref(),
                 domain.as_deref(),
             )
             .await?;
             println!(
-                "Created blog '{}' ({}), owned by '{}'.",
-                blog.tenant.name, blog.tenant.id, owner_user.name
+                "Created blog '{}' ({}), owned by '{}' (an account of the blog, with no password).",
+                blog.tenant.name, blog.tenant.id, owner.trim()
             );
             if let Some(primary) = &blog.primary_domain {
                 println!("Primary domain: {primary}");
@@ -4104,29 +4137,53 @@ fn write_images(
 }
 /// `trovato export`: write records in the import format.
 async fn run_export_command(action: ExportAction) -> Result<()> {
-    use std::io::Write;
     let config = Config::from_env().context("failed to load configuration")?;
     match action {
-        ExportAction::Groups { output } => {
+        ExportAction::Groups { output, blog } => {
             let pool = db::create_pool(&config).await?;
-            let records = import::export_groups(&pool).await?;
-            let mut text = String::new();
-            for record in &records {
-                text.push_str(&record.to_string());
-                text.push('\n');
-            }
-            match output {
-                Some(path) => {
-                    std::fs::write(&path, text)
-                        .with_context(|| format!("cannot write {}", path.display()))?;
-                    eprintln!("Wrote {} records to {}.", records.len(), path.display());
-                }
-                None => std::io::stdout()
-                    .lock()
-                    .write_all(text.as_bytes())
-                    .context("cannot write to standard output")?,
-            }
+            let scope = export_scope(&pool, blog.as_deref()).await?;
+            let records = tenant_scope::scope(scope, import::export_groups(&pool)).await?;
+            write_export(&records, output)?;
         }
+        ExportAction::Users { output, blog } => {
+            let pool = db::create_pool(&config).await?;
+            let scope = export_scope(&pool, blog.as_deref()).await?;
+            let records = tenant_scope::scope(scope, import::export_users(&pool)).await?;
+            write_export(&records, output)?;
+        }
+    }
+    Ok(())
+}
+
+/// The scope an export runs in: the blog's, or the network's own site.
+async fn export_scope(pool: &sqlx::PgPool, blog: Option<&str>) -> Result<tenant_scope::Scope> {
+    match blog {
+        Some(blog) => tenant_scope::of_blog(pool, blog).await,
+        None => Ok(tenant_scope::Scope {
+            tenant: models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        }),
+    }
+}
+
+/// Write export records, one JSON value per line, to `output` or standard output.
+fn write_export(records: &[serde_json::Value], output: Option<std::path::PathBuf>) -> Result<()> {
+    use std::io::Write;
+    let mut text = String::new();
+    for record in records {
+        text.push_str(&record.to_string());
+        text.push('\n');
+    }
+    match output {
+        Some(path) => {
+            std::fs::write(&path, text)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            eprintln!("Wrote {} records to {}.", records.len(), path.display());
+        }
+        None => std::io::stdout()
+            .lock()
+            .write_all(text.as_bytes())
+            .context("cannot write to standard output")?,
     }
     Ok(())
 }

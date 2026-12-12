@@ -198,17 +198,6 @@ fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
     }
 }
 
-/// The account `name_or_mail` names: its exact username, else its email
-/// address. The network administrator may learn whether an account exists.
-/// The anonymous account is never found: it is nobody.
-async fn find_account(state: &AppState, name_or_mail: &str) -> anyhow::Result<Option<User>> {
-    let user = match User::find_by_name(state.db(), name_or_mail).await? {
-        Some(user) => Some(user),
-        None => User::find_by_mail(state.db(), name_or_mail).await?,
-    };
-    Ok(user.filter(|user| !user.id.is_nil()))
-}
-
 /// How a policy is named on the screens.
 fn policy_label(policy: BlogPolicy) -> &'static str {
     match policy {
@@ -229,6 +218,7 @@ struct CreateValues {
     machine_name: String,
     name: String,
     owner: String,
+    owner_mail: String,
     domain: String,
 }
 
@@ -259,13 +249,22 @@ fn create_form(values: &CreateValues) -> crate::form::Form {
         .element(
             "owner",
             FormElement::textfield()
-                .title("Owner")
+                .title("Owner's username")
                 .description(
-                    "The exact username or email address of the account that owns the blog. It holds the blog's owner role.",
+                    "The username of the blog's owner. The blog gets its own account of this name, holding the blog's owner role; it has no password until one is set with `trovato user reset-password --blog`.",
                 )
                 .default_value(values.owner.clone())
                 .max_length(254)
                 .required()
+                .weight(2),
+        )
+        .element(
+            "owner_mail",
+            FormElement::textfield()
+                .title("Owner's email address")
+                .description("Optional. The owner account's address on this blog.")
+                .default_value(values.owner_mail.clone())
+                .max_length(254)
                 .weight(2),
         )
         .element(
@@ -354,6 +353,7 @@ async fn create_blog(
         machine_name: field(&posted, "machine_name"),
         name: field(&posted, "name"),
         owner: field(&posted, "owner"),
+        owner_mail: field(&posted, "owner_mail"),
         domain: field(&posted, "domain"),
     };
     let base_domain = state.runtime().base_domain.as_deref();
@@ -385,24 +385,13 @@ async fn create_blog(
     if values.name.is_empty() {
         errors.push(ValidationError::field("name", "Enter a display name."));
     }
-    let mut owner = None;
     if values.owner.is_empty() {
+        errors.push(ValidationError::field("owner", "Enter the owner's username."));
+    } else if values.owner.eq_ignore_ascii_case(crate::models::user::ANONYMOUS_DISPLAY_NAME) {
         errors.push(ValidationError::field(
             "owner",
-            "Enter the owner's username or email address.",
+            "That username is reserved. Choose another.",
         ));
-    } else {
-        match find_account(&state, &values.owner).await {
-            Ok(Some(account)) => owner = Some(account),
-            Ok(None) => errors.push(refusal_error(
-                &Refusal::NoSuchUser(uuid::Uuid::nil()),
-                "domain",
-            )),
-            Err(e) => {
-                tracing::error!(error = %e, "failed to look up the owner");
-                return render_server_error("The blog could not be created.");
-            }
-        }
     }
     let mut domain = None;
     if !values.domain.is_empty() {
@@ -431,15 +420,12 @@ async fn create_blog(
             Err(Ok(errors)) => return render_list(&state, &session, &user, &values, &errors).await,
             Err(Err(response)) => return response,
         };
-    let Some(owner) = owner else {
-        // `check` passed, so the owner was found.
-        return render_server_error("The blog could not be created.");
-    };
-    match tenant_service::create_blog(
+    match tenant_service::create_blog_with_new_owner(
         state.db(),
         &values.name,
         &values.machine_name,
-        owner.id,
+        &values.owner,
+        &values.owner_mail,
         base_domain,
         network_host,
         domain.as_deref(),
