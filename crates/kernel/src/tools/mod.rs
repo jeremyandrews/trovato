@@ -11,12 +11,14 @@ mod builtin;
 mod definition;
 mod error;
 mod invoke;
+mod item_ops;
 mod plugin;
 mod principal;
 pub mod proposals;
 mod registry;
 pub mod surface_allowlist;
 
+pub use builtin::is_staged_revision;
 pub use definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};
 pub use error::ToolError;
 pub use invoke::{
