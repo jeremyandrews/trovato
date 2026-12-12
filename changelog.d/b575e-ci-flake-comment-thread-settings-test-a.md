@@ -7,8 +7,8 @@ alone.
 The cause was in the test, not in the comment thread. It clears the user cache
 and counts the user reads of two pages of one item, and that item was written
 by the anonymous account, like every item the other tests of the binary
-render. The user cache is one per process, so another test's item page could
-load the anonymous account into it between the clear and the measured page:
+render. Every test of the binary shares one server state and so one user
+cache, and another test's item page could load the anonymous account into it between the clear and the measured page:
 that page read its author for free and the other did not. The pages read the
 same users; one of them had a read done for it.
 
