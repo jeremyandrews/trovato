@@ -11009,7 +11009,9 @@ const SCALE_BLOGS: usize = 1_000;
 static SCALE_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 static SCALE_DEFAULT_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// An app of its own, so the metrics it reads are its requests alone.
+/// An app of its own, so the metrics it reads are its requests alone, on a
+/// Redis database of its own ([`scale_redis_db`]). Built only in a process
+/// measuring alone ([`scale_measurement`]).
 fn scale_app(host: bool) -> &'static TestApp {
     let cell = if host { &SCALE_APP } else { &SCALE_DEFAULT_APP };
     cell.get_or_init(|| {
@@ -11019,6 +11021,8 @@ fn scale_app(host: bool) -> &'static TestApp {
                 TestApp::with_config(|config| {
                     // The timing layer keeps each statement's text.
                     config.runtime.profile_fingerprints = true;
+                    // No other test's generation bump reaches these apps.
+                    config.redis_url = scale_redis_url();
                     if host {
                         config.runtime.tenant_resolution = TenantResolution::Host;
                         config.runtime.network_host = Some(SCALE_NETWORK_HOST.to_string());
@@ -11213,7 +11217,7 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
 /// shared the process and the Redis of the tests beside it (B575j).
 #[test]
 fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
-    const NAME: &str = "a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement";
+    const NAME: &str = NEIGHBOUR_TEST;
     count_statements();
     run_test(async {
         /// Stops the neighbour however the measurement ends, a panic included.
@@ -11292,17 +11296,125 @@ impl ScaleStatements {
     }
 }
 
+/// The environment variable naming the test a process was started to
+/// measure alone (see [`scale_measurement`]).
+const MEASURE_ALONE_ENV: &str = "TROVATO_TEST_MEASURE_ALONE";
+
+/// The test that measures beside a neighbour clearing caches.
+const NEIGHBOUR_TEST: &str = "a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement";
+
+/// The Redis database the measured apps use: not the one the other tests
+/// share (their writes bump its cache generations), not the generation tests'
+/// (12) and not the performance tests' (13). [`NEIGHBOUR_TEST`] measures at
+/// the same time as the others and has 15, so neither empties the other's;
+/// the thousand blogs test and the benchmark, which never run together, have
+/// 14. Only this target uses them, and a target runs in one lane of a local
+/// run and one shard of CI.
+fn scale_redis_db() -> u32 {
+    match std::env::var(MEASURE_ALONE_ENV) {
+        Ok(name) if name == NEIGHBOUR_TEST => 15,
+        _ => 14,
+    }
+}
+
+/// `REDIS_URL` with the database number replaced by [`scale_redis_db`].
+fn scale_redis_url() -> String {
+    let base = trovato_test_utils::env::redis_url();
+    let (base, query) = base
+        .split_once('?')
+        .map_or((base.as_str(), None), |(b, q)| (b, Some(q)));
+    let after_scheme = base.find("://").map_or(0, |p| p + 3);
+    let host_part = match base[after_scheme..].find('/') {
+        Some(p) => &base[..after_scheme + p],
+        None => base,
+    };
+    let db = scale_redis_db();
+    match query {
+        Some(q) => format!("{host_part}/{db}?{q}"),
+        None => format!("{host_part}/{db}"),
+    }
+}
+
+/// Empty the measured apps' Redis database ([`scale_redis_db`]): its generation counters, epoch and whatever the
+/// measured apps cached.
+async fn flush_scale_redis() {
+    let client = redis::Client::open(scale_redis_url()).expect("the scale Redis URL");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("the scale Redis");
+    let _: () = redis::cmd("FLUSHDB")
+        .query_async(&mut conn)
+        .await
+        .expect("empty the scale Redis database");
+}
+
 /// Whether this process is measuring the test `name` alone.
 fn measuring_alone(name: &str) -> bool {
-    let _ = name;
-    false
+    std::env::var(MEASURE_ALONE_ENV).is_ok_and(|alone| alone == name)
 }
 
 /// The thousand blogs measurement for the test `name`: [`scale_run`], then
-/// `check` on the statements it compared.
+/// `check` on the statements it compared, in a process of its own.
+///
+/// The measurement compares warm requests, so it must see no cache clear but
+/// its own. In this binary's process it could not: the config menu cache is
+/// one per process and every item update, URL alias and menu write of the
+/// tests beside it empties it at once, and their writes bump the cache
+/// generations in the Redis they share, which the measured apps' watchers
+/// act on. A burst of them during the last blog's samples made that blog's
+/// page read `menu_link` on most of them (B575j). So the test starts this
+/// binary again for itself alone (`--exact`, one thread), with its apps on a
+/// Redis database of their own, and fails with that process's output when
+/// it fails.
 async fn scale_measurement(name: &str, full: bool, check: fn(&ScaleStatements)) {
-    let _ = name;
-    check(&scale_run(full).await);
+    if measuring_alone(name) {
+        // A bump that reached these apps would be acted on before the next
+        // sample rather than now and then: none must.
+        trovato_kernel::cache::generation::set_poll_interval_for_tests(
+            std::time::Duration::from_millis(10),
+        );
+        flush_scale_redis().await;
+        defer_cleanup(|| async { flush_scale_redis().await });
+        check(&scale_run(full).await);
+        return;
+    }
+    // The name libtest knows the test by: in a CI shard bundle the target is
+    // a module of the bundle, and its tests are named under it.
+    let exact = match module_path!().split_once("::") {
+        Some((_, target)) => format!("{target}::{name}"),
+        None => name.to_string(),
+    };
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let alone = name.to_string();
+    let command = exact.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args([
+                command.as_str(),
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(MEASURE_ALONE_ENV, alone)
+            .output()
+    })
+    .await
+    .expect("the measurement's process wait panicked")
+    .expect("start the measurement's process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    println!("{stdout}");
+    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{exact} failed in its own process; its output is above"
+    );
+    // A name that matched no test would pass on nothing.
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "the process measuring alone ran no test named {exact}"
+    );
 }
 
 /// The statement comparison, and with `full` the measurements.
