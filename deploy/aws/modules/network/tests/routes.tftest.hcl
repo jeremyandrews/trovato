@@ -22,7 +22,7 @@ variables {
 }
 
 run "default_routes" {
-  command = plan
+  command = apply
 
   assert {
     condition     = length(aws_route_table.public.route) == 0
@@ -37,7 +37,7 @@ run "default_routes" {
     error_message = "the public default route is not for 0.0.0.0/0"
   }
   assert {
-    condition     = aws_route.public_default.gateway_id != null
+    condition     = aws_route.public_default.route_table_id == aws_route_table.public.id && aws_route.public_default.gateway_id == aws_internet_gateway.this.id
     error_message = "the public default route does not target the internet gateway"
   }
   assert {
@@ -45,7 +45,7 @@ run "default_routes" {
     error_message = "the private default route is not for 0.0.0.0/0"
   }
   assert {
-    condition     = aws_route.private_default.nat_gateway_id != null
+    condition     = aws_route.private_default.route_table_id == aws_route_table.private.id && aws_route.private_default.nat_gateway_id == aws_nat_gateway.this.id
     error_message = "the private default route does not target the NAT gateway"
   }
 }

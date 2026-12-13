@@ -10,10 +10,9 @@
 # table's whole route set and plans to delete routes AWS adds itself, so the
 # default routes are aws_route resources. Prod's tables also hold two routes
 # AWS added, gateway "GuardDuty" for 169.254.170.248/29 and fd00:ec2:6d00::/64,
-# presumably for GuardDuty runtime monitoring. No AWS page documents these two
-# routes; the nearest is
-# https://docs.aws.amazon.com/guardduty/latest/ug/runtime-monitoring-agent-connectivity.html
-# so treat them as AWS-managed and leave them alone.
+# that nothing in this repo creates. A search of the AWS documentation found no
+# page that documents these two routes, so they are treated as AWS-managed and
+# left alone.
 data "aws_availability_zones" "available" {
   state = "available"
 }
