@@ -1,0 +1,193 @@
+name: Flake gate
+
+# THE FLAKE GATE (B575n). Every test a pull request adds or changes, and
+# every test of a file whose helpers or fixtures it changes, runs 20 times
+# before it may merge: two processes at once on one database, Redis and
+# temporary directory, each at the runner's parallelism, beside the rest of
+# its target, in a shuffled order with a printed seed. One failure fails the
+# job. A pull request that changes no test passes in seconds, after the flake
+# lint. Required for merge; there is no label or variable that skips it for a
+# test. scripts/flake_gate.py has the selection and the run;
+# docs/testing-ci.md, "The flake gate", says how to read a failure.
+#
+# Its own workflow, with no path filter: ci.yml skips a Markdown only pull
+# request, and a required check that never reports would hold that pull
+# request forever. Here it reports, selecting nothing.
+#
+# It runs from the prebuilt binaries of Build tests in the CI run of the same
+# commit (scripts/ci-wait-prebuilt.sh --sha), as a Test shard does, so it
+# compiles nothing for an integration test; a selected unit test is built
+# here. Re-running the CI run's jobs after its artifact expired (a day) builds
+# it again; then re-run this one. Thirteen tests that each passed once on
+# their author's machine and flaked on `main` (B575a to B575m) are why it
+# exists.
+
+on:
+  pull_request:
+    branches: [main]
+  # By hand, on any branch: the gate against `main` for that branch's head,
+  # from the binaries of a ci.yml run dispatched on the same commit.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # The CI run's artifact, and its jobs' conclusions.
+  actions: read
+
+concurrency:
+  group: flake-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # As in ci.yml, so a unit test built here shares Build tests' cache.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  flake-gate:
+    name: Flake gate
+    runs-on: ubuntu-latest
+    # Catches a hang only. The wait for the CI run's Build tests has its own
+    # 50 minutes (the Test job's 40, and 10 for the run to appear); the gate
+    # takes about a minute for a pull request with a few new tests (B575n: 62
+    # s for five). A change that reaches every test (the fixture's `run_test`
+    # plumbing) runs a sample of 40 tests 20 times and every other test 5
+    # times, which is hours; the limit is the longest a hosted job may run.
+    timeout-minutes: 360
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: trovato
+          POSTGRES_PASSWORD: trovato
+          POSTGRES_DB: trovato_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
+      TROVATO_TEST_REQUIRE_PGVECTOR: "1"
+      REDIS_URL: redis://127.0.0.1:6379
+      RUST_LOG: warn
+      # As in Build tests, for a unit test built here and the shared cache key.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Every process's output, uploaded when the gate fails.
+      FLAKE_GATE_LOGS: ${{ github.workspace }}/target/flake-gate-logs
+    steps:
+      # The whole history, for the merge base with the pull request's base.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # A skip with no requirement switch, which CI would report green (a
+      # fixed temporary path is ci.yml's check, test-temp-paths-check.sh).
+      - name: Flake lint
+        run: ./scripts/flake-lint.sh
+      - name: Test the flake gate and the lint
+        run: python3 scripts/flake_gate_test.py
+
+      # From here on, `!cancelled()`: a lint finding does not hide what the
+      # gate finds, and the job fails if either does.
+      - name: Select the tests this change adds or changes
+        id: select
+        if: ${{ !cancelled() }}
+        env:
+          BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || 'origin/main' }}
+        run: |
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          ./scripts/flake-gate.sh --select-only --base "$BASE"
+
+      # Everything below only when the selection is not empty.
+      # The toolchain rust-toolchain.toml pins, the one ci.yml's
+      # RUST_TOOLCHAIN repeats (dtolnay/rust-toolchain reads neither).
+      - name: The pinned toolchain
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: wasm32-wasip1
+      - name: Key the cache on the dev profile
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        id: profile
+        run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      # Build tests' cache, restored and never saved, for a unit test built here.
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        with:
+          save-if: false
+          shared-key: profile-${{ steps.profile.outputs.hash }}-test
+      # What the Test job gives its tests, so a test that needs them runs
+      # here as it does there (see the Test job's notes in ci.yml).
+      - uses: actions/setup-node@v5
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        with:
+          node-version: 22
+      - name: Install the pinned Pagefind CLI for the index gates
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        run: |
+          curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP" pagefind
+          echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
+          echo "TROVATO_REQUIRE_PAGEFIND_CLI=1" >> "$GITHUB_ENV"
+      - name: Start MinIO for the S3 storage tests
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        run: ./scripts/ci-start-minio.sh
+
+      # The CI run of this commit (the pull request's head), and its Build
+      # tests' artifact: the Test job's wait, by the same script.
+      - name: Wait for Build tests of the CI run
+        id: wait
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        timeout-minutes: 50
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+        run: ./scripts/ci-wait-prebuilt.sh --sha "$SHA" "$EVENT"
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        with:
+          name: prebuilt-tests
+          path: ${{ runner.temp }}
+          run-id: ${{ steps.wait.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Unpack the tests
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        run: |
+          zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
+          rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
+          mkdir -p target/tmp
+
+      - name: Run the flake gate
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        env:
+          BASE: ${{ steps.select.outputs.base }}
+        run: |
+          start=$(date +%s)
+          ./scripts/flake-gate.sh --base "$BASE" --prebuilt target/ci-prebuilt/manifest.txt
+          echo "the flake gate's own run: $(( $(date +%s) - start )) s"
+      - name: Keep every process's output of a failed gate
+        if: ${{ failure() && steps.select.outputs.selected != '0' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-gate-logs
+          path: target/flake-gate-logs/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -176,6 +176,46 @@ pub fn hold_until_cleanup<G: Send + 'static>(guard: G) {
     defer_cleanup(move || async move { drop(guard) });
 }
 
+/// Hold `name` against every other process until the running test's cleanups
+/// have run: a PostgreSQL session advisory lock, on a connection of its own.
+///
+/// A file level `static LOCK: Mutex<()>` with [`hold_until_cleanup`] makes a
+/// test's turn exclusive inside one process only. Two processes of the same
+/// binary (two local lanes, the flake gate's two copies, two jobs on one
+/// database) each take their own mutex and change the shared row at once. A
+/// test that must change site wide state (a `site_config` key every test
+/// reads, the stock theme) takes this lock instead, or as well, under a name
+/// for that state, and every test that changes the state takes the same name.
+///
+/// Call it before registering any cleanup that touches the guarded state:
+/// cleanups run last-registered-first, so the lock is released after them.
+///
+/// # Panics
+///
+/// When the pool gives no connection or the lock statement fails.
+pub async fn hold_across_processes(db: &PgPool, name: &str) {
+    let mut conn = db
+        .acquire()
+        .await
+        .expect("a connection to hold the advisory lock on")
+        .detach();
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+        .bind(name)
+        .execute(&mut conn)
+        .await
+        .expect("pg_advisory_lock");
+    let name = name.to_owned();
+    defer_cleanup(move || async move {
+        // Closing the session would release the lock too; unlocking first
+        // hands it on without waiting for the server to see the close.
+        let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+            .bind(&name)
+            .execute(&mut conn)
+            .await;
+        let _ = sqlx::Connection::close(conn).await;
+    });
+}
+
 /// Drain and await every cleanup the finished test registered.
 ///
 /// One at a time, with the borrow released around each `block_on`, so a cleanup
@@ -1390,6 +1430,15 @@ pub fn with_conference_dates(mut fields: serde_json::Value) -> serde_json::Value
 /// rate-limit bucket, or a password.
 pub fn username(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::now_v7().simple())
+}
+
+/// A name no other test, and no other copy of this test, will ever use: for
+/// any row a test creates and owns (a config key, a type, a path alias), so
+/// two tests, or two processes running the same test, never write one row.
+/// Pair it with [`defer_cleanup`] to remove the row when the test ends.
+/// `prefix` plus 33 characters.
+pub fn owned_name(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::now_v7().simple())
 }
 
 /// The id of an already-created test user.
