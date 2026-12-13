@@ -14,19 +14,21 @@ apply is Jeremy's, by `deploy/aws/README.md`, and the scratch environment
 
 ## Goal
 
-Everything needed to stand trovato.blog up on AWS in one region with one
+Everything needed to stand the Trovato hosting network up on AWS in one region with one
 command once credentials exist: infrastructure as code for the cluster, managed
 Postgres, Redis and S3; Trovato keeping files in S3 so any number of pods can
 serve them; backups whose restore is proved by a drill; alerts that page only
 for what a human must fix; and a public status page that stays up when the
 platform is down. Nobody is woken at night for something that heals itself.
 
-trovato.blog is a hosted blog network (BG4, `docs/design/hosted-tenancy.md`)
+The Trovato hosting network, on `trovato.site`, is a hosted blog network (BG4, `docs/design/hosted-tenancy.md`)
 run from Italy by one operator, with Cloudflare in front (BG9 page cache, BG17
 custom domains). Readers are served from Cloudflare's cache, so the app can
 restart without readers noticing; writes and the admin need the app. Later work
 adds more regions, one install per region, with blogs moved between them by
 export and import, so nothing here assumes one region forever.
+
+The owner also holds `trovato.blog` and may add it later as a second base domain; nothing in 1.0 uses it.
 
 ## What `main` does today (rechecked at `fe9bdfde`)
 
@@ -192,7 +194,7 @@ tofu would wait for one and fail the apply.
 **RDS for PostgreSQL over Aurora.** Aurora's strengths (failover in about 30
 seconds against RDS's 60 to 120, storage that grows itself, cheap read
 replicas) are worth their price for a database that needs readers or cannot
-pause a minute. trovato.blog's readers are served by Cloudflare; a minute of
+pause a minute. The network's readers are served by Cloudflare; a minute of
 failover delays writes, which retry. RDS Multi-AZ is one standby billed with
 the instance ($0.145/h for `db.t4g.medium` in Milan); Aurora's equivalent is
 two instances ($0.081/h each) plus I/O charges or the I/O-Optimized premium.
@@ -361,7 +363,7 @@ directory, so single server and self hosted installs work exactly as before.
 - **Credentials are never Trovato settings.** The client reads the standard AWS
   sources: EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_FULL_URI`), IRSA web
   identity, the instance role, or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` for
-  a self hosted store. On trovato.blog there is no static key: the pod's role
+  a self hosted store. On the hosting network there is no static key: the pod's role
   is short lived and rotated by AWS. The client's `Debug` prints only the bucket
   and prefix, and errors name the bucket, never a credential.
 - **No credentials stops the start** (part 2). Before its write check the
@@ -484,9 +486,9 @@ BG16.
   restart picks up, with no volume mounts to reason about.
 - **Least privilege per service (EKS Pod Identity).** `trovato-web`:
   `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on
-  `arn:aws:s3:::<files-bucket>/files/*` (trovato.blog runs with `S3_PREFIX=files`,
+  `arn:aws:s3:::<files-bucket>/files/*` (the hosting network runs with `S3_PREFIX=files`,
   so nothing written outside `files/` is ever served), and `s3:ListBucket` on the
-  bucket with no condition (trovato.blog has one bucket per install, so it
+  bucket with no condition (the hosting network has one bucket per install, so it
   lists only its own keys; without `ListBucket` S3 answers a missing key with
   403 rather than 404, which Trovato reports as a store failure, and a
   `s3:prefix` condition probably does not help because a GET carries no
@@ -518,7 +520,7 @@ BG16.
   instead: the IAM user `trovato-ses-smtp` has no console password and one
   inline policy, `ses:SendRawEmail` from the site's verified sending
   identity only, with `aws:SourceIp` limited to the NAT gateway's address,
-  so a leaked password sends mail from trovato.blog's own network or not at
+  so a leaked password sends mail from the hosting network's own network or not at
   all; SES sending limits and the bounce and complaint alarms (morning items)
   cap what it could do. Rotation creates the second key as the rotation role,
   and the `CreateAccessKey` page excludes exactly that role and user, so a
@@ -749,7 +751,7 @@ BG16.
    days, not one late job), or point in time recovery disabled. Paged in
    daytime only (normal priority, which keeps quiet hours): point in time
    recovery covers the night.
-4. Certificate or DNS: trovato.blog not resolving, or the origin's TLS
+4. Certificate or DNS: trovato.site not resolving, or the origin's TLS
    handshake failing, from the external checker for 10 minutes. A failure
    seen through Cloudflare only (its DNS or edge certificate) is a morning
    item with a status page note, as in rule 1. The origin check needs the
@@ -801,13 +803,13 @@ AWS's EU regions and Cloudflare.
 ### 12. Status page: Upptime on GitHub Pages
 
 **Upptime** (https://github.com/upptime/upptime): a separate public repository
-whose GitHub Actions check trovato.blog, a sample blog, the admin sign-in page
+whose GitHub Actions check trovato.site, a sample blog, the admin sign-in page
 and `/health/ready` every 5 minutes, records incidents as GitHub issues, and
 publishes a static status page on GitHub Pages. **$0.** It runs on GitHub's
 infrastructure (Azure and GitHub's Pages CDN), so it stays up when AWS or
 Cloudflare's proxy is down. It is published at
 `https://trovato-status.github.io/` (or the organization's Pages address) and
-at `status.trovato.blog` through a **DNS-only** (not proxied) Cloudflare record;
+at `status.trovato.site` through a **DNS-only** (not proxied) Cloudflare record;
 the GitHub Pages address is the one printed in the on call guide and the
 customer notice, for the day Cloudflare's DNS itself is the problem. Chosen
 over Better Stack (its status pages run on AWS) and Instatus or UptimeRobot
@@ -990,7 +992,7 @@ by the management account (consolidated billing).
   the database's copies in the Frankfurt vault; files are kept against
   mistakes (versioning, the replica), not against a stolen admin session.
   Object Lock on the replica bucket would close that, at the price of
-  never deleting a file before its retention ends. Jeremy ruled on 2026-11-29: no Object Lock on the file replicas for now, to be decided again before trovato.blog takes real users. That role is itself kept as it is (`KeepTheAccessRole`):
+  never deleting a file before its retention ends. Jeremy ruled on 2026-11-29: no Object Lock on the file replicas for now, to be decided again before the hosting network takes real users. That role is itself kept as it is (`KeepTheAccessRole`):
   nobody in a member account may change whom it trusts, its policies or its
   tags, or delete it, or an admin of production could make it trust
   production and borrow the exemption; any change to it pages, whoever

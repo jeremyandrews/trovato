@@ -1008,9 +1008,9 @@ IDNA-folded) so the in-memory map is a direct `HashMap` lookup with no
 per-request normalisation beyond the request's own `Host` header.
 
 Creating a blog under the base domain (`BASE_DOMAIN` setting, e.g.
-`trovato.blog`) inserts one `tenant_domain` row at creation time —
+`trovato.site`) inserts one `tenant_domain` row at creation time —
 `{machine_name}.{BASE_DOMAIN}` — with `is_primary = true`; no separate
-provisioning step, no DNS work (wildcard DNS already points `*.trovato.blog`
+provisioning step, no DNS work (wildcard DNS already points `*.trovato.site`
 at the install). A custom domain is a second `tenant_domain` row, added only
 by a network administrator (CLI or admin screen — see "Creating a blog"),
 never by a blog owner — this keeps self-service domain proof (DNS TXT
@@ -1059,7 +1059,7 @@ in `crates/kernel`. Two cases, both documented in the operator guide
    custom domain (not itself a subdomain of the base domain, which the proxy
    already covers with the wildcard cert), `404` otherwise. This is exactly
    the guard the prompt asks for: a stranger signing up for
-   `yourname.trovato.blog` can never cause on-demand issuance, because that
+   `yourname.trovato.site` can never cause on-demand issuance, because that
    name already carries the wildcard cert and the endpoint only answers yes
    for administrator-added rows.
 
@@ -1178,7 +1178,7 @@ up among the blog's own accounts. (This section was written when accounts
 were network wide; the relying party below is unchanged and is BG40's.) The existing
 WebAuthn relying party is built once from the process-wide `SITE_URL`
 (`state.rs:1121-1128`) and stays that way: the RP ID is the network's
-registrable domain (e.g. `trovato.blog`), not a per-blog subdomain, because a
+registrable domain (e.g. `trovato.site`), not a per-blog subdomain, because a
 WebAuthn credential's RP ID must be a registrable domain suffix of every
 origin it is used from — binding credentials to the network's base domain,
 rather than to whichever blog a user first registered on, is what lets the
@@ -1193,8 +1193,8 @@ without a cross-origin ceremony this run does not build.
 
 **Amended in part 5 (BG4g): the code binds passkeys to `SITE_URL`'s own
 host, not to the base domain.** `services/webauthn.rs` `build_webauthn`
-takes the RP ID from `SITE_URL`'s host (`network.trovato.blog`, say, not
-`trovato.blog`) and the origin from `SITE_URL` exactly, without
+takes the RP ID from `SITE_URL`'s host (`trovato.site` when the network is at the apex, not
+a blog host) and the origin from `SITE_URL` exactly, without
 `allow_subdomains`. So a passkey ceremony on any blog host, under the base
 domain or not, fails the origin check, and passkeys work on the network
 host only. The relying party stays the network's, as decided; widening it

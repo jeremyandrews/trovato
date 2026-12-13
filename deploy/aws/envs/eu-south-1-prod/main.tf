@@ -1,4 +1,4 @@
-# trovato.blog's first region install: Milan, with copies in Frankfurt
+# The Trovato hosting network's first region install: Milan, with copies in Frankfurt
 # (docs/design/production-hosting.md, decision 1).
 
 provider "aws" {
