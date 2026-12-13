@@ -40,3 +40,9 @@ assertion `left == right` failed: the servers were taken to be in step before th
 
 With the shorter timings (250 ms lag, two second connect delay) the old code
 failed both 5 of 5.
+
+The sync forcing test quoted above,
+`servers_are_in_step_only_once_the_writers_bump_has_landed`, was later folded
+into `a_sync_whose_baseline_failed_does_not_return_early` (see
+`b575i-causes.md`), which fails against the old sync with "test did not
+panic as expected".

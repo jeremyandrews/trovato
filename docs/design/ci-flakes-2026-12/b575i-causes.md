@@ -113,9 +113,6 @@ Every test that cuts a `RedisCut` goes through the same `set_down`:
   test above;
 - `a_sync_whose_baseline_failed_does_not_return_early`, below.
 
-`servers_are_in_step_only_once_the_writers_bump_has_landed` uses a
-`RedisCut` only to delay the writer's connection and never cuts it.
-
 The forcing test reads the counter once more after the writer owes the bump.
 A bump relayed to Redis whose reply was dropped also leaves the writer owing
 it, and Redis may count it after the read inside the loop; the last read
@@ -126,7 +123,7 @@ its client list.
 ## A second hole, found on the way: the sync could finish before the bump landed
 
 Candidate 2 of the brief was "a bump from the sync loop is still in flight
-when `drain_after_settle` returns". It was real, though not what failed in CI.
+when `drain_after_settle` returns". It was real.
 The other server's watcher started with no baseline, and a watcher's first
 read without a baseline clears every kind, items included. The sync loop
 bumped once and waited for a clear of items, so that first read could end the
@@ -134,20 +131,9 @@ sync before the writer's bump had reached Redis. If the bump then landed late
 in the second `drain_after_settle` waits, the other server cleared for it
 after the drain, inside the window the test asserts is quiet: the same
 message. It needs the writer's first bump to take most of a second (its
-connection is the first through the proxy), which the CI timings above do not
-show, so it is a latent cause, not the observed one.
-
-**Forcing test.** `servers_are_in_step_only_once_the_writers_bump_has_landed`
-starts the proxy with `CutTiming { connect_delay: 2 * SETTLE }`, so the
-writer's bump lands two seconds late, and runs the sync, now the helper
-`watch_in_step` that the main test calls. Against the old sync it fails every
-time:
-
-```
-assertion `left == right` failed: the servers were taken to be in step before the writer's bump reached Redis
-  left: None
- right: Some(1)
-```
+connection is the first through the proxy). The CI logs cannot rule that out
+(see the timings above), though a millisecond of lateness is far more often
+on hand than most of a second.
 
 **The fix.** `watch_in_step` calls `take_baseline` on the other server before
 it starts its watcher, as a server does at startup, so its only clear of
@@ -158,12 +144,28 @@ A baseline that cannot be read is not an error: `take_baseline` logs and
 leaves none, and the watcher's first read then clears every kind, which would
 open the same hole. So `watch_in_step` also reads the counter after the clear
 and fails unless the bump has landed.
-`a_sync_whose_baseline_failed_does_not_return_early` cuts the other server's
-own proxy while it takes its baseline and restores it 300 ms later, with the
-writer's bump held back two seconds: the sync must panic with "the other
-server cleared before the writer's bump reached Redis". Without that check it
-returned in 1.5 s with the bump still on its way, and the test failed ("did
-not panic").
+
+**Forcing test.** `a_sync_whose_baseline_failed_does_not_return_early` starts
+the writer's proxy with `CutTiming { connect_delay: 2 * SETTLE }`, so its bump
+lands two seconds late, and cuts the other server's own proxy while it takes
+its baseline, restoring it 300 ms later: the other server's watcher then
+starts without a baseline, as it always did before this change. The sync,
+the helper `watch_in_step` that the main test calls, must panic with "the
+other server cleared before the writer's bump reached Redis". The old sync
+(no baseline, no check) returned in 1.5 s with the bump still on its way, and
+so did the new one without the check; both times the test failed:
+
+```
+test a_sync_whose_baseline_failed_does_not_return_early - should panic ... FAILED
+note: test did not panic as expected
+```
+
+A first version of this proof was a separate test,
+`servers_are_in_step_only_once_the_writers_bump_has_landed`, that ran the
+sync with a good baseline and asserted the counter had landed; it failed the
+same way against the old sync. With the check inside `watch_in_step` it
+proved nothing the test above does not, and its two second delay pushed the
+target past its weight, so it was folded into this one.
 
 ## The third candidate, ruled out
 
@@ -177,8 +179,8 @@ the baseline.
 
 ## Revert check
 
-With the fix commit reverted (the file as of the red commit), both forcing
-tests fail as quoted above; with it, both pass, and so does the whole target.
+With the fix reverted, both forcing tests fail as quoted above; with it, both
+pass, and so does the whole target.
 
 ## How firm the forcing tests are
 
@@ -188,8 +190,8 @@ cannot see a clear of items before the bump lands. Their failure against the
 old code rests on margins, not an enforced order: the cut test needs the
 second bump to reach the relay within the 250 ms the relay takes to notice
 (a bump crosses it in well under a millisecond), and the sync test needs the
-other server's first read within a second of the start, against a bump held
-back two. A runner stalled past those margins would let the old code pass
+other server's first read within about a second of the start, against a bump
+held back two. A runner stalled past those margins would let the old code pass
 them, a false green on reverted code, never a false red on the fix. An
 enforced order would need the relay to wait on the test, and then the fixed
 `set_down`, which waits for every relay, would wait on the test too.
@@ -203,4 +205,7 @@ and in the new partition `admin_i18n_test` (shard 3) failed on log text
 another target had left behind, a shard order dependency outside this change.
 The forcing tests now use 250 ms and two seconds, which still fail every time
 against the old code (5 of 5 each), and the target is back to about 3 s, so
-the weight and the partition are unchanged.
+the weight and the partition are unchanged. BG62b later added per blog tests
+to the same target (its longest four seconds); with them, the separate sync
+test pushed the target past twice its weight once more (17.0 s), and folding
+it into the failed baseline test, as above, brought it back.

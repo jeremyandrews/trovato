@@ -521,40 +521,13 @@ fn nothing_reaches_redis_through_a_cut_once_set_down_returns() {
     });
 }
 
-/// [`watch_in_step`] returns only once the writer's bump has landed and the
-/// other server has cleared for it. A first read with no baseline clears
-/// every kind, so a sync that took any clear of items as the sign could
-/// return while the bump was still on its way, and the other server then
-/// cleared for it later, inside the window a test asserts is quiet (B575i).
-#[test]
-fn servers_are_in_step_only_once_the_writers_bump_has_landed() {
-    use trovato_kernel::cache::generation::{Generations, SETTLE};
-    let key = format!("cache:gen:test:{}", Uuid::now_v7());
-    with_own_runtime_then_delete(&[key.as_str()], async {
-        // The writer's connection opens two settles late, so its bump lands
-        // a settle after the old sync had drained and returned.
-        let cut = RedisCut::start_with(CutTiming {
-            connect_delay: SETTLE.saturating_mul(2),
-            ..CutTiming::default()
-        })
-        .await;
-        let writer = Generations::new(cut.client(), key.clone());
-        writer.spawn_watcher(|_| async {});
-        let other = Generations::new(generation_test_redis(), key.clone());
-
-        let _rx = watch_in_step(&writer, &other, &key).await;
-        assert_eq!(
-            counter(&mut direct_redis().await, &key, CacheKind::Items).await,
-            Some(1),
-            "the servers were taken to be in step before the writer's bump reached Redis"
-        );
-    });
-}
-
-/// [`watch_in_step`] fails rather than return early when the other server
-/// could not read its baseline: its watcher's first read then clears every
-/// kind before the writer's bump has landed, the very clear a baseline is
-/// there to rule out.
+/// [`watch_in_step`] does not return before the writer's bump has landed,
+/// even when the other server could not read its baseline: its watcher's
+/// first read then clears every kind, items included, before the bump
+/// arrives. A sync that took any clear of items as the sign returned there,
+/// with the bump still on its way, and the other server cleared for it later,
+/// inside the window a test asserts is quiet (B575i). Without a baseline at
+/// all, as the sync once ran, it returns the same way, so this fails then too.
 #[test]
 #[should_panic(expected = "the other server cleared before the writer's bump reached Redis")]
 fn a_sync_whose_baseline_failed_does_not_return_early() {
