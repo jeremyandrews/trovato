@@ -57,7 +57,18 @@ flake gate: FAILED in run 3 of 20, after 6 s
 
 ## Results, CI
 
-CI_RESULTS_PLACEHOLDER
+The *Flake gate* job of `ci.yml`, on dispatched runs of the scratch branches
+(`gh workflow run ci.yml --ref <branch> -f runs=0`), from Build tests'
+prebuilt bundle on a four core hosted runner, `--test-threads=4`:
+
+| Branch | Selected | Result | The gate's own run | Whole job |
+| --- | --- | --- | --- | --- |
+| `b575n-scratch-ci-isolated`, the three isolated versions (run 49117358733) | 5 tests in 3 targets | passed, 20 of 20 | 62 s | 2 min 38 s, from its start to its end, with the services, MinIO and the artifact |
+| `b575n-scratch-ci-flaky`, the fixed temporary path (run 49117361678) | | failed at the flake lint, before the gate: the lint sees this cause in the source | | 46 s |
+| `b575n-scratch-ci-flaky`, the shared row, with the other two isolated (run 49118786907) | 5 tests in 3 targets | failed in run 19 of 20, lane B, seed 744032540 (base seed 744032503): `left: Number(1)`, `right: Number(2)` | 42 s to the failure | 2 min 54 s |
+
+The job waits for Build tests' artifact as a Test shard does; that wait
+(about eight minutes on a pull request) is Build tests' time, not the gate's.
 
 ## Found on the way
 
