@@ -4228,6 +4228,15 @@ impl GatherService {
 
         errors.extend(Self::validate_relationships(definition, own_tables));
 
+        // A kind is one of the five the database knows.
+        for kind in &definition.kinds {
+            if crate::content::kind::ItemKind::from_name(kind).is_none() {
+                errors.push(format!(
+                    "Kind '{kind}' is not an item kind (content, comment, tag, form, profile)"
+                ));
+            }
+        }
+
         // Validate select field names and table aliases
         for field in &definition.fields {
             if !is_valid_field_name(&field.field_name) {

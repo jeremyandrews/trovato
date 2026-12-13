@@ -40,6 +40,18 @@ pub struct ItemType {
 
     /// Field definitions and other type settings.
     pub settings: serde_json::Value,
+
+    /// What the type's items are (`content`, `comment`, `tag`, `form` or
+    /// `profile`, see [`crate::content::kind::ItemKind`]). Set when the type
+    /// is created; it cannot change once the type has items. Read as
+    /// `content` when absent from a config file.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+}
+
+/// The kind of a type that names none: `content`.
+fn default_kind() -> String {
+    crate::content::kind::ItemKind::Content.name().to_string()
 }
 
 /// A site's own type, with its site.
@@ -70,13 +82,40 @@ pub struct CreateItemType {
     pub title_label: Option<String>,
     pub plugin: String,
     pub settings: Option<serde_json::Value>,
+    /// The kind of the type's items (see [`ItemType::kind`]); `content` when
+    /// absent. A site's own type is content.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+}
+
+impl CreateItemType {
+    /// Refuse a kind no item has, and a kind other than content on a site's
+    /// own type (a site's types are not in `item_type`, whose kind the
+    /// database copies onto items).
+    fn check_kind(&self, site: Option<Uuid>) -> Result<()> {
+        use crate::content::kind::ItemKind;
+        let Some(kind) = ItemKind::from_name(&self.kind) else {
+            anyhow::bail!(
+                "item type '{}': '{}' is not a kind (content, comment, tag, form, profile)",
+                self.type_name,
+                self.kind
+            );
+        };
+        if site.is_some() && kind != ItemKind::Content {
+            anyhow::bail!(
+                "item type '{}': a site's own type is content, not {kind}",
+                self.type_name
+            );
+        }
+        Ok(())
+    }
 }
 
 /// The columns every network read returns.
-const NETWORK_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings";
+const NETWORK_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings, kind";
 
-/// The columns every site read and write returns.
-pub(crate) const SITE_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings";
+/// The columns every site read and write returns. A site's own type is content.
+pub(crate) const SITE_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings, 'content'::text AS kind";
 
 /// The site's own type first, else the network's, in one statement. The
 /// column lists are [`SITE_COLS`] and [`NETWORK_COLS`] written out, so the
@@ -86,7 +125,7 @@ const FIND_VISIBLE_SQL: &str = "SELECT * FROM (\
      COALESCE(settings, '{}'::jsonb) AS settings \
      FROM site_item_type WHERE tenant_id = $1 AND type = $2 \
      UNION ALL SELECT FALSE AS own, type AS type_name, label, description, has_title, title_label, plugin, \
-     COALESCE(settings, '{}'::jsonb) AS settings \
+     COALESCE(settings, '{}'::jsonb) AS settings, kind \
      FROM item_type WHERE type = $2\
      ) visible ORDER BY own DESC LIMIT 1";
 
@@ -196,14 +235,15 @@ impl ItemType {
 
     /// Create a new content type, the request's site's own on a site's host.
     pub async fn create(pool: &PgPool, input: CreateItemType) -> Result<Self> {
+        input.check_kind(crate::tenant_scope::site_host_tenant())?;
         let sql = match crate::tenant_scope::site_host_tenant() {
             Some(_) => format!(
                 "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {SITE_COLS}"
             ),
             None => format!(
-                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {NETWORK_COLS}"
+                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {NETWORK_COLS}"
             ),
         };
         Self::bind_input(
@@ -239,9 +279,11 @@ impl ItemType {
             .bind(input.title_label)
             .bind(input.plugin)
             .bind(input.settings.unwrap_or(serde_json::json!({})));
+        // A site's own type carries no kind (it is content); a network type
+        // binds its kind after the settings.
         match site {
             Some(site) => query.bind(site),
-            None => query,
+            None => query.bind(input.kind),
         }
     }
 
@@ -252,6 +294,7 @@ impl ItemType {
     /// a site's host a name the network holds, or the site itself, is taken.
     pub async fn insert_if_absent(pool: &PgPool, input: CreateItemType) -> Result<Option<Self>> {
         let site = crate::tenant_scope::site_host_tenant();
+        input.check_kind(site)?;
         let sql = match site {
             Some(_) => format!(
                 "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
@@ -260,8 +303,8 @@ impl ItemType {
                  ON CONFLICT (tenant_id, type) DO NOTHING RETURNING {SITE_COLS}"
             ),
             None => format!(
-                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                  ON CONFLICT (type) DO NOTHING RETURNING {NETWORK_COLS}"
             ),
         };
@@ -297,6 +340,8 @@ impl ItemType {
     /// own type, and fails for a name the network holds.
     pub async fn upsert(pool: &PgPool, input: CreateItemType) -> Result<Self> {
         let site = crate::tenant_scope::site_host_tenant();
+        input.check_kind(site)?;
+        let type_name = input.type_name.clone();
         let sql = match site {
             Some(_) => format!(
                 "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
@@ -308,12 +353,12 @@ impl ItemType {
                  RETURNING {SITE_COLS}"
             ),
             None => format!(
-                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                  ON CONFLICT (type) DO UPDATE SET \
                     label = EXCLUDED.label, description = EXCLUDED.description, \
                     has_title = EXCLUDED.has_title, title_label = EXCLUDED.title_label, \
-                    settings = EXCLUDED.settings \
+                    settings = EXCLUDED.settings, kind = EXCLUDED.kind \
                  RETURNING {NETWORK_COLS}"
             ),
         };
@@ -324,7 +369,16 @@ impl ItemType {
         )
         .fetch_one(pool)
         .await
-        .context("failed to upsert item type")
+        .map_err(|e| match e {
+            // The database refuses a change of kind for a type with items.
+            sqlx::Error::Database(ref db) if db.code().as_deref() == Some("23514") => {
+                anyhow::anyhow!(
+                    "the kind of item type '{type_name}' cannot change: it has items ({})",
+                    db.message()
+                )
+            }
+            e => anyhow::Error::new(e).context("failed to upsert item type"),
+        })
     }
 
     /// Create or update a content type a plugin declares, in one statement.
@@ -434,6 +488,7 @@ mod tests {
     #[test]
     fn create_item_type_input() {
         let input = CreateItemType {
+            kind: "content".to_string(),
             type_name: "blog".to_string(),
             label: "Blog Post".to_string(),
             description: Some("A blog article".to_string()),

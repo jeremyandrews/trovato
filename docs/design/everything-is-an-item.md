@@ -1415,7 +1415,17 @@ every kind is an item.
    `unique`).
    Depends on: 1. The `item-api` upsert host call can follow right after.
 
-5. **Item kinds and listing exclusion (BG11f).**
+5. **Item kinds and listing exclusion (BG11f).** Split in three: 5a (BG11p5, the
+   kind columns, the triggers, `item_search_vector`, the gather `kinds` key and
+   the listings in `models::Item`: gathers, feeds, `/api/v1/items`, MCP
+   `item_list` and recent items, the front page, the admin content list, the
+   dashboard drafts panel and plugin `query-items`), 5b (BG11p5b, the raw SQL
+   listings: server search, Pagefind, the sitemap, autocomplete and the
+   dashboard counts; `/item/{id}` for a non-content kind; non-content kinds
+   refused in a stage) and 5c (BG11p5c, the partial indexes `WHERE kind = 0` and
+   the `EXPLAIN` tests). Each concurrent index needs a `-- no-transaction`
+   file of its own, and no `(promote, sticky, created)` index exists on `main`
+   to rebuild.
    Scope: `item_type.kind` and `item.kind`; the listable predicate on every
    path named in [Item kinds](#item-kinds); the gather `kinds` key;
    `item_search_vector` per kind; listing indexes rebuilt `WHERE kind = 0`

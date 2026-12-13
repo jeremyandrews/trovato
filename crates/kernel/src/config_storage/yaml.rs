@@ -3811,6 +3811,7 @@ mod tests {
     #[test]
     fn item_type_yaml_round_trip() {
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: "blog".to_string(),
             label: "Blog Post".to_string(),
             description: Some("A blog article".to_string()),
@@ -3843,6 +3844,7 @@ mod tests {
     #[test]
     fn item_type_yaml_keeps_the_filterable_setting() {
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: "event".to_string(),
             label: "Event".to_string(),
             description: None,
@@ -4290,6 +4292,7 @@ parents:
     fn serialize_entity_item_type_records_warning_not_panic() {
         // serialize_entity should never panic; it records warnings.
         let entity = ConfigEntity::ItemType(ItemType {
+            kind: "content".to_string(),
             type_name: "blog".to_string(),
             label: "Blog".to_string(),
             description: None,

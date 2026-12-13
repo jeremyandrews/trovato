@@ -18,7 +18,6 @@ use common::{TestApp, run_test, shared_app};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
-use trovato_kernel::config_storage::ConfigStorage;
 use trovato_kernel::gather::GatherService;
 use trovato_kernel::gather::types::{
     FilterOperator, FilterValue, GatherQuery, QueryDefinition, QueryDisplay, QueryFilter,
@@ -578,7 +577,7 @@ fn the_plugin_query_items_function_returns_content_only() {
     run_test(async {
         let app = shared_app().await;
         let seed = seed(app).await;
-        let items = Arc::new(common::item_service_with_ref_plugin(app.db.clone()));
+        let items = Arc::clone(app.state.items());
         for kind in KINDS {
             let payload = json!({ "type": seed.type_of(kind), "limit": 100 }).to_string();
             let engine = wasmtime::Engine::new(&wasmtime::Config::new()).unwrap();
@@ -699,7 +698,7 @@ fn a_trovato_import_and_a_config_import_cannot_store_a_form_as_content() {
         }))
         .unwrap();
         app.config_storage()
-            .save_item(&item)
+            .save(&trovato_kernel::config_storage::ConfigEntity::Item(item))
             .await
             .expect("config import");
         assert_eq!(kind_of(&app.db, configured).await, 3);

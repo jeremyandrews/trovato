@@ -44,6 +44,7 @@ A `QueryDefinition` has these parts. Every one but `base_table` is optional.
 | `stage_aware` | Whether the base table has a `stage_id` column. True by default; false for tables such as `users` or `role`. |
 | `access` | A permission needed to run the gather at all. |
 | `network_wide` | On a hosted network, marks a gather that deliberately lists every site's rows. |
+| `kinds` | The kinds of item a gather over `item` lists, by name: `content`, `comment`, `tag`, `form`, `profile`. Absent or empty is `["content"]`, so a stored gather without the key lists content only. An unknown name is refused when the definition is validated. A gather over another base table ignores it. The query builder adds the predicate as literal SQL (`item.kind = 0`, or `item.kind IN (...)` of codes), beside the stage and status conditions. |
 
 A filter has a `field`, an `operator`, a `value`, and optionally `exposed`
 with an `exposed_label` and `widget`, which turn it into a control the visitor

@@ -789,6 +789,7 @@ mod tests {
     #[test]
     fn config_entity_type_names() {
         let item_type = ConfigEntity::ItemType(ItemType {
+            kind: "content".to_string(),
             type_name: "blog".to_string(),
             label: "Blog".to_string(),
             description: None,

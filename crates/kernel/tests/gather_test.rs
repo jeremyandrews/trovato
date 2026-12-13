@@ -92,6 +92,7 @@ fn query_definition_serialization() {
         record_type: None,
         access: None,
         network_wide: false,
+        kinds: Vec::new(),
         item_type: Some("page".to_string()),
         stage_aware: true,
         fields: vec![QueryField {
@@ -486,6 +487,7 @@ fn gate_test_recent_articles_query_definition() {
             record_type: None,
             access: None,
             network_wide: false,
+            kinds: Vec::new(),
             item_type: Some("blog".to_string()),
             stage_aware: true,
             fields: vec![

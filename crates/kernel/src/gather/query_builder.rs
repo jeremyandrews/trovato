@@ -305,6 +305,7 @@ impl GatherQueryBuilder {
 
         // Filter by stage (only for stage-aware tables like `item`)
         self.add_stage_filter(&mut query);
+        self.add_kind_filter(&mut query);
 
         // Filter by item_type if specified
         if let Some(ref item_type) = self.definition.item_type {
@@ -357,6 +358,7 @@ impl GatherQueryBuilder {
 
         // Stage filter (only for stage-aware tables)
         self.add_stage_filter(&mut query);
+        self.add_kind_filter(&mut query);
 
         // Item type filter
         if let Some(ref item_type) = self.definition.item_type {
@@ -480,6 +482,30 @@ impl GatherQueryBuilder {
         } else {
             query.and_where(col.is_in(self.stage_ids.clone()));
         }
+    }
+
+    /// The kind predicate of an item gather: content only, or the gather's
+    /// own `kinds`. Literal SQL, never bound, so a generic plan can still
+    /// prove a partial index on `kind`; built from [`ItemKind`] alone, never
+    /// from the definition's text. A gather over another table ignores it.
+    fn add_kind_filter(&self, query: &mut SelectStatement) {
+        if !self.is_item_table() {
+            return;
+        }
+        use crate::content::kind::{ItemKind, kinds_predicate};
+        let kinds: Vec<ItemKind> = self
+            .definition
+            .kinds
+            .iter()
+            .filter_map(|name| ItemKind::from_name(name))
+            .collect();
+        let predicate = if kinds.is_empty() && !self.definition.kinds.is_empty() {
+            // Only names no kind has (validation refuses them first): nothing.
+            "1 = 0".to_string()
+        } else {
+            kinds_predicate(&kinds, true)
+        };
+        query.and_where(Expr::cust(predicate));
     }
 
     /// Returns `true` when the base table is `"item"` — the only table

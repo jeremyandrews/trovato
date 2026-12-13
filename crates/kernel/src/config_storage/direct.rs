@@ -289,6 +289,7 @@ impl DirectConfigStorage {
             title_label: item_type.title_label.clone(),
             plugin: item_type.plugin.clone(),
             settings: Some(item_type.settings.clone()),
+            kind: item_type.kind.clone(),
         };
 
         ItemType::upsert(&self.pool, input).await?;

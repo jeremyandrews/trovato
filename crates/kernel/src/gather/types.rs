@@ -114,6 +114,16 @@ pub struct QueryDefinition {
     /// there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_wide: bool,
+
+    /// The kinds of item this gather lists: names from
+    /// [`crate::content::kind::ItemKind`] (`content`, `comment`, `tag`, `form`,
+    /// `profile`). Empty, the default and what a stored gather without the key
+    /// reads as, means `["content"]`. Applies to a gather over `item` only; one
+    /// over another base table ignores it. A kind other than content shows
+    /// rows the item access check decides per kind (a later part), so none
+    /// ships yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<String>,
 }
 
 /// Access rule declared on a gather definition (`definition.access`).
@@ -389,6 +399,7 @@ impl Default for QueryDefinition {
             relevance_order: None,
             access: None,
             network_wide: false,
+            kinds: Vec::new(),
         }
     }
 }
@@ -2122,6 +2133,7 @@ mod tests {
             record_type: None,
             access: None,
             network_wide: false,
+            kinds: Vec::new(),
             item_type: Some("blog".to_string()),
             fields: vec![QueryField {
                 field_name: "title".to_string(),
