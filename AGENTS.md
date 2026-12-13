@@ -45,6 +45,7 @@ Run `./scripts/ci-build-plugins.sh` once per checkout first:
 ```sh
 ./scripts/test-changed.sh                     # the inner loop: only what your change touches
 ./scripts/test-all.sh                         # the last step: every test, in parallel lanes
+./scripts/flake-gate.sh                       # your new and changed tests, 20 runs, as CI's Flake gate
 ```
 
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
@@ -75,6 +76,13 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   twice against one database ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
 - An integration target must pass alone on a fresh database and never rely on a
   target that sorts before it ([docs/testing-ci.md](docs/testing-ci.md#where-a-new-test-goes)).
+- A test never flakes: it owns its rows and its temporary directory
+  (`tempfile::tempdir()`), asserts no wall clock time, depends on no order or
+  other test's data, and fails in CI rather than skips when a service it needs
+  is missing. The flake gate runs every test a pull request adds or changes 20
+  times (5 for those past a sample of 40), two processes at once, shuffled,
+  before it can merge
+  ([docs/testing-ci.md](docs/testing-ci.md#tests-that-never-flake)).
 - Every migration leaves the previous release working: expand now, contract in a
   later release ([docs/design/upgrades-and-probes.md](docs/design/upgrades-and-probes.md#3-the-compatibility-rule-expand-then-contract)).
 - No `.unwrap()` in production code; use `.expect("reason")` with a `# Panics`

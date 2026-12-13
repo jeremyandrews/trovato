@@ -12,9 +12,9 @@ on:
     # Markdown path the Rust code reads is listed here, in both filters.
     # (`paths` rather than `paths-ignore`, which cannot re-include a path.)
     #
-    # This is safe only while `main` has no required status checks. If branch
-    # protection with required checks is ever enabled, revisit it: a skipped
-    # required check stays pending forever and blocks the merge.
+    # The one check required on `main`, the Flake gate, is in its own
+    # workflow (flake-gate.yml) with no such filter, so a pull request this
+    # filter skips still reports it.
     paths:
       - '**'
       - '!**/*.md'
@@ -678,28 +678,7 @@ jobs:
         timeout-minutes: 40
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          start=$(date +%s); n=0
-          while :; do
-            state=$(gh api "$api/artifacts?name=prebuilt-tests" --jq 'if any(.artifacts[]; .expired | not) then "ready" elif .total_count > 0 then "expired" else "none" end')
-            [ "$state" = ready ] && break
-            if [ "$state" = expired ]; then
-              echo "::error::Build tests' prebuilt-tests artifact has expired (it is kept a day); re-run all jobs, not only the failed ones, to build it again"
-              exit 1
-            fi
-            n=$((n + 1))
-            if [ $((n % 3)) = 0 ]; then
-              c=$(gh api "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "Build tests") | .conclusion // ""')
-              if [ -n "$c" ] && [ "$c" != success ]; then
-                echo "::error::Build tests ended $c, so there are no tests to run"
-                exit 1
-              fi
-            fi
-            sleep 20
-          done
-          echo "waited $(( $(date +%s) - start )) s for Build tests"
+        run: ./scripts/ci-wait-prebuilt.sh "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
       # What Build tests built: the test binaries, the binaries they start
       # and the plugins, unpacked where they were built (the paths are

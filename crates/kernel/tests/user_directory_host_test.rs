@@ -149,3 +149,47 @@ async fn too_many_or_malformed_ids_are_refused() {
         Err(host_errors::ERR_USER_IDS_INVALID)
     );
 }
+
+/// Whether a session other than the holder's can take the lock `name`
+/// (releasing it at once when it could).
+async fn lock_is_free(name: &str) -> bool {
+    let mut other = connect().await;
+    let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+        .bind(name)
+        .fetch_one(&mut other)
+        .await
+        .unwrap();
+    if free {
+        sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+            .bind(name)
+            .execute(&mut other)
+            .await
+            .unwrap();
+    }
+    free
+}
+
+/// The fixture's cross process lock, which a test that changes site wide
+/// state holds: another session (to PostgreSQL, another process) cannot take
+/// it while the test runs, and can once the test's cleanups have run.
+#[test]
+fn a_lock_held_across_processes_shuts_out_another_session_until_cleanup() {
+    let name = common::owned_name("hold_across_processes");
+    let held = name.clone();
+    common::run_test(async move {
+        trovato_test_utils::env::load_dotenv();
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        common::hold_across_processes(&pool, &held).await;
+        assert!(
+            !lock_is_free(&held).await,
+            "another session took the held lock"
+        );
+    });
+    common::run_test(async move {
+        assert!(
+            lock_is_free(&name).await,
+            "the lock outlived the test's cleanups"
+        );
+    });
+}
