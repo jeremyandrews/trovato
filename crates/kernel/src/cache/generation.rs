@@ -529,6 +529,20 @@ struct Identity {
     replid: Option<String>,
 }
 
+/// Stream entries as Redis returns them: an id and its field and value list.
+type Entries = Vec<(String, Vec<String>)>;
+
+/// What one poll's transaction returned: `INFO server` and `INFO replication`
+/// when asked, the hash, the newest stream entry, and the entries from the
+/// position on.
+type RawPoll = (
+    Option<String>,
+    Option<String>,
+    HashMap<String, i64>,
+    Entries,
+    Entries,
+);
+
 /// What one poll read.
 struct Snapshot {
     identity: Option<Identity>,
@@ -883,14 +897,7 @@ impl Generations {
             .arg("+")
             .arg("COUNT")
             .arg(STREAM_BATCH + 2);
-        type Entries = Vec<(String, Vec<String>)>;
-        let read: redis::RedisResult<(
-            Option<String>,
-            Option<String>,
-            HashMap<String, i64>,
-            Entries,
-            Entries,
-        )> = if with_info {
+        let read: redis::RedisResult<RawPoll> = if with_info {
             pipe.query_async::<(String, String, HashMap<String, i64>, Entries, Entries)>(conn)
                 .await
                 .map(|(server, replication, counters, newest, entries)| {

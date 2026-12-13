@@ -97,8 +97,14 @@ in the generations, and is bounded by the cache's time limit.
   restart empty or from an old snapshot, fail over to a replica lagging up to
   L bumps, fail back to an earlier primary, or lose the hash. Its invariant
   `BoundedStaleness` is the guarantee above, timed from the write that made a
-  cached value stale. `CacheGenerations.cfg` (two servers, one kind, lag two)
-  is the design the code implements and passes; the `CacheGenerations_*.cfg`
+  cached value stale. A cell is one kind's cache for one blog; the cells in
+  `Scoped` are bumped through the stream, a log whose length a server
+  remembers, the others by counters. `CacheGenerations.cfg` (two servers, one
+  cell bumped through the stream, lag two; 25 million states, about six
+  minutes) is the design the code implements and passes. Bounded to one cell:
+  a second cell (two blogs) did not finish in ten minutes on eight cores, and
+  a cell does not read another's entries in this model. The counters of the
+  whole kind bumps are unchanged by BG62 and keep the Redis tests below; the `CacheGenerations_*.cfg`
   files are the design before B405 and each design missing one of its parts,
   and each fails with a counterexample.
 - `verification/tla/EdgeCacheDrain.tla` does the same for the CDN purge drain
@@ -109,8 +115,14 @@ in the generations, and is bounded by the cache's time limit.
   `a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server`,
   `a_bump_that_fails_while_redis_is_unreachable_arrives_after_reconnect`,
   `a_watcher_that_starts_while_redis_is_unreachable_clears_on_its_first_read`,
-  `a_write_between_the_baseline_and_the_first_poll_is_cleared` and
-  `a_clear_that_did_not_take_is_tried_again_without_a_new_bump`.
+  `a_write_between_the_baseline_and_the_first_poll_is_cleared`,
+  `a_clear_that_did_not_take_is_tried_again_without_a_new_bump`, and for the
+  stream `a_bump_for_one_blog_reaches_every_server_as_that_blog_only`,
+  `a_bump_for_one_blog_that_fails_is_owed_and_arrives` and
+  `an_unreadable_per_blog_bump_clears_every_kind`. At the layer of the defect,
+  `a_write_on_one_blog_leaves_another_blogs_cached_item_in_place` in
+  `tenant_isolation_test.rs` (written without a database to run it on; see
+  "What was not measured").
   `crates/kernel/tests/edge_cache_test.rs` does the same for the drain:
   `a_purge_the_plugin_failed_is_sent_again_by_the_next_drain` and
   `a_drain_whose_caller_stops_waiting_still_dispatches_what_it_took`.
