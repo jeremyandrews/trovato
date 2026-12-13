@@ -6396,6 +6396,7 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
         // Deleting the name from outside any blog, where no network type of
         // it exists, deletes nothing of A's.
         let reader = plain_user(app).await;
+        app.put_account_on_tenant(reader.id, tenant_a).await;
         let own_group = group_on(app, tenant_a, &own, "bg4k A's own group, kept").await;
         tenant_scope::scope(
             scope_of(tenant_a),
@@ -6741,6 +6742,7 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
         // host and from outside any blog: both relationships are A's.
         let reader = plain_user(app).await;
         let other = plain_user(app).await;
+        app.put_account_on_tenant(reader.id, tenant_a).await;
         tenant_scope::scope(
             scope_of(tenant_a),
             groups.add_member(group_a, reader.id, MemberState::Active),
@@ -7479,9 +7481,9 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
             .await
             .expect("B's item in B's group");
 
-        // Both authors are members of A's group: only the one who is an
-        // author on A holds the insider role that lets them see.
-        for user in [&a_author, &b_author] {
+        // A's author is a member of A's group and holds the insider role that
+        // lets them see; B's author is B's account, which cannot join A's group.
+        for user in [&a_author] {
             tenant_scope::scope(
                 scope_of(tenant_a),
                 groups.add_member(group_a, user.id, MemberState::Active),

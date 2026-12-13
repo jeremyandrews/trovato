@@ -910,6 +910,7 @@ fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
         on(blog_b, f.groups.add_content(group_b, shown_b))
             .await
             .expect("B's item in B's group");
+        app.put_account_on_tenant(member.id, blog_a).await;
         on(
             blog_a,
             f.groups.add_member(group_a, member.id, MemberState::Active),

@@ -120,6 +120,7 @@ async fn account(app: &TestApp, tag: &str, admin: bool) -> trovato_kernel::model
 
 /// The session cookies of `name` signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
+    app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();
