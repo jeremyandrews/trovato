@@ -1693,6 +1693,7 @@ fn panel_text(html: &str, key: &str) -> Option<String> {
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
             .replace("&#x27;", "'")
+            .replace("&#x2F;", "/")
             .replace("&#39;", "'")
             .replace("&amp;", "&"),
     )

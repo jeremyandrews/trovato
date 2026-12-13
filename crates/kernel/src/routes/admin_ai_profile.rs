@@ -522,6 +522,7 @@ pub(super) fn site_fieldset(
         .child(
             LANGUAGE_FIXED,
             FormElement::select(languages)
+                .data_options()
                 .title("Language to always use")
                 .description("Used only when the reply language is Always one language.")
                 .placeholder("Choose a language")
@@ -836,6 +837,6 @@ pub(super) fn prompt_panel(
         key = html_escape(key),
         open = if open { " open" } else { "" },
         title = text.html(title, &[]),
-        message = html_escape(message),
+        message = crate::i18n::data_html(message),
     )
 }
