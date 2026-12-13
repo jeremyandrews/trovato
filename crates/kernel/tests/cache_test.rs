@@ -520,3 +520,161 @@ fn a_clear_that_did_not_take_is_tried_again_without_a_new_bump() {
         );
     });
 }
+
+/// Two servers' pollers on one Redis, both started from a baseline so their
+/// first read clears nothing, each reporting what it is told to drop.
+async fn two_scoped_servers(
+    key: &str,
+) -> (
+    std::sync::Arc<trovato_kernel::cache::generation::Generations>,
+    std::sync::Arc<trovato_kernel::cache::generation::Generations>,
+    tokio::sync::mpsc::UnboundedReceiver<trovato_kernel::cache::generation::Invalidation>,
+    tokio::sync::mpsc::UnboundedReceiver<trovato_kernel::cache::generation::Invalidation>,
+) {
+    use trovato_kernel::cache::generation::Generations;
+    let writer = Generations::new(generation_test_redis(), key);
+    let other = Generations::new(generation_test_redis(), key);
+    writer.take_baseline().await;
+    other.take_baseline().await;
+    let (wtx, wrx) = tokio::sync::mpsc::unbounded_channel();
+    let (otx, orx) = tokio::sync::mpsc::unbounded_channel();
+    writer.spawn_watcher_scoped(move |inv| {
+        let wtx = wtx.clone();
+        async move {
+            let _ = wtx.send(inv);
+        }
+    });
+    other.spawn_watcher_scoped(move |inv| {
+        let otx = otx.clone();
+        async move {
+            let _ = otx.send(inv);
+        }
+    });
+    (writer, other, wrx, orx)
+}
+
+/// Everything a poller reports within a few polls.
+async fn reported(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<trovato_kernel::cache::generation::Invalidation>,
+) -> Vec<trovato_kernel::cache::generation::Invalidation> {
+    tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+    let mut seen = Vec::new();
+    while let Ok(inv) = rx.try_recv() {
+        seen.push(inv);
+    }
+    seen
+}
+
+/// BG62: a bump for one blog tells every server, the writing one included, to
+/// drop that blog's entries of the kind and nothing else: no whole kind, no
+/// other blog.
+#[test]
+fn a_bump_for_one_blog_reaches_every_server_as_that_blog_only() {
+    use trovato_kernel::cache::generation::Invalidation;
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    let stream = format!("{key}:scoped");
+    with_own_runtime_then_delete(&[key.as_str(), stream.as_str()], async {
+        let (writer, other, mut wrx, mut orx) = two_scoped_servers(&key).await;
+        let (blog_a, blog_b) = (Uuid::now_v7(), Uuid::now_v7());
+        writer.bump_tenant(CacheKind::Items, blog_a);
+        writer.bump_tenant(CacheKind::Items, blog_a);
+        writer.bump_tenant(CacheKind::Permissions, blog_a);
+        for rx in [&mut wrx, &mut orx] {
+            let got = reported(rx).await;
+            assert!(got.contains(&Invalidation::Tenant(CacheKind::Items, blog_a)));
+            assert!(got.contains(&Invalidation::Tenant(CacheKind::Permissions, blog_a)));
+            assert_eq!(got.len(), 2, "a repeated bump is one clear: {got:?}");
+            assert!(
+                !got.iter().any(|i| matches!(i, Invalidation::Kind(_))
+                    || i == &Invalidation::Tenant(CacheKind::Items, blog_b)),
+                "only blog A's entries may be dropped: {got:?}"
+            );
+        }
+        // A bump of the whole kind still reaches both as the whole kind.
+        other.bump(CacheKind::Items);
+        for rx in [&mut wrx, &mut orx] {
+            let got = reported(rx).await;
+            assert_eq!(got, [Invalidation::Kind(CacheKind::Items)]);
+        }
+    });
+}
+
+/// A bump for one blog that could not reach Redis is owed and sent once
+/// Redis answers, as a bump of the blog and not of the whole kind.
+#[test]
+fn a_bump_for_one_blog_that_fails_is_owed_and_arrives() {
+    use trovato_kernel::cache::generation::{Generations, Invalidation};
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    let stream = format!("{key}:scoped");
+    with_own_runtime_then_delete(&[key.as_str(), stream.as_str()], async {
+        let cut = RedisCut::start().await;
+        let writer = Generations::new(cut.client(), key.clone());
+        writer.take_baseline().await;
+        writer.spawn_watcher(|_| async {});
+        let other = Generations::new(generation_test_redis(), key.clone());
+        other.take_baseline().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        other.spawn_watcher_scoped(move |inv| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(inv);
+            }
+        });
+        let blog = Uuid::now_v7();
+        cut.set_down(true);
+        writer.bump_tenant(CacheKind::Items, blog);
+        let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
+        while !writer.owes_tenant(CacheKind::Items, blog) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the failed bump was not owed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(reported(&mut rx).await.is_empty());
+        cut.set_down(false);
+        let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
+        let mut got = Vec::new();
+        while got.is_empty() && tokio::time::Instant::now() < deadline {
+            got = reported(&mut rx).await;
+        }
+        assert_eq!(got, [Invalidation::Tenant(CacheKind::Items, blog)]);
+        assert!(!writer.owes_tenant(CacheKind::Items, blog));
+    });
+}
+
+/// A stream entry this server cannot read says nothing about which blog
+/// changed, so it clears every kind, as a Redis reset does.
+#[test]
+fn an_unreadable_per_blog_bump_clears_every_kind() {
+    use trovato_kernel::cache::generation::Generations;
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    let stream = format!("{key}:scoped");
+    with_own_runtime_then_delete(&[key.as_str(), stream.as_str()], async {
+        let other = Generations::new(generation_test_redis(), key.clone());
+        other.take_baseline().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        other.spawn_watcher_scoped(move |inv| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(inv);
+            }
+        });
+        let mut conn = generation_test_redis()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let _: String = redis::cmd("XADD")
+            .arg(&stream)
+            .arg("*")
+            .arg("k")
+            .arg("no_such_kind")
+            .arg("t")
+            .arg(Uuid::now_v7().to_string())
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let got = reported(&mut rx).await;
+        assert_eq!(got.len(), CacheKind::ALL.len());
+    });
+}

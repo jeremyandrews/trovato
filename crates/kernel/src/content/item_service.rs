@@ -18,7 +18,7 @@ use super::file_refs::{self, FileReferences};
 use super::item_checks::{LockedCheck, Titles};
 use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
-use crate::cache::generation::{CacheKind, bump};
+use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
@@ -795,6 +795,8 @@ impl ItemService {
                 cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
+                    // One blog's entries are dropped by `clear_local_tenant`.
+                    .support_invalidation_closures()
                     .build(),
                 field_access_cache,
                 metrics,
@@ -5693,8 +5695,21 @@ impl ItemService {
     /// Invalidate a cached item, here and on every other server (which clear
     /// their whole item cache). Call it after the write commits.
     pub fn invalidate(&self, id: Uuid) {
+        // The blog the item belongs to: the cached entry's, else the blog the
+        // write ran in. Outside a blog's request (a command, a job with no
+        // blog) on a server that does not hold the item it cannot be told,
+        // and every blog's entries go, as before.
+        let tenant = self
+            .inner
+            .cache
+            .get(&id)
+            .map(|(_, tenant)| tenant)
+            .or_else(crate::tenant_scope::tenant);
         self.inner.cache.invalidate(&id);
-        bump(CacheKind::Items);
+        match tenant {
+            Some(tenant) => bump_tenant(CacheKind::Items, tenant),
+            None => bump(CacheKind::Items),
+        }
         crate::edge_cache::purge([
             crate::edge_cache::tags::item_tag(id),
             crate::edge_cache::tags::ITEMS.to_string(),
@@ -5711,6 +5726,16 @@ impl ItemService {
     /// here.
     pub fn clear_local(&self) {
         self.inner.cache.invalidate_all();
+    }
+
+    /// Clear this server's cached items of one blog, and no other blog's:
+    /// what another server's [`bump_tenant`] does here.
+    pub fn clear_local_tenant(&self, tenant: Uuid) {
+        // Infallible: the cache is built with invalidation closures.
+        let _ = self
+            .inner
+            .cache
+            .invalidate_entries_if(move |_, (_, entry_tenant)| *entry_tenant == tenant);
     }
 
     /// Every stage and the resolved workflow, read from Postgres.

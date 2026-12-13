@@ -32,7 +32,7 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::cache::generation::{CacheKind, bump};
+use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::models::role::is_network_only;
 use crate::models::role::well_known::{
     ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_NAME,
@@ -264,7 +264,7 @@ pub async fn add_role(
     let mut tx = pool.begin().await?;
     let id = create_role_in(&mut tx, tenant.id, name, permissions).await?;
     tx.commit().await?;
-    bump(CacheKind::Permissions);
+    bump_tenant(CacheKind::Permissions, tenant.id);
     Ok(id)
 }
 
@@ -293,7 +293,7 @@ pub async fn remove_permissions(
             .await
             .context("failed to remove the role's permissions")?
             .rows_affected();
-    bump(CacheKind::Permissions);
+    bump_tenant(CacheKind::Permissions, tenant.id);
     // A page cached for a visitor the role no longer lets see it.
     crate::edge_cache::purge_everything();
     Ok(removed)
@@ -379,7 +379,7 @@ pub async fn add_member(
     .await
     .context("failed to assign the member's roles")?;
     tx.commit().await?;
-    bump(CacheKind::Permissions);
+    bump_tenant(CacheKind::Permissions, tenant.id);
     // The domain directory holds the members of disabled blogs only.
     if !tenant.status {
         bump(CacheKind::TenantDomains);
@@ -399,7 +399,7 @@ pub async fn remove_member(pool: &PgPool, machine_name: &str, user_id: Uuid) -> 
         .context("failed to remove the member")?
         .rows_affected()
         > 0;
-    bump(CacheKind::Permissions);
+    bump_tenant(CacheKind::Permissions, tenant.id);
     if !tenant.status {
         bump(CacheKind::TenantDomains);
     }

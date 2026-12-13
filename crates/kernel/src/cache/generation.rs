@@ -45,8 +45,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redis::AsyncCommands;
-use uuid::Uuid;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 /// The Redis hash holding one counter per kind.
 const GENERATION_KEY: &str = "cache:gen";
@@ -717,9 +717,7 @@ impl Generations {
                     Some(c) => this.poll_with_fallback(c, &mut ask_info, &after).await,
                     None => match this.redis.bounded_connection().await {
                         Ok(mut c) => {
-                            let r = this
-                                .poll_with_fallback(&mut c, &mut ask_info, &after)
-                                .await;
+                            let r = this.poll_with_fallback(&mut c, &mut ask_info, &after).await;
                             conn = Some(c);
                             r
                         }
@@ -758,8 +756,7 @@ impl Generations {
                         true
                     }
                     Some(previous) => {
-                        if current.epoch != previous.epoch
-                            || current.identity != previous.identity
+                        if current.epoch != previous.epoch || current.identity != previous.identity
                         {
                             info!(
                                 "Redis restarted, failed over or lost the cache generations; \
@@ -773,9 +770,7 @@ impl Generations {
                             );
                             true
                         } else if current.unreadable {
-                            info!(
-                                "a per blog bump this server cannot read; clearing every cache"
-                            );
+                            info!("a per blog bump this server cannot read; clearing every cache");
                             true
                         } else {
                             false
@@ -859,8 +854,9 @@ impl Generations {
         after: &str,
     ) -> redis::RedisResult<Snapshot> {
         let owed: Vec<CacheKind> = std::mem::take(&mut *self.owed_set()).into_iter().collect();
-        let owed_scoped: Vec<(CacheKind, Uuid)> =
-            std::mem::take(&mut *self.owed_scoped_set()).into_iter().collect();
+        let owed_scoped: Vec<(CacheKind, Uuid)> = std::mem::take(&mut *self.owed_scoped_set())
+            .into_iter()
+            .collect();
         // Positive and never zero.
         let fresh_epoch = (rand::random::<i64>() & i64::MAX) | 1;
         let stream = stream_key(&self.key);
@@ -875,7 +871,12 @@ impl Generations {
         pipe.hgetall(&self.key);
         // The newest entry, and the entries from `after` on (inclusive, which
         // every Redis with streams takes; `after` itself is dropped below).
-        pipe.cmd("XREVRANGE").arg(&stream).arg("+").arg("-").arg("COUNT").arg(1);
+        pipe.cmd("XREVRANGE")
+            .arg(&stream)
+            .arg("+")
+            .arg("-")
+            .arg("COUNT")
+            .arg(1);
         pipe.cmd("XRANGE")
             .arg(&stream)
             .arg(after)
