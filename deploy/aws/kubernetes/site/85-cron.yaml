@@ -43,7 +43,7 @@ spec:
               command:
                 - sh
                 - -c
-                - curl -fsS -o /dev/null -X POST -H "Host: ${NETWORK_HOST}" "http://trovato.${SITE}.svc/cron/$CRON_KEY"
+                - 'curl -fsS -o /dev/null -X POST -H "Host: ${NETWORK_HOST}" "http://trovato.${SITE}.svc/cron/$CRON_KEY"'
               env:
                 - name: CRON_KEY
                   valueFrom:
