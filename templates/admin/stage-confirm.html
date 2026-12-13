@@ -1,0 +1,48 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Publish {label} to Live?", label=stage.label) }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    <p>{{ t(s="{count} change will go to Live.", plural="{count} changes will go to Live.", count=summary.publishes) }}</p>
+    <ul>
+        {% for group in groups %}
+        <li>{{ t(s=group.heading) }}: {{ t(s="{count} entry", plural="{count} entries", count=group.entries | length) }}</li>
+        {% endfor %}
+    </ul>
+    {% if summary.overwritten > 0 %}
+    <p>{{ t(s="{count} conflict will be overwritten:", plural="{count} conflicts will be overwritten:", count=summary.overwritten) }}</p>
+    <ul>
+        {% for d in overwrites %}
+        <li><strong>{{ d.label }}</strong> ({{ t(s=d.noun) }}): {{ t(s="Overwrite: {loses}", loses=d.overwrite_loses) }}</li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+    {% if summary.skipped > 0 %}
+    <p>{{ t(s="{count} conflict is skipped: Live keeps it as it is.", plural="{count} conflicts are skipped: Live keeps them as they are.", count=summary.skipped) }}</p>
+    {% endif %}
+    {% if summary.held_back > 0 %}
+    <p>{{ t(s="{count} entry is held back and stays on this stage.", plural="{count} entries are held back and stay on this stage.", count=summary.held_back) }}</p>
+    {% else %}
+    <p>{{ t(s="Nothing is held back.") }}</p>
+    {% endif %}
+
+    <form id="{{ form.id }}" action="{{ form.action }}" method="post" class="form" data-form-pipeline>
+        <input type="hidden" name="_token" value="{{ form.token }}">
+        <input type="hidden" name="_form_build_id" value="{{ form.build_id }}">
+        <input type="hidden" name="fingerprint" value="{{ fingerprint }}">
+        {% for key in chosen %}<input type="hidden" name="overwrite" value="{{ key }}">
+        {% endfor %}
+        {% if offer_delete %}
+        <div class="form-item form-item--checkbox">
+            <input type="checkbox" class="form-checkbox" id="delete_stage" name="delete_stage" value="1" checked>
+            <label for="delete_stage">{{ t(s="Delete this stage after publishing") }}</label>
+        </div>
+        {% endif %}
+        <div class="form-actions">
+            <input type="submit" class="button button--primary" value="{{ t(s="Publish to Live") }}">
+            <a class="button button--secondary" href="/admin/content/stages/{{ stage.id }}{% if back_query %}?{{ back_query }}{% endif %}">{{ t(s="Back to review") }}</a>
+        </div>
+    </form>
+</div>
+{% endblock content %}

@@ -137,6 +137,10 @@ pub struct ReviewItem {
     pub live_item_id: Option<Uuid>,
     /// That Live item's current revision.
     pub live_revision_id: Option<Uuid>,
+    /// The revision the stage holds: the pending revision of a changed item,
+    /// a staged item's current one; `None` for a deletion.
+    #[serde(default)]
+    pub revision_id: Option<Uuid>,
     /// What the publish does with it.
     pub outcome: EntryOutcome,
 }
@@ -154,6 +158,9 @@ pub struct ReviewAlias {
     pub language: String,
     /// What it points at.
     pub source: String,
+    /// What a Live alias of the same path points at now, when there is one.
+    #[serde(default)]
+    pub live_source: Option<String>,
     /// What the publish does with it.
     pub outcome: EntryOutcome,
 }
@@ -280,6 +287,10 @@ pub struct HeldBack {
     pub reason: HeldReason,
     /// Why, as a sentence.
     pub detail: String,
+    /// What it waits on: the conflict key (`type:id`) of what is skipped,
+    /// or the path it points at that will not be on Live.
+    #[serde(default)]
+    pub waits_on: Option<String>,
 }
 
 /// How many of each.
@@ -410,6 +421,10 @@ pub struct StagePublishRecord {
     pub counts: PublishRecordCounts,
     /// Each item changed or deleted.
     pub items: Vec<PublishedItem>,
+    /// What the review showed, by group, each entry with what the publish
+    /// did with it (B430). Empty for a publish recorded before.
+    #[serde(default)]
+    pub groups: Vec<super::groups::ReviewGroup>,
 }
 
 /// A publish record without its plan and items, for a list of them.
@@ -862,7 +877,7 @@ pub fn fingerprint(snapshot: &PublishSnapshot, plan: &PublishPlan, covered: &Cov
 
 /// A date as a sentence says it: "1 December", with the year when it is not
 /// this year's.
-fn spoken_date(ts: i64, now: i64) -> String {
+pub(super) fn spoken_date(ts: i64, now: i64) -> String {
     use chrono::Datelike;
     let Some(at) = chrono::DateTime::from_timestamp(ts, 0) else {
         return "an unknown date".to_string();
@@ -978,6 +993,7 @@ pub fn build_review(
             staged_at: Some(s.staged_at),
             live_item_id: None,
             live_revision_id: None,
+            revision_id: own.revision,
             outcome: outcome(steps.has(&PublishStep::MoveItem { id: s.id }), false),
         });
     }
@@ -1005,6 +1021,7 @@ pub fn build_review(
             ),
             live_item_id: live.map(|l| l.id),
             live_revision_id: item_detail(r.item).revision,
+            revision_id: Some(r.revision),
             outcome: outcome(
                 steps.has(&PublishStep::PublishRevision {
                     item: r.item,
@@ -1079,6 +1096,7 @@ pub fn build_review(
                 staged_at: Some(*deleted_at),
                 live_item_id: lookup.live.contains_key(id).then_some(*id),
                 live_revision_id: item_detail(*id).revision,
+                revision_id: None,
                 outcome: outcome(applied, false),
             });
         }
@@ -1105,6 +1123,12 @@ pub fn build_review(
             alias: a.alias.clone(),
             language: a.language.clone(),
             source: a.source.clone(),
+            live_source: snapshot
+                .live
+                .aliases
+                .iter()
+                .find(|l| l.alias == a.alias && l.id != a.id)
+                .map(|l| l.source.clone()),
             outcome: outcome(
                 steps.has(&PublishStep::MoveAlias { id: a.id }),
                 steps.has(&PublishStep::DeleteAlias { id: a.id }),
@@ -1429,7 +1453,9 @@ fn held_back(
                 format!("\u{201c}{}\u{201d} does not publish.", i.title),
             )
         };
+        let waits_on = (reason == HeldReason::Skipped).then(|| own_key.clone());
         held.push(HeldBack {
+            waits_on,
             key: i.key.clone(),
             kind: if i.change == ItemChange::Deleted {
                 "deletion".to_string()
@@ -1470,7 +1496,16 @@ fn held_back(
                 ),
             )
         };
+        let waits_on = match reason {
+            HeldReason::Skipped => Some(own_key.clone()),
+            HeldReason::MissingTarget => Some(a.source.clone()),
+            HeldReason::DependsOnSkipped => {
+                item_of_path(&a.source).map(|id| format!("{ITEM}:{id}"))
+            }
+            HeldReason::Cancelled => None,
+        };
         held.push(HeldBack {
+            waits_on,
             key: a.key.clone(),
             kind: URL_ALIAS.to_string(),
             label: a.alias.clone(),
@@ -1513,7 +1548,14 @@ fn held_back(
                 ),
             )
         };
+        let waits_on = match reason {
+            HeldReason::Skipped => Some(own_key.clone()),
+            HeldReason::MissingTarget => Some(l.path.clone()),
+            HeldReason::DependsOnSkipped => item_of_path(&l.path).map(|id| format!("{ITEM}:{id}")),
+            HeldReason::Cancelled => None,
+        };
         held.push(HeldBack {
+            waits_on,
             key: own_key,
             kind: MENU_LINK.to_string(),
             label,
@@ -1534,7 +1576,10 @@ fn held_back(
                 format!("The deletion of {} is not applied.", d.label),
             )
         };
+        let waits_on =
+            (reason == HeldReason::Skipped).then(|| format!("{}:{}", d.entity_type, d.entity_id));
         held.push(HeldBack {
+            waits_on,
             key: d.key.clone(),
             kind: "deletion".to_string(),
             label: d.label.clone(),

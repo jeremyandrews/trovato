@@ -62,7 +62,8 @@ async fn get(app: &TestApp, cookies: &str, path: &str) -> (StatusCode, String, S
         .await;
     let status = response.status();
     let cookies = cookies_after(cookies, &response);
-    (status, cookies, body_text(response).await)
+    // As a browser reads it: autoescape writes every `/` as `&#x2F;`.
+    (status, cookies, html_unescape(&body_text(response).await))
 }
 
 async fn get_ok(app: &TestApp, cookies: &str, path: &str) -> (String, String) {
@@ -711,7 +712,7 @@ async fn confirm_with(
     .await;
     let status = response.status();
     let cookies = cookies_after(&cookies, &response);
-    let body = body_text(response).await;
+    let body = html_unescape(&body_text(response).await);
     assert_eq!(status, StatusCode::OK, "the confirm page renders: {body}");
     (cookies, body)
 }

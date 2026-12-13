@@ -1,0 +1,42 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/diff.html" as diff %}
+
+{% block page_title %}{{ t(s="Compare with Live: {label}", label=compared.entry.label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="What publishing {stage} changes for this entry, field by field: Live on the left, the stage on the right.", stage=stage.label) }}</p>{% endblock page_intro %}
+{% block page_actions %}<a href="/admin/content/stages/{{ stage.id }}" class="button">{{ t(s="Back to review") }}</a>{% endblock page_actions %}
+
+{% block content %}
+<div class="admin-card">
+    <p>{{ t(s=compared.group_heading) }}</p>
+    {% if compared.live %}
+    <p>{{ t(s="Live:") }} {{ compared.live.title }}{% if compared.live.created %}, {{ admin_time_text(ts=compared.live.created) }}{% endif %}
+        {% if compared.live.url %}<a href="{{ compared.live.url }}">{{ t(s="View on Live") }}</a>{% endif %}</p>
+    {% else %}
+    <p><strong>{{ t(s="Not on Live yet") }}</strong>: {{ t(s="publishing adds it with the staged fields below.") }}</p>
+    {% endif %}
+    {% if compared.staged %}
+    <p>{{ t(s="Staged:") }} {{ compared.staged.title }}{% if compared.staged.created %}, {{ admin_time_text(ts=compared.staged.created) }}{% endif %}
+        {% if compared.staged.url %}<a href="{{ compared.staged.url }}">{{ t(s="View on the stage") }}</a>{% endif %}</p>
+    {% else %}
+    <p><strong>{{ t(s="Deleted by this stage") }}</strong>: {{ t(s="publishing removes it from Live, with the fields below.") }}</p>
+    {% endif %}
+    <p class="diff-legend"><del class="diff-removed">{{ t(s="on Live, goes") }}</del> <ins class="diff-added">{{ t(s="staged, comes") }}</ins></p>
+</div>
+
+<div class="admin-card">
+    <dl class="diff">
+        <dt>{{ t(s="Title") }} {% if not compared.comparison.title %}<span class="diff-kind">{{ t(s="unchanged") }}</span>{% endif %}</dt>
+        <dd class="diff-text">{% if compared.comparison.title %}{{ diff::segments(list=compared.comparison.title) }}{% else %}{{ compared.entry.label }}{% endif %}</dd>
+        {% for field in compared.comparison.fields %}
+        <dt>{{ field.label }} <span class="diff-kind diff-kind--{{ field.kind }}">{{ t(s=field.kind) }}</span></dt>
+        <dd class="diff-text">{{ diff::segments(list=field.segments) }}</dd>
+        {% endfor %}
+    </dl>
+    {% if compared.comparison.unchanged > 0 %}
+    <p class="diff-unchanged">{{ t(s="{count} unchanged field not shown.", plural="{count} unchanged fields not shown.", count=compared.comparison.unchanged) }}</p>
+    {% endif %}
+    {% if not compared.comparison.fields and not compared.comparison.title %}
+    <p>{{ t(s="No field differs from Live.") }}</p>
+    {% endif %}
+</div>
+{% endblock content %}

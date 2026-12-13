@@ -1,0 +1,7 @@
+{#- The stage screens' shared markup (B430). Every value is plain text,
+    escaped by autoescape; the only markup is the macro's own. -#}
+{% macro entry_links(entry, stage_id) -%}
+{%- if entry.compare %} <a href="/admin/content/stages/{{ stage_id }}/compare/{{ entry.key }}">{{ t(s="Compare with Live") }}<span class="visually-hidden">: {{ entry.label }}</span></a>{% endif -%}
+{%- if entry.live_url %} <a href="{{ entry.live_url }}">{{ t(s="View on Live") }}<span class="visually-hidden">: {{ entry.label }}</span></a>{% endif -%}
+{%- if entry.stage_url %} <a href="{{ entry.stage_url }}">{{ t(s="View on the stage") }}<span class="visually-hidden">: {{ entry.label }}</span></a>{% endif -%}
+{%- endmacro entry_links %}

@@ -1,0 +1,37 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Stages") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Each stage holds changes that are not on Live yet. Review a stage to see what publishing it will change, decide its conflicts and publish it.") }}</p>{% endblock page_intro %}
+{% block page_actions %}<a href="/admin/structure/stages" class="button button--secondary">{{ t(s="Create, edit or delete stages") }}</a>{% endblock page_actions %}
+
+{% block content %}
+{% if stages %}
+<div class="table-scroll" role="region" aria-labelledby="stage-publish-caption" tabindex="0">
+    <table class="table">
+        <caption id="stage-publish-caption">{{ t(s="Stages and what they will change on Live") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Stage") }}</th>
+                <th scope="col">{{ t(s="Changes") }}</th>
+                <th scope="col">{{ t(s="Conflicts") }}</th>
+                <th scope="col">{{ t(s="Last publish") }}</th>
+                <th scope="col">{{ t(s="Operations") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for stage in stages %}
+            <tr>
+                <th scope="row" id="stage-row-{{ stage.id }}">{{ stage.label }}</th>
+                <td>{{ t(s="{count} change", plural="{count} changes", count=stage.changes) }}</td>
+                <td>{% if stage.conflicts > 0 %}<strong>{{ t(s="{count} needs a decision", plural="{count} need a decision", count=stage.conflicts) }}</strong>{% else %}{{ t(s="None") }}{% endif %}</td>
+                <td>{% if stage.last_publish %}<a href="/admin/content/stages/{{ stage.id }}/publishes/{{ stage.last_publish.id }}">{% if stage.last_publish.by %}{{ t(s="{date} by {name}", date=admin_time_text(ts=stage.last_publish.finished), name=stage.last_publish.by) }}{% else %}{{ admin_time_text(ts=stage.last_publish.finished) }}{% endif %}</a>{% else %}{{ t(s="Never published") }}{% endif %}</td>
+                <td class="operations"><a id="stage-review-{{ stage.id }}" aria-labelledby="stage-review-{{ stage.id }} stage-row-{{ stage.id }}" href="/admin/content/stages/{{ stage.id }}">{{ t(s="Review and publish") }}</a></td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% else %}
+<p>{{ t(s="There is no stage besides Live.") }} <a href="/admin/structure/stages/add">{{ t(s="Add a stage") }}</a></p>
+{% endif %}
+{% endblock content %}

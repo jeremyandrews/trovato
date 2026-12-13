@@ -55,9 +55,12 @@ use crate::cache::CacheLayer;
 use crate::models::stage::{CreateStage, LIVE_STAGE_ID, Stage, UpdateStage};
 
 mod execute;
+pub mod groups;
 pub mod plan;
 pub mod review;
+mod screens;
 mod service;
+pub use screens::{CompareSide, EntryComparison, EntryDiscard, StageOverview};
 
 /// Identifies which publish phase is executing. Phases run in declaration
 /// order, which is also their `Ord` order.

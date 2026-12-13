@@ -247,6 +247,17 @@ impl StageService {
         };
 
         let items = review::published_items(&loaded.snapshot, &plan, &loaded.details);
+        // What the review showed, by group, for the record's result page.
+        let groups = review::build_review(
+            stage_id,
+            &loaded.snapshot,
+            &plan,
+            resolution,
+            &loaded.details,
+            actor.is_some_and(|u| u.can(crate::content::USE_STAGES)),
+            chrono::Utc::now().timestamp(),
+        )
+        .groups();
         let mut result = PublishResult::success_with_conflicts(
             stage_id,
             counts.items_published,
@@ -264,8 +275,8 @@ impl StageService {
         let publish_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO stage_publish (id, stage_id, stage_label, user_id, started, finished, \
-             fingerprint, resolution, plan, counts, items) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+             fingerprint, resolution, plan, counts, items, groups) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(publish_id)
         .bind(stage_id)
@@ -278,6 +289,7 @@ impl StageService {
         .bind(serde_json::to_value(&plan).context("serialize the plan")?)
         .bind(serde_json::to_value(&record_counts).context("serialize the counts")?)
         .bind(serde_json::to_value(&items).context("serialize the items")?)
+        .bind(serde_json::to_value(&groups).context("serialize the groups")?)
         .execute(&mut *tx)
         .await
         .context("failed to record the publish")?;
@@ -508,6 +520,7 @@ fn record_of(row: &sqlx::postgres::PgRow) -> Result<StagePublishRecord> {
         plan: row.get("plan"),
         counts: serde_json::from_value(row.get("counts")).context("bad publish record counts")?,
         items: serde_json::from_value(row.get("items")).context("bad publish record items")?,
+        groups: serde_json::from_value(row.get("groups")).context("bad publish record groups")?,
     })
 }
 
