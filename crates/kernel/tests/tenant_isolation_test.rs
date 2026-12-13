@@ -11226,6 +11226,12 @@ async fn ensure_scale_item_type(apps: &[&TestApp]) {
 /// A published post of [`scale_item_type`] by `author` on `blog`, or on the
 /// single site (promoted, as [`create_item`] makes them) with `None`.
 async fn scale_post(app: &TestApp, blog: Option<Uuid>, title: &str, author: Uuid) -> Uuid {
+    // An account belongs to one blog, so a blog's post names the author's
+    // account there (removed with the blog).
+    let author = match blog {
+        Some(blog) => app.account_on(blog, author).await,
+        None => author,
+    };
     let context = admin_context();
     let create = app.state.items().create(
         CreateItem {
