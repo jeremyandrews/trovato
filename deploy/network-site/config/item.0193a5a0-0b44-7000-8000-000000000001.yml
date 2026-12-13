@@ -7,7 +7,7 @@
 #
 # Featured sites: a site is listed only when its owner has opted in. Replace
 # the "None yet" line with one line per site, each in the same markup:
-#   <li><a href="https://jibnotes.trovato.blog">Jib notes</a>: notes on sailing small boats.</li>
+#   <li><a href="https://jibnotes.trovato.site">Jib notes</a>: notes on sailing small boats.</li>
 #
 # "Request an invite" is the single place a later invite request form at
 # /invite, and after 1.0 signup, takes over: change only that link.

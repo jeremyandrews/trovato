@@ -20,9 +20,9 @@ Created by BG33 on 2026-12-11.
   `mail`, `uploads`. Every service `restart: unless-stopped`.
 - **Ports:** HTTP `3100` on `0.0.0.0` (the home LAN reaches it on the Studio's
   address); Mailpit UI `3101` on `127.0.0.1` only.
-- **Hosts:** `NETWORK_HOST=trovato.site`, `BASE_DOMAIN=trovato.blog`,
+- **Hosts:** `NETWORK_HOST=trovato.site`, `BASE_DOMAIN=trovato.site`,
   `SITE_URL=http://trovato.site:3100`. A blog answers on
-  `<blog>.trovato.blog:3100`; from a phone on the LAN on
+  `<blog>.trovato.site:3100`; from a phone on the LAN on
   `<blog>.10-20-229-200.sslip.io:3100` (a domain each run adds to its own
   blog with `trovato blog domain add`, on this install only).
 - **Secrets:** `install.env` (mode 0600): the Postgres password, `CRON_KEY` and
@@ -41,7 +41,7 @@ cd /Users/jandrews/trovato-hosted
 dc() { docker compose -p trovato-hosted --project-directory /Users/jandrews/trovato-hosted \
        --env-file /Users/jandrews/trovato-hosted/install.env "$@"; }
 dc exec -T trovato ./trovato blog member list rudere   # any trovato command
-curl -s --resolve rudere.trovato.blog:3100:127.0.0.1 http://rudere.trovato.blog:3100/
+curl -s --resolve rudere.trovato.site:3100:127.0.0.1 http://rudere.trovato.site:3100/
 ```
 
 A file a command reads (an import, a config directory) must be inside the
