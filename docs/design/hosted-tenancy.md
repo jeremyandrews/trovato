@@ -537,7 +537,7 @@ within each group by what breaks a move.
   `Scoping::Open` on a blog host. Part S20 (BG54b).
 - **V26. Plugin tables holding blog data without a blog:** `oauth_client`,
   `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`,
-  `item_embed_status`, and `external_identity` (has `tenant_id`, not
+  `item_embed_status`, `item_embed_state`, and `external_identity` (has `tenant_id`, not
   declared in `blog_tables`). Part S21.
 - **V27. Plugin timers and `tap_cron` are network wide.**
   `scheduled_timer` (`20261211000001_create_scheduled_timer.sql`) is unique
@@ -902,7 +902,7 @@ written work it continues, replaces or must merge beside.
 | S18 | A blog's child theme stored as its data: `blog_theme`, files under `{blog}/theme/`, load checks, `trovato blog theme load` and `export` (V24) | migration, `theme/`, new CLI | S16 | under 2 h | the child theme lines BG30d, BG31c to BG35c, TV3c |
 | S19 | Rendering a blog's child theme with its own Tera instance and serving its assets on its host only (V24) | `theme/engine.rs`, `routes/static_files.rs`, `theme/sheet.rs` | S18 | under 2 h | - |
 | S20 | Raw plugin SQL scoped per blog (V25) | as its prompt says | BG54a | written prompt | is BG54b |
-| S21 | Plugin tables that hold blog data declared per blog: `oauth_client`, `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`, `item_embed_status` (with a backfill by item), `external_identity`, `audit_log` (V26) | those plugins' manifests and migrations | S20 | under 2 h | BG54a's "Left for later" |
+| S21 | Plugin tables that hold blog data declared per blog: `oauth_client`, `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`, `item_embed_status` and `item_embed_state` (with a backfill by item), `external_identity`, `audit_log` (V26) | those plugins' manifests and migrations | S20 | under 2 h | BG54a's "Left for later" |
 | S22 | Plugin timers and `tap_cron` per blog, and background fairness per blog (V27) | as its prompt says | - | written prompt | is BG66b |
 | S23 | Request path fairness per blog | as its prompt says | - | written prompt | is BG66a |
 | S24 | Cache invalidation per blog | as its prompt says | - | written prompt | is BG62 |
