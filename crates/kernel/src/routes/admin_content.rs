@@ -1497,10 +1497,12 @@ async fn edit_content_submit(
     }
 }
 
-/// Who may delete item `id`, and the item: `delete own content` is enough to
-/// come in, as on Drupal; whether this item may go is the item's own access
-/// check, asked before the delete so a refusal is a 403 and not a failed
-/// write. The confirm page and the delete itself both start here.
+/// Who may delete item `id`, and the item: any signed in user may come in,
+/// and whether this item may go is the item's own access check (which reads
+/// `delete any content`, `delete own content`, `delete {type} content` and
+/// `delete own {type}`), asked before the delete so a refusal is a 403 and
+/// not a failed write. The confirm page and the delete itself both start
+/// here.
 async fn delete_gate(
     state: &AppState,
     session: &Session,
@@ -1513,12 +1515,7 @@ async fn delete_gate(
     ),
     Response,
 > {
-    let user = require_any_permission(
-        state,
-        session,
-        &["delete any content", "delete own content"],
-    )
-    .await?;
+    let user = require_login(state, session).await?;
     let user_ctx = admin_user_context(state, &user).await;
     let Some(item) = state.items().load(item_id).await.ok().flatten() else {
         return Err(render_not_found());

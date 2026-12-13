@@ -473,3 +473,17 @@ form's own access instead:
   create permission for the type).
 
 See `docs/plugin-development.md`.
+
+## Permissions every content type has
+
+Every content type has these permissions, whether a plugin, a config import or
+the admin UI made it: `view {type} content`, `create {type} content`, `edit
+{type} content`, `delete {type} content`, `view own {type}`, `edit own {type}`,
+`delete own {type}` and `clone {type} content`. The kernel derives them from the
+type name (`content::type_permissions`), so a role file in the same import that
+adds the type may grant them, the permission grid lists them, and a hosted
+blog's own types get them for the blog's roles. The grid shows a name under
+"Content types" unless a plugin declares the same name, which keeps its own
+provider and description; the set is the union. A type named `any`, `own` or
+`content` does not derive `{op} any content` or `{op} own content`, because
+those names are the site wide grants.
