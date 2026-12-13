@@ -77,7 +77,7 @@ Errors are one typed enum: `NotFound`, `InvalidInput { pointer, message }`,
 `Unauthenticated`, `Forbidden { permission }`, `OutOfScope`, `Conflict`,
 `RateLimited`, `ProposalRequired`, `Internal`. Each is mapped once per surface
 (`ToolError::status`, `ToolError::to_app_error`, and the MCP mapping in
-`trovato-mcp`). `Internal` never carries detail to the caller; the detail goes
+`crates/kernel/src/mcp`). `Internal` never carries detail to the caller; the detail goes
 to the log.
 
 ## 3. Write policy and proposals (built, B419b)
@@ -166,8 +166,8 @@ A token without `full` never carries the administrator flag: an
 administrator's `content:write` token writes content and is refused every admin
 page. The grant is not cached anywhere. The token middleware and the invoker
 load the token (revoked, expired, owner blocked) and the user's roles on every
-request; the MCP server holds only the raw token, and its session permission
-cache is gone.
+request; the `/mcp` route resolves the token from each request and hands the
+handler the resolved holder, so a session holds no credential.
 
 A token without `full` is refused account management: `/api/tokens`, everything
 under `/user` (password, email, profile, sessions, passkeys, recovery codes,
@@ -208,8 +208,8 @@ Built in B419a:
   `structuredContent`.
 
 Planned: every kernel JSON route becomes a thin adapter over the invoker
-(B419d), MCP moves into the kernel over HTTP (B419f, B419g), and HTML forms
-call the invoker (B419h).
+(B419d), MCP gains OAuth (B419g), and HTML forms call the invoker (B419h). MCP
+is served by the kernel over HTTP at `/mcp` (B419f).
 
 ## The registered tools
 

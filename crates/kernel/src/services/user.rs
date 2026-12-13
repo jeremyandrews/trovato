@@ -300,7 +300,9 @@ impl UserService {
             .metrics
             .cache_lookup(CacheName::User, self.inner.cache.get(&id))
         {
-            return Ok(Some(user));
+            // One cache serves every tenant: an account of another blog is
+            // nobody here, whatever cookie brought the session.
+            return Ok(user.in_scope().then_some(user));
         }
 
         let user = User::find_by_id(&self.inner.pool, id).await?;
@@ -309,7 +311,7 @@ impl UserService {
             self.inner.cache.insert(id, u.clone());
         }
 
-        Ok(user)
+        Ok(user.filter(User::in_scope))
     }
 
     /// The names of the users among `ids`, in one query whatever their number.
@@ -341,7 +343,9 @@ impl UserService {
                 .cache_lookup(CacheName::User, self.inner.cache.get(&id))
             {
                 Some(user) => {
-                    found.insert(id, user);
+                    if user.in_scope() {
+                        found.insert(id, user);
+                    }
                 }
                 None => missing.push(id),
             }
@@ -1276,6 +1280,7 @@ mod tests {
             credential_grant: None,
             underlying_admin: false,
             pass_changed: None,
+            tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,
         }
     }
 

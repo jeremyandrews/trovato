@@ -46,7 +46,7 @@ pub struct CsrfOnlyForm {
 /// on this signs a blocked account out the same way. A session naming a user
 /// who no longer exists is simply nobody.
 pub async fn session_user(state: &AppState, session: &Session) -> Option<User> {
-    let id: Uuid = session.get(SESSION_USER_ID).await.ok().flatten()?;
+    let id: Uuid = crate::routes::auth::session_user_id_in_scope(session).await?;
     let user = state.users().find_by_id(id).await.ok().flatten()?;
     if !user.is_active() {
         end_blocked_session(state, session, id).await;

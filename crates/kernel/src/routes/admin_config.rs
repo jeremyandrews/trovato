@@ -48,6 +48,7 @@ struct SiteValues {
     site_slogan: String,
     site_mail: String,
     front_page: String,
+    llms_txt: String,
     items_per_page: String,
     registration_mode: String,
     audit_handling: Option<String>,
@@ -70,6 +71,12 @@ impl SiteValues {
                 .await
                 .ok()
                 .flatten()
+                .unwrap_or_default(),
+            llms_txt: SiteConfig::get(pool, crate::models::site_config::LLMS_TXT_KEY)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_default(),
             items_per_page: SiteConfig::get(pool, "items_per_page")
                 .await
@@ -108,6 +115,7 @@ impl SiteValues {
             site_slogan: text("site_slogan"),
             site_mail: text("site_mail"),
             front_page: text("front_page"),
+            llms_txt: text("llms_txt"),
             items_per_page: text("items_per_page"),
             registration_mode: text("registration_mode"),
             audit_handling: posted
@@ -123,6 +131,15 @@ impl SiteValues {
 // =============================================================================
 // Helpers
 // =============================================================================
+
+/// The `llms.txt` text to store: a browser posts a textarea with `\r\n` line
+/// ends, which are stored as `\n`, and the text ends with one newline.
+/// `None` when it holds only white space: no text is stored.
+fn llms_txt_to_store(posted: &str) -> Option<String> {
+    let text = posted.replace("\r\n", "\n");
+    let text = text.trim_end();
+    (!text.is_empty()).then(|| format!("{text}\n"))
+}
 
 /// Basic email format validation (requires `@` with text on both sides).
 fn is_valid_email(email: &str) -> bool {
@@ -350,6 +367,20 @@ fn site_form(
                         .attribute("max", "100")
                         .weight(1),
                 ),
+        )
+        .element(
+            "llms",
+            FormElement::fieldset().title("For language models").weight(1).child(
+                "llms_txt",
+                FormElement::textarea(10)
+                    .title("llms.txt")
+                    .description(
+                        "The text served at /llms.txt, as plain text. Leave empty and /llms.txt answers 404.",
+                    )
+                    .default_value(values.llms_txt.clone())
+                    .attribute("spellcheck", "false")
+                    .weight(0),
+            ),
         )
         .element(
             "registration_mode",
@@ -685,6 +716,28 @@ async fn site_config_submit(
     }
     // This server serves the new front page at once; the others on the bump.
     state.front_page().clear();
+
+    // An empty text is no text: /llms.txt answers 404 again. A form that does
+    // not carry the field leaves the stored text alone.
+    let llms_posted = posted.contains("llms_txt");
+    let saved = match llms_txt_to_store(&values.llms_txt) {
+        _ if !llms_posted => Ok(()),
+        None => SiteConfig::delete(pool, crate::models::site_config::LLMS_TXT_KEY)
+            .await
+            .map(|_| ()),
+        Some(text) => {
+            SiteConfig::set(
+                pool,
+                crate::models::site_config::LLMS_TXT_KEY,
+                serde_json::json!(text),
+            )
+            .await
+        }
+    };
+    if let Err(e) = saved {
+        tracing::error!(error = %e, "failed to save llms_txt");
+        return render_server_error("Failed to save site settings.");
+    }
 
     let ipp = if items_per_page.is_empty() {
         DEFAULT_ITEMS_PER_PAGE
@@ -1426,4 +1479,25 @@ async fn media_config_submit(
     .await;
     tracing::info!("File settings updated");
     Redirect::to(MEDIA_PATH).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::llms_txt_to_store;
+
+    /// A browser posts `\r\n`; the stored text has `\n` and one final newline.
+    #[test]
+    fn the_llms_txt_text_is_stored_with_unix_line_ends() {
+        assert_eq!(
+            llms_txt_to_store("# A\r\n> b\r\n\r\n").as_deref(),
+            Some("# A\n> b\n")
+        );
+    }
+
+    /// White space alone is no text, so `/llms.txt` answers 404.
+    #[test]
+    fn white_space_alone_stores_nothing() {
+        assert_eq!(llms_txt_to_store(""), None);
+        assert_eq!(llms_txt_to_store(" \r\n\n"), None);
+    }
 }

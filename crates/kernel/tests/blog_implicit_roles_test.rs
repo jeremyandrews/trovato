@@ -284,6 +284,8 @@ fn delete_blog_later(app: &TestApp, tenant: Uuid) {
 
 /// A published item on the live stage of the blog `tenant`.
 async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid) -> Uuid {
+    // Content names an author of its own blog.
+    let author = app.account_on(tenant, author).await;
     tenant_scope::scope(scope_of(tenant), async {
         app.state
             .items()
@@ -318,6 +320,9 @@ async fn text_of(response: axum::response::Response) -> String {
 
 /// The session cookies of `name` (password [`PASSWORD`]) signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
+    // An account belongs to one tenant and signs in on its host only: one
+    // signed in on a blog's host is that blog's.
+    app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();
@@ -805,6 +810,7 @@ fn a_blog_closes_its_items_to_signed_in_outsiders_and_no_other_blog_does() {
         let (host_two, two, _machine_two) = seed_blog(app, "bg52b-two", owner.id).await;
         let item_one = item_on(app, one, "bg52b blog one item", owner.id).await;
         let item_two = item_on(app, two, "bg52b blog two item", owner.id).await;
+        app.put_account_on_tenant(author.id, one).await;
         blog_roles::add_member(&app.db, &machine_one, &author.name, &[blog_roles::AUTHOR])
             .await
             .expect("make the author a member of blog one");

@@ -56,10 +56,6 @@ use crate::file::FileService;
 use crate::gather::GatherService;
 use crate::services::ai_provider::AiProviderService;
 use crate::services::ai_token_budget::AiTokenBudgetService;
-use crate::services::embed_index::{
-    self, EmbedJobPayload, KERNEL_EMBED_CONCURRENCY, KERNEL_EMBED_PLUGIN,
-};
-use crate::services::vector_store::{PgVectorStore, VectorStore};
 use crate::tap::{DispatchOutcome, RequestState, TapDispatcher};
 
 /// Lock TTL in seconds (5 minutes).
@@ -856,7 +852,7 @@ async fn mark_job_wallclock_exceeded(
 }
 
 /// Delete a queue row whose job reached a terminal *success* (P11d). Shared by
-/// the plugin worker arm and the native embed arm (P11f) so both consume a
+/// the plugin worker arm and the kernel batch arm so both consume a
 /// finished job identically.
 async fn mark_job_succeeded(pool: &PgPool, id: i64) -> Result<()> {
     sqlx::query("DELETE FROM plugin_queue WHERE id = $1")
@@ -870,7 +866,7 @@ async fn mark_job_succeeded(pool: &PgPool, id: i64) -> Result<()> {
 /// Apply the queue-v2 failure bookkeeping to a job whose dispatch failed
 /// (P11d): reschedule with exponential backoff, or dead-letter (with the error
 /// preserved) once `attempts` reaches `max_attempts`. Shared by the plugin
-/// worker arm and the native embed arm (P11f), so a failed embed inherits the
+/// worker arm and the kernel batch arm, so a failed batch inherits the
 /// identical retry→DLQ semantics rather than a bespoke path.
 async fn mark_job_failed(
     pool: &PgPool,
@@ -935,152 +931,6 @@ async fn record_job_failure(
             "queue item failed; rescheduled with backoff"
         );
         Ok(JobOutcome::Retried)
-    }
-}
-
-/// Run one native kernel embed job (P11f / D-52).
-///
-/// The kernel-internal consumer arm: unlike [`run_queue_job`] it dispatches no
-/// `tap_queue_worker` — it embeds the item natively and writes both the
-/// `item_embeddings` vector (via the pgvector store) and the observable
-/// `item_embed_status` (D-51). It shares the exact claim/backoff/DLQ bookkeeping
-/// ([`mark_job_succeeded`] / [`mark_job_failed`]) so a failed embed retries and
-/// eventually dead-letters like any other job.
-///
-/// Terminal outcomes:
-/// - **Succeeded** (row deleted): the embedding landed; OR the job was
-///   superseded by newer content (coalesced away); OR the item was deleted; OR
-///   no provider / no vector backend is available (a graceful skip — the item
-///   stays `pending`, backfill re-embeds later — *not* a failure, so it never
-///   dead-letters for a config gap).
-/// - **Retried / DeadLettered**: the embedding **provider call failed**
-///   (transport/HTTP/parse) or the vector store write failed (DB). This is the
-///   retry→DLQ path that replaces PF-4's silent drop; on dead-letter the item's
-///   observable state flips to `failed` with the error.
-///
-/// Idempotent: the store upsert is keyed on `(item_id, field_name, model)`, so
-/// a duplicate run (at-least-once delivery) re-writes the same row rather than
-/// double-inserting or erroring.
-async fn run_embed_job(
-    pool: PgPool,
-    ai_providers: Option<Arc<AiProviderService>>,
-    vector_store: Option<Arc<PgVectorStore>>,
-    job: ClaimedJob,
-) -> Result<JobOutcome> {
-    let payload: EmbedJobPayload = match serde_json::from_value(job.payload.clone()) {
-        Ok(p) => p,
-        Err(e) => {
-            // A kernel-produced payload is always well-formed; a malformed row
-            // is unrunnable garbage — discard it rather than retry forever.
-            warn!(row_id = job.id, error = %e, "malformed embed job payload; discarding");
-            mark_job_succeeded(&pool, job.id).await?;
-            return Ok(JobOutcome::Succeeded);
-        }
-    };
-
-    // Load the item fresh — the drain always embeds current content.
-    let item = match crate::models::Item::find_by_id(&pool, payload.item_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            // Deleted since enqueue — nothing to embed.
-            mark_job_succeeded(&pool, job.id).await?;
-            return Ok(JobOutcome::Succeeded);
-        }
-        Err(e) => {
-            // A DB read error is transient — retry/DLQ.
-            return mark_job_failed(
-                &pool,
-                &job,
-                KERNEL_EMBED_PLUGIN,
-                &format!("load item for embed: {e}"),
-            )
-            .await;
-        }
-    };
-
-    // Coalescing / stale-job detection: if the item's current embeddable text no
-    // longer matches the hash captured at enqueue, a newer save superseded this
-    // job. Skip it — the newer job carries the current hash and embeds the
-    // latest content exactly once.
-    let text = crate::content::item_service::item_embedding_text(&item);
-    let current_hash = embed_index::embed_content_hash(&text);
-    if embed_index::is_stale(&payload.content_hash, &current_hash) {
-        debug!(item_id = %item.id, "embed job superseded by newer content; coalescing");
-        mark_job_succeeded(&pool, job.id).await?;
-        return Ok(JobOutcome::Succeeded);
-    }
-    if text.trim().is_empty() {
-        mark_job_succeeded(&pool, job.id).await?;
-        return Ok(JobOutcome::Succeeded);
-    }
-
-    let Some(ai) = ai_providers else {
-        // No provider service wired — cannot embed; leave the item `pending`.
-        mark_job_succeeded(&pool, job.id).await?;
-        return Ok(JobOutcome::Succeeded);
-    };
-
-    // The kernel calls the embedding provider directly (no plugin principal —
-    // kernel-initiated embedding is always authorized). `AiProviderService::embed`
-    // applies the P11c per-op timeout + circuit breaker internally.
-    let caller = crate::services::ai_provider::AiCaller::kernel(KERNEL_EMBED_PLUGIN, true);
-    match ai.embed(&text, &caller).await {
-        Err(e) if crate::services::ai_switch::is_disabled(&e) => {
-            mark_job_succeeded(&pool, job.id).await?;
-            Ok(JobOutcome::Skipped)
-        }
-        Ok(Some(result)) => {
-            match vector_store {
-                Some(store) if store.is_available().await => {
-                    if let Err(e) = store
-                        .store_embedding(
-                            item.id,
-                            crate::content::item_service::KERNEL_INDEX_FIELD,
-                            &result.model,
-                            &result.vector,
-                        )
-                        .await
-                    {
-                        // Storage failure (DB/pgvector) is transient — retry/DLQ.
-                        let err = format!("store embedding: {e}");
-                        let outcome =
-                            mark_job_failed(&pool, &job, KERNEL_EMBED_PLUGIN, &err).await?;
-                        if matches!(outcome, JobOutcome::DeadLettered) {
-                            let _ = embed_index::mark_failed(&pool, item.id, &err).await;
-                        }
-                        return Ok(outcome);
-                    }
-                    let _ = embed_index::mark_indexed(&pool, item.id, &result.model, &current_hash)
-                        .await;
-                    mark_job_succeeded(&pool, job.id).await?;
-                    Ok(JobOutcome::Succeeded)
-                }
-                _ => {
-                    // Got a vector but no pgvector backend to store it — a
-                    // graceful skip, not a failure. Leave `pending`; backfill
-                    // re-embeds once a backend exists.
-                    debug!(item_id = %item.id, "embedded but no vector backend; leaving pending");
-                    mark_job_succeeded(&pool, job.id).await?;
-                    Ok(JobOutcome::Succeeded)
-                }
-            }
-        }
-        // No embedding provider resolved — leave `pending`, drop the job (a
-        // config gap, not a transient failure; retrying would not help).
-        Ok(None) => {
-            mark_job_succeeded(&pool, job.id).await?;
-            Ok(JobOutcome::Succeeded)
-        }
-        // Provider failure (transport/HTTP-status/parse) — the retry→DLQ path
-        // that replaces PF-4 sub-decision 3's silent drop (D-51).
-        Err(e) => {
-            let err = format!("embed provider failed: {e}");
-            let outcome = mark_job_failed(&pool, &job, KERNEL_EMBED_PLUGIN, &err).await?;
-            if matches!(outcome, JobOutcome::DeadLettered) {
-                let _ = embed_index::mark_failed(&pool, item.id, &err).await;
-            }
-            Ok(outcome)
-        }
     }
 }
 
@@ -1183,9 +1033,6 @@ pub struct CronService {
     tap_dispatcher: Option<Arc<TapDispatcher>>,
     ai_providers: Option<Arc<AiProviderService>>,
     ai_budgets: Option<Arc<AiTokenBudgetService>>,
-    /// pgvector store the native embed drain writes into (P11f). `None` in
-    /// builds without embedding wired; the embed drain is a no-op then.
-    vector_store: Option<Arc<PgVectorStore>>,
     http: reqwest::Client,
     /// The site's `PLUGIN_HTTP_PRIVATE_ALLOW` runtime, carried into background
     /// dispatch so `tap_cron` and `tap_queue_worker` honor the same per-plugin
@@ -1280,7 +1127,6 @@ impl CronService {
             tap_dispatcher: None,
             ai_providers: None,
             ai_budgets: None,
-            vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             mail_address_allow: Arc::default(),
@@ -1315,7 +1161,6 @@ impl CronService {
             tap_dispatcher: None,
             ai_providers: None,
             ai_budgets: None,
-            vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             mail_address_allow: Arc::default(),
@@ -1438,11 +1283,6 @@ impl CronService {
     /// Set the AI token budget service for cron plugin access.
     pub fn set_ai_budgets(&mut self, ai_budgets: Arc<AiTokenBudgetService>) {
         self.ai_budgets = Some(ai_budgets);
-    }
-
-    /// Set the pgvector store for the native embed drain (P11f).
-    pub fn set_vector_store(&mut self, vector_store: Arc<PgVectorStore>) {
-        self.vector_store = Some(vector_store);
     }
 
     /// Set the item-access seam the Pagefind export is filtered through, and
@@ -2067,10 +1907,6 @@ impl CronService {
         // double-draining; otherwise this cron run, whoever triggered it, drives
         // the drain (the default cadence contract).
         //
-        // The kernel-internal embed queue (P11f) is drained on the same cadence
-        // and follows the same resident-runner hand-off, but is independent of
-        // any plugin `tap_queue_worker`, so it runs even when no plugin
-        // implements one.
         // The hand-off needs this process's runner to be running, not only the
         // setting to be on: the runner is spawned at boot, so a setting switched
         // on since then is picked up at the next restart, and until then this
@@ -2110,22 +1946,6 @@ impl CronService {
                     Some(Err(e)) => warn!(error = %e, "plugin queue dispatch failed"),
                     None => {}
                 }
-            }
-            match bounded(
-                "embed_jobs",
-                self.drain_timeout(),
-                &mut tasks_run,
-                self.drain_embed_jobs(),
-            )
-            .await
-            {
-                Some(Ok(stats)) => {
-                    if stats.total() > 0 || stats.errors > 0 {
-                        tasks_run.push(format!("embed_jobs: {}", stats.total()));
-                    }
-                }
-                Some(Err(e)) => warn!(error = %e, "embed queue drain failed"),
-                None => {}
             }
             match bounded(
                 "batch_jobs",
@@ -2653,104 +2473,10 @@ impl CronService {
         Ok(stats)
     }
 
-    /// Drain the kernel-internal embed queue (P11f / D-52).
-    ///
-    /// The native consumer arm: claims rows under the reserved
-    /// [`KERNEL_EMBED_PLUGIN`] identity (no `tap_queue_worker`) and runs each
-    /// through `run_embed_job`, which embeds the item and records its
-    /// observable state. Reuses the same `claim_batch` (`FOR UPDATE SKIP
-    /// LOCKED`), per-cycle fairness cap (`MAX_QUEUE_ITEMS_PER_CYCLE`), and
-    /// retry/backoff/DLQ bookkeeping as the plugin arm, so embed jobs are
-    /// first-class queue-v2 citizens. Width is fixed at
-    /// [`KERNEL_EMBED_CONCURRENCY`] (the kernel cap ceiling) since the kernel arm
-    /// has no `tap_queue_info` to declare one.
-    ///
-    /// A no-op when no embedding provider is wired. Safe to run concurrently
-    /// with the plugin drain and with other instances — the `SKIP LOCKED` claims
-    /// never double-deliver.
-    pub async fn drain_embed_jobs(&self) -> Result<QueueDrainStats> {
-        let mut stats = QueueDrainStats::default();
-        if self.ai_providers.is_none() {
-            return Ok(stats);
-        }
-
-        // Same retirement the plugin arm gets: an embed job abandoned at the
-        // bound is retired rather than re-claimed forever.
-        if let Err(e) = self.reap_exhausted_jobs(KERNEL_EMBED_PLUGIN).await {
-            warn!(error = %e, "failed to reap exhausted embed queue items");
-        }
-
-        // The same time budget the plugin drain keeps, checked before each
-        // claim. Without it the only stop was the item cap, so a slow provider
-        // kept this pass claiming fresh batches until the cron run's outer
-        // bound cut it off, and every job in the batch it was holding then
-        // spent an attempt on work that was never allowed to finish.
-        let deadline = std::time::Instant::now() + self.drain_budget;
-        let mut processed: i64 = 0;
-        while processed < MAX_QUEUE_ITEMS_PER_CYCLE {
-            if std::time::Instant::now() >= deadline {
-                debug!(
-                    budget_secs = self.drain_budget.as_secs(),
-                    "embed drain budget spent; remaining jobs wait for the next cycle"
-                );
-                break;
-            }
-            let batch =
-                KERNEL_EMBED_CONCURRENCY.min((MAX_QUEUE_ITEMS_PER_CYCLE - processed) as usize);
-            let claimed = self
-                .claim_batch(KERNEL_EMBED_PLUGIN, embed_index::EMBED_QUEUE_NAME, batch)
-                .await?;
-            if claimed.is_empty() {
-                break;
-            }
-            processed += claimed.len() as i64;
-
-            // Plain spawned tasks, not a `JoinSet`: dropping a `JoinSet` aborts
-            // its tasks, so a pass cancelled from outside (the cron run's bound
-            // on this drain) used to abort claimed jobs part way and leave each
-            // with an attempt spent and no outcome recorded. A dropped
-            // `JoinHandle` only stops waiting; the job finishes and records its
-            // own outcome.
-            let handles: Vec<_> = claimed
-                .into_iter()
-                .map(|job| {
-                    let pool = self.pool.clone();
-                    let ai = self.ai_providers.clone();
-                    let vs = self.vector_store.clone();
-                    tokio::spawn(async move {
-                        // On the blog the job was enqueued from: the item
-                        // load and every write are that blog's.
-                        crate::tenant_scope::for_job(
-                            job.tenant_id,
-                            run_embed_job(pool, ai, vs, job),
-                        )
-                        .await
-                    })
-                })
-                .collect();
-
-            for handle in handles {
-                match handle.await {
-                    Ok(Ok(outcome)) => stats.record(outcome),
-                    Ok(Err(e)) => {
-                        warn!(error = %e, "embed job bookkeeping failed");
-                        stats.errors += 1;
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "embed job task panicked");
-                        stats.errors += 1;
-                    }
-                }
-            }
-        }
-
-        Ok(stats)
-    }
-
     /// Drain the kernel batch queue (B81b).
     ///
     /// The native consumer arm for [`KERNEL_BATCH_PLUGIN`], claimed as the
-    /// embed arm claims its own: the same `claim_batch`, the same retry and
+    /// plugin arm claims its own: the same `claim_batch`, the same retry and
     /// dead letter bookkeeping, and `SKIP LOCKED` claims that make it safe to
     /// run from a request's nudge, from cron and from the resident runner at
     /// once. Each claimed job runs one batch to its end, chunk by chunk
@@ -3157,20 +2883,6 @@ impl CronService {
                 }
                 Ok(_) => {}
                 Err(e) => warn!(error = %e, "queue-runner drain failed"),
-            }
-            // Drain the kernel embed queue on the same resident cadence (P11f).
-            match self.drain_embed_jobs().await {
-                Ok(stats) if stats.total() > 0 || stats.errors > 0 => {
-                    debug!(
-                        succeeded = stats.succeeded,
-                        retried = stats.retried,
-                        dead = stats.dead_lettered,
-                        errors = stats.errors,
-                        "queue-runner drained embed jobs"
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => warn!(error = %e, "queue-runner embed drain failed"),
             }
             // And the kernel batch queue (B81b).
             if let Err(e) = self.drain_batch_jobs().await {
@@ -3760,7 +3472,6 @@ mod tests {
                 max_page_size: 100,
                 access: GatherAccessConfig::default(),
             },
-            None,
             None,
             metrics,
         )

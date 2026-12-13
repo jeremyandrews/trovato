@@ -262,6 +262,9 @@ async fn network_admin(app: &TestApp) -> (Uuid, String) {
 
 /// The session cookies of `name` signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
+    // An account belongs to one tenant and signs in on its host only: one
+    // signed in on a blog's host is that blog's.
+    app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();
@@ -306,6 +309,8 @@ async fn page(
 
 /// A published item on `tenant`'s blog.
 async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid, promote: bool) -> Uuid {
+    // Content names an author of its own blog.
+    let author = app.account_on(tenant, author).await;
     tenant_scope::scope(scope_of(tenant), async {
         app.state
             .items()
@@ -869,6 +874,8 @@ fn mail_from_a_blog_request_names_the_blog() {
         let reader = format!("bg52a_reader_{m}");
         let email = format!("{reader}@bg52a.example.test");
         app.create_test_user(&reader, PASSWORD, &email).await;
+        // The reader is an account of blog one: the reset finds it there only.
+        app.put_account_on_host(&reader, &host_one).await;
         {
             let db = app.db.clone();
             let email = email.clone();

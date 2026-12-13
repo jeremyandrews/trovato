@@ -279,6 +279,34 @@ pub async fn seed(
         .with_context(|| format!("creating the blog {}", blog.machine_name))?
         .tenant
         .id;
+        // The blog's own accounts, one for each author: copies of the people
+        // above, with their passwords, since an account belongs to one blog
+        // (the owner's was made with the blog; it takes the password).
+        let mut everyone: Vec<&String> = blog.authors.iter().collect();
+        for post in &blog.post {
+            everyone.push(&post.author);
+            everyone.extend(post.comment.iter().map(|c| &c.by));
+        }
+        let mut seen = std::collections::HashSet::new();
+        everyone.retain(|name| seen.insert(name.as_str()));
+        for author in everyone {
+            let source = id(&format!("user:{author}"));
+            let own = crate::services::tenant_service::blog_account_id(tenant, source);
+            sqlx::query(
+                "INSERT INTO users (id, name, display_name, pass, mail, status, created, \
+                 pass_changed, tenant_id) \
+                 SELECT $1, name, display_name, pass, mail, status, created, pass_changed, $3 \
+                 FROM users WHERE id = $2 \
+                 ON CONFLICT (id) DO UPDATE SET pass = EXCLUDED.pass, \
+                 pass_changed = EXCLUDED.pass_changed",
+            )
+            .bind(own)
+            .bind(source)
+            .bind(tenant)
+            .execute(pool)
+            .await
+            .with_context(|| format!("writing {author}'s account on {}", blog.machine_name))?;
+        }
         for author in blog.authors.iter().skip(1) {
             crate::services::blog_roles::add_member(pool, &blog.machine_name, author, &["author"])
                 .await?;
@@ -300,7 +328,10 @@ pub async fn seed(
         for (person, avatar) in avatars {
             let file = store(state, &content, assets, blog, tenant, &person.name, avatar).await?;
             sqlx::query("UPDATE users SET data = data || jsonb_build_object('avatar', $2::text) WHERE id = $1")
-                .bind(id(&format!("user:{}", person.name)))
+                .bind(crate::services::tenant_service::blog_account_id(
+                    tenant,
+                    id(&format!("user:{}", person.name)),
+                ))
                 .bind(file.to_string())
                 .execute(pool)
                 .await?;
@@ -377,7 +408,10 @@ pub async fn seed(
             }
             let item = id(&format!("item:{key}"));
             let created = timestamp(&post.date)?;
-            let author = id(&format!("user:{}", post.author));
+            let author = crate::services::tenant_service::blog_account_id(
+                tenant,
+                id(&format!("user:{}", post.author)),
+            );
             let mut tx = pool.begin().await?;
             sqlx::query(
                 "WITH rev AS ( \
@@ -439,7 +473,10 @@ pub async fn seed(
                 .bind(comment_id)
                 .bind(item)
                 .bind(parents.last())
-                .bind(id(&format!("user:{}", comment.by)))
+                .bind(crate::services::tenant_service::blog_account_id(
+                    tenant,
+                    id(&format!("user:{}", comment.by)),
+                ))
                 .bind(&comment.subject)
                 .bind(format!("<p>{}</p>", comment.text.trim()))
                 .bind(at)
@@ -488,7 +525,10 @@ async fn store(
         .files()
         .store_within_ceiling(StoreFile {
             id: id(&format!("file:{}:{file}", blog.machine_name)),
-            owner_id: id(&format!("user:{owner}")),
+            owner_id: crate::services::tenant_service::blog_account_id(
+                tenant,
+                id(&format!("user:{owner}")),
+            ),
             filename: file,
             mime_type: "image/jpeg",
             data: &data,

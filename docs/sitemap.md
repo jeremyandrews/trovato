@@ -10,7 +10,19 @@ next, and `robots.txt` still points at `/sitemap.xml` alone.
 | `/sitemap-items-<n>.xml` | Published Live items, newest change first, `n` from 1 |
 | `/sitemap-pages.xml` | Gather listing pages that have an address of their own |
 
-A plugin may not claim any of these paths.
+The front page item, when `site_front_page` names one by its path or an alias, is
+listed once, as the base URL with a trailing `/`, with its `changed` as `<lastmod>`,
+and not under `/item/<id>` or its alias.
+
+A plugin may not claim any of these paths, nor `/robots.txt` or `/llms.txt`.
+
+## llms.txt
+
+`/llms.txt` serves the text of the `llms_txt` site setting as
+`text/plain; charset=utf-8`, beside `/robots.txt`. Write it in the admin at
+`/admin/config/site` (network site) or load it with `trovato config import`,
+which on a hosted install takes `--blog <machine_name>` for a blog's own text.
+With no text set the answer is 404. A blog never serves the network's text.
 
 ## Item chunks
 

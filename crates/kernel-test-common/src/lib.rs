@@ -477,6 +477,7 @@ impl TestApp {
             .merge(trovato_kernel::routes::file::router(state.files().upload_body_limit()))
             .merge(trovato_kernel::routes::metrics::router())
             .merge(trovato_kernel::routes::api_token::router())
+            .merge(trovato_kernel::routes::mcp::router(&state))
             .merge(trovato_kernel::routes::assistant::router())
             .merge(trovato_kernel::routes::api_v1::router(&state))
             .merge(trovato_kernel::routes::tile_admin::router())
@@ -755,6 +756,26 @@ impl TestApp {
         });
     }
 
+    /// Serve this app's router over real HTTP on a free loopback port.
+    ///
+    /// For the tests whose subject is the wire itself (the MCP endpoint, driven
+    /// by a real client). The server stops when the returned [`Served`] is
+    /// dropped.
+    pub async fn serve(&self) -> Served {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let address = listener.local_addr().expect("the bound address");
+        let router = self.router.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Served {
+            base_url: format!("http://{address}"),
+            task,
+        }
+    }
+
     /// Send a request to the test application.
     pub async fn request(&self, request: Request<Body>) -> Response {
         self.router
@@ -859,6 +880,137 @@ impl TestApp {
     pub async fn create_test_user(&self, username: &str, password: &str, email: &str) {
         self.create_test_user_inner(username, password, email, false)
             .await;
+    }
+
+    /// Put the account `name` on the blog served on `host`, when `host` is a
+    /// blog's own: an account belongs to one tenant and signs in on its host
+    /// only, so a test that signs an account in on a blog's host first makes
+    /// it that blog's. A network host, an unknown host and a single site
+    /// leave the account where it is. Call it before the account is
+    /// referenced by anything (membership, authored rows).
+    pub async fn put_account_on_host(&self, name: &str, host: &str) {
+        let Some(tenant) = self.state.tenant_domains().lookup(host) else {
+            return;
+        };
+        if tenant.id == trovato_kernel::models::tenant::DEFAULT_TENANT_ID {
+            return;
+        }
+        // A blog that holds an account of that name already (the copy a second
+        // blog made for a shared owner) gets the password of the one that has
+        // it, and nothing moves.
+        sqlx::query(
+            "UPDATE users u SET pass = other.pass FROM \
+               (SELECT pass FROM users WHERE LOWER(name) = LOWER($1) AND pass <> '' LIMIT 1) other \
+             WHERE LOWER(u.name) = LOWER($1) AND u.tenant_id = $2 AND u.pass = ''",
+        )
+        .bind(name)
+        .bind(tenant.id)
+        .execute(&self.db)
+        .await
+        .expect("Failed to give the blog's account a password");
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE LOWER(name) = LOWER($1) AND tenant_id = $2)",
+        )
+        .bind(name)
+        .bind(tenant.id)
+        .fetch_one(&self.db)
+        .await
+        .expect("Failed to look up the blog's account");
+        if exists {
+            return;
+        }
+        // A network account moves to the blog, keeping its id.
+        let moved = sqlx::query(
+            "UPDATE users SET tenant_id = $2 WHERE LOWER(name) = LOWER($1) AND tenant_id = $3",
+        )
+        .bind(name)
+        .bind(tenant.id)
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        .execute(&self.db)
+        .await
+        .expect("Failed to put the test account on the blog")
+        .rows_affected();
+        if moved > 0 {
+            return;
+        }
+        // One of another blog's: the person signs in here too, as a second
+        // account of this blog with the same name and password.
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+             SELECT gen_random_uuid(), name, pass, '', 1, $2 FROM users \
+             WHERE LOWER(name) = LOWER($1) AND tenant_id <> $2 AND pass <> '' LIMIT 1 \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(name)
+        .bind(tenant.id)
+        .execute(&self.db)
+        .await
+        .expect("Failed to copy the test account onto the blog");
+    }
+
+    /// Make the network account `user_id` an account of the blog `tenant`: the
+    /// account a test then makes a member of that blog or signs in on its
+    /// host. Only a network account moves; one already on a blog stays.
+    pub async fn put_account_on_tenant(&self, user_id: Uuid, tenant: Uuid) {
+        if tenant == trovato_kernel::models::tenant::DEFAULT_TENANT_ID {
+            return;
+        }
+        sqlx::query("UPDATE users SET tenant_id = $2 WHERE id = $1 AND tenant_id = $3")
+            .bind(user_id)
+            .bind(tenant)
+            .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+            .execute(&self.db)
+            .await
+            .expect("Failed to put the test account on the blog");
+        sqlx::query("DELETE FROM user_tenant WHERE user_id = $1 AND tenant_id <> $2")
+            .bind(user_id)
+            .bind(tenant)
+            .execute(&self.db)
+            .await
+            .expect("Failed to end the test account's other memberships");
+    }
+
+    /// An account of `tenant` standing for `source`, for rows a test writes on
+    /// a blog: content names an author of its own tenant, so a test that wrote
+    /// a blog's item as a network account has the blog hold a copy of it (same
+    /// name, no address, no password), made once and found again by its
+    /// derived id. `source` itself when it already belongs to `tenant`, and
+    /// for the anonymous account. The copy goes with the blog's rows
+    /// (`DELETE FROM users WHERE tenant_id = ...`).
+    pub async fn account_on(&self, tenant: Uuid, source: Uuid) -> Uuid {
+        if source.is_nil() {
+            return source;
+        }
+        let home: Option<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id = $1")
+            .bind(source)
+            .fetch_optional(&self.db)
+            .await
+            .expect("Failed to look up the test account");
+        if home.is_none_or(|home| home == tenant) {
+            return source;
+        }
+        let id = trovato_kernel::services::tenant_service::blog_account_id(tenant, source);
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+             SELECT $1, name, '', '', 1, $2 FROM users WHERE id = $3 ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(tenant)
+        .bind(source)
+        .execute(&self.db)
+        .await
+        .expect("Failed to copy the test account onto the blog");
+        // The blog may hold an account of that name already (one a test signed
+        // in on its host): that one stands for `source` there.
+        sqlx::query_scalar(
+            "SELECT u.id FROM users u JOIN users s ON LOWER(s.name) = LOWER(u.name) \
+             WHERE s.id = $2 AND u.tenant_id = $1",
+        )
+        .bind(tenant)
+        .bind(source)
+        .fetch_one(&self.db)
+        .await
+        .expect("Failed to find the test account on the blog")
     }
 
     /// Ensure a plugin is installed in the DB and enabled in-memory.
@@ -1110,7 +1262,7 @@ impl TestApp {
             r#"
             INSERT INTO users (id, name, pass, mail, status, is_admin)
             VALUES ($1, $2, $3, $4, 1, $5)
-            ON CONFLICT ((LOWER(name))) DO UPDATE SET pass = $3, is_admin = $5
+            ON CONFLICT (tenant_id, (LOWER(name))) DO UPDATE SET pass = $3, is_admin = $5
             "#,
         )
         .bind(id)
@@ -1421,8 +1573,6 @@ pub fn item_service_with_ref_plugin(pool: PgPool) -> trovato_kernel::content::It
         dispatcher,
         services,
         Duration::from_secs(60),
-        None,
-        None,
         Default::default(),
     )
 }
@@ -1668,4 +1818,17 @@ pub async fn call_tool_as_member(
     let (user, _) = user_holding(app, "tool_member", &["access content"]).await;
     let raw = tool_token(app, user).await;
     call_tool(app, &raw, name, serde_json::Value::Object(input)).await
+}
+
+/// A [`TestApp`] served over real HTTP ([`TestApp::serve`]). Stops on drop.
+pub struct Served {
+    /// `http://127.0.0.1:<port>`, no trailing slash.
+    pub base_url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }

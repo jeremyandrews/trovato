@@ -1032,11 +1032,14 @@ pub(super) async fn lock_member_user(
     // naming no user would count toward `max_members` with no user deletion
     // ever to remove it. Hold the user's row until this commits, so deleting the user
     // waits for the membership and its trigger then removes it with the user.
-    let user: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
-        .bind(user_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .context("lock member user")?;
+    let user: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM users WHERE id = $1{} FOR KEY SHARE",
+        crate::tenant_scope::sql_filter_account("")
+    )))
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("lock member user")?;
     if user.is_none() {
         return Err(GroupError::NoUser(user_id).into());
     }

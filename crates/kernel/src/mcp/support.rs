@@ -1,8 +1,8 @@
 //! Helpers the resources share: JSON output, error mapping and the permission
 //! check against the session's user context.
 
+use crate::tap::UserContext;
 use rmcp::ErrorData as McpError;
-use trovato_kernel::tap::UserContext;
 
 /// Serialize a value to pretty-printed JSON, returning an MCP error on failure.
 pub fn to_json(value: &impl serde::Serialize) -> Result<String, McpError> {
@@ -43,7 +43,7 @@ pub fn require_mcp_permission(user_ctx: &UserContext, permission: &str) -> Resul
 ///
 /// Re-exports the kernel's canonical validation to keep the rule in one place.
 pub fn validate_machine_name(name: &str, param_name: &str) -> Result<(), McpError> {
-    if !trovato_kernel::routes::helpers::is_valid_machine_name(name) {
+    if !crate::routes::helpers::is_valid_machine_name(name) {
         return Err(McpError::invalid_params(
             format!("invalid {param_name}: must be lowercase letters, digits, and underscores"),
             None,
@@ -56,8 +56,8 @@ pub fn validate_machine_name(name: &str, param_name: &str) -> Result<(), McpErro
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::tap::UserContext;
     use rmcp::model::ErrorCode;
-    use trovato_kernel::tap::UserContext;
     use uuid::Uuid;
 
     // =========================================================================

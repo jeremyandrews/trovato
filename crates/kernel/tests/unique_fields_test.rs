@@ -992,8 +992,6 @@ fn plugin_writer(
         Arc::clone(&dispatcher),
         services.clone(),
         std::time::Duration::from_secs(60),
-        None,
-        None,
         Default::default(),
     ));
     services.set_item_service(&items);
