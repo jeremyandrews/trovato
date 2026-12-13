@@ -1324,6 +1324,9 @@ async fn cache_clear_drops_the_shared_search_settings() {
 /// yet), so `details.by` says `"operator"`.
 #[tokio::test]
 async fn installer_admin_step_audits_account_created() {
+    // The installer's forms are rate limited per client in Redis: a Redis of
+    // its own keeps another test, or another process, from spending the allowance.
+    let _redis = IsolatedRedis::claim();
     let db = migrated("cli_installer").await;
     let server = Server::start(&db.url()).await;
 
@@ -1371,6 +1374,9 @@ async fn installer_admin_step_audits_account_created() {
 /// administrator first (B83b).
 #[tokio::test]
 async fn installer_forms_check_csrf_and_the_site_step_belongs_to_the_admin() {
+    // The installer's forms are rate limited per client in Redis: a Redis of
+    // its own keeps another test, or another process, from spending the allowance.
+    let _redis = IsolatedRedis::claim();
     let db = migrated("cli_installer_csrf").await;
     let server = Server::start(&db.url()).await;
     let admin_fields = [
@@ -1527,6 +1533,9 @@ async fn admin_count(pool: &PgPool) -> i64 {
 /// between seeing no administrator and writing one.
 #[tokio::test]
 async fn concurrent_installer_admin_submissions_create_one_administrator() {
+    // The installer's forms are rate limited per client in Redis: a Redis of
+    // its own keeps another test, or another process, from spending the allowance.
+    let _redis = IsolatedRedis::claim();
     let db = migrated("cli_installer_race").await;
     let server = Server::start(&db.url()).await;
 
@@ -1590,6 +1599,9 @@ async fn concurrent_installer_admin_submissions_create_one_administrator() {
 /// sign-in form, so after five, even the right one is refused for a while.
 #[tokio::test]
 async fn the_installer_site_step_signs_in_another_session_under_the_lockout() {
+    // The installer's forms are rate limited per client in Redis: a Redis of
+    // its own keeps another test, or another process, from spending the allowance.
+    let _redis = IsolatedRedis::claim();
     let db = migrated("cli_installer_signin").await;
     let server = Server::start(&db.url()).await;
     let name = unique_name("inst_admin");
@@ -2787,6 +2799,8 @@ fn element_with_id<'a>(page: &'a str, id: &str) -> &'a str {
 /// is still refused, the message on the email field.
 #[tokio::test]
 async fn installer_admin_step_accepts_an_empty_email() {
+    // A Redis of its own: the installer forms are rate limited per client.
+    let _redis = IsolatedRedis::claim();
     let db = migrated("b413_installer_no_mail").await;
     let server = Server::start(&db.url()).await;
 
