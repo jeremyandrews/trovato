@@ -40,11 +40,16 @@ use crate::tap::UserContext;
 /// its own process); every in-process write invalidates at once.
 const CONFIG_MENUS_TTL: Duration = Duration::from_secs(300);
 
-/// The most `(blog, stage, language)` menu sets held at once: the per blog
-/// capacity the front page and content type caches use. It was 64, which on
-/// a network of more blogs than that evicted one blog's menus for another's,
-/// so most blogs reread `menu_link` on every request (B575j).
-const CONFIG_MENUS_CAPACITY: u64 = 100_000;
+/// How much [`CONFIG_MENUS`] holds at once, in [`config_menus_weight`]
+/// units: about one per link and alias held, so the bound is on what the
+/// cache keeps in memory rather than on how many blogs it keeps. Half a
+/// million is every blog of a 100,000 blog network with a few links each, or
+/// a thousand blogs with 500 links each, and at a few hundred bytes a link
+/// some 150 MB at most. It was 64 entries whatever their size, which on a
+/// network of more blogs than that refused a newly read blog's menus once the
+/// busier blogs' filled it, so that blog reread `menu_link` on every request
+/// (B575j).
+const CONFIG_MENUS_CAPACITY: u64 = 500_000;
 
 /// Every config menu of one stage in one language, keyed `(tenant, stage,
 /// language)`: a blog never reads another's menus. The tenant is the request's
@@ -58,8 +63,16 @@ type ConfigMenusCache = Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>;
 fn config_menus_cache() -> ConfigMenusCache {
     Cache::builder()
         .max_capacity(CONFIG_MENUS_CAPACITY)
+        .weigher(|_, menus: &Arc<ConfigMenus>| config_menus_weight(menus))
         .time_to_live(CONFIG_MENUS_TTL)
         .build()
+}
+
+/// What one stage's menus weigh in [`CONFIG_MENUS`]: one for the entry, and
+/// one for each link and each alias it holds.
+fn config_menus_weight(menus: &ConfigMenus) -> u32 {
+    let held = menus.links.len().saturating_add(menus.sources.len());
+    u32::try_from(held).map_or(u32::MAX, |held| held.saturating_add(1))
 }
 
 /// Drop every cached config menu.
@@ -709,8 +722,9 @@ mod tests {
     /// its own cached. moka admits a new entry to a full cache only when it
     /// is read more often than the entry it would evict, so with room for
     /// fewer blogs than a network has, a new blog's menus were refused on
-    /// every request and each of its requests read `menu_link` again: the
-    /// extra statement the thousand blogs test saw on the last blog (B575j).
+    /// every request and each of its requests read `menu_link` again: a
+    /// statement per request on that blog, which the thousand blogs test
+    /// forbids (B575j).
     #[test]
     fn a_blog_first_read_after_busier_blogs_keeps_its_menus_cached() {
         let cache = config_menus_cache();
@@ -744,6 +758,45 @@ mod tests {
             loads, 1,
             "the new blog's menus were loaded {loads} times in 21 reads, not once"
         );
+    }
+
+    /// The cache is bounded by the links and aliases it holds, not by how
+    /// many menu sets: a few blogs with very large menus cannot grow it past
+    /// its capacity, while a thousand blogs with small ones all fit (above).
+    #[test]
+    fn the_menu_cache_is_bounded_by_what_its_menus_hold() {
+        let cache = config_menus_cache();
+        let stage = Uuid::nil();
+        // Twenty blogs whose menus hold 100,000 aliases each: four times the
+        // capacity between them.
+        let large = Arc::new(ConfigMenus {
+            links: Vec::new(),
+            sources: (0..100_000)
+                .map(|n| (format!("/alias-{n}"), format!("/item/{n}")))
+                .collect(),
+        });
+        assert_eq!(config_menus_weight(&large), 100_001);
+        for blog in 1..=20u128 {
+            cache.insert(
+                (Some(Uuid::from_u128(blog)), stage, "en".to_string()),
+                Arc::clone(&large),
+            );
+            cache.run_pending_tasks();
+        }
+        let held = cache.weighted_size();
+        assert!(
+            held <= CONFIG_MENUS_CAPACITY,
+            "the cache holds {held} links and aliases, more than its capacity of \
+             {CONFIG_MENUS_CAPACITY}"
+        );
+        assert!(held > 0, "the cache refused every large menu set");
+        // Counted in entries, all twenty would be held.
+        let entries = cache.entry_count();
+        assert!(
+            entries <= CONFIG_MENUS_CAPACITY / 100_001,
+            "the cache holds {entries} of the twenty large menu sets"
+        );
+        assert_eq!(config_menus_weight(&ConfigMenus::default()), 1);
     }
 
     #[test]
