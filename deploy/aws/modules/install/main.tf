@@ -166,11 +166,17 @@ resource "aws_guardduty_detector_feature" "protection" {
   detector_id = aws_guardduty_detector.this.id
   name        = each.value
   status      = local.size.guardduty_protected ? "ENABLED" : "DISABLED"
+  # AWS reports the EC2 and Fargate agent settings too (always DISABLED here:
+  # no instances outside EKS, no Fargate); undeclared, every plan removes them.
   dynamic "additional_configuration" {
-    for_each = each.value == "RUNTIME_MONITORING" ? ["EKS_ADDON_MANAGEMENT"] : []
+    for_each = each.value == "RUNTIME_MONITORING" ? {
+      EKS_ADDON_MANAGEMENT         = local.size.guardduty_protected ? "ENABLED" : "DISABLED"
+      EC2_AGENT_MANAGEMENT         = "DISABLED"
+      ECS_FARGATE_AGENT_MANAGEMENT = "DISABLED"
+    } : {}
     content {
-      name   = additional_configuration.value
-      status = local.size.guardduty_protected ? "ENABLED" : "DISABLED"
+      name   = additional_configuration.key
+      status = additional_configuration.value
     }
   }
 }

@@ -296,6 +296,13 @@ tofu -chdir=deploy/aws/envs/eu-south-1-prod plan -var-file=../../state.tfvars
 # "No changes."
 ```
 
+The next prod apply after BG74 imports the two default routes (the public
+and private route tables' `0.0.0.0/0`, now `aws_route` resources, so routes
+AWS adds itself stay untouched). Expect "2 to import, 0 to add, 0 to change,
+0 to destroy" before you type `yes`. After that apply, a plan says "No
+changes." and the two `import` blocks at the end of
+`envs/eu-south-1-prod/main.tf` can be deleted.
+
 Mail: SES starts in its sandbox (it sends only to verified addresses). Put
 the DKIM records in Cloudflare (DNS only, not proxied):
 
