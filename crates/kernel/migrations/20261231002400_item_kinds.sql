@@ -45,19 +45,25 @@ CREATE OR REPLACE FUNCTION item_set_kind() RETURNS trigger AS $$
 DECLARE
     type_kind SMALLINT;
 BEGIN
-    SELECT item_kind_code(kind) INTO type_kind FROM item_type WHERE type = NEW.type;
+    -- FOR SHARE, not the FOR KEY SHARE of the type check: a change of the
+    -- type's kind (an update of a non-key column) waits for this insert to
+    -- commit, where its `EXISTS` then sees the item, and an insert that finds
+    -- the kind mid-change waits for it and reads the committed one.
+    SELECT item_kind_code(kind) INTO type_kind FROM item_type WHERE type = NEW.type FOR SHARE;
     NEW.kind := COALESCE(type_kind, 0);
     IF TG_OP = 'UPDATE' AND NEW.kind IS DISTINCT FROM OLD.kind THEN
         RAISE EXCEPTION 'cannot change the type of item % from % to %: their kinds differ (% and %)',
             OLD.id, OLD.type, NEW.type, OLD.kind, NEW.kind
-            USING ERRCODE = 'check_violation';
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'item_set_kind';
     END IF;
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
 
+-- OF type, kind: an update of the kind alone is corrected to the type's kind
+-- too, so no writer can show a submission as content.
 CREATE TRIGGER item_set_kind
-    BEFORE INSERT OR UPDATE OF type ON item
+    BEFORE INSERT OR UPDATE OF type, kind ON item
     FOR EACH ROW EXECUTE FUNCTION item_set_kind();
 
 -- A type's kind cannot change once it has items. `idx_item_type` serves the
@@ -68,7 +74,7 @@ BEGIN
        AND EXISTS (SELECT 1 FROM item WHERE type = OLD.type) THEN
         RAISE EXCEPTION 'cannot change the kind of item type % from % to %: it has items',
             OLD.type, OLD.kind, NEW.kind
-            USING ERRCODE = 'check_violation';
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'item_type_keep_kind';
     END IF;
     RETURN NEW;
 END;

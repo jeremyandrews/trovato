@@ -664,9 +664,15 @@ impl ContentTypeRegistry {
             if !stored.contains(&name) {
                 self.inner.types.invalidate(&name);
                 self.inner.no_page.write().remove(&name);
-                self.inner.kinds.write().remove(&name);
             }
         }
+        // The kinds map is not the bounded cache, so an evicted or invalidated
+        // entry of a deleted type is still in it: drop every name the rows no
+        // longer hold.
+        self.inner
+            .kinds
+            .write()
+            .retain(|name, _| stored.contains(name));
         let cached_site: Vec<(Uuid, String)> = self
             .inner
             .site_types
@@ -946,12 +952,16 @@ impl ContentTypeRegistry {
         refuse_invalid_rules(&fields_of(&settings), &settings)?;
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
-        // A type keeps its kind: replacing its definition never changes it.
-        let kind = ItemType::find_by_type(&self.inner.pool, machine_name)
-            .await?
-            .map_or_else(|| "content".to_string(), |t| t.kind);
-        let input = Self::core_type_input(machine_name, label, description, settings, kind);
-        let row = ItemType::upsert(&self.inner.pool, input).await?;
+        // A type keeps its kind: replacing its definition never changes it, so
+        // the statement leaves the stored kind alone (a new type is content).
+        let input = Self::core_type_input(
+            machine_name,
+            label,
+            description,
+            settings,
+            "content".to_string(),
+        );
+        let row = ItemType::upsert_keeping_kind(&self.inner.pool, input).await?;
 
         self.cache_written(&row, crate::tenant_scope::site_host_tenant());
         info!(type_name = %machine_name, "content type replaced");

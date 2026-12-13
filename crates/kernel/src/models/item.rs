@@ -1867,10 +1867,11 @@ impl Item {
         Ok((items, total))
     }
 
-    /// Count all items.
+    /// Count all content items: the rows [`Self::list_all`] lists.
     pub async fn count_all(pool: &PgPool) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM item WHERE 1=1{tenant}",
+            "SELECT COUNT(*) FROM item WHERE {kind}{tenant}",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .fetch_one(pool)
@@ -1932,10 +1933,12 @@ impl Item {
             .context("failed to find referencing items")
     }
 
-    /// Count published items (live stage only).
+    /// Count published content items (live stage only): the rows
+    /// [`Self::list_published`] lists.
     pub async fn count_published(pool: &PgPool) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM item WHERE status = 1 AND stage_id = $1{tenant}",
+            "SELECT COUNT(*) FROM item WHERE status = 1 AND stage_id = $1 AND {kind}{tenant}",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(LIVE_STAGE_ID)

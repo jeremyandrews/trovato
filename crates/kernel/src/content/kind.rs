@@ -76,6 +76,10 @@ impl fmt::Display for ItemKind {
     }
 }
 
+/// The constraint name the kind triggers raise a refused change under, so a
+/// caller can tell it from any other check violation.
+pub const KIND_CHANGE_CONSTRAINT: &str = "item_type_keep_kind";
+
 /// The predicate every listing that is not about another kind adds: content
 /// only. For a statement over `item` alone.
 pub const fn listable_predicate() -> &'static str {
@@ -94,21 +98,35 @@ pub fn listable_predicate_on(alias: &str) -> String {
     format!("{alias}.kind = 0")
 }
 
+/// The kinds as a bit set, bit `code` for each: what the explicit-list
+/// predicate is built from, so a list of any length costs no more than five
+/// bits.
+pub fn kinds_mask(kinds: impl IntoIterator<Item = ItemKind>) -> u8 {
+    kinds.into_iter().fold(0, |mask, k| mask | 1 << k.code())
+}
+
 /// The predicate for an explicit list of kinds: a literal `IN (...)` of codes
 /// (`item.kind` when `qualified`). An empty list is content only, the default
 /// of a gather.
 pub fn kinds_predicate(kinds: &[ItemKind], qualified: bool) -> String {
-    if kinds.is_empty() || kinds == [ItemKind::Content] {
+    kinds_mask_predicate(kinds_mask(kinds.iter().copied()), qualified)
+}
+
+/// [`kinds_predicate`] for a set made by [`kinds_mask`]. An empty set is
+/// content only.
+pub fn kinds_mask_predicate(mask: u8, qualified: bool) -> String {
+    if mask == 0 || mask == 1 {
         return if qualified {
             listable_predicate_qualified().to_string()
         } else {
             listable_predicate().to_string()
         };
     }
-    let mut codes: Vec<i16> = kinds.iter().map(|k| k.code()).collect();
-    codes.sort_unstable();
-    codes.dedup();
-    let codes: Vec<String> = codes.iter().map(i16::to_string).collect();
+    let codes: Vec<String> = ItemKind::ALL
+        .iter()
+        .filter(|k| mask & (1 << k.code()) != 0)
+        .map(|k| k.code().to_string())
+        .collect();
     format!(
         "{} IN ({})",
         if qualified { "item.kind" } else { "kind" },

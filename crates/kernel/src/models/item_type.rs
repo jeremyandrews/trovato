@@ -339,9 +339,25 @@ impl ItemType {
     /// [`Self::upsert_plugin_declared`]. On a site's host it writes the site's
     /// own type, and fails for a name the network holds.
     pub async fn upsert(pool: &PgPool, input: CreateItemType) -> Result<Self> {
+        Self::upsert_with(pool, input, true).await
+    }
+
+    /// [`Self::upsert`] for a caller that replaces a definition but never the
+    /// kind: a conflicting row keeps the kind it has (a new row takes the
+    /// input's).
+    pub async fn upsert_keeping_kind(pool: &PgPool, input: CreateItemType) -> Result<Self> {
+        Self::upsert_with(pool, input, false).await
+    }
+
+    async fn upsert_with(pool: &PgPool, input: CreateItemType, set_kind: bool) -> Result<Self> {
         let site = crate::tenant_scope::site_host_tenant();
         input.check_kind(site)?;
         let type_name = input.type_name.clone();
+        let kind_update = if set_kind {
+            ", kind = EXCLUDED.kind"
+        } else {
+            ""
+        };
         let sql = match site {
             Some(_) => format!(
                 "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
@@ -358,7 +374,7 @@ impl ItemType {
                  ON CONFLICT (type) DO UPDATE SET \
                     label = EXCLUDED.label, description = EXCLUDED.description, \
                     has_title = EXCLUDED.has_title, title_label = EXCLUDED.title_label, \
-                    settings = EXCLUDED.settings, kind = EXCLUDED.kind \
+                    settings = EXCLUDED.settings{kind_update} \
                  RETURNING {NETWORK_COLS}"
             ),
         };
@@ -371,7 +387,9 @@ impl ItemType {
         .await
         .map_err(|e| match e {
             // The database refuses a change of kind for a type with items.
-            sqlx::Error::Database(ref db) if db.code().as_deref() == Some("23514") => {
+            sqlx::Error::Database(ref db)
+                if db.constraint() == Some(crate::content::kind::KIND_CHANGE_CONSTRAINT) =>
+            {
                 anyhow::anyhow!(
                     "the kind of item type '{type_name}' cannot change: it has items ({})",
                     db.message()
@@ -407,6 +425,7 @@ impl ItemType {
                 has_title = EXCLUDED.has_title,
                 title_label = COALESCE($5, item_type.title_label, 'Title'),
                 settings = {merged_settings_sql}
+            WHERE item_type.kind = 'content'
             RETURNING {NETWORK_COLS}
             "#
         );
@@ -418,9 +437,17 @@ impl ItemType {
             .bind(&input.title_label)
             .bind(&input.plugin)
             .bind(input.settings.unwrap_or(serde_json::json!({"fields": []})))
-            .fetch_one(pool)
+            .fetch_optional(pool)
             .await
-            .context("failed to upsert plugin-declared item type")?;
+            .context("failed to upsert plugin-declared item type")?
+            // A plugin's types are content: a stored type of another kind with
+            // the same name is not the plugin's to redeclare.
+            .with_context(|| {
+                format!(
+                    "item type '{}' exists with a kind other than content, so a plugin cannot declare it",
+                    input.type_name
+                )
+            })?;
 
         Ok(item_type)
     }

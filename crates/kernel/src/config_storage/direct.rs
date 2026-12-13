@@ -1243,6 +1243,31 @@ impl DirectConfigStorage {
                 .fetch_optional(&mut *tx)
                 .await
                 .context("failed to read the stored item")?;
+        // The upsert keeps the stored item's type, so an import under another
+        // type must not carry a different kind's fields into it: an input of
+        // the form type naming a content item's id would otherwise publish
+        // its fields as content.
+        if let Some((stored_type, _)) = &stored
+            && *stored_type != item.item_type
+        {
+            let differs: bool = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT item_kind_code(kind) FROM item_type WHERE type = $1), 0) \
+                 <> COALESCE((SELECT item_kind_code(kind) FROM item_type WHERE type = $2), 0)",
+            )
+            .bind(stored_type)
+            .bind(&item.item_type)
+            .fetch_one(&mut *tx)
+            .await
+            .context("failed to compare item kinds")?;
+            if differs {
+                anyhow::bail!(
+                    "item {} is stored as type '{}', whose kind differs from the imported type '{}'",
+                    item.id,
+                    stored_type,
+                    item.item_type
+                );
+            }
+        }
         let saved = sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,

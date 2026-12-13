@@ -87,7 +87,7 @@ items in the one `item` table, told apart by a kind. A type has a kind
 | `form` | 3 |
 | `profile` | 4 |
 
-A `BEFORE INSERT OR UPDATE OF type` trigger on `item` sets `kind` from the
+A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
 (`trovato import`, config import, `trovato generate`, a stage publish) cannot
 store a submission as content. Changing an item's type to a type of another

@@ -492,18 +492,18 @@ impl GatherQueryBuilder {
         if !self.is_item_table() {
             return;
         }
-        use crate::content::kind::{ItemKind, kinds_predicate};
-        let kinds: Vec<ItemKind> = self
-            .definition
-            .kinds
-            .iter()
-            .filter_map(|name| ItemKind::from_name(name))
-            .collect();
-        let predicate = if kinds.is_empty() && !self.definition.kinds.is_empty() {
+        use crate::content::kind::{ItemKind, kinds_mask, kinds_mask_predicate};
+        let mask = kinds_mask(
+            self.definition
+                .kinds
+                .iter()
+                .filter_map(|name| ItemKind::from_name(name)),
+        );
+        let predicate = if mask == 0 && !self.definition.kinds.is_empty() {
             // Only names no kind has (validation refuses them first): nothing.
             "1 = 0".to_string()
         } else {
-            kinds_predicate(&kinds, true)
+            kinds_mask_predicate(mask, true)
         };
         query.and_where(Expr::cust(predicate));
     }

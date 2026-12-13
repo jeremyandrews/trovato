@@ -1,3 +1,4 @@
+// Test code: an unwrap or expect that fails is the failure report.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Item kinds (BG11 part 5a): every item has a kind copied from its type by
 //! the database, and every gather, feed and item listing returns content
@@ -57,10 +58,15 @@ impl Seed {
     }
 }
 
-/// Remove, when the test ends, every row of the given types.
-fn forget_types(pool: &PgPool, names: Vec<String>) {
-    let pool = pool.clone();
+/// Remove, when the test ends, every row of the given types, and their
+/// definitions from the shared registry.
+fn forget_types(app: &TestApp, names: Vec<String>) {
+    let pool = app.db.clone();
+    let registry = Arc::clone(app.state.content_types());
     common::defer_cleanup(move || async move {
+        for name in &names {
+            registry.invalidate(name);
+        }
         let _ = sqlx::query(
             "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = ANY($1))",
         )
@@ -111,12 +117,34 @@ async fn insert_item(
     .execute(pool)
     .await
     .expect("insert an item");
+    // One live revision, so the moderation listings (which read revision
+    // history) see the item.
+    sqlx::query(
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+         moderation_state, tenant_id, retention_days) \
+         SELECT $1, id, author_id, title, status, fields, created, NULL, tenant_id, retention_days \
+         FROM item WHERE id = $2",
+    )
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("insert a revision");
     id
 }
 
 async fn seed(app: &TestApp) -> Seed {
     let stamp = Uuid::now_v7().simple().to_string()[12..].to_string();
     let mut types = Vec::new();
+    // Registered before the first type exists, so a failed creation still
+    // removes the ones made.
+    forget_types(
+        app,
+        KINDS
+            .iter()
+            .map(|kind| format!("k5a_{kind}_{}", &stamp[stamp.len() - 12..]))
+            .collect(),
+    );
     for kind in KINDS {
         let name = format!("k5a_{kind}_{}", &stamp[stamp.len() - 12..]);
         ItemType::create(
@@ -128,7 +156,7 @@ async fn seed(app: &TestApp) -> Seed {
                 has_title: Some(true),
                 title_label: Some("Title".to_string()),
                 plugin: "core".to_string(),
-                settings: Some(json!({ "fields": [] })),
+                settings: Some(json!({ "fields": [], "moderation": true })),
                 kind: kind.to_string(),
             },
         )
@@ -136,12 +164,16 @@ async fn seed(app: &TestApp) -> Seed {
         .expect("create a type of this kind");
         app.state
             .content_types()
-            .replace(&name, &name, None, json!({ "fields": [] }))
+            .replace(
+                &name,
+                &name,
+                None,
+                json!({ "fields": [], "moderation": true }),
+            )
             .await
             .ok();
         types.push((kind, name));
     }
-    forget_types(&app.db, types.iter().map(|(_, n)| n.clone()).collect());
     let seed = Seed { stamp, types };
     for kind in KINDS {
         insert_item(&app.db, seed.type_of(kind), &seed.published(kind), 1, 1).await;
@@ -258,8 +290,21 @@ async fn get_as(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String)
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Remove, when the test ends, the account named `name`.
+fn forget_user(app: &TestApp, name: &str) {
+    let pool = app.db.clone();
+    let name = name.to_string();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(name)
+            .execute(&pool)
+            .await;
+    });
+}
+
 async fn admin_cookies(app: &TestApp) -> String {
     let name = common::username("k5a_adm");
+    forget_user(app, &name);
     app.create_and_login_admin(&name, "test-password-123", &format!("{name}@example.com"))
         .await
 }
@@ -374,52 +419,19 @@ fn the_rest_listings_return_content_only() {
         let cookies = admin_cookies(app).await;
 
         for kind in KINDS {
-            let (status, body) = get_as(
-                app,
-                &cookies,
-                &format!("/api/v1/items?type={}&per_page=100", seed.type_of(kind)),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            let page: Value = serde_json::from_str(&body).unwrap();
-            let rows = page["items"]
-                .as_array()
-                .or(page["data"].as_array())
-                .cloned()
-                .unwrap_or_default();
-            if kind == "content" {
-                assert!(
-                    body.contains(&seed.published("content")) || !rows.is_empty(),
-                    "{body}"
-                );
-            } else {
-                assert!(rows.is_empty(), "{kind}: GET /api/v1/items listed {body}");
-            }
-            let total = page["total"].as_u64();
-            assert_eq!(
-                total.map(|t| t as usize),
-                (kind == "content")
-                    .then_some(rows.len())
-                    .or(total.map(|_| 0))
-            );
-
-            let (status, body) = get_as(
-                app,
-                &cookies,
-                &format!("/api/v1/items/{}", seed.type_of(kind)),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            if kind == "content" {
-                assert!(body.contains(seed.type_of("content")), "{body}");
-            } else {
+            // The content type holds a published and an unpublished item, both
+            // visible to the administrator; the other kinds' types list none.
+            let expect = if kind == "content" { 2 } else { 0 };
+            for uri in [
+                format!("/api/v1/items?type={}&per_page=100", seed.type_of(kind)),
+                format!("/api/v1/items/{}", seed.type_of(kind)),
+            ] {
+                let (status, body) = get_as(app, &cookies, &uri).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
                 let page: Value = serde_json::from_str(&body).unwrap();
-                let rows = page["items"]
-                    .as_array()
-                    .or(page["data"].as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                assert!(rows.is_empty(), "/items/{{type}} for {kind}: {body}");
+                let rows = page["data"].as_array().expect("a page of rows");
+                assert_eq!(rows.len(), expect, "{uri}: {body}");
+                assert_eq!(page["total"], expect, "{uri}: total of {body}");
             }
         }
         let (_, all) = get_as(app, &cookies, "/api/v1/items?per_page=100&status=1").await;
@@ -434,9 +446,8 @@ fn the_mcp_item_list_tool_returns_content_only() {
     run_test(async {
         let app = shared_app().await;
         let seed = seed(app).await;
-        let cookies = admin_cookies(app).await;
-        let _ = cookies;
         let name = common::username("k5a_tool");
+        forget_user(app, &name);
         app.create_and_login_admin(&name, "test-password-123", &format!("{name}@example.com"))
             .await;
         let id = common::user_id_of(app, &name).await;
@@ -451,6 +462,12 @@ fn the_mcp_item_list_tool_returns_content_only() {
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
             let text = body.to_string();
+            // The page's own count: the rows it lists, content only.
+            let page = body.get("output").unwrap_or(&body);
+            let rows = page["data"].as_array().expect("a page of rows").len();
+            let expect = if kind == "content" { 2 } else { 0 };
+            assert_eq!(rows, expect, "{kind}: {text}");
+            assert_eq!(page["total"], expect, "{kind}: total of {text}");
             if kind == "content" {
                 assert!(text.contains(&seed.published("content")), "{text}");
             } else {
@@ -467,10 +484,14 @@ fn the_model_listings_return_content_only_and_their_counts_match() {
         let app = shared_app().await;
         let seed = seed(app).await;
         let pool = &app.db;
+        // The seed's items are the newest rows, so a page of a few hundred
+        // holds them whatever else the database holds; only the seed's own
+        // titles are kept.
         let titles = |items: &[Item]| {
             items
                 .iter()
-                .map(|i| i.title.clone())
+                .filter(|i| i.title.contains(&seed.stamp))
+                .map(|i| i.title.as_str())
                 .collect::<Vec<_>>()
                 .join("\n")
         };
@@ -479,18 +500,42 @@ fn the_model_listings_return_content_only_and_their_counts_match() {
         let recent = app
             .state
             .items()
-            .recent_published_for(&admin(), 100_000)
+            .recent_published_for(&admin(), 500)
             .await
             .unwrap();
         only_content(&seed, &titles(&recent), "recent_published_for", false);
 
         // The front page.
-        let promoted = Item::list_promoted(pool, 100_000, 0).await.unwrap();
+        let promoted = Item::list_promoted(pool, 500, 0).await.unwrap();
         only_content(&seed, &titles(&promoted), "list_promoted", false);
-        let published = Item::list_published(pool, 100_000, 0).await.unwrap();
+        let published = Item::list_published(pool, 500, 0).await.unwrap();
         only_content(&seed, &titles(&published), "list_published", false);
-        let all = Item::list_all(pool, 100_000, 0).await.unwrap();
+        let all = Item::list_all(pool, 500, 0).await.unwrap();
         only_content(&seed, &titles(&all), "list_all", true);
+
+        // The two plain counts are the listings' counts: content rows only.
+        // Read either side of each count, so rows other targets add or
+        // remove meanwhile cannot decide it.
+        for (what, sql) in [
+            ("count_all", "SELECT COUNT(*) FROM item WHERE kind = 0"),
+            (
+                "count_published",
+                "SELECT COUNT(*) FROM item WHERE kind = 0 AND status = 1 \
+                 AND stage_id = '0193a5a0-0000-7000-8000-000000000001'",
+            ),
+        ] {
+            let before: i64 = sqlx::query_scalar(sql).fetch_one(pool).await.unwrap();
+            let counted = if what == "count_all" {
+                Item::count_all(pool).await.unwrap()
+            } else {
+                Item::count_published(pool).await.unwrap()
+            };
+            let after: i64 = sqlx::query_scalar(sql).fetch_one(pool).await.unwrap();
+            assert!(
+                before.min(after) <= counted && counted <= before.max(after),
+                "{what}: {counted} is not the content count ({before}..{after})"
+            );
+        }
 
         // A listing and its count agree, for every type.
         for kind in KINDS {
@@ -526,51 +571,44 @@ fn the_model_listings_return_content_only_and_their_counts_match() {
             );
         }
 
-        // The admin content list and the dashboard's drafts panel.
+        // The admin content list.
         let cookies = admin_cookies(app).await;
         let (status, html) =
             get_as(app, &cookies, &format!("/admin/content?q={}", seed.stamp)).await;
         assert_eq!(status, StatusCode::OK);
         only_content(&seed, &html, "/admin/content", true);
-        let (status, html) = get_as(app, &cookies, "/admin").await;
-        assert_eq!(status, StatusCode::OK);
-        for kind in seed.non_content() {
-            assert!(
-                !html.contains(&seed.draft(kind)),
-                "the dashboard listed a {kind} draft"
-            );
-        }
-        let moderated = Item::list_moderated(pool, None, 100_000).await.unwrap();
-        let text = moderated
+
+        // The moderation listing behind /admin/content/moderated and the
+        // dashboard's drafts panel: every type of the seed is moderated and
+        // has a draft revision, so only the predicate keeps the other kinds
+        // out. The dashboard counts what this returns.
+        let moderated = Item::list_moderated(pool, None, 500).await.unwrap();
+        let ours: Vec<&str> = moderated
             .iter()
-            .map(|m| format!("{m:?}"))
-            .collect::<String>();
-        for kind in seed.non_content() {
-            assert!(
-                !text.contains(&seed.draft(kind)),
-                "list_moderated listed a {kind} draft"
-            );
-        }
+            .filter(|m| m.title.contains(&seed.stamp))
+            .map(|m| m.title.as_str())
+            .collect();
+        assert_eq!(
+            ours,
+            [seed.draft("content").as_str()],
+            "list_moderated lists the content draft only"
+        );
     });
 }
 
 // -- plugin `query-items` -----------------------------------------------------
 
-fn query_items_probe(payload: &str) -> String {
-    let escaped = payload.replace('\\', "\\\\").replace('"', "\\\"");
-    let len = payload.len();
-    format!(
-        r#"
+/// A module that calls `query-items` with the JSON its host wrote at offset 0
+/// (`run(len)`), the harness of `plugin_item_api_test.rs`; the answer is read
+/// back from offset 8192.
+const QUERY_ITEMS_PROBE: &str = r#"
 (module
   (import "trovato:kernel/item-api" "query-items"
     (func $call (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 8)
-  (data (i32.const 0) "{escaped}")
-  (func (export "run") (result i32)
-    (call $call (i32.const 0) (i32.const {len}) (i32.const 8192) (i32.const 16384))))
-"#
-    )
-}
+  (func (export "run") (param i32) (result i32)
+    (call $call (i32.const 0) (local.get 0) (i32.const 8192) (i32.const 16384))))
+"#;
 
 #[test]
 fn the_plugin_query_items_function_returns_content_only() {
@@ -578,13 +616,14 @@ fn the_plugin_query_items_function_returns_content_only() {
         let app = shared_app().await;
         let seed = seed(app).await;
         let items = Arc::clone(app.state.items());
+        // One engine and one compiled module for the five kinds.
+        let engine = wasmtime::Engine::new(&wasmtime::Config::new()).unwrap();
+        let mut linker: wasmtime::Linker<trovato_kernel::plugin::PluginState> =
+            wasmtime::Linker::new(&engine);
+        trovato_kernel::host::register_all(&mut linker).unwrap();
+        let module = wasmtime::Module::new(&engine, QUERY_ITEMS_PROBE).unwrap();
         for kind in KINDS {
             let payload = json!({ "type": seed.type_of(kind), "limit": 100 }).to_string();
-            let engine = wasmtime::Engine::new(&wasmtime::Config::new()).unwrap();
-            let mut linker: wasmtime::Linker<trovato_kernel::plugin::PluginState> =
-                wasmtime::Linker::new(&engine);
-            trovato_kernel::host::register_all(&mut linker).unwrap();
-            let module = wasmtime::Module::new(&engine, query_items_probe(&payload)).unwrap();
             let services =
                 RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new());
             services.set_item_service(&items);
@@ -596,17 +635,18 @@ fn the_plugin_query_items_function_returns_content_only() {
             );
             let mut store = wasmtime::Store::new(&engine, state);
             let instance = linker.instantiate_async(&mut store, &module).await.unwrap();
+            let memory = instance.get_memory(&mut store, "memory").unwrap();
+            memory.write(&mut store, 0, payload.as_bytes()).unwrap();
             let run = instance
-                .get_typed_func::<(), i32>(&mut store, "run")
+                .get_typed_func::<i32, i32>(&mut store, "run")
                 .unwrap();
-            let code = run.call_async(&mut store, ()).await.unwrap();
+            let code = run
+                .call_async(&mut store, payload.len() as i32)
+                .await
+                .unwrap();
             assert!(code >= 0, "query-items failed with {code}");
             let mut buf = vec![0u8; code as usize];
-            instance
-                .get_memory(&mut store, "memory")
-                .unwrap()
-                .read(&store, 8192, &mut buf)
-                .unwrap();
+            memory.read(&store, 8192, &mut buf).unwrap();
             let body = String::from_utf8_lossy(&buf).into_owned();
             if kind == "content" {
                 assert!(body.contains(&seed.published("content")), "{body}");
@@ -626,6 +666,28 @@ async fn kind_of(pool: &PgPool, id: Uuid) -> i16 {
         .fetch_one(pool)
         .await
         .expect("read the kind")
+}
+
+/// A type of `kind` (default settings), removed when the test ends.
+async fn make_type(app: &TestApp, prefix: &str, seed: &Seed, kind: &str) -> String {
+    let name = format!("{prefix}_{}", &seed.stamp[seed.stamp.len() - 12..]);
+    forget_types(app, vec![name.clone()]);
+    ItemType::create(
+        &app.db,
+        CreateItemType {
+            type_name: name.clone(),
+            label: name.clone(),
+            description: None,
+            has_title: Some(true),
+            title_label: None,
+            plugin: "core".to_string(),
+            settings: None,
+            kind: kind.to_string(),
+        },
+    )
+    .await
+    .expect("create a type");
+    name
 }
 
 #[test]
@@ -654,6 +716,18 @@ fn the_database_sets_the_kind_whatever_the_writer_sent() {
             .await
             .expect("raw insert naming kind 0");
             assert_eq!(kind_of(&app.db, id).await, code, "{kind}");
+
+            // An update of the kind alone is corrected too, and a code no
+            // kind has is never stored.
+            for sent in [0i16, 4, 9] {
+                sqlx::query("UPDATE item SET kind = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(sent)
+                    .execute(&app.db)
+                    .await
+                    .expect("a kind-only update");
+                assert_eq!(kind_of(&app.db, id).await, code, "{kind} sent {sent}");
+            }
         }
     });
 }
@@ -665,20 +739,14 @@ fn a_trovato_import_and_a_config_import_cannot_store_a_form_as_content() {
         let seed = seed(app).await;
         let writer = {
             let name = common::username("k5a_imp");
+            forget_user(app, &name);
             app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
                 .await;
-            let id = common::user_id_of(app, &name).await;
-            let pool = app.db.clone();
-            common::defer_cleanup(move || async move {
-                let _ = sqlx::query("DELETE FROM users WHERE id = $1")
-                    .bind(id)
-                    .execute(&pool)
-                    .await;
-            });
-            id
+            common::user_id_of(app, &name).await
         };
 
-        // `trovato import`.
+        // `trovato import`. Its record names no kind (an unknown key is
+        // refused), so the type decides.
         let imported = Uuid::now_v7();
         let line = json!({
             "type": "item", "id": imported, "item_type": seed.type_of("form"),
@@ -703,7 +771,30 @@ fn a_trovato_import_and_a_config_import_cannot_store_a_form_as_content() {
             .expect("config import");
         assert_eq!(kind_of(&app.db, configured).await, 3);
 
-        // Neither is in the default gather or the REST list.
+        // A form input naming a content item's id does not turn the content
+        // item into the form's: the import is refused and the item is as it was.
+        let content_id = insert_item(&app.db, seed.type_of("content"), "stays content", 1, 1).await;
+        let hijack: trovato_kernel::config_storage::ConfigItem = serde_json::from_value(json!({
+            "id": content_id, "type": seed.type_of("form"),
+            "title": "hijacked", "status": 1, "promote": true,
+            "fields": { "stolen": "yes" }
+        }))
+        .unwrap();
+        let refused = app
+            .config_storage()
+            .save(&trovato_kernel::config_storage::ConfigEntity::Item(hijack))
+            .await;
+        assert!(refused.is_err(), "a form must not overwrite a content item");
+        let (title, kind, fields): (String, i16, Value) =
+            sqlx::query_as("SELECT title, kind, fields FROM item WHERE id = $1")
+                .bind(content_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!((title.as_str(), kind), ("stays content", 0));
+        assert!(fields.get("stolen").is_none(), "{fields}");
+
+        // Neither import is in the default gather or the REST list.
         let query = gather_over_stamp(&seed, &format!("k5a_imp_{}", seed.stamp), None);
         register(app, &query).await;
         let text = run_gather(app, &query.query_id).await.to_string();
@@ -730,33 +821,34 @@ fn an_items_type_cannot_change_to_a_type_of_another_kind() {
     run_test(async {
         let app = shared_app().await;
         let seed = seed(app).await;
-        let other = {
-            let name = format!("k5a_content2_{}", &seed.stamp[seed.stamp.len() - 12..]);
-            ItemType::create(
-                &app.db,
-                CreateItemType {
-                    type_name: name.clone(),
-                    label: name.clone(),
-                    description: None,
-                    has_title: Some(true),
-                    title_label: None,
-                    plugin: "core".to_string(),
-                    settings: None,
-                    kind: "content".to_string(),
-                },
-            )
-            .await
-            .unwrap();
-            forget_types(&app.db, vec![name.clone()]);
-            name
+        let other = make_type(app, "k5a_content2", &seed, "content").await;
+        let writer = {
+            let name = common::username("k5a_mov");
+            forget_user(app, &name);
+            app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
+                .await;
+            common::user_id_of(app, &name).await
         };
-        let id = insert_item(&app.db, seed.type_of("content"), "mover", 1, 0).await;
+        let id = Uuid::now_v7();
+        let record = |item_type: &str, changed: i64| {
+            json!({
+                "type": "item", "id": id, "item_type": item_type,
+                "title": format!("mover {}", seed.stamp), "author_id": writer,
+                "created": 1_388_534_400, "changed": changed, "fields": {}
+            })
+        };
+        let run = |line: Value| {
+            let state = app.state.clone();
+            async move {
+                trovato_kernel::import::import(&state, format!("{line}\n").as_bytes(), false).await
+            }
+        };
+        run(record(seed.type_of("content"), 1_388_534_400))
+            .await
+            .expect("create the item");
 
-        let refused = sqlx::query("UPDATE item SET type = $1 WHERE id = $2")
-            .bind(seed.type_of("form"))
-            .bind(id)
-            .execute(&app.db)
-            .await;
+        // A change of type through the import's own call of `change_type_in`.
+        let refused = run(record(seed.type_of("form"), 1_388_534_500)).await;
         assert!(
             refused.is_err(),
             "a content item must not become a form item"
@@ -769,12 +861,24 @@ fn an_items_type_cannot_change_to_a_type_of_another_kind() {
                 .unwrap();
         assert_eq!((item_type.as_str(), kind), (seed.type_of("content"), 0));
 
-        sqlx::query("UPDATE item SET type = $1 WHERE id = $2")
-            .bind(&other)
-            .bind(id)
-            .execute(&app.db)
+        run(record(&other, 1_388_534_600))
             .await
             .expect("between two content types it succeeds");
+        let (item_type, kind): (String, i16) =
+            sqlx::query_as("SELECT type, kind FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!((item_type, kind), (other, 0));
+
+        // The row itself refuses it too, whatever the writer.
+        let raw = sqlx::query("UPDATE item SET type = $1 WHERE id = $2")
+            .bind(seed.type_of("form"))
+            .bind(id)
+            .execute(&app.db)
+            .await;
+        assert!(raw.is_err());
     });
 }
 
@@ -783,34 +887,157 @@ fn a_types_kind_is_fixed_once_it_has_items() {
     run_test(async {
         let app = shared_app().await;
         let seed = seed(app).await;
-        let empty = format!("k5a_empty_{}", &seed.stamp[seed.stamp.len() - 12..]);
-        ItemType::create(
-            &app.db,
-            CreateItemType {
-                type_name: empty.clone(),
-                label: empty.clone(),
-                description: None,
-                has_title: Some(true),
-                title_label: None,
-                plugin: "core".to_string(),
-                settings: None,
-                kind: "content".to_string(),
-            },
-        )
-        .await
-        .unwrap();
-        forget_types(&app.db, vec![empty.clone()]);
+        let empty = make_type(app, "k5a_empty", &seed, "content").await;
 
         let refused = sqlx::query("UPDATE item_type SET kind = 'form' WHERE type = $1")
             .bind(seed.type_of("content"))
             .execute(&app.db)
             .await;
         assert!(refused.is_err(), "a type with items keeps its kind");
-        sqlx::query("UPDATE item_type SET kind = 'form' WHERE type = $1")
+
+        // Through the model, the refusal names the type; an unrelated check
+        // violation is not reported as one.
+        let mut input = CreateItemType {
+            type_name: seed.type_of("content").to_string(),
+            label: "x".to_string(),
+            description: None,
+            has_title: Some(true),
+            title_label: None,
+            plugin: "core".to_string(),
+            settings: None,
+            kind: "form".to_string(),
+        };
+        let message = format!(
+            "{:#}",
+            ItemType::upsert(&app.db, input.clone()).await.unwrap_err()
+        );
+        assert!(
+            message.contains(seed.type_of("content")) && message.contains("kind"),
+            "{message}"
+        );
+        // A definition replaced through the registry never changes the kind.
+        app.state
+            .content_types()
+            .replace(
+                seed.type_of("form"),
+                "Renamed",
+                None,
+                json!({ "fields": [] }),
+            )
+            .await
+            .expect("replace a form type's definition");
+        let row = ItemType::find_by_type(&app.db, seed.type_of("form"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.kind, "form");
+
+        input.type_name = empty.clone();
+        ItemType::upsert(&app.db, input)
+            .await
+            .expect("a type with no items may change kind");
+        sqlx::query("UPDATE item_type SET kind = 'content' WHERE type = $1")
             .bind(&empty)
             .execute(&app.db)
             .await
-            .expect("a type with no items may change kind");
+            .expect("and back");
+    });
+}
+
+#[test]
+fn a_types_kind_survives_config_and_a_plugin_cannot_redeclare_a_non_content_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let seed = seed(app).await;
+        let form = seed.type_of("form");
+
+        // Config round trip, and an absent key read as content.
+        let stored = app
+            .config_storage()
+            .load("item_type", form)
+            .await
+            .unwrap()
+            .expect("the type is stored")
+            .into_item_type()
+            .expect("an item type");
+        assert_eq!(stored.kind, "form");
+        let yaml_free: ItemType = serde_json::from_value(json!({
+            "type": "k5a_absent", "label": "x", "description": null, "has_title": true,
+            "title_label": null, "plugin": "core", "settings": {}
+        }))
+        .unwrap();
+        assert_eq!(yaml_free.kind, "content");
+        let copy = format!("{form}_copy");
+        forget_types(app, vec![copy.clone()]);
+        let mut imported = stored.clone();
+        imported.type_name = copy.clone();
+        app.config_storage()
+            .save(&trovato_kernel::config_storage::ConfigEntity::ItemType(
+                imported,
+            ))
+            .await
+            .expect("config import of a form type");
+        let row = ItemType::find_by_type(&app.db, &copy)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.kind, "form");
+
+        // A plugin's declaration of a name a form type holds is refused, and
+        // the type stays a form.
+        let declared = CreateItemType {
+            type_name: form.to_string(),
+            label: "Plugin's".to_string(),
+            description: None,
+            has_title: Some(true),
+            title_label: None,
+            plugin: "a_plugin".to_string(),
+            settings: Some(json!({ "fields": [] })),
+            kind: "content".to_string(),
+        };
+        assert!(
+            ItemType::upsert_plugin_declared(&app.db, declared, "item_type.settings")
+                .await
+                .is_err(),
+            "a plugin must not redeclare a form type"
+        );
+        let row = ItemType::find_by_type(&app.db, form)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.kind, "form");
+        assert_eq!(
+            app.state.content_types().kind_of(form),
+            trovato_kernel::content::kind::ItemKind::Form
+        );
+    });
+}
+
+#[test]
+fn the_registry_forgets_the_kind_of_a_deleted_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let seed = seed(app).await;
+        let name = make_type(app, "k5a_gone", &seed, "form").await;
+        let registry = app.state.content_types();
+        registry.reload_from_db().await.unwrap();
+        assert_eq!(
+            registry.kind_of(&name),
+            trovato_kernel::content::kind::ItemKind::Form
+        );
+        // Evicted from the definitions cache first, then deleted behind this
+        // server's back.
+        registry.invalidate(&name);
+        sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&name)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        registry.reload_from_db().await.unwrap();
+        assert_eq!(
+            registry.kind_of(&name),
+            trovato_kernel::content::kind::ItemKind::Content
+        );
     });
 }
 

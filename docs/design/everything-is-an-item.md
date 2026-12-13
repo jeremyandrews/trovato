@@ -315,7 +315,7 @@ applying it in one helper and testing every path.
 - `item.kind`, a `SMALLINT NOT NULL` copy of the type's kind, so listings
   filter without joining `item_type` and partial indexes can be keyed on it.
   0 content, 1 comment, 2 tag, 3 form submission, 4 profile. A `BEFORE INSERT
-  OR UPDATE OF type` trigger sets it from `item_type.kind`, whatever the
+  OR UPDATE OF type, kind` trigger sets it from `item_type.kind`, whatever the
   writer sent, so the writers that bypass `ItemService` (`trovato import`,
   config import, `trovato generate`) cannot store a submission as content;
   changing an item's type to a type of another kind is refused.
@@ -1431,7 +1431,7 @@ every kind is an item.
    `item_search_vector` per kind; listing indexes rebuilt `WHERE kind = 0`
    concurrently; `/item/{id}` for a non-content kind; non-content kinds refused
    in a stage.
-   Files: kernel migrations (one `-- no-transaction` for the indexes),
+   Files: kernel migrations (one `-- no-transaction` file per index),
    `crates/kernel/src/content/kind.rs`, `crates/kernel/src/gather/{types,query_builder}.rs`,
    `crates/kernel/src/search/mod.rs`, `crates/kernel/src/cron/pagefind.rs`,
    `crates/kernel/src/routes/{sitemap,item,front,admin_content,admin_dashboard}.rs`,
