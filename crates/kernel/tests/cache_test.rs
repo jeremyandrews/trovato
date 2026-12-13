@@ -859,7 +859,7 @@ fn a_bump_for_one_blog_that_fails_is_owed_and_arrives() {
             }
         });
         let blog = Uuid::now_v7();
-        cut.set_down(true);
+        cut.set_down(true).await;
         writer.bump_tenant(CacheKind::Items, blog);
         let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
         while !writer.owes_tenant(CacheKind::Items, blog) {
@@ -870,7 +870,7 @@ fn a_bump_for_one_blog_that_fails_is_owed_and_arrives() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(reported(&mut rx).await.is_empty());
-        cut.set_down(false);
+        cut.set_down(false).await;
         let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
         let mut got = Vec::new();
         while got.is_empty() && tokio::time::Instant::now() < deadline {
