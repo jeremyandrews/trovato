@@ -11,10 +11,12 @@
 # Every statement that names the system temporary directory must make the
 # path unique to the process and the test: a `tempfile` directory, or a name
 # carrying a `Uuid` or `std::process::id()`. The check reads each statement
-# from the line naming `temp_dir()` (or a "/tmp" literal) to the `;` that ends
-# it, up to eight lines, and fails when none of those appears in it.
+# from the line naming `temp_dir` (or a "/tmp", "/var/tmp" or "TMPDIR"
+# literal) to the `;` or `{` that ends it, up to eight lines, comments left
+# out, and fails when none of those appears in it. A `tempfile` builder with
+# `rand_bytes(0)` or a `persist` to a named path is not unique.
 #
-# Checked: every tracked `.rs` file under crates/ and plugins/. Comments are
+# Checked: every tracked or new `.rs` file under crates/ and plugins/. Comments are
 # not read. A line that has to stay (a "/tmp" string that is never written, a
 # path built from a name that is already unique) is listed in
 # scripts/test-temp-paths-allowlist.txt as
@@ -35,8 +37,10 @@ ROOT="${1:-$HERE/..}"
 ALLOW="${TEST_TEMP_PATHS_ALLOWLIST:-$HERE/test-temp-paths-allowlist.txt}"
 cd "$ROOT"
 
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    list() { git ls-files -z -- 'crates/*.rs' 'plugins/*.rs'; }
+# A checkout's own files (tracked and new ones, not ignored ones); a tree that is
+# not the top of a checkout (a fixture, an export) is read with find.
+if [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ]; then
+    list() { git ls-files -z --cached --others --exclude-standard -- 'crates/*.rs' 'plugins/*.rs'; }
 else
     list() { find crates plugins -name '*.rs' -print0 2>/dev/null || true; }
 fi
@@ -68,6 +72,7 @@ my @files = <STDIN>;
 chomp @files;
 my $fails = 0;
 for my $f (@files) {
+    next unless -f $f;    # listed by git but deleted in the working tree
     open my $fh, '<', $f or die "cannot read $f: $!";
     local $/ = "\n";
     my @l = <$fh>;
@@ -75,13 +80,19 @@ for my $f (@files) {
     for my $i (0 .. $#l) {
         my $line = $l[$i];
         next if $line =~ m{^\s*//};
-        next unless $line =~ /temp_dir\(\)|"\/tmp(\/|")/;
+        (my $code = $line) =~ s{\s//.*$}{};
+        next unless $code =~ /env::temp_dir\b|\btemp_dir\(\)|"TMPDIR"|"\/(private\/|var\/)?tmp(\/|")/;
+        # The statement, without trailing comments, to the line that ends it
+        # (a `;` or a `{` opening a block).
         my $stmt = '';
         for my $k ($i .. ($i + 7 > $#l ? $#l : $i + 7)) {
-            $stmt .= $l[$k];
-            last if $l[$k] =~ /;\s*(\/\/.*)?$/;
+            (my $part = $l[$k]) =~ s{\s//.*$}{};
+            $stmt .= $part;
+            last if $part =~ /[;{]\s*$/;
         }
-        next if $stmt =~ /\bUuid\b|\buuid::|process::id\(\)|\btempfile\b/;
+        my $unique = $stmt =~ /\bUuid\b|\buuid::|process::id\(\)|\btempfile::/
+            && $stmt !~ /rand_bytes\(\s*0\s*\)|\.persist\(/;
+        next if $unique;
         my $allowed = 0;
         for my $e (@allow) {
             if ($e->{path} eq $f && index($line, $e->{text}) >= 0) {

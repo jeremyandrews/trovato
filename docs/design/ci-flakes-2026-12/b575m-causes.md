@@ -46,20 +46,24 @@ not exist, so a second process could have its own copy removed under it, or
 one could create it in between. They now name a child of a fresh `tempfile`
 directory that is never created.
 
-The unit tests in `plugin_api.rs` and `dispatcher.rs` share a name per fixture
-across tests in one process too (`runtime_with_fixture("echo", ...)` from
-several tests at once), so they could collide inside one `cargo test` run,
-not only across two.
+The fixture helpers in `plugin_api.rs` (`runtime_with_fixture`) and
+`dispatcher.rs` (`load_wat_plugin`) take a name per fixture, and every caller
+passes a different one, so they collided only across processes; the helper in
+`plugin_api.rs` also never removed its directory.
 
 ## Unique already, left alone
 
-A `Uuid` in the name (most integration tests), or the process id:
+A `Uuid` in the name (most integration tests, not listed one by one), or the
+process id, alone or with a counter or the clock:
 
 | File | Name | Why it is safe |
 | --- | --- | --- |
 | `crates/kernel/tests/plugin_blog_tables_test.rs` (`a_unique_key_that_only_includes_tenant_id_is_widened`) | `bg54_inc_<Uuid suffix>` | the table name, built with a `Uuid` on the line before; allow listed |
 | `crates/kernel/tests/record_gather_projection_test.rs` | `recproj_import_<Uuid>_config` | `query_id` carries a `Uuid`; allow listed |
 | `crates/kernel/src/config_storage/yaml.rs` | `trovato_test_<name>_<counter>_<pid>` | process id and a per process counter |
+| `crates/kernel/tests/message_slot_test.rs`, `crates/kernel/tests/timer_plugin_test.rs` | process id | one test each |
+| `crates/kernel/tests/plugin_test.rs` (`db_probe_state`) | process id and a sequence number | unique per call |
+| `scratch_*root` helpers in `crates/kernel/src/plugin/runtime.rs`, `routes/static_files.rs`, `theme/engine.rs` and `crates/search-index` | process id and nanoseconds | unique per call |
 | `crates/kernel/src/style_src_guard_tests.rs` (two tests) | `style_guard_<pid>`, `style_guard_allow_<pid>` | process id, one name per test, removed |
 | `crates/kernel/tests/admin_shell_test.rs` | `b107_site_theme_<pid>` | process id, one test, removed |
 | `crates/pagefind-harness/tests/tokenizer_parity.rs` | `b216-stress-<pid>` | process id, one test, removed |
@@ -78,9 +82,11 @@ Outside the scope of the check: `benchmarks/` (not tests;
 ## The guard
 
 `scripts/test-temp-paths-check.sh` reads every tracked `.rs` file under
-`crates/` and `plugins/` and fails on a statement that names `temp_dir()` or a
-`"/tmp` literal without a `Uuid`, `uuid::`, `std::process::id()` or `tempfile`
-in it. A line that has to stay is listed, with its reason, in
+`crates/` and `plugins/` (and new ones not yet added) and fails on a
+statement that names `temp_dir`, a `"/tmp`, `"/var/tmp` or `"TMPDIR"` literal
+without a `Uuid`, `uuid::`, `std::process::id()` or `tempfile::` in its code
+(comments do not count; `rand_bytes(0)` or `persist` does not count as
+unique). A line that has to stay is listed, with its reason, in
 `scripts/test-temp-paths-allowlist.txt`; an entry that no longer matches fails
 too. It runs in the local gate (`scripts/pre-commit-check.sh`) and in CI (the
 Unit tests job), and `scripts/ci-scripts-test.sh` tests it.

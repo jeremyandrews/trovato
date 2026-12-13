@@ -1980,6 +1980,11 @@ temp_case "temp guard: a commented line passes" 0 '// std::env::temp_dir().join(
 temp_case "temp guard: an allowed line passes" 0 'let d = std::env::temp_dir().join(&name);' 'crates/k/tests/t.rs | join(&name) | name is unique'
 temp_case "temp guard: an entry without a reason fails" 1 'let d = std::env::temp_dir().join(&name);' 'crates/k/tests/t.rs | join(&name)'
 temp_case "temp guard: a stale entry fails" 1 'let d = 1;' 'crates/k/tests/t.rs | join(&name) | gone'
+temp_case "temp guard: TMPDIR read from the environment fails" 1 'let d = PathBuf::from(std::env::var("TMPDIR").unwrap()).join("fixed");'
+temp_case "temp guard: temp_dir passed as a function fails" 1 'let d = dir.unwrap_or_else(std::env::temp_dir).join("fixed");'
+temp_case "temp guard: a Uuid only in a trailing comment fails" 1 'let d = std::env::temp_dir().join("fixed"); // not a Uuid'
+temp_case "temp guard: a tempfile name without random bytes fails" 1 'let d = tempfile::Builder::new().prefix("fixed").rand_bytes(0).tempdir_in(std::env::temp_dir());'
+temp_case "temp guard: /var/tmp fails" 1 'std::fs::write("/var/tmp/x", "y").unwrap();'
 
 echo
 if [ "$FAILS" -ne 0 ]; then
