@@ -22,11 +22,27 @@ Shard 2 is the shard that holds `tenant_isolation_test` in the current
 partition, the shard both CI failures came from. The thousand blogs test ran
 and passed in each shard pass, in 13 to 28 s.
 
-Three runs of the whole target (15, 16 and 17 of the first loop) failed plugin
-assignment tests (`a_network_only_plugin_is_never_offered_to_or_enabled_by_a_blog`
-and three others) because a second loop had been pointed at the same database
-by mistake; they are not counted, and runs 21, 22 and 23, made alone on that
-database afterwards, take their place. All three passed.
+The first loop of the whole target ran 23 times in all, in order: runs 1 to
+14 passed; runs 15, 16 and 17 failed plugin assignment tests
+(`a_network_only_plugin_is_never_offered_to_or_enabled_by_a_blog` and three
+others, never the thousand blogs test) while a second loop had been pointed at
+the same database by mistake; runs 18 to 20 passed once it stopped; runs 21,
+22 and 23, made alone on that database afterwards, passed. The table counts
+runs 1 to 14 and 18 to 23. The thousand blogs test passed in all 23.
+
+## BG52b's head
+
+With no failure in these 40 full runs, the same runs at the commit CI first
+failed on, BG52b's head `188ba7f18` (its own plugin build, its own containers),
+the shard run through that commit's `scripts/ci-test-shard.sh` and its shard
+bundle:
+
+| Runs | What | The test failed | Other failures |
+| --- | --- | --- | --- |
+| 20 | the whole target | 0 of 20 | none |
+| 10 | CI shard 2, two lanes of five passes | 0 of 10 | none |
+
+It did not fail there either.
 
 `membership_never_reveals_the_networks_accounts` compares the median time to
 add a known and an unknown name to a blog (an account enumeration check); it
