@@ -1033,8 +1033,11 @@ jobs:
       - name: Test the flake gate and the lint
         run: python3 scripts/flake_gate_test.py
 
+      # From here on, `!cancelled()`: a lint finding does not hide what the
+      # gate finds, and the job fails if either does.
       - name: Select the tests this change adds or changes
         id: select
+        if: ${{ !cancelled() }}
         env:
           BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || 'origin/main' }}
         run: |
@@ -1043,40 +1046,40 @@ jobs:
 
       # Everything below only when the selection is not empty.
       - uses: dtolnay/rust-toolchain@master
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-wasip1
       - name: Key the cache on the dev profile
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         id: profile
         run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       # Build tests' cache, restored and never saved, for a unit test built here.
       - uses: Swatinem/rust-cache@v2
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         with:
           save-if: false
           shared-key: profile-${{ steps.profile.outputs.hash }}-test
       # What the Test job gives its tests, so a test that needs them runs
       # here as it does there (see the Test job's notes).
       - uses: actions/setup-node@v5
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         with:
           node-version: 22
       - name: Install the pinned Pagefind CLI for the index gates
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         run: |
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
           echo "TROVATO_REQUIRE_PAGEFIND_CLI=1" >> "$GITHUB_ENV"
       - name: Start MinIO for the S3 storage tests
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         run: ./scripts/ci-start-minio.sh
 
       # The Test job's wait, step for step (see its note there).
       - name: Wait for Build tests
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         timeout-minutes: 40
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1103,19 +1106,19 @@ jobs:
           done
           echo "waited $(( $(date +%s) - start )) s for Build tests"
       - uses: actions/download-artifact@v4
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         with:
           name: prebuilt-tests
           path: ${{ runner.temp }}
       - name: Unpack the tests
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         run: |
           zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp
 
       - name: Run the flake gate
-        if: steps.select.outputs.selected != '0'
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         env:
           BASE: ${{ steps.select.outputs.base }}
         run: |
