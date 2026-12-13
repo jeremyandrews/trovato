@@ -1193,8 +1193,8 @@ without a cross-origin ceremony this run does not build.
 
 **Amended in part 5 (BG4g): the code binds passkeys to `SITE_URL`'s own
 host, not to the base domain.** `services/webauthn.rs` `build_webauthn`
-takes the RP ID from `SITE_URL`'s host (`network.trovato.site`, say, not
-`trovato.site`) and the origin from `SITE_URL` exactly, without
+takes the RP ID from `SITE_URL`'s host (`trovato.site` when the network is at the apex, not
+a blog host) and the origin from `SITE_URL` exactly, without
 `allow_subdomains`. So a passkey ceremony on any blog host, under the base
 domain or not, fails the origin check, and passkeys work on the network
 host only. The relying party stays the network's, as decided; widening it

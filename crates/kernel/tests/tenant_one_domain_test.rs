@@ -60,11 +60,17 @@ async fn wait_for_route(app: &TestApp, hostname: &str, tenant: uuid::Uuid) {
 
 /// Create the blog `machine_name` under the one domain, with cleanup registered.
 async fn seed_blog(app: &TestApp, machine_name: &str) -> (String, uuid::Uuid) {
-    // A blog left by an aborted earlier run would refuse the name.
-    let _ = sqlx::query("DELETE FROM tenant WHERE machine_name = $1")
-        .bind(machine_name)
-        .execute(&app.db)
-        .await;
+    // A blog left by an aborted earlier run of this test would refuse the
+    // name; remove only a tenant whose accounts are all this fixture's own.
+    let _ = sqlx::query(
+        "DELETE FROM tenant t WHERE t.machine_name = $1
+         AND EXISTS (SELECT 1 FROM users u WHERE u.tenant_id = t.id)
+         AND NOT EXISTS (SELECT 1 FROM users u WHERE u.tenant_id = t.id
+                         AND u.name NOT LIKE 'one-domain-%')",
+    )
+    .bind(machine_name)
+    .execute(&app.db)
+    .await;
     let owner_name = format!(
         "one-domain-{}",
         &uuid::Uuid::now_v7().simple().to_string()[16..]
@@ -75,11 +81,20 @@ async fn seed_blog(app: &TestApp, machine_name: &str) -> (String, uuid::Uuid) {
         &format!("{owner_name}@example.com"),
     )
     .await;
-    let owner: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
-        .bind(&owner_name)
-        .fetch_one(&app.db)
-        .await
-        .expect("owner id");
+    let owner: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE tenant_id = $1 AND LOWER(name) = LOWER($2)")
+            .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+            .bind(&owner_name)
+            .fetch_one(&app.db)
+            .await
+            .expect("owner id");
+    let owner_db = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(owner)
+            .execute(&owner_db)
+            .await;
+    });
     let created = create_blog(
         &app.db,
         "Jib notes",
@@ -98,10 +113,6 @@ async fn seed_blog(app: &TestApp, machine_name: &str) -> (String, uuid::Uuid) {
             .bind(tenant_id)
             .execute(&db)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(owner)
-            .execute(&db)
-            .await;
         trovato_kernel::cache::generation::bump(
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
@@ -110,7 +121,7 @@ async fn seed_blog(app: &TestApp, machine_name: &str) -> (String, uuid::Uuid) {
 }
 
 #[test]
-fn the_apex_serves_the_network() {
+fn tenant_the_apex_serves_the_network() {
     run_test(async {
         let app = app();
         assert_eq!(metrics_status(app, ONE_DOMAIN).await, StatusCode::OK);
@@ -120,7 +131,7 @@ fn the_apex_serves_the_network() {
 }
 
 #[test]
-fn a_blog_lives_at_its_machine_name_under_the_apex() {
+fn tenant_a_blog_lives_at_its_machine_name_under_the_apex() {
     run_test(async {
         let app = app();
         let (hostname, tenant) = seed_blog(app, "jibnotes").await;
@@ -136,7 +147,7 @@ fn a_blog_lives_at_its_machine_name_under_the_apex() {
 }
 
 #[test]
-fn a_blog_cannot_take_the_apex_or_the_network_labels() {
+fn tenant_a_blog_cannot_take_the_apex_or_the_network_labels() {
     run_test(async {
         let app = app();
         seed_blog(app, "guarded").await;
@@ -153,7 +164,7 @@ fn a_blog_cannot_take_the_apex_or_the_network_labels() {
 }
 
 #[test]
-fn a_custom_domain_on_or_under_the_one_domain_is_refused() {
+fn tenant_a_custom_domain_on_or_under_the_one_domain_is_refused() {
     run_test(async {
         let app = app();
         let owner = uuid::Uuid::nil();
@@ -181,5 +192,26 @@ fn a_custom_domain_on_or_under_the_one_domain_is_refused() {
         .await
         .unwrap();
         assert_eq!(made, 0);
+    });
+}
+
+#[test]
+fn tenant_blog_creation_refuses_the_network_labels() {
+    run_test(async {
+        let app = app();
+        for label in ["www", "admin"] {
+            let error = create_blog(
+                &app.db,
+                "Reserved",
+                label,
+                uuid::Uuid::nil(),
+                Some(ONE_DOMAIN),
+                Some(ONE_DOMAIN),
+                None,
+            )
+            .await
+            .expect_err(label);
+            assert!(error.to_string().contains("reserved"), "{label}: {error}");
+        }
     });
 }

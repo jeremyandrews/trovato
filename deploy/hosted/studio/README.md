@@ -25,6 +25,10 @@ Created by BG33 on 2026-12-11.
   `<blog>.trovato.site:3100`; from a phone on the LAN on
   `<blog>.10-20-229-200.sslip.io:3100` (a domain each run adds to its own
   blog with `trovato blog domain add`, on this install only).
+  A blog created before the move keeps the hostname stored when it was
+  created; the new base applies to blogs created after it, and an existing
+  blog is recreated, or its stored domain row is rewritten by the operator,
+  to move to `<blog>.trovato.site`.
 - **Secrets:** `install.env` (mode 0600): the Postgres password, `CRON_KEY` and
   the network administrator `operator`'s password. Never print or commit it.
 - **Site plugins:** `plugins-extra/` (mounted read only, appended to
