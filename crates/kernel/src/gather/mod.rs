@@ -17,6 +17,8 @@ mod gather_service;
 mod handlers;
 pub mod joinable;
 mod paging;
+#[doc(hidden)]
+pub mod lean_spec;
 mod query_builder;
 pub mod ranked;
 mod tag_cursor;
