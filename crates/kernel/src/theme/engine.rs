@@ -1172,7 +1172,22 @@ impl ThemeEngine {
     /// page builder canvas links, those a front end page of the current
     /// render's blog links before its components' own, the standard
     /// components' sheet last, whatever page (an `/admin` form) renders it.
+    ///
+    /// `blog_font_preload()`: the URL of the current blog's body face to
+    /// preload, empty for a system stack and outside a blog's render.
     fn register_site_stylesheets(tera: &mut Tera, map: SharedMap, chains: ChainTable) {
+        tera.register_function("blog_font_preload", {
+            let map = map.clone();
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                let url = match current_render_scope() {
+                    Some(scope) if !scope.admin => super::webfont::preload_url(
+                        read_map(&map).blog(scope.tenant).settings.font_body,
+                    ),
+                    _ => None,
+                };
+                Ok(tera::Value::String(url.unwrap_or_default().to_string()))
+            }
+        });
         let (site_map, site_chains) = (map.clone(), chains.clone());
         tera.register_function(
             "site_stylesheets",
@@ -1686,6 +1701,7 @@ impl ThemeEngine {
             &blog.theme,
             &blog.settings,
             blog.palette.as_deref(),
+            blog.code,
             &blog.sheet,
             requested,
         );

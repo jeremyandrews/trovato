@@ -291,6 +291,7 @@ fn a_blog_with_no_saved_settings_links_the_stock_defaults_sheet() {
             trovato_kernel::theme::compile::sheet_hash(&trovato_kernel::theme::compile::compile(
                 &trovato_kernel::theme::settings::ThemeSettings::kernel_defaults(),
                 None,
+                None,
             ))
         );
     });
@@ -318,6 +319,71 @@ fn the_site_sheets_keep_the_head_bytes_they_always_had() {
              <link rel=\"stylesheet\" href=\"/_theme/{hash}.css\">\n"
         );
         assert!(page.body.contains(&expected), "{}", page.body);
+    });
+}
+
+/// A page preloads its blog's saved body face, its roman file once, and
+/// nothing when the body face is a system stack or the theme is stock; the
+/// blog's sheet loads that file and the preloaded URL is served.
+#[test]
+fn a_page_preloads_the_blogs_web_body_face_once() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let engine = app.state.theme();
+        let (host, blog) = seed_blog(app, "bg27eb-preload").await;
+        let preloads = |body: &str| body.matches("rel=\"preload\"").count();
+        let stock = get(app, &host, "/user/login", None).await;
+        assert_eq!(preloads(&stock.body), 0, "stock preloads nothing");
+
+        let write = |key: &'static str, value: serde_json::Value| async move {
+            choice::write(&app.db, engine, blog, Writer::BlogRole, key, value).await
+        };
+        write("theme_default", "mast".into()).await.unwrap();
+        write(
+            "theme_settings.mast",
+            serde_json::json!({ "font_body": "public-sans" }),
+        )
+        .await
+        .unwrap();
+        let roman =
+            std::fs::read(common::project_root().join("static/fonts/public-sans/roman.woff2"))
+                .unwrap();
+        let url = format!(
+            "/static/fonts/public-sans/roman.woff2?v={}",
+            &hex::encode(sha2::Sha256::digest(&roman))[..16]
+        );
+        let page = get(app, &host, "/user/login", None).await;
+        assert_eq!(preloads(&page.body), 1, "{}", page.body);
+        assert!(
+            page.body.contains(&format!(
+                "<link rel=\"preload\" as=\"font\" type=\"font/woff2\" crossorigin href=\"{url}\">"
+            )),
+            "{}",
+            page.body
+        );
+        let sheet = get(
+            app,
+            &host,
+            &format!("/_theme/{}.css", linked_sheet(&page.body)),
+            None,
+        )
+        .await;
+        assert!(
+            sheet.body.contains(&format!("src: url({url})")),
+            "{}",
+            sheet.body
+        );
+        assert_eq!(get(app, &host, &url, None).await.status, StatusCode::OK);
+
+        write(
+            "theme_settings.mast",
+            serde_json::json!({ "font_body": "system-sans" }),
+        )
+        .await
+        .unwrap();
+        let page = get(app, &host, "/user/login", None).await;
+        assert_eq!(preloads(&page.body), 0, "a system stack preloads nothing");
     });
 }
 
