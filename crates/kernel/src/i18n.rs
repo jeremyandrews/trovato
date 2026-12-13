@@ -1452,10 +1452,32 @@ pub fn ui_html(
     tera::escape_html(&translate(locale, lang, &Message::new(source), &args))
 }
 
+/// Interface text for a value a form field carries: translated into `lang`,
+/// not escaped, because the field's template escapes it once.
+pub fn ui_text(
+    locale: Option<&LocaleService>,
+    lang: &str,
+    source: &str,
+    args: &[(&str, &str)],
+) -> String {
+    let args: Vec<(String, String)> = args
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    translate(locale, lang, &Message::new(source), &args)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod time_tests {
     use super::*;
+
+    #[test]
+    fn ui_text_keeps_what_ui_html_escapes() {
+        let source = "Turn it off? It's & ok";
+        assert_eq!(ui_text(None, "en", source, &[]), source);
+        assert_eq!(ui_html(None, "en", source, &[]), tera::escape_html(source));
+    }
 
     /// 2026-11-03 05:20:05 UTC, 14:20:05 in Tokyo.
     const AT: i64 = 1_793_683_205;

@@ -434,6 +434,21 @@ row, and a policy change takes that row's update lock, so a blog's switch
 decided on a policy the operator is replacing either finishes before the
 change or waits for it and then decides on the new policy.
 
+Where it is switched. The operator's screens are `/admin/network/blogs` and
+`/admin/network/plugins`, in the admin's Network group, on the network host
+only (`administer site`). A blog's own roles use `/admin/config/plugins`, in
+Configuration on the blog's own host only (`administer blog plugins`). Each
+page exists on one kind of host: a registry entry says where (`At`), read
+from the request's tenant scope, so the sidebar, the dashboard, the landing
+pages, admin search and "Who can do this?" list a page exactly where its route
+answers, and the other hosts answer the not found page. The blog's page lists
+the `blog_choice` plugins with a switch and the `required` ones as on and
+locked, and never names a `network_only` or `operator_assigned` plugin: a post
+naming one is refused with the words an unknown plugin gets. Every switch is
+`set_by_member`, so a policy the operator changed after the page was drawn
+refuses that plugin under the lock above. Turning a plugin off asks first and
+says that the blog's pages and tiles stop while its data stays.
+
 Two new tables rather than a wider `plugin_status`: the per blog rows and the
 policy touch none of `plugin_status`'s readers (the plugin admin, the CLI, the
 config export and import, the migration runner, startup), whose statements

@@ -160,10 +160,8 @@ What each cache, Redis key family, plugin storage call and job is:
 | Group memberships and grouped items (`group_relationship`), counts (`group_stats`), individual roles | per blog, the group's blog (part 7) |
 | Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
-Still shared between blogs until later parts land: plugin timers, the cron
-cycle itself; and
-the admin screen
-for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
+Still shared between blogs until later parts land: plugin timers and the cron
+cycle itself. Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
 resolution itself refuses an unrecognised host cleanly.
 
@@ -385,8 +383,13 @@ name (`www`, `localhost`, anything under `.local`). Both serve at once, with
 no restart: the command bumps the same cache generation a running server
 polls every 250&nbsp;ms.
 
-There is no admin screen for this yet (a follow-up part); `trovato blog
-create` is the only way today.
+A network administrator reaches the screens from the admin navigation on the
+network host: a Network group (Blogs, Plugins per blog) in the sidebar, a card
+on the dashboard counting the blogs, the disabled ones, the domains and the
+plugins offered to blogs, and the same pages in admin search. They need
+`administer site` and exist on the network host only: on a blog's own host
+and on a single site every address answers the not found page and no list
+names them. `trovato blog create` does the same from the command line.
 
 ## Roles and membership
 
@@ -491,7 +494,11 @@ trovato plugin policy trovato_comments required
   ran before until the operator changes a policy.
 - `blog_choice`: off on a blog until the blog enables it. The blog's `owner`
   role holds `administer blog plugins`, which switches it on that blog only
-  (the blog's plugin screen arrives with the admin screens).
+  (the blog's own plugin screen, Configuration, Blog plugins, at
+  `/admin/config/plugins`, lists what the blog is offered: each `blog_choice`
+  plugin with a turn on or off button, each `required` plugin as on and
+  locked. Turning one off asks first and says what the blog loses: its pages
+  and tiles stop, its data stays. The page exists on a blog's own host only).
 - `network_only`: runs on the network host, the CLI and network wide jobs,
   never on a blog's own host, and no blog is offered it.
 - `operator_assigned`: runs only on the blogs the operator enables it for,
