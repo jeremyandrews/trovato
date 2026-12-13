@@ -108,9 +108,9 @@ async fn download(
             message,
         }),
         DownloadStart::NotReady(message) => Err(AppError::conflict(message)),
-        DownloadStart::Ready(uris) => {
+        DownloadStart::Ready(download) => {
             let (extension, content_type) = executor.format();
-            let body = axum::body::Body::from_stream(executor.stream(id, uris));
+            let body = axum::body::Body::from_stream(executor.stream(id, download));
             Ok((
                 [
                     (header::CACHE_CONTROL, "no-store, private".to_string()),

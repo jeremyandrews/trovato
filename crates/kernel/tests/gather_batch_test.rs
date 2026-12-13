@@ -972,3 +972,97 @@ async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
     });
     SERIAL.lock().await
 }
+
+/// A requester who may see nothing of a large table does not make one job scan
+/// it: each job reads at most ten windows, writes a short part and moves the
+/// cursor on.
+#[test]
+fn a_requester_who_sees_nothing_gets_short_parts_and_a_moving_cursor() {
+    run_test(async {
+        let _serial = serial().await;
+        let app = field_app();
+        let item_type = format!("gbx_none_{}", suffix());
+        make_type(app, &item_type).await;
+        let (user, _cookies, _ip) = requester(app, "gbxnone").await;
+        // Unpublished, by nobody the requester is.
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language) \
+             SELECT gen_random_uuid(), $1, 'Hidden ' || n, $2, 0, 1700000000 + n, 1700000000 + n, \
+                    '{}'::jsonb, 'en' FROM generate_series(1, 25000) n",
+        )
+        .bind(&item_type)
+        .bind(Uuid::nil())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let query_id = format!("gbx_none_{}", suffix());
+        register(app, gather_over(&query_id, type_definition(&item_type))).await;
+        clean_exports_of(app, &query_id);
+
+        let export_id = request_direct(app, user, &query_id).await;
+        run_to_ready(app, &export_id).await;
+        let (rows, skipped, parts): (i64, i64, Value) = sqlx::query_as(
+            "SELECT rows, skipped, parts FROM gather_export_job WHERE id = $1::uuid",
+        )
+        .bind(&export_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+        assert_eq!(skipped, 25_000);
+        let scanned: Vec<u64> = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["skipped"].as_u64().unwrap())
+            .collect();
+        println!("rows scanned per job: {scanned:?}");
+        assert_eq!(scanned, vec![10_000, 10_000, 5_000]);
+    });
+}
+
+/// An account that is deleted while its export waits leaves a row nobody can
+/// download from and the sweep still deletes the parts.
+#[test]
+fn a_deleted_requester_leaves_nothing_to_download_and_the_parts_are_swept() {
+    run_test(async {
+        let _serial = serial().await;
+        let app = field_app();
+        let item_type = format!("gbx_del_{}", suffix());
+        make_type(app, &item_type).await;
+        let (user, _cookies, _ip) = requester(app, "gbxdel").await;
+        seed_items(app, &item_type, 10, Uuid::nil(), None).await;
+        let query_id = format!("gbx_del_{}", suffix());
+        register(app, gather_over(&query_id, type_definition(&item_type))).await;
+        clean_exports_of(app, &query_id);
+
+        let export_id = request_direct(app, user, &query_id).await;
+        run_to_ready(app, &export_id).await;
+        let parts = parts_of(app, &export_id).await;
+        let uri = parts[0]["uri"].as_str().unwrap().to_string();
+        assert!(app.state.files().storage().exists(&uri).await.unwrap());
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT owner_id FROM gather_export_job WHERE id = $1::uuid")
+                .bind(&export_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(owner, None, "the row must outlive its requester");
+
+        sqlx::query(
+            "UPDATE gather_export_job SET expires_at = now() - interval '1 hour' WHERE id = $1::uuid",
+        )
+        .bind(&export_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.cron().sweep_gather_exports().await.unwrap();
+        assert!(!app.state.files().storage().exists(&uri).await.unwrap());
+    });
+}

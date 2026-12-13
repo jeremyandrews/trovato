@@ -17,7 +17,7 @@ pub use executor::{
     Submitted,
 };
 pub use gather_export::{
-    DownloadStart, EXPORT_RETENTION_HOURS, EXPORT_ROWS_PER_JOB, ExportError,
+    Download, DownloadStart, EXPORT_RETENTION_HOURS, EXPORT_ROWS_PER_JOB, ExportError,
     GATHER_EXPORT_OPERATION, GATHER_EXPORT_QUEUE_NAME, GatherExportExecutor, JsonLines,
     KERNEL_GATHER_EXPORT_PLUGIN, PartEncoder, Requested, job_of,
 };

@@ -32,6 +32,10 @@ impl From<anyhow::Error> for ExportRefusal {
     }
 }
 
+/// How many windows of `want` rows one job reads at most, whatever the viewer may
+/// see of them.
+const SCAN_WINDOWS: usize = 10;
+
 /// A gather ready to be read in keyset windows as one viewer.
 pub struct ExportPlan {
     builder: GatherQueryBuilder,
@@ -158,8 +162,10 @@ impl GatherService {
 
     /// Read the next `want` rows the viewer may see, after the item id `after`.
     ///
-    /// Reads keyset windows until `want` rows pass item access or the source
-    /// runs out; a row access refuses is counted in `skipped`. At most `want`
+    /// Reads keyset windows of `want` rows until `want` rows pass item access,
+    /// the source runs out, or [`SCAN_WINDOWS`] windows have been read (a part
+    /// then holds fewer rows and the next job goes on from `last`); a row
+    /// access refuses is counted in `skipped`. At most a window and `want` kept
     /// rows are held at once, and no statement has an `OFFSET`.
     pub async fn export_window(
         &self,
@@ -186,31 +192,38 @@ impl GatherService {
         let mut ids: Vec<Uuid> = Vec::new();
         let mut cursor = after;
         let mut skipped = 0u64;
+        let mut scanned = 0usize;
+        let scan_cap = want.saturating_mul(SCAN_WINDOWS);
         let mut exhausted = false;
-        while rows.len() < want {
-            let limit = (want - rows.len()) as u64;
-            let sql = plan.builder.build_keyset_window(cursor, limit);
+        // The read stopped inside a window: more rows are known to remain.
+        let mut truncated = false;
+        // Fixed size windows, so a viewer who may see little costs a few big
+        // reads and not many one row reads, and a job reads at most
+        // `scan_cap` rows: a viewer who may see almost nothing of a big table
+        // gets short parts and a cursor that moves on, not one job that scans
+        // the table.
+        while rows.len() < want && scanned < scan_cap {
+            let sql = plan.builder.build_keyset_window(cursor, want as u64);
             let mut batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT row_to_json(t) FROM ({sql}) t"
             )))
             .fetch_all(&mut *tx)
             .await
             .context("failed to execute export window")?;
-            let got = batch.len() as u64;
+            let got = batch.len();
             // Rebuilt before the internal columns are stripped: the declared
             // access fields ride in one of them.
             let batch_items: Vec<Option<crate::models::Item>> =
                 batch.iter().map(access::access_item_from_row).collect();
-            let last_read = batch
-                .last()
-                .and_then(|row| row.get("id"))
-                .and_then(|id| id.as_str())
-                .and_then(|id| Uuid::parse_str(id).ok());
+            let row_ids: Vec<Option<Uuid>> = batch
+                .iter()
+                .map(|row| {
+                    row.get("id")
+                        .and_then(|id| id.as_str())
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                })
+                .collect();
             strip_copy_column(&mut batch);
-            if got > 0 && last_read.is_none() {
-                anyhow::bail!("an export row carries no item id");
-            }
-            cursor = last_read.or(cursor);
 
             let access = Box::pin(access::ViewAccess::prepare(
                 items,
@@ -220,7 +233,16 @@ impl GatherService {
                 group_aware,
             ))
             .await;
-            for (row, item) in batch.into_iter().zip(&batch_items) {
+            for ((row, item), row_id) in batch.into_iter().zip(&batch_items).zip(row_ids) {
+                if rows.len() >= want {
+                    truncated = true;
+                    break;
+                }
+                let Some(row_id) = row_id else {
+                    anyhow::bail!("an export row carries no item id");
+                };
+                cursor = Some(row_id);
+                scanned += 1;
                 match item {
                     Some(item) if Box::pin(access.allows(Some(item))).await => {
                         ids.push(item.id);
@@ -229,13 +251,17 @@ impl GatherService {
                     _ => skipped += 1,
                 }
             }
-            if got < limit {
+            if truncated {
+                break;
+            }
+            if got < want {
                 exhausted = true;
                 break;
             }
         }
-        if !exhausted {
-            // `want` rows were kept from full windows: is anything left?
+        if !exhausted && !truncated {
+            // The job's rows are read and the last window was full: is
+            // anything left?
             let sql = plan.builder.build_keyset_window(cursor, 1);
             let more: Option<i32> =
                 sqlx::query_scalar(AssertSqlSafe(format!("SELECT 1 FROM ({sql}) t")))
