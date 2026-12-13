@@ -5,7 +5,10 @@
   "vpc_cidr": "10.40.0.0/16",
   "load_balancer_cidr": "10.40.0.0/18",
   "trusted_proxies": "10.40.0.0/18,173.245.48.0/20,2400:cb00::/32",
-  "web_replicas": { "min": 3, "max": 6 },
+  "web_replicas": {
+    "min": 3,
+    "max": 6
+  },
   "cluster_name": "trovato",
   "node_role_name": "trovato-eks-node",
   "database_address": "trovato.abcdefghijkl.eu-south-1.rds.amazonaws.com",
@@ -15,11 +18,17 @@
   "alb_security_group_id": "sg-0123456789abcdef0",
   "efs_id": "fs-0123456789abcdef0",
   "dba_reader_role_arn": "arn:aws:iam::111122223333:role/trovato-secrets-dba",
-  "shared_secret_names": { "mail": "trovato/shared/mail", "redis": "trovato/shared/redis" },
+  "shared_secret_names": {
+    "mail": "trovato/shared/mail",
+    "redis": "trovato/shared/redis"
+  },
   "smtp_user_name": "trovato-ses-smtp",
   "sites": {
     "trovato-rs": {
-      "hostnames": ["trovato.rs", "www.trovato.rs"],
+      "hostnames": [
+        "trovato.rs",
+        "www.trovato.rs"
+      ],
       "mail_domain": "trovato.rs",
       "redis_db": 0,
       "bucket": "trovato-trovato-rs-files-111122223333",
@@ -36,6 +45,34 @@
       "efs_access_point_id": "fsap-0123456789abcdef0",
       "certificate_arn": "arn:aws:acm:eu-south-1:111122223333:certificate/00000000-0000-0000-0000-000000000000",
       "certificate_validation": []
+    },
+    "network": {
+      "hostnames": [
+        "trovato.site",
+        "*.trovato.site",
+        "trovato.rs",
+        "www.trovato.rs"
+      ],
+      "mail_domain": "trovato.site",
+      "redis_db": 1,
+      "bucket": "trovato-network-files-111122223333",
+      "replica_bucket": "trovato-network-files-replica-111122223333",
+      "secrets_reader_role": "arn:aws:iam::111122223333:role/trovato-secrets-network",
+      "secret_names": {
+        "app-keys": "trovato/network/app-keys",
+        "cloudflare": "trovato/network/cloudflare",
+        "db-app": "trovato/network/db-app",
+        "db-migrate": "trovato/network/db-migrate",
+        "stripe": "trovato/network/stripe"
+      },
+      "repository_url": "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/network",
+      "efs_access_point_id": "fsap-0123456789abcdef1",
+      "certificate_arn": "arn:aws:acm:eu-south-1:111122223333:certificate/11111111-1111-1111-1111-111111111111",
+      "certificate_validation": [],
+      "hosted": {
+        "network_host": "trovato.site",
+        "base_domain": "trovato.site"
+      }
     }
   }
 }

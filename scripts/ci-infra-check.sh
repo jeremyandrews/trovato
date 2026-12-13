@@ -83,6 +83,9 @@ fi
 "$KUBECONFORM" -strict -summary -skip ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams \
     "$site"/*.yaml "$WORK"/dba-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
 
+step "render-site.sh: a plain site byte for byte, a hosted site, wildcard and multi zone hosts"
+bash "$AWS/scripts/test-render-site.sh"
+
 step "create-site.sql against PostgreSQL 16, as a master that is not a superuser"
 bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE
 
