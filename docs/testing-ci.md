@@ -382,7 +382,8 @@ them. It prints the selection, then runs it:
 
 - 20 runs. A run is two processes at once (lanes A and B) of the binary that
   holds the test, on the same database, Redis and system temporary directory,
-  as two local lanes or two concurrent jobs on one machine would be.
+  as two local lanes or two concurrent jobs on one machine would be; one
+  target at a time, its two copies together.
 - Each process runs the selected tests with the rest of their target beside
   them (a target over 20 s in `.config/ci-test-weights.txt` runs only its
   selected tests, so twenty runs fit the budget), at `--test-threads` of the
@@ -395,7 +396,9 @@ them. It prints the selection, then runs it:
 - Over 40 selected tests, a printed seeded sample of 40 runs 20 times and the
   rest 5. No selected test runs fewer than 5 times; a test the selection names
   but the binary does not list fails the gate. An `#[ignore]` test, which CI
-  never runs, is named and not run.
+  never runs, is named and not run. A few new tests take about a minute in
+  CI; a change that reaches every test (the fixture's `run_test` plumbing)
+  runs the whole suite five times, which takes hours.
 
 There is no label, variable or list that excuses a test: a test that cannot
 pass 20 runs of 20 is not ready to merge. A failure beside the selection is

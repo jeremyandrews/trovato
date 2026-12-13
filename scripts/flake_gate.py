@@ -1053,13 +1053,18 @@ def run_gate(units: list[Unit], seed: int, threads: int) -> int:
     started = time.time()
     for run in range(1, RUNS + 1):
         t0 = time.time()
-        procs = []
-        for lane_i, lane in enumerate("AB"):
-            lane_seed = seed + 2 * (run - 1) + lane_i
-            for ui, u in enumerate(units):
-                names = u.names_for(run)
-                if not names:
-                    continue
+        # One target at a time, its two copies at once: the copies are what
+        # must meet, and a process per target for every target at once would
+        # take more database connections than a server has.
+        failures = []
+        nprocs = 0
+        for ui, u in enumerate(units):
+            names = u.names_for(run)
+            if not names:
+                continue
+            procs = []
+            for lane_i, lane in enumerate("AB"):
+                lane_seed = seed + 2 * (run - 1) + lane_i
                 cmd = [u.binary.exe, "--exact", *(u.binary.prefix + n for n in names), f"--test-threads={threads}",
                        "-Z", "unstable-options", f"--shuffle-seed={lane_seed}"]
                 env = dict(os.environ, RUSTC_BOOTSTRAP="1", CARGO_MANIFEST_DIR=u.binary.cwd)
@@ -1069,18 +1074,18 @@ def run_gate(units: list[Unit], seed: int, threads: int) -> int:
                 fh = open(log, "w")
                 procs.append((u, lane, lane_seed, names, cmd, log, fh,
                               subprocess.Popen(cmd, cwd=u.binary.cwd, env=env, stdout=fh, stderr=subprocess.STDOUT)))
-        failures = []
-        for u, lane, lane_seed, names, cmd, log, fh, p in procs:
-            rc = p.wait()
-            fh.close()
-            text = log.read_text(errors="replace")
-            failed = [f[len(u.binary.prefix):] if u.binary.prefix and f.startswith(u.binary.prefix) else f
-                      for f in re.findall(r"^test (\S+) \.\.\. FAILED", text, re.M)]
-            m = re.search(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", text, re.M)
-            ran = int(m.group(1)) + int(m.group(2)) if m else 0
-            if rc != 0 or failed or ran != len(names):
-                failures.append((u, lane, lane_seed, names, cmd, log, failed, rc, ran))
-        print(f"  run {run}/{RUNS}: {len(procs)} process(es), {'ok' if not failures else 'FAILED'} in {time.time() - t0:.0f} s", flush=True)
+            nprocs += len(procs)
+            for u, lane, lane_seed, names, cmd, log, fh, p in procs:
+                rc = p.wait()
+                fh.close()
+                text = log.read_text(errors="replace")
+                failed = [f[len(u.binary.prefix):] if u.binary.prefix and f.startswith(u.binary.prefix) else f
+                          for f in re.findall(r"^test (\S+) \.\.\. FAILED", text, re.M)]
+                m = re.search(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", text, re.M)
+                ran = int(m.group(1)) + int(m.group(2)) if m else 0
+                if rc != 0 or failed or ran != len(names):
+                    failures.append((u, lane, lane_seed, names, cmd, log, failed, rc, ran))
+        print(f"  run {run}/{RUNS}: {nprocs} process(es), {'ok' if not failures else 'FAILED'} in {time.time() - t0:.0f} s", flush=True)
         if failures:
             for u, lane, lane_seed, names, cmd, log, failed, rc, ran in failures:
                 tests = ", ".join(failed) if failed else f"(the process: exit {rc}, {ran} of {len(names)} tests reported)"

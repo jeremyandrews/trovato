@@ -988,10 +988,13 @@ jobs:
     if: github.event_name != 'schedule'
     name: Flake gate
     runs-on: ubuntu-latest
-    # Catches a hang only: the wait for Build tests has its own 40 minutes
-    # (as in the Test job), and the gate itself takes minutes for a typical
-    # pull request; a large selection runs its sample 20 times and the rest 5.
-    timeout-minutes: 100
+    # Catches a hang only. The wait for Build tests has its own 40 minutes
+    # (as in the Test job); the gate takes about a minute for a pull request
+    # with a few new tests (B575n: 62 s for five). A change that reaches every
+    # test (the fixture's `run_test` plumbing) runs a sample of 40 tests 20
+    # times and every other test 5 times, which is hours; the limit is the
+    # longest a hosted job may run.
+    timeout-minutes: 360
     services:
       postgres:
         image: pgvector/pgvector:pg16
