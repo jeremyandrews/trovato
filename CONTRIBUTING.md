@@ -189,6 +189,11 @@ rules that come up most:
 The kernel enables; plugins implement. If it is a feature, it is a plugin. If it
 is infrastructure that plugins depend on, it is kernel.
 
+A new table, in the kernel or in a plugin, is added to `TABLES` (and `EXPORT_ORDER` if it holds blog data) in
+`crates/kernel/src/tenant_scope/inventory.rs`, and to the Inventory in
+[docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md); a unit test fails
+naming the table until it is.
+
 A new service in `crates/kernel/src/services/` has to answer one question: does
 another kernel subsystem depend on this, or only feature routes? If only feature
 routes, it belongs in a plugin. The pull request template asks this, and

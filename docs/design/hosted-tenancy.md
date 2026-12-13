@@ -140,7 +140,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a blog's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 114 tables: 82 blog, 17 both, 15 operator. 53 of them carry an
+**Counts.** 115 tables: 83 blog, 17 both, 15 operator (114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -189,6 +189,7 @@ so 29 are open.
 | `item_accessibility` | blog | `item_id` | via item | - | derived |
 | `item_counter` | blog | `item_id` | via item | - | view counts |
 | `item_embed_status` | blog | none | via item | V26 | plugin `trovato_semantic` |
+| `item_embed_state` | blog | none | via item | V26 | plugin `trovato_semantic`; replaced `item_embed_status` for the plugin bookkeeping (S3 found it missing) |
 | `item_embeddings` | blog | `tenant_id` | `tenant_id` | - | derived; rebuildable |
 | `item_field_index` | blog | `item_id` | rebuilt | - | derived field index |
 | `item_reference` | blog | `tenant_id` | `tenant_id` | - | written by item saves |
@@ -931,6 +932,12 @@ after these parts or renames every prompt still unrun when it lands. BG64
 (capacity load test) waits on S31 and BG66b. BG63 (a blog on its own
 database) stays after 1.0; the export and import here are the step it
 would reuse.
+
+## What S3 built
+
+`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Blog`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 100 blog and both tables parents first. Counts: 83 blog, 17 both, 15 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 blog). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
+
+The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migrations/` and `plugins/*/migrations/` (minus tables a later migration drops, renames followed). It needs no database, so it covers `item_embeddings` and the plugins whose migrations a scratch `trovato migrate` does not run. It fails naming each table the registry lacks or names without a migration. `PER_BLOG_TABLES`, `BLOG_TAGGED_TABLES`, `PLUGIN_BLOG_TABLES`, `KERNEL_WRITTEN_TABLES` and `NETWORK_ONLY_TABLES` stay constants (the callers use them as slices); a test checks each against the registry flags, so none can drift. Deriving them is left for the part that makes a table per blog and changes its list.
 
 ## Design decisions
 
