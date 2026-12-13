@@ -3268,8 +3268,8 @@ mod tests {
         let kernel = scratch_root("kernel_missing");
         write_template(&kernel, "page.html", "OK");
 
-        let absent = std::env::temp_dir().join("trovato_tpl_definitely_absent_dir");
-        std::fs::remove_dir_all(&absent).ok();
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let absent = scratch.path().join("definitely_absent");
 
         let engine = ThemeEngine::new(&[kernel.clone(), absent], None, Default::default())
             .expect("absent overlay is tolerated");
