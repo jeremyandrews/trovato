@@ -142,8 +142,10 @@ fn registered_writes() -> (Vec<Write>, usize) {
             let path = rest[open + 1..open + 1 + close].to_string();
             // The call ends at its matching paren.
             let mut depth = 1usize;
+            let after_path = open + 1 + close + 1;
             let mut end = rest.len();
-            for (i, c) in rest.char_indices() {
+            for (i, c) in rest[after_path..].char_indices() {
+                let i = after_path + i;
                 match c {
                     '(' => depth += 1,
                     ')' => {
@@ -156,7 +158,7 @@ fn registered_writes() -> (Vec<Write>, usize) {
                     _ => {}
                 }
             }
-            let call = &rest[open + 1 + close + 1..end];
+            let call = &rest[after_path..end];
             routes.insert(path.clone());
             for method in WRITE_METHODS {
                 let has = call.starts_with(&format!(",{method}("))
