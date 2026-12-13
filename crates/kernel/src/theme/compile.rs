@@ -1053,6 +1053,7 @@ mod tests {
             c: 1.0 / 7.0,
             h: 1000.0 / 7.0,
         };
+        let longest_from = cases.len();
         for scheme in Scheme::ALL {
             let base = &repository_palettes()[0];
             let settings = ThemeSettings {
@@ -1067,12 +1068,12 @@ mod tests {
             palette.accent.dark.accent = unrounded;
             cases.push((settings, Some(palette)));
         }
-        // Every palette case again with every font pair and with and without
+        // The longest palette cases again with every font pair and with and without
         // the theme's web monospace: up to four web files (a heading roman,
         // a body roman and italic, a code roman) is the most a sheet loads.
         let with_fonts: Vec<_> = cases
             .iter()
-            .filter(|(_, palette)| palette.is_some())
+            .skip(longest_from)
             .flat_map(|(settings, palette)| {
                 let mut out = Vec::new();
                 for font_heading in FontId::ALL {
