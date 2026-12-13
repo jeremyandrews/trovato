@@ -397,15 +397,23 @@ async fn relay(
 }
 
 /// `kind`'s counter in the hash `key`, read from Redis directly.
-async fn counter(key: &str, kind: CacheKind) -> Option<i64> {
-    let mut conn = generation_test_redis()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap();
+async fn counter(
+    conn: &mut redis::aio::MultiplexedConnection,
+    key: &str,
+    kind: CacheKind,
+) -> Option<i64> {
     redis::cmd("HGET")
         .arg(key)
         .arg(kind.as_str())
-        .query_async(&mut conn)
+        .query_async(conn)
+        .await
+        .unwrap()
+}
+
+/// A connection straight to the generation tests' Redis, for [`counter`].
+async fn direct_redis() -> redis::aio::MultiplexedConnection {
+    generation_test_redis()
+        .get_multiplexed_async_connection()
         .await
         .unwrap()
 }
@@ -417,6 +425,7 @@ async fn counter(key: &str, kind: CacheKind) -> Option<i64> {
 async fn watch_in_step(
     writer: &std::sync::Arc<trovato_kernel::cache::generation::Generations>,
     other: &std::sync::Arc<trovato_kernel::cache::generation::Generations>,
+    key: &str,
 ) -> tokio::sync::mpsc::UnboundedReceiver<CacheKind> {
     // From a baseline, as a server starts: without one, the watcher's first
     // read clears every kind, items included, whether or not the bump below
@@ -437,6 +446,14 @@ async fn watch_in_step(
     assert!(
         cleared_within_deadline(&mut rx, CacheKind::Items).await,
         "the other server never cleared items after a bump"
+    );
+    // A baseline that could not be read leaves the watcher to clear every
+    // kind on its first read, bump or no bump: fail rather than go on with
+    // the bump still on its way.
+    assert_eq!(
+        counter(&mut direct_redis().await, key, CacheKind::Items).await,
+        Some(1),
+        "the other server cleared before the writer's bump reached Redis"
     );
     drain_after_settle(&mut rx).await;
     rx
@@ -460,12 +477,13 @@ fn nothing_reaches_redis_through_a_cut_once_set_down_returns() {
         })
         .await;
         let writer = Generations::new(cut.client(), key.clone());
+        let mut redis = direct_redis().await;
 
         // One bump through the proxy, so the writer holds a relayed
         // connection when the cut comes.
         writer.bump(CacheKind::Items);
         let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
-        while counter(&key, CacheKind::Items).await != Some(1) {
+        while counter(&mut redis, &key, CacheKind::Items).await != Some(1) {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the bump before the cut never reached Redis"
@@ -478,7 +496,7 @@ fn nothing_reaches_redis_through_a_cut_once_set_down_returns() {
         let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
         loop {
             assert_eq!(
-                counter(&key, CacheKind::Items).await,
+                counter(&mut redis, &key, CacheKind::Items).await,
                 Some(1),
                 "a bump sent after set_down returned reached Redis through the cut"
             );
@@ -491,6 +509,15 @@ fn nothing_reaches_redis_through_a_cut_once_set_down_returns() {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        // Read once more after the bump failed: a bump relayed to Redis whose
+        // reply was dropped fails the writer too, and may have been counted
+        // after the read above.
+        assert_eq!(
+            counter(&mut redis, &key, CacheKind::Items).await,
+            Some(1),
+            "a bump sent after set_down returned reached Redis through the cut, \
+             and the writer owes it as well"
+        );
     });
 }
 
@@ -515,12 +542,41 @@ fn servers_are_in_step_only_once_the_writers_bump_has_landed() {
         writer.spawn_watcher(|_| async {});
         let other = Generations::new(generation_test_redis(), key.clone());
 
-        let _rx = watch_in_step(&writer, &other).await;
+        let _rx = watch_in_step(&writer, &other, &key).await;
         assert_eq!(
-            counter(&key, CacheKind::Items).await,
+            counter(&mut direct_redis().await, &key, CacheKind::Items).await,
             Some(1),
             "the servers were taken to be in step before the writer's bump reached Redis"
         );
+    });
+}
+
+/// [`watch_in_step`] fails rather than return early when the other server
+/// could not read its baseline: its watcher's first read then clears every
+/// kind before the writer's bump has landed, the very clear a baseline is
+/// there to rule out.
+#[test]
+#[should_panic(expected = "the other server cleared before the writer's bump reached Redis")]
+fn a_sync_whose_baseline_failed_does_not_return_early() {
+    use trovato_kernel::cache::generation::{Generations, SETTLE};
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    with_own_runtime_then_delete(&[key.as_str()], async {
+        let writer_cut = RedisCut::start_with(CutTiming {
+            connect_delay: SETTLE.saturating_mul(2),
+            ..CutTiming::default()
+        })
+        .await;
+        let writer = Generations::new(writer_cut.client(), key.clone());
+        // The other server reaches Redis through a cut of its own, down while
+        // it takes its baseline and back up a moment later.
+        let other_cut = RedisCut::start().await;
+        other_cut.set_down(true).await;
+        let other = Generations::new(other_cut.client(), key.clone());
+
+        tokio::join!(watch_in_step(&writer, &other, &key), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            other_cut.set_down(false).await;
+        });
     });
 }
 
@@ -540,7 +596,7 @@ fn a_bump_that_fails_while_redis_is_unreachable_arrives_after_reconnect() {
         let writer = Generations::new(cut.client(), key.clone());
         writer.spawn_watcher(|_| async {});
         let other = Generations::new(generation_test_redis(), key.clone());
-        let mut rx = watch_in_step(&writer, &other).await;
+        let mut rx = watch_in_step(&writer, &other, &key).await;
 
         // Cut the writer off, and write.
         cut.set_down(true).await;

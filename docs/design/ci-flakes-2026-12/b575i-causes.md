@@ -74,13 +74,16 @@ cut reaches Redis, was what failed: the proxy did not guarantee it.
     right: Some(1)
    ```
 
-3. **The CI timings fit.** A passing run takes the sync, `SETTLE` (1 s) to
-   drain, the wait for the owed bump, and `SETTLE` again: just over 2 s. The
-   failures took 2.187 s and 2.235 s, so the sync and the wait for the owed
-   bump took about 0.2 s together. The other tests of the target, run beside
-   it, were quick (0.005 s, 1.004 s, 1.256 s), so the runner was not stalled.
-   That rules out a cause that needs a long delay (the second one below) for
-   those runs, and fits a race of a millisecond.
+3. **The CI timings fit, but do not decide.** A passing run takes the sync,
+   `SETTLE` (1 s) to drain, the wait for the owed bump, and `SETTLE` again:
+   just over 2 s. The failures took 2.187 s and 2.235 s, and the other tests
+   of the target, run beside them, were quick (0.005 s, 1.004 s, 1.256 s).
+   That fits a race of a millisecond, but the second cause below fits the
+   same totals: its late bump would travel during the drain, which the total
+   counts anyway. The CI logs hold nothing that dates the bump, so they do
+   not say which of the two failed there. The first is the one a millisecond
+   of lateness sets off (14 of 20 above); the second needs the writer's
+   first bump to take most of a second. Both are fixed.
 
 ### The fix
 
@@ -97,13 +100,25 @@ The relays still notice the cut themselves, so with `notice_lag` the cut takes
 that long to return, and the forcing test passes because nothing is sent until
 it has. The assertion of the main test is unchanged.
 
-Every test that uses `RedisCut` goes through the same `set_down`:
+Every test that cuts a `RedisCut` goes through the same `set_down`:
 
 - `a_bump_that_fails_while_redis_is_unreachable_arrives_after_reconnect`
   (cuts with a relay open: this flake);
 - `a_watcher_that_starts_while_redis_is_unreachable_clears_on_its_first_read`
   (cuts before any connection, so it could not race, and now awaits the cut);
-- the two forcing tests.
+- `nothing_reaches_redis_through_a_cut_once_set_down_returns`, the forcing
+  test above;
+- `a_sync_whose_baseline_failed_does_not_return_early`, below.
+
+`servers_are_in_step_only_once_the_writers_bump_has_landed` uses a
+`RedisCut` only to delay the writer's connection and never cuts it.
+
+The forcing test reads the counter once more after the writer owes the bump.
+A bump relayed to Redis whose reply was dropped also leaves the writer owing
+it, and Redis may count it after the read inside the loop; the last read
+catches that case, the one CI saw. It is one read later, not an ordering
+guarantee: proving that Redis has drained the dropped connection would need
+its client list.
 
 ## A second hole, found on the way: the sync could finish before the bump landed
 
@@ -136,6 +151,17 @@ it starts its watcher, as a server does at startup, so its only clear of
 items is the one for the writer's bump, and it sends one bump instead of up to
 ten, so none is still on its way when that clear arrives.
 
+A baseline that cannot be read is not an error: `take_baseline` logs and
+leaves none, and the watcher's first read then clears every kind, which would
+open the same hole. So `watch_in_step` also reads the counter after the clear
+and fails unless the bump has landed.
+`a_sync_whose_baseline_failed_does_not_return_early` cuts the other server's
+own proxy while it takes its baseline and restores it 300 ms later, with the
+writer's bump held back two seconds: the sync must panic with "the other
+server cleared before the writer's bump reached Redis". Without that check it
+returned in 1.5 s with the bump still on its way, and the test failed ("did
+not panic").
+
 ## The third candidate, ruled out
 
 Candidate 3 was a clear for a reason other than a new bump: a reconnect, a
@@ -150,6 +176,20 @@ the baseline.
 
 With the fix commit reverted (the file as of the red commit), both forcing
 tests fail as quoted above; with it, both pass, and so does the whole target.
+
+## How firm the forcing tests are
+
+The fixed code passes these tests by what it guarantees, not by timing:
+once `set_down` has returned no relay is left, and the sync with a baseline
+cannot see a clear of items before the bump lands. Their failure against the
+old code rests on margins, not an enforced order: the cut test needs the
+second bump to reach the relay within the 250 ms the relay takes to notice
+(a bump crosses it in well under a millisecond), and the sync test needs the
+other server's first read within a second of the start, against a bump held
+back two. A runner stalled past those margins would let the old code pass
+them, a false green on reverted code, never a false red on the fix. An
+enforced order would need the relay to wait on the test, and then the fixed
+`set_down`, which waits for every relay, would wait on the test too.
 
 ## What the forcing tests cost
 
