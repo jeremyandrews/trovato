@@ -27,3 +27,9 @@ inherited the backfill's stored place, which after a short page points past
 the test's items. Each test now restores the plugin's queue, state rows,
 embeddings and places at cleanup, and the backfill test starts the backfill
 at the newest items, as the sweep test already did for the sweep.
+
+A third, seen once CI ran them: `the_plugin_ranks_the_same_ids_the_similarity_query_does`
+ranked "the first three conferences by title", which could be the access
+check test's own items running beside it; that test's cleanup then deleted
+them, and their embeddings, between two searches. The ranking test now
+creates and removes its own three conferences.

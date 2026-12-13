@@ -109,6 +109,37 @@ changed. The plugin's behaviour, a backfill that ends on a short page starting
 the next one there, is left as it is: it still reaches every item over
 repeated backfills, as its documentation says.
 
+## A third failure, first seen in CI: two tests shared conferences
+
+With the access check test passing, the first CI run on pgvector after the
+`semantic_embed_test` fix (run 49081871349, Test shard 2) failed
+`semantic_plugin_test::the_plugin_ranks_the_same_ids_the_similarity_query_does`:
+
+```
+assertion `left == right` failed: the limit applies to rows
+  left: [01a26e57-8d52-7616-9263-968e3f5164b0, 01a26e57-8d9b-7703-800c-953cf3d69f95]
+ right: [01a26e57-9571-77ea-b3f7-35be142d0ab8]
+```
+
+The search with limit 100 had just returned all three items in order, so the
+nearest item's embedding rows vanished between two searches. Nothing in the
+test deletes them. The test ranked "the first three conferences by title",
+and `ranked_ids_stay_access_checked`, which runs beside it in the same target,
+creates `B359d Public Conf` and `B359d Hidden Conf`, which sort before every
+seeded conference (`EuroRust 2026`, `RustConf 2026`, ...). When the ranking
+test listed its items after the access test had created one, it took that item
+as its nearest, and the access test's cleanup then deleted it and, by cascade,
+its embeddings. The ids agree: the two left are seeded conferences created
+about two seconds earlier in the same run, and the missing one was created
+during it. Before B575k the access test always failed, but it failed at its
+first visitor assertion, after creating its items, so the race was there,
+narrower.
+
+The fix is in the ranking test: it creates its own three conferences and
+deletes them at its end, through the same helper the access test now uses.
+After it the target passed 5 of 5 locally and the ranking test 3 of 3 alone,
+leaving no conference behind.
+
 ## Every pgvector gated test
 
 Every test that asks `common::semantic::pgvector_available` (the only gate;
@@ -118,7 +149,7 @@ pgvector" is a run on a fresh `pgvector/pgvector:pg16` database.
 | Test | Without pgvector | Passes with pgvector |
 |---|---|---|
 | `semantic_plugin_test::ranked_ids_stay_access_checked` | skipped | no before B575k, yes after |
-| `semantic_plugin_test::the_plugin_ranks_the_same_ids_the_similarity_query_does` | checks the plugin answers no ids | yes |
+| `semantic_plugin_test::the_plugin_ranks_the_same_ids_the_similarity_query_does` | checks the plugin answers no ids | alone yes; beside the access test it raced, fixed in B575k |
 | `gather_semantic_test::embedding_search_feeds_gather_when_pgvector_available` | skipped | yes |
 | `gather_semantic_test::semantic_relevance_order_default_and_sort_override` | skipped | yes |
 | `semantic_embed_test::a_save_queues_the_embedding_and_the_drain_writes_it` | checks nothing is queued | yes |
