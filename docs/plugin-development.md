@@ -2432,9 +2432,10 @@ the network host) the statement runs exactly as written. What to know:
   `doc_ingest_status` for an item that is another blog's is refused with
   `item-access-denied` and rolled back.
 - A statement whose shape cannot be scoped is refused with `table-not-declared`
-  (the host log has the statement and the reason), never run unscoped: `TABLE x`,
-  a `FULL JOIN` or an outer join with `USING` over a scoped table, a table used
-  as a function, `ts_stat`, an `INSERT ... SELECT *`, `ON CONFLICT ON
+  (the host log has the statement and the reason), never run unscoped (a `TABLE x` is rejected earlier, with `ddl-rejected`): a
+  `FULL JOIN` or an outer join with `USING` over a scoped table, a table used
+  as a function, `ts_stat`, `item_search_vector`, `group_stats`,
+  `group_membership_role`, `audit_log`, a column alias list on a scoped table, an `INSERT ... SELECT *`, `ON CONFLICT ON
   CONSTRAINT`, and a write to `item_unique` or `item_reference`.
 
 ### The static search index: queue what you change

@@ -109,6 +109,15 @@ enum Class {
     Shared,
 }
 
+/// Kernel tables listed as blog tagged whose rows carry no `tenant_id` of
+/// their own (their blog is their group's): a raw statement cannot be scoped
+/// over them, and the structured calls refuse them too.
+const NO_BLOG_COLUMN: &[&str] = &["group_stats", "group_membership_role"];
+
+/// Functions that read blog tables inside the database, past the relation
+/// walk and without a blog predicate.
+const READS_INTERNALLY: &[&str] = &["ts_stat", "item_search_vector"];
+
 /// Whether, and how, `table` (folded to lower case) holds blog rows.
 fn class_of(table: &str) -> Option<Class> {
     if BLOG_TAGGED_TABLES.contains(&table) {
@@ -154,12 +163,24 @@ pub fn scope(sql: &str, blog: Uuid) -> Result<Scoped, ScopeRefusal> {
     }
 
     let mut named = 0usize;
+    let mut unscopable = false;
     let _ = sqlparser::ast::visit_relations(&statement, |relation| {
-        if bare(relation).is_some_and(|name| class_of(&name).is_some()) {
-            named += 1;
+        if let Some(name) = bare(relation) {
+            if NO_BLOG_COLUMN.contains(&name.as_str())
+                || crate::tenant_scope::is_network_only_table(&name)
+            {
+                unscopable = true;
+            } else if class_of(&name).is_some() {
+                named += 1;
+            }
         }
         ControlFlow::<()>::Continue(())
     });
+    if unscopable {
+        return Err(ScopeRefusal::Unsupported(
+            "a table with no blog column, or one only the network reads",
+        ));
+    }
     if named == 0 {
         // Nothing here holds blog rows.
         return Ok(Scoped::Unchanged);
@@ -203,14 +224,16 @@ impl sqlparser::ast::Visitor for TableFinder {
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
         match bare(relation).as_deref() {
-            Some("ts_stat") => ControlFlow::Break(()),
+            Some(n) if READS_INTERNALLY.contains(&n) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         }
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         match expr {
-            Expr::Function(function) if bare(&function.name).is_some_and(|n| n == "ts_stat") => {
+            Expr::Function(function)
+                if bare(&function.name).is_some_and(|n| READS_INTERNALLY.contains(&n.as_str())) =>
+            {
                 ControlFlow::Break(())
             }
             _ => ControlFlow::Continue(()),
@@ -414,14 +437,30 @@ impl Rewriter {
                 if usage == Use::Write {
                     self.written(&table)?;
                 }
+                if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+                    return Err(ScopeRefusal::Unsupported(
+                        "a column alias list on a table that holds blog rows",
+                    ));
+                }
                 let alias = alias.as_ref().map(|alias| &alias.name);
                 predicates.push(self.predicate(name, alias, class, usage)?);
                 self.scoped += 1;
                 Ok(())
             }
             TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => self.table_with_joins(table_with_joins, usage, predicates),
+                table_with_joins,
+                alias,
+            } => {
+                let before = self.scoped;
+                self.table_with_joins(table_with_joins, usage, predicates)?;
+                if alias.is_some() && self.scoped != before {
+                    // The alias hides the inner names the predicates use.
+                    return Err(ScopeRefusal::Unsupported(
+                        "an aliased join over a table that holds blog rows",
+                    ));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -568,6 +607,13 @@ impl Rewriter {
                     }
                 }
                 if let OnConflictAction::DoUpdate(update) = &conflict.action
+                    && moves_item(&table, update.assignments.iter().map(|a| &a.target))
+                {
+                    return Err(ScopeRefusal::Unsupported(
+                        "ON CONFLICT DO UPDATE that moves a trigger stamped row to another item",
+                    ));
+                }
+                if let OnConflictAction::DoUpdate(update) = &conflict.action
                     && sets_tenant(update.assignments.iter().map(|a| &a.target))
                 {
                     return Err(ScopeRefusal::SetsTenant);
@@ -590,6 +636,23 @@ fn set_or_push(row: &mut Vec<Expr>, at: Option<usize>, blog: Expr) -> Result<(),
         None => row.push(blog),
     }
     Ok(())
+}
+
+/// Whether `table` is trigger stamped and `targets` assign its `item_id`: the
+/// trigger would stamp the existing row with the new item's blog.
+fn moves_item<'a>(
+    table: &str,
+    targets: impl Iterator<Item = &'a sqlparser::ast::AssignmentTarget>,
+) -> bool {
+    use sqlparser::ast::AssignmentTarget;
+    let mut targets = targets;
+    PLUGIN_BLOG_TABLES.contains(&table)
+        && targets.any(|target| match target {
+            AssignmentTarget::ColumnName(name) => bare(name).is_some_and(|n| n == "item_id"),
+            AssignmentTarget::Tuple(names) => names
+                .iter()
+                .any(|n| bare(n).is_some_and(|n| n == "item_id")),
+        })
 }
 
 /// Whether any of `targets` is the `tenant_id` column.
@@ -660,7 +723,7 @@ fn place_in_on(join: &mut Join, predicates: Vec<Expr>) -> Result<(), ScopeRefusa
     };
     match constraint {
         JoinConstraint::On(on) => {
-            let existing = std::mem::replace(on, extra.clone());
+            let existing = std::mem::replace(on, Expr::Value(sqlparser::ast::Value::Null.into()));
             *on = and(Expr::Nested(Box::new(existing)), extra);
             Ok(())
         }

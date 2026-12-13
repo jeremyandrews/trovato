@@ -325,6 +325,7 @@ async fn seed_rows(app: &TestApp, blog: &Blog, author: Uuid, run: &str) -> Rows 
                 "DELETE FROM book_page WHERE item_id = $1 OR book_id = $1",
                 "DELETE FROM comment WHERE item_id = $1",
                 "DELETE FROM item WHERE id = $1",
+                "DELETE FROM search_index_queue WHERE item_id = $1",
             ] {
                 let _ = sqlx::query(sql).bind(id).execute(&db).await;
             }
@@ -731,6 +732,11 @@ fn raw_sql_on_a_blogs_host_reads_and_changes_only_that_blog() {
         for (execute, sql, params) in &statements {
             let answer = raw(app, on_a, *execute, sql, params).await;
             assert!(!leaks(&answer), "B shows through {sql}: {answer:?}");
+            // group_stats has no blog column of its own: refused, never run.
+            if sql.contains("group_stats") {
+                assert_eq!(answer.code, i64::from(ERR_TABLE_NOT_DECLARED), "{sql}");
+                continue;
+            }
             assert!(
                 answer.code != i64::from(ERR_TABLE_NOT_DECLARED),
                 "an in tree statement is scoped, not refused: {sql}: {answer:?}"

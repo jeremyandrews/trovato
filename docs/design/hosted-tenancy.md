@@ -1507,7 +1507,8 @@ another blog's, and rolls back and refuses with `item-access-denied` if one is
 
 **Refused shapes.** The rewriter fails closed: a shape it cannot scope is refused
 with `table-not-declared` and logged with the statement and the reason, never
-run unscoped. These are `TABLE x`; `ts_stat` (SQL text in a string); a scoped
+run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role` (no blog column) and `audit_log` (the network only);
+a column alias list or an aliased join over a scoped table; a scoped
 table used as a function; a `FULL JOIN`, or an outer join with `USING` or
 `NATURAL`, over a scoped table; an `INSERT` with no column list, `DEFAULT
 VALUES`, `SET`, or a source that is not `VALUES` or a plain `SELECT`; `ON

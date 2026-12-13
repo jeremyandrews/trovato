@@ -254,6 +254,13 @@ fn shapes_that_cannot_be_scoped_are_refused() {
         "INSERT INTO url_alias (alias) DEFAULT VALUES",
         "INSERT INTO url_alias (alias) SELECT alias FROM url_alias UNION SELECT alias FROM url_alias",
         "INSERT INTO url_alias (alias) SELECT * FROM item",
+        // No blog column, or the network only; hidden functions; renamed columns.
+        "SELECT * FROM group_stats",
+        "SELECT * FROM audit_log",
+        "SELECT item_search_vector($1)",
+        "SELECT 1 FROM item AS x(tenant_id, id)",
+        "SELECT 1 FROM (item i JOIN comment c ON c.item_id = i.id) AS j",
+        "INSERT INTO book_page (item_id, book_id) VALUES ($1, $2) ON CONFLICT (item_id) DO UPDATE SET item_id = $3",
         // The kernel alone writes these.
         "INSERT INTO item_unique (value) VALUES ($1)",
         "DELETE FROM item_reference",
@@ -320,6 +327,8 @@ fn the_in_tree_plugins_statements_scope_and_reparse() {
                     .unwrap_or_else(|e| panic!("{out} does not parse: {e}"));
             }
             Ok(Scoped::Unchanged) => {}
+            // No blog column of its own: refused, by design.
+            Err(_) if sql.contains("group_stats") => {}
             Err(reason) => panic!("{sql}\nrefused: {reason}"),
         }
     }
