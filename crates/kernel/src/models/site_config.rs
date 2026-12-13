@@ -575,7 +575,7 @@ impl SiteConfig {
 /// one ([`SiteConfig::all_shown_here`]): its name and slogan.
 pub const BLOG_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan"];
 
-/// The site settings a blog holds its own row of in its config (BG52a): what
+/// The site settings a blog holds its own row of in its config (BG52a, B598): what
 /// `trovato config import --blog` stores on the blog and `config export
 /// --blog` writes, beside the theme keys of [`SiteConfig::blog_role_may_write`]
 /// and the variables of the plugins the blog runs
@@ -587,7 +587,12 @@ pub const BLOG_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan"];
 /// blog's owner to change them is a later part, and widening the role list
 /// here would let every blog role write them before that screen decides who
 /// may.
-pub const BLOG_CONFIG_KEYS: &[&str] = &["site_name", "site_slogan", "site_front_page"];
+pub const BLOG_CONFIG_KEYS: &[&str] =
+    &["site_name", "site_slogan", "site_front_page", LLMS_TXT_KEY];
+
+/// The key holding the text served at `/llms.txt`: a string, per site and per
+/// blog (a blog never reads the network's).
+pub const LLMS_TXT_KEY: &str = "llms_txt";
 
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.

@@ -1031,11 +1031,7 @@ fn presents_bearer(headers: &axum::http::HeaderMap) -> bool {
 /// Identity alone is correct here (B419c): the rate limit buckets by user and
 /// grants nothing.
 async fn session_user(session: Option<tower_sessions::Session>) -> Option<uuid::Uuid> {
-    session?
-        .get::<uuid::Uuid>(crate::routes::auth::SESSION_USER_ID)
-        .await
-        .ok()
-        .flatten()
+    crate::routes::auth::session_user_id_in_scope(&session?).await
 }
 
 /// Per-user rate limiting middleware layer, after authentication.

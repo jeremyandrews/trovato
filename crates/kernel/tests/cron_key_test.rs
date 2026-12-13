@@ -130,10 +130,14 @@ fn a_refused_attempt_does_not_log_the_key_it_submitted() {
             .with_max_level(tracing::Level::TRACE)
             .with_ansi(false)
             .finish();
-        let status = {
-            let _default = tracing::subscriber::set_default(subscriber);
-            post_cron(&app, near_miss).await.0
-        };
+        // The subscriber follows the future across the runtime's threads; a
+        // thread local default would miss events logged on another worker.
+        let status = tracing::instrument::WithSubscriber::with_subscriber(
+            post_cron(&app, near_miss),
+            subscriber,
+        )
+        .await
+        .0;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();

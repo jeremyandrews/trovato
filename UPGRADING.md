@@ -116,6 +116,38 @@ trovato blog plugin enable default <plugin>
 `required` (the default) and `network_only` plugins run on the network host as
 before.
 
+## MCP is served by the site; `trovato-mcp` is gone
+
+**Who this affects:** every site that ran `trovato-mcp` (an MCP client started
+it with `kubectl exec -i`, or an installed copy of the binary), and every image
+or script that names `/app/trovato-mcp`.
+
+**What changed:** the kernel serves MCP over Streamable HTTP at `/mcp`. The
+`trovato-mcp` binary, the `crates/mcp-server` crate and `/app/trovato-mcp` in
+the release image are removed. A client no longer needs a shell in the pod or
+a database or Redis credential: it needs the site's URL and an API token.
+
+**What to do:** in each MCP client, replace the command that started
+`trovato-mcp` with the HTTP endpoint, for Claude Code:
+
+```sh
+claude mcp add --transport http mysite https://<site>/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Use the token you already made at `/user/tokens` (the same token works). Other
+clients, and STDIO only clients through a bridge, are in `docs/mcp.md`. Remove
+the token Secret mounted into the pod for `--token-file`, and any `pods/exec`
+role that existed only to launch the server. Behind a proxy, make sure
+`/mcp` is forwarded with its `Authorization` header and that responses are not
+buffered (the endpoint streams server sent events).
+
+**Also new:** the site setting `mcp_enabled` (on when unset) turns `/mcp` off;
+a request carrying an `Origin` that is not the site's host is refused.
+
+**To find out before upgrading** whether you are affected: search your MCP
+client configurations and deployment files for `trovato-mcp`.
+
 ## Page builder access
 
 **Who this affects:** every site. Fresh installations enable the
@@ -248,6 +280,43 @@ When the newer release is fixed, upgrade again. Its migrations are already
 applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
+
+### Every account belongs to one blog (hosted installs)
+
+**Who this affects:** installs in `host` tenancy mode. A single site and
+`header` mode keep every account on the default tenant and behave as before.
+
+**What changed:** `users.tenant_id` names the tenant an account belongs to.
+An account signs in on its own blog's host only (its session on any other
+host, the network host included, is signed out), a name or an address is
+unique within a tenant (two blogs may each have a `jeremy`), and a blog's
+people hold its roles through `user_tenant_role`. Network administrators stay
+on the network: they are default tenant accounts and do not sign in on a blog's
+host. Triggers refuse a network role on a blog account, a blog role or
+membership on another tenant's account, and an item, revision or comment whose
+author belongs to another tenant (the anonymous account excepted).
+`trovato import --blog` now takes `user` records, `trovato blog create` makes
+`--owner` a new account on the blog (with `--owner-mail`; set a password with
+`trovato user reset-password --blog <blog> <user>`), and `trovato blog member
+add` finds the blog's own accounts only.
+
+**The migration** (`20261231002300_user_tenant`) moves every existing account:
+an administrator, an account holding a network role, the anonymous account
+and an account no blog references stay on the default tenant; an account
+referenced (membership, blog role, an item, revision or comment it authored, a
+file it owns) on exactly one blog and nowhere on the default tenant moves to
+that blog; an account referenced on several tenants stays where it is an
+operator or is referenced on the default tenant, else on the tenant with the
+most references, and every other tenant gets a copy with a new id (the same
+name, display name and address; no password, no session, no token, no
+passkey) to which that tenant's references are repointed. The migration
+prints the counts (`kept`, `moved`, `split`) as a notice. The two install wide
+unique indexes on name and address are replaced by per tenant ones in the same
+file; the previous release does not read the column, but its name and address lookups have no tenant condition and its blog side writes are subject to the new triggers, so once two tenants hold the same name, or an account has moved or split, it can pick another tenant's account or have a write refused. Run the migration only as part of the upgrade, and do not roll back to the previous release afterwards.
+
+**What you must do:** nothing for the upgrade. A person whose account was
+split to a blog sets a password there with the blog's password reset, or you
+run `trovato user reset-password --blog <blog> <user>`.
 
 ### New optional `ENCRYPTION_KEY`
 

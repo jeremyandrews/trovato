@@ -351,7 +351,7 @@ async fn send_reset_mail(state: AppState, email: String, client_id: String) {
                 .unwrap_or_else(|_| "Trovato".to_string());
             let reset_url = format!(
                 "{}/user/password-reset/{}",
-                email_service.site_url(),
+                state.base_url(),
                 crate::services::email::SECRET_MARKER
             );
             let subject = format!("Password reset for {site_name}");

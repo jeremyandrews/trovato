@@ -36,7 +36,6 @@ The workspace is declared in the root `Cargo.toml`.
 | `crates/plugin-sdk-macros` | The `#[plugin_tap]` attribute macro, which generates a tap's WASM export |
 | `crates/wit` | `kernel.wit`, the plugin contract: every host function and every tap |
 | `crates/search-index` | The native Pagefind 1.3.0 index codec used to build the static search index ([search-architecture.md](search-architecture.md), [incremental-search-index.md](incremental-search-index.md)) |
-| `crates/mcp-server` | The `trovato-mcp` binary, which projects the kernel's tool registry over the Model Context Protocol ([tools.md](tools.md)) |
 | `crates/kernel-test-common` | The shared integration test fixture, `TestApp` |
 | `crates/test-utils` | Test helpers, including the one sanctioned way to touch the process environment |
 | `crates/pagefind-harness` | A development tool that checked Pagefind's tokenizer against a full build. The kernel does not depend on it |

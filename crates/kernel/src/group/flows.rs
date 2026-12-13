@@ -942,10 +942,11 @@ impl GroupService {
     /// insensitively.
     async fn find_user(&self, name_or_email: &str) -> Result<Uuid> {
         let needle = name_or_email.trim();
-        let ids: Vec<Uuid> = sqlx::query_scalar(
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM users WHERE status = 1 \
-             AND (lower(name) = lower($1) OR lower(mail) = lower($1)) LIMIT 2",
-        )
+             AND (lower(name) = lower($1) OR lower(mail) = lower($1)){} LIMIT 2",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(needle)
         .fetch_all(&self.pool)
         .await?;

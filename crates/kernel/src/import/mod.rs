@@ -36,7 +36,7 @@ use crate::cache::generation::CacheKind;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
-pub use export::export_groups;
+pub use export::{export_groups, export_users};
 pub use record::RECORD_TYPES;
 use record::Record;
 
@@ -616,11 +616,15 @@ pub(crate) fn require_order(created: i64, changed: i64) -> Result<()> {
 
 /// Refuse a user id that is neither stored nor on an earlier line.
 pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Result<()> {
-    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
-        .bind(id)
-        .fetch_optional(&mut *run.tx)
-        .await
-        .context("failed to look up a user")?;
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM users WHERE id = $1 \
+         AND (tenant_id = $2 OR id = '00000000-0000-0000-0000-000000000000') FOR KEY SHARE",
+    )
+    .bind(id)
+    .bind(run.tenant)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up a user")?;
     if found.is_none() {
         anyhow::bail!("{what} {id} is not a user (stored, or on an earlier line)");
     }

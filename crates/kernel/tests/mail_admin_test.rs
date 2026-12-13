@@ -968,6 +968,13 @@ fn a_blog_owner_sees_their_own_blog_only() {
         let (outsider_id, outsider) =
             user_holding(app, "bg18outsider", &["view own blog mail"]).await;
         let (member_id, member) = user_holding(app, "bg18plainmember", &[]).await;
+        // Accounts belong to one tenant: the outsider is the other blog's.
+        sqlx::query("UPDATE users SET tenant_id = $2 WHERE id = $1")
+            .bind(outsider_id)
+            .bind(other)
+            .execute(pool)
+            .await
+            .unwrap();
         for (user, blog) in [
             (owner_id, DEFAULT_TENANT_ID),
             (outsider_id, other),

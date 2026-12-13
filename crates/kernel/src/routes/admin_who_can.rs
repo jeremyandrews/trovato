@@ -64,6 +64,7 @@ fn every_page(state: &AppState) -> Vec<PageRow> {
     let nav = state.plugin_admin_nav();
     let mut rows: Vec<PageRow> = super::admin_nav::LINKS
         .iter()
+        .filter(|l| l.exists_here())
         .map(|l| PageRow {
             label: l.label.to_string(),
             href: l.href.to_string(),
@@ -120,7 +121,7 @@ async fn who_can(
     let place = admin_path(&query.path)
         .map(|path| {
             (
-                super::admin_nav::placement(&path, nav.links(), nav.cards()),
+                super::admin_nav::placement_here(&path, nav.links(), nav.cards()),
                 path,
             )
         })

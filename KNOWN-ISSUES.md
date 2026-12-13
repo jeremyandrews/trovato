@@ -312,9 +312,7 @@ a throwaway MinIO) and an in-process fake otherwise. Everything else is served
 in-process: `update_status_test` and
 `ai_cost_pricing_test` bind an axum app to `127.0.0.1:0` and point the kernel at
 it, which is why `RuntimeConfig::update_check_endpoint` is configurable at all.
-`embed_async_test` names `http://10.255.255.1`, which is deliberate and opens no
-socket; it is rejected by the SSRF guard inside `embed` before the request is
-made. No `#[ignore]`d test needs the network either: the `#[ignore]`s in the tree
+No `#[ignore]`d test needs the network either: the `#[ignore]`s in the tree
 are benchmarks and timings run by hand, a screenshot seeder, and the
 `plugin_access_input_test` tests held pending a ruling.
 

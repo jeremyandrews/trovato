@@ -2482,6 +2482,9 @@ pub mod db {
 
         #[link_name = "similarity-search"]
         fn __db_similarity_search(r_ptr: i32, r_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+
+        #[link_name = "store-embedding"]
+        fn __db_store_embedding(r_ptr: i32, r_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2673,6 +2676,31 @@ pub mod db {
     /// test can tell a request that was sent from one that was not).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn similarity_search(_request: &serde_json::Value) -> Result<Vec<serde_json::Value>, i32> {
+        Ok(vec![serde_json::json!({"item_id": STUB_SIMILARITY_ID})])
+    }
+
+    /// Store one embedding in a table this plugin owns:
+    /// `{"table", "item_id", "field_name", "model", "vector"}`. The row replaces
+    /// the one of the same item, field and model; its blog is the item's.
+    /// Returns the rows written, empty when the item does not exist on the
+    /// request's blog. For the `trovato_semantic` plugin only.
+    ///
+    /// # Errors
+    ///
+    /// A host error code; see [`crate::host_errors`], "Database":
+    /// `ERR_TABLE_NOT_DECLARED` for a table this plugin does not own, or any
+    /// plugin other than `trovato_semantic`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn store_embedding(request: &serde_json::Value) -> Result<Vec<serde_json::Value>, i32> {
+        let q = json(request)?;
+        super::item_call(|out, max| unsafe {
+            __db_store_embedding(q.as_ptr() as i32, q.len() as i32, out, max)
+        })
+    }
+
+    /// Store an embedding (stub for native testing, answers one row).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn store_embedding(_request: &serde_json::Value) -> Result<Vec<serde_json::Value>, i32> {
         Ok(vec![serde_json::json!({"item_id": STUB_SIMILARITY_ID})])
     }
 

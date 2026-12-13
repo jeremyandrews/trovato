@@ -101,10 +101,11 @@ pub async fn load_users_json<'e>(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| host_errors::ERR_USER_IDS_INVALID)?;
 
-    let users = sqlx::query_as::<_, PublicUser>(
+    let users = sqlx::query_as::<_, PublicUser>(sqlx::AssertSqlSafe(format!(
         "SELECT id, name, display_name, status, timezone, language, created \
-         FROM users WHERE id = ANY($1)",
-    )
+         FROM users WHERE id = ANY($1){}",
+        crate::tenant_scope::sql_filter_account_strict("")
+    )))
     .bind(&ids)
     .fetch_all(executor)
     .await
@@ -162,10 +163,11 @@ pub async fn find_user_by_name_json<'e>(
         return Err(host_errors::ERR_USER_NAME_INVALID);
     }
 
-    let user = sqlx::query_as::<_, PublicUser>(
+    let user = sqlx::query_as::<_, PublicUser>(sqlx::AssertSqlSafe(format!(
         "SELECT id, name, display_name, status, timezone, language, created \
-         FROM users WHERE LOWER(name) = LOWER($1)",
-    )
+         FROM users WHERE LOWER(name) = LOWER($1){}",
+        crate::tenant_scope::sql_filter_account_strict("")
+    )))
     .bind(name)
     .fetch_optional(executor)
     .await
@@ -199,11 +201,12 @@ pub async fn find_users_by_name_prefix_json<'e>(
     }
     let pattern = format!("{}%", escape_like_prefix(prefix));
 
-    let users = sqlx::query_as::<_, PublicUser>(
+    let users = sqlx::query_as::<_, PublicUser>(sqlx::AssertSqlSafe(format!(
         "SELECT id, name, display_name, status, timezone, language, created \
-         FROM users WHERE LOWER(name) LIKE LOWER($1) ESCAPE '\\' \
+         FROM users WHERE LOWER(name) LIKE LOWER($1) ESCAPE '\\'{} \
          ORDER BY LOWER(name) LIMIT $2",
-    )
+        crate::tenant_scope::sql_filter_account_strict("")
+    )))
     .bind(&pattern)
     .bind(MAX_PREFIX_RESULTS)
     .fetch_all(executor)

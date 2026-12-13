@@ -77,15 +77,17 @@ impl EmailVerificationToken {
     ) -> Result<Option<Self>> {
         let token_hash = hash_token(plain_token);
 
-        let token = sqlx::query_as::<_, EmailVerificationToken>(
+        let token = sqlx::query_as::<_, EmailVerificationToken>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT * FROM email_verification_tokens
             WHERE token_hash = $1
               AND purpose = $2
               AND expires_at > NOW()
               AND used_at IS NULL
+              AND user_id IN (SELECT id FROM users WHERE true{})
             "#,
-        )
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
+        )))
         .bind(&token_hash)
         .bind(purpose)
         .fetch_optional(pool)

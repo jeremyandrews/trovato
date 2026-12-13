@@ -183,6 +183,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM category_tag WHERE tenant_id = $1",
             "DELETE FROM category WHERE tenant_id = $1",
+            "DELETE FROM users WHERE tenant_id = $1",
             "DELETE FROM tenant WHERE id = $1",
         ] {
             let _ = sqlx::query(sql).bind(tenant).execute(&db).await;
@@ -225,6 +226,9 @@ async fn admin_on(app: &TestApp, host: &str) -> (Uuid, String) {
 
 /// The session cookies of `name` (password [`PASSWORD`]) signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
+    // An account belongs to one tenant and signs in on its host only: one
+    // signed in on a blog's host is that blog's.
+    app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();
@@ -321,6 +325,8 @@ async fn send(
 }
 
 async fn create_item(app: &TestApp, title: &str, author: Uuid) -> Uuid {
+    // Content names an author of its own tenant.
+    let author = app.account_on(tenant_scope::write_tenant(), author).await;
     app.state
         .items()
         .create(
@@ -453,6 +459,8 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
     // `item_revision` rows are immutable to a normal session (a trigger
     // refuses every update), so the move runs as a replica session, which
     // skips that trigger, in one transaction of its own.
+    // The rows are written as `author` and move to B as B's own account.
+    let b_author = app.account_on(tenant, author).await;
     let mut tx = app.db.begin().await.expect("begin move onto B");
     sqlx::query("SET LOCAL session_replication_role = replica")
         .execute(&mut *tx)
@@ -470,6 +478,18 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
             .execute(&mut *tx)
             .await
             .expect("move onto B");
+    }
+    for sql in [
+        "UPDATE item SET author_id = $1 WHERE id = $2",
+        "UPDATE item_revision SET author_id = $1 WHERE item_id = $2",
+        "UPDATE comment SET author_id = $1 WHERE item_id = $2",
+    ] {
+        sqlx::query(sql)
+            .bind(b_author)
+            .bind(item)
+            .execute(&mut *tx)
+            .await
+            .expect("B's own author");
     }
     sqlx::query("UPDATE item SET current_revision_id = $1 WHERE id = $2")
         .bind(second_revision)
@@ -2217,16 +2237,23 @@ fn a_known_foreign_item_is_answered_from_the_cache() {
         let items = app.state.items();
         let first = tenant_scope::scope(on_a, items.load(b.item)).await;
         // A direct statement: no generation bump, no cache clear.
-        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+        // Authored by an account of the blog it is on, as the database requires.
+        let (author_a, author_b) = (
+            app.account_on(tenant_a, admin).await,
+            app.account_on(tenant_b, admin).await,
+        );
+        sqlx::query("UPDATE item SET tenant_id = $1, author_id = $3 WHERE id = $2")
             .bind(tenant_a)
             .bind(b.item)
+            .bind(author_a)
             .execute(&app.db)
             .await
             .expect("move B's item onto A");
         let again = tenant_scope::scope(on_a, items.load(b.item)).await;
-        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+        sqlx::query("UPDATE item SET tenant_id = $1, author_id = $3 WHERE id = $2")
             .bind(tenant_b)
             .bind(b.item)
+            .bind(author_b)
             .execute(&app.db)
             .await
             .expect("move B's item back");
@@ -2268,6 +2295,7 @@ async fn item_on(
     author: Uuid,
     fields: serde_json::Value,
 ) -> Result<Uuid, String> {
+    let author = app.account_on(tenant, author).await;
     tenant_scope::scope(scope_of(tenant), async {
         app.state
             .items()
@@ -3559,9 +3587,15 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
         // upload on A is attached.
         let (_, tenant_a) = seed_blog(app, "bg4e-out-a", admin).await;
         let file_b2 = file_on(app, tenant_b, admin, &format!("out-b2-{m}.txt")).await;
-        let file_a = file_on(app, tenant_a, admin, &format!("out-a-{m}.txt")).await;
+        let file_a = file_on(
+            app,
+            tenant_a,
+            trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
+            &format!("out-a-{m}.txt"),
+        )
+        .await;
         let editor = UserContext::authenticated(
-            admin,
+            trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
             vec![
                 "access content".to_string(),
                 "publish content".to_string(),
@@ -3581,7 +3615,9 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
                     CreateItem {
                         item_type: ITEM_TYPE.to_string(),
                         title: format!("editor-{m}"),
-                        author_id: admin,
+                        author_id: trovato_kernel::services::tenant_service::blog_account_id(
+                            tenant_a, admin,
+                        ),
                         status: Some(1),
                         promote: Some(0),
                         sticky: Some(0),
@@ -4181,36 +4217,14 @@ fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
         .await
         .expect("B's item");
 
-        // Enqueued from A: the kernel's own enqueue (the one insert every
-        // job goes through) stores A's tenant on the row and in the payload.
-        let queued = tenant_scope::scope(
-            scope_of(tenant_a),
-            trovato_kernel::services::embed_index::enqueue_embed_job(&host.db, item_a, "bg4f"),
-        )
-        .await
-        .expect("enqueue on A");
-        assert!(queued, "the job was queued");
-        let (row_tenant, payload_tenant): (Option<Uuid>, Option<String>) = sqlx::query_as(
-            "SELECT tenant_id, payload->>'tenant_id' FROM plugin_queue \
-             WHERE plugin_name = $1 AND payload->>'item_id' = $2",
-        )
-        .bind(trovato_kernel::services::embed_index::KERNEL_EMBED_PLUGIN)
-        .bind(item_a.to_string())
-        .fetch_one(&host.db)
-        .await
-        .expect("the queued row");
-        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1 AND payload->>'item_id' = $2")
-            .bind(trovato_kernel::services::embed_index::KERNEL_EMBED_PLUGIN)
-            .bind(item_a.to_string())
-            .execute(&host.db)
-            .await
-            .expect("remove the queued row");
-        assert_eq!(row_tenant, Some(tenant_a), "the row stores A");
-        assert_eq!(
-            payload_tenant,
-            Some(tenant_a.to_string()),
-            "the payload carries A"
-        );
+        // Enqueued from A: the one insert every job goes through binds
+        // `tenant_scope::job_tenant()` as the row's blog, and inside A's scope
+        // that is A. (The kernel's own embed job, which used to be the example
+        // here, is the semantic plugin's queue job now; the plugin's jobs on a
+        // blog are covered by `semantic_embed_test`.)
+        let queued_on =
+            tenant_scope::scope(scope_of(tenant_a), async { tenant_scope::job_tenant() }).await;
+        assert_eq!(queued_on, Some(tenant_a), "a job enqueued on A stores A");
 
         // Run on A: a worker on A finds A's item and not B's, and stores its
         // answer on A.
@@ -4633,7 +4647,7 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
         };
         let item = |id: Uuid, title: &str| {
             json!({"type": "item", "id": id, "item_type": ITEM_TYPE, "title": title,
-                   "author_id": admin, "created": 1_388_534_400, "changed": FUTURE + 1})
+                   "author_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin), "created": 1_388_534_400, "changed": FUTURE + 1})
         };
 
         // A's own new item: stored on A, revision included.
@@ -4665,7 +4679,7 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
                 "a comment on B's item",
                 vec![
                     json!({"type": "comment", "id": Uuid::now_v7(), "item_id": item_b,
-                            "author_id": admin, "subject": "x", "body": "<p>x</p>",
+                            "author_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin), "subject": "x", "body": "<p>x</p>",
                             "created": 1_388_534_400, "changed": 1_388_534_400}),
                 ],
                 "another site",
@@ -4685,12 +4699,11 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
             ),
             (
                 "B's file's path",
-                vec![
-                    json!({"type": "file", "id": Uuid::now_v7(), "owner_id": admin,
+                vec![json!({"type": "file", "id": Uuid::now_v7(),
+                            "owner_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
                             "path": file_b.uri.trim_start_matches("local://"),
                             "filename": "b458.txt", "mime_type": "text/plain",
-                            "created": 1_388_534_400}),
-                ],
+                            "created": 1_388_534_400})],
                 "another site",
                 Some(file_b.id),
             ),
@@ -4706,12 +4719,13 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
                 Some(tile_b),
             ),
             (
-                "an account",
-                vec![
-                    json!({"type": "user", "id": Uuid::now_v7(), "name": format!("b458_{m}"),
-                            "mail": format!("b458_{m}@example.com"), "created": 1_388_534_400}),
-                ],
-                "whole network",
+                // Accounts belong to one blog: a job for A names none of B's.
+                "an account of B's",
+                vec![json!({"type": "user",
+                            "id": trovato_kernel::services::tenant_service::blog_account_id(tenant_b, admin),
+                            "name": format!("b458_{m}"),
+                            "mail": format!("b458_{m}@example.com"), "created": 1_388_534_400})],
+                "belongs to the site",
                 None,
             ),
         ];
@@ -5691,19 +5705,19 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
         // `trovato_semantic` plugin's, through the host call that applies the
         // blog scope; the store only writes, and exists only where pgvector
         // is installed.
-        use trovato_kernel::services::vector_store::{PgVectorStore, VectorStore};
-        let store = PgVectorStore::new(app.db.clone()).await;
-        if store.is_available().await {
+        if common::semantic::pgvector_available(&app.db).await {
             let model = format!("bg4h-test-{marker}");
-            store
-                .store_embedding(a_items[0], "body", &model, &[1.0, 0.0, 0.0])
-                .await
-                .expect("A's embedding");
+            common::semantic::store_embedding(
+                &app.db,
+                a_items[0],
+                "body",
+                &model,
+                &[1.0, 0.0, 0.0],
+            )
+            .await;
             for id in &b_items {
-                store
-                    .store_embedding(*id, "body", &model, &[1.0, 0.0, 0.0])
-                    .await
-                    .expect("B's embedding");
+                common::semantic::store_embedding(&app.db, *id, "body", &model, &[1.0, 0.0, 0.0])
+                    .await;
             }
             let on_a = tenant_scope::scope(
                 scope_of(tenant_a),
@@ -5880,8 +5894,9 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             Ok(rows) if rows == vec![(tenant_b,)] => {}
             other => failures.push(format!("B's day counter is stored as {other:?}")),
         }
-        let (admin_a, cookies_a) = admin_on(app, &host_a).await;
-        let (_, cookies_b) = admin_on(app, &host_b).await;
+        let (_admin_a, cookies_a) = admin_on(app, &host_a).await;
+        // An account belongs to one blog: B's conversation is B's administrator's.
+        let (admin_b, cookies_b) = admin_on(app, &host_b).await;
         for (host, cookies, shown) in [(&host_b, &cookies_b, true), (&host_a, &cookies_a, false)] {
             let (status, body) = send(
                 app,
@@ -5900,17 +5915,17 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             }
         }
 
-        // An assistant conversation A's administrator started on B.
+        // An assistant conversation B's administrator started on B.
         use trovato_kernel::models::assistant::Conversation;
         let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
-            .bind(admin_a)
+            .bind(admin_b)
             .fetch_one(&app.db)
             .await
             .expect("admin name");
         let now = chrono::Utc::now().timestamp();
         let conversation = Conversation {
             id: Uuid::now_v7(),
-            user_id: admin_a,
+            user_id: admin_b,
             plugin: "core".to_string(),
             scope: "bg4h_scope".to_string(),
             scope_id: None,
@@ -5951,7 +5966,7 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
         let on_a = tenant_scope::scope(scope_of(tenant_a), async {
             (
                 Conversation::find_by_id(&app.db, id).await,
-                Conversation::find_open(&app.db, admin_a, "bg4h_scope", None).await,
+                Conversation::find_open(&app.db, admin_b, "bg4h_scope", None).await,
             )
         })
         .await;
@@ -5974,7 +5989,7 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
                  $4 + 86400, $5, $6)",
             )
             .bind(pid)
-            .bind(admin_a)
+            .bind(admin_b)
             .bind(&summary)
             .bind(now)
             .bind(conversation_id)
@@ -6381,6 +6396,7 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
         // Deleting the name from outside any blog, where no network type of
         // it exists, deletes nothing of A's.
         let reader = plain_user(app).await;
+        app.put_account_on_tenant(reader.id, tenant_a).await;
         let own_group = group_on(app, tenant_a, &own, "bg4k A's own group, kept").await;
         tenant_scope::scope(
             scope_of(tenant_a),
@@ -6726,6 +6742,7 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
         // host and from outside any blog: both relationships are A's.
         let reader = plain_user(app).await;
         let other = plain_user(app).await;
+        app.put_account_on_tenant(reader.id, tenant_a).await;
         tenant_scope::scope(
             scope_of(tenant_a),
             groups.add_member(group_a, reader.id, MemberState::Active),
@@ -6885,6 +6902,8 @@ async fn member_of(
     roles: &[&str],
 ) {
     let machine = machine_name_of(app, tenant).await;
+    // An account belongs to one tenant: the member is the blog's.
+    app.put_account_on_tenant(user.id, tenant).await;
     blog_roles::add_member(&app.db, &machine, &user.name, roles)
         .await
         .expect("add the member");
@@ -7118,8 +7137,9 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
         let (_host_b, tenant_b) = seed_blog(app, "bg4i-eb", admin).await;
         let machine_a = machine_name_of(app, tenant_a).await;
         let machine_b = machine_name_of(app, tenant_b).await;
-        // The editor is a member of B too, as an author there.
-        member_of(app, tenant_b, &editor, &[blog_roles::AUTHOR]).await;
+        // An author of B's own (an account belongs to one blog, so not the editor).
+        let author_b = account(app, "authorb").await;
+        member_of(app, tenant_b, &author_b, &[blog_roles::AUTHOR]).await;
 
         let role = blog_roles::add_role(&app.db, &machine_a, "editor", &["edit any content"])
             .await
@@ -7461,9 +7481,9 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
             .await
             .expect("B's item in B's group");
 
-        // Both authors are members of A's group: only the one who is an
-        // author on A holds the insider role that lets them see.
-        for user in [&a_author, &b_author] {
+        // A's author is a member of A's group and holds the insider role that
+        // lets them see; B's author is B's account, which cannot join A's group.
+        for user in [&a_author] {
             tenant_scope::scope(
                 scope_of(tenant_a),
                 groups.add_member(group_a, user.id, MemberState::Active),
@@ -7865,6 +7885,7 @@ async fn typed_item_on(
     item_type: &str,
     author: Uuid,
 ) -> Result<Uuid, String> {
+    let author = app.account_on(tenant, author).await;
     tenant_scope::scope(scope_of(tenant), async {
         app.state
             .items()
@@ -9256,15 +9277,21 @@ fn an_operator_assigned_plugin_runs_only_where_the_operator_put_it() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        // Each blog's owner is an account of that blog.
         let owner = plain_user(app).await;
+        let owner_b = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-oa", owner.id).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4m-ob", owner.id).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4m-ob", owner_b.id).await;
         let machine_a = machine_of(app, tenant_a).await;
         catalogue(app, BlogPolicy::OperatorAssigned).await;
         let installed = app.state.network_enabled_plugins();
         let member = |tenant: Uuid, enabled: bool| {
             let installed = installed.clone();
-            let owner = owner.clone();
+            let owner = if tenant == tenant_b {
+                owner_b.clone()
+            } else {
+                owner.clone()
+            };
             tenant_scope::scope(scope_of(tenant), async move {
                 let context =
                     trovato_kernel::routes::helpers::user_context_for(&app.state, &owner).await;
@@ -10311,6 +10338,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     // the site's not found page, for everyone (`network_blogs_admin_test`).
     ("GET", "/admin/network/blogs"),
     ("GET", "/admin/network/blogs/{blog}"),
+    ("GET", "/admin/network/overview"),
     ("GET", "/admin/network/plugins"),
     ("POST", "/admin/network/blogs/{blog}/domains"),
     ("POST", "/admin/network/blogs/{blog}/domains/primary"),
@@ -10340,12 +10368,13 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/config/pathauto/regenerate"),
     ("GET", "/admin/config/people/security"),
     ("GET", "/admin/config/performance"),
+    ("GET", "/admin/config/plugins"),
     ("GET", "/admin/config/redirects"),
     ("GET", "/admin/config/redirects/add"),
     ("GET", "/admin/config/redirects/{none}/delete"),
     ("GET", "/admin/config/redirects/{none}/edit"),
     ("GET", "/admin/config/search"),
-    ("POST", "/admin/config/search/embedding"),
+    ("POST", "/admin/config/search/semantic/backfill"),
     ("GET", "/admin/config/search/semantic"),
     ("GET", "/admin/config/site"),
     ("POST", "/admin/config/site/maintenance"),
@@ -10369,8 +10398,6 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/content/{item}/translate"),
     ("GET", "/admin/content/{item}/translate/it"),
     ("POST", "/admin/content/{item}/translate/it/delete"),
-    ("POST", "/admin/embed/backfill"),
-    ("GET", "/admin/embed/status"),
     ("GET", "/admin/extend"),
     ("GET", "/admin/extend/overview"),
     ("GET", "/admin/gather"),
@@ -10539,6 +10566,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/files/styles/thumbnail/public/bg4j-missing.txt"),
     ("GET", "/files/public/bg4j-missing.txt"),
     ("GET", "/item/add/{type}"),
+    ("GET", "/llms.txt"),
     ("POST", "/messages"),
     ("GET", "/oauth/authorize"),
     ("POST", "/oauth/revoke"),
@@ -10612,6 +10640,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/config/pathauto"),
     ("POST", "/admin/config/people/security"),
     ("POST", "/admin/config/performance"),
+    ("POST", "/admin/config/plugins/off"),
+    ("POST", "/admin/config/plugins/on"),
     ("POST", "/admin/config/redirects/add"),
     ("POST", "/admin/config/redirects/{none}/delete"),
     ("POST", "/admin/config/redirects/{none}/edit"),
@@ -10691,6 +10721,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/redirect/{none}"),
     ("PUT", "/api/v1/redirect/{none}"),
     ("POST", "/api/v1/tokens"),
+    ("POST", "/mcp"),
     ("POST", "/item/add/{type}"),
     ("POST", "/user/data-export"),
     ("POST", "/user/linked-accounts"),
@@ -12302,7 +12333,7 @@ fn an_in_process_content_import_for_a_blog_writes_only_its_rows() {
         let records = format!(
             "{}\n{}\n",
             json!({"type": "item", "id": item, "item_type": ITEM_TYPE, "title": "BG43a content",
-                   "author_id": admin, "created": 1_388_534_400, "changed": 1_388_534_400}),
+                   "author_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin), "created": 1_388_534_400, "changed": 1_388_534_400}),
             json!({"type": "tile", "id": tile, "machine_name": format!("bg43a_c_{}", short_suffix()),
                    "label": "BG43a tile", "region": "sidebar_first",
                    "config": {"body": "<p>A</p>", "format": "filtered_html"},

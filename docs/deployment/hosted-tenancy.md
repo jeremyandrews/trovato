@@ -161,9 +161,9 @@ What each cache, Redis key family, plugin storage call and job is:
 | Group memberships and grouped items (`group_relationship`), counts (`group_stats`), individual roles | per blog, the group's blog (part 7) |
 | Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
-Still shared between blogs today: accounts and sessions (one account signs
-in on every blog), the network's role assignments and administrators (they
-apply on every blog), the network's item types, text formats, shared
+Still shared between blogs today (accounts and sessions are each blog's own
+since BG56): the grants the network's `anonymous user` and `authenticated
+user` roles hold that no blog role may (`use ai`), the network's item types, text formats, shared
 gathers, categories (`tags`, `topics`) and workflow stages (every blog reads
 them), the network's group types, search settings, languages and
 translations, plugin timers, `tap_cron` and the cron cycle itself. The
@@ -177,8 +177,7 @@ A network administrator (`administer site`) manages blogs on `NETWORK_HOST`
 at `/admin/network/blogs` (create, domains, members, disable and enable,
 assigned plugins) and `/admin/network/plugins` (each plugin's policy and the
 blogs it runs on), or with the `trovato blog` and `trovato plugin` commands
-below; both go through the same services. The screens have no navigation
-entry yet: open them by address.
+below; both go through the same services.
 
 A single-site install needs none of this: leave `TENANT_RESOLUTION_METHOD`
 unset and everything below is inert.
@@ -196,6 +195,13 @@ trovato config import ./site/config --blog myblog --dry-run
 trovato config import ./site/config --blog myblog
 trovato import ./site/content.ndjson --blog myblog
 ```
+
+The import file may hold the blog's accounts (`user` records) ahead of the
+items and comments they wrote: an account belongs to one blog, so one file
+loads a blog's content, its authors and its people. `trovato export users
+--blog myblog` writes them back. `--owner alice` makes a new account `alice`
+on `myblog` (add `--owner-mail <address>`); it has no password until
+`trovato user reset-password --blog myblog alice` sets one.
 
 The blog's plugins come first because a config directory does not enable
 them: its `plugin_status` files are skipped under `--blog`, each with a
@@ -391,15 +397,20 @@ trovato blog create jibnotes --owner alice
 trovato blog create acme --owner bob --domain blog.acme.example
 ```
 
-The first creates `jibnotes.{BASE_DOMAIN}`, owned by the user `alice`. The
+The first creates `jibnotes.{BASE_DOMAIN}`, owned by a new account `alice` that belongs to that blog (the network's own `alice`, if there is one, is another account). The
 second adds `blog.acme.example` as `acme`'s custom domain, after confirming
 it is not `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`, or a reserved
 name (`www`, `localhost`, anything under `.local`). Both serve at once, with
 no restart: the command bumps the same cache generation a running server
 polls every 250&nbsp;ms.
 
-A network administrator can also create a blog on `NETWORK_HOST` at
-`/admin/network/blogs`, which calls the same service.
+A network administrator reaches the screens from the admin navigation on the
+network host: a Network group (Blogs, Plugins per blog) in the sidebar, a card
+on the dashboard counting the blogs, the disabled ones, the domains and the
+plugins offered to blogs, and the same pages in admin search. They need
+`administer site` and exist on the network host only: on a blog's own host
+and on a single site every address answers the not found page and no list
+names them. `trovato blog create` does the same from the command line.
 
 ## Roles and membership
 
@@ -504,8 +515,11 @@ trovato plugin policy trovato_comments required
   ran before until the operator changes a policy.
 - `blog_choice`: off on a blog until the blog enables it. The blog's `owner`
   role holds `administer blog plugins`, which switches it on that blog only
-  (no screen offers it to the owner yet; until then the operator runs
-  `trovato blog plugin enable`).
+  (the blog's own plugin screen, Configuration, Blog plugins, at
+  `/admin/config/plugins`, lists what the blog is offered: each `blog_choice`
+  plugin with a turn on or off button, each `required` plugin as on and
+  locked. Turning one off asks first and says what the blog loses: its pages
+  and tiles stop, its data stays. The page exists on a blog's own host only).
 - `network_only`: runs on the network host, the CLI and network wide jobs,
   never on a blog's own host, and no blog is offered it.
 - `operator_assigned`: runs only on the blogs the operator enables it for,

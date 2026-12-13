@@ -1116,22 +1116,10 @@ directory's, filled by the same statement.
 
 ### WebAuthn and login across blogs
 
-**Superseded by BG57 and BG56 (decided).** Every account belongs to one
-tenant (S1, BG56): names and addresses are unique per tenant, an account
-signs in only on its own blog's hosts, a session whose account belongs to
-another tenant is treated as signed out (never an error page), operators are
-network accounts that administer blogs from the network host and the CLI,
-`trovato import --blog` takes `user` records, and an existing install
-migrates by keeping, moving or splitting each account. So "one account, one
-set of passkeys, works on every blog" below is gone: a passkey is its blog's
-account's, and the relying party question becomes one per blog address,
-which BG40 settles after BG39 (its prompt, written for network wide
-accounts, is to be rewritten for this). The text below is the history of
-part 5.
-
-One account, one set of passkeys, works on every blog — sessions and
-credentials are **not** blog-scoped (this run keeps users and sessions
-fully network-wide, per the prompt's explicit roles decision). The existing
+An account belongs to one blog (BG56), and so do its sessions and its
+passkeys: a session is signed out on any other host, and a passkey is looked
+up among the blog's own accounts. (This section was written when accounts
+were network wide; the relying party below is unchanged and is BG40's.) The existing
 WebAuthn relying party is built once from the process-wide `SITE_URL`
 (`state.rs:1121-1128`) and stays that way: the RP ID is the network's
 registrable domain (e.g. `trovato.blog`), not a per-blog subdomain, because a
@@ -1226,6 +1214,21 @@ A switch is decided and stored under a share lock on the plugin's policy
 row, and a policy change takes that row's update lock, so a blog's switch
 decided on a policy the operator is replacing either finishes before the
 change or waits for it and then decides on the new policy.
+
+Where it is switched. The operator's screens are `/admin/network/blogs` and
+`/admin/network/plugins`, in the admin's Network group, on the network host
+only (`administer site`). A blog's own roles use `/admin/config/plugins`, in
+Configuration on the blog's own host only (`administer blog plugins`). Each
+page exists on one kind of host: a registry entry says where (`At`), read
+from the request's tenant scope, so the sidebar, the dashboard, the landing
+pages, admin search and "Who can do this?" list a page exactly where its route
+answers, and the other hosts answer the not found page. The blog's page lists
+the `blog_choice` plugins with a switch and the `required` ones as on and
+locked, and never names a `network_only` or `operator_assigned` plugin: a post
+naming one is refused with the words an unknown plugin gets. Every switch is
+`set_by_member`, so a policy the operator changed after the page was drawn
+refuses that plugin under the lock above. Turning a plugin off asks first and
+says that the blog's pages and tiles stop while its data stays.
 
 Two new tables rather than a wider `plugin_status`: the per blog rows and the
 policy touch none of `plugin_status`'s readers (the plugin admin, the CLI, the
@@ -1530,8 +1533,21 @@ name it, so a group could not say "authors of this blog" and a blog owner
 could never bypass group rules on their own blog. There is one role system,
 with roles and assignments optionally scoped to a blog:
 
-- `users`, `sessions` and the network's administrators (`users.is_admin`,
-  roles assigned network wide) stay global and keep everything.
+- **An account belongs to one tenant (BG56).** `users.tenant_id` names a blog
+  or the default tenant (the network's own site). An account signs in on its
+  own tenant's host only, a session from another host is signed out there, and
+  a name or an address is unique within a tenant, not across the install: two
+  blogs may each have a `jeremy`, and they are two accounts. Every id stays a
+  UUID and a blog's accounts point only at rows of that blog, so a blog can
+  move to another install with its accounts. The network's administrators
+  (`users.is_admin`, roles assigned network wide in `user_roles`) are default
+  tenant accounts: they administer blogs from the network host and the CLI,
+  and do not sign in on a blog's host. A blog's people hold its roles through
+  `user_tenant_role`. Triggers keep it so: a network role is assigned to a
+  default tenant account only, a membership or blog role to an account of that
+  blog only, and an item, revision or comment names an author of its own
+  tenant (the anonymous account excepted). This replaces the first design,
+  which left `users` global.
 - A role is the network's (`roles.tenant_id` NULL, every row before part 8)
   or one blog's own. A blog's role is an ordinary role: `role_permissions`
   rows, the same permission names, the same checks. Its name on the blog is
@@ -2174,11 +2190,12 @@ these places, and the code was followed (each amended above):
 | Feed channel, self and entry links | `routes/feed.rs` `serve_feed` | per blog |
 | Sitemap `<loc>` and alternates | `routes/sitemap.rs` `sitemap_xml` | per blog |
 | `robots.txt` `Sitemap:` line | `routes/sitemap.rs` `robots_txt` | per blog |
+| `/llms.txt` | `routes/sitemap.rs` `llms_txt` | per blog, its own `llms_txt` only |
 | Item page canonical and Open Graph links | `routes/item.rs` (`PageMeta::for_item`) | per blog |
 | Front page canonical link | `routes/helpers.rs` (`PageMeta::for_path`) | per blog |
 | Comment notice item link | `routes/comment.rs` `comment_mail_context` | per blog |
 | Group invitation links | `group/flows.rs` `group_url`, `my_groups_url` | network wide (follow up) |
-| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | network wide (accounts) |
+| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | per blog |
 | Plugin mail unsubscribe link | `host/mail.rs` | network wide (accounts) |
 | WebAuthn relying party | `state.rs` (`build_webauthn`) | network wide |
 | Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide (follow up) |
@@ -2355,8 +2372,8 @@ places, and the code was followed:
   `NotAGroup`, as a missing one is; an item put in a group must be on the
   group's blog (`NoItem` otherwise, as a missing item); an item created into
   a group (`create_content_as`) must be on the group's blog; and every
-  relationship is stored with its group's blog. Members are users, which
-  are the network's: anyone may be a member of any blog's group, and the
+  relationship is stored with its group's blog. Members are accounts of that blog (a
+  member named by id from another tenant is refused as a missing user), and the
   relationship is the group's blog's.
 - Reads: `stats`, `membership`, `individual_roles`, `groups_of_item`,
   `standing`, `members` and `groups_of_user` carry the request's blog

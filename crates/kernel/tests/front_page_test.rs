@@ -553,6 +553,16 @@ fn head_is_answered_as_the_target_answers_it() {
 /// as `smtp_config_source_test` does, for the other binaries sharing this
 /// database.
 async fn post_site_form(app: &TestApp, cookies: &str, front_page: &str) -> (StatusCode, String) {
+    post_site_form_with(app, cookies, front_page, None).await
+}
+
+/// [`post_site_form`], also posting the `llms_txt` field when `llms_txt` is given.
+async fn post_site_form_with(
+    app: &TestApp,
+    cookies: &str,
+    front_page: &str,
+    llms_txt: Option<&str>,
+) -> (StatusCode, String) {
     let mut registration = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         registration.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
@@ -594,6 +604,9 @@ async fn post_site_form(app: &TestApp, cookies: &str, front_page: &str) -> (Stat
             RegistrationMode::load(&app.db).await.as_str().to_string(),
         ),
     ];
+    if let Some(text) = llms_txt {
+        fields.push(("llms_txt", text.to_string()));
+    }
     if SiteConfig::get(&app.db, "notify_admin_on_register")
         .await
         .ok()
@@ -677,6 +690,51 @@ fn the_admin_form_saves_only_a_path_that_resolves() {
         }
 
         clear_front_page(app).await;
+    });
+}
+
+/// The admin form saves the `llms.txt` text, `/llms.txt` serves it, a save
+/// that leaves the field out keeps it, and an empty field removes it.
+#[test]
+fn the_admin_form_saves_keeps_and_clears_the_llms_txt_text() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        clear_front_page(app).await;
+        let prior = SiteConfig::get(&app.db, "llms_txt").await.unwrap();
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = match prior {
+                Some(value) => SiteConfig::set(&db, "llms_txt", value).await,
+                None => SiteConfig::delete(&db, "llms_txt").await.map(|_| ()),
+            };
+        });
+        let name = format!("llmsadm{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let cookies = app
+            .create_and_login_admin(&name, "Llms-Txt-Pass-1", &format!("{name}@example.com"))
+            .await;
+        let served = |app: &'static TestApp| async move {
+            let response = app
+                .request(Request::get("/llms.txt").body(Body::empty()).unwrap())
+                .await;
+            (response.status(), body_text(response).await)
+        };
+
+        let (status, _) =
+            post_site_form_with(app, &cookies, "", Some("# Site\r\n> Saved\r\n")).await;
+        assert!(status.is_success() || status.is_redirection(), "{status}");
+        let (status, text) = served(app).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(text, "# Site\n> Saved\n");
+
+        // A form that does not carry the field leaves the text alone.
+        post_site_form(app, &cookies, "").await;
+        let (status, text) = served(app).await;
+        assert_eq!(status, StatusCode::OK, "the text was erased: {text}");
+
+        post_site_form_with(app, &cookies, "", Some("")).await;
+        let (status, _) = served(app).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     });
 }
 

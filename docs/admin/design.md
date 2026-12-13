@@ -16,7 +16,7 @@ illustration from one.
 
 ### Groups
 
-Every admin page belongs to exactly one of seven task groups, plus the
+Every admin page belongs to exactly one of seven task groups (an eighth, Network, exists on a hosted network's own host only), plus the
 Dashboard. The group is a property of the page in the registry
 (section 2), not of its URL: URLs are kept as they were, so no bookmark, link
 or test breaks, and a page whose URL reads `/admin/structure/stages` can sit in
