@@ -52,9 +52,10 @@ impl From<Timer> for PluginTimer {
 /// The error code for a refusal.
 fn code(refused: &TimerRefused) -> i32 {
     match refused {
-        TimerRefused::InvalidName | TimerRefused::InvalidTime | TimerRefused::NotFound => {
-            host_errors::ERR_TIMER_INVALID
-        }
+        TimerRefused::InvalidName
+        | TimerRefused::InvalidTime
+        | TimerRefused::NotFound
+        | TimerRefused::NameTaken => host_errors::ERR_TIMER_INVALID,
         TimerRefused::PayloadTooLarge { .. } => host_errors::ERR_TIMER_PAYLOAD_TOO_LARGE,
         TimerRefused::RepeatTooShort { .. } => host_errors::ERR_TIMER_REPEAT_TOO_SHORT,
         TimerRefused::TooMany { .. } => host_errors::ERR_TIMER_LIMIT,

@@ -6,6 +6,7 @@
 mod pagefind;
 mod search_index;
 mod search_update;
+pub mod tap_turns;
 mod tasks;
 
 /// The Pagefind export seam, for tests that assert which items and which text
@@ -990,6 +991,10 @@ async fn run_batch_job(
     }
 }
 
+/// Redis key holding the blogs `tap_cron` visits first in the next tick: those
+/// the last tick had no time for, then those it cut off.
+const TAP_CRON_RESUME_KEY: &str = "cron:tap_cron_resume";
+
 /// Redis key that holds the once-a-day claim on pruning search analytics.
 const SEARCH_ANALYTICS_PRUNE_KEY: &str = "cron:search_analytics_prune";
 
@@ -1024,6 +1029,67 @@ FROM picked
 WHERE q.id = picked.id
 RETURNING q.id, q.payload, q.attempts, q.max_attempts, q.tenant_id
 "#;
+
+/// The plugin queue claim of a `host` mode install: the same claim taken in
+/// turns across blogs (`$1` resource `queue:{plugin}:{queue}`, `$2` blogs to
+/// visit, `$3` rows per blog, `$4` rows in all, `$5` plugin, `$6` queue, `$7`
+/// now, `$8` lease end). Within a blog the order is today's: priority, then age.
+/// `MATERIALIZED` and `LIMIT $4` keep the B371 guard. Public so a test and the
+/// benchmark run exactly this statement.
+pub const QUEUE_CLAIM_FAIR_SQL: &str = crate::fair_claim!(
+    table: "plugin_queue",
+    key: "COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid)",
+    ready: "(plugin_name = $5 AND queue_name = $6 AND attempts < max_attempts \
+            AND status IN ('ready', 'claimed') \
+            AND ((status = 'ready' AND next_attempt_at <= $7) \
+              OR (status = 'claimed' AND locked_until <= $7)))",
+    order: "priority DESC, created_at ASC",
+    update: "UPDATE plugin_queue q \
+             SET status = 'claimed', locked_until = $8, attempts = q.attempts + 1 \
+             FROM picked WHERE q.id = picked.id \
+             RETURNING q.id, q.payload, q.attempts, q.max_attempts, q.tenant_id"
+);
+
+/// Claim up to `limit` rows of one plugin queue in turns across blogs (the
+/// `host` mode claim): at most [`crate::background_fair::blog_cap`] rows of one
+/// blog while another blog has ready rows, and the whole claim when none has.
+/// A second claim fills what the blogs visited could not.
+pub async fn claim_queue_fair(
+    conn: &mut sqlx::PgConnection,
+    plugin_name: &str,
+    queue_name: &str,
+    limit: usize,
+    now: i64,
+    lease_until: i64,
+) -> Result<Vec<sqlx::postgres::PgRow>> {
+    let resource = format!("queue:{plugin_name}:{queue_name}");
+    let mut rows = Vec::new();
+    let mut shares = crate::background_fair::shares(limit);
+    let mut total = limit;
+    for pass in 0..2 {
+        let taken = sqlx::query(QUEUE_CLAIM_FAIR_SQL)
+            .bind(&resource)
+            .bind(shares.0)
+            .bind(shares.1)
+            .bind(total as i64)
+            .bind(plugin_name)
+            .bind(queue_name)
+            .bind(now)
+            .bind(lease_until)
+            .fetch_all(&mut *conn)
+            .await
+            .context("failed to claim plugin queue items")?;
+        rows.extend(taken);
+        // The blogs visited had fewer rows than their share: one more claim
+        // for what is left, from the blogs next in turn.
+        if pass == 1 || rows.is_empty() || rows.len() >= limit {
+            break;
+        }
+        total = limit - rows.len();
+        shares = crate::background_fair::fill(total);
+    }
+    Ok(rows)
+}
 
 /// Cron service for scheduled operations.
 pub struct CronService {
@@ -1098,6 +1164,11 @@ pub struct CronService {
     /// rather than the constant so a test can drive it to a value it can wait
     /// out.
     task_timeout: Duration,
+    /// What one blog's `tap_cron` handlers may take in a tick, on a `host`
+    /// install ([`tap_turns::BLOG_BUDGET`]).
+    tap_cron_blog_budget: Duration,
+    /// How long a tick spends starting blogs ([`tap_turns::TICK_BUDGET`]).
+    tap_cron_tick_budget: Duration,
     /// Search, whose analytics tables cron prunes once a day. `None` in a
     /// harness that builds a `CronService` on its own.
     search: Option<Arc<crate::search::SearchService>>,
@@ -1144,6 +1215,8 @@ impl CronService {
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
             task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
+            tap_cron_blog_budget: tap_turns::BLOG_BUDGET,
+            tap_cron_tick_budget: tap_turns::TICK_BUDGET,
             search: None,
             scheduler_interval_override: None,
             scheduled_runs_completed: AtomicU64::new(0),
@@ -1178,6 +1251,8 @@ impl CronService {
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
             task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
+            tap_cron_blog_budget: tap_turns::BLOG_BUDGET,
+            tap_cron_tick_budget: tap_turns::TICK_BUDGET,
             search: None,
             scheduler_interval_override: None,
             scheduled_runs_completed: AtomicU64::new(0),
@@ -1385,6 +1460,13 @@ impl CronService {
             );
         }
         self.scheduler_interval_override = runtime.cron_interval_override;
+        // Background claims take turns across blogs on a `host` install only.
+        crate::background_fair::set_hosted(
+            runtime.tenant_resolution == crate::middleware::TenantResolution::Host,
+        );
+        if let Some(cap) = runtime.queue_blog_cap {
+            crate::background_fair::set_blog_cap(cap);
+        }
     }
 
     /// Set optional plugin services for cron tasks.
@@ -1865,34 +1947,51 @@ impl CronService {
                     crate::tap::UserContext::background(),
                     self.background_services(dispatcher),
                 );
-                match tokio::time::timeout(
-                    Duration::from_secs(LOCK_TTL_SECS / 2),
-                    dispatcher.dispatch("tap_cron", &input_json, state),
-                )
-                .await
-                {
-                    Ok(results) => {
-                        let failed = expected - results.len();
-                        for result in &results {
-                            info!(plugin = %result.plugin_name, "tap_cron completed");
-                            tasks_run.push(format!("tap_cron:{}", result.plugin_name));
-                        }
-                        if failed > 0 {
-                            warn!(
-                                expected = expected,
-                                succeeded = results.len(),
-                                failed = failed,
-                                "some tap_cron handlers failed (see dispatcher errors above)"
-                            );
-                        }
-                    }
-                    Err(_) => {
+                if crate::background_fair::hosted() {
+                    drop(state);
+                    if tokio::time::timeout(
+                        Duration::from_secs(LOCK_TTL_SECS / 2),
+                        self.run_tap_cron_per_blog(dispatcher, &input_json, &mut tasks_run),
+                    )
+                    .await
+                    .is_err()
+                    {
                         warn!(
-                            expected = expected,
                             timeout_secs = LOCK_TTL_SECS / 2,
                             "tap_cron dispatch timed out"
                         );
                         tasks_run.push("tap_cron:TIMEOUT".to_string());
+                    }
+                } else {
+                    match tokio::time::timeout(
+                        Duration::from_secs(LOCK_TTL_SECS / 2),
+                        dispatcher.dispatch("tap_cron", &input_json, state),
+                    )
+                    .await
+                    {
+                        Ok(results) => {
+                            let failed = expected - results.len();
+                            for result in &results {
+                                info!(plugin = %result.plugin_name, "tap_cron completed");
+                                tasks_run.push(format!("tap_cron:{}", result.plugin_name));
+                            }
+                            if failed > 0 {
+                                warn!(
+                                    expected = expected,
+                                    succeeded = results.len(),
+                                    failed = failed,
+                                    "some tap_cron handlers failed (see dispatcher errors above)"
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            warn!(
+                                expected = expected,
+                                timeout_secs = LOCK_TTL_SECS / 2,
+                                "tap_cron dispatch timed out"
+                            );
+                            tasks_run.push("tap_cron:TIMEOUT".to_string());
+                        }
                     }
                 }
             }
@@ -2206,6 +2305,113 @@ impl CronService {
 
         debug!("released cron lock");
         Ok(())
+    }
+
+    /// Dispatch `tap_cron` on a `host` mode install: once per blog, on the blog's
+    /// own scope, so only the plugins the blog runs, each blog inside its own
+    /// time budget ([`tap_turns`]). Blogs skipped or cut off in one tick go
+    /// first in the next, kept in Redis so every server agrees.
+    async fn run_tap_cron_per_blog(
+        &self,
+        dispatcher: &Arc<TapDispatcher>,
+        input_json: &str,
+        tasks_run: &mut Vec<String>,
+    ) {
+        let blogs: Vec<uuid::Uuid> =
+            match sqlx::query_scalar("SELECT id FROM tenant WHERE status ORDER BY id")
+                .fetch_all(&self.pool)
+                .await
+            {
+                Ok(blogs) => blogs,
+                Err(e) => {
+                    warn!(error = %e, "could not list the blogs for tap_cron");
+                    return;
+                }
+            };
+        let resume = self.tap_cron_resume().await;
+        let ran = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let outcome = tap_turns::run_tick(
+            tap_turns::order(&blogs, &resume),
+            self.tap_cron_blog_budget,
+            self.tap_cron_tick_budget,
+            |blog| {
+                let dispatcher = dispatcher.clone();
+                let ran = ran.clone();
+                let state = RequestState::new(
+                    crate::tap::UserContext::background(),
+                    self.background_services(&dispatcher),
+                );
+                async move {
+                    let scope = crate::tenant_scope::Scope {
+                        tenant: blog,
+                        network_host: blog == crate::models::tenant::DEFAULT_TENANT_ID,
+                    };
+                    let results = crate::tenant_scope::scope(
+                        scope,
+                        dispatcher.dispatch("tap_cron", input_json, state),
+                    )
+                    .await;
+                    if let Ok(mut ran) = ran.lock() {
+                        ran.extend(
+                            results
+                                .iter()
+                                .map(|r| format!("tap_cron:{}@{blog}", r.plugin_name)),
+                        );
+                    }
+                }
+            },
+        )
+        .await;
+        if let Ok(mut ran) = ran.lock() {
+            tasks_run.append(&mut ran);
+        }
+        for blog in &outcome.timed_out {
+            warn!(blog = %blog, budget_secs = self.tap_cron_blog_budget.as_secs(),
+                "tap_cron outran the blog's budget and was cut off");
+            tasks_run.push(format!("tap_cron:BLOG_TIMEOUT:{blog}"));
+        }
+        if !outcome.skipped.is_empty() {
+            warn!(
+                skipped = outcome.skipped.len(),
+                "tap_cron had no time for every blog; they go first next tick"
+            );
+        }
+        self.save_tap_cron_resume(&outcome.resume()).await;
+    }
+
+    /// The blogs that go first in this tick, as the last tick left them.
+    async fn tap_cron_resume(&self) -> Vec<uuid::Uuid> {
+        let Ok(mut conn) = self.redis.bounded_connection().await else {
+            return Vec::new();
+        };
+        let raw: Option<String> = conn.get(TAP_CRON_RESUME_KEY).await.unwrap_or(None);
+        raw.and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Keep the blogs that go first next tick.
+    async fn save_tap_cron_resume(&self, resume: &[uuid::Uuid]) {
+        let Ok(mut conn) = self.redis.bounded_connection().await else {
+            return;
+        };
+        let Ok(raw) = serde_json::to_string(resume) else {
+            return;
+        };
+        let result: redis::RedisResult<()> = if resume.is_empty() {
+            conn.del(TAP_CRON_RESUME_KEY).await
+        } else {
+            conn.set(TAP_CRON_RESUME_KEY, raw).await
+        };
+        if let Err(e) = result {
+            warn!(error = %e, "could not keep which blogs tap_cron resumes with");
+        }
+    }
+
+    /// Set the per blog `tap_cron` budget and the whole tick's, for a deployment
+    /// that tunes them and a test that drives them.
+    pub fn set_tap_cron_budgets(&mut self, blog: Duration, tick: Duration) {
+        self.tap_cron_blog_budget = blog;
+        self.tap_cron_tick_budget = tick;
     }
 
     /// Drain the plugin queue with v2 semantics (P11d / D-45..D-47).
@@ -2660,15 +2866,27 @@ impl CronService {
         }
         let now = chrono::Utc::now().timestamp();
         let lease_until = now + QUEUE_CLAIM_LEASE_SECS;
-        let rows = sqlx::query(QUEUE_CLAIM_SQL)
-            .bind(plugin_name)
-            .bind(lease_until)
-            .bind(now)
-            .bind(limit as i64)
-            .bind(queue_name)
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to claim plugin queue items")?;
+        let rows = if crate::background_fair::hosted() {
+            {
+                let mut conn = self
+                    .pool
+                    .acquire()
+                    .await
+                    .context("failed to claim plugin queue items")?;
+                claim_queue_fair(&mut conn, plugin_name, queue_name, limit, now, lease_until)
+                    .await?
+            }
+        } else {
+            sqlx::query(QUEUE_CLAIM_SQL)
+                .bind(plugin_name)
+                .bind(lease_until)
+                .bind(now)
+                .bind(limit as i64)
+                .bind(queue_name)
+                .fetch_all(&self.pool)
+                .await
+                .context("failed to claim plugin queue items")?
+        };
 
         use sqlx::Row;
         Ok(rows

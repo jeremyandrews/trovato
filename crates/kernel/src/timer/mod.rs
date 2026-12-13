@@ -152,7 +152,32 @@ pub const CLAIM_SQL: &str = "WITH due AS ( \
      changed = now() \
      FROM picked d WHERE t.id = d.id \
      RETURNING t.id, t.owner, t.name, t.payload, t.run_at, t.last_fired_at AS fired_at, \
-     t.repeat_secs, t.attempts, t.claim_token, t.last_lateness_ms AS lateness_ms";
+     t.repeat_secs, t.attempts, t.claim_token, t.last_lateness_ms AS lateness_ms, t.tenant_id";
+
+/// The claim of a `host` mode install: the same timers, taken in turns across
+/// blogs (`$1` resource `timers`, `$2` blogs to visit, `$3` timers per blog,
+/// `$4` timers in all, `$5` scope, `$6` this server, `$7` lease seconds). A
+/// scheduled timer is due at `run_at` and a running one when its lease
+/// `claimed_until` runs out; one index serves both. Public so the benchmark
+/// explains exactly this statement.
+pub const CLAIM_FAIR_SQL: &str = crate::fair_claim!(
+    table: "scheduled_timer",
+    key: "COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid)",
+    ready: "(status IN ('scheduled', 'running') \
+            AND (CASE WHEN status = 'running' THEN claimed_until ELSE run_at END) <= clock_timestamp() \
+            AND ($5::text[] IS NULL OR owner = ANY($5)))",
+    order: "(CASE WHEN status = 'running' THEN claimed_until ELSE run_at END)",
+    update: "UPDATE scheduled_timer t SET \
+             status = 'running', attempts = t.attempts + 1, \
+             claim_token = gen_random_uuid(), claimed_by = $6, \
+             claimed_until = clock_timestamp() + make_interval(secs => $7), \
+             last_fired_at = clock_timestamp(), \
+             last_lateness_ms = GREATEST(0, (EXTRACT(EPOCH FROM (clock_timestamp() - t.run_at)) * 1000)::bigint), \
+             changed = now() \
+             FROM picked d WHERE t.id = d.id \
+             RETURNING t.id, t.owner, t.name, t.payload, t.run_at, t.last_fired_at AS fired_at, \
+             t.repeat_secs, t.attempts, t.claim_token, t.last_lateness_ms AS lateness_ms, t.tenant_id"
+);
 
 // =============================================================================
 // Settings
@@ -439,6 +464,10 @@ pub enum TimerRefused {
     /// No such timer.
     #[error("no such timer")]
     NotFound,
+    /// Another blog holds a timer of this owner and name. A name is unique per
+    /// owner install wide until the key gains the blog (BG66b).
+    #[error("another blog already holds a timer of this name")]
+    NameTaken,
     /// The database failed.
     #[error("the timer could not be stored: {0}")]
     Storage(#[from] anyhow::Error),
@@ -508,6 +537,8 @@ pub async fn set(
         return Err(TimerRefused::PayloadTooLarge { size, max });
     }
 
+    // The blog setting the timer: the request's blog, or none (the network).
+    let tenant = crate::tenant_scope::job_tenant();
     let mut tx = pool.begin().await?;
     if owner != KERNEL_OWNER {
         // One registration per owner at a time, so two concurrent ones cannot
@@ -521,10 +552,11 @@ pub async fn set(
         // timers it has.
         let (held, exists): (i64, bool) = sqlx::query_as(
             "SELECT count(*), coalesce(bool_or(name = $2), false) \
-             FROM scheduled_timer WHERE owner = $1",
+             FROM scheduled_timer WHERE owner = $1 AND tenant_id IS NOT DISTINCT FROM $3",
         )
         .bind(owner)
         .bind(&request.name)
+        .bind(tenant)
         .fetch_one(&mut *tx)
         .await?;
         if !exists && held >= i64::from(settings.max_per_plugin) {
@@ -535,8 +567,8 @@ pub async fn set(
         }
     }
     let timer: Timer = sqlx::query_as(safe_sql!(
-        "INSERT INTO scheduled_timer (owner, name, run_at, slot_at, repeat_secs, payload) \
-         VALUES ($1, $2, $3, $3, $4, $5) \
+        "INSERT INTO scheduled_timer (owner, name, run_at, slot_at, repeat_secs, payload, tenant_id) \
+         VALUES ($1, $2, $3, $3, $4, $5, $6) \
          ON CONFLICT (owner, name) DO UPDATE SET \
              run_at = EXCLUDED.run_at, slot_at = EXCLUDED.slot_at, \
              repeat_secs = EXCLUDED.repeat_secs, payload = EXCLUDED.payload, \
@@ -544,6 +576,7 @@ pub async fn set(
                            ELSE 'scheduled' END, \
              attempts = 0, last_error = NULL, claim_token = NULL, claimed_by = NULL, \
              claimed_until = NULL, changed = now() \
+         WHERE scheduled_timer.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id \
          RETURNING {TIMER_COLUMNS}"
     ))
     .bind(owner)
@@ -551,8 +584,10 @@ pub async fn set(
     .bind(run_at)
     .bind(repeat_secs)
     .bind(&payload)
-    .fetch_one(&mut *tx)
-    .await?;
+    .bind(tenant)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(TimerRefused::NameTaken)?;
     notify(&mut tx, timer.run_at).await?;
     tx.commit().await?;
     wake_local(timer.run_at.timestamp_millis());
@@ -880,6 +915,8 @@ struct Claimed {
     attempts: i32,
     claim_token: Uuid,
     lateness_ms: i64,
+    /// The blog that set the timer; `None` is the network.
+    tenant_id: Option<Uuid>,
 }
 
 /// The kernel's timer service: registration with the in-process wake-up, the
@@ -1096,6 +1133,9 @@ impl TimerService {
     /// statement. `FOR UPDATE SKIP LOCKED`: a row another server is claiming
     /// is passed over, never claimed twice.
     async fn claim(&self, limit: i64) -> Result<Vec<Claimed>> {
+        if crate::background_fair::hosted() {
+            return self.claim_fair(limit.max(0) as usize).await;
+        }
         let rows: Vec<Claimed> = sqlx::query_as(CLAIM_SQL)
             .bind(self.scope())
             .bind(limit)
@@ -1104,6 +1144,48 @@ impl TimerService {
             .fetch_all(&self.pool)
             .await
             .context("claim due timers")?;
+        Ok(rows)
+    }
+
+    /// Claim up to `limit` due timers as the scheduler does and report each as
+    /// `(id, blog)`, without firing them. For the fairness scenario and tests;
+    /// the scheduler's own claim is [`Self::claim`].
+    pub async fn claim_due(&self, limit: usize) -> Result<Vec<(i64, Option<Uuid>)>> {
+        let rows = self.claim(limit as i64).await?;
+        Ok(rows.into_iter().map(|c| (c.id, c.tenant_id)).collect())
+    }
+
+    /// [`Self::claim`] for a `host` mode install: timers are taken in turns
+    /// across blogs, at most [`crate::background_fair::blog_cap`] of one blog
+    /// while another has timers due, and a second claim fills what the blogs
+    /// visited could not.
+    async fn claim_fair(&self, limit: usize) -> Result<Vec<Claimed>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lease = self.lease_secs() as f64;
+        let run = |(ring, cap): (i64, i64), total: usize| {
+            sqlx::query_as::<_, Claimed>(CLAIM_FAIR_SQL)
+                .bind("timers")
+                .bind(ring)
+                .bind(cap)
+                .bind(total as i64)
+                .bind(self.scope())
+                .bind(&self.instance)
+                .bind(lease)
+                .fetch_all(&self.pool)
+        };
+        let mut rows = run(crate::background_fair::shares(limit), limit)
+            .await
+            .context("claim due timers")?;
+        if !rows.is_empty() && rows.len() < limit {
+            let rest = limit - rows.len();
+            rows.extend(
+                run(crate::background_fair::fill(rest), rest)
+                    .await
+                    .context("fill the timer claim")?,
+            );
+        }
         Ok(rows)
     }
 
@@ -1121,27 +1203,31 @@ impl TimerService {
             attempt: claimed.attempts,
         };
         let started = std::time::Instant::now();
-        let outcome = if claimed.attempts > MAX_ATTEMPTS {
-            // Claimed again after a lease ran out more often than a failure
-            // would have been retried: its server keeps dying on it.
-            Err(format!(
-                "claimed {} times and never finished; the server running it stopped",
-                claimed.attempts
-            ))
-        } else if let Some(handler) = self.handler_for(&claimed.owner, &claimed.name) {
-            let budget = Duration::from_secs(self.lease_secs().saturating_sub(30).max(1));
-            match tokio::time::timeout(budget, handler(fired.clone())).await {
-                Ok(result) => result,
-                Err(_) => Err(format!("the handler ran past {}s", budget.as_secs())),
+        // Under the blog that set the timer, as a queued job runs on its blog.
+        let outcome = crate::tenant_scope::for_job(claimed.tenant_id, async {
+            if claimed.attempts > MAX_ATTEMPTS {
+                // Claimed again after a lease ran out more often than a failure
+                // would have been retried: its server keeps dying on it.
+                Err(format!(
+                    "claimed {} times and never finished; the server running it stopped",
+                    claimed.attempts
+                ))
+            } else if let Some(handler) = self.handler_for(&claimed.owner, &claimed.name) {
+                let budget = Duration::from_secs(self.lease_secs().saturating_sub(30).max(1));
+                match tokio::time::timeout(budget, handler(fired.clone())).await {
+                    Ok(result) => result,
+                    Err(_) => Err(format!("the handler ran past {}s", budget.as_secs())),
+                }
+            } else if claimed.owner == KERNEL_OWNER {
+                Err(format!(
+                    "no handler for kernel timer '{}' on this server",
+                    claimed.name
+                ))
+            } else {
+                self.dispatch_plugin(&fired).await
             }
-        } else if claimed.owner == KERNEL_OWNER {
-            Err(format!(
-                "no handler for kernel timer '{}' on this server",
-                claimed.name
-            ))
-        } else {
-            self.dispatch_plugin(&fired).await
-        };
+        })
+        .await;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match &outcome {
             Ok(()) => info!(

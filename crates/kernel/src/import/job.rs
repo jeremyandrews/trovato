@@ -410,12 +410,18 @@ pub async fn remove_upload_if_over(
     Ok(true)
 }
 
-/// Claim the oldest queued job whose tenant has no import unfinished, for
-/// `instance`. A job that has committed but not yet finished (its upload
+/// Claim the oldest queued job of the blog whose import started longest ago
+/// (a blog that never had one first), among those whose tenant has no import
+/// unfinished, for `instance`. A blog with three imports queued takes its turn
+/// once, not three times ahead of every later blog; with one blog this is the
+/// oldest queued job, as it always was (BG66b). A job that has committed but not yet finished (its upload
 /// and its result still being dealt with) holds its tenant's turn too. `None` when there is none to claim, including when another
 /// server claimed the same tenant's job at the same moment (the unique index
 /// on a running job's tenant refuses the second).
-pub async fn claim(pool: &PgPool, instance: &str) -> Result<Option<Job>> {
+pub async fn claim<'e, E>(executor: E, instance: &str) -> Result<Option<Job>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let sql = format!(
         "UPDATE import_job SET state = 'running', claimed_by = $1, \
             started = EXTRACT(EPOCH FROM now())::bigint, \
@@ -426,12 +432,14 @@ pub async fn claim(pool: &PgPool, instance: &str) -> Result<Option<Job>> {
                               WHERE r.tenant_id = j.tenant_id \
                                 AND r.state IN ('running', 'succeeded') \
                                 AND r.finished IS NULL) \
-            ORDER BY j.created, j.id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+            ORDER BY COALESCE((SELECT max(s.started) FROM import_job s \
+                               WHERE s.tenant_id = j.tenant_id), 0), \
+                     j.created, j.id LIMIT 1 FOR UPDATE SKIP LOCKED) \
          RETURNING {JOB_COLUMNS}"
     );
     let claimed: Result<Option<JobRow>, sqlx::Error> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(instance)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await;
     match claimed {
         Ok(row) => row.map(JobRow::into_job).transpose(),

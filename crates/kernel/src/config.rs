@@ -489,6 +489,11 @@ pub struct RuntimeConfig {
     /// precedence `UPDATE_CHECK` gives the environment over a site setting.
     pub cron_interval_override: Option<u64>,
 
+    /// The most rows of one blog a background claim takes while another blog
+    /// has ready rows (`QUEUE_BLOG_CONCURRENCY_CAP`, `host` mode only). Unset:
+    /// [`crate::background_fair::DEFAULT_BLOG_CAP`].
+    pub queue_blog_cap: Option<usize>,
+
     /// Edge caching headers (B303): `EDGE_CACHE_MAX_AGE`,
     /// `EDGE_CACHE_S_MAXAGE` and `EDGE_CACHE_TAG_HEADER`. See
     /// `crate::middleware::edge_cache`.
@@ -1332,6 +1337,11 @@ impl Config {
                 .map(|raw| raw.trim().parse::<u64>())
                 .transpose()
                 .context("CRON_INTERVAL_SECS must be a valid non-negative integer")?,
+            queue_blog_cap: get("QUEUE_BLOG_CONCURRENCY_CAP")
+                .filter(|raw| !raw.trim().is_empty())
+                .map(|raw| raw.trim().parse::<usize>())
+                .transpose()
+                .context("QUEUE_BLOG_CONCURRENCY_CAP must be a positive integer")?,
             edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
             upload_max_file_size: upload_ceiling_from(get)?,
             page_cache: crate::cache::page::PageCacheConfig::from_lookup(get)?,

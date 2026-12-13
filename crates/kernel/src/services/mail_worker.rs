@@ -28,6 +28,32 @@ use crate::config::MailConfig;
 use crate::services::email::{Attachment, EmailService, MailSecret, SECRET_MARKER};
 use crate::services::mail_transport::{MailTransport, OutgoingMail, TransportError};
 
+/// The mail claim of a `host` mode install draining every blog, in turns
+/// across blogs (`$1` resource, `$2` blogs to visit, `$3` rows per blog, `$4`
+/// rows in all, `$5` bulk allowed, `$6` priorities, `$7` lease seconds, `$8`
+/// this worker). A blog's rows keep today's order. Public so a test and the
+/// benchmark run exactly this statement.
+pub const MAIL_CLAIM_FAIR_SQL: &str = crate::fair_claim!(
+    table: "mail_outbox",
+    key: "tenant_id",
+    ready: "(next_attempt_at <= now() \
+            AND status IN ('queued', 'sending') \
+            AND (status = 'queued' OR locked_until <= now()) \
+            AND priority = ANY($6::smallint[]) \
+            AND ($5 OR kind = 'transactional'))",
+    order: "priority, next_attempt_at, id",
+    update: "UPDATE mail_outbox m \
+             SET status = 'sending', attempts = m.attempts + 1, \
+                 locked_until = now() + make_interval(secs => $7), \
+                 locked_by = $8, held_reason = NULL \
+             FROM picked WHERE m.id = picked.id \
+             RETURNING m.id, m.tenant_id, m.kind, m.recipient, m.subject, m.text_body, \
+                       m.html_body, m.attachments, m.unsubscribe_url, m.secret, \
+                       m.attempts, m.max_attempts, m.priority, \
+                       (SELECT s.reason FROM mail_suppression s \
+                        WHERE s.address = lower(m.recipient)) AS suppressed"
+);
+
 /// First retry delay, before jitter; doubles each attempt.
 const BACKOFF_BASE_SECS: i64 = 30;
 /// Longest retry delay.
@@ -281,6 +307,13 @@ impl MailWorker {
             ),
         };
 
+        if crate::background_fair::hosted() && self.scope == DrainScope::All {
+            let mut rows = self
+                .claim_fair(bulk_allowed, &priorities, limit as usize)
+                .await?;
+            rows.sort_by_key(|r| (r.priority, r.id));
+            return Ok(rows);
+        }
         let mut rows: Vec<Claimed> = sqlx::query_as(
             r#"
             WITH due AS (
@@ -324,6 +357,43 @@ impl MailWorker {
         .context("failed to claim mail")?;
         // RETURNING keeps no order; send in the order the claim chose.
         rows.sort_by_key(|r| (r.priority, r.id));
+        Ok(rows)
+    }
+
+    /// [`Self::claim`] for a `host` mode install draining every blog: the
+    /// blogs with due mail take turns, at most [`crate::background_fair::blog_cap`]
+    /// rows of one while another has some, and a second claim fills what the
+    /// blogs visited could not. A blog's own rows keep today's order: priority,
+    /// then when each became due.
+    async fn claim_fair(
+        &self,
+        bulk_allowed: bool,
+        priorities: &[i16],
+        limit: usize,
+    ) -> Result<Vec<Claimed>> {
+        let run = |(ring, cap): (i64, i64), total: usize| {
+            sqlx::query_as::<_, Claimed>(MAIL_CLAIM_FAIR_SQL)
+                .bind("mail")
+                .bind(ring)
+                .bind(cap)
+                .bind(total as i64)
+                .bind(bulk_allowed)
+                .bind(priorities.to_vec())
+                .bind(self.config.claim_lease_secs as f64)
+                .bind(&self.name)
+                .fetch_all(&self.pool)
+        };
+        let mut rows = run(crate::background_fair::shares(limit), limit)
+            .await
+            .context("failed to claim mail")?;
+        if !rows.is_empty() && rows.len() < limit {
+            let rest = limit - rows.len();
+            rows.extend(
+                run(crate::background_fair::fill(rest), rest)
+                    .await
+                    .context("failed to fill a mail claim")?,
+            );
+        }
         Ok(rows)
     }
 
