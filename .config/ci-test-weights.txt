@@ -382,6 +382,7 @@ trovato-kernel::timer_plugin_test 28.5 0.5
 trovato-kernel::timer_test 27.7 0.2
 trovato-kernel::tls_connections_test 0.1
 trovato-kernel::tool_proposals_test 5.3
+trovato-kernel::tools_coverage_test 20.7
 trovato-kernel::tools_registry_test 0.6
 trovato-kernel::tools_surfaces_test 4.2
 trovato-kernel::tracing_off_test 0.0
