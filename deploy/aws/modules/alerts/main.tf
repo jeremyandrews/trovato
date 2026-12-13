@@ -47,7 +47,7 @@ locals {
   # A page rule for a change is for anyone who is neither an operator nor an
   # AWS service linked role.
   paged_principals = [{ "anything-but" = { wildcard = concat(var.operator_role_patterns, local.service_role_patterns) } }]
-  an_operator     = [for p in var.operator_role_patterns : { wildcard = p }]
+  an_operator      = [for p in var.operator_role_patterns : { wildcard = p }]
 
   # Changes watched by service, each paged when made by anyone but an
   # operator and a morning item when an operator makes it. scope: global
