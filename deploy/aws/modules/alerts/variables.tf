@@ -39,3 +39,9 @@ variable "morning_emails" {
   type        = list(string)
   default     = []
 }
+
+variable "aws_service_role_patterns" {
+  description = "Session ARN patterns of AWS service linked roles, whose changes neither page nor send a morning item. Null means every AWSServiceRoleFor* session in this account."
+  type        = list(string)
+  default     = null
+}

@@ -6,10 +6,23 @@
 # `global = true`, and with `global = false` in every other region where
 # something of ours lives (the home region, the copy region, the trail's).
 #
+# AWS service linked roles are neither pages nor morning items. EKS Auto
+# Mode, for one, keeps its own EventBridge rule up to date as
+# AWSServiceRoleForAmazonEKS, and that is a PutRule on a watched service.
+# `aws_service_role_patterns` (default: every AWSServiceRoleFor* session in
+# this account) is left out of every `-by-other` page rule, and the
+# `-by-operator` morning rules stay on operators only, so service role churn
+# sends nothing. This is safe because only the AWS service can assume its
+# linked role, its permissions are AWS managed, and a person who steers a
+# service does so through their own API call, which CloudTrail records under
+# their own identity and these rules still see. Root use, the SMTP key, the
+# management account's access role, stopping a trail and GuardDuty findings do
+# not filter on who made the call and page for service roles too.
+#
 # What pages: root use; any use at all of the SES SMTP user's key against an
 # AWS API (it is for SMTP only), read-only calls included; any change by
 # anyone but an operator (the admins' Identity Center role, the bootstrap
-# role, Identity Center's own provisioning) to IAM, cluster access, Identity
+# role, Identity Center's own provisioning) or a service linked role, to IAM, cluster access, Identity
 # Center, the organization's policies, CloudTrail, a backup vault, a KMS key
 # or a bucket's policy or public access, or to the alerts themselves (a rule,
 # a topic, GuardDuty, the flow logs); stopping or deleting a trail, or
@@ -26,9 +39,12 @@ data "aws_partition" "current" {}
 data "aws_region" "current" {}
 
 locals {
-  partition       = data.aws_partition.current.partition
-  scopes          = concat(["any"], var.global ? ["global"] : ["regional"], var.guardduty ? ["guardduty"] : [])
-  not_an_operator = [{ "anything-but" = { wildcard = var.operator_role_patterns } }]
+  partition             = data.aws_partition.current.partition
+  scopes                = concat(["any"], var.global ? ["global"] : ["regional"], var.guardduty ? ["guardduty"] : [])
+  service_role_patterns = coalesce(var.aws_service_role_patterns, ["arn:${local.partition}:sts::${var.account_id}:assumed-role/AWSServiceRoleFor*/*"])
+  # A page rule for a change is for anyone who is neither an operator nor an
+  # AWS service linked role.
+  not_an_operator = [{ "anything-but" = { wildcard = concat(var.operator_role_patterns, local.service_role_patterns) } }]
   an_operator     = [for p in var.operator_role_patterns : { wildcard = p }]
 
   # Changes watched by service, each paged when made by anyone but an
