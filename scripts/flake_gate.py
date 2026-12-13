@@ -341,6 +341,7 @@ def changed_lines(root: Path, base: str) -> dict[str, set[int] | None]:
 class Package:
     name: str
     dir: str  # relative to the root, "." for the root
+    workspace: str = ""  # "" for the root workspace, else the excluded one's directory
 
 
 def workspace_packages(root: Path) -> list[Package]:
@@ -355,7 +356,25 @@ def workspace_packages(root: Path) -> list[Package]:
             name = tomllib.load(f).get("package", {}).get("name")
         if name:
             pkgs.append(Package(name, member.rstrip("/")))
+    # A directory the root workspace excludes that is a workspace of its own
+    # (crates/pagefind-harness): its tests are gated too, built from its own
+    # manifest.
+    for ex in ws.get("workspace", {}).get("exclude", []):
+        manifest = root / ex / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        with open(manifest, "rb") as f:
+            name = tomllib.load(f).get("package", {}).get("name")
+        if name:
+            pkgs.append(Package(name, ex.rstrip("/"), ex.rstrip("/")))
     return pkgs
+
+
+def changed_files(root: Path, base: str) -> list[str]:
+    """Every file changed since `base`, any kind, untracked included."""
+    files = set(git(root, "diff", "--name-only", "--no-renames", base).splitlines())
+    files |= set(git(root, "ls-files", "--others", "--exclude-standard").splitlines())
+    return sorted(f for f in files if (root / f).is_file())
 
 
 def owning_package(pkgs: list[Package], path: str) -> Package | None:
@@ -495,7 +514,7 @@ def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
             continue
         if rel.startswith("src/") or "/src/" in rel:
             modpath = unit_module_path(pkg, path)
-            whole_file_tests = re.search(r"(^|/)(tests|[a-z0-9_]+_tests?)\.rs$", rel) is not None
+            whole_file_tests = re.search(r"(^|/)(tests|[a-z0-9_]+_tests?)(\.rs$|/)", rel) is not None
             test_mods = [it for it in items if it.kind == "mod" and it.cfg_test]
             for t in tests:
                 hit = {n for n in changed if t.start_line <= n <= t.end_line}
@@ -515,6 +534,55 @@ def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
                 inside = tuple(t.name for t in tests if not t.ignored)
                 add(Pick("unit", pkg.name, modpath, "*", f"test helper changed ({path}:{min(loose)})", False, path, inside, modpath))
             continue
+
+    # Fixtures that are not Rust test code: a data file under a `tests/`
+    # directory, and anything in a test plugin (plugins/test_*). The tests
+    # that name the file, or the plugin, are selected; when only a shared
+    # helper names it, the tests that name that helper.
+    fixture_tokens: dict[str, str] = {}  # token -> the changed file
+    for f in changed_files(root, base):
+        m = re.match(r"plugins/(test_[A-Za-z0-9_]+)/", f)
+        if m:
+            fixture_tokens.setdefault(m.group(1), f)
+            continue
+        if f.endswith(".rs"):
+            continue
+        pkg = owning_package(pkgs, f)
+        if pkg is None:
+            continue
+        rel = f[len(pkg.dir) + 1:] if pkg.dir != "." else f
+        if rel.startswith("tests/"):
+            fixture_tokens.setdefault(Path(f).name, f)
+    if fixture_tokens:
+        targets = all_integration_targets(root, pkgs)
+        texts = {tpath: code_only((root / tpath).read_text(encoding="utf-8", errors="replace"), keep_strings=True)
+                 for _, _, tpath in targets}
+        helper_files = [p.relative_to(root).as_posix() for d in SHARED_HELPER_DIRS for p in (root / d).rglob("*.rs")]
+        helper_files += [p.relative_to(root).as_posix() for pk in pkgs if (root / pk.dir / "tests").is_dir()
+                         for p in (root / pk.dir / "tests").rglob("*.rs")
+                         if integration_target(pk, p.relative_to(root).as_posix()) is None]
+        for token, f in sorted(fixture_tokens.items()):
+            pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])")
+            hits = 0
+            for pkg, t, tpath in targets:
+                if pat.search(texts[tpath]):
+                    hits += 1
+                    add(Pick("it", pkg.name, t, "*", f"names fixture {f}", False, tpath))
+            for h in helper_files:
+                src = (root / h).read_text(encoding="utf-8", errors="replace")
+                code = code_only(src, keep_strings=True).split("\n")
+                lines = {n for n, line in enumerate(code, 1) if pat.search(line)}
+                if not lines:
+                    continue
+                items = parse_items(src)
+                for n in lines:
+                    inner = sorted((it for it in items if it.start_line <= n <= it.end_line),
+                                   key=lambda it: it.end_line - it.start_line)
+                    if inner:
+                        helper_names.setdefault(h, set()).add(inner[0].name)
+                        hits += 1
+            if not hits:
+                notes.append(f"fixture {f} is named by no test file or shared helper; nothing selected for it")
 
     if helper_names:
         targets = all_integration_targets(root, pkgs)
@@ -562,10 +630,24 @@ def load_manifest(path: str) -> tuple[dict[str, Binary], dict[tuple[str, str], B
 def cargo_build(root: Path, its: set[tuple[str, str]], units: set[str]) -> dict[tuple[str, str, str], list[str]]:
     """Build the test binaries: `(pkg, kind, target) -> executables`, kind
     `test` for an integration target and `unit` for a package's lib and bin
-    unit test binaries."""
+    unit test binaries. One cargo invocation per workspace."""
+    ws_of = {p.name: p.workspace for p in workspace_packages(root)}
+    out: dict[tuple[str, str, str], list[str]] = {}
+    for ws in sorted({ws_of.get(p, "") for p, _ in its} | {ws_of.get(p, "") for p in units}):
+        out.update(_cargo_build_one(
+            root, ws,
+            {(p, t) for p, t in its if ws_of.get(p, "") == ws},
+            {p for p in units if ws_of.get(p, "") == ws},
+        ))
+    return out
+
+
+def _cargo_build_one(root: Path, ws: str, its: set[tuple[str, str]], units: set[str]) -> dict[tuple[str, str, str], list[str]]:
     if not its and not units:
         return {}
     args = ["cargo", "test", "--no-run", "--message-format=json-render-diagnostics"]
+    if ws:
+        args += ["--manifest-path", f"{ws}/Cargo.toml"]
     for pkg in sorted({p for p, _ in its} | units):
         args += ["-p", pkg]
     for _, t in sorted(its):

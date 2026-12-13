@@ -77,6 +77,7 @@ class LexerTest(unittest.TestCase):
 WORKSPACE = textwrap.dedent('''\
     [workspace]
     members = ["crates/kernel", "crates/kernel-test-common"]
+    exclude = ["crates/harness"]
     ''')
 
 
@@ -88,6 +89,13 @@ class SelectionTest(unittest.TestCase):
         (r / "crates/kernel/tests/common").mkdir(parents=True)
         (r / "crates/kernel/src").mkdir(parents=True)
         (r / "crates/kernel-test-common/src").mkdir(parents=True)
+        (r / "crates/kernel/tests/fixtures").mkdir(parents=True)
+        (r / "crates/kernel/tests/fixtures/cases.json").write_text("[]\n")
+        (r / "crates/harness/tests").mkdir(parents=True)
+        (r / "crates/harness/Cargo.toml").write_text('[workspace]\n\n[package]\nname = "harness"\n')
+        (r / "crates/harness/tests/h_test.rs").write_text("#[test]\nfn h() {\n    assert!(true);\n}\n")
+        (r / "plugins/test_probe/src").mkdir(parents=True)
+        (r / "plugins/test_probe/src/lib.rs").write_text("pub fn tap() {}\n")
         (r / "Cargo.toml").write_text(WORKSPACE)
         (r / "crates/kernel/Cargo.toml").write_text('[package]\nname = "trovato-kernel"\n')
         (r / "crates/kernel-test-common/Cargo.toml").write_text('[package]\nname = "trovato-kernel-test-common"\n')
@@ -123,6 +131,8 @@ class SelectionTest(unittest.TestCase):
             #[test]
             fn uses_it() {
                 assert_eq!(common::shared_helper(), 1);
+                let _ = include_str!("fixtures/cases.json");
+                load_plugin("test_probe");
             }
             ''')
         self.write("crates/kernel/src/thing.rs", '''\
@@ -211,6 +221,18 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(self.picks(), {("unit", "trovato-kernel", "thing", "unit_one")})
         self.edit("crates/kernel/src/thing.rs", "        1\n    }", "        1 + 0\n    }")
         self.assertIn(("unit", "trovato-kernel", "thing", "*"), self.picks())
+
+    def test_a_changed_fixture_file_selects_the_files_that_name_it(self) -> None:
+        (self.root / "crates/kernel/tests/fixtures/cases.json").write_text("[1]\n")
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "beta_test", "*")})
+
+    def test_a_changed_test_plugin_selects_the_files_that_name_it(self) -> None:
+        (self.root / "plugins/test_probe/src/lib.rs").write_text("pub fn tap() { let _ = 1; }\n")
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "beta_test", "*")})
+
+    def test_a_test_in_an_excluded_workspace_is_selected(self) -> None:
+        self.edit("crates/harness/tests/h_test.rs", "assert!(true);", "assert!(!false);")
+        self.assertEqual(self.picks(), {("it", "harness", "h_test", "h")})
 
     def test_uncommitted_and_untracked_changes_count(self) -> None:
         self.write("crates/kernel/tests/delta_test.rs", "#[test]\nfn d() {}\n")
