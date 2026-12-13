@@ -1268,3 +1268,33 @@ fn count_statements() {
         .expect("the only subscriber in this binary");
     });
 }
+
+/// A blog's own role may hold every permission derived for a content type
+/// (B597): the blog role service stores them, and a network only name is
+/// still refused.
+#[test]
+fn a_blog_role_holds_the_derived_permissions_of_a_content_type() {
+    run_test(async {
+        let app = host_app();
+        let _network = NETWORK_ROLES.read().await;
+        let owner = account(app, "owner").await;
+        let (_host, _tenant, machine) = seed_blog(app, "b597-derived", owner.id).await;
+        let derived = trovato_kernel::content::type_permissions::names_for_type("b597_news");
+        let names: Vec<&str> = derived.iter().map(String::as_str).collect();
+        let role = blog_roles::add_role(&app.db, &machine, "b597 editors", &names)
+            .await
+            .expect("a blog role holds the derived permissions");
+        let held = Role::get_permissions(&app.db, role)
+            .await
+            .expect("read the role's permissions");
+        for name in &derived {
+            assert!(held.contains(name), "the blog role lacks {name}");
+        }
+        assert!(
+            blog_roles::add_role(&app.db, &machine, "b597 editors", &["use ai"])
+                .await
+                .is_err(),
+            "a network only permission was granted to a blog role"
+        );
+    });
+}
