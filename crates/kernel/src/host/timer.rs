@@ -52,9 +52,10 @@ impl From<Timer> for PluginTimer {
 /// The error code for a refusal.
 fn code(refused: &TimerRefused) -> i32 {
     match refused {
-        TimerRefused::InvalidName | TimerRefused::InvalidTime | TimerRefused::NotFound => {
-            host_errors::ERR_TIMER_INVALID
-        }
+        TimerRefused::InvalidName
+        | TimerRefused::InvalidTime
+        | TimerRefused::NotFound
+        | TimerRefused::NameTaken => host_errors::ERR_TIMER_INVALID,
         TimerRefused::PayloadTooLarge { .. } => host_errors::ERR_TIMER_PAYLOAD_TOO_LARGE,
         TimerRefused::RepeatTooShort { .. } => host_errors::ERR_TIMER_REPEAT_TOO_SHORT,
         TimerRefused::TooMany { .. } => host_errors::ERR_TIMER_LIMIT,
@@ -91,7 +92,7 @@ pub async fn set_for(pool: &PgPool, plugin: &str, request_json: &str) -> i32 {
 
 /// `cancel` for `plugin`: `1` cancelled, `0` none, or an error code.
 pub async fn cancel_for(pool: &PgPool, plugin: &str, name: &str) -> i32 {
-    match timer::cancel(pool, plugin, name).await {
+    match timer::cancel_scoped(pool, plugin, name).await {
         Ok(true) => 1,
         Ok(false) => 0,
         Err(e) => {
@@ -104,7 +105,7 @@ pub async fn cancel_for(pool: &PgPool, plugin: &str, name: &str) -> i32 {
 /// `get` for `plugin`: the timer as JSON, `None` when it has none of that
 /// name, or an error code.
 pub async fn get_for(pool: &PgPool, plugin: &str, name: &str) -> Result<Option<String>, i32> {
-    match timer::get(pool, plugin, name).await {
+    match timer::get_scoped(pool, plugin, name).await {
         Ok(Some(t)) => serde_json::to_string(&PluginTimer::from(t))
             .map(Some)
             .map_err(|_| host_errors::ERR_SERIALIZE_FAILED),

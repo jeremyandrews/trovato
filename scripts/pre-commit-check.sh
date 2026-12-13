@@ -78,6 +78,10 @@ run_check "Flake hunt script" ./scripts/ci-flake-hunt-test.sh
 # Every bundled font carries an allowed licence, its checksums and a row in
 # static/fonts/LICENCES.md (mirrors CI: the Test job's font licence step).
 run_check "Font licences" ./scripts/check-font-licences.sh
+# No Rust code writes a fixed path under the system temporary directory, so
+# two test processes on one machine never collide (mirrors CI: the Unit tests
+# job; B575m). Allowed lines are in scripts/test-temp-paths-allowlist.txt.
+run_check "No fixed temp paths" ./scripts/test-temp-paths-check.sh
 # No SQL that writes, and no psql, in user facing Markdown (B341): every
 # setting the docs ask for has an admin page, a trovato command or a config
 # YAML file. The lines that stay are in scripts/docs-no-sql-allowlist.txt.

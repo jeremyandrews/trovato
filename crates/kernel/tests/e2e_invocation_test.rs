@@ -89,6 +89,10 @@ fn shared_runtime() -> Arc<PluginRuntime> {
 /// A fresh request state carrying the runtime (so the host `invoke`/`plugin-exists`
 /// can resolve targets) and a lazy, never-connected pool (no live Postgres).
 fn request_state(runtime: &Arc<PluginRuntime>) -> RequestState {
+    // The HTTP client takes rustls' process default provider, which `main` and
+    // the `TestApp` fixture install; this target builds neither, so without it
+    // the client panics with "No provider set" whenever the target runs alone.
+    trovato_kernel::tls::install_crypto_provider();
     let db =
         sqlx::postgres::PgPool::connect_lazy("postgres://localhost/trovato").expect("lazy pool");
     let services = RequestServices::for_background(db, None, None, reqwest::Client::new())
@@ -233,7 +237,13 @@ async fn caller_gate_rejects_undeclared_plugin_api_at_load() {
              --target wasm32-wasip1 --release && cp into plugins/test_e2e_bystander/",
         );
 
-    let dir = std::env::temp_dir().join("trovato_e2e_bystander_gate");
+    // A directory of its own: two test processes on one machine must not share
+    // a fixed path, or one removes it while the other loads from it (B575m).
+    let scratch = tempfile::Builder::new()
+        .prefix("trovato_e2e_bystander_gate_")
+        .tempdir()
+        .expect("a scratch directory");
+    let dir = scratch.path().to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
     // No [capabilities] table => capabilities None => plugin-api not declared.
     std::fs::write(

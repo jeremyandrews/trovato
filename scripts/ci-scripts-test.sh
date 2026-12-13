@@ -1961,6 +1961,38 @@ font_case "a file beside the families fails" "touch stray.woff2" "stray.woff2: i
 font_case "a second licence that is not allowed fails" "echo 'All rights reserved.' > demo/LICENSE" \
   "demo: LICENSE is not one of the allowed licences (OFL-1.1, Apache-2.0, MIT, CC0-1.0)"
 
+# The fixed temp path guard (B575m): a fixed name under temp_dir() fails, a
+# Uuid or tempfile passes, an allowed line passes, and a stale entry fails.
+temp_case() { # temp_case <name> <want> <rust line> [allow list line]
+  local tree="$WORK/temp-$RANDOM"
+  mkdir -p "$tree/crates/k/tests"
+  printf '%s\n' "fn t() {" "    $3" "}" > "$tree/crates/k/tests/t.rs"
+  printf '%s\n' "${4:-# empty}" > "$tree/allow.txt"
+  expect "$1" "$2" env TEST_TEMP_PATHS_ALLOWLIST="$tree/allow.txt" "$ROOT/scripts/test-temp-paths-check.sh" "$tree"
+}
+temp_case "temp guard: a fixed name fails" 1 'let d = std::env::temp_dir().join("fixed");'
+has "temp guard: the failure names the line" "$WORK/out" 'crates/k/tests/t.rs:2: fixed temp path: let d = std::env::temp_dir().join("fixed");'
+temp_case "temp guard: a fixed /tmp literal fails" 1 'std::fs::write("/tmp/x", "y").unwrap();'
+temp_case "temp guard: a name over two lines with a Uuid passes" 0 'let d = std::env::temp_dir().join(format!(
+        "x_{}", Uuid::now_v7()));'
+temp_case "temp guard: tempfile passes" 0 'let d = tempfile::Builder::new().tempdir_in(std::env::temp_dir());'
+temp_case "temp guard: a commented line passes" 0 '// std::env::temp_dir().join("fixed")'
+temp_case "temp guard: an allowed line passes" 0 'let d = std::env::temp_dir().join(&name);' 'crates/k/tests/t.rs | join(&name) | name is unique'
+temp_case "temp guard: an entry without a reason fails" 1 'let d = std::env::temp_dir().join(&name);' 'crates/k/tests/t.rs | join(&name)'
+temp_case "temp guard: a stale entry fails" 1 'let d = 1;' 'crates/k/tests/t.rs | join(&name) | gone'
+temp_case "temp guard: TMPDIR read from the environment fails" 1 'let d = PathBuf::from(std::env::var("TMPDIR").unwrap()).join("fixed");'
+temp_case "temp guard: temp_dir passed as a function fails" 1 'let d = dir.unwrap_or_else(std::env::temp_dir).join("fixed");'
+temp_case "temp guard: a Uuid only in a trailing comment fails" 1 'let d = std::env::temp_dir().join("fixed"); // not a Uuid'
+temp_case "temp guard: a tempfile name without random bytes fails" 1 'let d = tempfile::Builder::new().prefix("fixed").rand_bytes(0).tempdir_in(std::env::temp_dir());'
+temp_case "temp guard: /var/tmp fails" 1 'std::fs::write("/var/tmp/x", "y").unwrap();'
+temp_case "temp guard: a Uuid in the file contents, not the path, fails" 1 'std::fs::write(std::env::temp_dir().join("fixed"), Uuid::now_v7().to_string()).unwrap();'
+temp_case "temp guard: the nil Uuid fails" 1 'let d = std::env::temp_dir().join(format!("x_{}", Uuid::nil()));'
+temp_case "temp guard: the process id in the path passes" 0 'let d = std::env::temp_dir().join(format!("x_{}", std::process::id()));'
+temp_case "temp guard: rand_bytes(0) in the default directory fails" 1 'let d = tempfile::Builder::new().prefix("fixed").rand_bytes(0).tempdir().unwrap();'
+temp_case "temp guard: a Uuid in a block comment fails" 1 'let d = std::env::temp_dir().join("fixed"); /* Uuid::now_v7() */'
+temp_case "temp guard: a fixed path in a block comment passes" 0 '/* std::env::temp_dir().join("fixed"); */'
+temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.join("x");'
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"

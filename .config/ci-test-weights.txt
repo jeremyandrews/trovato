@@ -99,6 +99,7 @@ trovato-kernel::api_token_security_test 4.1
 trovato-kernel::appearance_test 14.5 0.5
 trovato-kernel::audit_trail_test 10.9
 trovato-kernel::background_item_api_test 26.5
+trovato-kernel::background_fairness_test 22.8
 trovato-kernel::blog_listing_test 4.2
 trovato-kernel::book_tree_test 7.7
 trovato-kernel::breadcrumb_trail_test 5.2
@@ -126,7 +127,7 @@ trovato-kernel::config_storage_test 4.1
 trovato-kernel::contact_form_test 6.2
 trovato-kernel::content_lock_test 5.0
 trovato-kernel::content_moderation_test 4.9
-trovato-kernel::moderation_workflows_test 5.0
+trovato-kernel::moderation_workflows_test 8.2
 trovato-kernel::content_type_duplicate_field_test 4.1
 trovato-kernel::content_type_edit_keeps_fields_test 4.6
 trovato-kernel::content_type_field_shape_test 4.4

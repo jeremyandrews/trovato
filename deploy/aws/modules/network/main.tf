@@ -5,7 +5,14 @@
 # reads (Cloudflare's cache) and writes to Postgres, Valkey and S3 (a gateway
 # endpoint, no NAT) carry on. Two more NAT gateways would be about $78 a month
 # to cover that hour a year.
-
+#
+# The route tables carry no inline `route`: with one, the provider owns the
+# table's whole route set and plans to delete routes AWS adds itself, so the
+# default routes are aws_route resources. Prod's tables also hold two routes
+# AWS added, gateway "GuardDuty" for 169.254.170.248/29 and fd00:ec2:6d00::/64,
+# that nothing in this repo creates. A search of the AWS documentation found no
+# page that documents these two routes, so they are treated as AWS-managed and
+# left alone.
 data "aws_availability_zones" "available" {
   state = "available"
 }
@@ -73,20 +80,24 @@ resource "aws_nat_gateway" "this" {
 
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.this.id
-  route {
-    cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.this.id
-  }
-  tags = { Name = "${var.name}-public" }
+  tags   = { Name = "${var.name}-public" }
+}
+
+resource "aws_route" "public_default" {
+  route_table_id         = aws_route_table.public.id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id             = aws_internet_gateway.this.id
 }
 
 resource "aws_route_table" "private" {
   vpc_id = aws_vpc.this.id
-  route {
-    cidr_block     = "0.0.0.0/0"
-    nat_gateway_id = aws_nat_gateway.this.id
-  }
-  tags = { Name = "${var.name}-private" }
+  tags   = { Name = "${var.name}-private" }
+}
+
+resource "aws_route" "private_default" {
+  route_table_id         = aws_route_table.private.id
+  destination_cidr_block = "0.0.0.0/0"
+  nat_gateway_id         = aws_nat_gateway.this.id
 }
 
 resource "aws_route_table_association" "public" {

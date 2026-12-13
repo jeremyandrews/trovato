@@ -2035,6 +2035,67 @@ and no stylesheet or template changed.
   regular fallback, so a bold heading face (Fraunces SemiBold, Newsreader
   Bold) falling back to Georgia Bold is matched less closely.
 
+## Part (e), second half: what this run built
+
+The pages now load the bundled fonts. Every fact below was checked against
+`main` after BG27ea; where the design above said otherwise, this section is
+what the code does.
+
+- **`crates/kernel/src/theme/webfont.rs`** holds one `Family` per bundled font
+  and one `Face` per file, all `&'static str` made by one `face!` macro from
+  literals: the `@font-face` rule, the fallback rule, the versioned URL and
+  the values a test holds to the files. `compile()` takes the theme's
+  `font_code` as a third argument (`BlogTheme::code` carries it from the
+  theme's schema), writes the rules, then `:root`. `COMPILER` is 3.
+- **Emitted rules.** For each file the page can use, once each: the heading's
+  roman, the body's roman and italic, and the code face's roman when it loads.
+  Each web face is `font-family: "<Family>"`, `font-display: optional`,
+  `src: url(/static/fonts/<id>/<file>.woff2?v=<hash>) format("woff2")`. Each
+  has a fallback face `"<Family> Fallback"` with `src: local("<Arial, Georgia
+  or Courier New>")`, `size-adjust`, `ascent-override`, `descent-override` and
+  `line-gap-override: 0%` from `static/fonts/metrics.toml`. An italic file's
+  fallback names the italic system face (`local("Georgia Italic")`), and
+  Fraunces and Newsreader, whose files are SemiBold and Bold, name the bold
+  one, so the fallback of a face is never a different style. The weights are
+  the files': Atkinson's variable `200 800`, 600 for Fraunces, 700 for
+  Newsreader, 400 for the rest; Atkinson's fallback is declared 400, so a
+  bold request is synthesised from Arial. `--font-heading` and `--font-body`
+  are `"<Family>", "<Family> Fallback", <system stack>`.
+- **URLs are versioned by content**: `?v=` is the first 16 hex characters of
+  the file's SHA-256, kept in the table and held to the file by a test, so a
+  replaced file fails that test until its hash is updated, and the pages then
+  link a new URL a cache has never held (static files are
+  `public, max-age=86400`). The static route ignores the query, so a request
+  still carrying an old hash gets the current file.
+- **`--font-code`** is the theme's web monospace only when the distinct web
+  families among heading, body and code number at most two, otherwise the
+  `ui-monospace` stack, and its file is then not in the sheet. Write
+  validation (`check_fonts`) already refuses a pair that is itself too many.
+- **Preload**: `site_stylesheets()` carries `font_preload`, from the same map entry as the
+  blog's sheet: the saved body face's roman URL, nothing for a system stack,
+  the stock theme, outside a blog render and in `/admin`. `base.html` writes one
+  `<link rel="preload" as="font" type="font/woff2" crossorigin>` before
+  `base.css` and nothing otherwise, so a page without one has the bytes it
+  always had. A theme that overrides `base.html` adds the same line.
+- **Sheet size**: a system stack sheet is unchanged. A face and its fallback
+  add about 0.5 KB, and a sheet loads at most three files (a heading roman, a
+  body roman and italic; the code face only fits when two of them share a
+  family), so the faces add 1.5 KB at most. The largest sheet measured, the
+  longest palette tokens over every heading and body pair with and without the
+  code face, is 7784 bytes against the design's 8 KB raw, and the slowest
+  compile 280 µs against 5 ms
+  (`every_valid_setting_compiles_small_and_fast`).
+- **Tests**: `compile.rs` (rules, stacks, the two family table over every
+  heading and body pair, no `@font-face` on system stacks, the injection
+  property test with the rules among the static strings), `webfont.rs` (hash
+  against file, overrides against `metrics.toml`), and
+  `tests/theme_sheet_test.rs` (the preload and the served file).
+  `tests/admin-a11y/bg27eb-fonts.mjs` measures layout shift with every font
+  request delayed 3 seconds.
+- **Not changed**: stock and every blog on system stacks, which compile to
+  the same bytes, the customise screen (part (k)), the `Theme accessibility`
+  job and the per theme budget (part (f)).
+
 ## Part (f), first third: what this run built
 
 **Facts rechecked on `origin/main` at `38fd364c` (2026-12-10).** Two differ

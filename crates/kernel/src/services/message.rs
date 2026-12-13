@@ -47,6 +47,24 @@ use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, 
 const CLAIM_LEASE_SECS: i64 = 300;
 /// Seconds between polls when nothing wakes the worker.
 const POLL_SECS: u64 = 2;
+/// The message claim of a `host` mode install draining every blog, in turns
+/// across blogs (`$1` resource, `$2` blogs to visit, `$3` rows per blog, `$4`
+/// rows in all, `$5` lease seconds, `$6` this worker). Public so a test and
+/// the benchmark run exactly this statement.
+pub const MESSAGE_CLAIM_FAIR_SQL: &str = crate::fair_claim!(
+    table: "message_outbox",
+    key: "tenant_id",
+    ready: "(next_attempt_at <= now() \
+            AND status IN ('queued', 'sending') \
+            AND (status = 'queued' OR locked_until <= now()))",
+    order: "next_attempt_at, id",
+    update: "UPDATE message_outbox m \
+             SET status = 'sending', attempts = m.attempts + 1, \
+                 locked_until = now() + make_interval(secs => $5), locked_by = $6 \
+             FROM picked WHERE m.id = picked.id \
+             RETURNING m.id, m.tenant_id, m.recipient, m.body, m.sender, m.attempts, m.max_attempts"
+);
+
 /// Messages one claim takes.
 const BATCH: i64 = 10;
 /// Days a finished message keeps its body.
@@ -702,6 +720,11 @@ impl MessageWorker {
 
     /// Claim due rows for this scope, skipping rows another worker holds.
     async fn claim(&self) -> Result<Vec<Claimed>> {
+        if crate::background_fair::hosted() && self.scope == DrainScope::All {
+            let mut rows = self.claim_fair().await?;
+            rows.sort_by_key(|r| r.id);
+            return Ok(rows);
+        }
         let (tenant, recipients) = match &self.scope {
             DrainScope::All => (None, None),
             DrainScope::Tenant(t) => (Some(*t), None),
@@ -739,6 +762,34 @@ impl MessageWorker {
         .context("failed to claim messages")?;
         // RETURNING keeps no order; send in the order the claim chose.
         rows.sort_by_key(|r| r.id);
+        Ok(rows)
+    }
+
+    /// [`Self::claim`] for a `host` mode install draining every blog: blogs
+    /// with due messages take turns, at most [`crate::background_fair::blog_cap`]
+    /// rows of one while another has some, and a second claim fills what the
+    /// blogs visited could not.
+    async fn claim_fair(&self) -> Result<Vec<Claimed>> {
+        let run = |(ring, cap): (i64, i64), total: usize| {
+            sqlx::query_as::<_, Claimed>(MESSAGE_CLAIM_FAIR_SQL)
+                .bind("message")
+                .bind(ring)
+                .bind(cap)
+                .bind(total as i64)
+                .bind(CLAIM_LEASE_SECS as f64)
+                .bind(&self.name)
+                .fetch_all(&self.pool)
+        };
+        let limit = BATCH as usize;
+        let mut rows = run(crate::background_fair::shares(limit), limit)
+            .await
+            .context("failed to claim messages")?;
+        if let Some((rest, fill)) = crate::background_fair::plan_refill(limit, rows.len()) {
+            match run(fill, rest).await {
+                Ok(more) => rows.extend(more),
+                Err(e) => crate::background_fair::refill_failed("message", &e),
+            }
+        }
         Ok(rows)
     }
 

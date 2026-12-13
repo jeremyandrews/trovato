@@ -153,20 +153,32 @@ What each cache, Redis key family, plugin storage call and job is:
 | Plugin `db` tables | structured calls filtered and stamped by the blog on a blog's host over the kernel's per blog tables and every table a plugin declares in `blog_tables` (BG54a); raw SQL naming them refused there, except the four trigger stamped plugin tables |
 | Plugin `queue` jobs and kernel embed jobs (`plugin_queue`) | per blog: the enqueuing blog, `NULL` for network wide |
 | Dead-letter queue endpoints (`/api/v1/queue/dlq`) | per blog on a blog's host; every job on `NETWORK_HOST` |
-| Plugin `timer` timers (`scheduled_timer`) | network wide: unique per plugin and name, not yet per blog |
-| `tap_cron` and the kernel's own cron tasks | network wide |
+| Plugin `timer` timers (`scheduled_timer`) | per blog (`tenant_id`, `NULL` network wide); a timer fires under its blog's scope; a name is still unique per plugin install wide, so a second blog setting a name another holds is refused |
+| `tap_cron` | per blog in `host` mode: each blog's plugins run on its scope, each blog inside a 30 second budget per tick |
+| The kernel's own cron tasks | network wide |
 | Mail outbox (`mail_outbox`) | per blog (its own `tenant_id`) |
 | Search index queue (`search_index_queue`) | network wide; emptied by cron in `host` mode, where the static index is off |
 | Group types (`group_type`) | network types (`tenant_id` NULL) seen by every blog, and each blog's own (part 7) |
 | Group memberships and grouped items (`group_relationship`), counts (`group_stats`), individual roles | per blog, the group's blog (part 7) |
 | Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
+### Background work takes turns
+
+In `host` mode the plugin queue, plugin timers, mail, text messages and imports
+are claimed in turns across blogs, so a blog that queues thousands of jobs delays
+only itself. A claim takes at most `QUEUE_BLOG_CONCURRENCY_CAP` rows of one blog
+while another blog has ready rows (default `2`, at least `1`; the queue's own
+ceiling is 4 workers per queue). When one blog has all the work it uses every
+worker slot. Set the variable in the server's environment and restart. The
+turn is kept in the database (`background_turn`), so every server shares it.
+Details and measured numbers: [Background fairness](../design/hosted-tenancy.md#background-fairness).
+
 Still shared between blogs today (accounts and sessions are each blog's own
 since BG56): the grants the network's `anonymous user` and `authenticated
 user` roles hold that no blog role may (`use ai`), the network's item types, text formats, shared
 gathers, categories (`tags`, `topics`) and workflow stages (every blog reads
 them), the network's group types, search settings, languages and
-translations, plugin timers, `tap_cron` and the cron cycle itself. The
+translations and the cron cycle itself. The
 design ([self contained part plan](../design/hosted-tenancy.md#self-contained-part-plan))
 makes every blog self contained so it can move to another install; until
 those parts land, a blog cannot be moved, and do not point real traffic from
@@ -303,7 +315,7 @@ own, a child of a project base theme.
 | Setting | What it does |
 |---|---|
 | `TENANT_RESOLUTION_METHOD` | `host` turns on host-based resolution. `header` trusts an `X-Tenant-ID` request header and is only for a proxy that sets it itself and strips it from clients (see below). Unset, or any other value, is the single-tenant default. |
-| `BASE_DOMAIN` | The domain blogs are created under, e.g. `trovato.blog`. A new blog's primary domain is `{machine_name}.{BASE_DOMAIN}`. |
+| `BASE_DOMAIN` | The domain blogs are created under, e.g. `trovato.site`. A new blog's primary domain is `{machine_name}.{BASE_DOMAIN}`. |
 | `NETWORK_HOST` | The one hostname that always serves the default tenant: network administration, signup, incoming webhooks. Exempt from the `tenant_domain` lookup entirely. |
 | `DOMAIN_CHECK_SECRET` | Bearer token for `GET /_tenant/domain-allowed` (below) from anywhere. With or without it, a loopback caller that sends no forwarding header is answered too, the same rule `/metrics` uses. |
 | `TRUSTED_PROXIES` | Must name the reverse proxy's address. Unset, every `X-Forwarded-For` is ignored and every request appears to come from the proxy's one IP, which collapses every per-IP rate limit onto one bucket, for every blog at once. |
@@ -366,7 +378,7 @@ A blog's address is the host of its primary domain (`tenant_domain` with
 domain: the oldest, then the first by name. The scheme, and a port when
 `SITE_URL` names one, come from `SITE_URL`: with
 `SITE_URL=https://network.example` a blog whose primary domain is
-`jibnotes.trovato.blog` links to `https://jibnotes.trovato.blog/...`, and
+`jibnotes.trovato.site` links to `https://jibnotes.trovato.site/...`, and
 with `SITE_URL=http://localhost:3000` (a development network) to
 `http://jibnotes.localhost:3000/...`.
 
@@ -591,29 +603,30 @@ blog restores everything.
 
 ## The network's own front page
 
-A network has two names a visitor may type: `NETWORK_HOST` (for example
-`trovato.site`), where network administration stays, and the bare
-`BASE_DOMAIN` (`trovato.blog`), under which every blog lives. Both can serve
-the same front page, saying what the network is and which sites it hosts.
-The kernel names neither host; the settings do.
+A hosting network runs on one domain. `NETWORK_HOST` and `BASE_DOMAIN` are
+both `trovato.site`: the network answers at the apex, where network
+administration stays, and every blog lives under it at
+`<blog>.trovato.site`. The apex serves a front page saying what the network
+is and which sites it hosts. The kernel names neither host; the settings do.
 
-DNS: point both `trovato.site` and `trovato.blog` (and `*.trovato.blog`) at
-the proxy. Certificates: the wildcard `*.trovato.blog` does not cover
-`trovato.blog` itself, so request one DNS-01 certificate naming both
-`trovato.blog` and `*.trovato.blog`; `trovato.site` has its own.
-`/_tenant/domain-allowed` answers `404` for the apex, as for any name under
-`BASE_DOMAIN`, so on-demand issuance never covers it.
+The owner also holds `trovato.blog` and may add it later as a second base
+domain; nothing in 1.0 uses it.
 
-Then, in this order:
+DNS: point `trovato.site` and `*.trovato.site` at the proxy. Certificates:
+the wildcard `*.trovato.site` does not cover `trovato.site` itself, so
+request one DNS-01 certificate naming both `trovato.site` and
+`*.trovato.site`. `/_tenant/domain-allowed` answers `404` for the apex, as
+for any name under `BASE_DOMAIN`, so on-demand issuance never covers it.
+
+Load the starting page:
 
 ```sh
 trovato config import deploy/network-site/config
-trovato blog domain add default trovato.blog
 ```
 
-The first loads a starting page from the repository: one Basic Page item,
-its alias `/hosting`, and `site_front_page` set to that alias, so `/` on the
-network serves it. Before importing, check the contact address in
+It loads one Basic Page item from the repository, its alias `/hosting`, and
+sets `site_front_page` to that alias, so `/` on the network serves it. Before
+importing, check the contact address in
 `deploy/network-site/config/item.0193a5a0-0b44-7000-8000-000000000001.yml`
 (`hosting@trovato.site`, in the "Request an invite" link and the last line):
 it is the one value meant to be changed. Running
@@ -621,17 +634,15 @@ the import again writes the same rows, so it changes nothing; it also puts
 back any edit made since in the item editor, so after the first import edit
 the page there, not the file.
 
-The second routes `trovato.blog` to the default blog, the network itself,
-with no restart: running servers pick it up within a poll (250&nbsp;ms). Only the default blog may take the `BASE_DOMAIN`
-apex; `NETWORK_HOST` is refused for every blog, and a name another blog
-already holds is refused naming that blog. The network's links and canonical
-addresses stay on `SITE_URL` on both names, and signing in on `trovato.blog`
-is a separate session from `trovato.site`. `trovato.blog` is not the network
-host: network administration, the audit log and network wide gathers answer
-on `trovato.site` only, so keep the front page an ordinary item, as shipped.
+The apex needs no `tenant_domain` row: `NETWORK_HOST` always serves the
+default blog, the network itself. No blog may take `trovato.site`, and
+`trovato blog domain add default trovato.site` is refused as reserved, and
+not needed. Network administration, the audit log and network wide gathers
+answer on `trovato.site`, so keep the front page an ordinary item, as
+shipped.
 
 `site_front_page` as imported here is the network's own, served on
-`NETWORK_HOST` and the `BASE_DOMAIN` apex only. A blog's `/` serves the
+`NETWORK_HOST`, the apex, only. A blog's `/` serves the
 blog's own `site_front_page` (loaded with `trovato config import --blog`),
 and with none, the blog's own promoted items; it never tries the network's
 front page (it did before BG52a).
@@ -643,7 +654,7 @@ line per site, each in the same markup: its name linked to its full address
 and one line saying what it is:
 
 ```html
-<li><a href="https://jibnotes.trovato.blog">Jib notes</a>: notes on sailing small boats.</li>
+<li><a href="https://jibnotes.trovato.site">Jib notes</a>: notes on sailing small boats.</li>
 ```
 
 The "Want a site here?" section (`id="get-a-site"`) has one link, "Request

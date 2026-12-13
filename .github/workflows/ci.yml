@@ -416,6 +416,11 @@ jobs:
       - name: Check the font licences
         run: ./scripts/check-font-licences.sh
 
+      # No Rust code writes a fixed path under the system temporary directory:
+      # two test processes on one machine would share it (B575m).
+      - name: Check for fixed temp paths
+        run: ./scripts/test-temp-paths-check.sh
+
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}

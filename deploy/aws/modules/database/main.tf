@@ -42,6 +42,9 @@ resource "aws_db_parameter_group" "this" {
   parameter {
     name  = "rds.force_ssl"
     value = "1"
+    # What AWS keeps in state; the provider default (immediate) differs and
+    # replaced the block on every plan. The value is unchanged: no reboot.
+    apply_method = "pending-reboot"
   }
   parameter {
     name  = "log_min_duration_statement"
