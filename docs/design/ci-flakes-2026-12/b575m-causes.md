@@ -82,11 +82,14 @@ Outside the scope of the check: `benchmarks/` (not tests;
 ## The guard
 
 `scripts/test-temp-paths-check.sh` reads every tracked `.rs` file under
-`crates/` and `plugins/` (and new ones not yet added) and fails on a
-statement that names `temp_dir`, a `"/tmp`, `"/var/tmp` or `"TMPDIR"` literal
-without a `Uuid`, `uuid::`, `std::process::id()` or `tempfile::` in its code
-(comments do not count; `rand_bytes(0)` or `persist` does not count as
-unique). A line that has to stay is listed, with its reason, in
-`scripts/test-temp-paths-allowlist.txt`; an entry that no longer matches fails
-too. It runs in the local gate (`scripts/pre-commit-check.sh`) and in CI (the
-Unit tests job), and `scripts/ci-scripts-test.sh` tests it.
+`crates/` and `plugins/` (and new ones not yet added), comments left out. It
+accepts `std::env::temp_dir()` only where it is handed to a tempfile `*_in(...)`
+call, or where the `.join(...)` calls after it carry a new `Uuid` or
+`std::process::id()`: a Uuid elsewhere in the statement, `Uuid::nil()`, a
+`"/tmp"`, `"/var/tmp"` or `"TMPDIR"` literal, `temp_dir` passed as a function
+and a tempfile name with `rand_bytes(0)` all fail. It reads the code beside the
+test modules too, since a unit test lives in the same file. A line that has to
+stay is listed, with its reason, in `scripts/test-temp-paths-allowlist.txt`; an
+entry that no longer matches fails too. It runs in the local gate
+(`scripts/pre-commit-check.sh`) and in CI (the Unit tests job), and
+`scripts/ci-scripts-test.sh` tests it.
