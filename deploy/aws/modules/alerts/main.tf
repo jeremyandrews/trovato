@@ -6,7 +6,9 @@
 # `global = true`, and with `global = false` in every other region where
 # something of ours lives (the home region, the copy region, the trail's).
 #
-# AWS service linked roles are neither pages nor morning items. EKS Auto
+# AWS service linked roles are neither pages nor morning items, apart from
+# AWSServiceRoleForSSO, which callers list as an operator so that its IAM
+# provisioning is a morning item. EKS Auto
 # Mode, for one, keeps its own EventBridge rule up to date as
 # AWSServiceRoleForAmazonEKS, and that is a PutRule on a watched service.
 # `aws_service_role_patterns` (default: every AWSServiceRoleFor* session in
@@ -44,7 +46,7 @@ locals {
   service_role_patterns = coalesce(var.aws_service_role_patterns, ["arn:${local.partition}:sts::${var.account_id}:assumed-role/AWSServiceRoleFor*/*"])
   # A page rule for a change is for anyone who is neither an operator nor an
   # AWS service linked role.
-  not_an_operator = [{ "anything-but" = { wildcard = concat(var.operator_role_patterns, local.service_role_patterns) } }]
+  paged_principals = [{ "anything-but" = { wildcard = concat(var.operator_role_patterns, local.service_role_patterns) } }]
   an_operator     = [for p in var.operator_role_patterns : { wildcard = p }]
 
   # Changes watched by service, each paged when made by anyone but an
@@ -170,10 +172,10 @@ locals {
       for k, w in local.watched : "${k}-by-other" => {
         scope       = w.scope
         all_events  = false
-        description = "${w.description} by a principal that is not an operator"
+        description = "${w.description} by a principal that is neither an operator nor an AWS service linked role"
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail"]
-          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.not_an_operator } }
+          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.paged_principals } }
         })
       }
     },

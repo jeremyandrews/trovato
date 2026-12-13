@@ -1,3 +1,3 @@
-The AWS alert rules no longer page, or send a morning email, for changes made by an AWS service linked role.
+The AWS alert rules no longer page for changes made by an AWS service linked role, and send no morning email for them either (`AWSServiceRoleForSSO` stays a morning item).
 
 EKS Auto Mode keeps its own EventBridge rule current as `AWSServiceRoleForAmazonEKS`, and a `PutRule` on a watched service matched `alerting-by-other` and woke the page topic. The `-by-other` page rules now leave out `aws_service_role_patterns` (default: every `AWSServiceRoleFor*` session in the account) beside the operators; the `-by-operator` morning rules still match operators only. Root use, the SMTP key, the management account's access role, stopping a trail and GuardDuty findings page for everyone as before. Each env needs a `tofu apply` for the rules to change.

@@ -182,8 +182,9 @@ confirmations in all, 12 of them now; confirm every one, or that one stays
 silent.
 
 AWS service linked roles (`AWSServiceRoleFor*`, such as the one EKS Auto Mode
-uses to keep its EventBridge rule current) neither page nor send a morning
-email, whatever they change; the module variable `aws_service_role_patterns`
+uses to keep its EventBridge rule current) do not page and send no morning
+email, whatever they change, except `AWSServiceRoleForSSO`, which stays an
+operator so its IAM provisioning is a morning item; the module variable `aws_service_role_patterns`
 sets the list. Root use, the SMTP key, the management account's access role,
 stopping a trail and GuardDuty findings still page for everyone, service roles
 included, and a person steering a service is seen under their own identity. A
