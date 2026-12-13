@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2015,SC2016 # `A && ok || bad`: ok never fails; single quotes hold literal placeholders
 # Test load-network.sh against a fake kubectl: `exec` runs the command here,
 # in a directory holding a stand in for the server's ./trovato, and the
 # trovato-rs setup is a recording stand in (its own test is

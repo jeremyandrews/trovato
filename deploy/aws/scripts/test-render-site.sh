@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2015,SC2016 # `A && ok || bad`: ok never fails; single quotes hold literal placeholders
 # Prove render-site.sh against the fixture of `tofu output` (testdata/): a site
 # without `hosted` renders byte for byte what it always did (testdata/golden),
 # a hosted site renders the network's settings and its cron, and a host list
