@@ -410,28 +410,82 @@ pub async fn remove_upload_if_over(
     Ok(true)
 }
 
+/// The queued jobs a claim may take: their tenant has no import unfinished.
+const ELIGIBLE: &str = "j.state = 'queued' \
+    AND NOT EXISTS (SELECT 1 FROM import_job r \
+                    WHERE r.tenant_id = j.tenant_id \
+                      AND r.state IN ('running', 'succeeded') \
+                      AND r.finished IS NULL)";
+
 /// Claim the oldest queued job whose tenant has no import unfinished, for
 /// `instance`. A job that has committed but not yet finished (its upload
-/// and its result still being dealt with) holds its tenant's turn too. `None` when there is none to claim, including when another
-/// server claimed the same tenant's job at the same moment (the unique index
-/// on a running job's tenant refuses the second).
-pub async fn claim(pool: &PgPool, instance: &str) -> Result<Option<Job>> {
-    let sql = format!(
-        "UPDATE import_job SET state = 'running', claimed_by = $1, \
-            started = EXTRACT(EPOCH FROM now())::bigint, \
-            heartbeat = EXTRACT(EPOCH FROM now())::bigint \
-         WHERE id = ( \
-            SELECT j.id FROM import_job j WHERE j.state = 'queued' \
-              AND NOT EXISTS (SELECT 1 FROM import_job r \
-                              WHERE r.tenant_id = j.tenant_id \
-                                AND r.state IN ('running', 'succeeded') \
-                                AND r.finished IS NULL) \
-            ORDER BY j.created, j.id LIMIT 1 FOR UPDATE SKIP LOCKED) \
-         RETURNING {JOB_COLUMNS}"
-    );
+/// and its result still being dealt with) holds its tenant's turn too. `None`
+/// when there is none to claim, including when another server claimed the
+/// same tenant's job at the same moment (the unique index on a running job's
+/// tenant refuses the second).
+///
+/// On a `host` mode install the blogs take turns (BG66b): the claim takes the
+/// oldest eligible job of the first blog after the one the last claim served,
+/// in tenant order, wrapping round. A blog with three imports queued takes
+/// its turn once, not three times ahead of every later blog. The turn is kept
+/// in `background_turn`, read and moved in this one statement, and the
+/// `(tenant_id, created, id)` index finds a blog's oldest job without reading
+/// the rest of the queue.
+pub async fn claim<'e, E>(executor: E, instance: &str) -> Result<Option<Job>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    claim_with(executor, instance, crate::background_fair::hosted()).await
+}
+
+/// [`claim`], with whether the blogs take turns given rather than read from the
+/// install, so a test can run either claim in one process.
+pub async fn claim_with<'e, E>(executor: E, instance: &str, hosted: bool) -> Result<Option<Job>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let sql = if hosted {
+        format!(
+            "WITH cur AS MATERIALIZED ( \
+                SELECT COALESCE((SELECT cursor FROM background_turn \
+                                 WHERE resource = 'import' FOR UPDATE), \
+                                '00000000-0000-0000-0000-000000000000'::uuid) AS c), \
+             nxt AS MATERIALIZED ( \
+                SELECT COALESCE( \
+                  (SELECT j.id FROM import_job j, cur \
+                    WHERE {ELIGIBLE} AND j.tenant_id > cur.c \
+                    ORDER BY j.tenant_id, j.created, j.id LIMIT 1 \
+                    FOR UPDATE OF j SKIP LOCKED), \
+                  (SELECT j.id FROM import_job j \
+                    WHERE {ELIGIBLE} \
+                    ORDER BY j.tenant_id, j.created, j.id LIMIT 1 \
+                    FOR UPDATE OF j SKIP LOCKED)) AS id), \
+             served AS ( \
+                INSERT INTO background_turn (resource, cursor) \
+                SELECT 'import', tenant_id FROM import_job \
+                 WHERE id = (SELECT id FROM nxt) \
+                ON CONFLICT (resource) DO UPDATE \
+                  SET cursor = EXCLUDED.cursor, updated = now()) \
+             UPDATE import_job SET state = 'running', claimed_by = $1, \
+                started = EXTRACT(EPOCH FROM now())::bigint, \
+                heartbeat = EXTRACT(EPOCH FROM now())::bigint \
+             WHERE id = (SELECT id FROM nxt) \
+             RETURNING {JOB_COLUMNS}"
+        )
+    } else {
+        format!(
+            "UPDATE import_job SET state = 'running', claimed_by = $1, \
+                started = EXTRACT(EPOCH FROM now())::bigint, \
+                heartbeat = EXTRACT(EPOCH FROM now())::bigint \
+             WHERE id = ( \
+                SELECT j.id FROM import_job j WHERE {ELIGIBLE} \
+                ORDER BY j.created, j.id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+             RETURNING {JOB_COLUMNS}"
+        )
+    };
     let claimed: Result<Option<JobRow>, sqlx::Error> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(instance)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await;
     match claimed {
         Ok(row) => row.map(JobRow::into_job).transpose(),

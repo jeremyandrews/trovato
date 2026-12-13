@@ -10,6 +10,7 @@ pub mod access;
 pub mod assistant;
 pub mod audit;
 pub mod auth_scope;
+pub mod background_fair;
 pub mod batch;
 pub mod cache;
 pub mod circuit_breaker;
