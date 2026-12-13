@@ -28,6 +28,13 @@ variable "sites" {
     mail_domain       = string
     github_repository = string
     redis_db          = number
+    # Present: the site is a hosted network (host based tenancy). README, A hosted network.
+    hosted = optional(object({
+      network_host = string
+      base_domain  = string
+    }))
+    # The From address of its mail, when not noreply@<mail_domain>.
+    mail_from = optional(string)
   }))
 }
 

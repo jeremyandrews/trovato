@@ -63,6 +63,18 @@ fi
 if ! has_value "$(secret app-keys)"; then
     JWT="$(random_hex 32)" CRON="$(random_hex 24)" METRICS="$(random_hex 24)" HEALTH="$(random_hex 24)" export JWT CRON METRICS HEALTH
     put_secret "$(secret app-keys)" "$(jq -nc '{JWT_SECRET: env.JWT, CRON_KEY: env.CRON, METRICS_TOKEN: env.METRICS, HEALTH_TOKEN: env.HEALTH}')"
+else
+    # A hosted site's cron needs CRON_KEY: add it to a secret written without
+    # one, keeping every other key as it is.
+    if [[ "$(jq -r 'if .hosted then "yes" else "no" end' <<<"$s")" == yes ]]; then
+        keys="$(aws secretsmanager get-secret-value --secret-id "$(secret app-keys)" --query SecretString --output text)" ||
+            die "could not read $(secret app-keys) (nothing is written over it)"
+        if [[ -z "$(jq -r '.CRON_KEY // empty' <<<"$keys")" ]]; then
+            CRON="$(random_hex 24)" export CRON
+            put_secret "$(secret app-keys)" "$(jq -c '. + {CRON_KEY: env.CRON}' <<<"$keys")"
+        fi
+        unset keys
+    fi
 fi
 for empty in stripe cloudflare; do
     has_value "$(secret "$empty")" || put_secret "$(secret "$empty")" '{}'
@@ -105,6 +117,11 @@ for f in "$dir"/*.yaml; do
     [[ "$(basename "$f")" == 50-deployment.yaml ]] || manifests+=(-f "$f")
 done
 kubectl apply "${manifests[@]}"
+# A site that is no longer hosted has no 85-cron.yaml: remove the cron and its
+# policies a hosted release left, or it keeps posting to the site.
+if [[ ! -f "$dir/85-cron.yaml" ]]; then
+    kubectl -n "$site" delete cronjob/trovato-cron networkpolicy/trovato-cron-out networkpolicy/trovato-cron-in --ignore-not-found
+fi
 "$AWS_DIR/scripts/deploy.sh" "$site" "$image"
 
 # The load balancer takes a minute or two to appear after the first Ingress.

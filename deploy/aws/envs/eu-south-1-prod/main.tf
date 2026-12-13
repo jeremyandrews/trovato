@@ -65,3 +65,16 @@ module "install" {
   kubernetes_version   = var.kubernetes_version
   morning_emails       = var.morning_emails
 }
+
+# The two default routes already exist in prod (they were inline routes of the
+# route tables); this adopts them as aws_route resources. Delete these blocks
+# once the apply that imports them has run.
+import {
+  to = module.install.module.network.aws_route.public_default
+  id = "rtb-0bfacc4557f7598d8_0.0.0.0/0"
+}
+
+import {
+  to = module.install.module.network.aws_route.private_default
+  id = "rtb-07e9ca6b500580717_0.0.0.0/0"
+}
