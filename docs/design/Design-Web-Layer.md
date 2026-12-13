@@ -211,6 +211,48 @@ session. Its flags are:
 An operator who relaxes `Secure` or `SameSite` gives up the protection that
 setting provides.
 
+### Permission model
+
+One pure function decides whether a principal holds a permission, and every
+request path asks it. The rule is the same for everyone, anonymous visitors
+included: nothing is allowed unless the site configured it. A principal holds
+what its roles grant, intersected with its token's scope when it acts through
+a token. Any permission may be granted to the anonymous role, and then the
+visitor holds exactly that. Nothing that was not configured (another role, a
+plugin's grant of a write, an "own" permission, a default) opens a write for
+a visitor with no session.
+
+Two principals bypass the role table, and only two:
+
+- The administrator, the `users.is_admin` column. A token without `full`
+  drops the flag; the administrator then holds what the token's scope grants
+  of everything, never more.
+- The kernel's background principal (cron and queue workers). It holds no
+  permission as such; the checks that name it let it through. It is built only
+  by `UserContext::background()` and never from a request.
+
+The scope table is `auth_scope::required_scope`, the only copy. The model does
+not restate it.
+
+Where it lives:
+
+- The model: `crates/kernel/src/permission_model.rs`. `Principal`,
+  `effective_permissions`, `may` and `Principal::allows`. It also holds the
+  write classification (`WRITE_PERMISSION_MARKERS`, `is_write_permission`) as
+  plain data, which a proof can mirror.
+- The callers: `UserContext::can` (through `UserContext::principal`) and
+  `PermissionService::user_has_permission` (through `principal_of_user`).
+  Checks written as "is administrator, or has the permission" are `can`.
+- The tests: the property tests in the model's own `tests` module (a subset
+  of the role grants and of the token scope, adding a role removes nothing,
+  narrowing a scope adds nothing, anonymous writes come only from the
+  anonymous role), and `tests/permission_route_walk_test.rs`, which walks every
+  registered route's write methods as an anonymous client and as a read only
+  token holder, then grants the anonymous role one write permission at a time.
+
+Item level access (`check_access`) has its own decision and its own agreement
+test; it is outside this model.
+
 ### Stage awareness
 
 A user who holds the `use stages` permission can switch the session to a stage

@@ -290,17 +290,12 @@ mod tests {
     }
 
     fn grants() -> impl Strategy<Value = RoleGrants> {
-        proptest::collection::vec(perm_set(), 6).prop_map(|sets| {
-            role_ids()
-                .into_iter()
-                .zip(sets)
-                .collect::<RoleGrants>()
-        })
+        proptest::collection::vec(perm_set(), 6)
+            .prop_map(|sets| role_ids().into_iter().zip(sets).collect::<RoleGrants>())
     }
 
     fn assigned() -> impl Strategy<Value = BTreeSet<RoleId>> {
-        proptest::sample::subsequence(role_ids(), 0..=6)
-            .prop_map(|v| v.into_iter().collect())
+        proptest::sample::subsequence(role_ids(), 0..=6).prop_map(|v| v.into_iter().collect())
     }
 
     fn scopes() -> impl Strategy<Value = BTreeSet<Scope>> {
@@ -466,7 +461,12 @@ mod tests {
         ] {
             assert!(is_write_permission(p, &declared), "{p}");
         }
-        for p in ["access content", "view article content", "search content", "postal"] {
+        for p in [
+            "access content",
+            "view article content",
+            "search content",
+            "postal",
+        ] {
             assert!(!is_write_permission(p, &declared), "{p}");
         }
     }

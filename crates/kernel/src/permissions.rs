@@ -87,28 +87,27 @@ impl PermissionService {
     /// - Authenticated users check their assigned roles + authenticated role
     ///   (on a blog's own host, the blog's own, likewise).
     pub async fn user_has_permission(&self, user: &User, permission: &str) -> Result<bool> {
-        // A user acting through an API token without `full` has what the
-        // grant's scope allows of their own rights, never more (an
-        // administrator's flag is not carried: `is_admin` is clear).
-        if let Some(grant) = user.credential_grant.as_ref().filter(|g| !g.is_full()) {
-            let in_scope = grant
-                .ceiling()
-                .is_some_and(|c| crate::auth_scope::scope_grants(c, permission));
-            return Ok(in_scope
-                && (user.underlying_admin
-                    || self
-                        .user_access_fresh(user)
-                        .await?
-                        .permissions
-                        .contains(permission)));
-        }
-
-        // Admins have all permissions
-        if user.is_admin {
+        // The decision is `permission_model::Principal::allows`; this loads
+        // only what it needs. A token without `full` reads the roles fresh, so
+        // a role removed in another process takes effect on the very next
+        // call.
+        let principal = principal_of_user(user);
+        if principal.is_admin() {
             return Ok(true);
         }
-
-        Ok(self.user_permissions(user).await?.contains(permission))
+        if !principal.in_scope(permission) {
+            return Ok(false);
+        }
+        if matches!(principal.kind, crate::permission_model::Kind::Admin { .. }) {
+            // An administrator through a narrower token holds the scope.
+            return Ok(true);
+        }
+        let access = if user.credential_grant.as_ref().is_some_and(|g| !g.is_full()) {
+            self.user_access_fresh(user).await?
+        } else {
+            self.user_access(user).await?
+        };
+        Ok(principal.allows(|p| access.permissions.contains(p), permission))
     }
 
     /// All permissions for a user, served from the TTL cache when it is warm.
@@ -392,6 +391,33 @@ impl PermissionService {
     /// Get the number of cached entries (for monitoring).
     pub fn cache_size(&self) -> usize {
         self.inner.user_cache.entry_count() as usize
+    }
+}
+
+/// The [`Principal`](crate::permission_model::Principal) a loaded user is,
+/// carrying their credential's scopes when the request came through a token.
+///
+/// The roles are left out: the permission service loads the union of them
+/// (and the blog's), and hands that set to the decision.
+pub fn principal_of_user(user: &User) -> crate::permission_model::Principal {
+    use crate::permission_model::{Kind, Principal};
+    let kind = if user.is_anonymous() {
+        Kind::Anonymous
+    } else if user.is_admin || user.underlying_admin {
+        Kind::Admin {
+            roles: Default::default(),
+        }
+    } else {
+        Kind::User {
+            roles: Default::default(),
+        }
+    };
+    Principal {
+        kind,
+        token: user
+            .credential_grant
+            .as_ref()
+            .map(|grant| grant.scopes.iter().copied().collect()),
     }
 }
 

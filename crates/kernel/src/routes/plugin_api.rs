@@ -1033,7 +1033,7 @@ async fn serve(
 
     // Permission gate. Empty `permission` means public, matching the registry's
     // convention everywhere else.
-    if !menu.permission.is_empty() && !user.has_permission(&menu.permission) && !user.is_admin() {
+    if !menu.permission.is_empty() && !user.can(&menu.permission) {
         let status = if user.authenticated {
             StatusCode::FORBIDDEN
         } else {
