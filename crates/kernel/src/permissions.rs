@@ -448,6 +448,7 @@ mod tests {
             credential_grant: None,
             underlying_admin: false,
             pass_changed: None,
+            tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,
         }
     }
 

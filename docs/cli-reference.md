@@ -17,10 +17,10 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato config import [<dir>] [--dry-run] [--blog <name>]` | Import configuration from YAML; with `--blog`, into that blog and nowhere else. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
-| `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
+| `trovato user reset-password <user> [<password>] [--blog <name>]` | Set a password (read from stdin if omitted) and end the user's sessions. With `--blog`, the account of that blog; without it, the network's. |
 | `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
-| `trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]` | Create a blog, seed its owner, author and moderator roles, and make the owner its member holding `owner`. |
+| `trovato blog create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a blog, seed its owner, author and moderator roles, and create the owner as an account of the blog (no password) holding `owner`. |
 | `trovato blog domain add <machine_name> <hostname>` | Route a further host name to an existing blog; only `default` may take the `BASE_DOMAIN` apex. |
 | `trovato blog domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a blog's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
 | `trovato blog plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `blog_choice` or `operator_assigned` plugin on one blog, live; enabling is refused when another plugin on the blog serves one of its route shapes. |
@@ -38,6 +38,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
+| `trovato export users [--blog <name>] [-o <file>]` | Write a blog's own accounts (or the network's) as `user` import records: no password, no roles. `export groups` takes `--blog` too. |
 | `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
 | `trovato export groups [--output <file>]` | Write the site's groups (types, groups, memberships with roles, open invitations, content relationships) as import records. |
 | `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks); `--demo themes` writes the theme demo blogs instead. |
@@ -214,14 +215,17 @@ the others, then exits 1, saying the account exists and printing the
 ## `trovato blog create`
 
 ```
-trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]
+trovato blog create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]
 ```
 
 Creates a blog (BG4 part a, hosted tenancy): a tenant row, its primary domain
 under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`, when `BASE_DOMAIN` is
 set), an optional custom domain, the blog's own `owner`, `author` and
-`moderator` roles, and a membership for `--owner` (an existing username)
-holding `owner` there. Serves at once, with no restart, see
+`moderator` roles, and `--owner`: a new account of that name (with
+`--owner-mail` as its address) on the new blog, a member holding `owner`
+there. The account belongs to the blog, not the network, and has no password:
+set one with `trovato user reset-password --blog <machine_name> <user>`, after
+which it signs in on the blog's own host only. Serves at once, with no restart, see
 [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md). Only
 meaningful once `TENANT_RESOLUTION_METHOD=host`; a single-site install never
 needs this command.
@@ -287,7 +291,8 @@ admin screens will call. A blog's roles are ordinary roles that belong to
 that blog: they grant their permissions on that blog only, and a group
 type maps to them by name there.
 
-- `member add` makes the account with that exact username or email a member
+- `member add` makes the account of the blog with that exact username or email
+  (the blog's own accounts only, never the network's or another blog's) a member
   of the blog holding each `--role` (at least one, each one of the blog's
   own roles). It prints the same line whether or not such
   an account exists, so it never tells anyone which accounts the network
@@ -720,8 +725,10 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   either way.
 - `--blog <machine_name>` imports into that blog of a hosted network rather
   than the network's own site: every row is read and written in that blog
-  only, a record naming another blog's id fails, and `user` records are
-  refused (accounts are the network's, not one blog's).
+  only, a record naming another blog's id fails, and `user` records create,
+  update and delete that blog's own accounts (an id held by another site fails
+  naming it); `item`, `revision` and `comment` records name authors among them.
+  One file loads a whole blog: its content, its authors and its people.
 - A job whose server stops while it runs is rolled back with that server's
   connection, marked failed when next seen by any server or waiting command,
   and never run again by itself; run the command again.

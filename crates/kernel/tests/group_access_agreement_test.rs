@@ -1593,9 +1593,15 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
         };
         let mut anonymous = UserContext::anonymous();
         anonymous.permissions = vec!["access content".to_string()];
-        let outsider = auth(real_user(app).await);
-        let insider = auth(real_user(app).await);
-        let pending = auth(real_user(app).await);
+        // An account belongs to one blog: these are A's own.
+        let real_user_on = |tenant: Uuid| async move {
+            let id = real_user(app).await;
+            app.put_account_on_tenant(id, tenant).await;
+            id
+        };
+        let outsider = auth(real_user_on(blog_a).await);
+        let insider = auth(real_user_on(blog_a).await);
+        let pending = auth(real_user_on(blog_a).await);
         let users: Vec<(&str, &UserContext)> = vec![
             ("anonymous", &anonymous),
             ("outsider", &outsider),
@@ -1604,7 +1610,8 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
         ];
 
         // A's groups and items.
-        let creator = UserContext::administrator(real_user(app).await, vec![]);
+        let creator = UserContext::administrator(real_user_on(blog_a).await, vec![]);
+        let creator_b = UserContext::administrator(real_user_on(blog_b).await, vec![]);
         let t = |n: &str| format!("{marker} {n}");
         let gp = on(
             blog_a,
@@ -1664,7 +1671,7 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
         // B's own group and item, for the listing on B.
         let gb = on(
             blog_b,
-            groups.create_group(&priv_t, &t("B group"), 1, &creator),
+            groups.create_group(&priv_t, &t("B group"), 1, &creator_b),
         )
         .await
         .expect("B's group")

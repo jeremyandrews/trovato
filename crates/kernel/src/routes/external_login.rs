@@ -340,9 +340,10 @@ async fn finish(
     .await?;
     let matched = if linked.is_none() && identity.verified && !identity.email.is_empty() {
         let ids = sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM users WHERE lower(mail)=lower($1) LIMIT 2",
+            "SELECT id FROM users WHERE lower(mail)=lower($1) AND tenant_id = $2 LIMIT 2",
         )
         .bind(&identity.email)
+        .bind(write_tenant())
         .fetch_all(state.db())
         .await?;
         ensure!(ids.len() <= 1, "ambiguous email");
@@ -438,7 +439,7 @@ async fn link<'e>(
     let owner: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO external_identity (tenant_id, provider, issuer, subject, user_id, refresh_ciphertext)
          SELECT $1, $2, $3, $4, id, $6 FROM users
-         WHERE id = $5 AND ($7::text IS NULL OR (lower(mail) = lower($7) AND status = 1))
+         WHERE id = $5 AND tenant_id = $1 AND ($7::text IS NULL OR (lower(mail) = lower($7) AND status = 1))
          ON CONFLICT (tenant_id, provider, issuer, subject) DO UPDATE
          SET refresh_ciphertext = COALESCE(EXCLUDED.refresh_ciphertext, external_identity.refresh_ciphertext)
          WHERE external_identity.user_id = EXCLUDED.user_id

@@ -85,6 +85,18 @@ pub async fn enforce_required_actions(
         return next.run(request).await;
     }
 
+    // A session signed in on another tenant's host owes nothing here.
+    let own_session = match session
+        .get::<uuid::Uuid>(crate::routes::auth::SESSION_TENANT_ID)
+        .await
+    {
+        Ok(Some(tenant)) => tenant == crate::tenant_scope::write_tenant(),
+        _ => true,
+    };
+    if !own_session {
+        return next.run(request).await;
+    }
+
     if let Some(action) = first_flagged(REQUIRED_ACTIONS, &session).await {
         let path = request.uri().path();
         if !own_page(action, request.method(), path) {

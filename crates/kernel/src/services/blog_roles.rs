@@ -348,11 +348,12 @@ pub async fn add_member(
     // writes use this one id, so a rename meanwhile cannot split them.
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM users \
-         WHERE id <> '00000000-0000-0000-0000-000000000000' \
+         WHERE id <> '00000000-0000-0000-0000-000000000000' AND tenant_id = $2 \
            AND (LOWER(name) = LOWER($1) OR (TRIM($1) <> '' AND LOWER(mail) = LOWER($1))) \
          ORDER BY (LOWER(name) = LOWER($1)) DESC LIMIT 1 FOR SHARE",
     )
     .bind(username_or_email)
+    .bind(tenant.id)
     .fetch_optional(&mut *tx)
     .await
     .context("failed to look up the account")?;

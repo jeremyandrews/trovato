@@ -2780,8 +2780,8 @@ impl AppState {
     /// scheme; `SITE_URL` itself on a single site, on the network host and
     /// outside a request. No query, and never the request's `Host`.
     ///
-    /// Network wide addresses (account mail, the WebAuthn relying party)
-    /// keep `SITE_URL`.
+    /// An account's mail names its own blog; only the WebAuthn relying party
+    /// keeps `SITE_URL`.
     pub fn base_url(&self) -> std::borrow::Cow<'_, str> {
         let address = crate::tenant_scope::tenant()
             .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)

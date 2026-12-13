@@ -36,6 +36,31 @@ fn is_unique_violation(err: &anyhow::Error) -> bool {
 /// Session key for storing the authenticated user ID.
 pub const SESSION_USER_ID: &str = "user_id";
 
+/// The session key holding the tenant the session signed in on. A session
+/// whose tenant is not the request's is another host's: it is signed out
+/// here, whatever cookie domain carried it. A session with no such key (made
+/// before accounts belonged to a tenant) is judged by its account instead.
+pub const SESSION_TENANT_ID: &str = "tenant_id";
+
+/// The user a session names on this host: `None` when it names nobody, or
+/// signed in on another tenant's host.
+pub(crate) async fn session_user_id_in_scope(session: &Session) -> Option<uuid::Uuid> {
+    let id = session
+        .get::<uuid::Uuid>(SESSION_USER_ID)
+        .await
+        .ok()
+        .flatten()?;
+    match session
+        .get::<uuid::Uuid>(SESSION_TENANT_ID)
+        .await
+        .ok()
+        .flatten()
+    {
+        Some(tenant) if tenant != crate::tenant_scope::write_tenant() => None,
+        _ => Some(id),
+    }
+}
+
 /// Session key for a one-time notice the login page shows and removes, such as
 /// "your password has been reset".
 pub const SESSION_LOGIN_NOTICE: &str = "login_notice";
@@ -355,6 +380,14 @@ pub(crate) async fn setup_session(
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "failed to insert user_id into session");
+            LoginError::Internal("Internal server error".to_string())
+        })?;
+
+    session
+        .insert(SESSION_TENANT_ID, crate::tenant_scope::write_tenant())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "failed to insert tenant_id into session");
             LoginError::Internal("Internal server error".to_string())
         })?;
 
@@ -1262,7 +1295,7 @@ async fn do_register(
     let user_ctx = crate::tap::UserContext::anonymous();
 
     let email = state.account_mail();
-    let mail_settings = if let Some(email_service) = email {
+    let mail_settings = if email.is_some() {
         let site_name = SiteConfig::site_name_here(state.db())
             .await
             .unwrap_or_default();
@@ -1276,7 +1309,7 @@ async fn do_register(
         } else {
             String::new()
         };
-        Some((site_name, admin_mail, email_service.site_url().to_string()))
+        Some((site_name, admin_mail, state.base_url().to_string()))
     } else {
         None
     };
@@ -2247,7 +2280,7 @@ async fn profile_update(
                         .unwrap_or_default();
                     let verify_url = format!(
                         "{}/user/verify-email/{}",
-                        email_service.site_url(),
+                        state.base_url(),
                         crate::services::email::SECRET_MARKER
                     );
                     let body = format!(

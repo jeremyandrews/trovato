@@ -120,6 +120,7 @@ async fn account(app: &TestApp, tag: &str, admin: bool) -> trovato_kernel::model
 
 /// The session cookies of `name` signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
+    app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();
@@ -469,7 +470,10 @@ fn nobody_sees_the_network_screens_on_a_blog_or_a_single_site() {
         let app = host_app();
         let blog = blog_with_owner(app, "bg68-b").await;
         let admin = account(app, "admin", true).await;
-        let on_blog = login_as(app, &blog.host, &admin.name).await;
+        // The administrator who signs in on the blog is a blog account of its
+        // own: the network administrator stays on the network.
+        let blog_admin = account(app, "badmin", true).await;
+        let on_blog = login_as(app, &blog.host, &blog_admin.name).await;
         let single = single_app();
         let single_admin = account(single, "single", true).await;
         let single_cookies = login_as(single, "localhost", &single_admin.name).await;

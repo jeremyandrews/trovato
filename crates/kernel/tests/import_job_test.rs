@@ -384,6 +384,8 @@ async fn stalled_job(app: &TestApp, prefix: &str, instance: &'static str) -> Sta
     // A tenant of its own: its running job holds that tenant's one turn.
     let site = tenant(app, &prefix.replace('_', "-")).await;
     let writer = author(app, prefix).await;
+    // Content names an author of its own blog.
+    let writer = app.account_on(site, writer).await;
     let (created, held) = (Uuid::now_v7(), Uuid::now_v7());
     forget(app, vec![created, held], vec![]);
     trovato_kernel::tenant_scope::scope(

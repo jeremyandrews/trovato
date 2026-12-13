@@ -95,6 +95,9 @@ async fn account(app: &TestApp, tag: &str, admin: bool) -> trovato_kernel::model
 
 /// The session cookies of `name` signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
+    // An account belongs to one tenant and signs in on its host only: one
+    // signed in on a blog's host is that blog's.
+    app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();
@@ -112,6 +115,25 @@ async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
         .await;
     assert_eq!(response.status(), StatusCode::OK, "login on {host}");
     extract_cookies(&response)
+}
+
+/// The status of signing `name` in on `host`, with nothing moved.
+async fn login_status(app: &TestApp, host: &str, name: &str) -> StatusCode {
+    app.state.lockout().clear_all(name).await.ok();
+    let ip = common::test_ip_for(name);
+    app.state.rate_limiter().reset("login", &ip).await.ok();
+    app.request(
+        Request::post("/user/login/json")
+            .header(header::HOST, host)
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", &ip)
+            .body(Body::from(
+                json!({ "username": name, "password": PASSWORD }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .status()
 }
 
 /// GET `path` on `host`: status and body.
@@ -305,6 +327,9 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         assert_eq!(location.as_deref(), Some(blog_page.as_str()));
         let tenant = tenant_of(app, &machine).await;
         let address = format!("{machine}.{BASE_DOMAIN}");
+        // The accounts added below are the blog's own: only those are found.
+        app.put_account_on_tenant(by_name.id, tenant).await;
+        app.put_account_on_tenant(by_mail.id, tenant).await;
         wait_for_route(app, &address, Some(tenant)).await;
         assert_eq!(get(app, &address, "", "/").await.0, StatusCode::OK);
         let (status, list) = get(app, NETWORK_HOST, &cookies, "/admin/network/blogs").await;
@@ -312,7 +337,9 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         assert!(list.contains(&address), "the list names its primary domain");
         let members = blog_roles::list_members(&app.db, tenant).await.unwrap();
         assert_eq!(members.len(), 1);
-        assert_eq!(members[0].user_id, owner.id);
+        // The form made a new account of the blog, named as typed.
+        assert_eq!(members[0].name, owner.name);
+        assert_ne!(members[0].user_id, owner.id);
         assert_eq!(members[0].roles, vec!["owner".to_string()]);
 
         // Add a domain.
@@ -472,8 +499,9 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
     });
 }
 
-/// The create form shows a bad machine name and an unknown owner beside
-/// their fields, keeps the values, and creates nothing.
+/// The create form shows a bad machine name and a missing owner username
+/// beside their fields, keeps the values, and creates nothing. (The owner is
+/// a new account of the blog, so no username is "unknown" any more.)
 #[test]
 fn a_refused_blog_is_shown_again_with_its_errors() {
     run_test(async {
@@ -481,9 +509,9 @@ fn a_refused_blog_is_shown_again_with_its_errors() {
         let admin = account(app, "admin", true).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
         let (_, html) = get(app, NETWORK_HOST, &cookies, "/admin/network/blogs").await;
-        let nobody = format!("bg4j_nobody_{}", suffix());
+        let nobody = format!("bg4j_nobody_{}@example.test", suffix());
         let body = format!(
-            "{}&machine_name=Bad+Name&name=X&owner={nobody}&domain=",
+            "{}&machine_name=Bad+Name&name=X&owner=&owner_mail={nobody}&domain=",
             form_fields(&html, "network_blog_create_form")
         );
         let response = app
@@ -503,7 +531,7 @@ fn a_refused_blog_is_shown_again_with_its_errors() {
         assert!(html.contains("href=\"#owner\""), "{html}");
         assert!(html.contains("machine_name-error"));
         assert!(html.contains("owner-error"));
-        assert!(html.contains(&nobody), "the owner typed is kept");
+        assert!(html.contains(&nobody), "the owner address typed is kept");
         let made: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenant WHERE machine_name = $1")
             .bind("Bad Name")
             .fetch_one(&app.db)
@@ -568,6 +596,8 @@ fn the_member_form_never_tells_whether_an_account_exists() {
         let known = account(app, "known", false).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
         let (machine, tenant) = seed_blog(app, "bg4j-m", owner.id).await;
+        // The known account is one of the blog's own: only those are found.
+        app.put_account_on_tenant(known.id, tenant).await;
         let blog_page = format!("/admin/network/blogs/{machine}");
         let unknown = format!("bg4j_nobody_{}", suffix());
 
@@ -710,8 +740,21 @@ fn only_the_network_administrator_on_the_network_host_reaches_the_screens() {
         ];
 
         let admin_cookies = login_as(app, NETWORK_HOST, &admin.name).await;
-        let owner_cookies = login_as(app, NETWORK_HOST, &owner.name).await;
-        let admin_on_blog = login_as(app, &blog_host, &admin.name).await;
+        // An account belongs to one tenant: a blog's owner does not sign in
+        // on the network host, nor the network administrator on a blog's.
+        assert_eq!(
+            login_status(app, NETWORK_HOST, &owner.name).await,
+            StatusCode::UNAUTHORIZED,
+            "a blog's owner on the network host"
+        );
+        assert_eq!(
+            login_status(app, &blog_host, &admin.name).await,
+            StatusCode::UNAUTHORIZED,
+            "the network administrator on a blog's host"
+        );
+        // An administrator of the blog's own signs in there.
+        let blog_admin = account(app, "badmin", true).await;
+        let admin_on_blog = login_as(app, &blog_host, &blog_admin.name).await;
         let owner_on_blog = login_as(app, &blog_host, &owner.name).await;
         for path in &paths {
             assert_eq!(
@@ -723,11 +766,6 @@ fn only_the_network_administrator_on_the_network_host_reaches_the_screens() {
             assert!(
                 matches!(anonymous, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
                 "{path}: anonymous got {anonymous}"
-            );
-            assert_eq!(
-                get(app, NETWORK_HOST, &owner_cookies, path).await.0,
-                StatusCode::FORBIDDEN,
-                "{path}: a blog's owner"
             );
             assert_eq!(
                 get(app, &blog_host, &admin_on_blog, path).await.0,
