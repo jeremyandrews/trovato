@@ -17,16 +17,17 @@ for itself alone, with its apps on a Redis database of their own and its posts
 of an item type of their own; nothing is serialised and its assertion is
 unchanged. A new test,
 `a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement`, clears
-the menus every 5 ms and holds such a group type beside the measurement, and
-requires every warm page to have read its menus from the cache and the pages of
-its posts no group facts; it failed while the measurement shared the process,
+the menus every 25 ms and holds such a group type beside the measurement, and
+requires every sample of every warm page to have read its menus from the cache
+and those of its posts' pages no group facts; it failed while the measurement shared the process,
 and again while its posts were of the shared type. On failure the thousand
 blogs test now prints both statement lists and their difference.
 
 The hunt also found the config menu cache held only 64 entries. Once 64 busy
 blogs' menus were in it, its admission policy refused a newly read blog's
 entry on every request, so that blog read `menu_link` on each one: on a hosted
-network, an extra statement per request on every blog beyond the busiest 64.
-It now holds 100,000, the per blog capacity of the front page and content type
-caches. Two unit tests force it: a new blog read after eighty busy ones loaded
+network with more than 64 busy blogs, an extra statement per request on a blog
+read less often than they are. It is now bounded by what it holds instead, half
+a million links and aliases, so every blog of a large network fits while a few
+blogs with very large menus cannot grow it past that. Unit tests force it: a new blog read after eighty busy ones loaded
 its menus on 21 of 21 reads, and 936 of 1,000 blogs lost their entries.

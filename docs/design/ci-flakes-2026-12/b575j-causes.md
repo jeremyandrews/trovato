@@ -128,15 +128,19 @@ the forcing test below fails without one.
 
 `a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement` runs
 the same measurement with two neighbours in the process the other tests run
-in, for as long as it runs: one calls `invalidate_config_menus()` every 5 ms
-(what an item update does), the other holds a public network group type over
-the fixture item type (what the BG4k tests do). Every warm page the
-measurement kept must have read its menus from the cache, and every page
-showing only the measurement's own posts must have read no group facts. (The
+in, for as long as it runs: one calls `invalidate_config_menus()` every 25 ms
+(what an item update does; more often than a sample takes, so a clear that
+reaches the measurement lands in every sample), the other holds a public
+network group type over the fixture item type (what the BG4k tests do). Every
+sample of every warm page must have read its menus from the cache, and every
+sample of a page showing only the measurement's own posts must have read no
+group facts: each of the twenty, not only the count most of them ran, so a
+clear that reaches a few samples fails it as well as one that reaches most. (The
 single site's front page lists every promoted item of the single site, the
 other tests' included, so whether it reads group facts is theirs to decide.)
 
-It was committed red twice. With only the menu neighbour and the measurement
+It was committed red twice (then checking the most common count's sample of
+each page, and clearing every 5 ms). With only the menu neighbour and the measurement
 still in the binary's process (`f91f35e66`):
 
 ```
@@ -156,6 +160,24 @@ With the fix it passes. In the process measuring alone the generation watcher
 polls every 10 ms, so a bump that reached the measured apps would show on
 every sample; none does.
 
+Each part of the fix is needed on its own. With only the measuring process's
+private Redis taken out (it measures on the shared one, everything else kept),
+the forcing test failed in 3 of 3 runs, and the thousand blogs test beside it
+failed in 2 of them, naming the statement:
+
+```
+assertion `left == right` failed: the statements do not grow with the number of blogs: ...
+only on the last: []; only on the first: [
+    "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? and tenant_id = ?::uuid order by menu_name asc, weight asc, title asc",
+]
+  left: 11
+ right: 12
+```
+
+The neighbour's `Menus` bumps reached the measured apps through the shared
+generation hash and cleared their menus on some samples of one blog and not
+the other's: the CI failure, with its statement named.
+
 ## The fix
 
 `scale_measurement` runs the measurement in a process of its own: the test
@@ -165,10 +187,12 @@ process passes, and prints that process's output either way, so a failure
 still shows both statement lists and their difference.
 
 - No neighbour shares its process, so no in-process clear reaches it.
-- The measured apps use a Redis database of their own (14, and 15 for the
-  forcing test, which runs at the same time; not the generation tests' 12 nor
-  the performance tests' 13), emptied before it starts and after it ends, so
-  no other test's generation bump reaches them. (The measuring process's
+- The measured apps use a Redis database of their own (14, 15 for the
+  forcing test and 11 for the benchmark, which can each run at the same time
+  as the others; not the generation tests' 12 nor the performance tests' 13),
+  emptied before it starts and after it ends, so no other test's generation
+  bump reaches them. `scripts/test-all.sh`, whose lane k uses database k,
+  refuses more than 10 lanes, so no lane shares one of these. (The measuring process's
   watcher can write the generation hash's epoch back in the moment before the
   process exits; the next run empties the database first.)
 - Its posts are of an item type of its own, `bg4j_scale_<random>`, made per
@@ -176,6 +200,19 @@ still shows both statement lists and their difference.
   test holds them. This also keeps the measuring process from removing the
   shared fixture type: the file counts that type's users per process, and the
   measuring process, counting only itself, would delete it under the others.
+- The test sets up the binary's shared app (`host_app`) before it starts the
+  measuring process. On a fresh database that app enables its plugins
+  (comments, categories, audit log) as it starts; a measuring process started
+  meanwhile read the plugins half enabled, kept that for its whole run on a
+  Redis that never heard the rest, and its single site item page ran two
+  statements the blogs' did not (the item type and a comment thread). Run
+  with the forcing test on a fresh database, the thousand blogs test failed
+  in 3 of 3 runs that way; set up first, it passed in 3 of 3. On a database
+  another target had set up already, as in CI, it never showed.
+- The forcing test checks every sample of every page, not only the one the
+  most common count ran, and the measuring process says it finished by
+  printing a line of its own after its check, which the test looks for,
+  rather than relying on libtest's summary.
 
 A fresh scratch database for the measuring process was tried and rejected:
 migrating one took 31.7 s on the Mac Studio (169 kernel and 35 plugin
@@ -210,16 +247,21 @@ Two unit tests in `crates/kernel/src/menu/navigation.rs`, on a cache built as
 - `the_menu_cache_holds_every_blog_of_a_thousand_blog_network`: 1,000 blogs
   inserted once. With 64 entries, **936 of 1,000** lost theirs.
 
-| Busy blogs, read 30 times each | New blog's loads in 21 reads, 64 entries | With 100,000 |
+| Busy blogs, read 30 times each | New blog's loads in 21 reads, 64 entries | With the new bound |
 | --- | --- | --- |
 | 32, 48, 60 | 1 | 1 |
 | 64 | **21** | 1 |
 | 80 | **21** | 1 |
 | 200 | 2 | 1 |
 
-The cache now holds `CONFIG_MENUS_CAPACITY`, 100,000 entries, the per blog
-capacity of the front page and content type caches. Below its capacity `moka`
-admits every entry, and only blogs read within the TTL (300 s) hold one.
+The cache is now bounded by what it holds rather than by how many blogs:
+`CONFIG_MENUS_CAPACITY`, 500,000 units of `config_menus_weight` (one per
+entry, link and alias). That is every blog of a 100,000 blog network with a
+few links each, or 1,000 blogs with 500 each, and at a few hundred bytes a
+link some 150 MB at most; a few blogs with very large menus cannot grow it
+past that (`the_menu_cache_is_bounded_by_what_its_menus_hold`). Below its
+capacity `moka` admits every entry, and only blogs read within the TTL (300 s)
+hold one.
 
 It is not shown to be what CI hit: an instrumented local run of the whole
 target read menus for 40 distinct blogs, so the cache never filled there. It

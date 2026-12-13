@@ -11080,8 +11080,14 @@ async fn anonymous_get(app: &TestApp, host: &str, path: &str) -> StatusCode {
 
 /// The statements of a warm anonymous request: `path` asked once to warm
 /// the caches, then `times` more, each of which must carry its profile.
-/// Returns the statements of the count most of them ran.
-async fn warm_statements(app: &TestApp, host: &str, path: &str, times: usize) -> Vec<String> {
+/// Returns the statements of the count most of them ran, and every sample's
+/// statements in the order they ran.
+async fn warm_statements(
+    app: &TestApp,
+    host: &str,
+    path: &str,
+    times: usize,
+) -> (Vec<String>, Vec<Vec<String>>) {
     assert_eq!(
         anonymous_get(app, host, path).await,
         StatusCode::OK,
@@ -11108,10 +11114,12 @@ async fn warm_statements(app: &TestApp, host: &str, path: &str, times: usize) ->
         .iter()
         .max_by_key(|(len, n)| (**n, std::cmp::Reverse(**len)))
         .expect("at least one sample");
-    samples
-        .into_iter()
+    let usual = samples
+        .iter()
         .find(|sample| sample.len() == *usual)
         .expect("a sample of the usual length")
+        .clone();
+    (usual, samples)
 }
 
 /// The statements of `these` left over once each of `those` has taken away
@@ -11291,13 +11299,15 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
 ///
 /// - one does what every item update, URL alias and menu write of the other
 ///   tests does (empty the process's config menu cache and bump the `Menus`
-///   generation for every server), without pause;
+///   generation for every server) every 25 ms, more often than a sample
+///   takes, so a clear that reached the measurement lands in every sample;
 /// - one holds a public network group type over the fixture item type, as
 ///   the group tests of this file do for seconds at a time, which makes every
 ///   item page of that type on every blog read its group facts.
 ///
-/// Every warm page the measurement keeps must have read its menus from the
-/// cache, and every page showing only its own posts no group facts. It failed
+/// Every sample of every warm page the measurement takes must have read its
+/// menus from the cache, and every sample of a page showing only its own
+/// posts no group facts. It failed
 /// with every warm page reading `menu_link` while the measurement shared the
 /// process and the Redis of the tests beside it, and with the pages of its
 /// posts reading group facts while those posts were of the fixture item type
@@ -11338,7 +11348,7 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     trovato_kernel::menu::invalidate_config_menus();
                     clears += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
                 clears
             })
@@ -11346,13 +11356,13 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
         // What it proves holds on any number of blogs; ten keep it from
         // loading the database the tests beside it time their writes on.
         scale_measurement(NAME, 10, false, |pages| {
-            for (page, statements) in pages.warm_pages() {
+            for (page, sample, statements) in pages.every_sample() {
                 assert!(
                     !statements
                         .iter()
                         .any(|statement| statement.contains(" from menu_link ")),
-                    "the warm {page} read its menus again, so a neighbour's cache \
-                     clear reached the measurement: {statements:#?}"
+                    "the warm {page} read its menus again on sample {sample}, so a \
+                     neighbour's cache clear reached the measurement: {statements:#?}"
                 );
                 // The single site's front page lists every promoted item of
                 // the single site, the other tests' among them, so whether it
@@ -11365,8 +11375,8 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
                     !statements
                         .iter()
                         .any(|statement| statement.contains(" from group_relationship ")),
-                    "the warm {page} read group facts, so a neighbour's group type \
-                     reached the measurement: {statements:#?}"
+                    "the warm {page} read group facts on sample {sample}, so a \
+                     neighbour's group type reached the measurement: {statements:#?}"
                 );
             }
         })
@@ -11388,38 +11398,47 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
 #[ignore = "a benchmark: cargo test --test tenant_isolation_test -- --ignored --nocapture"]
 fn measure_a_thousand_blogs() {
     count_statements();
-    run_test(scale_measurement(
-        "measure_a_thousand_blogs",
-        SCALE_BLOGS,
-        true,
-        |_| {},
-    ));
+    run_test(scale_measurement(BENCHMARK_TEST, SCALE_BLOGS, true, |_| {}));
 }
 
-/// [`ScaleStatements::warm_pages`]'s name for the single site's front page.
+/// [`ScaleStatements::WARM_PAGES`]'s name for the single site's front page.
 const SINGLE_SITE_FRONT_PAGE: &str = "single site front page";
 
 /// The warm statements [`scale_run`] compared.
 struct ScaleStatements {
-    single_item_page: Vec<String>,
-    single_front: Vec<String>,
-    blog_item_page: Vec<String>,
-    blog_front: Vec<String>,
-    last_item_page: Vec<String>,
+    /// Every sample of each page, in [`Self::WARM_PAGES`] order.
+    samples: [Vec<Vec<String>>; 5],
 }
 
 impl ScaleStatements {
-    /// Each warm page measured, named, with its statements.
-    fn warm_pages(&self) -> [(&'static str, &Vec<String>); 5] {
-        [
-            ("single site item page", &self.single_item_page),
-            (SINGLE_SITE_FRONT_PAGE, &self.single_front),
-            ("first blog's item page", &self.blog_item_page),
-            ("first blog's front page", &self.blog_front),
-            ("last blog's item page", &self.last_item_page),
-        ]
+    /// The warm pages measured, by name.
+    const WARM_PAGES: [&'static str; 5] = [
+        "single site item page",
+        SINGLE_SITE_FRONT_PAGE,
+        "first blog's item page",
+        "first blog's front page",
+        "last blog's item page",
+    ];
+
+    /// Every sample of every warm page measured, with the page's name and the
+    /// sample's number: not only the count most samples ran, so a cache clear
+    /// that reached a few samples shows as well as one that reached most.
+    fn every_sample(&self) -> impl Iterator<Item = (&'static str, usize, &Vec<String>)> {
+        Self::WARM_PAGES
+            .into_iter()
+            .zip(&self.samples)
+            .flat_map(|(page, samples)| {
+                samples
+                    .iter()
+                    .enumerate()
+                    .map(move |(n, statements)| (page, n + 1, statements))
+            })
     }
 }
+
+/// What a process measuring alone prints, with the test's name, once its
+/// measurement and check have passed (see [`scale_measurement`]).
+const MEASURED: &str = "scale measurement passed:";
 
 /// The environment variable naming the test a process was started to
 /// measure alone (see [`scale_measurement`]).
@@ -11428,17 +11447,54 @@ const MEASURE_ALONE_ENV: &str = "TROVATO_TEST_MEASURE_ALONE";
 /// The test that measures beside a neighbour clearing caches.
 const NEIGHBOUR_TEST: &str = "a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement";
 
-/// The Redis database the measured apps use: not the one the other tests
-/// share (their writes bump its cache generations), not the generation tests'
-/// (12) and not the performance tests' (13). [`NEIGHBOUR_TEST`] measures at
-/// the same time as the others and has 15, so neither empties the other's;
-/// the thousand blogs test and the benchmark, which never run together, have
-/// 14. Only this target uses them, and a target runs in one lane of a local
-/// run and one shard of CI.
-fn scale_redis_db() -> u32 {
-    match std::env::var(MEASURE_ALONE_ENV) {
-        Ok(name) if name == NEIGHBOUR_TEST => 15,
+/// The benchmark that measures as the thousand blogs test does.
+const BENCHMARK_TEST: &str = "measure_a_thousand_blogs";
+
+/// The Redis database the measurement for the test `name` uses: not the one
+/// the other tests share (their writes bump its cache generations), not the
+/// generation tests' (12) and not the performance tests' (13). Each
+/// measurement has its own, because they can run at once (the benchmark
+/// beside the others under `--include-ignored`) and each empties its
+/// database before and after it measures. `scripts/test-all.sh` keeps its
+/// lanes below all of them.
+fn scale_redis_db_for(name: &str) -> u32 {
+    match name {
+        NEIGHBOUR_TEST => 15,
+        BENCHMARK_TEST => 11,
         _ => 14,
+    }
+}
+
+/// [`scale_redis_db_for`] the test this process measures alone.
+fn scale_redis_db() -> u32 {
+    scale_redis_db_for(&std::env::var(MEASURE_ALONE_ENV).unwrap_or_default())
+}
+
+/// Measurements that can run at the same time never share a Redis database,
+/// which each empties, nor take one the other tests of the suite use.
+#[test]
+fn every_scale_measurement_has_a_redis_database_of_its_own() {
+    let measurements = [
+        "a_thousand_blogs_cost_no_statement_per_request",
+        NEIGHBOUR_TEST,
+        BENCHMARK_TEST,
+    ];
+    let databases: std::collections::BTreeSet<u32> = measurements
+        .iter()
+        .map(|name| scale_redis_db_for(name))
+        .collect();
+    assert_eq!(
+        databases.len(),
+        measurements.len(),
+        "two measurements share a Redis database: {databases:?}"
+    );
+    for db in databases {
+        // 12 and 13 are the generation and performance tests'; 1 to 10 the
+        // lanes of `scripts/test-all.sh`; 0 the default.
+        assert!(
+            (11..=15).contains(&db) && db != 12 && db != 13,
+            "Redis database {db} is another test's or a test lane's"
+        );
     }
 }
 
@@ -11506,8 +11562,15 @@ async fn scale_measurement(name: &str, network: usize, full: bool, check: fn(&Sc
         flush_scale_redis().await;
         defer_cleanup(|| async { flush_scale_redis().await });
         check(&scale_run(full, network).await);
+        println!("{MEASURED} {name}");
         return;
     }
+    // The database as every test of this binary finds it, set up before the
+    // measuring process starts: on a fresh database the shared app enables
+    // its plugins as it starts, and a measuring process started meanwhile
+    // would keep what it read half way through for its whole run, on a Redis
+    // that never hears the rest.
+    let _ = host_app();
     // The name libtest knows the test by: in a CI shard bundle the target is
     // a module of the bundle, and its tests are named under it.
     let exact = match module_path!().split_once("::") {
@@ -11539,10 +11602,13 @@ async fn scale_measurement(name: &str, network: usize, full: bool, check: fn(&Sc
         output.status.success(),
         "{exact} failed in its own process; its output is above"
     );
-    // A name that matched no test would pass on nothing.
+    // A name that matched no test would pass on nothing: the measurement
+    // says it finished, after its check.
     assert!(
-        stdout.contains("test result: ok. 1 passed"),
-        "the process measuring alone ran no test named {exact}"
+        stdout
+            .lines()
+            .any(|line| line == format!("{MEASURED} {name}")),
+        "the process measuring alone never finished measuring {exact}"
     );
 }
 
@@ -11577,9 +11643,10 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
             });
         }
         let single_host = "localhost";
-        let single_item_page =
+        let (single_item_page, single_item_samples) =
             warm_statements(single, single_host, &format!("/item/{single_item}"), 20).await;
-        let single_front = warm_statements(single, single_host, "/", 20).await;
+        let (single_front, single_front_samples) =
+            warm_statements(single, single_host, "/", 20).await;
 
         // One blog first, then 999 more: the count must not move with the
         // number of blogs.
@@ -11657,11 +11724,11 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
             }
         }
 
-        let blog_item_page =
+        let (blog_item_page, blog_item_samples) =
             warm_statements(host, &hosts[0], &format!("/item/{}", items[0]), 20).await;
-        let blog_front = warm_statements(host, &hosts[0], "/", 20).await;
+        let (blog_front, blog_front_samples) = warm_statements(host, &hosts[0], "/", 20).await;
         let last = network - 1;
-        let last_item_page =
+        let (last_item_page, last_item_samples) =
             warm_statements(host, &hosts[last], &format!("/item/{}", items[last]), 20).await;
 
         println!(
@@ -11708,11 +11775,13 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
              {blog_front:#?} against {single_front:#?}"
         );
         let measured = ScaleStatements {
-            single_item_page,
-            single_front,
-            blog_item_page,
-            blog_front,
-            last_item_page,
+            samples: [
+                single_item_samples,
+                single_front_samples,
+                blog_item_samples,
+                blog_front_samples,
+                last_item_samples,
+            ],
         };
         if !full {
             return measured;
