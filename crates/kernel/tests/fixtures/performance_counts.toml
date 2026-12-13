@@ -769,9 +769,9 @@ sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["admin_user_edit.admin.post".statements."select:users:fb08b630"]
+["admin_user_edit.admin.post".statements."select:users:a3bdc317"]
 count = 1
-sql = "select * from users where lower(mail) = lower($?)"
+sql = "select * from users where lower(mail) = lower($?) and tenant_id = $?"
 
 ["admin_user_edit.admin.post".statements."update:users:a2af4bfa"]
 count = 1
@@ -2637,9 +2637,9 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 count = 1
 sql = "insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)"
 
-["registration_form.anonymous.post".statements."insert:users:06d838cd"]
+["registration_form.anonymous.post".statements."insert:users:e09100cd"]
 count = 1
-sql = "insert into users (id, name, pass, mail, is_admin, status, display_name, pass_changed) values ($?, case when $? = ? then null else now() end) returning *"
+sql = "insert into users (id, name, pass, mail, is_admin, status, display_name, pass_changed, tenant_id) values ($?, case when $? = ? then null else now() end, $?) returning *"
 
 ["registration_form.anonymous.post".statements."select:access_rule:f9b8c6cf"]
 count = 3
@@ -2661,17 +2661,17 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
 
+["registration_form.anonymous.post".statements."select:users:02f3357e"]
+count = 1
+sql = "select * from users where lower(name) = lower($?) and tenant_id = $?"
+
 ["registration_form.anonymous.post".statements."select:users:37216782"]
 count = 2
 sql = "select * from users where id = $?"
 
-["registration_form.anonymous.post".statements."select:users:e3325f51"]
+["registration_form.anonymous.post".statements."select:users:a3bdc317"]
 count = 1
-sql = "select * from users where lower(name) = lower($?)"
-
-["registration_form.anonymous.post".statements."select:users:fb08b630"]
-count = 1
-sql = "select * from users where lower(mail) = lower($?)"
+sql = "select * from users where lower(mail) = lower($?) and tenant_id = $?"
 
 ["search.anonymous.cold"]
 queries = 18
@@ -2911,9 +2911,9 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 count = 1
 sql = "insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)"
 
-["signup.anonymous.post".statements."insert:users:06d838cd"]
+["signup.anonymous.post".statements."insert:users:e09100cd"]
 count = 1
-sql = "insert into users (id, name, pass, mail, is_admin, status, display_name, pass_changed) values ($?, case when $? = ? then null else now() end) returning *"
+sql = "insert into users (id, name, pass, mail, is_admin, status, display_name, pass_changed, tenant_id) values ($?, case when $? = ? then null else now() end, $?) returning *"
 
 ["signup.anonymous.post".statements."select:access_rule:f9b8c6cf"]
 count = 3
@@ -2923,13 +2923,13 @@ sql = "select id, rule_type, pattern, status, created from access_rule where rul
 count = 6
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["signup.anonymous.post".statements."select:users:e3325f51"]
+["signup.anonymous.post".statements."select:users:02f3357e"]
 count = 1
-sql = "select * from users where lower(name) = lower($?)"
+sql = "select * from users where lower(name) = lower($?) and tenant_id = $?"
 
-["signup.anonymous.post".statements."select:users:fb08b630"]
+["signup.anonymous.post".statements."select:users:a3bdc317"]
 count = 1
-sql = "select * from users where lower(mail) = lower($?)"
+sql = "select * from users where lower(mail) = lower($?) and tenant_id = $?"
 
 ["spread_carousel_20.anonymous.cold"]
 queries = 16

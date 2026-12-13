@@ -869,7 +869,7 @@ pub async fn import_config_with_env(
 
     // Phase 2: resolve every reference the set makes, before writing anything.
     validate_references(storage, pool, &mut parsed, &mut failures).await;
-    validate_gather_feeds(storage, &parsed, &mut failures).await;
+    validate_gather_feeds(storage, pool, &parsed, &mut failures).await;
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
@@ -1351,54 +1351,120 @@ async fn blog_rows(
 
 /// Refuse a gather in the set whose feed path, or derived Atom path, another
 /// gather's feed already declares or derives: the check the admin form runs
-/// ([`crate::gather::GatherService::validate_feed_paths`]), against the
+/// ([`crate::gather::GatherService::feed_path_refusals`]), against the
 /// gathers as they will stand once the set is written (the stored ones, each
 /// replaced by the set's copy of the same id, and the set's new ones).
+///
+/// Compared by audience, in the mode the install runs
+/// ([`ConfigStorage::host_mode`]): a stored gather keeps its owner, a new one
+/// takes the import's ([`super::DirectConfigStorage::new_gather_owner`]: the
+/// `--blog` blog, or shared). In `host` mode a blog's own gather meets the
+/// shared gathers and that blog's own alone, as on its host; on a single site
+/// every gather meets every other.
 async fn validate_gather_feeds(
     storage: &dyn ConfigStorage,
+    pool: &PgPool,
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
     let Some(incoming) = parsed.get(entity_types::GATHER_QUERY) else {
         return;
     };
-    let incoming: Vec<(&str, &GatherQuery)> = incoming
+    let every: Vec<(&str, &GatherQuery)> = incoming
         .iter()
         .filter_map(|pe| Some((pe.filename.as_str(), pe.entity.as_gather_query()?)))
         .collect();
-    if incoming.iter().all(|(_, q)| q.display.feed.is_none()) {
+    // Only a gather with a feed is checked; every one in the set replaces
+    // its stored copy.
+    let incoming: Vec<(&str, &GatherQuery)> = every
+        .iter()
+        .copied()
+        .filter(|(_, q)| q.display.feed.is_some())
+        .collect();
+    if incoming.is_empty() {
         return;
     }
+    let read_failed = |failures: &mut Vec<ConfigImportFailure>, e: &dyn std::fmt::Display| {
+        failures.push(ConfigImportFailure {
+            filename: "(gather queries)".to_string(),
+            error: format!("failed to read the stored gathers: {e:#}"),
+        });
+    };
     let stored = match storage.list(entity_types::GATHER_QUERY, None).await {
         Ok(stored) => stored,
-        Err(e) => {
-            failures.push(ConfigImportFailure {
-                filename: "(gather queries)".to_string(),
-                error: format!("failed to read the stored gathers: {e:#}"),
-            });
-            return;
-        }
+        Err(e) => return read_failed(failures, &e),
     };
-    let replaced: HashSet<&str> = incoming.iter().map(|(_, q)| q.query_id.as_str()).collect();
-    let mut after: Vec<GatherQuery> = stored
+    let owners: HashMap<String, Option<Uuid>> = match sqlx::query_as::<_, (String, Option<Uuid>)>(
+        "SELECT query_id, tenant_id FROM gather_query",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(e) => return read_failed(failures, &e),
+    };
+    let owner_of = |query_id: &str| match owners.get(query_id) {
+        Some(stored) => *stored,
+        None => super::DirectConfigStorage::new_gather_owner(),
+    };
+    let replaced: HashSet<&str> = every.iter().map(|(_, q)| q.query_id.as_str()).collect();
+    let after: Vec<(GatherQuery, Option<Uuid>)> = stored
         .into_iter()
         .filter_map(ConfigEntity::into_gather_query)
         .filter(|q| !replaced.contains(q.query_id.as_str()))
+        .chain(every.iter().map(|(_, q)| (*q).clone()))
+        .map(|q| {
+            let owner = owner_of(&q.query_id);
+            (q, owner)
+        })
         .collect();
-    after.extend(incoming.iter().map(|(_, q)| (*q).clone()));
+    let audiences = crate::gather::GatherAudiences::split(after);
+    let host_mode = storage.host_mode();
 
+    let mut refused = Vec::new();
     for (filename, query) in &incoming {
-        for error in crate::gather::GatherService::validate_feed_paths(
+        for refusal in crate::gather::GatherService::feed_path_refusals(
             &query.query_id,
             &query.display,
-            &after,
+            owner_of(&query.query_id),
+            &audiences,
+            host_mode,
         ) {
-            failures.push(ConfigImportFailure {
-                filename: (*filename).to_string(),
-                error,
-            });
+            refused.push((*filename, refusal));
         }
     }
+    // Only a refusal naming another blog reads that blog's name.
+    let blogs: Vec<Uuid> = refused.iter().filter_map(|(_, r)| r.other_blog()).collect();
+    let names = blog_machine_names(pool, &blogs).await;
+    let blog_name = |blog: Uuid| {
+        names
+            .get(&blog)
+            .cloned()
+            .unwrap_or_else(|| blog.to_string())
+    };
+    for (filename, refusal) in refused {
+        failures.push(ConfigImportFailure {
+            filename: filename.to_string(),
+            error: refusal.message(&blog_name),
+        });
+    }
+}
+
+/// The machine names (what `--blog` takes) of `blogs`, by id; none read when
+/// `blogs` is empty. A blog missing here is named by its id.
+async fn blog_machine_names(pool: &PgPool, blogs: &[Uuid]) -> HashMap<Uuid, String> {
+    if blogs.is_empty() {
+        return HashMap::new();
+    }
+    sqlx::query_as::<_, (Uuid, String)>("SELECT id, machine_name FROM tenant WHERE id = ANY($1)")
+        .bind(blogs)
+        .fetch_all(pool)
+        .await
+        .map(|rows| rows.into_iter().collect())
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the blogs' names for a refusal");
+            HashMap::new()
+        })
 }
 
 /// Refuse, before anything is written, a gather whose filter names a ranked

@@ -28,7 +28,6 @@ use crate::metrics::{CacheName, Metrics};
 use crate::models::UrlAlias;
 use crate::services::ai_provider::AiProviderService;
 use crate::services::user::UserService;
-use crate::services::vector_store::PgVectorStore;
 use crate::tap::UserContext;
 use anyhow::{Context, Result};
 use moka::sync::Cache;
@@ -92,6 +91,40 @@ struct AccessPaging {
     retry_at: Option<String>,
     /// `page_at` tokens for the pages around this one.
     page_at: std::collections::BTreeMap<u32, String>,
+}
+
+/// One refusal [`GatherService::feed_path_refusals`] found: the collision,
+/// and who owns each side, so the message can say where the other gather
+/// lives.
+#[derive(Debug, Clone)]
+pub struct FeedPathRefusal<'a> {
+    /// The colliding paths and the other gather.
+    pub collision: crate::routes::feed::FeedPathCollision<'a>,
+    /// The blog that owns the other gather, `None` when it is shared.
+    pub other_owner: Option<Uuid>,
+    /// The blog the saved gather will belong to, `None` when shared.
+    pub owner: Option<Uuid>,
+}
+
+impl FeedPathRefusal<'_> {
+    /// The blog the message must name: the other gather's owner when it is
+    /// another blog than the saved gather's. Only a shared gather (or any
+    /// gather outside `host` mode) can meet one.
+    pub fn other_blog(&self) -> Option<Uuid> {
+        self.other_owner.filter(|blog| Some(*blog) != self.owner)
+    }
+
+    /// The refusal text: as it always read for a shared other gather, with
+    /// `on this blog` for one of the same blog, and `on blog '<name>'`
+    /// (`blog_name` of its id) for another blog's.
+    pub fn message(&self, blog_name: &dyn Fn(Uuid) -> String) -> String {
+        let place = match (self.other_owner, self.other_blog()) {
+            (None, _) => String::new(),
+            (Some(_), None) => " on this blog".to_string(),
+            (Some(_), Some(blog)) => format!(" on blog '{}'", blog_name(blog)),
+        };
+        self.collision.message(&place)
+    }
 }
 
 /// Service for executing Gather queries.
@@ -370,16 +403,15 @@ pub struct GatherConfig {
 impl GatherService {
     /// Create a new GatherService.
     ///
-    /// `ai_providers` and `vector_store` back the `SemanticSimilarity` gather
-    /// operator (embed query → pgvector search). Pass `None` for both in builds
-    /// without semantic search; semantic filters then degrade to no-match.
+    /// `ai_providers` embeds the text of a semantic filter for the plugin that
+    /// ranks. Pass `None` in builds without one; semantic filters then degrade
+    /// to no-match.
     pub fn new(
         pool: PgPool,
         categories: Arc<CategoryService>,
         extensions: Arc<GatherExtensionRegistry>,
         config: GatherConfig,
         ai_providers: Option<Arc<AiProviderService>>,
-        vector_store: Option<Arc<PgVectorStore>>,
         metrics: Arc<Metrics>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -404,7 +436,6 @@ impl GatherService {
             access: config.access,
             ranked_providers: ranked::RankedProviders::new(
                 ai_providers,
-                vector_store,
                 config.access.semantic_search_max,
             ),
             item_access: OnceLock::new(),
@@ -439,6 +470,41 @@ impl GatherService {
     /// The blog that owns `query_id`, `None` for a shared gather.
     pub fn owner_of(&self, query_id: &str) -> Option<Uuid> {
         self.owners.read().get(query_id).copied()
+    }
+
+    /// The blog a gather first saved now belongs to (`None` for shared): the
+    /// blog whose host the save is made on, shared anywhere else. What
+    /// [`Self::register_query`] stores for a new gather.
+    pub fn new_query_owner() -> Option<Uuid> {
+        crate::tenant_scope::job_tenant()
+    }
+
+    /// The blog `query_id` belongs to once saved here: what
+    /// [`Self::register_query`] stores. Inside a request's scope that is
+    /// [`Self::new_query_owner`] (a write to a gather another owner holds is
+    /// refused); outside one, a stored gather's own owner, since a save never
+    /// moves a gather. The owner the checks run before a save compare by
+    /// ([`Self::feed_path_refusals`]).
+    pub fn owner_on_save(&self, query_id: &str) -> Option<Uuid> {
+        // Inside a request's scope the write stores the scope's owner or is
+        // refused, whatever owns the id now (`register_query`'s update
+        // guard); only an unscoped write keeps a stored gather's owner. So a
+        // blog's form never compares by another blog's audience.
+        if crate::tenant_scope::current().is_some() {
+            return Self::new_query_owner();
+        }
+        if self.queries.contains_key(query_id) {
+            self.owner_of(query_id)
+        } else {
+            Self::new_query_owner()
+        }
+    }
+
+    /// Every registered query split by owner, whatever the current request's
+    /// host: the audiences the live routes are built from, and what a save is
+    /// checked against.
+    pub fn audiences(&self) -> super::GatherAudiences {
+        super::GatherAudiences::split(self.all_queries_with_owners())
     }
 
     /// Every registered query with the blog that owns it (`None` when shared),
@@ -718,7 +784,7 @@ impl GatherService {
         .bind(&query.plugin)
         .bind(now)
         .bind(now)
-        .bind(crate::tenant_scope::job_tenant())
+        .bind(Self::new_query_owner())
         .bind(crate::tenant_scope::current().is_none())
         .fetch_optional(&self.pool)
         .await
@@ -4064,23 +4130,50 @@ impl GatherService {
         ]
     }
 
-    /// Validate the feed of gather `query_id`, displayed as `display`, against
-    /// every other gather in `others` (which may include the gather's own
-    /// stored copy; it is ignored): one message per feed path whose RSS path,
-    /// or derived Atom path, another gather's feed already declares or
-    /// derives, naming that gather and the path.
+    /// Why `display`'s feed cannot be saved as gather `query_id`, owned by
+    /// `owner` (`None` for shared): each feed path whose RSS path, or derived
+    /// Atom path, another gather's feed already declares or derives, against
+    /// only the gathers of `audiences` it is served beside
+    /// ([`super::GatherAudiences::beside`], the split the live routes are
+    /// built from). In `host` mode two blogs may each declare one feed path,
+    /// and a shared gather's path is held on every blog.
     ///
     /// The one check the admin form and `trovato config import` both run before
     /// a gather is written, so a second feed on a taken path is refused when it
     /// is saved rather than skipped at the next start
     /// ([`crate::routes::feed::plan_feeds`]). Paths of one gather that derive
-    /// the same Atom path share it and are accepted.
-    pub fn validate_feed_paths(
+    /// the same Atom path share it and are accepted. A gather with no feed
+    /// returns at once.
+    pub fn feed_path_refusals<'a>(
         query_id: &str,
         display: &QueryDisplay,
-        others: &[GatherQuery],
-    ) -> Vec<String> {
-        crate::routes::feed::feed_path_conflicts(query_id, display, others)
+        owner: Option<Uuid>,
+        audiences: &'a super::GatherAudiences,
+        host_mode: bool,
+    ) -> Vec<FeedPathRefusal<'a>> {
+        if display.feed.is_none() {
+            return Vec::new();
+        }
+        let beside = audiences.beside(owner, host_mode);
+        let owners: HashMap<&str, Option<Uuid>> = beside
+            .iter()
+            .map(|(query, theirs)| (query.query_id.as_str(), *theirs))
+            .collect();
+        crate::routes::feed::feed_path_collisions(
+            query_id,
+            display,
+            beside.iter().map(|(query, _)| *query),
+        )
+        .into_iter()
+        .map(|collision| FeedPathRefusal {
+            other_owner: owners
+                .get(collision.other.query_id.as_str())
+                .copied()
+                .flatten(),
+            owner,
+            collision,
+        })
+        .collect()
     }
 
     /// Validate a query definition for safety and correctness.
@@ -6506,7 +6599,6 @@ mod tests {
                 max_page_size: 100,
                 access: GatherAccessConfig::default(),
             },
-            None,
             None,
             metrics,
         )

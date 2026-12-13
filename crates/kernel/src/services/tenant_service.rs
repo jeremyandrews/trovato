@@ -25,6 +25,8 @@ pub struct CreatedBlog {
     /// Its primary domain, `{machine_name}.{base_domain}`, when a base
     /// domain is configured.
     pub primary_domain: Option<String>,
+    /// The blog's owner: an account of the blog.
+    pub owner_id: Uuid,
 }
 
 /// Why a request to create a blog or change its domains was refused: what
@@ -88,9 +90,21 @@ pub enum Refusal {
     /// No account has this id.
     #[error("no such user: {0}")]
     NoSuchUser(Uuid),
+    /// The owner's username or address is not one an account may have.
+    #[error("owner {0}")]
+    OwnerInvalid(String),
 }
 
 /// Create a blog: a tenant, its domain row(s), and the owner's membership.
+///
+/// The owner is an account of the blog. When `owner_user_id` names a plain
+/// network account that nothing references (no administrator flag, no
+/// network role, no item, revision, comment, file or configuration revision
+/// of its own on the network), the blog adopts it: the account keeps its id,
+/// name, address and password and belongs to the blog from then on. Any other
+/// account (an operator, one the network or another blog still references)
+/// stays where it is, and the blog gets an account of its own, a copy with a
+/// new id, the same name, display name and address, and no password.
 ///
 /// `machine_name` must be a lowercase ASCII slug (letters, digits, `-`, `_`),
 /// matching the constraint every other machine-name field in the kernel
@@ -107,12 +121,12 @@ pub async fn create_blog(
     network_host: Option<&str>,
     custom_domain: Option<&str>,
 ) -> Result<CreatedBlog> {
-    create_blog_with_id(
+    create_blog_inner(
         pool,
         None,
         name,
         machine_name,
-        owner_user_id,
+        Owner::Adopt(owner_user_id),
         base_domain,
         network_host,
         custom_domain,
@@ -129,6 +143,120 @@ pub async fn create_blog_with_id(
     name: &str,
     machine_name: &str,
     owner_user_id: Uuid,
+    base_domain: Option<&str>,
+    network_host: Option<&str>,
+    custom_domain: Option<&str>,
+) -> Result<CreatedBlog> {
+    create_blog_inner(
+        pool,
+        id,
+        name,
+        machine_name,
+        Owner::Existing(owner_user_id),
+        base_domain,
+        network_host,
+        custom_domain,
+    )
+    .await
+}
+
+/// [`create_blog`] for an owner who has no account yet: the blog is created
+/// with a new account `owner_name` (address `owner_mail`, which may be
+/// empty) of its own, holding no password; `trovato user reset-password
+/// --blog` sets one. The account belongs to the new blog and to no other
+/// tenant.
+#[allow(clippy::too_many_arguments)] // create_blog's arguments, the owner by name
+pub async fn create_blog_with_new_owner(
+    pool: &PgPool,
+    name: &str,
+    machine_name: &str,
+    owner_name: &str,
+    owner_mail: &str,
+    base_domain: Option<&str>,
+    network_host: Option<&str>,
+    custom_domain: Option<&str>,
+) -> Result<CreatedBlog> {
+    create_blog_inner(
+        pool,
+        None,
+        name,
+        machine_name,
+        Owner::New {
+            name: owner_name.trim().to_string(),
+            mail: owner_mail.trim().to_string(),
+        },
+        base_domain,
+        network_host,
+        custom_domain,
+    )
+    .await
+}
+
+/// Move the free network account `source` to the blog `tenant`: whether it
+/// was free. Free is a default tenant account with no administrator flag, no
+/// network role and no row of the network's it authored or owns; the
+/// seeded network membership goes with the move.
+async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) -> Result<bool> {
+    use crate::models::tenant::DEFAULT_TENANT_ID;
+    let moved = sqlx::query(
+        "UPDATE users SET tenant_id = $2 \
+         WHERE id = $1 AND tenant_id = $3 AND NOT is_admin AND id <> $4 \
+           AND NOT EXISTS (SELECT 1 FROM user_roles WHERE user_id = $1) \
+           AND NOT EXISTS (SELECT 1 FROM item WHERE author_id = $1) \
+           AND NOT EXISTS (SELECT 1 FROM item_revision WHERE author_id = $1) \
+           AND NOT EXISTS (SELECT 1 FROM comment WHERE author_id = $1) \
+           AND NOT EXISTS (SELECT 1 FROM file_managed WHERE owner_id = $1) \
+           AND NOT EXISTS (SELECT 1 FROM config_revision WHERE author_id = $1) \
+           AND NOT EXISTS (SELECT 1 FROM user_tenant WHERE user_id = $1 AND tenant_id <> $3)",
+    )
+    .bind(source)
+    .bind(tenant)
+    .bind(DEFAULT_TENANT_ID)
+    .bind(Uuid::nil())
+    .execute(&mut *tx)
+    .await
+    .context("failed to adopt the owner's account")?
+    .rows_affected()
+        > 0;
+    if moved {
+        sqlx::query("DELETE FROM user_tenant WHERE user_id = $1 AND tenant_id = $2")
+            .bind(source)
+            .bind(DEFAULT_TENANT_ID)
+            .execute(&mut *tx)
+            .await
+            .context("failed to end the owner's network membership")?;
+    }
+    Ok(moved)
+}
+
+/// The id of the account a blog holds for the network account `source`:
+/// the same on every run, and different for every blog, so a blog created
+/// again with the same id holds the same account. `trovato generate --demo`
+/// writes the other people of a blog under it.
+pub fn blog_account_id(blog: Uuid, source: Uuid) -> Uuid {
+    Uuid::new_v5(&blog, source.as_bytes())
+}
+
+/// Who owns a blog being created.
+enum Owner {
+    /// An account that exists. It belongs to another tenant than the new
+    /// blog, so the blog gets an account of its own with the same name,
+    /// display name and address, no password, and that is its owner.
+    Existing(Uuid),
+    /// An account that exists: adopted by the blog when it is free (see
+    /// [`create_blog`]), copied as [`Owner::Existing`] otherwise.
+    Adopt(Uuid),
+    /// An account the blog is created with.
+    New { name: String, mail: String },
+}
+
+#[allow(clippy::too_many_arguments)] // create_blog's arguments plus the id
+async fn create_blog_inner(
+    pool: &PgPool,
+    id: Option<Uuid>,
+    name: &str,
+    machine_name: &str,
+    owner: Owner,
     base_domain: Option<&str>,
     network_host: Option<&str>,
     custom_domain: Option<&str>,
@@ -154,15 +282,37 @@ pub async fn create_blog_with_id(
     if let Some(hostname) = &custom_domain {
         refuse_taken(pool, hostname).await?;
     }
+    // The owner's name, address and display name for the blog's own account.
     // The anonymous account (the nil id) has a row but is nobody: it cannot
     // sign in, so it can own nothing.
-    if owner_user_id.is_nil()
-        || crate::models::User::find_by_id(pool, owner_user_id)
-            .await?
-            .is_none()
-    {
-        return Err(Refusal::NoSuchUser(owner_user_id).into());
-    }
+    let (owner_name, owner_mail, owner_display) = match &owner {
+        Owner::Existing(id) | Owner::Adopt(id) => {
+            let row: Option<(String, String, String)> = if id.is_nil() {
+                None
+            } else {
+                sqlx::query_as("SELECT name, mail, display_name FROM users WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?
+            };
+            row.ok_or(Refusal::NoSuchUser(*id))?
+        }
+        Owner::New { name, mail } => {
+            if name.is_empty() {
+                return Err(Refusal::NoSuchUser(Uuid::nil()).into());
+            }
+            if let Err(why) = crate::routes::helpers::validate_username(name) {
+                return Err(Refusal::OwnerInvalid(why.to_string()).into());
+            }
+            if name.eq_ignore_ascii_case("anonymous") {
+                return Err(Refusal::OwnerInvalid("name anonymous is reserved".into()).into());
+            }
+            if !mail.is_empty() && (!mail.contains('@') || mail.chars().any(char::is_whitespace)) {
+                return Err(Refusal::OwnerInvalid("address is not valid".into()).into());
+            }
+            (name.clone(), mail.clone(), String::new())
+        }
+    };
 
     let mut tx = pool.begin().await?;
 
@@ -221,6 +371,30 @@ pub async fn create_blog_with_id(
         }
     }
 
+    // The owner is an account of the blog: made here, never a network one.
+    let adopted = match &owner {
+        Owner::Adopt(source) => adopt_account(&mut tx, *source, tenant.id).await?,
+        _ => false,
+    };
+    let owner_user_id = match &owner {
+        Owner::Adopt(source) if adopted => *source,
+        Owner::Existing(source) | Owner::Adopt(source) => blog_account_id(tenant.id, *source),
+        Owner::New { .. } => Uuid::now_v7(),
+    };
+    if !adopted {
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, is_admin, display_name, tenant_id) \
+             VALUES ($1, $2, '', $3, FALSE, $4, $5)",
+        )
+        .bind(owner_user_id)
+        .bind(&owner_name)
+        .bind(&owner_mail)
+        .bind(&owner_display)
+        .bind(tenant.id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to create the owner's account")?;
+    }
     sqlx::query(
         r#"
         INSERT INTO user_tenant (user_id, tenant_id, is_active, created)
@@ -245,6 +419,7 @@ pub async fn create_blog_with_id(
     Ok(CreatedBlog {
         tenant,
         primary_domain,
+        owner_id: owner_user_id,
     })
 }
 

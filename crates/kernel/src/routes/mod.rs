@@ -11,6 +11,7 @@ pub mod admin_ai_switch;
 pub mod admin_alias;
 pub mod admin_appearance;
 pub mod admin_audit;
+pub mod admin_blog_plugins;
 pub mod admin_config;
 pub mod admin_confirm;
 pub mod admin_content;
@@ -18,7 +19,6 @@ pub mod admin_content_type;
 pub mod admin_dashboard;
 #[cfg(test)]
 mod admin_design_tests;
-pub mod admin_embed;
 pub mod admin_form;
 pub mod admin_language;
 pub mod admin_list;
@@ -78,6 +78,7 @@ pub mod live;
 pub mod lock;
 pub mod mail_preference;
 pub mod mail_webhook;
+pub mod mcp;
 pub mod metrics;
 pub mod oauth;
 pub mod owned_vocabulary;
@@ -186,6 +187,7 @@ pub fn kernel_router(state: &AppState) -> Router<AppState> {
         .merge(file::router(state.files().upload_body_limit()))
         .merge(metrics::router())
         .merge(api_token::router())
+        .merge(mcp::router(state))
         // The AI Assistant's themed page (its API routes are in api_v1).
         .merge(assistant::router())
         // Every kernel JSON route, under /api/v1, with the deprecated aliases.

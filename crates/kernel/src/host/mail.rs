@@ -437,9 +437,10 @@ async fn send_to_user(
     };
 
     let db = &services.db;
-    let address: Option<String> = match sqlx::query_scalar(
-        "SELECT mail FROM users WHERE id = $1 AND status = 1 AND mail <> ''",
-    )
+    let address: Option<String> = match sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT mail FROM users WHERE id = $1 AND status = 1 AND mail <> ''{}",
+        crate::tenant_scope::sql_filter_account("")
+    )))
     .bind(user_id)
     .fetch_optional(db)
     .await

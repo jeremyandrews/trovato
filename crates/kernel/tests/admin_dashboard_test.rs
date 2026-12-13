@@ -534,7 +534,10 @@ fn the_dashboard_says_each_count_once_and_its_cards_lead_to_landing_pages() {
 
         let cards = cards(&html);
         let titles: Vec<&str> = cards.iter().map(|(t, _)| t.as_str()).collect();
-        for group in trovato_kernel::routes::admin_nav::GROUPS {
+        for group in trovato_kernel::routes::admin_nav::GROUPS
+            .iter()
+            .filter(|g| g.group != trovato_kernel::routes::admin_nav::Group::Network)
+        {
             let (_, card) = cards
                 .iter()
                 .find(|(t, _)| t == group.title)

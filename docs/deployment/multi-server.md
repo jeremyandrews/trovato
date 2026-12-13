@@ -109,36 +109,9 @@ The published image, `ghcr.io/jeremyandrews/trovato`, holds under `/app`:
   rules come from its `field_rules` variable
   ([its README](../../plugins/trovato_field_access_ref/README.md)), so a site
   can have field level access rules without building a plugin of its own.
-- `trovato-mcp`, the MCP server: it gives an AI client the site's content as
-  the account behind an API token. It talks to its client over standard input
-  and output and has no network listener, so it runs inside a serving pod,
-  where the pod's environment already names the database, Redis and the
-  plugin and template directories.
 - `templates/` and `static/`.
 
-To run `trovato-mcp`, make an API token at `/user/tokens` as the account the
-client should act as (never an administrator), put it in a Kubernetes Secret
-mounted into the pod as a file (`/etc/trovato-mcp/token` below), and have the
-MCP client start this command:
-
-```sh
-kubectl exec -i deploy/trovato -- /app/trovato-mcp --token-file /etc/trovato-mcp/token
-```
-
-`-i` keeps standard input open, which is the MCP transport; leave out `-t`,
-since a terminal would corrupt it. The server logs to standard error. Read the
-token from a file rather than passing `--token`, which shows in the process
-list, or setting `TROVATO_API_TOKEN` in the Deployment, which every process in
-the pod would see.
-
-Whoever holds the Kubernetes credentials the MCP client launches `kubectl`
-with can run any command in the serving pod, not only `/app/trovato-mcp`:
-`pods/exec` does not restrict the command. That reaches the token file and
-the database and Redis settings in the pod's environment. The API token
-limits what the MCP server does, not what those credentials can do, so give
-them only to an operator who is already trusted with a shell in the pod, and
-scope their role to `pods/exec` on the Trovato Deployment's pods in its
-namespace.
+MCP needs no process of its own: the `trovato` server answers it at `/mcp`, over HTTP, to a client holding an API token (`docs/mcp.md`). Sessions are kept in Redis, so any server answers any request, and a proxy in front must forward `/mcp` unbuffered, with its `Authorization` header.
 
 ## How a change on one server reaches the others
 

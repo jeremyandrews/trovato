@@ -13,9 +13,9 @@ and a sixth holds them to their time budgets (B219, "Compile once" below):
 **Build tests** builds the WASM plugins (`scripts/ci-build-plugins.sh`) and
 every integration test target once, in one cargo invocation
 (`PREBUILD=<manifest> BUNDLE_PARTS=4 ./scripts/ci-test-shard.sh`): the
-kernel's ~400 targets as four bundles, the ten targets of the other packages
-as their own binaries, and the binaries the tests start (`trovato`,
-`trovato-mcp`). It packs them, the manifest that names them and the plugins
+kernel's ~400 targets as four bundles, the targets of the other packages
+as their own binaries, and the binary the tests start (`trovato`).
+It packs them, the manifest that names them and the plugins
 into one artifact, `prebuilt-tests`.
 
 **Test**, four shards. Each shard is one runner with its own Postgres and
@@ -152,7 +152,7 @@ locks (the `static` mutexes at the top of many files) are written for, and what
 a local `cargo test` does.
 
 The integration targets build in a single `cargo test` invocation (Build
-tests', or a shard's own), so a target in another package (`trovato-mcp`)
+tests', or a shard's own), so a target in another package
 does not rebuild the kernel under different features.
 
 ### One bundle per shard
@@ -408,7 +408,7 @@ the largest: each new test file paid about six seconds of compiling
 `tests/common` again, and some 100 were added in a week (see "The shared
 fixture is a library"). Shards 1 and 2 compiled the kernel library twice,
 because their unit step selected the whole workspace and the integration step
-selected packages with `-p`, which resolves other features (trovato-mcp turns
+selected packages with `-p`, which resolves other features (an earlier package turned
 on clap's `env`); `scripts/ci-test-shard.sh` now passes `--workspace`. And
 `@shard4` was 0 though shard 4 builds the kernel library and waits for the
 disk before its first test, so it was planned three minutes of tests too

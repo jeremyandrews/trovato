@@ -2372,9 +2372,12 @@ fn copies_the_conversion_must_not_convert_are_set_aside() {
             .await
             .unwrap();
         let foreign = page(app, LIVE_STAGE_ID, user, "b441 set aside foreign").await;
-        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+        // Content names an author of its own tenant: the anonymous account is
+        // every tenant's.
+        sqlx::query("UPDATE item SET tenant_id = $1, author_id = $3 WHERE id = $2")
             .bind(tenant)
             .bind(foreign.id)
+            .bind(Uuid::nil())
             .execute(&app.db)
             .await
             .unwrap();

@@ -378,6 +378,46 @@ pub fn scoped_sql(sql: &str) -> String {
     sql.replace("/*TENANT*/", &sql_filter("tenant_id"))
 }
 
+/// `sql` with [`sql_filter_account`] where the marker `/*ACCOUNT*/` stands.
+pub fn scoped_account_sql(sql: &str) -> String {
+    sql.replace("/*ACCOUNT*/", &sql_filter_account(""))
+}
+
+/// `" AND ({prefix}tenant_id = '{tenant}' OR {prefix}id = anonymous)"` in a
+/// scope, `""` outside one: the filter that keeps an account read to the
+/// accounts of the request's tenant. The anonymous account (the nil id, one
+/// row on the default tenant) is every tenant's, as it is the author of
+/// content with no owner. `prefix` is `""` or a table alias with its dot.
+pub fn sql_filter_account(prefix: &str) -> String {
+    match tenant() {
+        Some(tenant) => format!(
+            " AND ({prefix}tenant_id = '{tenant}'::uuid OR {prefix}id = '{}'::uuid)",
+            Uuid::nil()
+        ),
+        None => String::new(),
+    }
+}
+
+/// Like [`sql_filter_account`], but outside a scope it keeps the read to the
+/// default tenant (the network's own accounts) instead of reading every
+/// account. For lookups that authenticate or redeem a secret: a token, a
+/// plugin's name read, the MCP server's bearer token.
+pub fn sql_filter_account_strict(prefix: &str) -> String {
+    let tenant = tenant().unwrap_or(DEFAULT_TENANT_ID);
+    format!(
+        " AND ({prefix}tenant_id = '{tenant}'::uuid OR {prefix}id = '{}'::uuid)",
+        Uuid::nil()
+    )
+}
+
+/// `" AND {column} = '{tenant}'"` for the request's tenant, the default
+/// tenant outside a scope. For a token redeemed on a host: the account it
+/// names must belong to that host's tenant.
+pub fn sql_filter_tenant_strict(column: &str) -> String {
+    let tenant = tenant().unwrap_or(DEFAULT_TENANT_ID);
+    format!(" AND {column} = '{tenant}'::uuid")
+}
+
 /// The tags the current request's blog sees, as an `AND` condition on
 /// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags, and
 /// the workflow stages (tags of the `stages` vocabulary), which every blog

@@ -39,6 +39,8 @@ pub struct DirectConfigStorage {
     /// The field kinds the loaded plugins declare, set once at startup
     /// (B314). Shared by every clone.
     field_kinds: Arc<std::sync::OnceLock<crate::content::field_kinds::FieldKinds>>,
+    /// Whether the install resolves blogs by host ([`ConfigStorage::host_mode`]).
+    host_mode: bool,
 }
 
 impl DirectConfigStorage {
@@ -49,7 +51,16 @@ impl DirectConfigStorage {
             files: None,
             plugins: None,
             field_kinds: Arc::new(std::sync::OnceLock::new()),
+            host_mode: false,
         }
+    }
+
+    /// The same storage, for an install that resolves blogs by host (`host`
+    /// mode) when `host_mode`: config import then compares a blog's own
+    /// gathers' feed paths per blog, as the live routes serve them.
+    pub fn with_host_mode(mut self, host_mode: bool) -> Self {
+        self.host_mode = host_mode;
+        self
     }
 
     /// Hold the field kinds the loaded plugins declare, so an import can
@@ -63,6 +74,13 @@ impl DirectConfigStorage {
     pub fn with_plugins(mut self, plugins: PluginConfigSet) -> Self {
         self.plugins = Some(Arc::new(plugins));
         self
+    }
+
+    /// The blog a gather this storage writes for the first time belongs to:
+    /// the `--blog` blog, `None` (shared) otherwise. A stored gather keeps
+    /// its owner. Config import checks feed paths by the same owner.
+    pub fn new_gather_owner() -> Option<Uuid> {
+        crate::tenant_scope::blog_host_tenant()
     }
 
     /// Whether `entity_type` is a table a plugin on disk declares.
@@ -800,8 +818,8 @@ impl DirectConfigStorage {
         .bind(now)
         .bind(now)
         // A blog's own gather under `--blog`; shared (`NULL`) otherwise.
-        .bind(crate::tenant_scope::blog_host_tenant())
-        .bind(crate::tenant_scope::blog_host_tenant().is_some())
+        .bind(Self::new_gather_owner())
+        .bind(Self::new_gather_owner().is_some())
         .execute(&self.pool)
         .await
         .context("failed to save gather query")?;
@@ -1939,6 +1957,10 @@ impl ConfigStorage for DirectConfigStorage {
 
     fn plugins(&self) -> Option<&PluginConfigSet> {
         self.plugins.as_deref()
+    }
+
+    fn host_mode(&self) -> bool {
+        self.host_mode
     }
 
     fn upload_ceiling(&self) -> u64 {

@@ -667,7 +667,7 @@ choices; and the network gets no consent layer of its own.
 | Data | Controller | Why |
 |---|---|---|
 | A blog's content, comments, members' activity on it, its contact messages, its gated scripts and their consent choices | The blog's owner | The owner decides why the blog exists and what it collects |
-| The network account: name, email, password hash, passkeys, sessions, security log, network signup | The network operator | One account works on every blog; no single blog owner decides its purposes |
+| The network account: name, email, password hash, passkeys, sessions, security log, network signup | The network operator | The network operator's own accounts (administrators) belong to the network; a blog's accounts belong to that blog, which its owner decides the purposes of |
 | The same blog data, as stored and served | The operator as the owner's **processor** | The operator hosts it on the owner's behalf and for no purpose of its own (07/2020 para 40, the hosting example) |
 
 If the operator ever used blog data for a purpose of its own (network wide

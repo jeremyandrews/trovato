@@ -56,14 +56,16 @@ impl PasswordResetToken {
     pub async fn find_valid(pool: &PgPool, plain_token: &str) -> Result<Option<Self>> {
         let token_hash = hash_token(plain_token);
 
-        let token = sqlx::query_as::<_, PasswordResetToken>(
+        let token = sqlx::query_as::<_, PasswordResetToken>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT * FROM password_reset_tokens
             WHERE token_hash = $1
               AND expires_at > NOW()
               AND used_at IS NULL
+              AND user_id IN (SELECT id FROM users WHERE true{})
             "#,
-        )
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
+        )))
         .bind(&token_hash)
         .fetch_optional(pool)
         .await
@@ -82,13 +84,15 @@ impl PasswordResetToken {
     pub async fn consume(pool: &PgPool, plain_token: &str) -> Result<Option<Uuid>> {
         let token_hash = hash_token(plain_token);
 
-        let user_id = sqlx::query_scalar::<_, Uuid>(
+        let user_id = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE password_reset_tokens SET used_at = now()
             WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
+              AND user_id IN (SELECT id FROM users WHERE true{})
             RETURNING user_id
             "#,
-        )
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
+        )))
         .bind(&token_hash)
         .fetch_optional(pool)
         .await

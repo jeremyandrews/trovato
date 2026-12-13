@@ -195,18 +195,8 @@ fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
         Refusal::NoSuchUser(_) => {
             ValidationError::field("owner", "No account has this username or email address.")
         }
+        Refusal::OwnerInvalid(why) => ValidationError::field("owner", format!("The owner {why}.")),
     }
-}
-
-/// The account `name_or_mail` names: its exact username, else its email
-/// address. The network administrator may learn whether an account exists.
-/// The anonymous account is never found: it is nobody.
-async fn find_account(state: &AppState, name_or_mail: &str) -> anyhow::Result<Option<User>> {
-    let user = match User::find_by_name(state.db(), name_or_mail).await? {
-        Some(user) => Some(user),
-        None => User::find_by_mail(state.db(), name_or_mail).await?,
-    };
-    Ok(user.filter(|user| !user.id.is_nil()))
 }
 
 /// How a policy is named on the screens.
@@ -229,6 +219,7 @@ struct CreateValues {
     machine_name: String,
     name: String,
     owner: String,
+    owner_mail: String,
     domain: String,
 }
 
@@ -259,13 +250,22 @@ fn create_form(values: &CreateValues) -> crate::form::Form {
         .element(
             "owner",
             FormElement::textfield()
-                .title("Owner")
+                .title("Owner's username")
                 .description(
-                    "The exact username or email address of the account that owns the blog. It holds the blog's owner role.",
+                    "The username of the blog's owner. The blog gets its own account of this name, holding the blog's owner role; it has no password until one is set with `trovato user reset-password --blog`.",
                 )
                 .default_value(values.owner.clone())
                 .max_length(254)
                 .required()
+                .weight(2),
+        )
+        .element(
+            "owner_mail",
+            FormElement::textfield()
+                .title("Owner's email address")
+                .description("Optional. The owner account's address on this blog.")
+                .default_value(values.owner_mail.clone())
+                .max_length(254)
                 .weight(2),
         )
         .element(
@@ -354,6 +354,7 @@ async fn create_blog(
         machine_name: field(&posted, "machine_name"),
         name: field(&posted, "name"),
         owner: field(&posted, "owner"),
+        owner_mail: field(&posted, "owner_mail"),
         domain: field(&posted, "domain"),
     };
     let base_domain = state.runtime().base_domain.as_deref();
@@ -385,24 +386,19 @@ async fn create_blog(
     if values.name.is_empty() {
         errors.push(ValidationError::field("name", "Enter a display name."));
     }
-    let mut owner = None;
     if values.owner.is_empty() {
         errors.push(ValidationError::field(
             "owner",
-            "Enter the owner's username or email address.",
+            "Enter the owner's username.",
         ));
-    } else {
-        match find_account(&state, &values.owner).await {
-            Ok(Some(account)) => owner = Some(account),
-            Ok(None) => errors.push(refusal_error(
-                &Refusal::NoSuchUser(uuid::Uuid::nil()),
-                "domain",
-            )),
-            Err(e) => {
-                tracing::error!(error = %e, "failed to look up the owner");
-                return render_server_error("The blog could not be created.");
-            }
-        }
+    } else if values
+        .owner
+        .eq_ignore_ascii_case(crate::models::user::ANONYMOUS_DISPLAY_NAME)
+    {
+        errors.push(ValidationError::field(
+            "owner",
+            "That username is reserved. Choose another.",
+        ));
     }
     let mut domain = None;
     if !values.domain.is_empty() {
@@ -431,15 +427,12 @@ async fn create_blog(
             Err(Ok(errors)) => return render_list(&state, &session, &user, &values, &errors).await,
             Err(Err(response)) => return response,
         };
-    let Some(owner) = owner else {
-        // `check` passed, so the owner was found.
-        return render_server_error("The blog could not be created.");
-    };
-    match tenant_service::create_blog(
+    match tenant_service::create_blog_with_new_owner(
         state.db(),
         &values.name,
         &values.machine_name,
-        owner.id,
+        &values.owner,
+        &values.owner_mail,
         base_domain,
         network_host,
         domain.as_deref(),
@@ -1377,6 +1370,86 @@ async fn save_policies(
     )
     .await;
     Redirect::to(PLUGINS).into_response()
+}
+
+/// The one statement behind the dashboard counts: blogs, disabled blogs and
+/// blog domains, none counting the network's own tenant. Built with SeaQuery,
+/// which quotes the tenant id it inlines.
+fn counts_sql() -> String {
+    use sea_query::{Alias, Expr, Func, PostgresQueryBuilder, Query, SimpleExpr};
+    let network = crate::models::DEFAULT_TENANT_ID;
+    let count = |table: &str, column: &str, filter: Option<SimpleExpr>| -> SimpleExpr {
+        let mut select = Query::select();
+        select
+            .expr(Func::count(Expr::cust("*")))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new(column)).ne(network));
+        if let Some(filter) = filter {
+            select.and_where(filter);
+        }
+        SimpleExpr::SubQuery(
+            None,
+            Box::new(sea_query::SubQueryStatement::SelectStatement(select.take())),
+        )
+    };
+    Query::select()
+        .expr(count("tenant", "id", None))
+        .expr(count(
+            "tenant",
+            "id",
+            Some(Expr::col(Alias::new("status")).eq(false)),
+        ))
+        .expr(count("tenant_domain", "tenant_id", None))
+        .to_string(PostgresQueryBuilder)
+}
+
+/// The Network card's lines on the network host's dashboard: how many blogs
+/// there are, how many of them are disabled, how many addresses route to a
+/// blog, and how many plugins are offered to blogs.
+///
+/// The three database counts are one statement; the plugins are counted from
+/// the policies held in memory. `None` when the statement fails, which the
+/// dashboard shows as a card with no lines.
+pub async fn dashboard_lines(state: &AppState) -> Option<Vec<super::admin_nav::StatusLine>> {
+    use super::admin_nav::StatusLine;
+    let sql = counts_sql();
+    let (blogs, disabled, domains): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_one(state.db())
+        .await
+        .map_err(|e| tracing::warn!(error = %e, "failed to count the network's blogs"))
+        .ok()?;
+    // Offered to blogs: what a blog's own roles are shown, as
+    // `blog_plugins::offered_to` lists it.
+    let offered = state
+        .network_enabled_plugins()
+        .iter()
+        .filter(|plugin| {
+            matches!(
+                blog_plugins::policy_of(plugin),
+                BlogPolicy::BlogChoice | BlogPolicy::Required
+            )
+        })
+        .count() as i64;
+    let line = |message: UiMessage, waiting: bool| StatusLine { message, waiting };
+    Some(vec![
+        line(
+            UiMessage::new("{count} blog").plural("{count} blogs", blogs),
+            false,
+        ),
+        line(
+            UiMessage::new("{count} blog disabled").plural("{count} blogs disabled", disabled),
+            false,
+        ),
+        line(
+            UiMessage::new("{count} domain").plural("{count} domains", domains),
+            false,
+        ),
+        line(
+            UiMessage::new("{count} plugin offered to blogs")
+                .plural("{count} plugins offered to blogs", offered),
+            false,
+        ),
+    ])
 }
 
 #[cfg(test)]
