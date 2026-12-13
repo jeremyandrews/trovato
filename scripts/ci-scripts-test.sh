@@ -1338,9 +1338,6 @@ img_tree() {
   mkdir -p "$WORK/img/with space/app/plugins/trovato_field_access_ref"
   touch "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm" \
         "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
-  # shellcheck disable=SC2016 # the stub's own $1, on purpose
-  printf '#!/bin/sh\n[ "$1" = --help ]\n' > "$WORK/img/with space/app/trovato-mcp"
-  chmod +x "$WORK/img/with space/app/trovato-mcp"
 }
 img() { DOCKER="$WORK/img/bin/docker" IMG_ROOT="$WORK/img/with space/app" "$ROOT/scripts/ci-check-image-contents.sh" "$@"; }
 img_tree
@@ -1353,12 +1350,6 @@ expect "image: no field access module fails" 1 img x:local
 has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
 img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
 expect "image: no field access manifest fails" 1 img x:local
-img_tree; rm "$WORK/img/with space/app/trovato-mcp"
-expect "image: no trovato-mcp fails" 1 img x:local
-img_tree; chmod -x "$WORK/img/with space/app/trovato-mcp"
-expect "image: a trovato-mcp that is not executable fails" 1 img x:local
-img_tree; printf '#!/bin/sh\nexit 3\n' > "$WORK/img/with space/app/trovato-mcp"
-expect "image: a trovato-mcp whose --help fails, fails" 1 img x:local
 
 # ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
 # A failing unit part must not keep the shard's integration targets from

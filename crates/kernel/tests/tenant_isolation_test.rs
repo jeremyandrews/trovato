@@ -10668,6 +10668,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/redirect/{none}"),
     ("PUT", "/api/v1/redirect/{none}"),
     ("POST", "/api/v1/tokens"),
+    ("POST", "/mcp"),
     ("POST", "/item/add/{type}"),
     ("POST", "/user/data-export"),
     ("POST", "/user/linked-accounts"),
