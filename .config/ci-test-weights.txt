@@ -232,6 +232,7 @@ trovato-kernel::item_form_menu_test 5.3
 trovato-kernel::item_form_roundtrip_test 5.2
 trovato-kernel::item_preview_test 4.6
 trovato-kernel::item_reference_access_test 4.4
+trovato-kernel::item_reference_test 20.1
 trovato-kernel::item_render_parity_test 5.9
 trovato-kernel::item_save_landing_test 4.8
 trovato-kernel::item_scalar_field_label_test 4.3
