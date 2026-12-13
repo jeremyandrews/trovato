@@ -8,7 +8,8 @@ it, "Violations" lists what `main` still does against it, and "Self
 contained part plan" is the work that closes them, ending with a blog moved
 between two installs in CI.
 **Read against:** `origin/main` at `62ea92f3` for the BG57 inventory (every
-violation rechecked in the code at that commit); parts 1 to 11 were read
+violation rechecked in the code at that commit), brought up to date at
+`8a094275` for what BG56 (accounts per blog) landed; parts 1 to 11 were read
 against the commits their own sections name. Informed by
 [bottega-needs.md](bottega-needs.md) rows BL-129 to BL-134.
 
@@ -121,7 +122,13 @@ did not create: `item_embeddings` (created only where `pgvector` is
 installed, which the scratch database was not) and the tables of plugins
 that migration did not reach (`book_page`, `doc_ingest_mapping`,
 `doc_ingest_status`, `external_identity`, `pagefind_index_status`,
-`record_event`, `record_leak`, `record_legacy`): 114 tables.
+`record_event`, `record_leak`, `record_legacy`): 114 tables. The
+`trovato_record_ref` tables are a reference plugin's (off by default, but it
+ships). The nine tables of the test plugins under `plugins/test_*`
+(`b71_form_submits`, `b83b_form_submits`, `b83b_refuse_forms`, `bg54_coded`,
+`bg54_note`, `callee_owned`, `tov_club`, `tov_manager`, `tpa_notes`) are test
+fixtures, never on an install, and are not counted; the guard of part S3
+names them as fixtures so it still covers every table a migration creates.
 
 **Kinds.** *blog*: every row is one blog's data. *operator*: the install's
 own, never exported. *both*: the blog's rows are its data, the network's
@@ -133,8 +140,10 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a blog's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 114 tables: 82 blog, 17 both, 15 operator. 65 of them carry a
-violation (several share one). 32 violations in all, each with its part.
+**Counts.** 114 tables: 82 blog, 17 both, 15 operator. 53 of them carry an
+open violation (several share one). 32 violations in all, each with its
+part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
+so 29 are open.
 
 ### Tables
 
@@ -142,11 +151,11 @@ violation (several share one). 32 violations in all, each with its part.
 |---|---|---|---|---|---|
 | `access_rule` | operator | none | - | - | install wide blocklist (decision 2) |
 | `account_audit_key` | operator | none | - | - | one secret row for the erasure ledger |
-| `admin_preference` | blog | `user_id` | via user | V3 | a person's admin screen preferences |
+| `admin_preference` | blog | `user_id` | via user | - | a person's admin screen preferences |
 | `ai_conversation` | blog | `tenant_id` | `tenant_id` | - | part 6 |
 | `ai_proposal` | blog | `conversation_id` | via conversation | - | follows its conversation |
 | `ai_usage_log` | blog | none | via user | V29 | AI spend; budgets read it |
-| `api_tokens` | blog | `user_id` | via user | V3 | moves with its account |
+| `api_tokens` | blog | `user_id` | via user | - | moves with its account |
 | `audit_log` | blog | none (`NETWORK_ONLY_TABLES`) | `tenant_id` | V29 | plugin `trovato_audit_log` |
 | `blog_item_type` | blog | `tenant_id` | `tenant_id` | V7 | no-shadow trigger |
 | `blog_text_format` | blog | `tenant_id` | `tenant_id` | V8 | no-shadow trigger |
@@ -158,12 +167,12 @@ violation (several share one). 32 violations in all, each with its part.
 | `config_revision` | both | `tenant_id` | `tenant_id` | - | settings revisions |
 | `config_stage_association` | blog | `stage_id` | via stage | V12 | no `tenant_id` |
 | `config_translation` | blog | none | `tenant_id` | V18 | plugin `trovato_config_translation` |
-| `data_export_job` | both | `tenant_id` (nullable) | `tenant_id` | - | a member's data export |
+| `data_export_job` | both | `tenant_id` (nullable) | not exported | - | expired before a move; archives under `data-export/` |
 | `doc_ingest_mapping` | blog | none | `tenant_id` | V26 | plugin `trovato_doc_ingest`; keyed by item type |
 | `doc_ingest_status` | blog | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_doc_ingest` |
 | `editing_lock` | blog | `tenant_id` (trigger) | not exported | - | plugin `trovato_content_locking`; transient |
-| `email_verification_tokens` | blog | `user_id` | not exported | V3 | transient; reissued |
-| `erased_account` | blog | `user_id` | via user | V3 | erasure ledger replays on restore |
+| `email_verification_tokens` | blog | `user_id` | not exported | - | transient; reissued |
+| `erased_account` | blog | `user_id` of a deleted account | `tenant_id` (to add) | V3 | the account row is gone, so its blog is not known |
 | `external_identity` | blog | `tenant_id` | `tenant_id` | V26 | plugin `trovato_oidc_login`; not declared in `blog_tables` |
 | `file_managed` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix | V20 | network site files have no prefix |
 | `file_reference` | blog | `tenant_id` | `tenant_id` | - | part 3 |
@@ -197,7 +206,7 @@ violation (several share one). 32 violations in all, each with its part.
 | `not_found_log` | blog | `tenant_id` | `tenant_id` | - | B585 |
 | `oauth_client` | blog | none | `tenant_id` | V26 | plugin `trovato_oauth2` |
 | `pagefind_index_status` | blog | none | rebuilt | V16 | plugin `trovato_search` |
-| `password_reset_tokens` | blog | `user_id` | not exported | V3 | transient |
+| `password_reset_tokens` | blog | `user_id` | not exported | - | transient |
 | `pending_file_erasure` | operator | none | - | - | storage retry queue |
 | `plugin_blog_policy` | operator | none | - | - | catalogue policy |
 | `plugin_migration` | operator | none | - | - | plugin schema versions |
@@ -205,14 +214,14 @@ violation (several share one). 32 violations in all, each with its part.
 | `plugin_queue` | both | `tenant_id`; NULL network | not exported | - | drained before a move |
 | `plugin_status` | operator | none | - | - | catalogue enablement |
 | `plugin_tenant` | blog | `tenant_id` | `tenant_id` | - | which plugins the blog runs |
-| `recovery_codes` | blog | `user_id` | via user | V3 | account recovery |
-| `recovery_email_challenges` | blog | `user_id` | not exported | V3 | transient |
-| `record_event` | blog | none | - | - | reference plugin `trovato_record_ref` (test fixture) |
-| `record_leak` | blog | none | - | - | reference plugin `trovato_record_ref` (test fixture) |
-| `record_legacy` | blog | none | - | - | reference plugin `trovato_record_ref` (test fixture) |
+| `recovery_codes` | blog | `user_id` | via user | - | account recovery |
+| `recovery_email_challenges` | blog | `user_id` | not exported | - | transient |
+| `record_event` | blog | none | - | - | reference plugin `trovato_record_ref`, off by default |
+| `record_leak` | blog | none | - | - | reference plugin `trovato_record_ref`, off by default |
+| `record_legacy` | blog | none | - | - | reference plugin `trovato_record_ref`, off by default |
 | `redirect` | blog | `tenant_id` | `tenant_id` | - | plugin `trovato_redirects`; part 3 |
 | `role_permissions` | both | role | via role | V5 | network roles' grants reach blogs |
-| `roles` | both | `tenant_id`; NULL network | `tenant_id` | V4 | network assignments apply on blogs |
+| `roles` | both | `tenant_id`; NULL network | `tenant_id` | V5 | the network's implicit roles' network only grants reach blogs |
 | `scheduled_timer` | both | none | `tenant_id` | V27 | unique per (owner, name) |
 | `search_chunk` | blog | none | rebuilt | V16 | static index ledger |
 | `search_daily` | blog | `tenant_id` | `tenant_id` | - | part 6 |
@@ -239,19 +248,19 @@ violation (several share one). 32 violations in all, each with its part.
 | `tool_invocation` | blog | none | via user | V29 | assistant tool calls |
 | `tool_proposal` | blog | `tenant_id` | `tenant_id` | - | part 6 |
 | `url_alias` | blog | `tenant_id` | `tenant_id` | - | part 3 |
-| `user_mail_preference` | blog | `user_id` | via user | V3 | opt outs travel |
-| `user_recovery_codes` | blog | `user_id` | via user | V3 | account recovery |
-| `user_roles` | operator | none | - | V4 | network assignments; operators only after BG56 |
-| `user_subscriptions` | blog | `user_id` | via user | V3 | item subscriptions |
-| `user_tenant` | blog | `tenant_id` | `tenant_id` | V1 | membership; BG56 makes it belonging |
+| `user_mail_preference` | blog | `user_id` | via user | - | opt outs travel |
+| `user_recovery_codes` | blog | `user_id` | via user, rehashed | V31 | HMAC keyed from `ENCRYPTION_KEY` |
+| `user_roles` | operator | none | - | - | network assignments; default tenant accounts only (BG56) |
+| `user_subscriptions` | blog | `user_id` | via user | - | item subscriptions |
+| `user_tenant` | blog | `tenant_id` | `tenant_id` | - | membership of the account's own blog (BG56) |
 | `user_tenant_role` | blog | `tenant_id` | `tenant_id` | - | blog assignments |
 | `user_totp` | blog | `user_id` | via user, resealed | V31 | sealed under `ENCRYPTION_KEY` |
-| `users` | both | none | `tenant_id` (BG56) | V1 | network rows are operators |
-| `vote` | blog | none | via item | V17 | no `tenant_id` |
-| `vote_aggregate` | blog | none | via item | V17 | no `tenant_id` |
+| `users` | both | `tenant_id` (BG56) | `tenant_id` | - | network rows are operators |
+| `vote` | blog | none | via item or comment | V17 | no `tenant_id` |
+| `vote_aggregate` | blog | none | via item or comment | V17 | no `tenant_id` |
 | `vote_kind` | blog | none | `tenant_id` | V17 | install wide definitions |
-| `vote_reaction_count` | blog | none | via item | V17 | no `tenant_id` |
-| `webauthn_credentials` | blog | `user_id` | via user | V3 | `rp_id` names the host |
+| `vote_reaction_count` | blog | none | via item or comment | V17 | no `tenant_id` |
+| `webauthn_credentials` | blog | `user_id` | via user | - | `rp_id` names the host |
 | `webhook` | blog | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
 | `webhook_delivery` | blog | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
 
@@ -259,8 +268,8 @@ Network rows that are code shipped (`item_type` and `text_format` rows the
 kernel and plugins seed, the gathers they seed, the `stages` category's
 `live` stage) are the catalogue, read by a blog only by identity and hash;
 network rows an operator wrote are templates, and the network's categories
-and plugin seeded roles are copied into each blog. After part S4 no blog
-reads a network row an operator can change.
+and plugin seeded roles are copied into each blog. No blog reads a network
+row an operator can change once parts S4 to S11 land.
 
 ### File areas
 
@@ -275,6 +284,7 @@ reads a network row an operator can change.
 | A blog's own look | none | blog | only settings (`theme_settings.*`, compiled to `/_theme/{sha}.css`); no blog owned templates or assets | V24 |
 | Stock templates | `TEMPLATES_DIR`, plugin `templates/`, `theme/engine.rs` `ThemeEngine` | operator | one Tera set for the install | V24 |
 | Static files | `STATIC_DIR`, `routes/static_files.rs` `serve_static` | operator | one tree for the install; plugin files filtered by `active_here` | V24 |
+| Members' data exports | `services/data_export.rs` (`local://data-export/{random}/part-N.zip`) | blog (not exported) | outside the blog's prefix; a move expires the blog's export jobs and their archives first (S28) | - |
 | Plugin code | `PLUGINS_DIR` | operator | the catalogue | - |
 | Static search index | `PAGEFIND_OUTPUT_DIR` | blog (rebuilt) | one bundle; off in `host` mode | V16 |
 | Data directory | `DATA_DIR` | operator | writable scratch | - |
@@ -298,6 +308,7 @@ move has to plan for:
 | `JWT_SECRET` | operator | signs OAuth tokens; a moved blog's OAuth clients issue new tokens | - |
 | `SMTP_*`, `SLOT_MAIL_TRANSPORT*`, `MESSAGE_SENDER` | operator | transport; the blog's name is the sender name since BG52a | - |
 | `TENANT_RESOLUTION_METHOD`, `NETWORK_HOST`, `BASE_DOMAIN`, `DOMAIN_CHECK_SECRET` | operator | routing; a blog's domains are rows (`tenant_domain`) and move | - |
+| `GATHER_MAX_PAGE_SIZE` | operator | caps every gather's page; a target with a lower cap pages a moved blog's gathers differently, so the export's manifest records it and the import refuses a lower one | - |
 | `CRON_*`, `TIMER_*`, `MAIL_*`, `MESSAGE_*` limits, `CACHE_TTL*`, `PLUGIN_*` limits, rate limits | operator | shared budgets: see "Noisy neighbours" | - |
 
 `site_config` rows are the other settings. The network site's rows are
@@ -307,7 +318,9 @@ rows are its data. The violation is the fallback: `SiteConfig::get_for_tenant`
 (`models/site_config.rs`) answers the network's row when the blog has none,
 and its callers (`host/variables.rs`, `routes/external_login.rs`,
 `services/doc_convert.rs`, `services/mail_worker.rs`) read the network's
-value live; registration (`RegistrationMode::load`, `user_registration`,
+value live; `gather/gather_service.rs` `site_items_per_page` reads
+`items_per_page` with `SiteConfig::get` (the network's row) into one cached
+value for every blog; registration (`RegistrationMode::load`, `user_registration`,
 `notify_admin_on_register` in `routes/auth.rs`) and comment settings
 (`comment_default_status`, `comment_trust_threshold`,
 `comment_notify_authors` in `models/comment.rs`) read the network's row only
@@ -323,8 +336,8 @@ value live; registration (`RegistrationMode::load`, `user_registration`,
 | Gather distinct values, outbound aliases | `gather/gather_service.rs` | blog | keyed `(blog, key)` | - |
 | Live routes | `routes/live.rs` `RouteSet`, `FeedAudiences` | blog | one router per blog that owns gathers, one shared | V9 |
 | Categories and tags | `gather/category_service.rs` | blog | keyed `(blog, category)`; reads the network's categories through `sql_filter_shared` | V11 |
-| Permission cache | `permissions.rs` `user_cache` | blog | keyed `(blog, user)`; holds network assignments too | V4 |
-| Users | `services/user.rs` cache | both | install wide (accounts are global until BG56) | V1 |
+| Permission cache | `permissions.rs` `user_cache` | blog | keyed `(blog, user)`; on a blog, the network's implicit roles' network only grants too | V5 |
+| Users | `services/user.rs` cache | both | by account id; each account is one tenant's since BG56 | - |
 | Items | `content/item_service.rs` cache | blog | by item id, checked against the blog | - |
 | URL aliases, redirects, navigation | `middleware/path_alias.rs` `EXACT_ALIASES`, `services/redirect.rs` `RedirectCache`, menu cache | blog | keyed by blog | - |
 | Front page | `routes/front.rs` `FrontPageConfig` | blog | per blog since BG52a | - |
@@ -338,6 +351,8 @@ value live; registration (`RegistrationMode::load`, `user_registration`,
 | Page builder components | `content/page_builder_components.rs` `ComponentRegistry` | operator | built from plugins enabled at startup, not filtered | V28 |
 | Plugin tools, admin navigation | `tools/plugin.rs` `PluginTools`, `plugin/admin_nav_registry.rs` `AdminNavRegistry` | operator | not filtered per blog | V28 |
 | Record types | `content/record_type.rs` `RecordTypeRegistry` | operator | not filtered per blog | V28 |
+| API description | `state.rs` `openapi` (built from every menu; rebuilt by `set_plugin_route_skips` with the shared skips), served by `routes/api_v1.rs` `openapi_spec` | operator | one document for every host: it lists routes of plugins a blog does not run | V28 |
+| Page size | `gather/gather_service.rs` `site_page_size` | blog | one cached value, the network's | V19 |
 | Plugin templates | `theme/engine.rs` `ThemeEngine.tera` | operator | every plugin's templates loaded for every blog | V28 |
 | Image styles | `services/image_style.rs` `load_style` | blog | install wide (`image_style` has no `tenant_id`) | V26 |
 | Translations, languages | `services/locale.rs` `LocaleService`, `middleware/language.rs` `LanguageSet` | blog | install wide; `prefix_default` from the network's row | V18 |
@@ -363,9 +378,10 @@ catalogue's, and no operator written gather reaches it.
 
 ### Redis
 
-Sessions (`session.rs` `create_session_layer`, keyed by session id, holding
-the user id only, and `services/session_registry.rs` `user_sessions:{user}`)
-are install wide and not bound to a blog (V2); they are never exported (a
+Sessions (`session.rs` `create_session_layer`, keyed by session id, and
+`services/session_registry.rs` `user_sessions:{user}`) are one store for the
+install, and since BG56 a session answers only on its account's own tenant
+(V2, closed); they are never exported (a
 moved blog's people sign in again). Rate limit buckets, login lockout, OAuth
 codes, batches, mail webhook tokens, the cron lock and the cache generations
 (`cache:gen`) are operator install and shared (see "Noisy neighbours"). The
@@ -393,27 +409,35 @@ within each group by what breaks a move.
 
 **Accounts and roles**
 
-- **V1. Accounts are install wide.** `users` has no `tenant_id`;
+- **V1. Accounts are install wide. Closed by BG56** (`8a094275`, migration
+  `20261231002300_user_tenant.sql`): every account has a tenant, names and
+  addresses are unique within it, and `import --blog` takes `user` records.
+  What `main` did before: `users` had no `tenant_id`;
   `idx_users_name_unique` and `idx_users_mail_unique` are install wide
   (`20260223000004_username_case_insensitive.sql`,
   `20260223000005_email_case_insensitive.sql`); `models/user.rs`
   `find_by_name` and `find_by_mail` read every account; `import/user.rs`
-  `require_network` refuses `user` records for a blog; `user_tenant` is
-  membership, not belonging. Part S1 (BG56).
-- **V2. Sessions are not bound to a blog.** `session.rs`
-  `create_session_layer` stores the user id only; nothing compares the
-  session's account with the request's blog. Part S1 (BG56).
-- **V3. Account data keyed by user alone** (`api_tokens`,
-  `webauthn_credentials`, `user_totp`, `user_recovery_codes`,
-  `recovery_codes`, `user_mail_preference`, `user_subscriptions`,
-  `admin_preference`, `erased_account`, the reset and verification tokens):
-  it follows its account once V1 is closed and is exported through it.
-  Parts S1 and S29.
-- **V4. Network assignments apply on every blog.** `models/role.rs`
-  `Role::get_user_permissions` reads `user_roles` with no blog filter ("on
-  every blog alike"), and `permissions.rs` `load_access` lets `users.is_admin`
-  through on every host. A blog's people get grants the blog does not hold.
-  Part S2.
+  `require_network` refused `user` records for a blog. Part S1 (BG56).
+- **V2. Sessions were not bound to a blog. Closed by BG56:** a session whose
+  account belongs to another tenant is signed out on that host. Part S1
+  (BG56). Sessions are still never exported: a moved blog's people sign in
+  again.
+- **V3. The erasure ledger cannot name its blog.** Account data keyed by
+  user (`api_tokens`, `webauthn_credentials`, `user_totp`,
+  `user_recovery_codes`, `recovery_codes`, `user_mail_preference`,
+  `user_subscriptions`, `admin_preference`) follows its account since BG56
+  and is exported through it. `erased_account` cannot be: it holds only the
+  deleted account's `user_id` and `erased_at`
+  (`20261231001800_erased_account.sql`), and `models/user.rs` deletes the
+  `users` row, so nothing says which blog the erasure was on. It needs the
+  account's tenant recorded when the account is erased, so a moved blog
+  keeps replaying its own erasures on a restored backup. Part S26.
+- **V4. Network assignments applied on every blog. Closed by BG56:**
+  `models/role.rs` `Role::get_user_permissions` still reads `user_roles` with
+  no blog filter, and `permissions.rs` still honours `users.is_admin`, but
+  since BG56 only default tenant accounts hold either (triggers on
+  `user_roles`), and they do not sign in on a blog's host. Part S1 (BG56);
+  S2 asserts it on a blog host.
 - **V5. The network's implicit roles still grant on blogs.**
   `Role::blog_anonymous_permissions` and `implicit_grant_holds_on_blog`
   (`models/role.rs`) add the network `anonymous user` and `authenticated
@@ -472,14 +496,17 @@ within each group by what breaks a move.
   `pagefind_index_status`) for the install; off in `host` mode. Part S12
   (BG70).
 - **V17. Votes.** `vote_kind` is install wide (`votes/kinds.rs`); `vote`,
-  `vote_aggregate` and `vote_reaction_count` have no `tenant_id`. Part S13.
+  `vote_aggregate` and `vote_reaction_count` have no `tenant_id`, and a vote's
+  target is an item or a comment (`target_type`), so a move finds a blog's
+  votes through either (as `services/data_export.rs` does) until they name
+  their blog. Part S13.
 - **V18. Languages and translations.** `language`, `locale_string`
   (`trovato_locale`) and `config_translation` (`trovato_config_translation`)
   are install wide; `middleware/language.rs` `LanguageSet` is one set and
   reads `prefix_default` from the network's row. Part S14.
 - **V19. Settings that fall back to the network.** See "Settings" above:
-  `SiteConfig::get_for_tenant` falls back; registration and comment
-  settings are the network's only. Part S15 (BG52a did name, slogan, front
+  `SiteConfig::get_for_tenant` falls back; registration, comment settings
+  and the gather page size (`site_items_per_page`) are the network's only. Part S15 (BG52a did name, slogan, front
   page and plugin variables).
 
 **Files and look**
@@ -518,23 +545,30 @@ within each group by what breaks a move.
 - **V28. Startup registries are not per blog** (see "Caches and
   registries": declared permissions, assistant scopes, page builder
   components, plugin tools, admin navigation, record types, plugin
-  templates). Part S25 (BG50's list).
+  templates, and the API description `routes/api_v1.rs` serves). Part S25
+  (BG50's list).
 - **V29. Logs without a blog.** `audit_log` (`trovato_audit_log`, kept off
   blog hosts by `tenant_scope::NETWORK_ONLY_TABLES`), `ai_usage_log` and
   `tool_invocation` have no `tenant_id`, so a blog's audit trail and AI spend
   cannot move with it. `system_log` and `security_audit_log` stay operator
   logs. Part S26.
 - **V30. Links and origins from `SITE_URL`.** Account mail links
-  (`routes/password_reset.rs`, `routes/auth.rs`), the WebAuthn relying party
+  (`routes/password_reset.rs`, `routes/auth.rs`) name the blog's own address
+  since BG56 (`AppState::base_url`). Still open: the WebAuthn relying party
   (`services/webauthn.rs` `build_webauthn_with`) and the form action origin
   (`content/filter.rs` `SITE_ORIGIN`, `site_relative_action`). Part S27
   (with BG39 and BG40).
 
 **Moving**
 
-- **V31. Secrets sealed under the install's key.** `user_totp.secret` is
-  sealed by `secret_box.rs` `SecretBox` under `ENCRYPTION_KEY`; another
-  install cannot open it. Part S29 reseals on export.
+- **V31. Secrets bound to the install's key.** `user_totp.secret` is sealed
+  by `secret_box.rs` `SecretBox` under `ENCRYPTION_KEY`, and each
+  `user_recovery_codes` hash is an HMAC under a key derived from it
+  (`services/totp.rs` `hash_recovery_code`); another install can open
+  neither. A sealed secret can be resealed on export, but a recovery code
+  hash cannot be recomputed without the code. Part S27 keys each account's
+  recovery code hashes with a random per account key, stored sealed, so the
+  key moves like the TOTP secret; part S29 reseals both on export.
 - **V32. No way to move a blog.** `trovato blog` (`BlogAction` in
   `main.rs`) has `create`, `member`, `role`, `domain`, `disable`, `enable`
   and `plugin`; no read only window, export, import or delete.
@@ -625,7 +659,13 @@ blogs and multiply start time by five. That is not acceptable.
    its own rows rather than read from the catalogue: 3 categories and 5 roles
    with 16 grants, none of them loaded at start.
 
-So a new blog costs 24 copied rows (about 5 KB, no memory at start), a
+So a new blog costs 24 copied rows (about 5 KB, no memory at start). The
+copies land with the parts that make each key per blog, never before: the
+five roles with S4 (a blog role's storage name already carries its blog),
+the three categories with S8 (until then `category.id` is the install wide
+key), and the network host's copy of an edited catalogue definition with the
+part for its kind (S5 item types, S6 formats, S7 gathers), which drops that
+kind's no-shadow rule. A
 blog's export records which catalogue definitions its content uses with
 their hashes, and an import refuses when the target's catalogue holds a
 different hash. A blog never reads anything the operator can change from a
@@ -699,8 +739,12 @@ operator install and named with its version in the export's manifest
   check refuses the whole load.
 - **Rendering.** A blog with a child theme renders with a Tera instance of
   its own, built on first use from the base theme's templates plus the
-  blog's overrides, cached in a bounded per blog cache keyed by blog and the
-  set's content hash. The blog's templates are never added to the shared
+  blog's overrides, cached keyed by blog and the set's content hash in one
+  process wide cache bounded by entries and by an estimate of their bytes
+  (a setting), least recently used first out, so a server's memory for
+  child themes stays bounded however many themed blogs it serves; an
+  evicted blog's theme is built again on its next request. S19 measures one
+  instance's size and the rebuild time at 1,000 themed blogs. The blog's templates are never added to the shared
   `ThemeEngine`, so no template of one blog can be reached, included or
   extended from another. Assets are served at `/_theme/{hash}/{path}` on the
   blog's own host only, with the immutable cache headers the stylesheet
@@ -726,38 +770,62 @@ plan.
 The move is the operator's, run from the CLI on both installs. The commands
 (BG58 named the same; these are the design's):
 
-1. `trovato blog freeze <blog>` on the source starts the read only window:
-   every request is served from what is stored, every write (a form post, an
-   API write, a sign in that would write, a plugin write) answers `503` with
-   `Retry-After` and a plain message, and the blog's queued jobs, timers and
-   `tap_cron` work pause. Outboxes drain. `trovato blog thaw <blog>` ends it.
+1. `trovato blog freeze <blog>` on the source starts the read only window,
+   in two steps. First it closes the blog to new work: every request is
+   served from what is stored, every write (a form post, an API write, a sign
+   in that would write, a plugin write) answers `503` with `Retry-After` and
+   a plain message, and nothing new is queued, mailed or scheduled for the
+   blog. Then it drains: the blog's jobs already queued or running, its timers
+   already due and its outboxes run to the end (a job that fails is dead
+   lettered as usual and listed), its members' data export jobs are expired
+   with their archives, and only then are the blog's workers, timers and
+   `tap_cron` paused and the blog marked frozen. The command waits for the
+   drain and reports what ran and what was dead lettered. `trovato blog thaw
+   <blog>` ends the window.
 2. `trovato blog export <blog> --out <dir>` refuses unless the blog is
-   frozen and its queues and outboxes are empty. It writes `manifest.json`
+   frozen (which means drained: its queues and outboxes are empty). It
+   writes `manifest.json`
    (format version, kernel version, newest kernel migration applied, each
    plugin the blog runs with its version and newest migration, the catalogue
    definitions the blog uses with their hashes, the base theme and its
-   version, the blog's id, machine name and domains, per table row counts and
+   version, `GATHER_MAX_PAGE_SIZE`, the effective plugin set (every plugin
+   that runs on the blog, by policy and the blog's rows), the blog's id,
+   machine name and domains, per table row counts and
    SHA-256, per file SHA-256), one JSON Lines file per blog data table of
    the Inventory in its order, each in primary key order (two exports of an
-   unchanged blog differ only in the timestamp), the blog's files under its
+   unchanged blog differ only in the timestamp and in the resealed secrets,
+   whose envelopes are drawn fresh each time and are left out of the
+   comparison: the manifest checksums the plaintext's SHA-256 for them, not
+   the envelope), the blog's files under its
    prefix, and its plugins' rows from every table they declare per blog.
    Rows the Inventory marks "not exported" and every operator row are left
    out; so are sessions. A sealed secret (V31) is opened and sealed again
    under a transfer key the operator passes (`--transfer-key-file`), never
-   written in the clear. While any table the Inventory lists as blog data
+   written in the clear; so is each account's recovery code key (S27). While any table the Inventory lists as blog data
    cannot yet be read for one blog (a part below not landed), the export
    refuses and names it, rather than move part of a blog.
 3. Copy the directory to the target (an object store copy of one prefix on
    AWS: `aws s3 sync` of `{S3_PREFIX}/{blog}`).
 4. `trovato blog import <dir> [--transfer-key-file]` on the target checks the
    manifest first: the same kernel version and newest migration, every plugin
-   the blog runs present at the same version, every catalogue hash and the
-   base theme present, every checksum matching, and no id of the export held
-   anywhere on the target (all collisions listed). Then it stores the files
-   under the prefix, writes every row in one transaction, creates the blog
-   disabled, checks counts and checksums against the manifest, and leaves it
-   disabled. A failure leaves the target as it was (the files it stored are
-   removed).
+   the blog runs present at the same version, the same effective plugin set
+   (each plugin's policy on the target, with the blog's `plugin_tenant` rows,
+   must run exactly the plugins the manifest lists: a plugin `required` on
+   the target that the blog did not run, or one `network_only` there that it
+   did, refuses), every catalogue hash and the base theme present, a
+   `GATHER_MAX_PAGE_SIZE` no lower, every checksum matching, and no
+   collision: each row is checked against every unique key of its table on
+   the target, `tenant_id` included where the key has it, so a row collides
+   only where it would be refused (the blog's own `tags` category does not
+   collide with another blog's; its id, an item's id or an account's does).
+   All collisions are listed. The child theme is put through the same checks
+   `trovato blog theme load` makes, and the import is operator run, which is
+   the theme loader's trust. The target's file prefix for the blog must hold
+   no object: the import refuses otherwise, stores each file with an
+   exclusive create, and on failure removes only the objects it created.
+   Then it writes every row in one transaction, creates the blog disabled,
+   checks counts and checksums against the manifest, and leaves it disabled.
+   A failure leaves the target as it was.
 5. `trovato blog enable <blog>` on the target; point the domains' DNS (or
    the ingress) at the target; the custom domains' certificates are issued
    there on demand as for any new domain.
@@ -813,46 +881,48 @@ written work it continues, replaces or must merge beside.
 
 | Part | Goal | Files | Depends on | Size | Overlaps |
 |---|---|---|---|---|---|
-| S1 | Every account belongs to one tenant: names unique per tenant, sessions per tenant, operators on the network, `import --blog` takes `user` records, existing installs split shared accounts (V1, V2, V3) | `models/user.rs`, `import/user.rs`, `session.rs`, migrations | - | written prompt | is BG56 |
-| S2 | Network roles stop at the network host: on a blog host effective roles are the blog's own only (`user_roles` and `is_admin` not read there); a network only permission an operator allows a blog (`use ai`) is granted to the blog's own role by the operator, and the network's implicit roles grant nothing on a blog (V4, V5) | `permissions.rs`, `models/role.rs` (`get_user_permissions`, `blog_anonymous_permissions`, `implicit_grant_holds_on_blog`), migration seeding the operator allowed grants into each blog's implicit roles | S1 | 1.5 h | builds on BG52b; BG56 decision 5 |
+| S1 | Every account belongs to one tenant: names unique per tenant, sessions per tenant, operators on the network, `import --blog` takes `user` records, existing installs split shared accounts (V1, V2, V3) | `models/user.rs`, `import/user.rs`, `session.rs`, migrations | - | landed | is BG56, merged as `8a094275` |
+| S2 | The network's implicit roles grant nothing on a blog: a network only permission the operator allows a blog (`use ai`) is granted by the operator to the blog's own role, and a test asserts that no network assignment or `is_admin` reaches a blog host (V5) | `models/role.rs` (`blog_anonymous_permissions`, `implicit_grant_holds_on_blog`), `permissions.rs`, a migration seeding the operator allowed grants into each blog's implicit roles | S1 | 1 h | builds on BG52b; BG56 decision 5 |
 | S3 | The Inventory as code: `tenant_scope` lists every table as blog, both or operator with its export key, and a test fails when a migration creates a table no list names; `NETWORK_ONLY_TABLES` and the per blog lists derive from it | `tenant_scope.rs`, new test | - | 1 h | - |
-| S4 | Catalogue and templates: code seeded definitions recorded with owner, id and SHA-256; network host edits of one write the network site's own copy; `create_blog` copies templates, the `tags` and `topics` categories and the plugin seeded roles into the blog; `trovato blog adopt-template` (V6) | `services/tenant_service.rs` `create_blog`, gather, type and format seeding paths, new `trovato blog adopt-template`, migration | S3 | 2 h | BG52c (role grants) |
-| S5 | Item types: a blog may own a type with a catalogue type's id and its own wins; the no-shadow triggers and `item_type_known`'s network fallback go for blogs; copy on write on a blog's first edit; `narrow_to_blog` stores the blog's own instead of skipping "inherited"; network written types become templates (V7) | migration replacing `blog_item_type_no_shadow`, `content/type_registry.rs`, `models/item_type.rs`, `config_storage/yaml.rs` | S4 | 2 h | BG4l's "Left for later"; unblocks KernelTrap's `blog` name |
-| S6 | Text formats, the same way (V8) | migration replacing `blog_text_format_no_shadow`, `content/text_format.rs` | S4 | 1 h | - |
-| S7 | Gathers and tiles keyed per blog: `gather_query` and `tile` keys gain `tenant_id`; a blog's gather may take a catalogue gather's id; operator written shared gathers serve only on the network host; the registry keyed `(blog, id)` (V9, V10) | migrations, `gather/gather_service.rs` (`owner_admits`, `queries`), `routes/live.rs`, tile model, `config_storage` | S4 | 2 h | builds on BG55; beside BG66a's router rebuild |
-| S8 | Categories per blog: `category` keyed `(tenant_id, id)`; each existing blog gets its own copy of every network category it holds tags in, and its tags are moved onto it; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs` | S4 | 2 h | - |
-| S9 | Stages per blog: the `live` stage stays the kernel's constant; every other stage, its `stage_config` and the stage tables name their blog; `sql_filter_tag` removed (V12) | migration, `models/stage.rs`, `tenant_scope.rs`, stage publish paths | S8 | 2 h | BG11 stage parts (merge beside) |
+| S4 | Catalogue and templates: code seeded definitions recorded with owner, id and SHA-256; template copies recorded with their origin; `create_blog` copies the plugin seeded network roles (whose blog storage names are already per blog) and operator written templates of kinds already keyed per blog; `trovato blog adopt-template` (V6). Copies of other kinds land with the part that keys them per blog | `services/tenant_service.rs` `create_blog`, gather, type and format seeding paths, new `trovato blog adopt-template`, migration | S3 | under 2 h | BG52c (role grants) |
+| S5 | Item types: a blog may own a type with a catalogue type's id and its own wins; the no-shadow triggers and `item_type_known`'s network fallback go for blogs; copy on write on a blog's first edit; `narrow_to_blog` stores the blog's own instead of skipping "inherited"; network written types become templates; the network host's edit of a catalogue type writes the network site's own copy (V7) | migration replacing `blog_item_type_no_shadow`, `content/type_registry.rs`, `models/item_type.rs`, `config_storage/yaml.rs` | S4 | under 2 h | BG4l's "Left for later"; unblocks KernelTrap's `blog` name |
+| S6 | Text formats, the same way, with the network host's edit writing its own copy (V8) | migration replacing `blog_text_format_no_shadow`, `content/text_format.rs` | S4 | 1 h | - |
+| S7 | Gathers and tiles keyed per blog: `gather_query` and `tile` keys gain `tenant_id`; a blog's gather may take a catalogue gather's id; operator written shared gathers serve only on the network host; the registry keyed `(blog, id)`; the network host's edit of a catalogue gather writes its own copy (V9, V10) | migrations, `gather/gather_service.rs` (`owner_admits`, `queries`), `routes/live.rs`, tile model, `config_storage` | S4 | under 2 h | builds on BG55; beside BG66a's router rebuild |
+| S8 | Categories per blog: `category` keyed `(tenant_id, id)`; each existing blog gets its own copy of every network category it holds tags in, and its tags are moved onto it; `create_blog` copies the `tags`, `topics` and `stages` categories into each new blog; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs` | S4 | under 2 h | - |
+| S9 | Stages per blog: the `live` stage stays the kernel's constant; every other stage, its `stage_config` and the stage tables name their blog; `sql_filter_tag` removed (V12) | migration, `models/stage.rs`, `tenant_scope.rs`, stage publish paths | S8 | under 2 h | BG11 stage parts (merge beside) |
 | S10 | Group types are blog data: network group types become templates, `group/service.rs` stops reading `tenant_id IS NULL`, the blog owner administers them (V13) | migration, `group/service.rs`, `group_type_no_shadow` | S5 | 1.5 h | BG65 (owner administers group types), BG52c (group types from a blog's own types) |
 | S11 | Search field configurations and display lenses keyed by blog and type (V14, V15); `config import --blog` takes both | migrations, `display/store.rs`, search config readers, `config_storage/blog.rs` | S5 | 1.5 h | - |
 | S12 | Each blog's own static search index (V16) | as its prompt says | S11 | written prompt | is BG70 |
-| S13 | Votes: `vote_kind` per blog, `vote`, `vote_aggregate`, `vote_reaction_count` name their blog (V17) | migration, `votes/` | S4 | 1 h | - |
-| S14 | Languages and translations per blog: a blog's language set, `locale_string` and `config_translation` declared per blog, `LanguageSet` per blog (V18) | migration, `models/language.rs`, `middleware/language.rs`, `services/locale.rs`, `trovato_locale` and `trovato_config_translation` manifests | S4, S20 | 2 h | - |
-| S15 | Settings without a network fallback: a blog's settings are its own rows, copied at creation; registration and comment settings per blog; a plugin variable a blog has not set reads the plugin's default, not the network's row (V19) | `models/site_config.rs` `get_for_tenant`, `routes/auth.rs`, `models/comment.rs`, `host/variables.rs` | S4 | 1.5 h | continues BG52a |
+| S13 | Votes: `vote_kind` per blog, `vote`, `vote_aggregate`, `vote_reaction_count` name their blog, taken from the item or comment they target (V17) | migration, `votes/` | S4 | 1 h | - |
+| S14 | Languages and translations per blog: a blog's language set, `locale_string` and `config_translation` declared per blog, `LanguageSet` per blog (V18) | migration, `models/language.rs`, `middleware/language.rs`, `services/locale.rs`, `trovato_locale` and `trovato_config_translation` manifests | S4, S20 | under 2 h | - |
+| S15 | Settings without a network fallback: a blog's settings are its own rows, copied at creation; registration and comment settings per blog; a plugin variable a blog has not set reads the plugin's default, not the network's row; the gather page size (`site_items_per_page`) cached per blog (V19) | `models/site_config.rs` `get_for_tenant`, `routes/auth.rs`, `models/comment.rs`, `host/variables.rs`, `gather/gather_service.rs` | S4 | 1.5 h | continues BG52a |
 | S16 | Every file under its blog's prefix: import paths, derivatives, `public_path`, the URI kept by config export, unmanaged files on the network host only (V20, V21, V22) | `import/file.rs`, `services/image_style.rs`, `routes/file.rs`, `config_storage/direct.rs`, migration | S3 | 1.5 h | BG60 (public uploads without references) |
 | S17 | `trovato files relocate --blog` for existing files (V23) | new CLI, `file/service.rs` | S16 | 1.5 h | the hosted moves' imported files |
-| S18 | A blog's child theme stored as its data: `blog_theme`, files under `{blog}/theme/`, load checks, `trovato blog theme load` and `export` (V24) | migration, `theme/`, new CLI | S16 | 2 h | the child theme lines BG30d, BG31c to BG35c, TV3c |
-| S19 | Rendering a blog's child theme with its own Tera instance and serving its assets on its host only (V24) | `theme/engine.rs`, `routes/static_files.rs`, `theme/sheet.rs` | S18 | 2 h | - |
+| S18 | A blog's child theme stored as its data: `blog_theme`, files under `{blog}/theme/`, load checks, `trovato blog theme load` and `export` (V24) | migration, `theme/`, new CLI | S16 | under 2 h | the child theme lines BG30d, BG31c to BG35c, TV3c |
+| S19 | Rendering a blog's child theme with its own Tera instance and serving its assets on its host only (V24) | `theme/engine.rs`, `routes/static_files.rs`, `theme/sheet.rs` | S18 | under 2 h | - |
 | S20 | Raw plugin SQL scoped per blog (V25) | as its prompt says | BG54a | written prompt | is BG54b |
-| S21 | Plugin tables that hold blog data declared per blog: `oauth_client`, `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`, `item_embed_status` (with a backfill by item), `external_identity`, `audit_log` (V26) | those plugins' manifests and migrations | S20 | 2 h | BG54a's "Left for later" |
+| S21 | Plugin tables that hold blog data declared per blog: `oauth_client`, `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`, `item_embed_status` (with a backfill by item), `external_identity`, `audit_log` (V26) | those plugins' manifests and migrations | S20 | under 2 h | BG54a's "Left for later" |
 | S22 | Plugin timers and `tap_cron` per blog, and background fairness per blog (V27) | as its prompt says | - | written prompt | is BG66b |
 | S23 | Request path fairness per blog | as its prompt says | - | written prompt | is BG66a |
 | S24 | Cache invalidation per blog | as its prompt says | - | written prompt | is BG62 |
-| S25 | Startup registries filtered per blog, and the plugin snapshot reloaded by change rather than whole every minute (V28) | `plugin/permission_registry.rs`, `assistant/registry.rs`, `content/page_builder_components.rs`, `tools/plugin.rs`, `plugin/admin_nav_registry.rs`, `content/record_type.rs`, `theme/engine.rs`, `plugin/blog_plugins.rs` | - | 1.5 h | replaces BG50's list; beside BG68 |
-| S26 | Logs and usage per blog: `audit_log`, `ai_usage_log`, `tool_invocation` name their blog; a blog's owner reads its own audit trail; AI budgets per blog (V29) | migrations, `trovato_audit_log`, `services/ai_token_budget.rs`, `tenant_scope.rs` | S1 | 1.5 h | - |
-| S27 | Links and origins per blog: the form action origin per blog; mail links and passkeys as BG39 and BG40 decide, rewritten for accounts per blog (V30) | `content/filter.rs`, with BG39 and BG40 | S1, BG39 | 1 h | BG39, BG40 (BG40's prompt assumes network wide accounts) |
-| S28 | Read only window and the blog's end: `trovato blog freeze`, `thaw`, `moved`, `delete` (V32) | `middleware/tenant.rs` (beside `refuse_on_disabled_blog`), `services/tenant_service.rs`, `main.rs`, cron and queue pause | S3 | 2 h | BG58 decisions 6 and 7 |
-| S29 | `trovato blog export`: manifest, rows in Inventory order, files, plugin rows, theme, resealed secrets; refuses a table not yet per blog (V31, V32) | new `blog_move` module, `main.rs` | S1, S3, S16, S28 | 2 h | BG58 decisions 1 to 3 |
-| S30 | `trovato blog import`: manifest checks, id collisions, one transaction, files first, created disabled, verified (V32) | `blog_move`, `main.rs` | S29 | 2 h | BG58 decisions 3 to 5 |
-| S31 | A blog moved between two installs in CI: a test blog with items in two languages, comments, accounts with passwords and a passkey, roles, groups, gathers, menus, aliases, redirects, files, a plugin's per blog rows and a child theme, frozen, exported from install A, imported into install B (two databases, two Redis prefixes, two file roots), enabled; sampled pages match byte for byte but for per request values, an account signs in with its old password, files serve with the same checksums, gathers return the same rows, and a second blog on each install is untouched | new integration test, `ci.yml` if it needs its own job | every part above | 2 h | BG58 decision 8 |
+| S25 | Startup registries filtered per blog, and the plugin snapshot reloaded by change rather than whole every minute; the API description built and served per blog from the routes that blog serves (V28) | `plugin/permission_registry.rs`, `assistant/registry.rs`, `content/page_builder_components.rs`, `tools/plugin.rs`, `plugin/admin_nav_registry.rs`, `content/record_type.rs`, `theme/engine.rs`, `plugin/blog_plugins.rs`, `state.rs` `openapi`, `routes/api_v1.rs` | - | 1.5 h | replaces BG50's list; beside BG68 (merged); the per blog route choice of BG53 (merged) decides which plugin route the description lists |
+| S26 | Logs and usage per blog: `audit_log`, `ai_usage_log`, `tool_invocation` name their blog; a blog's owner reads its own audit trail; AI budgets per blog; `erased_account` records the erased account's tenant (V29, V3) | migrations, `trovato_audit_log`, `services/ai_token_budget.rs`, `tenant_scope.rs` | S1 | 1.5 h | - |
+| S27 | Links, origins and account secrets per blog: the form action origin per blog; passkeys as BG40 decides, rewritten for accounts per blog (mail links landed with BG56); each account's recovery code hashes keyed by a random per account key stored sealed, so a move can carry them (V30, V31) | `content/filter.rs`, `services/totp.rs`, `models/user_recovery_code.rs`, a migration (existing codes keep verifying under the install key until the account next makes codes), with BG40 | S1 | 1.5 h | BG40 (its prompt assumes network wide accounts); BG39's mail links landed with BG56 |
+| S28 | Read only window and the blog's end: `trovato blog freeze` (close to new work, drain queued and running jobs, due timers and outboxes, expire members' data exports, then pause), `thaw`, `moved`, `delete` (V32) | `middleware/tenant.rs` (beside `refuse_on_disabled_blog`), `services/tenant_service.rs`, `main.rs`, cron and queue pause | S3 | under 2 h | BG58 decisions 6 and 7 |
+| S29 | `trovato blog export`: manifest (with the effective plugin set and `GATHER_MAX_PAGE_SIZE`), rows in Inventory order, files, plugin rows, theme, resealed secrets and recovery code keys; refuses a table not yet per blog (V31, V32) | new `blog_move` module, `main.rs` | S1, S3, S16, S27, S28 | under 2 h | BG58 decisions 1 to 3 |
+| S30 | `trovato blog import`: manifest checks (versions, effective plugin set, catalogue hashes, page size cap), collisions per unique key with `tenant_id`, the theme's load checks, an empty target prefix and exclusive creates, one transaction, created disabled, verified (V32) | `blog_move`, `main.rs` | S29 | under 2 h | BG58 decisions 3 to 5 |
+| S31 | A blog moved between two installs in CI with different `ENCRYPTION_KEY`s: a test blog with items in two languages, comments and votes on both, accounts with passwords, a passkey, TOTP and unused recovery codes, roles, groups, gathers, menus, aliases, redirects, files, a plugin's per blog rows and a child theme; frozen (with a queued job that drains), exported from install A, imported into install B (two databases, two Redis prefixes, two file roots; B already holds another blog with the same category ids), enabled; sampled pages match byte for byte but for per request values; on B an account signs in with its old password, its TOTP code and an old recovery code; files serve with the same checksums; gathers return the same rows; then A marks the blog moved (its hosts answer the moving page) and deletes it, leaving no row or object of it; the other blog on each install is untouched throughout | new integration test, `ci.yml` if it needs its own job | every part above | under 2 h | BG58 decision 8 |
 
-**Size.** 31 parts: 25 new prompts of about 42 hours of agent work in all
-(S2 to S11, S13 to S19, S21, S25 to S31), and six already written prompts
-(BG56, BG70, BG54b, BG66b, BG66a, BG62). BG58 as written is one prompt for
+**Size.** 31 parts: 25 new prompts of about 42 hours of agent work in all,
+each estimated under two hours (S2 to S11, S13 to S19, S21, S25 to S31), and
+six written prompts sized and scoped by their own text: BG56 (landed), BG70,
+BG54b, BG66b, BG66a and BG62. BG52a, BG52b, BG53, BG54a, BG55 and BG68 are
+merged and each part above that builds on one says so. BG58 as written is one prompt for
 S28 to S31, more than two hours; it is replaced by those four parts.
 
-**Order.** S1, S3, S20, S22, S23, S24 and S25 can start now. S4 opens the
+**Order.** S1 has landed. S2, S3, S20, S22, S23, S24, S25 and S27 can start now. S4 opens the
 definitions (S5 to S15). S16 opens files and the look (S17 to S19). The move
-(S28 to S30) can be built as soon as S1, S3, S16 and S28 land: until the
+(S28 to S30) can be built as soon as S3, S16, S27 and S28 land: until the
 other parts land, the export names the blog data it cannot yet read and
 refuses. S31 is last.
 
@@ -992,8 +1062,8 @@ every per-IP rate limit bucket collapses onto the proxy's one IP.
 ### Cache invalidation per blog
 
 **Amended by BG57.** Unchanged in what it caches; two lines below no
-longer hold under the self contained rule: sessions become per tenant with
-accounts (S1, BG56), and the whole kind generation bump is reopened as
+longer hold under the self contained rule: sessions are per tenant with
+accounts since BG56, and the whole kind generation bump is reopened as
 per blog invalidation (S24, BG62, on Jeremy's ruling of 2026-12-12 that one
 blog's writes never clear another blog's cache).
 
@@ -1508,21 +1578,18 @@ become unique per blog too. The amendments below are the history of parts 2,
 
 ### Roles
 
-**Amended by BG57 (decided; built by S1, which is BG56, and S2).** Two
-things below change. First, accounts: `users` and `sessions` are not global;
-every account belongs to one tenant (see "WebAuthn and login across blogs"
-for BG56's decisions), operators are the network site's accounts, and
-`user_roles` holds operators' network assignments only. Second, on a blog's
-host a user's effective roles are the blog's own roles only: their
-assignments on the blog plus the blog's `authenticated user` (or, signed
-out, its `anonymous user`). No network assignment, no `users.is_admin` and
-no grant of the network's implicit roles applies there (violations V4 and
-V5, part S2). A network only permission the operator lets a blog use (`use
-ai`) is granted by the operator to that blog's own role, so it moves with
-the blog. Operators act on a blog from the network host and the CLI. The
-network's plugin seeded roles are copied into each blog at creation (S4).
-Where BG56's text lands in this section, it wins over this paragraph's
-summary of it.
+**Amended by BG57.** Accounts are BG56's, as landed (the bullet "An account
+belongs to one tenant" below). One thing below still changes: on a blog's
+host a user's effective roles are the blog's own only, their assignments on
+the blog plus the blog's `authenticated user` (or, signed out, its
+`anonymous user`). Since BG56 no network assignment and no `users.is_admin`
+reaches a blog host, because only network accounts hold them and they do not
+sign in there; the network's implicit roles still add the network only
+grants they hold (`use ai`) on every blog (V5). Part S2 ends that: a network
+only permission the operator lets a blog use is granted by the operator to
+that blog's own role, so it moves with the blog. Operators act on a blog
+from the network host and the CLI. The network's plugin seeded roles are
+copied into each blog at creation (S4).
 
 **Replaced in part 8 (BG4i).** The first version of this section planned a
 fixed `role` column (`owner`, `author`, `moderator`) on `user_tenant`, checked
@@ -1704,9 +1771,9 @@ field.
 
 ### Creating a blog
 
-**Amended by BG57.** Creating a blog also copies the templates, the
-network's categories and the plugin seeded roles into it (S4), and the
-owner is an account of the new blog (S1, BG56).
+**Amended by BG57.** Creating a blog also copies the templates and the
+plugin seeded roles into it (S4) and the network's categories (S8). Its
+owner is an account of the new blog (BG56).
 
 One service function, `TenantService::create_blog(machine_name, owner_user_id,
 custom_domain: Option<String>)`, called from both:
