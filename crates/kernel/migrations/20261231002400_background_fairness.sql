@@ -18,7 +18,7 @@
 --
 -- Every statement adds; the previous release ignores all of it.
 --
--- To reverse: DROP the five indexes, the column and `background_turn`.
+-- To reverse: DROP the five indexes (the files after this one), the column and `background_turn`.
 CREATE TABLE IF NOT EXISTS background_turn (
     resource TEXT PRIMARY KEY,
     cursor   UUID NOT NULL,
@@ -28,29 +28,5 @@ CREATE TABLE IF NOT EXISTS background_turn (
 ALTER TABLE scheduled_timer
     ADD COLUMN IF NOT EXISTS tenant_id UUID NULL REFERENCES tenant(id) ON DELETE CASCADE;
 
--- The plugin queue, per blog: the blog key (a network job is the nil key), then
--- the order a blog's own rows are claimed in.
-CREATE INDEX IF NOT EXISTS idx_plugin_queue_blog_claim
-    ON plugin_queue (plugin_name, queue_name,
-                     (COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid)),
-                     priority DESC, created_at)
-    WHERE status IN ('ready', 'claimed');
-
--- Timers: one index serves both a due timer and a lease that ran out, ordered
--- by blog then by when each falls due.
-CREATE INDEX IF NOT EXISTS scheduled_timer_blog_due
-    ON scheduled_timer ((COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid)),
-                        (CASE WHEN status = 'running' THEN claimed_until ELSE run_at END))
-    WHERE status IN ('scheduled', 'running');
-
-CREATE INDEX IF NOT EXISTS mail_outbox_blog_due
-    ON mail_outbox (tenant_id, priority, next_attempt_at, id)
-    WHERE status IN ('queued', 'sending');
-
-CREATE INDEX IF NOT EXISTS message_outbox_blog_due
-    ON message_outbox (tenant_id, next_attempt_at, id)
-    WHERE status IN ('queued', 'sending');
-
--- The blog whose import started longest ago goes next.
-CREATE INDEX IF NOT EXISTS import_job_tenant_started
-    ON import_job (tenant_id, started);
+-- The indexes a fair claim reads are in the files after this one, each built
+-- concurrently (20261231002401 to 20261231002405).

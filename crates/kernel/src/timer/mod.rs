@@ -1149,7 +1149,7 @@ impl TimerService {
 
     /// Claim up to `limit` due timers as the scheduler does and report each as
     /// `(id, blog)`, without firing them. For the fairness scenario and tests;
-    /// the scheduler's own claim is [`Self::claim`].
+    /// the scheduler's own claim is the private `claim`.
     pub async fn claim_due(&self, limit: usize) -> Result<Vec<(i64, Option<Uuid>)>> {
         let rows = self.claim(limit as i64).await?;
         Ok(rows.into_iter().map(|c| (c.id, c.tenant_id)).collect())

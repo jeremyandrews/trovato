@@ -17,7 +17,7 @@
 //! A single site install (`default` and `header` resolution) never calls any of
 //! this: [`hosted`] is `false` and each service runs the claim it always ran.
 //!
-//! [`fair_claim!`] writes the shared part of the statement. Its parameters are
+//! The `fair_claim!` macro writes the shared part of the statement. Its parameters are
 //! fixed: `$1` the resource, `$2` how many blogs to visit, `$3` rows per blog,
 //! `$4` rows in all, then whatever the caller's `ready` predicate binds from
 //! `$5`.
