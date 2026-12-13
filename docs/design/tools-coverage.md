@@ -158,7 +158,6 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/config/site` | `admin_config::site_config_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/site/maintenance` | `admin_config::maintenance_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/site/test-email` | `admin_config::test_email` | pending |
-| stage, workflow, configuration, appearance | POST | `/admin/embed/backfill` | `admin_embed::backfill` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/preferences` | `admin_shell::preferences_save` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/preferences/nav` | `admin_shell::save_nav_state` | allowlisted: the signed in person's own admin menu open state (a per user display preference, not site content) |
 | stage, workflow, configuration, appearance | POST | `/admin/proposals/{id}/apply` | `admin_proposals::apply_proposal` | pending |
@@ -185,7 +184,6 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/system/ai/off/confirm` | `admin_ai_switch::confirm` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/system/ai/on` | `admin_ai_switch::on` | pending |
 | search, queue, timers, plugins | POST | `/admin/config/search` | `admin_search::save_form` | pending |
-| search, queue, timers, plugins | POST | `/admin/config/search/embedding` | `admin_embed::save_embedding` | pending |
 | search, queue, timers, plugins | POST | `/admin/network/blogs` | `admin_network::create_blog` | pending |
 | search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/domains` | `admin_network::add_domain` | pending |
 | search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/domains/primary` | `admin_network::set_primary_domain` | pending |
