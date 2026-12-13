@@ -308,6 +308,96 @@ skips (B575k).
 Which scope a new test should have, and the lightest tool that covers it, is
 in [the test pyramid](testing-pyramid.md).
 
+## Tests that never flake
+
+Thirteen flaky tests were fixed in four days in December 2026 (B575a to
+B575m). Each had passed once on its author's machine, merged, and then failed
+on `main` or on someone else's pull request. They came from four causes, and
+each has a rule. The flake gate (below) runs every new or changed test in the
+conditions that expose all four, and the flake lint checks the two a reading of
+the source can see.
+
+1. **A test owns its rows, and cleans them up.** It creates the user, role,
+   item, config key, tenant or schema it changes, under a name no other test
+   and no second copy of itself will use, and removes it when it ends, pass or
+   fail. Never change a shared fixture account or row (the shared anonymous
+   author, the stock `page` type, a site setting) without holding it for the
+   test's whole turn. Helpers: `common::username(prefix)` for an account,
+   `common::owned_name(prefix)` for any other row's key,
+   `common::create_test_role` for a role, `common::defer_cleanup` to remove
+   what the test made (registered where it makes it), and
+   `common::hold_until_cleanup` for a file level lock on site wide state.
+   Count or list only the rows the test made, never every row in a table.
+2. **A test owns its temporary directory.** `tempfile::tempdir()` gives it one
+   that is removed when the test ends, also on a panic. Never a fixed name
+   under `std::env::temp_dir()` or `/tmp`: two processes on one machine (two
+   local lanes, two copies of the gate) share that directory. The flake lint
+   fails a fixed path.
+3. **No wall clock time in a pass or fail assertion.** Runners differ in speed
+   by a third and more. A test asserts what happened, not how long it took;
+   time budgets live only in the budget steps (`scripts/ci-slow-tests.sh` and
+   `scripts/ci-time-budgets.sh`, "The budgets" above). Wait for a condition
+   (poll until it holds, with a generous cap that only catches a hang), never
+   sleep a fixed time and then assert.
+4. **No test depends on order, or on another test's data.** Tests in a target
+   run in parallel and, under the gate, in a shuffled order. A test that needs
+   a row, a plugin enabled or a cache warmed does it itself; one that needs a
+   plugin's tables calls `common::ensure_plugin_tables`. A target passes alone
+   on a fresh database ("Where a new test goes").
+5. **A test that needs a service extension fails in CI when it is missing.**
+   It may skip locally, but only through a switch CI sets: pgvector through
+   `common::semantic::pgvector_available` (which panics under
+   `TROVATO_TEST_REQUIRE_PGVECTOR=1`), the Pagefind CLI under
+   `TROVATO_REQUIRE_PAGEFIND_CLI=1`, the S3 store by asserting that `CI` is
+   unset. The flake lint fails a skip (a printed "skip" message) in a
+   function that names no such switch, and an extension probe outside one.
+
+### The flake gate
+
+`scripts/flake-gate.sh` selects, by diff against the merge base with
+`origin/main` (the working tree included), every test function the change adds
+or changes, every test of an integration test file whose helpers or fixtures
+it changes (any changed line outside a test function), every test of a unit
+test module whose helpers it changes, and every test of each integration file
+that names an item changed in a shared helper (`crates/kernel-test-common`,
+`crates/test-utils`, a file in a subdirectory of `tests/`). A change only to
+comments or whitespace selects nothing, and nor does production code outside
+test modules. It prints the selection, then runs it:
+
+- 20 runs. A run is two processes at once (lanes A and B) of the binary that
+  holds the test, on the same database, Redis and system temporary directory,
+  as two local lanes or two concurrent jobs on one machine would be.
+- Each process runs the selected tests with the rest of their target beside
+  them (a target over 20 s in `.config/ci-test-weights.txt` runs only its
+  selected tests, so twenty runs fit the budget), at `--test-threads` of the
+  machine's cores, in a shuffled order: libtest's `--shuffle-seed`, one per
+  lane and run, from one base seed it prints.
+- One failure fails the gate, which stops after that run and prints the test,
+  whether it was selected or beside the selection, the run, the lane, the
+  seed, the command that reproduces it and the output.
+  `FLAKE_GATE_SEED=<base seed> ./scripts/flake-gate.sh` repeats the orders.
+- Over 40 selected tests, a printed seeded sample of 40 runs 20 times and the
+  rest 5. No selected test runs fewer than 5 times; a test the selection names
+  but the binary does not list fails the gate. An `#[ignore]` test, which CI
+  never runs, is named and not run.
+
+There is no label, variable or list that excuses a test: a test that cannot
+pass 20 runs of 20 is not ready to merge. A failure beside the selection is
+still a failure: either the new test disturbs its neighbour (a shared row, a
+global setting), or the neighbour was already flaky, which the output and a
+run on `main` tell apart. Fix the test, not the gate.
+
+In CI it is the *Flake gate* job, required for merge. It runs the flake lint
+and the gate's own tests (`scripts/flake_gate_test.py`), selects, and stops
+there in seconds when nothing is selected; otherwise it runs from Build tests'
+prebuilt binaries, as a Test shard does, with the Test job's services and
+switches (pgvector, the Pagefind CLI, MinIO), and builds only a selected unit
+test. Locally, `./scripts/pre-commit-check.sh --full` runs it last; it builds
+what it selected and needs Postgres and Redis (`DATABASE_URL`, `REDIS_URL`)
+when it selected an integration test. `--select-only` prints the selection
+alone. The proof that it catches each cause is
+[b575n-gate-proof.md](design/ci-flakes-2026-12/b575n-gate-proof.md).
+
 ## The budgets
 
 | What | Budget | Where |

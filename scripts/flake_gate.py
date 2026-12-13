@@ -90,10 +90,11 @@ IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 # ---------------------------------------------------------------------------
 
 
-def code_only(src: str) -> str:
+def code_only(src: str, keep_strings: bool = False) -> str:
     """`src` with comments and the contents of string and char literals
     replaced by spaces, newlines kept, so offsets and line numbers still hold
-    and every brace left is a real one."""
+    and every brace left is a real one. With `keep_strings`, only the
+    comments go."""
     out = list(src)
     n = len(src)
     i = 0
@@ -129,7 +130,8 @@ def code_only(src: str) -> str:
             close = '"' + m.group(1)
             j = src.find(close, m.end())
             j = n if j < 0 else j + len(close)
-            blank(m.end(), j - len(close))
+            if not keep_strings:
+                blank(m.end(), j - len(close))
             i = j
             continue
         if c == '"' or (c in "bc" and i + 1 < n and src[i + 1] == '"' and
@@ -138,14 +140,16 @@ def code_only(src: str) -> str:
             j = start
             while j < n and src[j] != '"':
                 j += 2 if src[j] == "\\" else 1
-            blank(start, j)
+            if not keep_strings:
+                blank(start, j)
             i = j + 1
             continue
         if c == "'":
             # A char literal ('x', '\n', '\u{1F600}', '\'') or a lifetime ('a).
             m = re.compile(r"'(?:\\(?:u\{[0-9A-Fa-f]{1,6}\}|x[0-9A-Fa-f]{2}|.)|[^\\'\n])'").match(src, i)
             if m:
-                blank(i + 1, m.end() - 1)
+                if not keep_strings:
+                    blank(i + 1, m.end() - 1)
                 i = m.end()
                 continue
         i += 1
@@ -235,7 +239,7 @@ def parse_items(src: str) -> list[Item]:
                 body = k
                 break
             j += 1
-        if body < 0:
+        if body < 0 or body >= len(code):
             continue
         if code[body] == "{":
             d, k = 0, body

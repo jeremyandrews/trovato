@@ -8,6 +8,8 @@
 #   ./scripts/pre-commit-check.sh          # all checks
 #   ./scripts/pre-commit-check.sh --quick  # fmt + clippy only (fastest, ~30s)
 #   ./scripts/pre-commit-check.sh --full   # all checks + release build + WASM plugins
+#                                          # + the flake gate (needs Postgres and Redis
+#                                          #   when the change selects integration tests)
 
 set -euo pipefail
 
@@ -75,6 +77,10 @@ run_check "Migration compatibility rule" cargo test --all --lib migration_rule
 run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
 run_check "CI time budget gates on recorded timings" ./scripts/ci-time-budgets-test.sh
 run_check "Flake hunt script" ./scripts/ci-flake-hunt-test.sh
+# The flake lint and the flake gate's own tests (mirrors CI: the Flake gate
+# job's first steps; B575n). No database, no build.
+run_check "Flake lint" ./scripts/flake-lint.sh
+run_check "Flake gate and lint tests" python3 scripts/flake_gate_test.py
 # Every bundled font carries an allowed licence, its checksums and a row in
 # static/fonts/LICENCES.md (mirrors CI: the Test job's font licence step).
 run_check "Font licences" ./scripts/check-font-licences.sh
@@ -128,6 +134,10 @@ if [[ "$MODE" == "full" ]]; then
         FAILED=1
     fi
     echo ""
+    # Every test this change adds or changes, 20 times, two processes at once,
+    # shuffled (mirrors CI: the Flake gate job; docs/testing-ci.md, "The flake
+    # gate"). After the plugin build: the tests load the plugins.
+    run_check "Flake gate" ./scripts/flake-gate.sh
 fi
 
 if [[ "$FAILED" -eq 0 ]]; then
