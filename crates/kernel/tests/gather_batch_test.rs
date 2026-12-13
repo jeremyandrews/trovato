@@ -409,7 +409,7 @@ async fn requester(app: &TestApp, prefix: &str) -> (Uuid, String, String) {
 #[test]
 fn twenty_five_thousand_rows_run_in_jobs_of_a_thousand() {
     run_test(async {
-        let _serial = SERIAL.lock().await;
+        let _serial = serial().await;
         let app = field_app();
         let item_type = format!("gbx_big_{}", suffix());
         make_type(app, &item_type).await;
@@ -474,7 +474,7 @@ fn twenty_five_thousand_rows_run_in_jobs_of_a_thousand() {
 #[test]
 fn no_statement_of_the_executor_has_an_offset() {
     run_test(async {
-        let _serial = SERIAL.lock().await;
+        let _serial = serial().await;
         let app = field_app();
         let item_type = format!("gbx_off_{}", suffix());
         make_type(app, &item_type).await;
@@ -484,15 +484,16 @@ fn no_statement_of_the_executor_has_an_offset() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let (status, started) = request_export(app, None, &cookies, &ip, &query_id).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
-        let export_id = started["export_id"].as_str().unwrap().to_string();
+        let export_id = request_direct(app, user, &query_id).await;
 
         let profile = Arc::new(RequestProfile::new(None, true));
         for _ in 0..10 {
-            profile_scope(profile.clone(), app.state.cron().drain_gather_export_jobs())
-                .await
-                .unwrap();
+            Box::pin(profile_scope(
+                profile.clone(),
+                app.state.cron().drain_gather_export_jobs(),
+            ))
+            .await
+            .unwrap();
         }
         let snapshot = profile.snapshot();
         println!("statements recorded: {}", snapshot.statements.len());
@@ -533,7 +534,7 @@ fn no_statement_of_the_executor_has_an_offset() {
 #[test]
 fn the_requester_downloads_once_and_nobody_else_at_all() {
     run_test(async {
-        let _serial = SERIAL.lock().await;
+        let _serial = serial().await;
         let app = field_app();
         let item_type = format!("gbx_dl_{}", suffix());
         make_type(app, &item_type).await;
@@ -549,9 +550,7 @@ fn the_requester_downloads_once_and_nobody_else_at_all() {
             .await;
         let admin_ip = test_ip_for(&admin_name);
 
-        let (status, started) = request_export(app, None, &cookies, &ip, &query_id).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
-        let export_id = started["export_id"].as_str().unwrap().to_string();
+        let export_id = request_direct(app, user, &query_id).await;
         // A second active export is refused.
         let (status, _) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -595,7 +594,7 @@ fn the_requester_downloads_once_and_nobody_else_at_all() {
 #[test]
 fn rows_are_checked_for_item_and_field_access_as_the_requester() {
     run_test(async {
-        let _serial = SERIAL.lock().await;
+        let _serial = serial().await;
         let app = field_app();
         app.restore_content_type_on_exit("person").await;
         sqlx::query(
@@ -735,7 +734,7 @@ fn rows_are_checked_for_item_and_field_access_as_the_requester() {
 #[test]
 fn an_export_never_crosses_blogs() {
     run_test(async {
-        let _serial = SERIAL.lock().await;
+        let _serial = serial().await;
         let app = host_app();
         let item_type = format!("gbx_ten_{}", suffix());
         make_type(app, &item_type).await;
@@ -794,7 +793,7 @@ fn an_export_never_crosses_blogs() {
 #[test]
 fn a_job_delivered_twice_writes_its_rows_once() {
     run_test(async {
-        let _serial = SERIAL.lock().await;
+        let _serial = serial().await;
         let app = field_app();
         let item_type = format!("gbx_dup_{}", suffix());
         make_type(app, &item_type).await;
@@ -804,9 +803,7 @@ fn a_job_delivered_twice_writes_its_rows_once() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let (status, started) = request_export(app, None, &cookies, &ip, &query_id).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
-        let export_id = started["export_id"].as_str().unwrap().to_string();
+        let export_id = request_direct(app, user, &query_id).await;
         // The same payload, delivered again.
         sqlx::query(
             "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at, priority, next_attempt_at, tenant_id) \
@@ -833,7 +830,7 @@ fn a_job_delivered_twice_writes_its_rows_once() {
 #[test]
 fn an_expired_export_is_swept() {
     run_test(async {
-        let _serial = SERIAL.lock().await;
+        let _serial = serial().await;
         let app = field_app();
         let item_type = format!("gbx_exp_{}", suffix());
         make_type(app, &item_type).await;
@@ -936,4 +933,42 @@ async fn login_on(app: &TestApp, host: &str, name: &str) -> String {
         .await;
     assert_eq!(response.status(), StatusCode::OK, "login on {host}");
     common::extract_cookies(&response)
+}
+
+/// Start an export through the executor, as the route does but without the
+/// route's drain nudge, so the test decides when the queue runs.
+async fn request_direct(app: &TestApp, user_id: Uuid, query_id: &str) -> String {
+    let user = trovato_kernel::models::User::find_by_id(&app.db, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let viewer = app
+        .state
+        .permissions()
+        .user_context_fresh(&user)
+        .await
+        .unwrap();
+    let requested = app
+        .state
+        .gather_export()
+        .request(&viewer, query_id)
+        .await
+        .unwrap_or_else(|e| panic!("the export was refused: {e:?}"));
+    requested.export_id.to_string()
+}
+
+/// Hold the file's lock, after installing the query listener the statement
+/// recording of `no_statement_of_the_executor_has_an_offset` needs: the
+/// binary's one global subscriber, installed before any app is built.
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
+    SUBSCRIBER.call_once(|| {
+        use tracing_subscriber::layer::SubscriberExt;
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry()
+                .with(trovato_kernel::telemetry::query_listener::query_listener()),
+        )
+        .expect("this file installs the only subscriber");
+    });
+    SERIAL.lock().await
 }

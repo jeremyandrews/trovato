@@ -169,6 +169,7 @@ so 29 are open.
 | `config_stage_association` | site | `stage_id` | via stage | V12 | no `tenant_id` |
 | `config_translation` | site | none | `tenant_id` | V18 | plugin `trovato_config_translation` |
 | `data_export_job` | both | `tenant_id` (nullable) | not exported | - | expired before a move; archives under `data-export/` |
+| `gather_export_job` | both | `tenant_id` (nullable) | not exported | - | background gather exports; expire 24 hours after they finish, parts under `data-export/gather/` |
 | `doc_ingest_mapping` | site | none | `tenant_id` | V26 | plugin `trovato_doc_ingest`; keyed by item type |
 | `doc_ingest_status` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_doc_ingest` |
 | `editing_lock` | site | `tenant_id` (trigger) | not exported | - | plugin `trovato_content_locking`; transient |

@@ -382,6 +382,13 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "gather_export_job",
+        kind: TableKind::Both,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "gather_query",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
@@ -1123,6 +1130,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "config_stage_association",
     "config_translation",
     "data_export_job",
+    "gather_export_job",
     "doc_ingest_mapping",
     "doc_ingest_status",
     "editing_lock",
