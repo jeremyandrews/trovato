@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 use crate::models::tenant::DEFAULT_TENANT_ID;
 
+pub mod inventory;
+
 /// The blog a request was resolved to, and whether it arrived on the
 /// configured network host rather than on a blog's own host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
