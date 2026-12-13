@@ -53,7 +53,10 @@ and a part number. A job:
    cursor, queues the next job or marks the export ready and deletes its own
    queue row.
 
-Memory per job is bounded by the 1,000 rows of the window. The drain arm
+Memory per job is bounded by one window of 1,000 rows read and the 1,000 kept. A
+job reads at most ten windows: a requester who may see little of a large table
+gets short parts (even empty ones) and a cursor that moves on, never one job
+that scans the table. The drain arm
 (`CronService::drain_gather_export_jobs`) runs jobs on the blog they were queued
 from, with the same claim, retry and dead letter bookkeeping as the bulk action
 queue.
@@ -85,8 +88,8 @@ own unpublished item follows whatever rule the page applies to them.
 Parts are private files under `data-export/gather/{blog}/{export}/` in the file
 store. The `/files/` route refuses anything under `data-export/`, so a part has
 no public address. When the last part has been sent the export is marked
-downloaded and its parts are deleted; a download that fails part way gives the
-download back. A started download blocks another for an hour. Exports nobody
+downloaded and its parts are deleted; a download that fails part way, or whose client goes away, gives the
+download back (an export cancelled while its last job ran is not handed over). A started download blocks another for an hour. Exports nobody
 downloaded expire 24 hours after they finish; the cron pass
 (`CronService::sweep_gather_exports`) deletes the parts of expired, downloaded,
 failed and cancelled exports, fifty a pass, and the rows a week later.

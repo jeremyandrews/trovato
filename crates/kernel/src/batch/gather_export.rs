@@ -126,6 +126,36 @@ pub struct Requested {
     pub batch_id: Uuid,
 }
 
+/// A claimed download: the parts to send and when it was claimed.
+#[derive(Debug)]
+pub struct Download {
+    /// The URIs of the parts, in order.
+    pub uris: Vec<String>,
+    /// When the download was claimed; only this claim may finish or release it.
+    claim: chrono::DateTime<chrono::Utc>,
+}
+
+/// Gives a claimed download back when its stream is dropped before the end.
+struct Lease {
+    executor: GatherExportExecutor,
+    export_id: Uuid,
+    claim: chrono::DateTime<chrono::Utc>,
+    armed: bool,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let executor = self.executor.clone();
+        let (export_id, claim) = (self.export_id, self.claim);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { executor.release_download(export_id, claim).await });
+        }
+    }
+}
+
 /// What a download asks for.
 #[derive(Debug)]
 pub enum DownloadStart {
@@ -136,13 +166,13 @@ pub enum DownloadStart {
     /// Still running, or a download is already in progress.
     NotReady(String),
     /// The parts to send, in order.
-    Ready(Vec<String>),
+    Ready(Download),
 }
 
 /// The columns of an export job a step reads.
 struct Job {
     batch_id: Uuid,
-    owner_id: Uuid,
+    owner_id: Option<Uuid>,
     tenant_id: Option<Uuid>,
     network_host: bool,
     query_id: String,
@@ -449,13 +479,7 @@ impl GatherExportExecutor {
         let encoder = self.encoder();
         let bytes = encoder.encode(&window.rows)?;
         let size = bytes.len();
-        let tenant = job
-            .tenant_id
-            .map_or_else(|| "network".to_string(), |t| t.to_string());
-        let uri = format!(
-            "local://data-export/gather/{tenant}/{export_id}/part-{part:05}.{}",
-            encoder.extension()
-        );
+        let uri = part_uri(job.tenant_id, export_id, part, encoder.extension());
         self.files
             .storage()
             .write_bytes(&uri, Bytes::from(bytes))
@@ -478,10 +502,13 @@ impl GatherExportExecutor {
     /// The window of `job`: its requester loaded fresh and every request time
     /// check made again.
     async fn window(&self, job: &Job) -> Result<WindowOutcome> {
-        let user = User::find_by_id(&self.pool, job.owner_id)
-            .await
-            .context("load the requesting user")?
-            .filter(User::is_active);
+        let user = match job.owner_id {
+            Some(owner) => User::find_by_id(&self.pool, owner)
+                .await
+                .context("load the requesting user")?
+                .filter(User::is_active),
+            None => None,
+        };
         let Some(user) = user else {
             return Ok(WindowOutcome::Failed(
                 "The user who requested this export is no longer active.".to_string(),
@@ -543,18 +570,31 @@ impl GatherExportExecutor {
 
     /// Fail an export whose job the queue gave up on.
     pub async fn abandon(&self, export_id: Uuid, reason: &str) {
-        let batch: Result<Option<Uuid>, _> = sqlx::query_scalar(
+        let failed = sqlx::query(
             "UPDATE gather_export_job SET status = 'failed', error = $2, finished_at = now(), \
                     expires_at = now() \
-             WHERE id = $1 AND status IN ('queued', 'running') RETURNING batch_id",
+             WHERE id = $1 AND status IN ('queued', 'running') \
+             RETURNING batch_id, tenant_id, next_part",
         )
         .bind(export_id)
         .bind(reason)
         .fetch_optional(&self.pool)
         .await;
-        match batch {
-            Ok(Some(batch_id)) => {
-                if let Err(e) = self.batch.fail(batch_id, reason).await {
+        match failed {
+            Ok(Some(row)) => {
+                // A job that wrote its part and then could not record it
+                // leaves a file no `parts` entry names: delete it here.
+                let (extension, _) = self.format();
+                let orphan = part_uri(
+                    row.get("tenant_id"),
+                    export_id,
+                    row.get("next_part"),
+                    extension,
+                );
+                if let Err(e) = self.files.storage().delete(&orphan).await {
+                    tracing::warn!(error = %e, "could not delete an unrecorded export part");
+                }
+                if let Err(e) = self.batch.fail(row.get("batch_id"), reason).await {
                     tracing::warn!(error = %e, "could not fail an abandoned export's record");
                 }
             }
@@ -572,13 +612,13 @@ impl GatherExportExecutor {
         owner: Uuid,
         tenant: Option<Uuid>,
     ) -> Result<DownloadStart> {
-        let claimed: Option<serde_json::Value> = sqlx::query_scalar(
+        let claimed = sqlx::query(
             "UPDATE gather_export_job SET download_started_at = now() \
              WHERE id = $1 AND owner_id = $2 AND tenant_id IS NOT DISTINCT FROM $3 \
                AND status = 'ready' AND downloaded_at IS NULL AND expires_at > now() \
                AND (download_started_at IS NULL \
                     OR download_started_at < now() - make_interval(secs => $4)) \
-             RETURNING parts",
+             RETURNING parts, batch_id, download_started_at",
         )
         .bind(export_id)
         .bind(owner)
@@ -587,8 +627,23 @@ impl GatherExportExecutor {
         .fetch_optional(&self.pool)
         .await
         .context("claim the download")?;
-        if let Some(parts) = claimed {
-            return Ok(DownloadStart::Ready(uris_of(&parts)));
+        if let Some(claimed) = claimed {
+            let parts: serde_json::Value = claimed.get("parts");
+            let batch_id: Uuid = claimed.get("batch_id");
+            let claim: chrono::DateTime<chrono::Utc> = claimed.get("download_started_at");
+            // An export cancelled while its last job ran still became ready;
+            // a cancelled export is not handed over.
+            if matches!(
+                self.batch.get(batch_id).await,
+                Ok(Some(op)) if op.status == BatchStatus::Cancelled
+            ) {
+                self.release_download(export_id, claim).await;
+                return Ok(DownloadStart::Gone("The export was cancelled.".into()));
+            }
+            return Ok(DownloadStart::Ready(Download {
+                uris: uris_of(&parts),
+                claim,
+            }));
         }
         let state = sqlx::query(
             "SELECT status, downloaded_at IS NOT NULL AS downloaded, \
@@ -622,23 +677,29 @@ impl GatherExportExecutor {
         })
     }
 
-    /// The bytes of the parts `uris`, one after the other, read as they are
-    /// sent. When the last has been sent the export is marked downloaded and
-    /// the parts are deleted; a read that fails ends the stream with the error
-    /// and gives the download back, so it can be asked for again.
+    /// The bytes of the parts of `download`, one after the other, read as they
+    /// are sent. When the last has been sent the export is marked downloaded
+    /// and the parts are deleted. A read that fails ends the stream with the
+    /// error, and a stream that is dropped before its end (the client went
+    /// away) gives the download back, so it can be asked for again.
     pub fn stream(
         &self,
         export_id: Uuid,
-        uris: Vec<String>,
+        download: Download,
     ) -> impl futures_core::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
         use tokio_stream::StreamExt;
         let executor = self.clone();
         async_stream::try_stream! {
-            for uri in &uris {
+            let mut lease = Lease {
+                executor: executor.clone(),
+                export_id,
+                claim: download.claim,
+                armed: true,
+            };
+            for uri in &download.uris {
                 let part = match executor.files.storage().read_stream(uri, None).await {
                     Ok(part) => part,
                     Err(e) => {
-                        executor.release_download(export_id).await;
                         Err(std::io::Error::other(e.to_string()))?;
                         return;
                     }
@@ -648,38 +709,53 @@ impl GatherExportExecutor {
                     match chunk {
                         Ok(bytes) => yield bytes,
                         Err(e) => {
-                            executor.release_download(export_id).await;
                             Err(std::io::Error::other(e.to_string()))?;
                             return;
                         }
                     }
                 }
             }
-            executor.finish_download(export_id, &uris).await;
+            if executor.finish_download(export_id, download.claim, &download.uris).await {
+                lease.armed = false;
+            }
         }
     }
 
-    /// Give a started download back.
-    async fn release_download(&self, export_id: Uuid) {
-        let _ =
-            sqlx::query("UPDATE gather_export_job SET download_started_at = NULL WHERE id = $1")
-                .bind(export_id)
-                .execute(&self.pool)
-                .await;
-    }
-
-    /// Mark an export downloaded and delete its parts.
-    async fn finish_download(&self, export_id: Uuid, uris: &[String]) {
-        let marked = sqlx::query(
-            "UPDATE gather_export_job SET downloaded_at = now() \
-             WHERE id = $1 AND downloaded_at IS NULL",
+    /// Give a download claimed at `claim` back.
+    async fn release_download(&self, export_id: Uuid, claim: chrono::DateTime<chrono::Utc>) {
+        let _ = sqlx::query(
+            "UPDATE gather_export_job SET download_started_at = NULL \
+             WHERE id = $1 AND download_started_at = $2 AND downloaded_at IS NULL",
         )
         .bind(export_id)
+        .bind(claim)
         .execute(&self.pool)
         .await;
-        if let Err(e) = marked {
-            tracing::warn!(error = %e, "could not mark an export downloaded");
-            return;
+    }
+
+    /// Mark an export claimed at `claim` downloaded and delete its parts.
+    /// Whether it was marked.
+    async fn finish_download(
+        &self,
+        export_id: Uuid,
+        claim: chrono::DateTime<chrono::Utc>,
+        uris: &[String],
+    ) -> bool {
+        let marked = sqlx::query(
+            "UPDATE gather_export_job SET downloaded_at = now() \
+             WHERE id = $1 AND downloaded_at IS NULL AND download_started_at = $2",
+        )
+        .bind(export_id)
+        .bind(claim)
+        .execute(&self.pool)
+        .await;
+        match marked {
+            Ok(done) if done.rows_affected() == 1 => {}
+            Ok(_) => return false,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not mark an export downloaded");
+                return false;
+            }
         }
         // A part that cannot be deleted now is deleted by the sweep, which
         // reads `downloaded_at`.
@@ -695,6 +771,7 @@ impl GatherExportExecutor {
                 .execute(&self.pool)
                 .await;
         }
+        true
     }
 
     /// Delete the parts of exports that expired or were downloaded, at most
@@ -705,9 +782,12 @@ impl GatherExportExecutor {
         let due = sqlx::query(
             "SELECT id, parts FROM gather_export_job \
              WHERE parts <> '[]'::jsonb AND (expires_at <= now() OR downloaded_at IS NOT NULL) \
+               AND (download_started_at IS NULL OR downloaded_at IS NOT NULL \
+                    OR download_started_at < now() - make_interval(secs => $2)) \
              ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED",
         )
         .bind(SWEEP_BATCH)
+        .bind(DOWNLOAD_LEASE_SECS as f64)
         .fetch_all(&mut *tx)
         .await
         .context("find expired exports")?;
@@ -769,6 +849,13 @@ enum WrittenPart {
         done: bool,
     },
     Failed(String),
+}
+
+/// Where part `part` of an export is stored: keyed by blog, export and part
+/// number, so a job that runs again writes the same file.
+fn part_uri(tenant: Option<Uuid>, export_id: Uuid, part: i32, extension: &str) -> String {
+    let tenant = tenant.map_or_else(|| "network".to_string(), |t| t.to_string());
+    format!("local://data-export/gather/{tenant}/{export_id}/part-{part:05}.{extension}")
 }
 
 /// The URIs of the parts a `parts` column names, in order.

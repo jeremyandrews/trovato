@@ -9,7 +9,9 @@ CREATE TABLE gather_export_job (
     id UUID PRIMARY KEY,
     -- The Redis batch record that reports this export's progress.
     batch_id UUID NOT NULL,
-    owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    -- NULL once the requester's account is deleted: the row stays so that the
+    -- sweep can still delete the parts, and nobody can download them.
+    owner_id UUID REFERENCES users(id) ON DELETE SET NULL,
     -- The blog the request came from; NULL outside `host` mode.
     tenant_id UUID,
     -- Whether the request came on the network host rather than a blog's own.
