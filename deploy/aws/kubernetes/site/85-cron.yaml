@@ -1,0 +1,102 @@
+# The kernel's cron, for a hosted site only (render-site.sh renders this file
+# only when the site has `hosted`): once a minute, one run at a time, a POST to
+# the site's own Service with the network's Host header, as the hosted
+# reference install does (deploy/hosted/studio/compose.yaml). The key is the
+# site's CRON_KEY from its app-keys secret. The image is the site's own (it
+# has curl); deploy.sh and rollback.sh keep it in step with the servers.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: trovato-cron
+  namespace: ${SITE}
+  labels:
+    app.kubernetes.io/name: trovato
+    app.kubernetes.io/component: cron
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 55
+      ttlSecondsAfterFinished: 300
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: trovato
+            app.kubernetes.io/component: cron
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: cron
+              image: ${IMAGE}
+              command:
+                - sh
+                - -c
+                - curl -fsS -o /dev/null -X POST -H "Host: ${NETWORK_HOST}" "http://trovato.${SITE}.svc/cron/$CRON_KEY"
+              env:
+                - name: CRON_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: trovato
+                      key: CRON_KEY
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+---
+# The cron pods reach the servers on their port, and the servers take them:
+# the site's other policies (the load balancer in, DNS and the Internet out)
+# do not allow it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trovato-cron-out
+  namespace: ${SITE}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: cron
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: server
+      ports:
+        - port: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trovato-cron-in
+  namespace: ${SITE}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: server
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: cron
+      ports:
+        - port: 3000

@@ -36,9 +36,10 @@ output "certificate_arn" {
 
 output "certificate_validation_records" {
   description = "Add each as a DNS-only CNAME in Cloudflare."
-  value = [for o in aws_acm_certificate.site.domain_validation_options : {
+  # One record per name: a wildcard and its apex share one.
+  value = values({ for o in aws_acm_certificate.site.domain_validation_options : o.resource_record_name => {
     name  = o.resource_record_name
     type  = o.resource_record_type
     value = o.resource_record_value
-  }]
+  } })
 }

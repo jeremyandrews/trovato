@@ -471,6 +471,133 @@ backups and Vault Lock whatever is done. Scale it to zero
 (`kubectl -n blog scale deployment/trovato --replicas=0`) and ask before
 deleting anything.
 
+### A hosted network
+
+A site with `hosted` set is a hosted network (host based tenancy): one install
+answers for the network's own host name, for every blog under `base_domain`,
+and for any blog's own domain listed in the site's `hostnames`. Without
+`hosted` nothing changes: the manifests are the same, byte for byte. With it,
+`render-site.sh` adds `TENANT_RESOLUTION_METHOD=host`, `NETWORK_HOST` and
+`BASE_DOMAIN` to the site's ConfigMap, makes `SITE_URL` `https://<network_host>`
+and the mail's From address `network@<network_host>` (set `mail_from` on the
+site to change it), and renders `85-cron.yaml`: a CronJob that posts to the
+site's `/cron/<key>` every minute with `Host: <network_host>`, one run at a
+time, with the network policies it needs. The key is the site's `CRON_KEY` in
+its `app-keys` secret (`add-site.sh` adds one to a secret that lacks it).
+`deploy.sh` and `rollback.sh` keep the CronJob on the servers' image. A site
+without `hosted` has no cron job here, as before.
+
+Every host name the network answers goes in `hostnames`: the certificate and
+the ingress rules follow it. A wildcard (`*.trovato.site`) does not cover its
+apex, so list both. A host name belongs to one site (tofu refuses a list that
+repeats one), so if the standalone `trovato-rs` site still lists
+`trovato.rs` and `www.trovato.rs`, take them off it first.
+
+The production sequence for `trovato.site`, with blogs at
+`<blog>.trovato.site` and trovato.rs as the blog `trovato-rs`:
+
+1. In `deploy/aws/envs/eu-south-1-prod/terraform.tfvars`, add the site (the
+   `redis_db` must be unused; `github_repository` is the repository whose
+   workflow pushes the image):
+
+   ```hcl
+   sites = {
+     # trovato-rs = { ... } stays as it is, without trovato.rs and www.trovato.rs
+     network = {
+       hostnames         = ["trovato.site", "*.trovato.site", "trovato.rs", "www.trovato.rs"]
+       mail_domain       = "trovato.site"
+       github_repository = "jeremyandrews/trovato"
+       redis_db          = 1
+       hosted = {
+         network_host = "trovato.site"
+         base_domain  = "trovato.site"
+       }
+     }
+   }
+   ```
+
+2. Plan, read it, apply, as `trovato-prod`, from the repository root:
+
+   ```sh
+   aws sso login --profile trovato-prod
+   export AWS_PROFILE=trovato-prod
+   tofu -chdir=deploy/aws/envs/eu-south-1-prod plan -var-file=../../state.tfvars
+   tofu -chdir=deploy/aws/envs/eu-south-1-prod apply -var-file=../../state.tfvars
+   ```
+
+   The plan for this change adds the site's resources, the `trovato.site`
+   SES identity and its CI push role. **Known drift:** a plain apply in
+   production also shows 4 updates that have nothing to do with the network
+   (GuardDuty routes, the `rds.force_ssl` apply method and the GuardDuty agent
+   configurations). Another change owns them, and `main` did not have it when
+   this was written (check `git log -- deploy/aws/modules/database
+   deploy/aws/modules/install` first). If the plan still shows them, apply
+   only this change:
+
+   ```sh
+   tofu -chdir=deploy/aws/envs/eu-south-1-prod apply -var-file=../../state.tfvars \
+     -target='module.install.module.site["network"]' \
+     -target='module.install.module.mail' \
+     -target='module.install.module.github_oidc'
+   ```
+
+   and read the plan it prints before answering yes: it must show additions
+   only for `network` and the new mail identity.
+
+3. The certificate needs its validation records. Print them:
+
+   ```sh
+   tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install | jq -r '.sites.network.certificate_validation[] | "\(.name)  CNAME  \(.value)"'
+   ```
+
+   In Cloudflare, add each as a DNS only CNAME in the zone its name ends in:
+   the `trovato.site` and `*.trovato.site` names share one record, in the
+   `trovato.site` zone; the one for `trovato.rs` and the one for
+   `www.trovato.rs` go in the `trovato.rs` zone. Add the `trovato.site`
+   identity's DKIM records the same way (step 7's command, DNS only).
+
+4. Push the network's image from the repository's release workflow (as in
+   Adding a site, step 3), then make the site with that image:
+
+   ```sh
+   deploy/aws/scripts/add-site.sh network 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:...
+   ```
+
+   If the certificate is not issued yet it prints the records again and stops;
+   run it again once they are. When it finishes it prints the load balancer's
+   name. Commit `deploy/aws/sites/network/`.
+
+5. Load the network's content and trovato.rs as its first blog. The owner is
+   a user of the network who must exist already; if they do not, the script
+   stops and prints the command that makes them (it reads the password from
+   standard input):
+
+   ```sh
+   deploy/aws/scripts/load-network.sh network --trovato-rs ../trovato-site OWNER
+   ```
+
+   `../trovato-site` is a checkout of `jeremyandrews/trovato-site` at the
+   commit `deploy/hosted/catalogue.toml` pins, with `config/` unchanged. The
+   script imports `deploy/network-site/config`, then runs
+   `deploy/hosted/sites/trovato-rs/setup.sh` inside the server. It is safe to
+   run again. A plugin the image does not carry (the `trovato_site` plugin, on
+   current kernels) is listed at the end and left out: nothing is built here.
+   Restart the servers afterwards:
+
+   ```sh
+   kubectl --context trovato -n network rollout restart deployment/trovato
+   ```
+
+6. In Cloudflare, point the names at the load balancer from step 4, each a
+   proxied CNAME (orange cloud): `trovato.site` and `*.trovato.site` in the
+   `trovato.site` zone, `trovato.rs` and `www.trovato.rs` in the `trovato.rs`
+   zone. Set SSL/TLS to Full (strict) in both zones.
+
+Check it with `curl -sI https://trovato.site/` and `curl -sI https://trovato.rs/`,
+and `kubectl --context trovato -n network get cronjob trovato-cron` (a Job
+a minute). Cloudflare's universal certificate covers `trovato.site` and
+`*.trovato.site`, one level down, which is what the blogs use.
+
 ## 4. Deploying and rolling back
 
 The scripts call only kubectl (decision 8). The kubeconfig `platform.sh` wrote

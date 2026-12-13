@@ -44,10 +44,20 @@ REDIS_HOST="$(jq -er .cache_endpoint <<<"$json")"
 export REDIS_HOST
 REDIS_DB="$(jq -er .redis_db <<<"$s")"
 export REDIS_DB
-SITE_URL="https://$(jq -er '.hostnames[0]' <<<"$s")"
-export SITE_URL
-MAIL_FROM="noreply@$(jq -er .mail_domain <<<"$s")"
-export MAIL_FROM
+# A hosted site (host based tenancy) is its network host and mails from there.
+HOSTED="$(jq -r 'if .hosted then "yes" else "no" end' <<<"$s")"
+if [[ "$HOSTED" == yes ]]; then
+    NETWORK_HOST="$(jq -er .hosted.network_host <<<"$s")"
+    export NETWORK_HOST
+    BASE_DOMAIN="$(jq -er .hosted.base_domain <<<"$s")"
+    export BASE_DOMAIN
+    SITE_URL="https://$NETWORK_HOST"
+    MAIL_FROM="$(jq -er --arg d "network@$NETWORK_HOST" '.mail_from // $d' <<<"$s")"
+else
+    SITE_URL="https://$(jq -er '.hostnames[0]' <<<"$s")"
+    MAIL_FROM="$(jq -er --arg d "noreply@$(jq -er .mail_domain <<<"$s")" '.mail_from // $d' <<<"$s")"
+fi
+export SITE_URL MAIL_FROM
 CERT_ARN="$(jq -er .certificate_arn <<<"$s")"
 export CERT_ARN
 ALB_SECURITY_GROUP="$(jq -er .alb_security_group_id <<<"$json")"
@@ -64,13 +74,19 @@ TRUSTED_PROXIES="$(jq -er .trusted_proxies <<<"$json")"
 export TRUSTED_PROXIES
 LOAD_BALANCER_CIDR="$(jq -er .load_balancer_cidr <<<"$json")"
 export LOAD_BALANCER_CIDR
-HOST_RULES="$(jq -er '.hostnames[] | "    - host: \(.)\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: trovato\n                port:\n                  name: http"' <<<"$s")"
+HOST_RULES="$(jq -er '.hostnames[] | (if startswith("*") then "\"\(.)\"" else . end) | "    - host: \(.)\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: trovato\n                port:\n                  name: http"' <<<"$s")"
 export HOST_RULES
 
 out="$SITES_DIR/$site"
 mkdir -p "$out"
+rm -f "$out/85-cron.yaml"
 for template in "$AWS_DIR"/kubernetes/site/[0-9]*.yaml; do
+    # The cron is a hosted site's alone.
+    [[ "$(basename "$template")" == 85-cron.yaml && "$HOSTED" != yes ]] && continue
     render "$template" >"$out/$(basename "$template")"
+    if [[ "$(basename "$template")" == 30-config.yaml && "$HOSTED" == yes ]]; then
+        printf '  TENANT_RESOLUTION_METHOD: "host"\n  NETWORK_HOST: "%s"\n  BASE_DOMAIN: "%s"\n' "$NETWORK_HOST" "$BASE_DOMAIN" >>"$out/30-config.yaml"
+    fi
 done
 # deploy.sh fills IMAGE and RELEASE per release; keep the rest.
 # shellcheck disable=SC2016 # the literal placeholders are the point

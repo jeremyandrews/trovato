@@ -28,10 +28,25 @@ variable "sites" {
     # Valkey logical database, 0 to 15, one per site: sites share the cache
     # cluster but never a key.
     redis_db = number
+    # Present: the site is a hosted network (README, A hosted network).
+    hosted = optional(object({
+      network_host = string
+      base_domain  = string
+    }))
+    # The From address of its mail, when not noreply@<mail_domain>.
+    mail_from = optional(string)
   }))
   validation {
     condition     = length(distinct([for s in values(var.sites) : s.redis_db])) == length(var.sites) && alltrue([for s in values(var.sites) : s.redis_db >= 0 && s.redis_db <= 15])
     error_message = "Each site needs its own redis_db between 0 and 15."
+  }
+  validation {
+    condition     = alltrue([for s in values(var.sites) : s.hosted == null ? true : contains(s.hostnames, s.hosted.network_host)])
+    error_message = "A hosted site's network_host must be one of its hostnames: the load balancer and the certificate follow hostnames."
+  }
+  validation {
+    condition     = length(distinct(flatten([for s in values(var.sites) : s.hostnames]))) == length(flatten([for s in values(var.sites) : s.hostnames]))
+    error_message = "A host name belongs to one site: two sites cannot both answer it (move trovato.rs off the standalone site before adding it to the network)."
   }
 }
 

@@ -43,4 +43,8 @@ kubectl -n "$site" rollout status deployment/trovato --timeout=15m
 kubectl -n "$site" annotate deployment/trovato "trovato.io/previous-image=$from" "trovato.io/rolling-back-from-" --overwrite >/dev/null
 now="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
 sed -i.bak -E "s#^( +image: ).*#\1$now#" "$SITES_DIR/$site/50-deployment.yaml" && rm -f "$SITES_DIR/$site/50-deployment.yaml.bak"
+if [[ -f "$SITES_DIR/$site/85-cron.yaml" ]]; then
+    sed -i.bak -E "s#^( +image: ).*#\1$now#" "$SITES_DIR/$site/85-cron.yaml" && rm -f "$SITES_DIR/$site/85-cron.yaml.bak"
+    kubectl apply -f "$SITES_DIR/$site/85-cron.yaml"
+fi
 echo "$site runs $now; commit $SITES_DIR/$site/50-deployment.yaml"

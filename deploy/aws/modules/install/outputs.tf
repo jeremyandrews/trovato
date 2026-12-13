@@ -69,6 +69,8 @@ output "sites" {
       hostnames              = s.hostnames
       mail_domain            = s.mail_domain
       redis_db               = s.redis_db
+      hosted                 = s.hosted
+      mail_from              = s.mail_from
       bucket                 = module.site[k].bucket
       replica_bucket         = module.site[k].replica_bucket
       secrets_reader_role    = module.site[k].secrets_reader_role_arn

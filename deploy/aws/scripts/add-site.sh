@@ -63,6 +63,18 @@ fi
 if ! has_value "$(secret app-keys)"; then
     JWT="$(random_hex 32)" CRON="$(random_hex 24)" METRICS="$(random_hex 24)" HEALTH="$(random_hex 24)" export JWT CRON METRICS HEALTH
     put_secret "$(secret app-keys)" "$(jq -nc '{JWT_SECRET: env.JWT, CRON_KEY: env.CRON, METRICS_TOKEN: env.METRICS, HEALTH_TOKEN: env.HEALTH}')"
+else
+    # A hosted site's cron needs CRON_KEY: add it to a secret written without
+    # one, keeping every other key as it is.
+    if [[ "$(jq -r 'if .hosted then "yes" else "no" end' <<<"$s")" == yes ]]; then
+        keys="$(aws secretsmanager get-secret-value --secret-id "$(secret app-keys)" --query SecretString --output text)" ||
+            die "could not read $(secret app-keys) (nothing is written over it)"
+        if [[ -z "$(jq -r '.CRON_KEY // empty' <<<"$keys")" ]]; then
+            CRON="$(random_hex 24)" export CRON
+            put_secret "$(secret app-keys)" "$(jq -c '. + {CRON_KEY: env.CRON}' <<<"$keys")"
+        fi
+        unset keys
+    fi
 fi
 for empty in stripe cloudflare; do
     has_value "$(secret "$empty")" || put_secret "$(secret "$empty")" '{}'
