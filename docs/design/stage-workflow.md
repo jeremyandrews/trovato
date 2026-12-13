@@ -589,3 +589,49 @@ than ids before), so the planner moves a staged item as it is.
 
 `item_group_id` stays: other stages' touches of an item are matched by it,
 and every new item is written as its own group.
+
+## 12. The review and publish screens (B430)
+
+An editor with `publish stages` reviews and publishes a stage from the admin,
+under `/admin/content/stages` (*Content, Stages*). None of the screens needs
+JavaScript. Every decision is the service's; the handlers
+(`routes/admin_stage_publish.rs`) only read and show.
+
+- **Stages list** (`/admin/content/stages`): every stage but Live, with its
+  changes, its conflicts in words and its last publish
+  (`StageService::overview`). Creating, editing and deleting a stage stays at
+  `/admin/structure/stages`.
+- **Review** (`/admin/content/stages/{stage}`): one summary line, then *Needs
+  a decision* (one fieldset per conflict, Skip checked by default), *Held
+  back* (each entry with why and a link to what it waits on), *Will publish*
+  (one section per group) and the recent publishes. `?overwrite=type:id`
+  shows an Overwrite chosen, which is how *Back to review* keeps the choices.
+- **Confirm** (`POST …/confirm`): `StageService::confirm` checks that the
+  stage is still what the review page showed (its fingerprint, under the
+  resolution it was planned with) and plans the choices; a stale review goes
+  back to the review with a warning. The page carries the new fingerprint and
+  the Overwrites as hidden fields.
+- **Publish** (`POST …/publish`): `publish_reviewed`. Stale: back to the
+  review, choices kept, nothing written. Success: the result page. A failed
+  phase: what failed, and that nothing was written.
+- **Result** (`…/publishes/{id}`): from the publish record, which keeps the
+  review's groups (`stage_publish.groups`, B430).
+- **Compare** (`…/compare/{key}`) and **Discard** (`…/discard/{key}`, a
+  confirm page, then a POST).
+
+**Groups, not kinds.** The screens read `StageReview::groups()`
+(`stage/groups.rs`): one `GroupKind` per group, registered in order (Items,
+URL aliases, Menu links, Deletions), each mapping the review's rows to
+`ReviewEntry`s (key, label, change, who and when, outcome, a `CompareSpec`,
+what a deletion takes with it, the conflict key an Overwrite names) and
+discarding one of its entries. `decisions()` and `held()` present the
+conflicts and what is held back by key. Compare (`StageService::compare`) and
+discard (`discard_entry`) find the entry by key and ask its kind. When menu
+links become items with stage revisions and an alias part of its item's
+revision, their registrations change and the screens do not;
+`register_group_kind` is the seam a new kind, or a test's, is added through.
+
+An item on a stage has no page of its own yet (its revision is not in the
+item's Live history, which the revision pages read), so an entry links to
+Live and to its compare, and `ReviewEntry::stage_url` stays empty for the
+kernel's kinds until the stage switcher (the next change) gives one.

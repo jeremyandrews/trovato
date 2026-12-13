@@ -1190,3 +1190,155 @@ fn discard_removes_one_entry_after_its_confirm() {
         assert!(!review.contains("B430 new page"), "{review}");
     });
 }
+
+// =============================================================================
+// The service the screens read
+// =============================================================================
+
+/// The groups come in the kinds' order, every entry by a key of its own;
+/// each conflict is a decision with Skip chosen and its entry found; what is
+/// held back says what it waits on; confirm refuses a stale fingerprint and
+/// answers the chosen plan; compare reads Live's and the stage's revision;
+/// and a publish records the groups its result page lists.
+#[test]
+fn the_service_presents_groups_decisions_confirm_compare_and_records_groups() {
+    run_test(async {
+        use trovato_kernel::stage::review::{EntryOutcome, StaleReview, resolution_from};
+        use trovato_kernel::tap::UserContext;
+
+        let app = shared_app().await;
+        let seed = seed(&app.db, "b430sv").await;
+        let operator = UserContext::administrator(Uuid::nil(), Vec::new());
+        let skip = resolution_from(&[], false);
+        let review = app
+            .stage()
+            .review(seed.stage, &operator, &skip)
+            .await
+            .expect("review");
+
+        let groups = review.groups();
+        let headings: Vec<&str> = groups.iter().map(|g| g.heading.as_str()).collect();
+        assert_eq!(
+            headings,
+            ["Items", "URL aliases", "Menu links", "Deletions"]
+        );
+        let mut keys: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g.entries.iter().map(|e| e.key.as_str()))
+            .collect();
+        let count = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), count, "every entry has a key of its own");
+        assert_eq!(count, 7, "{keys:?}");
+
+        let decisions = review.decisions(&groups);
+        assert_eq!(decisions.len(), 3, "{decisions:#?}");
+        assert!(decisions.iter().all(|d| !d.overwrite));
+        let live1 = decisions
+            .iter()
+            .find(|d| d.conflict_key == format!("item:{}", seed.live1))
+            .expect("the live modified decision");
+        assert_eq!(
+            live1.entry.as_ref().map(|e| e.key.clone()),
+            Some(format!("revision:{}", seed.live1))
+        );
+        assert!(
+            live1.sentence.contains(&seed.author_name),
+            "{}",
+            live1.sentence
+        );
+
+        let held = review.held(&groups, &decisions);
+        let alias = held
+            .iter()
+            .find(|h| h.entry.key == format!("url_alias:{}", seed.held_alias))
+            .expect("the held alias");
+        assert_eq!(
+            alias.waits_on.as_ref().map(|(_, href)| href.clone()),
+            Some(format!("/item/{}", seed.other_item)),
+            "a missing target waits on the path it points at"
+        );
+        let revision = held
+            .iter()
+            .find(|h| h.entry.key == format!("revision:{}", seed.live1))
+            .expect("the skipped revision");
+        assert_eq!(
+            revision.waits_on.as_ref().map(|(_, href)| href.clone()),
+            Some(format!("#{}", live1.anchor)),
+            "a skipped entry waits on its decision"
+        );
+        assert!(
+            held.iter()
+                .all(|h| h.entry.outcome == EntryOutcome::HeldBack)
+        );
+
+        // Confirm.
+        let overwrite = resolution_from(&[format!("item:{}", seed.live2)], false);
+        let stale = app
+            .stage()
+            .confirm(
+                seed.stage,
+                &operator,
+                &skip,
+                "not the fingerprint",
+                &overwrite,
+            )
+            .await
+            .expect_err("a fingerprint that is not the review's is stale");
+        assert!(stale.downcast_ref::<StaleReview>().is_some(), "{stale:#}");
+        let chosen = app
+            .stage()
+            .confirm(
+                seed.stage,
+                &operator,
+                &skip,
+                &review.fingerprint,
+                &overwrite,
+            )
+            .await
+            .expect("confirm");
+        assert_eq!(chosen.overwrites(), vec![format!("item:{}", seed.live2)]);
+        assert_ne!(chosen.fingerprint, review.fingerprint);
+
+        // Compare.
+        let compared = app
+            .stage()
+            .compare(
+                seed.stage,
+                &format!("revision:{}", seed.live1),
+                &operator,
+                app.state.items(),
+                app.state.content_types(),
+            )
+            .await
+            .expect("compare");
+        assert!(compared.live.is_some() && compared.staged.is_some());
+        assert_eq!(compared.comparison.fields.len(), 1, "{compared:#?}");
+
+        // A publish records its groups.
+        let outcome = app
+            .stage()
+            .publish_reviewed(seed.stage, &operator, &overwrite, &chosen.fingerprint)
+            .await
+            .expect("publish");
+        let record = app
+            .stage()
+            .publish_record(outcome.publish_id.expect("a record"))
+            .await
+            .expect("load the record")
+            .expect("the record");
+        let recorded: Vec<&str> = record.groups.iter().map(|g| g.heading.as_str()).collect();
+        assert_eq!(
+            recorded,
+            ["Items", "URL aliases", "Menu links", "Deletions"]
+        );
+        let published = record
+            .groups
+            .iter()
+            .flat_map(|g| g.entries.iter())
+            .find(|e| e.key == format!("revision:{}", seed.live2))
+            .expect("the overwritten revision");
+        assert_eq!(published.outcome, EntryOutcome::Publishes);
+    });
+}
