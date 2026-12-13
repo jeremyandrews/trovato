@@ -201,7 +201,11 @@ pub enum CreateContentTypeError {
 
 /// The columns every statement here reads back, in `ItemType`'s shape.
 const RETURNING_ITEM_TYPE: &str =
-    "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings";
+    "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings, kind";
+
+/// [`RETURNING_ITEM_TYPE`] for a site's own type, which is content and has no
+/// `kind` column.
+const RETURNING_SITE_ITEM_TYPE: &str = "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings, 'content'::text AS kind";
 
 /// Where a write to an existing type goes: the table, the `RETURNING` list in
 /// `ItemType`'s shape, and the site filter. On a site's own host it is that
@@ -219,7 +223,7 @@ impl WriteTarget {
         match crate::tenant_scope::site_host_tenant() {
             Some(site) => Self {
                 table: "site_item_type",
-                returning: RETURNING_ITEM_TYPE,
+                returning: RETURNING_SITE_ITEM_TYPE,
                 site: Some(site),
             },
             None => Self {

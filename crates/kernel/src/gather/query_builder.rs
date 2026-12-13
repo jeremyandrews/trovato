@@ -2461,7 +2461,7 @@ mod tests {
             "SELECT \"item\".* FROM \"item\" WHERE \
              (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \
              AND \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
-             '0193a5a0-0000-7000-8000-000000000001' AND \"item\".\"type\" = 'blog' \
+             '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'blog' \
              ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 10 OFFSET 0"
         );
     }
@@ -2531,7 +2531,7 @@ mod tests {
         assert_eq!(
             sql,
             "SELECT COUNT(*) FROM \"item\" WHERE \"item\".\"status\" = 1 \
-             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
+             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) \
              AND \"item\".\"type\" = 'blog'"
         );
     }
