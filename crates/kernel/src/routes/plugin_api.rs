@@ -1042,6 +1042,13 @@ async fn serve(
         return error_response(status, "Access denied");
     }
 
+    // A write that names no permission is one only `full` reaches: the scope
+    // table needs `full` for anything it does not list, and a plugin route
+    // that declares no permission lists nothing.
+    if is_state_changing(&method) && menu.permission.is_empty() && user.is_scope_limited() {
+        return error_response(StatusCode::FORBIDDEN, "Access denied");
+    }
+
     // A `multipart/form-data` request is parsed and its files stored here,
     // before dispatch; everything else keeps the exact body handling this
     // route always had. See `read_multipart_fields` for the CSRF and storage

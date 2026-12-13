@@ -88,7 +88,7 @@ impl PermissionService {
     ///   (on a blog's own host, the blog's own, likewise).
     pub async fn user_has_permission(&self, user: &User, permission: &str) -> Result<bool> {
         // The decision is `permission_model::Principal::allows`; this loads
-        // only what it needs. A token without `full` reads the roles fresh, so
+        // only what it needs. A token reads the roles fresh, so
         // a role removed in another process takes effect on the very next
         // call.
         let principal = principal_of_user(user);
@@ -102,7 +102,7 @@ impl PermissionService {
             // An administrator through a narrower token holds the scope.
             return Ok(true);
         }
-        let access = if user.credential_grant.as_ref().is_some_and(|g| !g.is_full()) {
+        let access = if user.credential_grant.is_some() {
             self.user_access_fresh(user).await?
         } else {
             self.user_access(user).await?

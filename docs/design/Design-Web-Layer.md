@@ -251,7 +251,17 @@ Where it lives:
   token holder, then grants the anonymous role one write permission at a time.
 
 Item level access (`check_access`) has its own decision and its own agreement
-test; it is outside this model.
+test; it is outside this model, with two limits taken from it: a plugin grant
+on a comment never opens past a token narrower than `full`, and the
+administrator test it starts with is the model's.
+
+What is not covered: the route walk reads the kernel route sources, so plugin
+routes registered from manifests are checked by the gate in `plugin_api`
+(a write with no declared permission needs `full`), not by the walk, and the
+public endpoint prefixes are excluded from both passes. Comment posting also
+requires a signed in user, a restriction on top of the `post comments`
+permission, so granting it to the anonymous role alone does not enable
+anonymous posting.
 
 ### Stage awareness
 
