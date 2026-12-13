@@ -68,3 +68,8 @@ average 7 to 144, mean 38, on 32 cores):
 A shard 4 hunt at d5610e1a (418 minutes, no test failed) is not counted: the
 merge of `origin/main` in CI's own checkout had already moved `cache_test`
 out of shard 4, so that hunt never ran it.
+
+A last merge of `origin/main` before the pull request merged changed only
+`.config/ci-test-weights.txt` and `.config/ci-budgets.txt` among the files
+this touches, and the new weights move `cache_test` to shard 3. The test code
+is the code the shard 1 hunt ran; the final CI run is its check in shard 3.
