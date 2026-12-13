@@ -1391,6 +1391,15 @@ pub fn username(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::now_v7().simple())
 }
 
+/// A name no other test, and no other copy of this test, will ever use: for
+/// any row a test creates and owns (a config key, a type, a path alias), so
+/// two tests, or two processes running the same test, never write one row.
+/// Pair it with [`defer_cleanup`] to remove the row when the test ends.
+/// `prefix` plus 33 characters.
+pub fn owned_name(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::now_v7().simple())
+}
+
 /// The id of an already-created test user.
 pub async fn user_id_of(app: &TestApp, name: &str) -> Uuid {
     sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
