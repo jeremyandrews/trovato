@@ -8,6 +8,7 @@ misconfigurations:
     paths:
       - kubernetes/site/50-deployment.yaml
       - kubernetes/site/migrate-job.yaml
+      - kubernetes/site/85-cron.yaml
     statement: >-
       The image is the ${IMAGE} placeholder, which render-site.sh and deploy.sh
       fill only with repository@sha256:digest (they refuse a tag): pinned harder
@@ -16,6 +17,7 @@ misconfigurations:
     paths:
       - kubernetes/site/50-deployment.yaml
       - kubernetes/site/migrate-job.yaml
+      - kubernetes/site/85-cron.yaml
     statement: >-
       No CPU limit, deliberately: a limit throttles a pod that could use an idle
       core. CPU requests size the nodes and the autoscaler adds pods; memory has
