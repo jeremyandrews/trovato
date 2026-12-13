@@ -176,17 +176,23 @@ pub const REQUIRE_PGVECTOR_ENV: &str = "TROVATO_TEST_REQUIRE_PGVECTOR";
 ///
 /// # Panics
 ///
-/// When it is not and [`REQUIRE_PGVECTOR_ENV`] is set to `1`, so a pgvector
-/// gated test fails instead of skipping where pgvector is required.
+/// When it is not, or the question itself fails, and [`REQUIRE_PGVECTOR_ENV`]
+/// is set to `1`, so a pgvector gated test fails instead of skipping where
+/// pgvector is required.
 pub async fn pgvector_available(db: &PgPool) -> bool {
-    let available = sqlx::query_scalar::<_, bool>(
+    let required = std::env::var(REQUIRE_PGVECTOR_ENV).is_ok_and(|v| v == "1");
+    let available = match sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM pg_type WHERE typname = 'vector') \
          AND to_regclass('item_embeddings') IS NOT NULL",
     )
     .fetch_one(db)
     .await
-    .unwrap_or(false);
-    if !available && std::env::var(REQUIRE_PGVECTOR_ENV).is_ok_and(|v| v == "1") {
+    {
+        Ok(available) => available,
+        Err(e) if required => panic!("could not ask whether pgvector is installed: {e:#}"),
+        Err(_) => false,
+    };
+    if !available && required {
         panic!(
             "pgvector unavailable but {REQUIRE_PGVECTOR_ENV}=1: this database needs the \
              vector extension and the item_embeddings table (a pgvector image such as \
