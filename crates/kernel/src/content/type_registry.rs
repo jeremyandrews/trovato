@@ -200,8 +200,7 @@ pub enum CreateContentTypeError {
 }
 
 /// The columns every statement here reads back, in `ItemType`'s shape.
-const RETURNING_ITEM_TYPE: &str =
-    "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings, kind";
+const RETURNING_ITEM_TYPE: &str = "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings, kind";
 
 /// [`RETURNING_ITEM_TYPE`] for a site's own type, which is content and has no
 /// `kind` column.
