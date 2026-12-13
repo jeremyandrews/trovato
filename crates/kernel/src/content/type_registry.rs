@@ -706,7 +706,7 @@ impl ContentTypeRegistry {
         }
     }
 
-    /// The kind of a content type's items: [`ItemKind::Content`] for a type
+    /// The kind of a content type's items: [`crate::content::kind::ItemKind::Content`] for a type
     /// that is not known.
     pub fn kind_of(&self, type_name: &str) -> crate::content::kind::ItemKind {
         self.inner

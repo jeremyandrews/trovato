@@ -486,7 +486,7 @@ impl GatherQueryBuilder {
 
     /// The kind predicate of an item gather: content only, or the gather's
     /// own `kinds`. Literal SQL, never bound, so a generic plan can still
-    /// prove a partial index on `kind`; built from [`ItemKind`] alone, never
+    /// prove a partial index on `kind`; built from [`crate::content::kind::ItemKind`] alone, never
     /// from the definition's text. A gather over another table ignores it.
     fn add_kind_filter(&self, query: &mut SelectStatement) {
         if !self.is_item_table() {
