@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The flake gate: the tests a change adds or changes prove stable before merge.
 
-    ./scripts/flake-gate.sh [--base REF] [--select-only] [--prebuilt MANIFEST] [--seed N]
+    ./scripts/flake-gate.sh [--base REF] [--select-only] [--prebuilt MANIFEST]
+    FLAKE_GATE_SEED=<base seed> ./scripts/flake-gate.sh   # repeat a run's orders
 
 Selection (by diff against the merge base of HEAD and REF, default
 origin/main, working tree included):
@@ -11,15 +12,26 @@ origin/main, working tree included):
     its closing brace is selected.
   * A changed line in an integration test file outside every test function (a
     helper, a static, a `use`, a macro) selects every test of that file.
-  * A changed line in a unit test module (`#[cfg(test)] mod`, or a file named
-    `tests.rs` or `*_test(s).rs` under `src/`) outside every test function
-    selects every test of that module.
+  * A changed line in a unit test module (`#[cfg(test)] mod`, a file its
+    parent declares under `#[cfg(test)]` or by `#[path]` as a test module, or
+    a file named `tests.rs` or `*_test(s).rs` under `src/`) outside every
+    test function selects every test of that module; a changed item of a
+    test only helper module also selects the unit tests of the package that
+    use it.
+  * A file in a subdirectory of a `tests/` directory that targets include as
+    a module (`mod agent_guide;`) counts as part of those targets.
   * A changed item in a shared test helper (crates/kernel-test-common/src,
-    crates/test-utils/src, or a file in a subdirectory of a `tests/`
-    directory) selects every test of each integration test file that names
-    the item.
-  * Lines that are only whitespace or comments select nothing. Production
-    code outside test modules selects nothing: the gate is about tests.
+    crates/test-utils/src, `tests/common/`, a `tests/` module no target
+    includes) selects every test of each integration test file that names
+    the item or a helper item that, directly or not, uses it. A changed
+    `use` there counts as the names it brings in.
+  * A changed fixture that is not Rust (a data file under a `tests/`
+    directory, anything in a test plugin, plugins/test_*) selects every test
+    of each file that names the file, a directory it is in, or the plugin.
+  * Lines that are only whitespace or comments select nothing; a line of a
+    string literal is code. Production code outside test modules selects
+    nothing: the gate is about tests. Doc tests, the Playwright specs under
+    tests/ and the scripts' own tests are not run by the gate.
 
 Run: each selected test runs RUNS (20) times. One run is two processes at
 once (lanes A and B) of the binary that holds the test, both on the same
@@ -282,11 +294,6 @@ def parse_items(src: str) -> list[Item]:
     return items
 
 
-def code_lines(src: str) -> list[str]:
-    """Each line of `src` with comments and literal contents blanked."""
-    return code_only(src).split("\n")
-
-
 # ---------------------------------------------------------------------------
 # The change set
 # ---------------------------------------------------------------------------
@@ -462,84 +469,216 @@ def _changed_code(src_lines: list[str], lines: set[int] | None) -> set[int]:
     return {n for n in lines if 1 <= n <= len(src_lines) and src_lines[n - 1].strip()}
 
 
+GENERIC_DIRS = {"fixtures", "fixture", "data", "golden", "common", "tests", "src"}
+CONTAINERS = {"impl", "mod", "trait"}
+
+
+def _innermost(items: list[Item], n: int) -> Item | None:
+    inner = [it for it in items if it.start_line <= n <= it.end_line]
+    return min(inner, key=lambda it: it.end_line - it.start_line) if inner else None
+
+
+def _seed_names(items: list[Item], lines: list[str], changed: set[int]) -> set[str]:
+    """The names a change to a helper file touches: the innermost item of each
+    changed line; for a changed `use`, the names it brings in; for any other
+    line outside every item, every item of the file."""
+    names: set[str] = set()
+    for n in changed:
+        it = _innermost(items, n)
+        if it is not None:
+            names.add(it.name)
+            continue
+        line = lines[n - 1]
+        m = re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?use\b(.*)", line)
+        if m:
+            body = re.sub(r"\bas\s+(" + IDENT + ")", r" \1", m.group(1))
+            names.update(w for w in re.findall(IDENT, body.split("::")[-1]) if w not in ("self", "super", "crate"))
+            continue
+        if re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+" + IDENT + r"\s*;|\s*#!?\[", line):
+            continue
+        names.update(it.name for it in items if it.kind not in CONTAINERS)
+    return names
+
+
+def _closure(seeds: set[str], files: dict[str, tuple[list[str], list[Item]]]) -> set[str]:
+    """`seeds` and every item in `files` that names one, until nothing new:
+    a test that calls `defer_cleanup` runs through `run_deferred_cleanups`."""
+    names = set(seeds)
+    bodies = []
+    for lines, items in files.values():
+        for it in items:
+            if it.kind not in CONTAINERS:
+                bodies.append((it.name, "\n".join(lines[it.start_line - 1:it.end_line])))
+    while True:
+        pat = re.compile(r"\b(?:" + "|".join(re.escape(n) for n in sorted(names)) + r")\b")
+        new = {name for name, body in bodies if name not in names and pat.search(body)}
+        if not new:
+            return names
+        names |= new
+
+
+def _declared_test_module(root: Path, path: str) -> tuple[bool, str | None]:
+    """Whether a `src/` file is a module its parent declares under
+    `#[cfg(test)]`, and, for a file a `#[path]` attribute names, the module
+    path it really has (`stage/plan_tests.rs` is `stage::plan::tests`)."""
+    p = root / path
+    stem = p.stem
+    cfg = r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]"
+    attr = r"(?:#\s*\[[^\]]*\]\s*)*"
+    for cand in sorted(p.parent.glob("*.rs")):
+        if cand == p:
+            continue
+        text = code_only(cand.read_text(encoding="utf-8", errors="replace"), keep_strings=True)
+        m = re.search(r"((?:" + attr + r"))#\s*\[\s*path\s*=\s*\"" + re.escape(p.name) + r"\"\s*\]\s*(" + attr + r")(?:pub(?:\([^)]*\))?\s+)?mod\s+(" + IDENT + r")\s*;", text)
+        if m:
+            declared_in = cand.relative_to(root).as_posix()
+            return bool(re.search(cfg, m.group(1) + m.group(2))), (declared_in, m.group(3))
+    # The ordinary parent: lib.rs or main.rs beside it, `<dir>.rs` or `<dir>/mod.rs` above it.
+    parents = [p.parent / "lib.rs", p.parent / "main.rs", p.parent / "mod.rs", p.parent.with_suffix(".rs")]
+    for par in parents:
+        if par == p or not par.is_file():
+            continue
+        text = code_only(par.read_text(encoding="utf-8", errors="replace"), keep_strings=True)
+        m = re.search(r"(" + attr + r")(?:pub(?:\([^)]*\))?\s+)?mod\s+" + re.escape(stem) + r"\s*;", text)
+        if m:
+            return bool(re.search(cfg, m.group(1))), None
+    return False, None
+
+
+def _unit_groups(pkg: Package, path: str, src: str, root: Path) -> list[tuple[str, tuple[str, ...]]]:
+    """The unit test groups of a `src/` file: `(module path prefix, the test
+    functions in it)` for each `#[cfg(test)]` module, or the whole file when it
+    is test code itself."""
+    items = parse_items(src)
+    tests = [t for t in items if t.is_test and not t.ignored]
+    modpath = _unit_modpath(root, pkg, path)
+    cfg_file, _ = _declared_test_module(root, path)
+    if cfg_file or re.search(r"(^|/)(tests|[a-z0-9_]+_tests?)(\.rs$|/)", path):
+        return [(modpath, tuple(t.name for t in tests))]
+    out = []
+    for mod in (it for it in items if it.kind == "mod" and it.cfg_test):
+        inside = tuple(t.name for t in tests if mod.start_line <= t.start_line <= mod.end_line)
+        out.append((f"{modpath}::{mod.name}" if modpath else mod.name, inside))
+    return out
+
+
+def _unit_modpath(root: Path, pkg: Package, path: str) -> str:
+    _, declared = _declared_test_module(root, path)
+    if declared:
+        declared_in, mod = declared
+        parent = unit_module_path(pkg, declared_in)
+        return f"{parent}::{mod}" if parent else mod
+    return unit_module_path(pkg, path)
+
+
 def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
     """The tests the change set selects, and notes for the printout."""
     pkgs = workspace_packages(root)
+    by_name = {p.name: p for p in pkgs}
     changes = changed_lines(root, base)
+    targets = all_integration_targets(root, pkgs)
+    target_code: dict[str, str] = {}
+
+    def tcode(tpath: str) -> str:
+        if tpath not in target_code:
+            target_code[tpath] = code_only((root / tpath).read_text(encoding="utf-8", errors="replace"), keep_strings=True)
+        return target_code[tpath]
+
     picks: dict[tuple[str, str, str, str], Pick] = {}
     notes: list[str] = []
-    helper_names: dict[str, set[str]] = {}  # helper path -> changed item names
+    shared_seeds: dict[str, set[str]] = {}  # shared helper file -> names changed in it
+    unit_seeds: dict[str, set[str]] = {}  # package -> names changed in its #[cfg(test)] helper files
 
     def add(p: Pick) -> None:
-        k = p.key()
-        if k not in picks:
-            picks[k] = p
+        picks.setdefault(p.key(), p)
+
+    def including_targets(pkg: Package, rel: str) -> list[tuple[Package, str, str]]:
+        """The integration targets of `pkg` that include `tests/<sub>/...` as a module."""
+        sub = rel.split("/")[1]
+        sub = sub[:-3] if sub.endswith(".rs") else sub
+        pat = re.compile(r"\bmod\s+" + re.escape(sub) + r"\s*[;{]|#\s*\[\s*path\s*=\s*\"[^\"]*\b" + re.escape(sub) + r"\b")
+        return [(p, t, tp) for p, t, tp in targets if p.name == pkg.name and pat.search(tcode(tp))]
 
     for path in sorted(changes):
         pkg = owning_package(pkgs, path)
         if pkg is None:
             continue
         src = (root / path).read_text(encoding="utf-8", errors="replace")
-        cl = code_lines(src)
+        # Comments go, string contents stay: a changed line of a multi-line
+        # literal (inline JSON, SQL) is a change.
+        cl = code_only(src, keep_strings=True).split("\n")
         changed = _changed_code(cl, changes[path])
         if not changed:
             continue
         items = parse_items(src)
         tests = [it for it in items if it.is_test]
         rel = path[len(pkg.dir) + 1:] if pkg.dir != "." else path
+
+        def test_hits() -> tuple[list[tuple[Item, set[int]]], set[int]]:
+            hits, loose = [], set(changed)
+            for t in tests:
+                h = {n for n in changed if t.start_line <= n <= t.end_line}
+                if h:
+                    hits.append((t, h))
+                    loose -= h
+            return hits, loose
+
         target = integration_target(pkg, path)
         if target is not None:
-            loose = set(changed)
-            for t in tests:
-                hit = {n for n in changed if t.start_line <= n <= t.end_line}
-                if hit:
-                    add(Pick("it", pkg.name, target, t.name, f"test changed ({path}:{min(hit)})", t.ignored, path))
-                    loose -= hit
+            hits, loose = test_hits()
+            for t, h in hits:
+                add(Pick("it", pkg.name, target, t.name, f"test changed ({path}:{min(h)})", t.ignored, path))
             if loose:
                 add(Pick("it", pkg.name, target, "*", f"helper or fixture changed ({path}:{min(loose)})", False, path))
             continue
-        in_tests_dir = rel.startswith("tests/")
-        if in_tests_dir or any(path.startswith(d) for d in SHARED_HELPER_DIRS):
-            names = set()
-            for n in changed:
-                inner = [it for it in items if it.start_line <= n <= it.end_line]
-                if inner:
-                    # The innermost named item, preferring a function.
-                    inner.sort(key=lambda it: (it.end_line - it.start_line))
-                    names.add(inner[0].name)
-                elif not re.match(r"\s*(pub(\([^)]*\))?\s+)?(use|mod)\b|\s*#!?\[", cl[n - 1]):
-                    names.update(it.name for it in items if it.kind != "impl")
-            if names:
-                helper_names[path] = names
-            continue
-        if rel.startswith("src/") or "/src/" in rel:
-            modpath = unit_module_path(pkg, path)
-            whole_file_tests = re.search(r"(^|/)(tests|[a-z0-9_]+_tests?)(\.rs$|/)", rel) is not None
-            test_mods = [it for it in items if it.kind == "mod" and it.cfg_test]
-            for t in tests:
-                hit = {n for n in changed if t.start_line <= n <= t.end_line}
-                if hit:
-                    add(Pick("unit", pkg.name, modpath, t.name, f"test changed ({path}:{min(hit)})", t.ignored, path))
-            covered = set()
-            for t in tests:
-                covered |= {n for n in changed if t.start_line <= n <= t.end_line}
-            loose = changed - covered
-            for mod in test_mods:
-                hit = {n for n in loose if mod.start_line <= n <= mod.end_line}
-                if hit:
-                    inside = tuple(t.name for t in tests if mod.start_line <= t.start_line <= mod.end_line and not t.ignored)
-                    prefix = f"{modpath}::{mod.name}" if modpath else mod.name
-                    add(Pick("unit", pkg.name, modpath, "*", f"test module helper changed ({path}:{min(hit)})", False, path, inside, prefix))
-            if whole_file_tests and loose:
-                inside = tuple(t.name for t in tests if not t.ignored)
-                add(Pick("unit", pkg.name, modpath, "*", f"test helper changed ({path}:{min(loose)})", False, path, inside, modpath))
+
+        shared = any(path.startswith(d) for d in SHARED_HELPER_DIRS) or rel.startswith("tests/common")
+        if rel.startswith("tests/") and not shared:
+            # A module of one or more targets (`mod agent_guide;`): part of
+            # their source, so the same rules as the target's own file.
+            inc = including_targets(pkg, rel)
+            if inc:
+                hits, loose = test_hits()
+                for p, t, _ in inc:
+                    for it, h in hits:
+                        add(Pick("it", p.name, t, it.name, f"test changed ({path}:{min(h)})", it.ignored, path))
+                    if loose:
+                        add(Pick("it", p.name, t, "*", f"helper or fixture changed ({path}:{min(loose)})", False, path))
+                continue
+            shared = True
+        if shared:
+            shared_seeds.setdefault(path, set()).update(_seed_names(items, cl, changed))
             continue
 
+        if rel.startswith("src/") or "/src/" in rel:
+            modpath = _unit_modpath(root, pkg, path)
+            hits, loose = test_hits()
+            for t, h in hits:
+                add(Pick("unit", pkg.name, modpath, t.name, f"test changed ({path}:{min(h)})", t.ignored, path))
+            if not loose:
+                continue
+            groups = _unit_groups(pkg, path, src, root)
+            cfg_file, _ = _declared_test_module(root, path)
+            whole = cfg_file or re.search(r"(^|/)(tests|[a-z0-9_]+_tests?)(\.rs$|/)", path)
+            for prefix, inside in groups:
+                if whole:
+                    add(Pick("unit", pkg.name, modpath, "*", f"test helper changed ({path}:{min(loose)})", False, path, inside, prefix))
+                    continue
+                mod = next((m for m in items if m.kind == "mod" and m.cfg_test
+                            and (f"{modpath}::{m.name}" if modpath else m.name) == prefix), None)
+                h = {n for n in loose if mod and mod.start_line <= n <= mod.end_line}
+                if h:
+                    add(Pick("unit", pkg.name, modpath, "*", f"test module helper changed ({path}:{min(h)})", False, path, inside, prefix))
+            if cfg_file:
+                # A test only helper module (`#[cfg(test)] mod test_log;`):
+                # the unit tests that use what changed, anywhere in the package.
+                unit_seeds.setdefault(pkg.name, set()).update(_seed_names(items, cl, loose))
+
     # Fixtures that are not Rust test code: a data file under a `tests/`
-    # directory, and anything in a test plugin (plugins/test_*). The tests
-    # that name the file, or the plugin, are selected; when only a shared
-    # helper names it, the tests that name that helper.
-    fixture_tokens: dict[str, str] = {}  # token -> the changed file
+    # directory, and anything in a test plugin (plugins/test_*). The targets
+    # that name the file, a directory it is in, or the plugin are selected;
+    # a shared helper that names one counts as changed.
+    fixture_tokens: dict[str, str] = {}
     for f in changed_files(root, base):
         m = re.match(r"plugins/(test_[A-Za-z0-9_]+)/", f)
         if m:
@@ -549,53 +688,77 @@ def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
             continue
         pkg = owning_package(pkgs, f)
         if pkg is None:
+            if f.startswith("tests/") or re.search(r"(_test\.py|-test\.sh)$", f):
+                notes.append(f"{f}: not a Rust test; the gate does not run it")
             continue
         rel = f[len(pkg.dir) + 1:] if pkg.dir != "." else f
         if rel.startswith("tests/"):
             fixture_tokens.setdefault(Path(f).name, f)
-    if fixture_tokens:
-        targets = all_integration_targets(root, pkgs)
-        texts = {tpath: code_only((root / tpath).read_text(encoding="utf-8", errors="replace"), keep_strings=True)
-                 for _, _, tpath in targets}
-        helper_files = [p.relative_to(root).as_posix() for d in SHARED_HELPER_DIRS for p in (root / d).rglob("*.rs")]
-        helper_files += [p.relative_to(root).as_posix() for pk in pkgs if (root / pk.dir / "tests").is_dir()
-                         for p in (root / pk.dir / "tests").rglob("*.rs")
-                         if integration_target(pk, p.relative_to(root).as_posix()) is None]
-        for token, f in sorted(fixture_tokens.items()):
-            pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])")
-            hits = 0
-            for pkg, t, tpath in targets:
-                if pat.search(texts[tpath]):
-                    hits += 1
-                    add(Pick("it", pkg.name, t, "*", f"names fixture {f}", False, tpath))
-            for h in helper_files:
-                src = (root / h).read_text(encoding="utf-8", errors="replace")
-                code = code_only(src, keep_strings=True).split("\n")
-                lines = {n for n, line in enumerate(code, 1) if pat.search(line)}
-                if not lines:
-                    continue
-                items = parse_items(src)
-                for n in lines:
-                    inner = sorted((it for it in items if it.start_line <= n <= it.end_line),
-                                   key=lambda it: it.end_line - it.start_line)
-                    if inner:
-                        helper_names.setdefault(h, set()).add(inner[0].name)
+            for comp in rel.split("/")[1:-1]:
+                if comp not in GENERIC_DIRS:
+                    fixture_tokens.setdefault(comp, f)
+    helper_universe: dict[str, tuple[list[str], list[Item]]] = {}
+    for d in (SHARED_HELPER_DIRS if (fixture_tokens or shared_seeds) else ()):
+        for p in (root / d).rglob("*.rs"):
+            helper_universe[p.relative_to(root).as_posix()] = None  # type: ignore[assignment]
+    for pk in (pkgs if (fixture_tokens or shared_seeds) else ()):
+        tdir = root / pk.dir / "tests"
+        if tdir.is_dir():
+            for p in tdir.rglob("*.rs"):
+                r = p.relative_to(root).as_posix()
+                if integration_target(pk, r) is None:
+                    helper_universe[r] = None  # type: ignore[assignment]
+    for h in list(helper_universe):
+        s = (root / h).read_text(encoding="utf-8", errors="replace")
+        helper_universe[h] = (code_only(s, keep_strings=True).split("\n"), parse_items(s))
+    for token, f in sorted(fixture_tokens.items()):
+        pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])")
+        hits = 0
+        for pkg, t, tpath in targets:
+            if pat.search(tcode(tpath)):
+                hits += 1
+                add(Pick("it", pkg.name, t, "*", f"names fixture {f} ({token})", False, tpath))
+        for h, (lines, items) in helper_universe.items():
+            for n, line in enumerate(lines, 1):
+                if pat.search(line):
+                    it = _innermost(items, n)
+                    if it is not None:
+                        shared_seeds.setdefault(h, set()).add(it.name)
                         hits += 1
-            if not hits:
-                notes.append(f"fixture {f} is named by no test file or shared helper; nothing selected for it")
+        if not hits:
+            notes.append(f"fixture {f} ({token}) is named by no test file or shared helper; nothing selected for it")
 
-    if helper_names:
-        targets = all_integration_targets(root, pkgs)
-        for hpath, names in sorted(helper_names.items()):
-            pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(names)) + r")\b")
-            hits = 0
-            for pkg, t, tpath in targets:
-                text = (root / tpath).read_text(encoding="utf-8", errors="replace")
-                m = pat.search(code_only(text))
-                if m:
-                    hits += 1
-                    add(Pick("it", pkg.name, t, "*", f"uses {m.group(1)}, changed in shared helper {hpath}", False, tpath))
-            notes.append(f"shared helper {hpath}: changed {', '.join(sorted(names))}; {hits} target(s) name one")
+    if shared_seeds:
+        seeds = set().union(*shared_seeds.values())
+        names = _closure(seeds, helper_universe)
+        pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(names)) + r")\b")
+        hits = 0
+        for pkg, t, tpath in targets:
+            m = pat.search(code_only((root / tpath).read_text(encoding="utf-8", errors="replace")))
+            if m:
+                hits += 1
+                add(Pick("it", pkg.name, t, "*", f"uses {m.group(1)}, a shared helper the change reaches", False, tpath))
+        notes.append(f"shared helpers {', '.join(sorted(shared_seeds))}: changed {', '.join(sorted(seeds))}"
+                     f" (with what calls them, {len(names)} name(s)); {hits} target(s) use one")
+        if not hits:
+            notes.append("no test file uses a changed shared helper; nothing selected for it")
+
+    for pkg_name, seeds in sorted(unit_seeds.items()):
+        pkg = by_name[pkg_name]
+        srcs = {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8", errors="replace")
+                for p in (root / pkg.dir / "src").rglob("*.rs")} if (root / pkg.dir / "src").is_dir() else {}
+        universe = {}
+        for r, s in srcs.items():
+            cfg_file, _ = _declared_test_module(root, r)
+            if cfg_file:
+                universe[r] = (code_only(s, keep_strings=True).split("\n"), parse_items(s))
+        names = _closure(seeds, universe)
+        pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(names)) + r")\b")
+        for r, s in sorted(srcs.items()):
+            for prefix, inside in _unit_groups(pkg, r, s, root):
+                if pat.search(code_only(s)):
+                    add(Pick("unit", pkg.name, _unit_modpath(root, pkg, r), "*",
+                             f"uses a changed test helper ({', '.join(sorted(seeds))})", False, r, inside, prefix))
     return sorted(picks.values(), key=lambda p: p.key()), notes
 
 
@@ -827,7 +990,10 @@ def plan_units(root: Path, picks: list[Pick], prebuilt: str | None) -> list[Unit
             found_any = False
             for b, listed in lists:
                 for fn in fns:
-                    hits = match_names(listed, fn, p.target)
+                    # By module path first; a module whose path the file
+                    # name does not give (a `#[path]` or an inline `mod`)
+                    # by name alone, which can only select more.
+                    hits = match_names(listed, fn, p.target) or match_names(listed, fn, None)
                     for n, ign in hits:
                         found_any = True
                         if ign:
@@ -977,7 +1143,10 @@ def main(argv: list[str]) -> int:
                       "PostgreSQL and Redis (`docker compose up`; AGENTS.md, Commands)")
                 return 1
     seed_env = os.environ.get("FLAKE_GATE_SEED", "")
-    seed = int(seed_env) if seed_env.isdigit() else random.SystemRandom().randrange(1, 2**31)
+    if seed_env and not seed_env.isdigit():
+        print(f"::error::flake gate: FLAKE_GATE_SEED must be the base seed a gate printed, a number, not {seed_env!r}")
+        return 2
+    seed = int(seed_env) if seed_env else random.SystemRandom().randrange(1, 2**31)
     threads = os.cpu_count() or 4
     units = plan_units(root, runnable, args.prebuilt)
     if not units:

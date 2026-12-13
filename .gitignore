@@ -87,3 +87,6 @@ deploy/aws/state.tfvars
 
 # Scratch's rendered manifests (deploy/aws/README.md, Scratch)
 deploy/aws/sites/scratch/
+
+# Python bytecode from the scripts/ tooling
+__pycache__/

@@ -96,12 +96,64 @@ class SelectionTest(unittest.TestCase):
         (r / "crates/harness/tests/h_test.rs").write_text("#[test]\nfn h() {\n    assert!(true);\n}\n")
         (r / "plugins/test_probe/src").mkdir(parents=True)
         (r / "plugins/test_probe/src/lib.rs").write_text("pub fn tap() {}\n")
+        (r / "crates/kernel/tests/fixtures/config-set").mkdir(parents=True)
+        (r / "crates/kernel/tests/fixtures/config-set/a.yml").write_text("a: 1\n")
+        (r / "crates/kernel/tests/guide").mkdir(parents=True)
+        self.write("crates/kernel/tests/guide/mod.rs", '''\
+            pub fn guide_helper() -> u32 {
+                1
+            }
+
+            #[test]
+            fn g1() {
+                assert_eq!(guide_helper(), 1);
+            }
+            ''')
+        self.write("crates/kernel/tests/gamma_test.rs", '''\
+            mod guide;
+
+            #[test]
+            fn loads_the_set() {
+                let json = r#"
+                    {"a": 1}
+                "#;
+                load_dir("tests/fixtures/config-set", json);
+            }
+            ''')
+        self.write("crates/kernel/src/lib.rs", '''\
+            pub mod plan;
+            pub mod thing;
+            #[cfg(test)]
+            mod test_log;
+            ''')
+        self.write("crates/kernel/src/test_log.rs", '''\
+            pub fn capture() -> u32 {
+                1
+            }
+            ''')
+        self.write("crates/kernel/src/plan.rs", '''\
+            pub fn plan() {}
+
+            #[cfg(test)]
+            #[path = "plan_tests.rs"]
+            mod tests;
+            ''')
+        self.write("crates/kernel/src/plan_tests.rs", '''\
+            #[test]
+            fn p1() {
+                assert!(true);
+            }
+            ''')
         (r / "Cargo.toml").write_text(WORKSPACE)
         (r / "crates/kernel/Cargo.toml").write_text('[package]\nname = "trovato-kernel"\n')
         (r / "crates/kernel-test-common/Cargo.toml").write_text('[package]\nname = "trovato-kernel-test-common"\n')
         (r / "crates/kernel-test-common/src/lib.rs").write_text(textwrap.dedent('''\
             /// Docs.
             pub fn shared_helper() -> u32 {
+                inner_machinery()
+            }
+
+            fn inner_machinery() -> u32 {
                 1
             }
 
@@ -149,6 +201,7 @@ class SelectionTest(unittest.TestCase):
                 #[test]
                 fn unit_one() {
                     assert_eq!(super::production(), fixture());
+                    let _ = crate::test_log::capture();
                 }
             }
             ''')
@@ -233,6 +286,34 @@ class SelectionTest(unittest.TestCase):
     def test_a_test_in_an_excluded_workspace_is_selected(self) -> None:
         self.edit("crates/harness/tests/h_test.rs", "assert!(true);", "assert!(!false);")
         self.assertEqual(self.picks(), {("it", "harness", "h_test", "h")})
+
+    def test_a_helper_only_reached_through_another_selects_its_users(self) -> None:
+        self.edit("crates/kernel-test-common/src/lib.rs", "fn inner_machinery() -> u32 {\n    1", "fn inner_machinery() -> u32 {\n    1 + 0")
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "beta_test", "*")})
+
+    def test_a_test_in_a_module_a_target_includes_is_that_targets(self) -> None:
+        self.edit("crates/kernel/tests/guide/mod.rs", "assert_eq!(guide_helper(), 1);", "assert_eq!(guide_helper(), 1 + 0);")
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "gamma_test", "g1")})
+        self.edit("crates/kernel/tests/guide/mod.rs", "    1\n}", "    2 - 1\n}")
+        self.assertIn(("it", "trovato-kernel", "gamma_test", "*"), self.picks())
+
+    def test_a_line_of_a_multi_line_string_in_a_test_is_a_change(self) -> None:
+        self.edit("crates/kernel/tests/gamma_test.rs", '{"a": 1}', '{"a": 2}')
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "gamma_test", "loads_the_set")})
+
+    def test_a_file_in_a_fixture_directory_selects_the_files_that_name_the_directory(self) -> None:
+        (self.root / "crates/kernel/tests/fixtures/config-set/a.yml").write_text("a: 2\n")
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "gamma_test", "*")})
+
+    def test_a_cfg_test_helper_module_selects_the_unit_tests_that_use_it(self) -> None:
+        self.edit("crates/kernel/src/test_log.rs", "    1\n", "    1 + 0\n")
+        picks = self.picks()
+        self.assertIn(("unit", "trovato-kernel", "thing", "*"), picks)
+        self.assertNotIn("plan::tests", {p[2] for p in picks})
+
+    def test_a_path_declared_test_module_has_its_declared_module_path(self) -> None:
+        self.edit("crates/kernel/src/plan_tests.rs", "assert!(true);", "assert!(!false);")
+        self.assertEqual(self.picks(), {("unit", "trovato-kernel", "plan::tests", "p1")})
 
     def test_uncommitted_and_untracked_changes_count(self) -> None:
         self.write("crates/kernel/tests/delta_test.rs", "#[test]\nfn d() {}\n")
@@ -410,6 +491,25 @@ class LintTest(unittest.TestCase):
                 ''',
         })
         self.assertEqual(rc, 0, out)
+
+    def test_a_method_or_another_files_helper_named_like_a_requiring_one_does_not_count(self) -> None:
+        rc, out = self.lint({
+            "crates/k/tests/b_test.rs": '''\
+                fn store() { let _ = std::env::var_os("CI"); }
+                ''',
+            "crates/k/tests/a_test.rs": '''\
+                #[test]
+                fn t() {
+                    flag.store(true);
+                    if !found() {
+                        println!("skipping");
+                        return;
+                    }
+                    store();
+                }
+                ''',
+        })
+        self.assertEqual(rc, 1, out)
 
     def test_an_extension_probe_in_a_test_fails(self) -> None:
         rc, out = self.lint({"crates/k/tests/a_test.rs": '''\

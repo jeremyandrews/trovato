@@ -87,7 +87,11 @@ def main() -> int:
         sources[rel] = p.read_text(encoding="utf-8", errors="replace")
 
     # Helpers that name a requirement switch themselves: calling one counts.
+    # A shared test helper's (crates/kernel-test-common, crates/test-utils)
+    # from any file, any other file's only from that file; a call, never a
+    # method call (`flag.store(..)` is not a helper named `store`).
     requiring: set[str] = set()
+    requiring_local: dict[str, set[str]] = {}
     parsed = {}
     for rel, src in sources.items():
         code = code_only(src, keep_strings=True)
@@ -99,8 +103,15 @@ def main() -> int:
         lines = code.split("\n")
         for it in parsed[rel][1]:
             if it.kind == "fn" and REQUIRE_SWITCH.search("\n".join(lines[it.start_line - 1:it.end_line])):
-                requiring.add(it.name)
-    helper_call = re.compile(r"\b(" + "|".join(sorted(map(re.escape, requiring))) + r")\s*\(") if requiring else None
+                if rel.startswith(("crates/kernel-test-common/", "crates/test-utils/")):
+                    requiring.add(it.name)
+                else:
+                    requiring_local.setdefault(rel, set()).add(it.name)
+
+    def call_of(names: set[str]) -> re.Pattern[str] | None:
+        if not names:
+            return None
+        return re.compile(r"(?<![.\w])(?:\w+::)*(" + "|".join(sorted(map(re.escape, names))) + r")\s*\(")
 
     findings: list[tuple[str, int, str, str]] = []
     for rel, src in sources.items():
@@ -109,6 +120,7 @@ def main() -> int:
         raw = src.split("\n")
         cfg_test = [it for it in items if it.kind == "mod" and it.cfg_test]
         in_tests = test_scope(rel)
+        helper_call = call_of(requiring | requiring_local.get(rel, set()))
 
         if not items and not TEMP_JOIN.search(code) and not TMP_LITERAL.search(code):
             continue

@@ -351,18 +351,34 @@ the source can see.
    `TROVATO_REQUIRE_PAGEFIND_CLI=1`, the S3 store by asserting that `CI` is
    unset. The flake lint fails a skip (a printed "skip" message) in a
    function that names no such switch, and an extension probe outside one.
+   It reads the source, so it is a backstop: a skip that prints nothing, or
+   says it otherwise, it cannot see, and the rule still holds.
 
 ### The flake gate
 
 `scripts/flake-gate.sh` selects, by diff against the merge base with
-`origin/main` (the working tree included), every test function the change adds
-or changes, every test of an integration test file whose helpers or fixtures
-it changes (any changed line outside a test function), every test of a unit
-test module whose helpers it changes, and every test of each integration file
-that names an item changed in a shared helper (`crates/kernel-test-common`,
-`crates/test-utils`, a file in a subdirectory of `tests/`). A change only to
-comments or whitespace selects nothing, and nor does production code outside
-test modules. It prints the selection, then runs it:
+`origin/main` (the working tree included):
+
+- every test function the change adds or changes (a changed line anywhere from
+  its first attribute to its closing brace, a line of a string literal
+  included);
+- every test of an integration test file whose helpers or fixtures it changes
+  (any changed line outside a test function), a module a target includes
+  (`mod agent_guide;`) counting as part of the target;
+- every test of a unit test module whose helpers it changes, and for a test
+  only helper module (`#[cfg(test)] mod test_log;`), the unit tests of the
+  package that use what changed;
+- every test of each integration file that uses an item changed in a shared
+  helper (`crates/kernel-test-common`, `crates/test-utils`, `tests/common/`),
+  directly or through another helper item that calls it;
+- every test of each file that names a changed fixture that is not Rust: a
+  data file under `tests/` (by its name or a directory it is in) or a test
+  plugin (`plugins/test_*`).
+
+A change only to comments or whitespace selects nothing, and nor does
+production code outside test modules. Doc tests, the Playwright specs under
+`tests/` and the scripts' own tests are not the gate's: their own jobs run
+them. It prints the selection, then runs it:
 
 - 20 runs. A run is two processes at once (lanes A and B) of the binary that
   holds the test, on the same database, Redis and system temporary directory,
