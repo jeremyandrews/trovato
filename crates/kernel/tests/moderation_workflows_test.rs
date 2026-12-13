@@ -921,9 +921,11 @@ fn the_moderated_list_and_revision_list_show_the_workflows_labels() {
 
 #[test]
 fn config_export_then_import_into_a_clean_database_keeps_the_workflow_and_assignment() {
+    // No `site_wide()` and no shared app: the whole roundtrip runs in two
+    // scratch databases of its own, so it reads and writes nothing the other
+    // tests share. Holding the file lock through its two migrations (about
+    // 4 s) made every other test in the file wait for it.
     run_test(async {
-        let app = shared_app().await;
-        site_wide().await;
         let suffix = unique();
         let workflow_id = format!("review_roundtrip_{suffix}");
         let type_name = format!("b301_roundtrip_{suffix}");
@@ -1011,8 +1013,6 @@ fn config_export_then_import_into_a_clean_database_keeps_the_workflow_and_assign
             Some(workflow_id.as_str()),
             "the type's workflow assignment survived the roundtrip"
         );
-
-        let _ = app;
     });
 }
 
