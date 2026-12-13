@@ -31,13 +31,153 @@ use trovato_kernel::models::{CreateUser, SiteConfig, User};
 use trovato_test_utils::ScratchDb;
 use uuid::Uuid;
 
-/// Held by every test that clears caches: a clear of every kind drops the
-/// shared search settings copy one of them watches. Also held by a test that
-/// runs a command bumping cache generations, such as an import: the counters
-/// live in the one Redis every test shares, so a bump would make the running
-/// server in `cache_clear_makes_a_running_server_serve_a_direct_write` drop
-/// the cached item that test needs it to keep.
-static CLEARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// A Redis logical database of this test's own.
+///
+/// What the tests that clear or bump caches (`cache clear`, `import`,
+/// `install`, `item delete`) need kept apart is Redis state: the cache
+/// generation counters in the hash `cache:gen`, which every running server
+/// polls and answers by dropping the kind that moved, and the search settings
+/// copy. A bump in one test would make another test's running server drop the
+/// item that test needs it to keep. The kernel never uses Redis pub/sub, so a
+/// logical database isolates all of it. These tests used to take one mutex
+/// for their whole body instead, which made each one's reported time include
+/// the wait for every test before it.
+///
+/// [`IsolatedRedis::claim`] takes one of databases 1 to 15 by a `SET NX` claim
+/// key in database 0, so two tests never share one, in one process (libtest)
+/// or in many (nextest). It empties the database when it takes and when it
+/// gives it back. While held it is also this thread's Redis: [`command`] and
+/// [`redis_url`] read it, and every test here runs on the one thread of its
+/// own `#[tokio::test]` runtime.
+///
+/// Set `B575D_SHARED_REDIS=1` to make every claim the shared database 0
+/// instead, which is the behaviour before the isolation: it is how
+/// `a_bump_in_one_test_never_reaches_another_tests_server` is shown to fail.
+struct IsolatedRedis {
+    /// Database 0's URL, where the claim keys live. Empty when shared.
+    base: String,
+    index: u32,
+    token: String,
+    url: String,
+}
+
+thread_local! {
+    /// The Redis URL the current test's children and clients use.
+    static REDIS_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The Redis URL the current test uses: its claimed database, or the shared one.
+fn redis_url() -> String {
+    REDIS_URL
+        .with(|url| url.borrow().clone())
+        .unwrap_or_else(trovato_test_utils::env::redis_url)
+}
+
+/// `url` without its database path or query: `redis://host:port`.
+fn redis_server_url(url: &str) -> String {
+    let without_query = url.split_once('?').map_or(url, |(base, _)| base);
+    let after_scheme = without_query.find("://").map_or(0, |at| at + 3);
+    match without_query[after_scheme..].find('/') {
+        Some(slash) => without_query[..after_scheme + slash].to_string(),
+        None => without_query.to_string(),
+    }
+}
+
+impl IsolatedRedis {
+    fn claim_key(index: u32) -> String {
+        format!("trovato:test:zz_operator_cli:redis_db:{index}")
+    }
+
+    /// Take a free database, waiting for one if all fifteen are held.
+    fn claim() -> Self {
+        let shared = trovato_test_utils::env::redis_url();
+        if std::env::var_os("B575D_SHARED_REDIS").is_some() {
+            REDIS_URL.with(|url| *url.borrow_mut() = Some(shared.clone()));
+            return Self {
+                base: String::new(),
+                index: 0,
+                token: String::new(),
+                url: shared,
+            };
+        }
+        let server = redis_server_url(&shared);
+        let base = format!("{server}/0");
+        let client = redis::Client::open(base.as_str()).expect("open Redis");
+        let mut conn = client.get_connection().expect("connect to Redis");
+        let token = Uuid::now_v7().to_string();
+        let deadline = Instant::now() + Duration::from_secs(600);
+        loop {
+            for index in 1..16u32 {
+                // 15 minutes: a claim a crashed run left expires on its own.
+                let got: Option<String> = redis::cmd("SET")
+                    .arg(Self::claim_key(index))
+                    .arg(&token)
+                    .arg("NX")
+                    .arg("EX")
+                    .arg(900)
+                    .query(&mut conn)
+                    .expect("claim a Redis database");
+                if got.is_some() {
+                    let url = format!("{server}/{index}");
+                    let me = Self {
+                        base,
+                        index,
+                        token,
+                        url,
+                    };
+                    me.flush();
+                    me.activate();
+                    return me;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no free Redis logical database in ten minutes"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Make this the Redis the current test's children and clients use again.
+    fn activate(&self) {
+        REDIS_URL.with(|url| *url.borrow_mut() = Some(self.url.clone()));
+    }
+
+    fn flush(&self) {
+        if self.index == 0 {
+            return;
+        }
+        let client = redis::Client::open(self.url.as_str()).expect("open Redis");
+        if let Ok(mut conn) = client.get_connection() {
+            let _: redis::RedisResult<()> = redis::cmd("FLUSHDB").query(&mut conn);
+        }
+    }
+}
+
+impl Drop for IsolatedRedis {
+    fn drop(&mut self) {
+        REDIS_URL.with(|url| {
+            let mut url = url.borrow_mut();
+            if url.as_deref() == Some(self.url.as_str()) {
+                *url = None;
+            }
+        });
+        if self.index == 0 {
+            return;
+        }
+        self.flush();
+        if let Ok(client) = redis::Client::open(self.base.as_str())
+            && let Ok(mut conn) = client.get_connection()
+        {
+            let key = Self::claim_key(self.index);
+            let held: redis::RedisResult<Option<String>> =
+                redis::cmd("GET").arg(&key).query(&mut conn);
+            if matches!(held, Ok(Some(ref t)) if *t == self.token) {
+                let _: redis::RedisResult<()> = redis::cmd("DEL").arg(&key).query(&mut conn);
+            }
+        }
+    }
+}
 
 /// A password long enough for the admin form's rule (12 to 128 characters).
 const PASSWORD: &str = "operator-cli-password-1";
@@ -76,7 +216,7 @@ fn command(database_url: &str, work: &TempDir) -> Command {
         .current_dir(&work.0)
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("DATABASE_URL", database_url)
-        .env("REDIS_URL", trovato_test_utils::env::redis_url())
+        .env("REDIS_URL", redis_url())
         .env("DATABASE_MAX_CONNECTIONS", "5")
         .env("RUST_LOG", "warn")
         .env("TEMPLATES_DIR", repo_root().join("templates"))
@@ -152,12 +292,23 @@ async fn run_with_env(database_url: &str, args: &[&str], stdin: &str, env: &[(&s
     }
 }
 
+/// A scratch database with every kernel migration applied, copied from one
+/// migrated template per test process. Migrating took most of the time a test
+/// spent before it began; Postgres copies the migrated files in a fraction.
 async fn migrated(label: &str) -> ScratchDb {
-    let db = ScratchDb::create(label).await;
-    trovato_kernel::db::run_migrations(db.pool())
-        .await
-        .expect("migrate the scratch database");
-    db
+    const TEMPLATE: &str = "cli_migrated_template";
+    static NAME: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let template = NAME
+        .get_or_init(|| async {
+            ScratchDb::drop_stale(TEMPLATE).await;
+            let db = ScratchDb::create(TEMPLATE).await;
+            trovato_kernel::db::run_migrations(db.pool())
+                .await
+                .expect("migrate the template database");
+            db.keep_as_template().await
+        })
+        .await;
+    ScratchDb::create_from_template(label, template).await
 }
 
 #[derive(sqlx::FromRow)]
@@ -460,7 +611,7 @@ async fn install_creates_an_administrator_and_cron_runs() {
     // `trovato install` bumps every cache kind on success, the same as `cache
     // clear` with no `--kind`; serialize with the cache_clear tests below so
     // neither sees the other's bump mid-assertion.
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("install_fresh").await;
 
     let ran = run(
@@ -521,7 +672,7 @@ async fn install_creates_an_administrator_and_cron_runs() {
 /// start, not just the first.
 #[tokio::test]
 async fn install_a_second_time_is_a_no_op() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("install_twice").await;
 
     let first = run(
@@ -582,7 +733,7 @@ async fn install_a_second_time_is_a_no_op() {
 /// site step runs.
 #[tokio::test]
 async fn install_completes_a_half_installed_site() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("install_half").await;
     let existing = User::create(
         db.pool(),
@@ -636,7 +787,7 @@ async fn install_completes_a_half_installed_site() {
 /// it writes nothing.
 #[tokio::test]
 async fn install_refuses_a_short_password() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("install_short_password").await;
 
     let ran = run(
@@ -670,7 +821,7 @@ async fn install_refuses_a_short_password() {
 /// a bare argument), and a flag that is also given wins over its variable.
 #[tokio::test]
 async fn install_reads_the_environment_and_flags_win() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("install_env").await;
     let work = TempDir::new("install-env-password-file");
     let password_path = work.0.join("admin-password");
@@ -930,7 +1081,7 @@ async fn first_request_shows(server: &Server, path: &str, needle: &str) {
 
 #[tokio::test]
 async fn cache_clear_makes_a_running_server_serve_a_direct_write() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("cli_cache_clear").await;
     sqlx::query(
         "INSERT INTO site_config (tenant_id, key, value) \
@@ -989,6 +1140,66 @@ async fn cache_clear_refuses_an_unknown_kind() {
     );
 }
 
+/// What the tests that used to take one mutex relied on it for: a command that
+/// bumps cache generations in one test never reaches another test's running
+/// server. Two tests run at once with a database of their own each; the one
+/// with a server holds a cached item, the other clears every cache. With
+/// `B575D_SHARED_REDIS=1` both share Redis, the clear reaches the server, and
+/// the stale read below fails.
+#[tokio::test]
+async fn a_bump_in_one_test_never_reaches_another_tests_server() {
+    let redis_a = IsolatedRedis::claim();
+    let db_a = migrated("cli_iso_a").await;
+    sqlx::query(
+        "INSERT INTO site_config (tenant_id, key, value) \
+         VALUES ($1, 'installed', 'true'::jsonb) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+    .execute(db_a.pool())
+    .await
+    .unwrap();
+    let id = seed_page(db_a.pool(), "Isolated title before").await;
+    let path = format!("/item/{id}");
+    let server = Server::start(&db_a.url()).await;
+    assert!(server.page(&path).await.contains("Isolated title before"));
+
+    // The other test: its own Redis database and scratch site, and a clear of
+    // every kind, which bumps each counter in the Redis it was given.
+    let redis_b = IsolatedRedis::claim();
+    assert_ne!(
+        redis_a.url, redis_b.url,
+        "each claim is a database of its own"
+    );
+    let db_b = migrated("cli_iso_b").await;
+    for args in [
+        &["cache", "clear"][..],
+        &["cache", "clear", "--kind", "items"][..],
+    ] {
+        let ran = run(&db_b.url(), args, "").await;
+        assert_eq!(ran.code, Some(0), "{}", ran.all());
+    }
+
+    // A write the server hears nothing about, then longer than the poll
+    // interval (250 ms) for a bump to arrive if one were going to.
+    retitle(db_a.pool(), id, "Isolated title after").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let page = server.page(&path).await;
+    assert!(
+        page.contains("Isolated title before") && !page.contains("Isolated title after"),
+        "another test's cache clear must not reach this server"
+    );
+
+    // The control: a clear in the server's own Redis does reach it.
+    redis_a.activate();
+    let ran = run(&db_a.url(), &["cache", "clear"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    first_request_shows(&server, &path, "Isolated title after").await;
+
+    server.stop().await;
+    drop(redis_b);
+}
+
 /// The search settings are the one `site_config` value cached in Redis rather
 /// than in a server's memory, so no generation reaches them: clearing
 /// `site_config` drops that copy too, and a hand edit is read at once.
@@ -996,10 +1207,10 @@ async fn cache_clear_refuses_an_unknown_kind() {
 async fn cache_clear_drops_the_shared_search_settings() {
     use trovato_kernel::cache::CacheLayer;
     use trovato_kernel::search::settings::SearchSettings;
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
 
     let db = migrated("cli_cache_search").await;
-    let redis = redis::Client::open(trovato_test_utils::env::redis_url()).unwrap();
+    let redis = redis::Client::open(redis_url()).unwrap();
     let cache = CacheLayer::new(redis, Default::default());
     let write = |per_page: u32| {
         let pool = db.pool().clone();
@@ -1546,7 +1757,7 @@ async fn user_create_says_how_to_finish_a_failed_role_grant() {
 /// to hold that count still for a test.
 #[tokio::test]
 async fn import_delete_refuses_the_site_s_last_active_superuser() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("cli_import_last_admin").await;
 
     let first = Uuid::now_v7();
@@ -2293,8 +2504,7 @@ async fn item_title(pool: &PgPool, id: Uuid) -> Option<String> {
 /// prints the same result, exiting nonzero when a line fails.
 #[tokio::test]
 async fn import_runs_inside_a_running_server_and_in_process_without_one() {
-    // An import bumps every cache kind: see CLEARING.
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("cli_import_server").await;
     sqlx::query(
         "INSERT INTO site_config (tenant_id, key, value) \
@@ -2462,6 +2672,7 @@ async fn state_for(db: &ScratchDb, plugins: &TempDir) -> trovato_kernel::state::
     trovato_test_utils::env::load_dotenv();
     let mut config = trovato_kernel::config::Config::from_env().expect("load the config");
     config.database_url = db.url();
+    config.redis_url = redis_url();
     config.plugins_dirs = vec![plugins.0.clone()];
     config.templates_dirs = vec![repo_root().join("templates")];
     trovato_kernel::state::AppState::new(&config)
@@ -2622,7 +2833,7 @@ async fn installer_admin_step_accepts_an_empty_email() {
 /// so on one line.
 #[tokio::test]
 async fn install_without_an_admin_mail_creates_an_administrator_with_none() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("b413_install_no_mail").await;
 
     let ran = run(
@@ -2666,7 +2877,7 @@ async fn install_without_an_admin_mail_creates_an_administrator_with_none() {
 /// and the site is not installed.
 #[tokio::test]
 async fn install_with_a_malformed_admin_mail_creates_nothing() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("b413_install_bad_mail").await;
 
     let ran = run(
@@ -2755,7 +2966,7 @@ async fn edit_with_no_mail(server: &Server, cookies: &str, user_id: Uuid, fields
 /// admin edit form keeps its address empty.
 #[tokio::test]
 async fn an_installer_admin_and_a_cli_account_with_no_mail_coexist_and_stay_empty_on_edit() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("b413_two_no_mail").await;
 
     let ran = run(
@@ -2967,7 +3178,7 @@ async fn rows_for_item(pool: &PgPool, id: Uuid) -> Vec<(&'static str, i64)> {
 /// exits 0.
 #[tokio::test]
 async fn item_delete_removes_the_item_and_what_hangs_off_it() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("b413_item_delete").await;
     let work = TempDir::new("b413-item-delete");
     with_tap_witness(db.pool(), &work).await;
@@ -3061,7 +3272,7 @@ async fn item_delete_removes_the_item_and_what_hangs_off_it() {
 /// known ones deletes the known ones, reports each, and exits nonzero.
 #[tokio::test]
 async fn item_delete_reports_each_id_and_fails_on_an_unknown_one() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("b413_item_delete_many").await;
     let work = TempDir::new("b413-item-delete-many");
     let items: i64 = sqlx::query_scalar("SELECT count(*) FROM item")
@@ -3161,7 +3372,7 @@ async fn menu_link_at(pool: &PgPool, tenant: Uuid, path: &str) -> Uuid {
 /// in the scope of the item's own blog, as a request on that blog would.
 #[tokio::test]
 async fn item_delete_leaves_another_blogs_menu_link_at_the_same_path() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("b413_item_delete_blogs").await;
     let work = TempDir::new("b413-item-delete-blogs");
     let other = second_blog(db.pool()).await;
@@ -3195,7 +3406,7 @@ async fn item_delete_leaves_another_blogs_menu_link_at_the_same_path() {
 /// left in a pending set that dies with the process.
 #[tokio::test]
 async fn item_delete_hands_the_edge_cache_purge_to_a_purge_plugin() {
-    let _serial = CLEARING.lock().await;
+    let _redis = IsolatedRedis::claim();
     let db = migrated("b413_item_delete_purge").await;
     let work = TempDir::new("b413-item-delete-purge");
     with_plugin(db.pool(), &work, "trovato_cdn_purge_http").await;
