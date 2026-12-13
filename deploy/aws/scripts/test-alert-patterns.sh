@@ -1,6 +1,4 @@
-.key' "$WORK/rules.json") || return 2
-    printf '%s\n' "$out" | grep -e "$2" || [ $? -eq 1 ]
-}#!/usr/bin/env bash
+#!/usr/bin/env bash
 #
 # Matches sample CloudTrail events against the event patterns that
 # modules/alerts renders (BG71), with EventBridge's matching rules for the
