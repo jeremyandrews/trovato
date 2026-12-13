@@ -87,7 +87,7 @@ fn relationship_gathers_keep_their_indexes() {
                         !uses("idx_item_created"),
                         "{cohort} {name}: walks idx_item_created backwards"
                     );
-                    &["idx_item_author_published_created", "bench_follow_key"]
+                    &["idx_item_author_content_created", "bench_follow_key"]
                 } else {
                     &[
                         "idx_item_created",
