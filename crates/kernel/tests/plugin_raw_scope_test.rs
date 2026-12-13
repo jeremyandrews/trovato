@@ -696,8 +696,8 @@ async fn world(app: &TestApp) -> World {
     let owner = owner(app).await;
     let a = seed_blog(app, "a", owner, &run).await;
     let b = seed_blog(app, "b", owner, &run).await;
-    let rows_a = seed_rows(app, &a, owner, &run).await;
-    let rows_b = seed_rows(app, &b, owner, &run).await;
+    let rows_a = seed_rows(app, &a, Uuid::nil(), &run).await;
+    let rows_b = seed_rows(app, &b, Uuid::nil(), &run).await;
     World {
         a,
         b,
