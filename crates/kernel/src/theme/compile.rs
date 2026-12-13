@@ -1067,31 +1067,44 @@ mod tests {
             palette.accent.dark.accent = unrounded;
             cases.push((settings, Some(palette)));
         }
-        // Three web files (a heading roman, a body roman and italic) is the most
-        // a sheet can load; every palette case again with them.
+        // Every palette case again with every font pair and with and without
+        // the theme's web monospace: up to four web files (a heading roman,
+        // a body roman and italic, a code roman) is the most a sheet loads.
         let with_fonts: Vec<_> = cases
             .iter()
             .filter(|(_, palette)| palette.is_some())
-            .map(|(settings, palette)| {
-                let settings = ThemeSettings {
-                    font_heading: FontId::Fraunces,
-                    font_body: FontId::Literata,
-                    ..settings.clone()
-                };
-                (settings, palette.clone())
+            .flat_map(|(settings, palette)| {
+                let mut out = Vec::new();
+                for font_heading in FontId::ALL {
+                    for font_body in FontId::ALL {
+                        for code in [None, Some(FontId::JetbrainsMono)] {
+                            let settings = ThemeSettings {
+                                font_heading: *font_heading,
+                                font_body: *font_body,
+                                ..settings.clone()
+                            };
+                            out.push((settings, palette.clone(), code));
+                        }
+                    }
+                }
+                out
             })
             .collect();
-        cases.extend(with_fonts);
+        let cases: Vec<_> = cases
+            .into_iter()
+            .map(|(settings, palette)| (settings, palette, None))
+            .chain(with_fonts)
+            .collect();
         let mut slowest = std::time::Duration::ZERO;
         let mut largest = 0;
-        for (settings, palette) in &cases {
+        for (settings, palette, code) in &cases {
             // The fastest of three runs: a compile's own time, not a pause
             // of the test thread that happened to fall inside one run.
             let mut fastest = std::time::Duration::MAX;
             let mut css = String::new();
             for _ in 0..3 {
                 let start = std::time::Instant::now();
-                css = compile(settings, palette.as_ref(), None);
+                css = compile(settings, palette.as_ref(), *code);
                 fastest = fastest.min(start.elapsed());
             }
             slowest = slowest.max(fastest);
@@ -1718,10 +1731,12 @@ mod tests {
             (FontId::SystemSans, FontId::SystemSans),
             (FontId::SystemSerif, FontId::SystemSans),
             (FontId::SystemSans, FontId::SystemSerif),
+            (FontId::SystemSerif, FontId::SystemSerif),
         ] {
             let css = compile(&fonts(heading, body), None, None);
             assert!(!css.contains("@font-face"), "{css}");
             assert!(css.contains(&format!("--font-heading: {};", heading.stack())));
+            assert!(css.contains(&format!("--font-body: {};", body.stack())));
         }
     }
 

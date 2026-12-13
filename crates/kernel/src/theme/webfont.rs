@@ -36,8 +36,9 @@ pub const SYSTEM_MONO: &str = mono!();
 pub struct Face {
     /// The file's name in `static/fonts/<id>/`, without `.woff2`.
     pub file: &'static str,
-    /// The file's `font-weight` descriptor and its fallback's.
+    /// The file's `font-weight` descriptor.
     pub weight: &'static str,
+    /// The fallback rule's `font-weight` descriptor.
     pub fallback_weight: &'static str,
     /// The first 16 hex characters of the file's SHA-256.
     pub hash: &'static str,
@@ -46,7 +47,9 @@ pub struct Face {
     /// The fallback's `size-adjust`, `ascent-override` and
     /// `descent-override`, as `static/fonts/metrics.toml` has them.
     pub size_adjust: &'static str,
+    /// The fallback's `ascent-override`.
     pub ascent: &'static str,
+    /// The fallback's `descent-override`.
     pub descent: &'static str,
     /// The file's URL, versioned by its content.
     pub url: &'static str,
@@ -57,11 +60,15 @@ pub struct Face {
 /// A bundled family: its stack and its roman and italic files.
 #[derive(Debug)]
 pub struct Family {
+    /// The font this family is.
     pub id: FontId,
+    /// The family name the `@font-face` rules declare.
     pub name: &'static str,
     /// The web face, its fallback face, then the system stack.
     pub stack: &'static str,
+    /// The roman file.
     pub roman: Face,
+    /// The italic file, for a family that has one.
     pub italic: Option<Face>,
 }
 

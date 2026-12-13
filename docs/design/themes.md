@@ -2063,15 +2063,17 @@ what the code does.
   are `"<Family>", "<Family> Fallback", <system stack>`.
 - **URLs are versioned by content**: `?v=` is the first 16 hex characters of
   the file's SHA-256, kept in the table and held to the file by a test, so a
-  replaced file fails that test and can never be served under an old URL
-  (static files are `public, max-age=86400`).
+  replaced file fails that test until its hash is updated, and the pages then
+  link a new URL a cache has never held (static files are
+  `public, max-age=86400`). The static route ignores the query, so a request
+  still carrying an old hash gets the current file.
 - **`--font-code`** is the theme's web monospace only when the distinct web
   families among heading, body and code number at most two, otherwise the
   `ui-monospace` stack, and its file is then not in the sheet. Write
   validation (`check_fonts`) already refuses a pair that is itself too many.
-- **Preload**: `blog_font_preload()` (registered with `site_stylesheets()`)
-  returns the saved body face's roman URL, or an empty string for a system
-  stack, outside a blog render and in `/admin`. `base.html` writes one
+- **Preload**: `site_stylesheets()` carries `font_preload`, from the same map entry as the
+  blog's sheet: the saved body face's roman URL, nothing for a system stack,
+  the stock theme, outside a blog render and in `/admin`. `base.html` writes one
   `<link rel="preload" as="font" type="font/woff2" crossorigin>` before
   `base.css` and nothing otherwise, so a page without one has the bytes it
   always had. A theme that overrides `base.html` adds the same line.
@@ -2079,8 +2081,9 @@ what the code does.
   add about 0.5 KB, and a sheet loads at most three files (a heading roman, a
   body roman and italic; the code face only fits when two of them share a
   family), so the faces add 1.5 KB at most. The largest sheet measured, the
-  longest palette tokens with Fraunces and Literata, is 7508 bytes against the
-  design's 8 KB raw, and the slowest compile 160 µs against 5 ms
+  longest palette tokens over every heading and body pair with and without the
+  code face, is 7784 bytes against the design's 8 KB raw, and the slowest
+  compile 280 µs against 5 ms
   (`every_valid_setting_compiles_small_and_fast`).
 - **Tests**: `compile.rs` (rules, stacks, the two family table over every
   heading and body pair, no `@font-face` on system stacks, the injection

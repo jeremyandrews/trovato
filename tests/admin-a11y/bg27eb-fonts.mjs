@@ -24,6 +24,12 @@ const BASE = process.env.ADMIN_A11Y_BASE || 'http://localhost:3227';
 const POST = process.env.BG27EB_POST;
 const SHOTS = process.env.BG27EB_SHOTS;
 const MAX_SHIFT = 0.01;
+const FAMILIES = ['Atkinson Hyperlegible Next', 'Literata'];
+
+if (!POST) {
+  console.error('BG27EB_POST=/item/<id> is required');
+  process.exit(2);
+}
 
 const browser = await chromium.launch();
 let failures = 0;
@@ -37,8 +43,13 @@ async function open(path, { font = 'normal', width = 1280 } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 900 } });
   const page = await context.newPage();
   const hosts = new Set();
+  const fonts = { seen: 0, failed: 0 };
   page.on('request', (request) => hosts.add(new URL(request.url()).host));
+  page.on('response', (response) => {
+    if (/\/static\/fonts\//.test(response.url()) && !response.ok()) fonts.failed += 1;
+  });
   await page.route('**/static/fonts/**', async (route) => {
+    fonts.seen += 1;
     if (font === 'blocked') return route.abort();
     if (font === 'delayed') await new Promise((done) => setTimeout(done, 3000));
     return route.continue();
@@ -53,40 +64,48 @@ async function open(path, { font = 'normal', width = 1280 } = {}) {
   });
   await page.goto(BASE + path, { waitUntil: 'load' });
   await page.evaluate(() => document.fonts.ready);
-  return { context, page, hosts };
+  return { context, page, hosts, fonts };
 }
 
 const optional = (page) =>
   page.evaluate(() => {
     const faces = [];
+    const families = new Set();
     for (const sheet of document.styleSheets) {
       for (const rule of sheet.cssRules) {
         if (rule instanceof CSSFontFaceRule && /url\(/.test(rule.style.getPropertyValue('src'))) {
           faces.push(rule.style.getPropertyValue('font-display'));
+          families.add(rule.style.getPropertyValue('font-family').replace(/["']/g, ''));
         }
       }
     }
-    return faces;
+    return { faces, families: [...families] };
   });
 
-const paths = [['front page', '/'], ...(POST ? [['post', POST]] : [])];
+const paths = [['front page', '/'], ['post', POST]];
 for (const [name, path] of paths) {
   for (const font of ['normal', 'delayed']) {
-    const { context, page, hosts } = await open(path, { font });
+    const { context, page, hosts, fonts } = await open(path, { font });
     const shift = await page.evaluate(() => window.shift);
     check(shift <= MAX_SHIFT, `${name}, fonts ${font}: layout shift ${shift.toFixed(4)}`);
-    const displays = await optional(page);
+    const { faces, families } = await optional(page);
     check(
-      displays.length > 0 && displays.every((d) => d === 'optional'),
-      `${name}, fonts ${font}: ${displays.length} web faces, all font-display optional`,
+      faces.length > 0 && faces.every((d) => d === 'optional'),
+      `${name}, fonts ${font}: ${faces.length} web faces, all font-display optional`,
     );
+    check(
+      FAMILIES.every((f) => families.includes(f)),
+      `${name}, fonts ${font}: families ${families.join(', ')}`,
+    );
+    check(fonts.seen > 0, `${name}, fonts ${font}: ${fonts.seen} font requests reached the handler`);
+    check(fonts.failed === 0, `${name}, fonts ${font}: ${fonts.failed} font responses failed`);
     const own = new URL(BASE).host;
     check([...hosts].every((h) => h === own), `${name}, fonts ${font}: hosts ${[...hosts].join(', ')}`);
     await context.close();
   }
 }
 
-if (SHOTS && POST) {
+if (SHOTS) {
   for (const width of [1440, 390]) {
     for (const font of ['normal', 'blocked']) {
       const { context, page } = await open(POST, { font, width });

@@ -339,6 +339,19 @@ fn a_page_preloads_the_blogs_web_body_face_once() {
         let write = |key: &'static str, value: serde_json::Value| async move {
             choice::write(&app.db, engine, blog, Writer::BlogRole, key, value).await
         };
+        write(
+            "theme_settings.stock",
+            serde_json::json!({ "font_body": "atkinson-hyperlegible-next" }),
+        )
+        .await
+        .unwrap();
+        let stock = get(app, &host, "/user/login", None).await;
+        assert_eq!(
+            preloads(&stock.body),
+            0,
+            "stock preloads nothing, saved or not"
+        );
+
         write("theme_default", "mast".into()).await.unwrap();
         write(
             "theme_settings.mast",

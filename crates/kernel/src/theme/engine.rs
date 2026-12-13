@@ -790,6 +790,9 @@ struct SiteSheets {
     /// The owner's scheme, when that sheet has scheme blocks (its theme has
     /// palettes): the page then carries the reader's colour scheme control.
     scheme: Option<&'static str>,
+    /// The blog's body face to preload (its roman file), when its theme is
+    /// not stock and the face is a web font.
+    font_preload: Option<&'static str>,
 }
 
 impl SiteSheets {
@@ -845,12 +848,16 @@ fn site_stylesheets(
     let scheme = entry
         .filter(|entry| entry.palette.is_some())
         .map(|entry| entry.settings.scheme.as_str());
+    let font_preload = entry
+        .filter(|entry| entry.theme != super::registry::STOCK)
+        .and_then(|entry| super::webfont::preload_url(entry.settings.font_body));
     SiteSheets {
         base: format!("/static/css/base.css?v={version}"),
         theme_css,
         chain,
         blog,
         scheme,
+        font_preload,
     }
 }
 
@@ -1172,22 +1179,7 @@ impl ThemeEngine {
     /// page builder canvas links, those a front end page of the current
     /// render's blog links before its components' own, the standard
     /// components' sheet last, whatever page (an `/admin` form) renders it.
-    ///
-    /// `blog_font_preload()`: the URL of the current blog's body face to
-    /// preload, empty for a system stack and outside a blog's render.
     fn register_site_stylesheets(tera: &mut Tera, map: SharedMap, chains: ChainTable) {
-        tera.register_function("blog_font_preload", {
-            let map = map.clone();
-            move |_: &std::collections::HashMap<String, tera::Value>| {
-                let url = match current_render_scope() {
-                    Some(scope) if !scope.admin => super::webfont::preload_url(
-                        read_map(&map).blog(scope.tenant).settings.font_body,
-                    ),
-                    _ => None,
-                };
-                Ok(tera::Value::String(url.unwrap_or_default().to_string()))
-            }
-        });
         let (site_map, site_chains) = (map.clone(), chains.clone());
         tera.register_function(
             "site_stylesheets",

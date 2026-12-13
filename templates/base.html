@@ -54,7 +54,7 @@
     <link rel="icon" type="image/png" sizes="64x64" href="/static/brand/favicon-64.png">
     <link rel="apple-touch-icon" sizes="180x180" href="/static/brand/trovato-appicon-180.png">
     {# Each line of the site's sheets keeps the whitespace the page has always had. SAFE (every `| safe` below): URLs built by the kernel: fixed /static paths with the kernel version, a theme's machine name (is_machine_name: lowercase letters, digits, `_`, `-`) with a hex content hash, or `/_theme/` and a 64 character hex hash; no quote, angle bracket or ampersand can be in one. Raw so the `/` stay `/`. #}
-    {% set font_preload = blog_font_preload() %}{% if font_preload %}<link rel="preload" as="font" type="font/woff2" crossorigin href="{{ font_preload | safe }}">
+    {% if site.font_preload %}<link rel="preload" as="font" type="font/woff2" crossorigin href="{{ site.font_preload | safe }}">
     {% endif %}<link rel="stylesheet" href="{{ site.base | safe }}">
     {# The kernel component sheet every theme shares above: messages, buttons,
        tables, comments, pager, gather chrome, forms, the login card and the
