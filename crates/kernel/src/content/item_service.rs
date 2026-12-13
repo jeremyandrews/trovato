@@ -18,7 +18,7 @@ use super::file_refs::{self, FileReferences};
 use super::item_checks::{LockedCheck, Titles};
 use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
-use crate::cache::generation::{CacheKind, bump};
+use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
 use crate::models::workflow::{WORKFLOW_KEY, Workflow};
@@ -149,7 +149,7 @@ struct ItemServiceInner {
     /// Keyed by id alone and shared by every blog, so each entry carries the
     /// blog its item belongs to and every read checks it (hosted tenancy
     /// part 2).
-    cache: Cache<Uuid, (Item, Uuid)>,
+    cache: Cache<Uuid, (Arc<Item>, Uuid)>,
     /// Cached field access decisions keyed by "perm_hash:item_type:field_name:operation".
     /// Deny-wins aggregation result, 5-minute TTL. **Shared** (`Arc`) with the
     /// `tap_services` `RequestServices` so a plugin config write flushes the same
@@ -795,6 +795,8 @@ impl ItemService {
                 cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
+                    // One blog's entries are dropped by `clear_local_tenant`.
+                    .support_invalidation_closures()
                     .build(),
                 field_access_cache,
                 metrics,
@@ -1805,7 +1807,7 @@ impl ItemService {
         self.inner
             .metrics
             .cache_lookup(CacheName::Item, self.inner.cache.get(&id))
-            .map(|(item, tenant)| crate::tenant_scope::admits(tenant).then_some(item))
+            .map(|(item, tenant)| crate::tenant_scope::admits(tenant).then(|| (*item).clone()))
     }
 
     /// Load an item by ID.
@@ -1822,7 +1824,9 @@ impl ItemService {
         let Some((item, tenant)) = Item::find_by_id_with_tenant(&self.inner.pool, id).await? else {
             return Ok(None);
         };
-        self.inner.cache.insert(id, (item.clone(), tenant));
+        self.inner
+            .cache
+            .insert(id, (Arc::new(item.clone()), tenant));
         if !crate::tenant_scope::admits(tenant) {
             // Another blog's item does not exist in this request's blog.
             return Ok(None);
@@ -1853,7 +1857,9 @@ impl ItemService {
             }
         }
         for (item, tenant) in Item::find_by_ids_with_tenant(&self.inner.pool, &missing).await? {
-            self.inner.cache.insert(item.id, (item.clone(), tenant));
+            self.inner
+                .cache
+                .insert(item.id, (Arc::new(item.clone()), tenant));
             if crate::tenant_scope::admits(tenant) {
                 found.insert(item.id, item);
             }
@@ -1983,7 +1989,9 @@ impl ItemService {
         // Only return if the item is in one of the visible stages, and of
         // this request's blog.
         if stage_ids.contains(&item.stage_id) {
-            self.inner.cache.insert(id, (item.clone(), tenant));
+            self.inner
+                .cache
+                .insert(id, (Arc::new(item.clone()), tenant));
             if crate::tenant_scope::admits(tenant) {
                 crate::edge_cache::tags::record_item(id);
                 return Ok(Some(item));
@@ -5691,10 +5699,24 @@ impl ItemService {
     }
 
     /// Invalidate a cached item, here and on every other server (which clear
-    /// their whole item cache). Call it after the write commits.
+    /// that blog's items, or every blog's when the blog is not known). Call it
+    /// after the write commits.
     pub fn invalidate(&self, id: Uuid) {
+        // The blog the item belongs to: the cached entry's, else the blog the
+        // write ran in. Outside a blog's request (a command, a job with no
+        // blog) on a server that does not hold the item it cannot be told,
+        // and every blog's entries go, as before.
+        let tenant = self
+            .inner
+            .cache
+            .get(&id)
+            .map(|(_, tenant)| tenant)
+            .or_else(crate::tenant_scope::tenant);
         self.inner.cache.invalidate(&id);
-        bump(CacheKind::Items);
+        match tenant {
+            Some(tenant) => bump_tenant(CacheKind::Items, tenant),
+            None => bump(CacheKind::Items),
+        }
         crate::edge_cache::purge([
             crate::edge_cache::tags::item_tag(id),
             crate::edge_cache::tags::ITEMS.to_string(),
@@ -5711,6 +5733,16 @@ impl ItemService {
     /// here.
     pub fn clear_local(&self) {
         self.inner.cache.invalidate_all();
+    }
+
+    /// Clear this server's cached items of one blog, and no other blog's:
+    /// what another server's [`bump_tenant`] does here.
+    pub fn clear_local_tenant(&self, tenant: Uuid) {
+        // Infallible: the cache is built with invalidation closures.
+        let _ = self
+            .inner
+            .cache
+            .invalidate_entries_if(move |_, (_, entry_tenant)| *entry_tenant == tenant);
     }
 
     /// Every stage and the resolved workflow, read from Postgres.

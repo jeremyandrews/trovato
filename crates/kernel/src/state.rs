@@ -2032,12 +2032,12 @@ impl AppState {
             async move { state.clear_local_cache(kind).await }
         });
         let watched = state.clone();
-        crate::cache::generation::spawn_watcher_from(
+        crate::cache::generation::spawn_watcher_scoped_from(
             state.redis().clone(),
             generations_baseline,
-            move |kind| {
+            move |invalidation| {
                 let state = watched.clone();
-                async move { state.clear_local_cache(kind).await }
+                async move { state.clear_local_invalidation(invalidation).await }
             },
         );
 
@@ -2049,6 +2049,26 @@ impl AppState {
     pub async fn clear_local_caches(&self) {
         for kind in crate::cache::generation::CacheKind::ALL {
             self.clear_local_cache(kind).await;
+        }
+    }
+
+    /// Clear what `invalidation` names: one blog's entries where that kind's
+    /// cache can tell them apart, else the whole kind.
+    async fn clear_local_invalidation(
+        &self,
+        invalidation: crate::cache::generation::Invalidation,
+    ) -> bool {
+        use crate::cache::generation::{CacheKind, Invalidation};
+        match invalidation {
+            Invalidation::Tenant(CacheKind::Items, tenant) => {
+                self.items().clear_local_tenant(tenant);
+                true
+            }
+            Invalidation::Tenant(CacheKind::Permissions, tenant) => {
+                self.permissions().clear_local_tenant(tenant);
+                true
+            }
+            other => self.clear_local_cache(other.kind()).await,
         }
     }
 

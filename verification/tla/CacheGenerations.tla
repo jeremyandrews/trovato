@@ -35,6 +35,16 @@
 (* lost by the failover: the model keeps the primary's last MaxLag hash    *)
 (* states and promotes any of them.                                        *)
 (*                                                                         *)
+(* A cell of Kinds is a kind's cache for one blog. A write that belongs to *)
+(* one blog (the cells in Scoped) is bumped by appending the cell to the   *)
+(* stream `cache:gen:scoped`, not by a counter; a poll clears a scoped     *)
+(* cell when the stream, read from the length this server last saw, names  *)
+(* it. The stream is part of the hash's state here: every loss, lag and    *)
+(* reset of the hash is the stream's, and the epoch, run id and            *)
+(* replication id checks cover both. The code also clears every kind when *)
+(* a server's two successful reads are further apart than the stream is    *)
+(* kept; the model keeps the stream whole, which that only narrows.        *)
+(*                                                                         *)
 (* Switches select the design:                                             *)
 (*   UseEpoch:      the hash carries an `_epoch` field, a random value a   *)
 (*                  poll writes with HSETNX when it is missing; a          *)
@@ -60,7 +70,8 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS
     Servers,        \* the application servers
-    Kinds,          \* the cache kinds
+    Kinds,          \* the cache cells: a kind's cache, one blog's
+    Scoped,         \* the cells whose bumps go through the stream
     MaxLag,         \* how many hash states a replica can lag behind
     TTL,            \* ticks a cache entry lives at most
     MaxWrites,      \* writes in one behaviour (keeps the model finite)
@@ -69,6 +80,7 @@ CONSTANTS
 
 ASSUME MaxLag \in Nat /\ TTL \in Nat \ {0} /\ MaxWrites \in Nat
 ASSUME MaxFaults \in Nat
+ASSUME Scoped \subseteq Kinds
 ASSUME {UseEpoch, UseRunId, UseReplId, UseOwed, UseFirstClear} \subseteq BOOLEAN
 
 None == 0          \* no value cached; versions start at 1
@@ -79,7 +91,7 @@ VCap == 2          \* vAge stops here: only "under two ticks" matters
 Versions == 1..MaxWrites + 1
 
 (* A hash: its epoch field and one counter per kind (0: field absent). *)
-EmptyHash == [ep |-> NoEpoch, ctr |-> [k \in Kinds |-> 0]]
+EmptyHash == [ep |-> NoEpoch, ctr |-> [k \in Kinds |-> 0], log |-> <<>>]
 
 (* What a server has not read yet. *)
 Unread == [valid |-> FALSE, run |-> NoRun, repl |-> 0, h |-> EmptyHash]
@@ -149,8 +161,16 @@ Remember(old) ==
 (* The hash `lag` changes back, 0 being the current one. *)
 Lagged(lag) == IF lag = 0 THEN hash ELSE hist[Len(hist) - lag + 1]
 
+RECURSIVE SetToSeq(_)
+SetToSeq(S) ==
+    IF S = {} THEN <<>>
+    ELSE LET x == CHOOSE x \in S : TRUE IN <<x>> \o SetToSeq(S \ {x})
+
+(* A counter for each cell outside Scoped, a stream entry for each in it. *)
 Bumped(h, ks) ==
-    [h EXCEPT !.ctr = [k \in Kinds |-> IF k \in ks THEN @[k] + 1 ELSE @[k]]]
+    [h EXCEPT !.ctr = [k \in Kinds |->
+                         IF k \in ks /\ k \notin Scoped THEN @[k] + 1 ELSE @[k]],
+              !.log = @ \o SetToSeq(ks \cap Scoped)]
 
 -----------------------------------------------------------------------------
 (* Application steps. *)
@@ -212,7 +232,11 @@ Poll(s) ==
                              \/ (UseReplId /\ repl # old.repl)
                cleared == {k \in Kinds :
                              \/ all
-                             \/ old.valid /\ h2.ctr[k] # old.h.ctr[k]}
+                             \/ old.valid /\ k \notin Scoped
+                                          /\ h2.ctr[k] # old.h.ctr[k]
+                             \/ old.valid /\ k \in Scoped
+                                          /\ \E i \in (Len(old.h.log) + 1)..Len(h2.log) :
+                                               h2.log[i] = k}
            IN /\ hash' = h2
               /\ hist' = IF owed[s] # {} THEN Remember(hash) ELSE hist
               /\ nextId' = IF setEpoch THEN nextId + 1 ELSE nextId
