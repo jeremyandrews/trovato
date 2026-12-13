@@ -158,6 +158,44 @@ fn the_plugin_owns_the_embedding_tables_and_nothing_else() {
     );
 }
 
+/// Create a live conference with `status` as an administrator, deleted when
+/// the test ends.
+async fn create_conference(app: &'static common::TestApp, title: &str, status: i16) -> Uuid {
+    let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+    let item = app
+        .state
+        .items()
+        .create(
+            CreateItem {
+                item_type: "conference".to_string(),
+                title: title.to_string(),
+                author_id: Uuid::nil(),
+                status: Some(status),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(serde_json::json!({
+                    "field_start_date": "2026-05-01",
+                    "field_end_date": "2026-05-02"
+                })),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            },
+            &admin,
+        )
+        .await
+        .expect("create conference");
+    let (state, id) = (app.state.clone(), item.id);
+    common::defer_cleanup(move || async move {
+        state
+            .items()
+            .delete(id, &admin)
+            .await
+            .expect("delete the conference");
+    });
+    item.id
+}
+
 /// Seeded embeddings come back from the plugin in the order the similarity
 /// query ranks them, filtered to the model, once per item, and limited.
 #[test]
@@ -171,15 +209,16 @@ fn the_plugin_ranks_the_same_ids_the_similarity_query_does() {
             assert!(ids.is_empty());
             return;
         }
-        app.ensure_conference_items().await;
-        let items: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM item WHERE type = 'conference' AND stage_id = $1 ORDER BY title LIMIT 3",
-        )
-        .bind(LIVE_STAGE_ID)
-        .fetch_all(&app.db)
-        .await
-        .unwrap();
-        assert_eq!(items.len(), 3, "three seeded conferences");
+        // Three conferences of its own. Picking "the first three conferences"
+        // took another test's items when that test's titles sorted first, and
+        // its cleanup then deleted them, embeddings and all, between this
+        // test's searches (B575k).
+        app.ensure_conference_type().await;
+        let mut items = Vec::new();
+        for n in 1..=3 {
+            let title = format!("B575k Rank {n} {}", Uuid::now_v7().simple());
+            items.push(create_conference(app, &title, 1).await);
+        }
         let vectors = [[1.0_f32, 0.0, 0.0], [0.5, 0.5, 0.0], [0.0, 1.0, 0.0]];
         let db = app.db.clone();
         let cleanup_model = model.clone();
@@ -254,37 +293,9 @@ fn ranked_ids_stay_access_checked() {
             return;
         }
         app.ensure_conference_type().await;
-        let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
         let mut made = Vec::new();
         for (title, status) in [("B359d Public Conf", 1), ("B359d Hidden Conf", 0)] {
-            let item = app
-                .state
-                .items()
-                .create(
-                    CreateItem {
-                        item_type: "conference".to_string(),
-                        title: title.to_string(),
-                        author_id: Uuid::nil(),
-                        status: Some(status),
-                        promote: Some(0),
-                        sticky: Some(0),
-                        fields: Some(serde_json::json!({
-                            "field_start_date": "2026-05-01",
-                            "field_end_date": "2026-05-02"
-                        })),
-                        stage_id: Some(LIVE_STAGE_ID),
-                        language: Some("en".to_string()),
-                        log: None,
-                    },
-                    &admin,
-                )
-                .await
-                .expect("create conference");
-            let (state, id, user) = (app.state.clone(), item.id, admin.clone());
-            common::defer_cleanup(move || async move {
-                state.items().delete(id, &user).await.ok();
-            });
-            made.push(item.id);
+            made.push(create_conference(app, title, status).await);
         }
         let (public, hidden) = (made[0], made[1]);
         let model = format!("b359d-access-{}", Uuid::now_v7());
@@ -328,7 +339,23 @@ fn ranked_ids_stay_access_checked() {
                     .collect::<Vec<_>>()
             }
         };
-        let anonymous = listed(QueryContext::default()).await;
+        // Both ranked items are listable: an administrator sees the two, so
+        // the visitor's missing row below is the access check and nothing else.
+        let everyone = listed(admin_ctx()).await;
+        assert!(
+            everyone.contains(&public.to_string()) && everyone.contains(&hidden.to_string()),
+            "{everyone:?}"
+        );
+        // A visitor is the anonymous role, which holds `access content`. A bare
+        // `UserContext::anonymous()` holds no permission at all, so it sees
+        // neither item, published or not, and cannot tell the two apart.
+        let mut visitor = UserContext::anonymous();
+        visitor.permissions = vec!["access content".to_string()];
+        let anonymous = listed(QueryContext {
+            viewer: Some(visitor),
+            ..QueryContext::default()
+        })
+        .await;
         assert!(anonymous.contains(&public.to_string()), "{anonymous:?}");
         assert!(
             !anonymous.contains(&hidden.to_string()),
