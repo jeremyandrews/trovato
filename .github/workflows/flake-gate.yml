@@ -93,8 +93,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      # The two flake causes a reading of the source can see: a skip with no
-      # requirement switch, and a fixed temporary path.
+      # A skip with no requirement switch, which CI would report green (a
+      # fixed temporary path is ci.yml's check, test-temp-paths-check.sh).
       - name: Flake lint
         run: ./scripts/flake-lint.sh
       - name: Test the flake gate and the lint

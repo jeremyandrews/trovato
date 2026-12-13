@@ -1,35 +1,31 @@
 #!/usr/bin/env python3
-"""The flake lint: the two flake causes a reading of the source can see.
+"""The flake lint: a test that skips where CI would report it green.
 
     ./scripts/flake-lint.sh
 
-1. A test that skips when a service or extension is missing, where CI would
-   then report green for a test that never ran (B575k: pgvector was absent
-   from CI's database, so its tests skipped there and failed locally). Each
-   skip site, a `print!`, `println!`, `eprint!` or `eprintln!` whose message
-   says "skip", must sit in a function that names a requirement switch: an
-   environment variable `TROVATO_..._REQUIRE...` or `..._REQUIRE_...`, a
-   `REQUIRE_..._ENV` constant, a check of `CI`, or a call to a helper that
-   names one itself (`common::semantic::pgvector_available` is one). CI sets
-   the switch, so there the skip is a failure. And a probe for a PostgreSQL
-   extension (`pg_extension`, `pg_available_extensions`, `CREATE EXTENSION`,
-   `typname = 'vector'`) in test code must be in such a function too, so a
-   test cannot find an extension missing and return quietly.
+A test that skips when a service or extension is missing lets CI report
+green for a test that never ran (B575k: pgvector was absent from CI's
+database, so its tests skipped there and failed locally). Each skip site, a
+`print!`, `println!`, `eprint!` or `eprintln!` whose message says "skip",
+must sit in a function that names a requirement switch: an environment
+variable `TROVATO_..._REQUIRE...` or `..._REQUIRE_...`, a `REQUIRE_..._ENV`
+constant, a check of `CI`, or a call to a helper that names one itself
+(`common::semantic::pgvector_available` is one). CI sets the switch, so there
+the skip is a failure. And a probe for a PostgreSQL extension
+(`pg_extension`, `pg_available_extensions`, `CREATE EXTENSION`,
+`typname = 'vector'`) in test code must be in such a function too, so a test
+cannot find an extension missing and return quietly. It reads the source, not
+the data flow: a function that names a switch for some other purpose passes.
 
-2. A fixed path under the system temporary directory: `temp_dir()` (or
-   `TMPDIR`) joined with a string literal alone, directly or through a
-   `let` binding of `temp_dir()`, or a `"/tmp/..."`,
-   `"/var/tmp/..."` or `"/private/tmp/..."` literal. Two processes on one
-   machine share that directory, so one removes what the other is using.
-   `tempfile::tempdir()` gives a test a directory of its own.
+The other flake cause a reading of the source can see, a fixed path under the
+system temporary directory, is scripts/test-temp-paths-check.sh's (B575m).
 
-Scope: every `.rs` file under crates/ and plugins/ (check 1: test files, the
-shared test helpers, `#[cfg(test)]` modules and the files a parent declares
-as one). A line that must stay is
-listed in scripts/flake-lint-allowlist.txt as `<path>|<text on the line> #
-reason`; an entry that matches nothing is reported, not failed, so a fix
-merged elsewhere never turns this red. Exit 1 on a finding, 0 otherwise.
-docs/testing-ci.md, "Tests that never flake", has the rules behind both.
+Scope: the test code of every `.rs` file under crates/ and plugins/: test
+files, the shared test helpers, `#[cfg(test)]` modules and the files a
+parent declares as one. A line that must stay is listed in
+scripts/flake-lint-allowlist.txt as `<path>|<text on the line> # reason`; an
+entry that matches nothing is reported, not failed. Exit 1 on a finding, 0
+otherwise. docs/testing-ci.md, "Tests that never flake", has the rules.
 """
 
 from __future__ import annotations
@@ -49,26 +45,6 @@ PRINT_SKIP = re.compile(r"\b(?:e?print(?:ln)?)!\s*\(\s*\"[^\"]*skip", re.I)
 EXTENSION_PROBE = re.compile(
     r"pg_extension|pg_available_extensions|CREATE\s+EXTENSION|typname\s*=\s*'vector'", re.I
 )
-TEMP_JOIN = re.compile(
-    r"(?:temp_dir\s*\(\s*\)|var(?:_os)?\s*\(\s*\"TMPDIR\"\s*\)[^;]*?)\s*(?:\.\s*(?:expect|unwrap|unwrap_or_default)\s*\([^()]*\)\s*)*"
-    r"\.\s*join\s*\(\s*\"[^\"{}]*\"\s*\)"
-)
-TMP_LITERAL = re.compile(r"\"(?:/private)?/(?:var/)?tmp/[^\"]*\"")
-# The same, in two statements: `let root = std::env::temp_dir();` and later
-# `root.join("fixed")`.
-TEMP_BIND = re.compile(
-    r"\blet\s+(?:mut\s+)?([a-z_][A-Za-z0-9_]*)\s*(?::[^=;]*)?=\s*(?:[A-Za-z_]\w*\s*::\s*)*temp_dir\s*\(\s*\)\s*;"
-)
-
-
-def bound_temp_joins(code: str) -> list[int]:
-    """Offsets of `<name>.join("literal")` after `let <name> = temp_dir();`."""
-    out = []
-    for b in TEMP_BIND.finditer(code):
-        use = re.compile(r"(?<![.\w])" + re.escape(b.group(1)) + r"\s*\.\s*join\s*\(\s*\"[^\"{}]*\"\s*\)")
-        out.extend(m.start() for m in use.finditer(code, b.end()))
-    return out
-
 
 def test_scope(root: Path, path: str) -> bool:
     """Whether the whole file is test code: under a `tests/` directory, a
@@ -147,7 +123,7 @@ def main() -> int:
         in_tests = bool(items) and test_scope(root, rel)
         helper_call = call_of(requiring | requiring_local.get(rel, set()))
 
-        if not items and not TEMP_JOIN.search(code) and not TMP_LITERAL.search(code) and not TEMP_BIND.search(code):
+        if not items:
             continue
 
         def is_test_code(n: int) -> bool:
@@ -168,22 +144,6 @@ def main() -> int:
                                  f"{what} with no requirement switch: CI would report a test that never ran as green; "
                                  "fail when a TROVATO_..._REQUIRE... variable (set in CI) says the service must be there, "
                                  "or call a helper that does (common::semantic::pgvector_available)"))
-        # Check 2, statement by statement: a `.join("...")` may be on the
-        # line after `temp_dir()`.
-        for m in TEMP_JOIN.finditer(code):
-            n = code.count("\n", 0, m.start()) + 1
-            findings.append((rel, n, raw[n - 1].strip(),
-                             "a fixed path under the system temporary directory: two processes share it; "
-                             "use tempfile::tempdir() for a directory of the test's own"))
-        for off in bound_temp_joins(code):
-            n = code.count("\n", 0, off) + 1
-            findings.append((rel, n, raw[n - 1].strip(),
-                             "a fixed path under the system temporary directory (bound to a name first): two processes "
-                             "share it; use tempfile::tempdir() for a directory of the test's own"))
-        for m in TMP_LITERAL.finditer(code):
-            n = code.count("\n", 0, m.start()) + 1
-            findings.append((rel, n, raw[n - 1].strip(),
-                             "a fixed /tmp path: two processes share it; use tempfile::tempdir()"))
 
     allow = load_allowlist(root)
     used = set()
@@ -202,7 +162,7 @@ def main() -> int:
     if bad:
         print(f"flake lint: {len(bad)} finding(s). The rules: docs/testing-ci.md, \"Tests that never flake\".")
         return 1
-    print(f"flake lint: {len(sources)} files, no skip without a requirement switch, no fixed temporary path "
+    print(f"flake lint: {len(sources)} files, no skip without a requirement switch "
           f"({len(used)} allowlisted line(s)).")
     return 0
 

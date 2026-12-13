@@ -9,21 +9,3 @@ crates/kernel/tests/edge_cache_lean_differential_test.rs|skipped: TROVATO_SPEC_B
 crates/kernel/tests/zero_downtime_test.rs|TROVATO_PREVIOUS_BIN not set; skipping # the Rollback job sets TROVATO_PREVIOUS_BIN (the previous release's binary) and runs it
 crates/pagefind-harness/tests/tokenizer_parity.rs|SKIPPED: no pagefind CLI # the Pagefind Harness job installs the pinned CLI before it runs this workspace's tests
 crates/kernel/src/models/api_token.rs|DATABASE_URL unset; skipping # the Unit tests job has a database and sets DATABASE_URL, so the test runs in CI
-#
-# Fixed temporary paths that B575m (pull request 623) replaces with a
-# tempfile directory of the test's own; listed until it merges.
-crates/kernel/tests/e2e_invocation_test.rs|trovato_e2e_bystander_gate # B575m (#623) replaces it with a tempfile directory
-crates/kernel/tests/plugin_test.rs|"trovato_test_plugin" # B575m (#623)
-crates/kernel/tests/plugin_test.rs|"trovato_test_invalid" # B575m (#623)
-crates/kernel/tests/plugin_test.rs|"trovato_test_unknown_tap" # B575m (#623)
-crates/kernel/tests/plugin_test.rs|"trovato_wasm1_declared_ok" # B575m (#623)
-crates/kernel/src/plugin/db_policy.rs|"trovato_db_policy_protected_claim" # B575m (#623)
-crates/kernel/src/plugin/db_policy.rs|"trovato_db_policy_derive" # B575m (#623)
-#
-# Paths that are never written: a directory a test needs to be absent, or a
-# string a parser or a constructor is handed and never opens.
-crates/kernel/src/plugin/runtime.rs|"trovato_plugins_definitely_absent" # read only: the test needs the directory not to exist (B575m #623 moves it under a tempfile directory)
-crates/kernel/src/routes/static_files.rs|"trovato_static_definitely_absent_dir" # read only: must not exist (B575m #623 moves it)
-crates/kernel/src/theme/engine.rs|"trovato_tpl_definitely_absent_dir" # read only: must not exist (B575m #623 moves it)
-crates/kernel/src/file/storage.rs|LocalFileStorage::new("/tmp/uploads" # a constructor argument the test never writes under
-crates/kernel/src/plugin/info_parser.rs|files = ["/tmp/malicious.sql"] # a manifest string the parser must refuse; never opened

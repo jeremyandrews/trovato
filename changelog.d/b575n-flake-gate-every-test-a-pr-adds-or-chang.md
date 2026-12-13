@@ -17,8 +17,7 @@ causes (shared rows, a fixed temporary path, wall clock assertions, a skip
 where CI lacked pgvector) are now rules in docs/testing-ci.md, "Tests that
 never flake", with a pointer in AGENTS.md. A new lint, `./scripts/flake-lint.sh`,
 run in the same job and in the local gate, fails a test that skips when a
-service is missing without a switch that makes CI fail instead, and a fixed
-path under the system temporary directory. The test fixture gains
+service is missing without a switch that makes CI fail instead. The test fixture gains
 `common::owned_name`, a key no other test will use, for rows a test owns, and
 `common::hold_across_processes`, a database lock for a test that must change
 site wide state, which a file level mutex cannot hold against a second

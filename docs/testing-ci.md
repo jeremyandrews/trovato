@@ -314,8 +314,9 @@ Thirteen flaky tests were fixed in four days in December 2026 (B575a to
 B575m). Each had passed once on its author's machine, merged, and then failed
 on `main` or on someone else's pull request. They came from four causes, and
 each has a rule. The flake gate (below) runs every new or changed test in the
-conditions that expose all four, and the flake lint checks the two a reading of
-the source can see.
+conditions that expose all four, and two checks read the source for the
+causes a reading can see: the flake lint (`scripts/flake-lint.sh`) for a
+skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
 
 1. **A test owns its rows, and cleans them up.** It creates the user, role,
    item, config key, tenant or schema it changes, under a name no other test
@@ -334,8 +335,8 @@ the source can see.
 2. **A test owns its temporary directory.** `tempfile::tempdir()` gives it one
    that is removed when the test ends, also on a panic. Never a fixed name
    under `std::env::temp_dir()` or `/tmp`: two processes on one machine (two
-   local lanes, two copies of the gate) share that directory. The flake lint
-   fails a fixed path.
+   local lanes, two copies of the gate) share that directory.
+   `scripts/test-temp-paths-check.sh` fails a fixed path.
 3. **No wall clock time in a pass or fail assertion.** Runners differ in speed
    by a third and more. A test asserts what happened, not how long it took;
    time budgets live only in the budget steps (`scripts/ci-slow-tests.sh` and

@@ -714,35 +714,6 @@ class LintTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("an extension probe", out)
 
-    def test_fixed_temporary_paths_fail_and_unique_ones_pass(self) -> None:
-        rc, out = self.lint({"crates/k/src/lib.rs": '''\
-            fn a() { let d = std::env::temp_dir().join("fixed"); }
-            fn b() {
-                let d = std::env::temp_dir()
-                    .join("fixed_on_the_next_line");
-            }
-            fn c() { let p = "/tmp/fixed"; }
-            fn ok() { let d = std::env::temp_dir().join(format!("x-{}", id())); }
-            fn ok2() { let d = tempfile::tempdir().unwrap(); }
-            '''})
-        self.assertEqual(rc, 1, out)
-        self.assertEqual(out.count("::error"), 3, out)
-
-    def test_a_temporary_directory_bound_first_then_joined_with_a_literal_fails(self) -> None:
-        rc, out = self.lint({"crates/k/src/lib.rs": '''\
-            fn a() {
-                let root = std::env::temp_dir();
-                let path = root.join("fixed");
-            }
-            fn ok() {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("fixed");
-            }
-            '''})
-        self.assertEqual(rc, 1, out)
-        self.assertEqual(out.count("::error"), 1, out)
-        self.assertIn("lib.rs,line=3", out)
-
     def test_a_skip_in_a_test_module_declared_by_path_fails(self) -> None:
         rc, out = self.lint({
             "crates/k/src/plan.rs": '''\
@@ -767,8 +738,8 @@ class LintTest(unittest.TestCase):
 
     def test_an_allowlisted_line_passes_and_a_stale_entry_is_a_note(self) -> None:
         rc, out = self.lint(
-            {"crates/k/src/lib.rs": 'fn a() { let d = std::env::temp_dir().join("fixed"); }\n'},
-            'crates/k/src/lib.rs|join("fixed") # a reason\ncrates/k/src/gone.rs|x # gone\n',
+            {"crates/k/tests/a_test.rs": '#[test]\nfn t() {\n    println!("skipping: no X");\n}\n'},
+            'crates/k/tests/a_test.rs|skipping: no X # a reason\ncrates/k/src/gone.rs|x # gone\n',
         )
         self.assertEqual(rc, 0, out)
         self.assertIn("matches nothing now", out)
