@@ -117,6 +117,11 @@ for f in "$dir"/*.yaml; do
     [[ "$(basename "$f")" == 50-deployment.yaml ]] || manifests+=(-f "$f")
 done
 kubectl apply "${manifests[@]}"
+# A site that is no longer hosted has no 85-cron.yaml: remove the cron and its
+# policies a hosted release left, or it keeps posting to the site.
+if [[ ! -f "$dir/85-cron.yaml" ]]; then
+    kubectl -n "$site" delete cronjob/trovato-cron networkpolicy/trovato-cron-out networkpolicy/trovato-cron-in --ignore-not-found
+fi
 "$AWS_DIR/scripts/deploy.sh" "$site" "$image"
 
 # The load balancer takes a minute or two to appear after the first Ingress.

@@ -64,4 +64,4 @@ kubectl -n "$site" rollout status deployment/trovato --timeout=15m
 if [[ -f "$dir/85-cron.yaml" ]]; then
     kubectl apply -f "$dir/85-cron.yaml"
 fi
-echo "deployed $image to $site; commit $dir/50-deployment.yaml"
+echo "deployed $image to $site; commit $dir/50-deployment.yaml$([[ -f "$dir/85-cron.yaml" ]] && echo " and $dir/85-cron.yaml")"

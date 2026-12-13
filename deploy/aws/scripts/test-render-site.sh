@@ -60,7 +60,7 @@ else
     bad "a hosted site renders no 85-cron.yaml"
 fi
 # (c) one ingress rule per host; the wildcard is quoted (an unquoted * is a YAML alias)
-for host in 'trovato.site' '"*.trovato.site"' 'trovato.rs' 'www.trovato.rs'; do
+for host in 'trovato.site' '"*.trovato.site"' 'example.org' 'www.example.org'; do
     has "ingress rule for $host" "$net/70-ingress.yaml" "    - host: $host"
 done
 [[ "$(grep -c '^    - host: ' "$net/70-ingress.yaml")" == 4 ]] && ok "four hosts, four rules" || bad "not one rule per host"

@@ -485,24 +485,36 @@ site's `/cron/<key>` every minute with `Host: <network_host>`, one run at a
 time, with the network policies it needs. The key is the site's `CRON_KEY` in
 its `app-keys` secret (`add-site.sh` adds one to a secret that lacks it).
 `deploy.sh` and `rollback.sh` keep the CronJob on the servers' image. A site
-without `hosted` has no cron job here, as before.
+without `hosted` has no cron job here, as before; `add-site.sh` removes the
+CronJob and its policies when the switch is taken off a site that had them.
 
 Every host name the network answers goes in `hostnames`: the certificate and
 the ingress rules follow it. A wildcard (`*.trovato.site`) does not cover its
 apex, so list both. A host name belongs to one site (tofu refuses a list that
-repeats one), so if the standalone `trovato-rs` site still lists
-`trovato.rs` and `www.trovato.rs`, take them off it first.
+repeats one), and a list may not be empty.
+
+**Decide first, if the standalone `trovato-rs` site is live.** Production's
+`trovato-rs` lists exactly `trovato.rs` and `www.trovato.rs`, the names the
+network is to take. They cannot stay on both, and cannot be taken off it
+without naming something else, so the move is a cutover of that site: give it
+other names (`hostnames = ["old.trovato.rs"]`, in the same file), apply both
+changes in one plan, then run `deploy/aws/scripts/add-site.sh trovato-rs <its
+current image>` to re-render its ingress and certificate before the network's
+names go to the load balancer in step 6. Leaving the site out of `sites`
+entirely would plan to destroy it. If trovato.rs is not served from AWS yet,
+the file below is all there is to do.
 
 The production sequence for `trovato.site`, with blogs at
-`<blog>.trovato.site` and trovato.rs as the blog `trovato-rs`:
+`<blog>.trovato.site` and trovato.rs as the blog `trovato-rs`. Work in
+`~/trovato-ops`, a checkout of this repository, with `AWS_PROFILE=trovato-prod`:
 
-1. In `deploy/aws/envs/eu-south-1-prod/terraform.tfvars`, add the site (the
-   `redis_db` must be unused; `github_repository` is the repository whose
-   workflow pushes the image):
+1. In `deploy/aws/envs/eu-south-1-prod/terraform.tfvars`, add `network` to
+   `sites` (the `redis_db` must be unused; `github_repository` is the
+   repository whose workflow pushes the image):
 
    ```hcl
    sites = {
-     # trovato-rs = { ... } stays as it is, without trovato.rs and www.trovato.rs
+     # trovato-rs = { ... } stays, with the names above decided
      network = {
        hostnames         = ["trovato.site", "*.trovato.site", "trovato.rs", "www.trovato.rs"]
        mail_domain       = "trovato.site"
@@ -526,13 +538,14 @@ The production sequence for `trovato.site`, with blogs at
    ```
 
    The plan for this change adds the site's resources, the `trovato.site`
-   SES identity and its CI push role. **Known drift:** a plain apply in
-   production also shows 4 updates that have nothing to do with the network
-   (GuardDuty routes, the `rds.force_ssl` apply method and the GuardDuty agent
-   configurations). Another change owns them, and `main` did not have it when
-   this was written (check `git log -- deploy/aws/modules/database
-   deploy/aws/modules/install` first). If the plan still shows them, apply
-   only this change:
+   SES identity and its CI push role, and updates the SMTP user's policy in
+   place (it lists every identity, so it now lists the new one). **Known
+   drift:** a plain apply in production also shows 4 updates that have
+   nothing to do with the network (GuardDuty routes, the `rds.force_ssl`
+   apply method and the GuardDuty agent configurations). Another change owns
+   them, and `main` did not have it when this was written (check `git log --
+   deploy/aws/modules/database deploy/aws/modules/install` first). If the plan
+   still shows them, apply only this change:
 
    ```sh
    tofu -chdir=deploy/aws/envs/eu-south-1-prod apply -var-file=../../state.tfvars \
@@ -542,7 +555,8 @@ The production sequence for `trovato.site`, with blogs at
    ```
 
    and read the plan it prints before answering yes: it must show additions
-   only for `network` and the new mail identity.
+   for `network` and the new mail identity, and the one in place update of
+   the SMTP user's policy, nothing else.
 
 3. The certificate needs its validation records. Print them:
 
@@ -554,41 +568,58 @@ The production sequence for `trovato.site`, with blogs at
    the `trovato.site` and `*.trovato.site` names share one record, in the
    `trovato.site` zone; the one for `trovato.rs` and the one for
    `www.trovato.rs` go in the `trovato.rs` zone. Add the `trovato.site`
-   identity's DKIM records the same way (step 7's command, DNS only).
+   identity's DKIM records the same way (DNS only).
 
-4. Push the network's image from the repository's release workflow (as in
-   Adding a site, step 3), then make the site with that image:
+4. Put the network's image in its ECR repository, by digest. The release
+   workflow publishes the kernel image to `ghcr.io`; copy that image (both
+   architectures, so the arm64 one is in it) and read the digest ECR gave it:
 
    ```sh
-   deploy/aws/scripts/add-site.sh network 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:...
+   ECR=111122223333.dkr.ecr.eu-south-1.amazonaws.com
+   aws ecr get-login-password --region eu-south-1 | docker login --username AWS --password-stdin "$ECR"
+   docker buildx imagetools create -t "$ECR/trovato/network:release" ghcr.io/jeremyandrews/trovato:TAG
+   aws ecr describe-images --region eu-south-1 --repository-name trovato/network --image-ids imageTag=release --query 'imageDetails[0].imageDigest' --output text
+   ```
+
+   (`TAG` is the release to run.) Then make the site with that image:
+
+   ```sh
+   deploy/aws/scripts/add-site.sh network "$ECR/trovato/network@sha256:..."
    ```
 
    If the certificate is not issued yet it prints the records again and stops;
    run it again once they are. When it finishes it prints the load balancer's
    name. Commit `deploy/aws/sites/network/`.
 
-5. Load the network's content and trovato.rs as its first blog. The owner is
-   a user of the network who must exist already; if they do not, the script
-   stops and prints the command that makes them (it reads the password from
-   standard input):
+5. Install the network: a new database is not installed, and until it is the
+   server sends every visitor to the installer, where the first visitor would
+   make the administrator. Do this before any DNS record points at the load
+   balancer. The password is typed here, not shown, and goes to the server on
+   standard input (set `ADMIN`, `MAIL` and the site name):
+
+   ```sh
+   read -rs -p 'Administrator password: ' PW; echo
+   printf '%s\n' "$PW" | kubectl --context trovato -n network exec -i deploy/trovato -- ./trovato install --admin-user ADMIN --admin-mail MAIL --admin-password-stdin --site-name 'Trovato' --site-mail MAIL
+   unset PW
+   ```
+
+6. Load the network's content and trovato.rs as its first blog:
 
    ```sh
    deploy/aws/scripts/load-network.sh network --trovato-rs ../trovato-site OWNER
    ```
 
    `../trovato-site` is a checkout of `jeremyandrews/trovato-site` at the
-   commit `deploy/hosted/catalogue.toml` pins, with `config/` unchanged. The
-   script imports `deploy/network-site/config`, then runs
-   `deploy/hosted/sites/trovato-rs/setup.sh` inside the server. It is safe to
-   run again. A plugin the image does not carry (the `trovato_site` plugin, on
-   current kernels) is listed at the end and left out: nothing is built here.
-   Restart the servers afterwards:
+   commit `deploy/hosted/catalogue.toml` pins, with `config/` unchanged.
+   `OWNER` is the blog's owner: a new account of the blog `trovato-rs` (not
+   the network's administrator), made with no password. The script imports
+   `deploy/network-site/config`, runs `deploy/hosted/sites/trovato-rs/setup.sh`
+   in one server pod, and prints at the end the two commands that set the
+   owner's password (typed, not shown) and restart the servers. Run them. It
+   is safe to run again. A plugin the image does not carry (the `trovato_site`
+   plugin, on current kernels) is listed and left out: nothing is built here.
 
-   ```sh
-   kubectl --context trovato -n network rollout restart deployment/trovato
-   ```
-
-6. In Cloudflare, point the names at the load balancer from step 4, each a
+7. In Cloudflare, point the names at the load balancer from step 4, each a
    proxied CNAME (orange cloud): `trovato.site` and `*.trovato.site` in the
    `trovato.site` zone, `trovato.rs` and `www.trovato.rs` in the `trovato.rs`
    zone. Set SSL/TLS to Full (strict) in both zones.

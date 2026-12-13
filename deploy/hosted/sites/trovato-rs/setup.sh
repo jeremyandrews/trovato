@@ -2,8 +2,8 @@
 # Move trovato.rs onto a hosted network as the blog `trovato-rs`, in the
 # standalone site's order: the blog, its plugins, the network's languages,
 # then the site's config and its documentation into the blog. A rerun changes
-# no blog, domain or plugin state. It creates no user and no secret: the owner
-# must already exist, and a blog of that name another user owns is refused.
+# no blog, domain or plugin state. It creates no secret: the owner is a new
+# account of the blog, with no password, and a blog another user owns is refused.
 #
 #   deploy/hosted/sites/trovato-rs/setup.sh <trovato-site checkout> <owner>
 #

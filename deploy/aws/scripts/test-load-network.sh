@@ -26,6 +26,7 @@ echo "kubectl $*" >>"$STATE/kubectl.log"
 [[ "$1" == -n ]] && { NS="$2"; shift 2; }
 case "$1" in
 get)
+    [[ "$*" != *pods* ]] || { echo trovato-abc; exit 0; }
     [[ -z "${FAKE_NO_DEPLOYMENT:-}" ]] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
     echo deployment.apps/trovato ;;
 exec)
@@ -36,12 +37,11 @@ exec)
 *) echo "fake kubectl: unexpected $*" >&2; exit 1 ;;
 esac
 SH
-# The server's ./trovato: records imports, knows the users in state/users.
+# The server's ./trovato: records imports, records what it is asked.
 cat >"$WORK/server/trovato" <<'SH'
 #!/usr/bin/env bash
 case "$1 $2" in
 "config import") echo "import $(cd "$3" && ls | tr '\n' ' ')" >>"$STATE/imports" ;;
-"user roles") [[ -f "$STATE/users/$3" ]] || { echo "Error: User '$3' not found." >&2; exit 1; } ;;
 *) echo "stub trovato: unexpected $*" >&2; exit 1 ;;
 esac
 SH
@@ -49,6 +49,7 @@ SH
 cat >"$WORK/setup.sh" <<'SH'
 #!/usr/bin/env bash
 echo "setup EXEC=[$TROVATO_EXEC] BIN=[$TROVATO_BIN] ARGS=[$*]" >>"$STATE/imports"
+if [[ -n "${FAKE_SETUP_EARLY:-}" ]]; then echo "setup.sh: wrong checkout" >&2; exit 1; fi
 if [[ -n "${FAKE_SETUP_INCOMPLETE:-}" ]]; then echo "setup.sh: done, except for: trovato_site" >&2; exit 1; fi
 SH
 chmod +x "$WORK"/bin/kubectl "$WORK"/server/trovato "$WORK"/setup.sh
@@ -61,21 +62,20 @@ if run network && grep -q 'item\.0193a5a0.*variable.site_front_page.yml' "$STATE
     ok "the network's config is imported, and nothing else without --trovato-rs"
 else bad "the network's config import"; fi
 
-# 2. With the owner missing: the import ran, setup did not, the command is printed.
+# 2. The owner is a new blog account: no network user is needed, and the
+# command that sets its password reads it unechoed.
 : >"$STATE/imports"
-if ! run network --trovato-rs "$WORK/checkout" alice; then
-    if grep -q 'trovato user create alice --mail <address> --role administrator' "$WORK/log" &&
-        grep -q 'exec -i deploy/trovato --' "$WORK/log" && ! grep -q '^setup' "$STATE/imports"; then
-        ok "a missing owner stops with the create command printed, setup not run"
-    else bad "a missing owner's message"; fi
-else bad "a missing owner must stop the script"; fi
+if run network --trovato-rs "$WORK/checkout" alice &&
+    grep -q 'user reset-password alice --blog trovato-rs' "$WORK/log" &&
+    grep -q "read -rs" "$WORK/log" && grep -q 'rollout restart' "$WORK/log"; then
+    ok "the blog owner's password command is printed, with no network user needed"
+else bad "the owner's password command"; fi
 
 # 3. With the owner: import first, then setup with the exec prefix.
-touch "$STATE/users/alice"
 : >"$STATE/imports"
 if run network --trovato-rs "$WORK/checkout" alice &&
     sed -n 1p "$STATE/imports" | grep -q "^import item\." &&
-    sed -n 2p "$STATE/imports" | grep -q "^setup EXEC=\[kubectl --context trovato -n network exec -i deploy/trovato --\] BIN=\[./trovato\] ARGS=\[$WORK/checkout alice\]$"; then
+    sed -n 2p "$STATE/imports" | grep -q "^setup EXEC=\[kubectl --context trovato -n network exec -i pod/trovato-abc --\] BIN=\[./trovato\] ARGS=\[$WORK/checkout alice\]$"; then
     ok "the network import runs first, then setup.sh with the exec prefix"
 else bad "import before setup, with the exec prefix"; cat "$STATE/imports"; fi
 
@@ -87,12 +87,24 @@ if run network --trovato-rs "$WORK/checkout" alice && diff -q "$WORK/first" "$ST
 else bad "a rerun"; fi
 ls "$WORK"/tmp.* >/dev/null 2>&1 && bad "a staging directory was left behind" || ok "the staging directory is removed"
 
-# 5. A plugin the image lacks: everything else is done, the script says so and fails.
+# 5. A plugin the image lacks: setup finished all it could, the script says so
+# and fails; an early stop is not described as completion.
 if FAKE_SETUP_INCOMPLETE=1 run network --trovato-rs "$WORK/checkout" alice; then
     bad "an incomplete setup must not look complete"
-elif grep -q 'trovato_site' "$WORK/log" && grep -q 'everything else is done' "$WORK/log"; then
+elif grep -q 'trovato_site' "$WORK/log" && grep -q 'finished all it could' "$WORK/log"; then
     ok "a plugin the image lacks is listed, not built"
 else bad "an incomplete setup is reported"; fi
+if FAKE_SETUP_EARLY=1 run network --trovato-rs "$WORK/checkout" alice; then
+    bad "an early stop must fail"
+elif grep -q 'stopped early' "$WORK/log" && ! grep -q 'finished all it could' "$WORK/log"; then
+    ok "an early stop of setup is reported as one"
+else bad "an early stop's message"; fi
+
+# Every exec went to the one pod, and no local private directory is left.
+if ! grep -E 'kubectl.* exec ' "$STATE/kubectl.log" | grep -qv 'pod/trovato-abc'; then
+    ok "every exec ran in the one pod"
+else bad "an exec did not name the pod"; fi
+ls -d "$WORK"/trovato.* >/dev/null 2>&1 && bad "a private directory was left behind" || ok "no private directory is left behind"
 
 # 6. A site with no servers, a bad site name, a bad usage.
 if FAKE_NO_DEPLOYMENT=1 run network; then bad "a site with no servers"; else grep -q 'no servers yet' "$WORK/log" && ok "a site with no servers is refused" || bad "no servers message"; fi

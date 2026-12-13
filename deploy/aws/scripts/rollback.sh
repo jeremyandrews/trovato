@@ -39,12 +39,17 @@ else
     kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="rollback to $image" --overwrite >/dev/null
 fi
 kubectl -n "$site" rollout status deployment/trovato --timeout=15m
-# The way back is the release it left, recorded only once the rollback is up.
-kubectl -n "$site" annotate deployment/trovato "trovato.io/previous-image=$from" "trovato.io/rolling-back-from-" --overwrite >/dev/null
+# A hosted site's cron runs the same image: bring it back first, so that when
+# this stops the release left is not yet recorded and a rerun finishes the
+# rollback.
 now="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
 sed -i.bak -E "s#^( +image: ).*#\1$now#" "$SITES_DIR/$site/50-deployment.yaml" && rm -f "$SITES_DIR/$site/50-deployment.yaml.bak"
+cron=""
 if [[ -f "$SITES_DIR/$site/85-cron.yaml" ]]; then
     sed -i.bak -E "s#^( +image: ).*#\1$now#" "$SITES_DIR/$site/85-cron.yaml" && rm -f "$SITES_DIR/$site/85-cron.yaml.bak"
     kubectl apply -f "$SITES_DIR/$site/85-cron.yaml"
+    cron=" and $SITES_DIR/$site/85-cron.yaml"
 fi
-echo "$site runs $now; commit $SITES_DIR/$site/50-deployment.yaml"
+# The way back is the release it left, recorded only once the rollback is up.
+kubectl -n "$site" annotate deployment/trovato "trovato.io/previous-image=$from" "trovato.io/rolling-back-from-" --overwrite >/dev/null
+echo "$site runs $now; commit $SITES_DIR/$site/50-deployment.yaml$cron"

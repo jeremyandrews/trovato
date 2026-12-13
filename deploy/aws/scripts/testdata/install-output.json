@@ -50,8 +50,8 @@
       "hostnames": [
         "trovato.site",
         "*.trovato.site",
-        "trovato.rs",
-        "www.trovato.rs"
+        "example.org",
+        "www.example.org"
       ],
       "mail_domain": "trovato.site",
       "redis_db": 1,
