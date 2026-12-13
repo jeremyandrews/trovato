@@ -18,7 +18,7 @@ x-kernel: &kernel
     RUST_LOG: info,sqlx=warn
     TENANT_RESOLUTION_METHOD: host
     NETWORK_HOST: trovato.site
-    BASE_DOMAIN: trovato.blog
+    BASE_DOMAIN: trovato.site
     SITE_URL: http://trovato.site:3100
     COOKIE_SECURE: never
     CRON_KEY: ${CRON_KEY:?install.env}

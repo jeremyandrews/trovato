@@ -6,7 +6,7 @@ adapt, not a supported chart. The upgrade procedure they implement is in
 [docs/deployment/upgrades.md](../../docs/deployment/upgrades.md); the design is
 [docs/design/upgrades-and-probes.md](../../docs/design/upgrades-and-probes.md).
 
-For trovato.blog on AWS (EKS, RDS, ElastiCache, S3, one namespace per site)
+For the Trovato hosting network on AWS (EKS, RDS, ElastiCache, S3, one namespace per site)
 there is a complete, maintained set instead: [deploy/aws/README.md](../aws/README.md).
 Its site manifests connect to Postgres with `sslmode=verify-full` and to Redis
 with `rediss://`, which these examples work with too.

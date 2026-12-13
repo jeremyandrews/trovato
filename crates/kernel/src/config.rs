@@ -387,7 +387,7 @@ pub struct RuntimeConfig {
     pub network_host: Option<String>,
 
     /// The base domain host-mode subdomains are created under (`BASE_DOMAIN`,
-    /// e.g. `trovato.blog`). A custom domain may not equal it or be a
+    /// e.g. `trovato.site`). A custom domain may not equal it or be a
     /// subdomain of it. Only meaningful once `TENANT_RESOLUTION_METHOD=host`.
     pub base_domain: Option<String>,
 

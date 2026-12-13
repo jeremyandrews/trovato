@@ -1,4 +1,4 @@
-# trovato.blog on AWS
+# The Trovato hosting network on AWS
 
 Everything needed to run Trovato sites on AWS: one region install (Milan,
 `eu-south-1`, with copies in Frankfurt), built by OpenTofu and run with
@@ -390,8 +390,8 @@ The platform is shared.
    sites = {
      trovato-rs = { ... }
      blog = {
-       hostnames         = ["trovato.blog", "www.trovato.blog"]
-       mail_domain       = "trovato.blog"
+       hostnames         = ["example.org", "www.example.org"]
+       mail_domain       = "example.org"
        github_repository = "jeremyandrews/trovato"
        redis_db          = 1
      }

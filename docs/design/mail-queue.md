@@ -192,7 +192,7 @@ the default and the only one built here. An HTTP API transport (Postmark, SES,
 Mailgun) is an implementation of the trait; the worker never knows which it
 has.
 
-**Recommendation for trovato.blog (a recommendation only): start with
+**Recommendation for the Trovato hosting network (a recommendation only): start with
 Mailgun.** Ghost, the nearest product to a hosted blog network, sends its
 newsletters through Mailgun; Mailgun accepts SMTP, so the default transport
 works on day one with no code; and it signs its webhooks with HMAC-SHA256 over the timestamp and a token

@@ -4,7 +4,7 @@ Status: proposed. Reverses [gap-analysis.md](../alignment/gap-analysis.md) #11
 and [roadmap.md](../alignment/roadmap.md)'s "Actions/Trigger system" row, both of
 which said webhooks plus the tap system cover the same ground. They do, for a
 plugin author who writes Rust. They do nothing for a blog owner on
-trovato.blog who writes no code at all, and that is the audience this note is
+the Trovato hosting network who writes no code at all, and that is the audience this note is
 for.
 
 Verified against `main` at `0833f5e` (plugin API `(0, 107)`) on 2026-11-23.
@@ -32,7 +32,7 @@ Verified against `main` at `0833f5e` (plugin API `(0, 107)`) on 2026-11-23.
 
 ## 1. Why this, why now
 
-trovato.blog hosts blogs for strangers. A stranger who wants "when a comment
+The Trovato hosting network hosts blogs for strangers. A stranger who wants "when a comment
 needs approval, email me" or "when someone pays, give them the supporter role"
 today has one path: write a WASM plugin in Rust, implementing a tap, uploading
 it to a kernel that treats every plugin as code the operator vetted. That is
