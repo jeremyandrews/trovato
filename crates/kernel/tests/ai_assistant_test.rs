@@ -3288,7 +3288,7 @@ async fn own_profile(app: &TestApp) {
 /// is refused.
 #[test]
 fn the_assistant_page_saves_the_profile_section_and_refuses_what_it_should() {
-    use trovato_kernel::services::ai_profile::{Format, Formality, Length};
+    use trovato_kernel::services::ai_profile::{Formality, Format, Length};
     common::run_test(async {
         let app = app();
         common::hold_until_cleanup(SITE_LOCK.lock().await);
@@ -3408,26 +3408,27 @@ fn the_assistant_page_shows_the_system_message_of_each_scope() {
             .create_and_login_admin("b407b_asst_view", "Password123!", "b407b_v@test.local")
             .await;
 
-        let expected = |scope: &str,
-                        config: &trovato_kernel::services::ai_assistant::AssistantConfig,
-                        profile: &trovato_kernel::services::ai_profile::AiProfile| {
-            let registered = app.state.assistant_scopes().get(scope).unwrap();
-            let site_default = app.state.default_language();
-            let guidance = profile.render(
-                Surface::Assistant,
-                Some(scope),
-                &ReplyLanguage {
-                    request: &site_default,
-                    site_default: &site_default,
-                },
-            );
-            system_message(
-                config,
-                config.scope_prompt(registered),
-                guidance.as_deref(),
-                &sample_conversation(scope),
-            )
-        };
+        let expected =
+            |scope: &str,
+             config: &trovato_kernel::services::ai_assistant::AssistantConfig,
+             profile: &trovato_kernel::services::ai_profile::AiProfile| {
+                let registered = app.state.assistant_scopes().get(scope).unwrap();
+                let site_default = app.state.default_language();
+                let guidance = profile.render(
+                    Surface::Assistant,
+                    Some(scope),
+                    &ReplyLanguage {
+                        request: &site_default,
+                        site_default: &site_default,
+                    },
+                );
+                system_message(
+                    config,
+                    config.scope_prompt(registered),
+                    guidance.as_deref(),
+                    &sample_conversation(scope),
+                )
+            };
 
         let config = app.state.ai_assistant().load_config().await.unwrap();
         let profile = app.state.ai_profile().load().await.unwrap();
@@ -3442,6 +3443,7 @@ fn the_assistant_page_shows_the_system_message_of_each_scope() {
 
         let (status, _) = post_assistant_form(app, &admin, true, ASSISTANT_PROFILE_FIELDS).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
+        let config = app.state.ai_assistant().load_config().await.unwrap();
         let profile = app.state.ai_profile().load().await.unwrap();
         let (_, html) = assistant_page(app, &admin).await;
         let shown = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();

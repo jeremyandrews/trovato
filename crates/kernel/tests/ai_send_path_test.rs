@@ -1593,6 +1593,7 @@ async fn sse_stub() -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
 
 /// The settings the chat form needs besides the profile section.
 const CHAT_BASE_FIELDS: &[(&str, &str)] = &[
+    ("system_prompt", "You are the assistant for {site_name}."),
     ("rag_enabled", "1"),
     ("rag_max_results", "5"),
     ("rag_min_score", "0.5"),
@@ -1654,7 +1655,13 @@ async fn post_chat_form(
     } else {
         String::new()
     };
-    let rest = encode_pairs(&[CHAT_BASE_FIELDS, fields].concat());
+    let mut all: Vec<(&str, &str)> = CHAT_BASE_FIELDS
+        .iter()
+        .copied()
+        .filter(|(k, _)| !fields.iter().any(|(f, _)| f == k))
+        .collect();
+    all.extend_from_slice(fields);
+    let rest = encode_pairs(&all);
     body.push('&');
     body.push_str(&rest);
     let response = app
@@ -1717,14 +1724,18 @@ async fn clean_profile_state(app: &TestApp) {
 /// its CSRF token is refused.
 #[test]
 fn the_chat_page_saves_the_profile_section_and_refuses_what_it_should() {
-    use trovato_kernel::services::ai_profile::{Format, Formality, LanguagePolicy, Length};
+    use trovato_kernel::services::ai_profile::{Formality, Format, LanguagePolicy, Length};
     run_test(async {
         let app = shared_app().await;
         clean_profile_state(app).await;
 
         let admin_name = common::username("b407b_chat_admin");
         let admin = app
-            .create_and_login_admin(&admin_name, "Password123!", &format!("{admin_name}@t.local"))
+            .create_and_login_admin(
+                &admin_name,
+                "Password123!",
+                &format!("{admin_name}@t.local"),
+            )
             .await;
         let (status, html) = chat_page(app, &admin).await;
         assert_eq!(status, StatusCode::OK);
@@ -1743,10 +1754,22 @@ fn the_chat_page_saves_the_profile_section_and_refuses_what_it_should() {
         assert!(html.contains("name=\"preview\""), "a Preview button");
         assert!(html.contains("2,000"), "the brand voice cap is shown");
 
-        let (status, _) = post_chat_form(app, &admin, true, CHAT_PROFILE_FIELDS).await;
-        assert_eq!(status, StatusCode::SEE_OTHER, "a good save redirects");
+        let (status, body) = post_chat_form(app, &admin, true, CHAT_PROFILE_FIELDS).await;
+        let errors: Vec<&str> = body
+            .split("form-item__error")
+            .skip(1)
+            .map(|s| s.get(..200).unwrap_or(s))
+            .collect();
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "a good save redirects: {errors:?}"
+        );
         let saved = app.state.ai_profile().load().await.unwrap();
-        assert_eq!(saved.brand.voice, "Warm and plain.\n\nShort words, no jargon.");
+        assert_eq!(
+            saved.brand.voice,
+            "Warm and plain.\n\nShort words, no jargon."
+        );
         assert_eq!(saved.language, LanguagePolicy::Fixed("en".into()));
         assert_eq!(saved.boundaries.decline, "legal advice, competitors");
         assert_eq!(saved.boundaries.handoff, "Our team can help with that.");
@@ -1790,8 +1813,14 @@ fn the_chat_page_saves_the_profile_section_and_refuses_what_it_should() {
         let before = app.state.ai_profile().load().await.unwrap();
         let (status, html) = post_chat_form(app, &admin, true, &over).await;
         assert_eq!(status, StatusCode::OK, "the form is shown again");
-        assert!(html.contains("2,000"), "the error names the cap: {html:.400}");
-        assert!(html.contains("aria-invalid=\"true\""), "the field is marked");
+        assert!(
+            html.contains("2,000"),
+            "the error names the cap: {html:.400}"
+        );
+        assert!(
+            html.contains("aria-invalid=\"true\""),
+            "the field is marked"
+        );
         assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
 
         // No CSRF token: refused, nothing stored.
@@ -1835,28 +1864,29 @@ fn the_chat_page_shows_the_system_message_the_chatbot_would_send() {
             .await
             .unwrap_or_else(|_| "Trovato".to_string());
         // What B407a's assembly gives for the saved profile and the sample.
-        let expected = |profile: &trovato_kernel::services::ai_profile::AiProfile,
-                        config: &trovato_kernel::services::ai_chat::ChatConfig| {
-            let site_default = app.state.default_language();
-            let guidance = profile.render(
-                Surface::Chatbot,
-                None,
-                &ReplyLanguage {
-                    request: &site_default,
-                    site_default: &site_default,
-                },
-            );
-            let assistant = profile
-                .resolve(Surface::Chatbot, None)
-                .persona_name
-                .unwrap_or_default();
-            let core = config.core_prompt_for(&site_name, &assistant);
-            app.state
-                .ai_chat()
-                .build_messages(&core, guidance.as_deref(), SAMPLE_CHAT_CONTEXT, &[], "x")
-                .remove(0)
-                .content
-        };
+        let expected =
+            |profile: &trovato_kernel::services::ai_profile::AiProfile,
+             config: &trovato_kernel::services::ai_chat::ChatConfig| {
+                let site_default = app.state.default_language();
+                let guidance = profile.render(
+                    Surface::Chatbot,
+                    None,
+                    &ReplyLanguage {
+                        request: &site_default,
+                        site_default: &site_default,
+                    },
+                );
+                let assistant = profile
+                    .resolve(Surface::Chatbot, None)
+                    .persona_name
+                    .unwrap_or_default();
+                let core = config.core_prompt_for(&site_name, &assistant);
+                app.state
+                    .ai_chat()
+                    .build_messages(&core, guidance.as_deref(), SAMPLE_CHAT_CONTEXT, &[], "x")
+                    .remove(0)
+                    .content
+            };
 
         // Empty profile: the panel is the core prompt and the sample context.
         let (_, html) = chat_page(app, &admin).await;
@@ -1872,6 +1902,7 @@ fn the_chat_page_shows_the_system_message_the_chatbot_would_send() {
         // Save a profile: the panel follows, with the priority line.
         let (status, _) = post_chat_form(app, &admin, true, CHAT_PROFILE_FIELDS).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
+        let config = app.state.ai_chat().load_config().await.unwrap();
         let (_, html) = chat_page(app, &admin).await;
         let profile = app.state.ai_profile().load().await.unwrap();
         let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
@@ -1888,7 +1919,11 @@ fn the_chat_page_shows_the_system_message_the_chatbot_would_send() {
         preview.push(("chatbot_persona_name", "Unsaved"));
         preview.push(("preview", "1"));
         let (status, html) = post_chat_form(app, &admin, true, &preview).await;
-        assert_eq!(status, StatusCode::OK, "Preview shows the page, no redirect");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "Preview shows the page, no redirect"
+        );
         let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
         assert!(shown.contains("Your name is Unsaved."), "{shown}");
         assert_eq!(
@@ -1968,7 +2003,10 @@ fn a_chatbot_answer_logs_the_hash_of_the_system_message_it_sent() {
         .unwrap();
         assert_eq!(hash.as_deref(), Some(expected.as_str()));
         assert_eq!(surface.as_deref(), Some("chatbot"));
-        assert!(sent.contains("Brand voice:"), "the hash is of the whole message");
+        assert!(
+            sent.contains("Brand voice:"),
+            "the hash is of the whole message"
+        );
 
         // The usage page shows the prefix, and the surface under it.
         let page = body_string(
