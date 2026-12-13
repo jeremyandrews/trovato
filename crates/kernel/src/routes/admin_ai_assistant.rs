@@ -672,7 +672,6 @@ async fn save_assistant_config(
     profile_ui::read_assistant_profile(&posted, &mut profile, &scope_names);
     let viewer = user_context_for(&state, &user).await;
     let text = AdminText::for_page(&state, &viewer, PATH).await;
-    let mut errors = errors;
     errors.extend(profile_ui::check(&state, &text, &profile, &scope_names));
 
     let form_state = match admin_form::check(
