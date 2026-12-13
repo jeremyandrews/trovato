@@ -90,6 +90,9 @@ pub enum Refusal {
     /// No account has this id.
     #[error("no such user: {0}")]
     NoSuchUser(Uuid),
+    /// The owner's username or address is not one an account may have.
+    #[error("owner {0}")]
+    OwnerInvalid(String),
 }
 
 /// Create a blog: a tenant, its domain row(s), and the owner's membership.
@@ -297,6 +300,15 @@ async fn create_blog_inner(
         Owner::New { name, mail } => {
             if name.is_empty() {
                 return Err(Refusal::NoSuchUser(Uuid::nil()).into());
+            }
+            if let Err(why) = crate::routes::helpers::validate_username(name) {
+                return Err(Refusal::OwnerInvalid(why.to_string()).into());
+            }
+            if name.eq_ignore_ascii_case("anonymous") {
+                return Err(Refusal::OwnerInvalid("name anonymous is reserved".into()).into());
+            }
+            if !mail.is_empty() && (!mail.contains('@') || mail.chars().any(char::is_whitespace)) {
+                return Err(Refusal::OwnerInvalid("address is not valid".into()).into());
             }
             (name.clone(), mail.clone(), String::new())
         }

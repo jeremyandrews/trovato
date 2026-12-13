@@ -195,6 +195,7 @@ fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
         Refusal::NoSuchUser(_) => {
             ValidationError::field("owner", "No account has this username or email address.")
         }
+        Refusal::OwnerInvalid(why) => ValidationError::field("owner", format!("The owner {why}.")),
     }
 }
 

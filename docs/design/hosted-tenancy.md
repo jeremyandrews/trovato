@@ -1373,7 +1373,7 @@ these places, and the code was followed (each amended above):
 | Front page canonical link | `routes/helpers.rs` (`PageMeta::for_path`) | per blog |
 | Comment notice item link | `routes/comment.rs` `comment_mail_context` | per blog |
 | Group invitation links | `group/flows.rs` `group_url`, `my_groups_url` | network wide (follow up) |
-| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | network wide (accounts) |
+| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | per blog |
 | Plugin mail unsubscribe link | `host/mail.rs` | network wide (accounts) |
 | WebAuthn relying party | `state.rs` (`build_webauthn`) | network wide |
 | Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide (follow up) |
@@ -1550,8 +1550,8 @@ places, and the code was followed:
   `NotAGroup`, as a missing one is; an item put in a group must be on the
   group's blog (`NoItem` otherwise, as a missing item); an item created into
   a group (`create_content_as`) must be on the group's blog; and every
-  relationship is stored with its group's blog. Members are users, which
-  are the network's: anyone may be a member of any blog's group, and the
+  relationship is stored with its group's blog. Members are accounts of that blog (a
+  member named by id from another tenant is refused as a missing user), and the
   relationship is the group's blog's.
 - Reads: `stats`, `membership`, `individual_roles`, `groups_of_item`,
   `standing`, `members` and `groups_of_user` carry the request's blog

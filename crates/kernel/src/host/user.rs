@@ -104,7 +104,7 @@ pub async fn load_users_json<'e>(
     let users = sqlx::query_as::<_, PublicUser>(sqlx::AssertSqlSafe(format!(
         "SELECT id, name, display_name, status, timezone, language, created \
          FROM users WHERE id = ANY($1){}",
-        crate::tenant_scope::sql_filter_account("")
+        crate::tenant_scope::sql_filter_account_strict("")
     )))
     .bind(&ids)
     .fetch_all(executor)
@@ -166,7 +166,7 @@ pub async fn find_user_by_name_json<'e>(
     let user = sqlx::query_as::<_, PublicUser>(sqlx::AssertSqlSafe(format!(
         "SELECT id, name, display_name, status, timezone, language, created \
          FROM users WHERE LOWER(name) = LOWER($1){}",
-        crate::tenant_scope::sql_filter_account("")
+        crate::tenant_scope::sql_filter_account_strict("")
     )))
     .bind(name)
     .fetch_optional(executor)
@@ -205,7 +205,7 @@ pub async fn find_users_by_name_prefix_json<'e>(
         "SELECT id, name, display_name, status, timezone, language, created \
          FROM users WHERE LOWER(name) LIKE LOWER($1) ESCAPE '\\'{} \
          ORDER BY LOWER(name) LIMIT $2",
-        crate::tenant_scope::sql_filter_account("")
+        crate::tenant_scope::sql_filter_account_strict("")
     )))
     .bind(&pattern)
     .bind(MAX_PREFIX_RESULTS)

@@ -54,13 +54,15 @@ BEGIN
         SELECT user_id, tenant_id FROM user_tenant WHERE tenant_id <> net
         UNION ALL SELECT user_id, tenant_id FROM user_tenant_role
         UNION ALL SELECT author_id, tenant_id FROM item
-        UNION ALL SELECT r.author_id, i.tenant_id FROM item_revision r JOIN item i ON i.id = r.item_id
+        UNION ALL SELECT author_id, tenant_id FROM item_revision
         UNION ALL SELECT author_id, tenant_id FROM comment
         UNION ALL SELECT owner_id, tenant_id FROM file_managed
         UNION ALL SELECT author_id, tenant_id FROM config_revision
     ) r
-    WHERE user_id IS NOT NULL
+    WHERE user_id IS NOT NULL AND user_id <> '00000000-0000-0000-0000-000000000000'::uuid
     GROUP BY user_id, tenant_id;
+    CREATE INDEX ON bg56_refs (user_id);
+    ANALYZE bg56_refs;
 
     -- Where each account that has a reference stays.
     CREATE TEMP TABLE bg56_home ON COMMIT DROP AS
@@ -106,15 +108,27 @@ BEGIN
     WHERE ut.user_id = s.old_id AND ut.tenant_id = s.tenant_id;
     UPDATE item i SET author_id = s.new_id
     FROM bg56_split s WHERE i.author_id = s.old_id AND i.tenant_id = s.tenant_id;
+    -- Revisions are immutable but for anonymizing an author; repointing the
+    -- author to the tenant's copy is the one other change, made here with the
+    -- trigger off and nothing else touched.
+    ALTER TABLE item_revision DISABLE TRIGGER item_revision_immutable;
     UPDATE item_revision r SET author_id = s.new_id
-    FROM bg56_split s, item i
-    WHERE r.author_id = s.old_id AND i.id = r.item_id AND i.tenant_id = s.tenant_id;
+    FROM bg56_split s
+    WHERE r.author_id = s.old_id AND r.tenant_id = s.tenant_id;
+    ALTER TABLE item_revision ENABLE TRIGGER item_revision_immutable;
     UPDATE comment c SET author_id = s.new_id
     FROM bg56_split s WHERE c.author_id = s.old_id AND c.tenant_id = s.tenant_id;
     UPDATE file_managed f SET owner_id = s.new_id
     FROM bg56_split s WHERE f.owner_id = s.old_id AND f.tenant_id = s.tenant_id;
     UPDATE config_revision c SET author_id = s.new_id
     FROM bg56_split s WHERE c.author_id = s.old_id AND c.tenant_id = s.tenant_id;
+
+    -- An external login identity (a plugin's table, when installed) follows
+    -- the copy on its tenant.
+    IF to_regclass('external_identity') IS NOT NULL THEN
+        EXECUTE 'UPDATE external_identity e SET user_id = s.new_id
+                 FROM bg56_split s WHERE e.user_id = s.old_id AND e.tenant_id = s.tenant_id';
+    END IF;
 
     -- An account on a blog is a member of that blog, and of no other tenant.
     DELETE FROM user_tenant ut USING users u
@@ -178,14 +192,7 @@ BEGIN
     IF NEW.author_id IS NULL OR NEW.author_id = '00000000-0000-0000-0000-000000000000'::uuid THEN
         RETURN NEW;
     END IF;
-    IF TG_TABLE_NAME = 'item_revision' THEN
-        SELECT tenant_id INTO row_tenant FROM item WHERE id = NEW.item_id;
-        IF row_tenant IS NULL THEN
-            RETURN NEW;
-        END IF;
-    ELSE
-        row_tenant := NEW.tenant_id;
-    END IF;
+    row_tenant := NEW.tenant_id;
     IF NOT EXISTS (
         SELECT 1 FROM users WHERE id = NEW.author_id AND tenant_id = row_tenant
     ) THEN
@@ -201,9 +208,26 @@ CREATE TRIGGER item_own_author
     FOR EACH ROW EXECUTE FUNCTION content_own_author();
 DROP TRIGGER IF EXISTS item_revision_own_author ON item_revision;
 CREATE TRIGGER item_revision_own_author
-    BEFORE INSERT OR UPDATE OF author_id ON item_revision
+    BEFORE INSERT OR UPDATE OF author_id, tenant_id ON item_revision
     FOR EACH ROW EXECUTE FUNCTION content_own_author();
 DROP TRIGGER IF EXISTS comment_own_author ON comment;
 CREATE TRIGGER comment_own_author
     BEFORE INSERT OR UPDATE OF author_id, tenant_id ON comment
     FOR EACH ROW EXECUTE FUNCTION content_own_author();
+
+-- An account created on a blog is a member of that blog, whichever path
+-- created it (registration, an administrator, an import, a token holder).
+CREATE OR REPLACE FUNCTION users_blog_membership() RETURNS trigger AS $$
+BEGIN
+    IF NEW.tenant_id <> '0193a5a0-0001-7000-8000-000000000001'::uuid THEN
+        INSERT INTO user_tenant (user_id, tenant_id, is_active)
+        VALUES (NEW.id, NEW.tenant_id, TRUE)
+        ON CONFLICT DO NOTHING;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS users_blog_membership ON users;
+CREATE TRIGGER users_blog_membership
+    AFTER INSERT ON users
+    FOR EACH ROW EXECUTE FUNCTION users_blog_membership();

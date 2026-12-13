@@ -141,9 +141,10 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 
     let stored: Option<StoredUser> = sqlx::query_as(
         "SELECT name, mail, display_name, status, extract(epoch FROM created)::bigint AS created, \
-         pass FROM users WHERE id = $1 FOR UPDATE",
+         pass FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(run.tenant)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the user")?;
@@ -362,12 +363,14 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 pub(crate) async fn delete_user(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
     refuse_other_tenant(run, id).await?;
-    let stored: Option<(bool, i16)> =
-        sqlx::query_as("SELECT is_admin, status FROM users WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the user")?;
+    let stored: Option<(bool, i16)> = sqlx::query_as(
+        "SELECT is_admin, status FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(run.tenant)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up the user")?;
     let Some((is_admin, status)) = stored else {
         return Ok(Outcome::Unchanged);
     };

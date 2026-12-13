@@ -669,3 +669,55 @@ fn operators_stay_on_the_network() {
         assert!(login(app, &one.host, &admin.name).await.is_err());
     });
 }
+
+/// A reset or verification token names an account of one tenant and is good
+/// on that tenant's host only: on another blog's host, or the network's, it
+/// is not found and stays unspent.
+#[test]
+fn a_token_is_redeemed_on_its_own_tenants_host_only() {
+    run_test(async {
+        use trovato_kernel::models::email_verification::PURPOSE_REGISTRATION;
+        use trovato_kernel::models::{EmailVerificationToken, PasswordResetToken};
+        let app = host_app();
+        let one = seed_blog(app, "bg56t", "tokenone", "").await;
+        let two = seed_blog(app, "bg56u", "tokentwo", "").await;
+
+        let (_, reset) = PasswordResetToken::create(&app.db, one.owner)
+            .await
+            .expect("reset token");
+        let (_, verify) = EmailVerificationToken::create(&app.db, one.owner, PURPOSE_REGISTRATION)
+            .await
+            .expect("verification token");
+
+        for other in [two.tenant, DEFAULT_TENANT_ID] {
+            let in_other = tenant_scope::scope(scope_of(other), async {
+                (
+                    PasswordResetToken::find_valid(&app.db, &reset)
+                        .await
+                        .unwrap(),
+                    PasswordResetToken::consume(&app.db, &reset).await.unwrap(),
+                    EmailVerificationToken::find_valid(&app.db, &verify, PURPOSE_REGISTRATION)
+                        .await
+                        .unwrap(),
+                )
+            })
+            .await;
+            assert!(in_other.0.is_none() && in_other.1.is_none() && in_other.2.is_none());
+        }
+
+        tenant_scope::scope(scope_of(one.tenant), async {
+            assert!(
+                EmailVerificationToken::find_valid(&app.db, &verify, PURPOSE_REGISTRATION)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                PasswordResetToken::consume(&app.db, &reset).await.unwrap(),
+                Some(one.owner),
+                "the token was left unspent by the other hosts"
+            );
+        })
+        .await;
+    });
+}

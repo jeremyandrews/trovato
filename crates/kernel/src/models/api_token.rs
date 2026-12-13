@@ -130,7 +130,7 @@ impl ApiToken {
               AND t.expires_at > NOW()
               AND u.status = 1{}
             "#,
-            crate::tenant_scope::sql_filter_account("u.")
+            crate::tenant_scope::sql_filter_account_strict("u.")
         )))
         .bind(&token_hash)
         .fetch_optional(pool)
@@ -152,7 +152,7 @@ impl ApiToken {
               AND t.expires_at > NOW()
               AND u.status = 1{}
             "#,
-            crate::tenant_scope::sql_filter_account("u.")
+            crate::tenant_scope::sql_filter_account_strict("u.")
         )))
         .bind(id)
         .bind(user_id)

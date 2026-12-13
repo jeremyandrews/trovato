@@ -312,8 +312,7 @@ name, display name and address; no password, no session, no token, no
 passkey) to which that tenant's references are repointed. The migration
 prints the counts (`kept`, `moved`, `split`) as a notice. The two install wide
 unique indexes on name and address are replaced by per tenant ones in the same
-file; the previous release, which never reads the column, keeps working until
-a split account's copies would collide in its own checks.
+file; the previous release does not read the column, but its name and address lookups have no tenant condition and its blog side writes are subject to the new triggers, so once two tenants hold the same name, or an account has moved or split, it can pick another tenant's account or have a write refused. Run the migration only as part of the upgrade, and do not roll back to the previous release afterwards.
 
 **What you must do:** nothing for the upgrade. A person whose account was
 split to a blog sets a password there with the blog's password reset, or you

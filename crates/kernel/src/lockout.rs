@@ -223,9 +223,18 @@ async fn bump(conn: &mut crate::redis_conn::SharedConnection, key: &str) -> Resu
     Ok(attempts)
 }
 
-/// The form of a username every key is built from.
+/// The form of a username every key is built from. A blog's accounts are its
+/// own, so a name on a blog keeps its failures apart from the same name on
+/// the network or on another blog: the tenant leads the name, except for the
+/// default tenant, whose keys are what they always were.
 fn normalize(username: &str) -> String {
-    username.trim().to_lowercase()
+    let name = username.trim().to_lowercase();
+    match crate::tenant_scope::tenant() {
+        Some(tenant) if tenant != crate::models::tenant::DEFAULT_TENANT_ID => {
+            format!("{tenant}:{name}")
+        }
+        _ => name,
+    }
 }
 
 /// Account-wide failure counter.
@@ -295,5 +304,32 @@ mod tests {
     fn different_usernames_keep_different_keys() {
         assert_ne!(attempts_key("alice"), attempts_key("bob"));
         assert_ne!(lockout_key("alice"), lockout_key("bob"));
+    }
+}
+
+#[cfg(test)]
+mod tenant_tests {
+    use super::*;
+    use crate::tenant_scope::{Scope, scope};
+    use uuid::Uuid;
+
+    /// Two blogs' `alice` are two accounts: their failure counters and locks
+    /// are two sets of keys, and the network's keys are what they were.
+    #[tokio::test]
+    async fn the_same_name_on_two_tenants_has_separate_keys() {
+        let at = |tenant: Uuid| Scope {
+            tenant,
+            network_host: false,
+        };
+        let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+        let key_one = scope(at(one), async { attempts_key("alice") }).await;
+        let key_two = scope(at(two), async { attempts_key("alice") }).await;
+        assert_ne!(key_one, key_two);
+        assert_ne!(key_one, attempts_key("alice"));
+        let network = scope(at(crate::models::tenant::DEFAULT_TENANT_ID), async {
+            attempts_key("alice")
+        })
+        .await;
+        assert_eq!(network, attempts_key("alice"));
     }
 }
