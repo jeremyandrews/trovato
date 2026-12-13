@@ -210,14 +210,19 @@ struct Answer {
 
 impl Answer {
     /// Refused outright: not signed in, not allowed, no such thing, no such
-    /// method, or sent to sign in.
+    /// method, or sent to sign in. A 400 or 422 is the body extractor turning
+    /// the empty body away before any handler ran: nothing was changed, so it
+    /// counts as not accepted (a write that was accepted answers 2xx or a
+    /// redirect onward).
     fn refused(&self) -> bool {
-        matches!(self.status.as_u16(), 401 | 403 | 404 | 405 | 415 | 429)
-            || (self.status.is_redirection()
-                && self
-                    .location
-                    .as_deref()
-                    .is_some_and(|l| l.contains("login") || l.contains("denied")))
+        matches!(
+            self.status.as_u16(),
+            400 | 401 | 403 | 404 | 405 | 415 | 422 | 429
+        ) || (self.status.is_redirection()
+            && self
+                .location
+                .as_deref()
+                .is_some_and(|l| l.contains("login") || l.contains("denied")))
     }
 }
 
