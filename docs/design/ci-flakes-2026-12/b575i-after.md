@@ -46,3 +46,25 @@ The sync forcing test quoted above,
 into `a_sync_whose_baseline_failed_does_not_return_early` (see
 `b575i-causes.md`), which fails against the old sync with "test did not
 panic as expected".
+
+## At the final head
+
+The tests changed once more after the table above: the sync fails unless the
+writer's bump has landed, the cut test reads the counter once more after the
+owe, the separate sync test was folded into
+`a_sync_whose_baseline_failed_does_not_return_early`, and `origin/main` was
+merged in (BG62b added per blog tests to the target, among them
+`a_bump_for_one_blog_that_fails_is_owed_and_arrives`, which now awaits the
+cut). That merge moved `cache_test` to shard 1. So the series ran again at
+c80717fa, on 2026-12-13, with 24 busy loop processes beside the hunt (load
+average 7 to 144, mean 38, on 32 cores):
+
+| Series | Runs | Failed | Notes |
+| --- | --- | --- | --- |
+| The test alone, under load | 20 | 0 | |
+| The whole `cache_test` target, `RUST_TEST_THREADS=4`, under load | 20 | 0 | 17 of 17 every time |
+| CI shard 1 (the shard that holds `cache_test` at c80717fa), `scripts/ci-flake-hunt.sh --runs 20 --shard 1` | 20 | 0 | "No test failed", 388 minutes; the main test, both forcing tests and the per blog owed bump test ok in all 40 passes |
+
+A shard 4 hunt at d5610e1a (418 minutes, no test failed) is not counted: the
+merge of `origin/main` in CI's own checkout had already moved `cache_test`
+out of shard 4, so that hunt never ran it.
