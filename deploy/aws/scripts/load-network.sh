@@ -82,5 +82,6 @@ if [[ "$status" -ne 0 ]]; then
 fi
 echo "load-network.sh: done."
 echo "The blog's owner '$owner' is a new account of the blog, with no password. Set one (typed here, not shown), then restart the servers to load a newly installed plugin:"
+# shellcheck disable=SC2016 # the single quotes keep $PW literal: the owner runs this text
 printf '  read -rs -p "Password: " PW; echo; printf "%%s\n" "$PW" | kubectl --context %s -n %s exec -i deploy/trovato -- %s user reset-password %s --blog trovato-rs; unset PW\n' "$KUBE_CONTEXT" "$site" "$BIN" "$owner"
 echo "  kubectl --context $KUBE_CONTEXT -n $site rollout restart deployment/trovato"
