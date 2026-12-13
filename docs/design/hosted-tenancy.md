@@ -140,7 +140,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a blog's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 114 tables: 82 blog, 17 both, 15 operator. 53 of them carry an
+**Counts.** 115 tables: 83 blog, 17 both, 15 operator (114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -189,6 +189,7 @@ so 29 are open.
 | `item_accessibility` | blog | `item_id` | via item | - | derived |
 | `item_counter` | blog | `item_id` | via item | - | view counts |
 | `item_embed_status` | blog | none | via item | V26 | plugin `trovato_semantic` |
+| `item_embed_state` | blog | none | via item | V26 | plugin `trovato_semantic`; replaced `item_embed_status` for the plugin bookkeeping (S3 found it missing) |
 | `item_embeddings` | blog | `tenant_id` | `tenant_id` | - | derived; rebuildable |
 | `item_field_index` | blog | `item_id` | rebuilt | - | derived field index |
 | `item_reference` | blog | `tenant_id` | `tenant_id` | - | written by item saves |
@@ -536,7 +537,7 @@ within each group by what breaks a move.
   `Scoping::Open` on a blog host. Part S20 (BG54b).
 - **V26. Plugin tables holding blog data without a blog:** `oauth_client`,
   `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`,
-  `item_embed_status`, and `external_identity` (has `tenant_id`, not
+  `item_embed_status`, `item_embed_state`, and `external_identity` (has `tenant_id`, not
   declared in `blog_tables`). Part S21.
 - **V27. Plugin timers and `tap_cron` are network wide.**
   `scheduled_timer` (`20261211000001_create_scheduled_timer.sql`) is unique
@@ -901,7 +902,7 @@ written work it continues, replaces or must merge beside.
 | S18 | A blog's child theme stored as its data: `blog_theme`, files under `{blog}/theme/`, load checks, `trovato blog theme load` and `export` (V24) | migration, `theme/`, new CLI | S16 | under 2 h | the child theme lines BG30d, BG31c to BG35c, TV3c |
 | S19 | Rendering a blog's child theme with its own Tera instance and serving its assets on its host only (V24) | `theme/engine.rs`, `routes/static_files.rs`, `theme/sheet.rs` | S18 | under 2 h | - |
 | S20 | Raw plugin SQL scoped per blog (V25) | as its prompt says | BG54a | written prompt | is BG54b |
-| S21 | Plugin tables that hold blog data declared per blog: `oauth_client`, `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`, `item_embed_status` (with a backfill by item), `external_identity`, `audit_log` (V26) | those plugins' manifests and migrations | S20 | under 2 h | BG54a's "Left for later" |
+| S21 | Plugin tables that hold blog data declared per blog: `oauth_client`, `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`, `item_embed_status` and `item_embed_state` (with a backfill by item), `external_identity`, `audit_log` (V26) | those plugins' manifests and migrations | S20 | under 2 h | BG54a's "Left for later" |
 | S22 | Plugin timers and `tap_cron` per blog, and background fairness per blog (V27) | as its prompt says | - | written prompt | is BG66b |
 | S23 | Request path fairness per blog | as its prompt says | - | written prompt | is BG66a |
 | S24 | Cache invalidation per blog | as its prompt says | - | written prompt | is BG62 |
@@ -931,6 +932,12 @@ after these parts or renames every prompt still unrun when it lands. BG64
 (capacity load test) waits on S31 and BG66b. BG63 (a blog on its own
 database) stays after 1.0; the export and import here are the step it
 would reuse.
+
+## What S3 built
+
+`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Blog`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 100 blog and both tables parents first. Counts: 83 blog, 17 both, 15 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 blog). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
+
+The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migrations/` and `plugins/*/migrations/` (minus tables a later migration drops, renames followed). It needs no database, so it covers `item_embeddings` and the plugins whose migrations a scratch `trovato migrate` does not run. It fails naming each table the registry lacks or names without a migration. `PER_BLOG_TABLES`, `BLOG_TAGGED_TABLES`, `PLUGIN_BLOG_TABLES`, `KERNEL_WRITTEN_TABLES` and `NETWORK_ONLY_TABLES` stay constants (the callers use them as slices); a test checks each against the registry flags, so none can drift. Deriving them is left for the part that makes a table per blog and changes its list.
 
 ## Design decisions
 
@@ -1080,39 +1087,18 @@ blog A's generation bump, or Redis key, never touches blog B's entries:
   10,000-entry cap is shared across all blogs (an LRU-style eviction, not a
   per-blog slice) — acceptable because a redirect miss costs one indexed
   database query, not a page failure.
-- `CacheKind::bump` (`cache/generation.rs`) stays a whole-kind generation
-  bump — bumping `CacheKind::Items` still clears every blog's item cache
-  entries at once. This is deliberately *not* changed to a per-tenant
-  generation: per-tenant generations would need a `HashMap<Uuid, u64>` behind
-  a lock on every cache read, which is a cost on the hot path for every
-  request in every mode, including `Default`. A whole-kind bump already
-  happens only on a write, and a write's cost (recomputing one blog's working
-  set from a cold cache) is paid once per write, by the write path, not by
-  every read. Tenant-qualifying the cache *key* instead gets per-blog
-  correctness (a write to blog A's generation still only matters for reads
-  that ask for blog A's qualified key) without adding a lookup.
-
-  Expected hit rate with writes spread over 1,000 seeded blogs: unchanged
-  from today's *per-key* hit rate, because tenant-qualifying the key does not
-  change how often any one key is re-requested — it only prevents two
-  different blogs' identical-looking keys (e.g. both calling their front page
-  gather `front_page`) from colliding. The measured hit rate and the
-  per-blog memory delta (moka entry overhead times active blogs times
-  average keys-per-blog) are Verification 4 numbers, not design numbers —
-  this run did not reach a working build to measure them (see "What this run
-  built").
-
-  **Measured in part 11 (BG4j).** The prediction held only in the sense it
-  was made: tenant-qualified keys cost a blog nothing a single site does not
-  pay. A read-only pass over 1,000 blogs' posts hits the item cache every
-  time (100%). With one write in ten reads spread over the blogs, the hit
-  rate falls to about 1% (0.2% to 1.1% over five runs), and a single site
-  of 1,000 posts under the same load falls the same way (0.1% to 0.6%):
-  every write's whole-kind bump empties every blog's entries, as this
-  section chose. On a network the writes of every blog add up, so a busy
-  network keeps less in cache than any one of its blogs would alone; that
-  is the measured case for per-tenant generations, left as backlog (see
-  "What was built").
+- A write on one blog invalidates that blog's entries only: `bump_tenant`
+  (`cache/generation.rs`) sends the blog and the kind as an entry in a Redis
+  stream, and every server drops that blog's entries of the kind and no
+  other's. A write that is not one blog's, an operator action on the network
+  host, a catalogue or template change, a Redis reset, still clears the whole
+  kind. The mechanism, the kinds converted and the numbers are in
+  [Invalidation per blog](cache-invalidation.md#invalidation-per-blog).
+  History: until 2026-12-12 this section kept the whole-kind bump, on the
+  argument that a generation per blog would cost a locked map read on every
+  cache read; the measurement (a hit rate of about 1% with one write in ten
+  reads across 1,000 blogs) showed that choice cost more, and the stream needs
+  no read on the hot path.
 - Redis-backed state (sessions, rate limit buckets): sessions are
   user-scoped, not blog-scoped, by the "WebAuthn and login" decision below,
   so they need no tenant key. Rate limit buckets stay per-IP/per-user,
@@ -1353,11 +1339,10 @@ cache keys, variables and jobs are already per blog (part 4). A plugin owned
 table holding one blog's content names its blog in `tenant_id`, stored by a
 trigger from the item the row is about (`book_page`, `item_translation`,
 `editing_lock`, `doc_ingest_status`; `redirect` since part 3). The owning
-plugin reads and writes those rows by item id, so its SQL over them stays
-open on a blog host (`tenant_scope::PLUGIN_BLOG_TABLES`), and the trigger
+plugin reads and writes those rows by item id, so its SQL over them is
+scoped to the blog on a blog host (`tenant_scope::PLUGIN_BLOG_TABLES`), and the trigger
 stores each row on its item's blog. Structured calls over them are filtered
-by blog since BG54a; see "Plugin storage per blog" below, and BG54b for raw
-SQL.
+by blog since BG54a, and raw SQL since BG54b; see "Plugin storage per blog" below.
 
 Blog uploaded plugin code (tier 2) is after 1.0. Catalogue code is vetted by
 the operator, which is why `raw_sql` and the per plugin table allowlist in
@@ -1470,21 +1455,55 @@ column there and adds the index. Structured calls over them are now filtered
 by blog. A structured write to one of them on a blog host that names an
 item the blog does not hold (or none) is refused with
 `ERR_ITEM_ACCESS_DENIED`: the trigger would store that item's blog, putting
-the row on another blog. Raw SQL over them stays open on a blog host, as
-part 10 left it: their plugins write them by raw SQL there (the book's
-outline, the document ingest's status on every item save), and refusing it
-would break both on a blog. That leaves a plugin's raw read of these four
-able to see another blog's rows, as it could before this part; closing it
-is raw SQL scoping's (BG54b).
+the row on another blog. Raw SQL over them stayed open on a blog host in BG54a, as
+part 10 left it, because their plugins write them by raw SQL (the book's
+outline, the document ingest's status on every item save); BG54b scopes it,
+below.
 
-**Raw SQL (BG54b).** `query-raw` and `execute-raw` are not rewritten.
-`refuse_raw_per_blog_on_blog_host` refuses, on a blog host, raw SQL naming a
-per blog or blog tagged kernel table, as before, and now also a table any
-loaded plugin declares per blog (other than the four above): fail closed,
-so no plugin reads another blog's rows through raw SQL until BG54b scopes
-raw SQL itself. A plugin whose raw read is refused there may fall back to a
-structured call, as `trovato_book` does for its outline reads, which join
-`item`.
+**Raw SQL (BG54b).** On a blog's own host `query-raw` and `execute-raw` are
+parsed with the guard's parser (`host/sql_guard.rs`) and rewritten by
+`host/sql_scope.rs`; the printed statement is what runs. Off a blog host the
+statement runs unchanged, byte for byte. The scoped tables are the same set
+BG54a scopes for structured calls: `PER_BLOG_TABLES`, `BLOG_TAGGED_TABLES`,
+`PLUGIN_BLOG_TABLES` and every table a loaded plugin declares in `blog_tables`.
+Every instance of one gains its blog predicate, by its alias (or its name):
+
+- in the `WHERE` of the `SELECT`, `UPDATE` or `DELETE` that names it in `FROM`,
+  `USING` or an inner join;
+- in the `ON` of an outer join that names it on the nullable side, so a
+  `LEFT JOIN` keeps its outer rows (a `RIGHT JOIN` puts what is on its left in
+  its `ON`);
+- in every subquery, CTE, `UNION` branch and `EXISTS`, each on its own.
+
+A `BLOG_TAGGED_TABLES` read takes `(t.tenant_id = <blog> OR t.tenant_id IS
+NULL)`, the network's rows being every blog's; its writes, and every other
+scoped table, `t.tenant_id = <blog>`. The blog is a printed `Uuid` literal,
+never plugin input.
+
+Writes. An `INSERT` into a scoped table gains a `tenant_id` column set to the
+blog, replacing a value the plugin supplied (logged as a warning); `INSERT ...
+SELECT` has its `SELECT` scoped too, and needs a column list. `ON CONFLICT` must
+name a target, and the target gains `tenant_id` (a widened key of a declared
+table); the four trigger stamped tables are keyed by their item, so their target
+is left as written. An `UPDATE` that sets `tenant_id` is refused. A trigger
+stores the blog of the item a row of those four names, whatever the statement
+says, so before the statement commits the host checks that no row it wrote is
+another blog's, and rolls back and refuses with `item-access-denied` if one is
+(a book page or a conversion status for another blog's item).
+
+**Refused shapes.** The rewriter fails closed: a shape it cannot scope is refused
+with `table-not-declared` and logged with the statement and the reason, never
+run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role` (no blog column) and `audit_log` (the network only);
+a column alias list or an aliased join over a scoped table; a scoped
+table used as a function; a `FULL JOIN`, or an outer join with `USING` or
+`NATURAL`, over a scoped table; an `INSERT` with no column list, `DEFAULT
+VALUES`, `SET`, or a source that is not `VALUES` or a plain `SELECT`; `ON
+CONFLICT` with no target or `ON CONSTRAINT`; a write to `item_unique` or
+`item_reference` (only the kernel writes them); and any statement in which the
+number of scoped table instances found does not equal the number scoped. A
+table named only through a view is not seen: no kernel view covers a scoped
+table. A plugin whose raw read is refused may fall back to a structured call, as
+`trovato_book` does for its outline reads, which join `item`.
 
 **Operator backfill.** A hosted operator whose plugin ran on one blog before
 it declared its tables moves the network's rows onto that blog:
@@ -1499,9 +1518,9 @@ exclusively until it commits, so no switch lands meanwhile. A trigger
 stamped table keeps what its trigger stores, and a row the trigger keeps on
 the network is not counted as moved.
 
-**Left for later** (since BG57: S20 is BG54b, S21 declares the remaining
+**Left for later** (since BG57: S21 declares the remaining
 plugin tables that hold blog data, S22 and S25 take timers, `tap_cron` and
-the registries). Raw SQL scoping and its property test (BG54b). Plugin
+the registries). Plugin
 timers, a plugin's network wide `tap_cron`, the startup registries, and the
 config export of plugin policy (follow ups named in part 10). Uploaded
 plugin code per blog, fuel metering and namespaced migrations (tier 2,
@@ -1809,9 +1828,6 @@ built as a blog's own child theme stored as its data (S18, S19), and per
 tenant cache invalidation is reopened (S24, BG62).
 
 - Self-service custom domains with DNS proof — backlog, per the prompt.
-- Per-tenant cache generations (a `HashMap<Uuid, u64>` behind a lock) instead
-  of tenant-qualified cache keys — rejected because it is a hot-path cost in
-  every mode, including `Default`.
 - Dropping the default on every scoped column in this same change — ordered
   as explicit follow-up after every call site is migrated and tested, to
   avoid a single commit that is both the scoping change and a breaking
@@ -2057,10 +2073,10 @@ gives jobs a tenant.
   parent that does not exist or is another blog's is refused and the
   hierarchy left as it was (in every mode). A comment or forward revision is
   written only on an item the request's blog can see.
-- **Plugin SQL** names no tenant, so on a blog host a plugin's raw or
-  structured statement over a per blog table is refused with the
-  `table-not-declared` code (the series navigation and book listings come
-  back empty there) until plugin storage is scoped per blog in part 4.
+- **Plugin SQL** names no tenant, so the kernel adds the blog: on a blog host a
+  plugin's structured call and raw statement over a per blog table are scoped
+  to the blog (BG54a, BG54b; they were refused with `table-not-declared` until
+  then).
   Default mode, cron, the CLI and the network host are unchanged.
 - **Caches:** a cached item of another blog answers "not found" without a
   database read. A tag write still clears every blog's tag lists: the

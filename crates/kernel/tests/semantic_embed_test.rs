@@ -38,6 +38,143 @@ use uuid::Uuid;
 /// plugin's queue.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Take this file's turn with the plugin's queue and tables, and put back,
+/// when the test ends, the plugin's rows as the turn found them.
+///
+/// The cron sweep and the backfill reach every item in the database, not only
+/// the test's own: on a database holding other targets' items they queue
+/// embed jobs and write state rows for all of them, and a drain embeds them.
+/// Left behind, those jobs are served by the next test's drain, which then
+/// counts provider calls it did not cause and may run out of budget before
+/// its own item (B575k). The lock is held until the rows are put back.
+async fn serial_turn(app: &TestApp) {
+    common::hold_until_cleanup(SERIAL.lock().await);
+    for key in [SWEEP_CURSOR, BACKFILL_CURSOR] {
+        preserve_config(app, key).await;
+    }
+    let found = PluginRows::park(app).await;
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move { found.restore(&db).await });
+}
+
+/// The plugin's rows a test could disturb, as they stood before it: every
+/// queued job of the plugin, every embedding state row, and every embedding
+/// under the stub's model, the only model the stub provider writes. Each is a
+/// JSON array of whole rows. `None` where the table does not exist.
+struct PluginRows {
+    jobs: serde_json::Value,
+    states: Option<serde_json::Value>,
+    embeddings: Option<serde_json::Value>,
+}
+
+impl PluginRows {
+    /// Record the rows and take the plugin's queued jobs out of the queue, so
+    /// the test's drain serves only jobs the test queued.
+    async fn park(app: &TestApp) -> Self {
+        let jobs = sqlx::query_scalar(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(q)), '[]'::jsonb) FROM plugin_queue q \
+             WHERE plugin_name = $1",
+        )
+        .bind(PLUGIN)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1")
+            .bind(PLUGIN)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let states = if table_exists(app, "item_embed_state").await {
+            Some(
+                sqlx::query_scalar(
+                    "SELECT COALESCE(jsonb_agg(to_jsonb(s)), '[]'::jsonb) FROM item_embed_state s",
+                )
+                .fetch_one(&app.db)
+                .await
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+        let embeddings = if table_exists(app, "item_embeddings").await {
+            Some(
+                sqlx::query_scalar(
+                    "SELECT COALESCE(jsonb_agg(to_jsonb(e)), '[]'::jsonb) FROM item_embeddings e \
+                     WHERE model = $1",
+                )
+                .bind(MODEL)
+                .fetch_one(&app.db)
+                .await
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+        Self {
+            jobs,
+            states,
+            embeddings,
+        }
+    }
+
+    /// Put every recorded row back exactly, and remove the plugin's jobs,
+    /// state rows and stub model embeddings the test added.
+    async fn restore(self, db: &sqlx::PgPool) {
+        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1")
+            .bind(PLUGIN)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO plugin_queue \
+             SELECT * FROM jsonb_populate_recordset(NULL::plugin_queue, $1)",
+        )
+        .bind(&self.jobs)
+        .execute(db)
+        .await
+        .unwrap();
+        if let Some(embeddings) = self.embeddings {
+            sqlx::query("DELETE FROM item_embeddings WHERE model = $1")
+                .bind(MODEL)
+                .execute(db)
+                .await
+                .unwrap();
+            // An item deleted meanwhile took its embeddings with it.
+            sqlx::query(
+                "INSERT INTO item_embeddings \
+                 SELECT e.* FROM jsonb_populate_recordset(NULL::item_embeddings, $1) e \
+                 WHERE EXISTS (SELECT 1 FROM item WHERE item.id = e.item_id)",
+            )
+            .bind(&embeddings)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        if let Some(states) = self.states {
+            sqlx::query(
+                "DELETE FROM item_embed_state WHERE item_key NOT IN \
+                 (SELECT item_key FROM jsonb_populate_recordset(NULL::item_embed_state, $1))",
+            )
+            .bind(&states)
+            .execute(db)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO item_embed_state \
+                 SELECT * FROM jsonb_populate_recordset(NULL::item_embed_state, $1) \
+                 ON CONFLICT (item_key) DO UPDATE SET state = EXCLUDED.state, \
+                 model = EXCLUDED.model, content_hash = EXCLUDED.content_hash, \
+                 embedded_at = EXCLUDED.embedded_at, last_error = EXCLUDED.last_error, \
+                 updated_at = EXCLUDED.updated_at, tenant_id = EXCLUDED.tenant_id",
+            )
+            .bind(&states)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+    }
+}
+
 /// The plugin's name, which is also its queue owner.
 const PLUGIN: &str = "trovato_semantic";
 
@@ -222,13 +359,22 @@ async fn cron_tick(app: &TestApp) {
     panic!("cron never ran");
 }
 
+/// Where the plugin's variable holding the sweep's place is stored.
+const SWEEP_CURSOR: &str = "plugin.trovato_semantic.trovato_semantic_sweep_cursor";
+
+/// Where the plugin's variable holding the backfill's place is stored.
+const BACKFILL_CURSOR: &str = "plugin.trovato_semantic.trovato_semantic_backfill_cursor";
+
 /// Forget the sweep's place, so its next tick starts at the newest items.
 async fn reset_sweep(app: &TestApp) {
-    sqlx::query("DELETE FROM site_config WHERE key = $1")
-        .bind(format!("plugin.{PLUGIN}.trovato_semantic_sweep_cursor"))
-        .execute(&app.db)
-        .await
-        .unwrap();
+    SiteConfig::delete(&app.db, SWEEP_CURSOR).await.unwrap();
+}
+
+/// Forget the backfill's place, so it starts at the newest items. A backfill
+/// that stopped at the end of a short page keeps that page's offset, and the
+/// next one then reads only the oldest items, never the test's own.
+async fn reset_backfill(app: &TestApp) {
+    SiteConfig::delete(&app.db, BACKFILL_CURSOR).await.unwrap();
 }
 
 // ── The plugin off ───────────────────────────────────────────────────────────
@@ -240,7 +386,7 @@ async fn reset_sweep(app: &TestApp) {
 fn with_the_plugin_off_nothing_embeds_on_save_or_cron() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
 
@@ -283,7 +429,7 @@ fn with_the_plugin_off_nothing_embeds_on_save_or_cron() {
 fn a_save_queues_the_embedding_and_the_drain_writes_it() {
     run_test(async {
         let app = common::semantic::app();
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
         let vector = common::semantic::pgvector_available(&app.db).await;
@@ -328,7 +474,7 @@ fn a_superseded_job_is_dropped_without_a_provider_call() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
 
@@ -364,7 +510,7 @@ fn a_superseded_job_is_dropped_without_a_provider_call() {
 fn a_job_for_a_deleted_item_is_dropped() {
     run_test(async {
         let app = common::semantic::app();
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
         let gone = Uuid::now_v7();
@@ -396,7 +542,7 @@ fn a_provider_failure_dead_letters_and_marks_the_item_failed() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(true).await;
         use_provider(app, &base).await;
 
@@ -429,7 +575,7 @@ fn with_ai_search_off_the_item_stays_pending() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
         SiteConfig::set(&app.db, "ai_switch", json!({"features_off": ["search"]}))
@@ -460,7 +606,7 @@ fn the_cron_sweep_fills_an_item_with_no_embedding() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
 
@@ -555,7 +701,7 @@ fn the_backfill_queues_items_not_indexed_under_the_current_model() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
 
@@ -587,6 +733,7 @@ fn the_backfill_queues_items_not_indexed_under_the_current_model() {
             true,
         );
         request.form_values = Some(serde_json::Map::new());
+        reset_backfill(app).await;
         let outcome = app
             .state
             .cron()
@@ -612,5 +759,124 @@ fn the_backfill_queues_items_not_indexed_under_the_current_model() {
             hits.load(Ordering::SeqCst) >= 2,
             "the probe and the first embed"
         );
+    });
+}
+
+/// A turn leaves the plugin's rows as it found them: a job queued before it is
+/// not served by its drain and comes back whole, and an embedding and a state
+/// row the turn's sweep and drain rewrote come back with every column as it
+/// was.
+#[test]
+fn a_turn_puts_back_the_plugin_rows_it_found() {
+    run_test(async {
+        let app = common::semantic::app();
+        if !common::semantic::pgvector_available(&app.db).await {
+            println!("pgvector unavailable: skipped");
+            return;
+        }
+        common::hold_until_cleanup(SERIAL.lock().await);
+        preserve_config(app, SWEEP_CURSOR).await;
+        let (base, hits) = stub_provider(false).await;
+        use_provider(app, &base).await;
+
+        // An item that predates the turn, with a ready job, a pending state
+        // row old enough for the sweep, and an embedding under the stub's
+        // model that differs from what the stub answers.
+        let item = Item::create(
+            &app.db,
+            CreateItem {
+                item_type: "page".into(),
+                title: format!("b575k found {}", Uuid::now_v7().simple()),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                fields: None,
+                stage_id: Some(LIVE_STAGE_ID),
+                promote: None,
+                sticky: None,
+                language: None,
+                log: None,
+            },
+        )
+        .await
+        .unwrap();
+        forget_on_exit(app, item.id);
+        let db = app.db.clone();
+        let key = item.id.to_string();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_embed_state WHERE item_key = $1")
+                .bind(&key)
+                .execute(&db)
+                .await
+                .unwrap();
+        });
+        sqlx::query(
+            "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) \
+             VALUES ($1, 'embed', $2, 0)",
+        )
+        .bind(PLUGIN)
+        .bind(json!({"item_id": item.id, "content_hash": "queued before the turn"}))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO item_embed_state (item_key, state, updated_at) \
+             VALUES ($1, 'pending', 1)",
+        )
+        .bind(item.id.to_string())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        common::semantic::store_embedding(&app.db, item.id, "_content", MODEL, &[0.0, 0.0, 1.0])
+            .await;
+        let rows = |sql: &'static str| {
+            let db = app.db.clone();
+            let id = item.id.to_string();
+            async move {
+                sqlx::query_scalar::<_, serde_json::Value>(sql)
+                    .bind(id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        let job = || {
+            rows(
+                "SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]') FROM plugin_queue t \
+                  WHERE payload->>'item_id' = $1",
+            )
+        };
+        let state = || {
+            rows(
+                "SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]') FROM item_embed_state t \
+                  WHERE item_key = $1",
+            )
+        };
+        let embedding = || {
+            rows(
+                "SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]') FROM item_embeddings t \
+                  WHERE item_id::text = $1",
+            )
+        };
+        let (job_before, state_before, embedding_before) =
+            (job().await, state().await, embedding().await);
+        assert_eq!(job_before.as_array().map(Vec::len), Some(1));
+
+        let found = PluginRows::park(app).await;
+        assert_eq!(job().await, json!([]), "the job is out of the queue");
+        reset_sweep(app).await;
+        app.state
+            .cron()
+            .dispatch_background_tap("tap_cron", PLUGIN, "{}")
+            .await
+            .expect("a dispatcher");
+        drain(app).await;
+        assert!(hits.load(Ordering::SeqCst) >= 1, "the sweep's job embedded");
+        assert_ne!(state().await, state_before, "the drain rewrote the state");
+        assert_ne!(embedding().await, embedding_before, "and the embedding");
+
+        found.restore(&app.db).await;
+        assert_eq!(job().await, job_before, "the job is back as it was");
+        assert_eq!(state().await, state_before, "the state row is back");
+        assert_eq!(embedding().await, embedding_before, "the embedding is back");
     });
 }

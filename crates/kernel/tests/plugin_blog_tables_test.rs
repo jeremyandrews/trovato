@@ -746,24 +746,55 @@ fn on_a_blog_host_a_declared_table_is_filtered_and_stamped() {
     });
 }
 
-/// Raw SQL over a declared table is refused on a blog host until raw SQL is
-/// scoped too (BG54b), so it cannot read another blog's rows meanwhile.
+/// Raw SQL over a declared table is scoped to the blog on a blog host (BG54b;
+/// refused before): it reads only A's rows and changes only A's.
 #[test]
-fn raw_sql_over_a_declared_table_is_refused_on_a_blog_host() {
+fn raw_sql_over_a_declared_table_is_scoped_on_a_blog_host() {
     run_test(async {
         let app = host_app();
-        let (a, _b, _) = two_blogs(app).await;
+        let (a, b, _) = two_blogs(app).await;
+        let run = run_marker(app);
+        for (blog, slug) in [(&a, "mine"), (&b, "theirs")] {
+            sqlx::query(
+                "INSERT INTO bg54_note (slug, title, run, tenant_id) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(format!("{slug}-{run}"))
+            .bind(format!("{slug} {run}"))
+            .bind(&run)
+            .bind(blog.id)
+            .execute(&app.db)
+            .await
+            .expect("seed note");
+        }
         let on_a = Calls {
             app,
             scope: Some(on_host_of(a.id)),
             plugin: FIXTURE,
         };
-        let read = on_a.query_raw("SELECT slug FROM bg54_note").await;
-        assert_eq!(read.code, i64::from(ERR_TABLE_NOT_DECLARED), "{read:?}");
-        let write = on_a
-            .execute_raw("UPDATE bg54_note SET title = 'x' WHERE slug = 'nothing'")
+        let read = on_a
+            .query_raw(&format!("SELECT slug FROM bg54_note WHERE run = '{run}'"))
             .await;
-        assert_eq!(write.code, i64::from(ERR_TABLE_NOT_DECLARED), "{write:?}");
+        assert_eq!(
+            read.body,
+            json!([{"slug": format!("mine-{run}")}]),
+            "{read:?}"
+        );
+        let write = on_a
+            .execute_raw(&format!(
+                "UPDATE bg54_note SET hits = 5 WHERE run = '{run}'"
+            ))
+            .await;
+        assert_eq!(write.code, 1, "{write:?}");
+        let hits: Vec<(String, i64)> =
+            sqlx::query_as("SELECT slug, hits FROM bg54_note WHERE run = $1 ORDER BY slug")
+                .bind(&run)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            hits,
+            vec![(format!("mine-{run}"), 5), (format!("theirs-{run}"), 0)]
+        );
     });
 }
 

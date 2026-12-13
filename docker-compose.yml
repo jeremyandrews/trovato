@@ -3,8 +3,9 @@ services:
   # layout as the plain postgres:17 image this used to be; the extension is not
   # installed until something runs CREATE EXTENSION, which the kernel's
   # conditional embedding migration does. That is what turns semantic search on
-  # for a fresh install (20260402000001_create_item_embeddings.sql). CI is
-  # unaffected: it runs postgres:16 service containers, not compose.
+  # for a fresh install (20260402000001_create_item_embeddings.sql). CI does
+  # not use compose: its integration jobs run pgvector/pgvector:pg16 service
+  # containers, so the pgvector gated tests run there too.
   #
   # ON AN EXISTING VOLUME this image change is not free. The two images are
   # built on different bases, so Postgres reports

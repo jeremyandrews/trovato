@@ -181,6 +181,16 @@ so with two admins, each with one page and one morning address, expect 32
 confirmations in all, 12 of them now; confirm every one, or that one stays
 silent.
 
+AWS service linked roles (`AWSServiceRoleFor*`, such as the one EKS Auto Mode
+uses to keep its EventBridge rule current) do not page and send no morning
+email, whatever they change, except `AWSServiceRoleForSSO`, which stays an
+operator so its IAM provisioning is a morning item; the module variable `aws_service_role_patterns`
+sets the list. Root use, the SMTP key, the management account's access role,
+stopping a trail and GuardDuty findings still page for everyone, service roles
+included, and a person steering a service is seen under their own identity. A
+change to these rules takes effect only with a `tofu apply` in each env that
+uses the module (management, log-archive and each install).
+
 ### Step 5. Admin sessions, the state grant, and no more bootstrap user
 
 On each admin's machine, one profile per account (the start URL is the

@@ -1,0 +1,336 @@
+//! Unit tests of the raw SQL scoping rewriter: the rewritten text for each
+//! shape, the shapes it refuses, and the in tree plugins' statements.
+
+use super::*;
+
+const BLOG: Uuid = Uuid::from_u128(0x0193_a5a0_0002_7000_8000_0000_0000_000b);
+
+/// The blog as the rewriter prints it.
+fn lit() -> String {
+    format!("'{BLOG}'::UUID")
+}
+
+/// `sql` scoped to [`BLOG`], as text.
+fn rw(sql: &str) -> String {
+    match scope(sql, BLOG) {
+        Ok(Scoped::Rewritten { sql, .. }) => sql,
+        other => panic!("{sql}: expected a rewrite, got {other:?}"),
+    }
+}
+
+/// Why `sql` is refused.
+fn refused(sql: &str) -> ScopeRefusal {
+    match scope(sql, BLOG) {
+        Err(refusal) => refusal,
+        other => panic!("{sql}: expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_plain_select_gains_its_blog() {
+    let l = lit();
+    assert_eq!(
+        rw("SELECT id FROM item"),
+        format!("SELECT id FROM item WHERE item.tenant_id = {l}")
+    );
+    assert_eq!(
+        rw("SELECT id FROM item WHERE status = 1 OR type = 'x'"),
+        format!("SELECT id FROM item WHERE item.tenant_id = {l} AND (status = 1 OR type = 'x')")
+    );
+}
+
+#[test]
+fn an_alias_names_the_predicate() {
+    let l = lit();
+    assert_eq!(
+        rw("SELECT i.id FROM item i JOIN comment AS c ON c.item_id = i.id WHERE c.status = 1"),
+        format!(
+            "SELECT i.id FROM item i JOIN comment AS c ON c.item_id = i.id \
+             WHERE i.tenant_id = {l} AND c.tenant_id = {l} AND (c.status = 1)"
+        )
+    );
+}
+
+#[test]
+fn a_left_join_keeps_its_outer_rows() {
+    let l = lit();
+    // Scoped table on the nullable side: the predicate rides in the ON.
+    assert_eq!(
+        rw("SELECT o.id FROM other o LEFT JOIN item i ON i.id = o.item_id"),
+        format!(
+            "SELECT o.id FROM other o LEFT JOIN item i ON (i.id = o.item_id) AND i.tenant_id = {l}"
+        )
+    );
+    // Scoped table on the preserved side: the WHERE.
+    assert_eq!(
+        rw("SELECT o.id FROM item i LEFT JOIN other o ON o.item_id = i.id"),
+        format!(
+            "SELECT o.id FROM item i LEFT JOIN other o ON o.item_id = i.id WHERE i.tenant_id = {l}"
+        )
+    );
+    // Both sides.
+    assert_eq!(
+        rw("SELECT 1 FROM item a LEFT JOIN comment c ON c.item_id = a.id"),
+        format!(
+            "SELECT 1 FROM item a LEFT JOIN comment c ON (c.item_id = a.id) AND c.tenant_id = {l} \
+             WHERE a.tenant_id = {l}"
+        )
+    );
+    // A RIGHT JOIN nulls the left side.
+    assert_eq!(
+        rw("SELECT 1 FROM item a RIGHT JOIN other o ON o.item_id = a.id"),
+        format!(
+            "SELECT 1 FROM item a RIGHT JOIN other o ON (o.item_id = a.id) AND a.tenant_id = {l}"
+        )
+    );
+}
+
+#[test]
+fn a_subquery_a_cte_a_union_and_an_exists_are_each_scoped() {
+    let l = lit();
+    assert_eq!(
+        rw("SELECT id FROM other WHERE item_id IN (SELECT id FROM item)"),
+        format!(
+            "SELECT id FROM other WHERE item_id IN (SELECT id FROM item WHERE item.tenant_id = {l})"
+        )
+    );
+    assert_eq!(
+        rw("WITH x AS (SELECT id FROM item) SELECT id FROM x"),
+        format!("WITH x AS (SELECT id FROM item WHERE item.tenant_id = {l}) SELECT id FROM x")
+    );
+    assert_eq!(
+        rw("SELECT id FROM item UNION ALL SELECT id FROM comment"),
+        format!(
+            "SELECT id FROM item WHERE item.tenant_id = {l} UNION ALL \
+             SELECT id FROM comment WHERE comment.tenant_id = {l}"
+        )
+    );
+    assert_eq!(
+        rw("SELECT id FROM other o WHERE EXISTS (SELECT 1 FROM item i WHERE i.id = o.item_id)"),
+        format!(
+            "SELECT id FROM other o WHERE EXISTS (SELECT 1 FROM item i WHERE i.tenant_id = {l} AND (i.id = o.item_id))"
+        )
+    );
+    // A derived table, lateral or not, scopes what is inside it.
+    assert_eq!(
+        rw("SELECT d.id FROM other o, LATERAL (SELECT id FROM item WHERE id = o.item_id) d"),
+        format!(
+            "SELECT d.id FROM other o, LATERAL (SELECT id FROM item WHERE item.tenant_id = {l} AND (id = o.item_id)) d"
+        )
+    );
+}
+
+#[test]
+fn an_insert_stores_the_blog() {
+    let l = lit();
+    assert_eq!(
+        rw("INSERT INTO url_alias (source, alias) VALUES ($1, $2), ($3, $4)"),
+        format!(
+            "INSERT INTO url_alias (source, alias, tenant_id) VALUES ($1, $2, {l}), ($3, $4, {l})"
+        )
+    );
+    // What the plugin says about the blog is replaced.
+    assert_eq!(
+        rw("INSERT INTO url_alias (tenant_id, alias) VALUES ($1, $2)"),
+        format!("INSERT INTO url_alias (tenant_id, alias) VALUES ({l}, $2)")
+    );
+    assert_eq!(
+        rw("INSERT INTO url_alias (source) SELECT source FROM item"),
+        format!(
+            "INSERT INTO url_alias (source, tenant_id) SELECT source, {l} FROM item WHERE item.tenant_id = {l}"
+        )
+    );
+    // A table of another kind, fed from a scoped one, is only read scoped.
+    assert_eq!(
+        rw("INSERT INTO log (id) SELECT id FROM item"),
+        format!("INSERT INTO log (id) SELECT id FROM item WHERE item.tenant_id = {l}")
+    );
+}
+
+#[test]
+fn on_conflict_names_a_target_that_gains_tenant_id() {
+    let l = lit();
+    assert_eq!(
+        rw(
+            "INSERT INTO url_alias (alias, source) VALUES ($1, $2) ON CONFLICT (alias) DO UPDATE SET source = EXCLUDED.source"
+        ),
+        format!(
+            "INSERT INTO url_alias (alias, source, tenant_id) VALUES ($1, $2, {l}) \
+             ON CONFLICT(alias, tenant_id) DO UPDATE SET source = EXCLUDED.source"
+        )
+    );
+    assert!(matches!(
+        refused("INSERT INTO url_alias (alias) VALUES ($1) ON CONFLICT DO NOTHING"),
+        ScopeRefusal::Unsupported(_)
+    ));
+    assert!(matches!(
+        refused("INSERT INTO url_alias (alias) VALUES ($1) ON CONFLICT ON CONSTRAINT k DO NOTHING"),
+        ScopeRefusal::Unsupported(_)
+    ));
+}
+
+#[test]
+fn an_update_from_and_a_delete_using_scope_every_table() {
+    let l = lit();
+    assert_eq!(
+        rw("UPDATE comment c SET status = 1 FROM item i WHERE i.id = c.item_id"),
+        format!(
+            "UPDATE comment c SET status = 1 FROM item i \
+             WHERE c.tenant_id = {l} AND i.tenant_id = {l} AND (i.id = c.item_id)"
+        )
+    );
+    assert_eq!(
+        rw("DELETE FROM comment c USING item i WHERE i.id = c.item_id"),
+        format!(
+            "DELETE FROM comment c USING item i \
+             WHERE c.tenant_id = {l} AND i.tenant_id = {l} AND (i.id = c.item_id)"
+        )
+    );
+    assert_eq!(
+        rw("UPDATE item SET status = 0"),
+        format!("UPDATE item SET status = 0 WHERE item.tenant_id = {l}")
+    );
+}
+
+#[test]
+fn a_blog_tagged_table_reads_the_networks_rows_too_and_writes_only_its_own() {
+    let l = lit();
+    assert_eq!(
+        rw("SELECT * FROM group_type"),
+        format!(
+            "SELECT * FROM group_type WHERE (group_type.tenant_id = {l} OR group_type.tenant_id IS NULL)"
+        )
+    );
+    assert_eq!(
+        rw("DELETE FROM group_type WHERE machine_name = $1"),
+        format!("DELETE FROM group_type WHERE group_type.tenant_id = {l} AND (machine_name = $1)")
+    );
+}
+
+#[test]
+fn a_declared_table_is_scoped_like_a_per_blog_table() {
+    crate::tenant_scope::declare_plugin_blog_tables(["bg54b_unit_note"]);
+    let l = lit();
+    assert_eq!(
+        rw("SELECT slug FROM bg54b_unit_note"),
+        format!("SELECT slug FROM bg54b_unit_note WHERE bg54b_unit_note.tenant_id = {l}")
+    );
+    assert_eq!(
+        scope("SELECT 1 FROM not_scoped", BLOG),
+        Ok(Scoped::Unchanged)
+    );
+}
+
+#[test]
+fn a_write_to_a_trigger_stamped_table_is_reported() {
+    let Ok(Scoped::Rewritten { stamped, .. }) =
+        scope("INSERT INTO book_page (item_id) VALUES ($1::uuid)", BLOG)
+    else {
+        panic!("expected a rewrite");
+    };
+    assert_eq!(stamped, vec!["book_page"]);
+    let Ok(Scoped::Rewritten { stamped, .. }) = scope("SELECT * FROM book_page", BLOG) else {
+        panic!("expected a rewrite");
+    };
+    assert!(stamped.is_empty(), "a read stamps nothing");
+}
+
+#[test]
+fn shapes_that_cannot_be_scoped_are_refused() {
+    for sql in [
+        // A table named by a command the relation walk does not see.
+        "TABLE item",
+        "SELECT 1 UNION TABLE item",
+        // SQL text run inside a function.
+        "SELECT * FROM ts_stat('SELECT to_tsvector(title) FROM item')",
+        // A table used as a function.
+        "SELECT * FROM item(1)",
+        // A FULL JOIN cannot keep its outer rows and hide another blog's.
+        "SELECT 1 FROM item a FULL JOIN other o ON o.item_id = a.id",
+        // An outer join the predicate cannot ride in.
+        "SELECT 1 FROM other o LEFT JOIN item i USING (id)",
+        // Inserts that cannot take the blog.
+        "INSERT INTO url_alias VALUES ($1, $2)",
+        "INSERT INTO url_alias (alias) DEFAULT VALUES",
+        "INSERT INTO url_alias (alias) SELECT alias FROM url_alias UNION SELECT alias FROM url_alias",
+        "INSERT INTO url_alias (alias) SELECT * FROM item",
+        // No blog column, or the network only; hidden functions; renamed columns.
+        "SELECT * FROM group_stats",
+        "SELECT * FROM audit_log",
+        "SELECT item_search_vector($1)",
+        "SELECT 1 FROM item AS x(tenant_id, id)",
+        "SELECT 1 FROM (item i JOIN comment c ON c.item_id = i.id) AS j",
+        "INSERT INTO book_page (item_id, book_id) VALUES ($1, $2) ON CONFLICT (item_id) DO UPDATE SET item_id = $3",
+        // The kernel alone writes these.
+        "INSERT INTO item_unique (value) VALUES ($1)",
+        "DELETE FROM item_reference",
+    ] {
+        let reason = match scope(sql, BLOG) {
+            Err(reason) => reason,
+            // `DEFAULT VALUES` with a column list does not parse; the guard
+            // refuses it before the rewriter is asked.
+            Ok(other) => panic!("{sql}: expected a refusal, got {other:?}"),
+        };
+        let _ = reason;
+    }
+}
+
+#[test]
+fn an_update_may_not_set_tenant_id() {
+    assert_eq!(
+        refused("UPDATE item SET tenant_id = $1 WHERE id = $2"),
+        ScopeRefusal::SetsTenant
+    );
+    assert_eq!(
+        refused("UPDATE item SET (title, tenant_id) = ($1, $2)"),
+        ScopeRefusal::SetsTenant
+    );
+    assert_eq!(
+        refused(
+            "INSERT INTO url_alias (alias) VALUES ($1) ON CONFLICT (alias) DO UPDATE SET tenant_id = $2"
+        ),
+        ScopeRefusal::SetsTenant
+    );
+}
+
+#[test]
+fn a_statement_that_names_no_scoped_table_is_unchanged() {
+    for sql in [
+        "SELECT 1",
+        "SELECT count(*) AS queued FROM search_index_queue",
+        "UPDATE series_entry SET title = $1",
+    ] {
+        assert_eq!(scope(sql, BLOG), Ok(Scoped::Unchanged), "{sql}");
+    }
+}
+
+/// The statements the in tree plugins run: each is scoped (or has nothing to
+/// scope), and what is printed parses again.
+#[test]
+fn the_in_tree_plugins_statements_scope_and_reparse() {
+    let corpus = include_str!("../../tests/data/plugin_raw_sql.txt");
+    let mut scoped = 0;
+    for block in corpus.split("\n---\n") {
+        let sql: String = block
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if sql.trim().is_empty() {
+            continue;
+        }
+        match scope(&sql, BLOG) {
+            Ok(Scoped::Rewritten { sql: out, .. }) => {
+                scoped += 1;
+                assert!(out.contains(&lit()), "{sql}\n=> {out}");
+                Parser::parse_sql(&PostgreSqlDialect {}, &out)
+                    .unwrap_or_else(|e| panic!("{out} does not parse: {e}"));
+            }
+            Ok(Scoped::Unchanged) => {}
+            // No blog column of its own: refused, by design.
+            Err(_) if sql.contains("group_stats") => {}
+            Err(reason) => panic!("{sql}\nrefused: {reason}"),
+        }
+    }
+    assert!(scoped >= 15, "the corpus is read: {scoped} scoped");
+}

@@ -574,7 +574,9 @@ jobs:
         shard: [1, 2, 3, 4]
     services:
       postgres:
-        image: postgres:16
+        # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
+        # TROVATO_TEST_REQUIRE_PGVECTOR below fails them if it goes missing.
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -597,6 +599,7 @@ jobs:
           - 6379:6379
     env:
       DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
+      TROVATO_TEST_REQUIRE_PGVECTOR: "1"
       REDIS_URL: redis://127.0.0.1:6379
       RUST_LOG: warn
       TOTAL_SHARDS: ${{ strategy.job-total }}
@@ -1047,7 +1050,9 @@ jobs:
         shard: [1, 2, 3, 4]
     services:
       postgres:
-        image: postgres:16
+        # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
+        # TROVATO_TEST_REQUIRE_PGVECTOR below fails them if it goes missing.
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1070,6 +1075,7 @@ jobs:
           - 6379:6379
     env:
       DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
+      TROVATO_TEST_REQUIRE_PGVECTOR: "1"
       REDIS_URL: redis://127.0.0.1:6379
       RUST_LOG: warn
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -1155,7 +1161,9 @@ jobs:
         shard: [1, 2, 3, 4]
     services:
       postgres:
-        image: postgres:16
+        # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
+        # TROVATO_TEST_REQUIRE_PGVECTOR below fails them if it goes missing.
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1178,6 +1186,7 @@ jobs:
           - 6379:6379
     env:
       DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
+      TROVATO_TEST_REQUIRE_PGVECTOR: "1"
       REDIS_URL: redis://127.0.0.1:6379
       RUST_LOG: warn
       TOTAL_SHARDS: 4

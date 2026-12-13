@@ -23,6 +23,7 @@ use uuid::Uuid;
 use wasmtime::Linker;
 
 use super::sql_guard;
+use super::sql_scope;
 use super::table_shape::{self, TableShape};
 use super::trace::TracedLinker;
 
@@ -147,8 +148,8 @@ async fn do_query_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_query_raw(sql))?;
-    refuse_raw_per_blog_on_blog_host(sql)?;
-    run_query(pool, sql, params).await
+    let scoped = scope_raw(sql)?;
+    run_query(pool, &scoped.sql, params).await
 }
 
 /// A structured `select`: the kernel built the statement from validated
@@ -307,8 +308,12 @@ async fn do_execute_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_execute_raw(sql))?;
-    refuse_raw_per_blog_on_blog_host(sql)?;
-    run_execute(pool, sql, params).await
+    let scoped = scope_raw(sql)?;
+    let stamped = scoped
+        .blog
+        .filter(|_| !scoped.stamped.is_empty())
+        .map(|blog| (blog, scoped.stamped.as_slice()));
+    run_execute_checked(pool, &scoped.sql, params, stamped).await
 }
 
 /// The structured write counterpart of `do_query_structured`.
@@ -328,6 +333,20 @@ async fn run_execute(
     pool: &PgPool,
     sql: &str,
     params: &[serde_json::Value],
+) -> std::result::Result<u64, i32> {
+    run_execute_checked(pool, sql, params, None).await
+}
+
+/// [`run_execute`], and when `stamped` names a blog and the trigger stamped
+/// tables the statement writes, a check before it commits that no row it
+/// wrote landed on another blog: a trigger stores the blog of the item a row
+/// names, whatever the statement says, so a write naming another blog's item
+/// is rolled back and refused with `item-access-denied`.
+async fn run_execute_checked(
+    pool: &PgPool,
+    sql: &str,
+    params: &[serde_json::Value],
+    stamped: Option<(Uuid, &[&'static str])>,
 ) -> std::result::Result<u64, i32> {
     let mut conn = pool.acquire().await.map_err(|e| {
         warn!(error = %e, "failed to acquire DB connection for plugin execute");
@@ -362,6 +381,36 @@ async fn run_execute(
             return Err(host_errors::ERR_SQL_FAILED);
         }
     };
+
+    if let Some((blog, tables)) = stamped {
+        for table in tables {
+            let Some(check) = stamped_check_sql(table) else {
+                let _ = conn.execute("ROLLBACK").await;
+                return Err(host_errors::ERR_SQL_FAILED);
+            };
+            let landed_elsewhere = sqlx::query_scalar::<_, bool>(check)
+                .bind(blog)
+                .fetch_one(&mut *conn)
+                .await;
+            match landed_elsewhere {
+                Ok(false) => {}
+                Ok(true) => {
+                    warn!(
+                        table = *table,
+                        sql = sql,
+                        "plugin raw write refused on a blog host: it wrote a row of another blog"
+                    );
+                    let _ = conn.execute("ROLLBACK").await;
+                    return Err(host_errors::ERR_ITEM_ACCESS_DENIED);
+                }
+                Err(e) => {
+                    warn!(error = %e, table = *table, "could not check where a raw write landed");
+                    let _ = conn.execute("ROLLBACK").await;
+                    return Err(host_errors::ERR_SQL_FAILED);
+                }
+            }
+        }
+    }
 
     let _ = conn.execute("COMMIT").await;
     // Hand the connection back first: a reload the clear starts needs one.
@@ -401,46 +450,76 @@ fn enforce_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32>
     })
 }
 
-/// Refuse a plugin's raw statement naming a table that holds blog rows on a
-/// blog host in `host` resolution mode (hosted tenancy part 2, BG54a).
+/// A raw statement as it will run: unchanged off a blog host, scoped to the
+/// blog on one.
 ///
-/// Raw SQL is written without a tenant and the kernel does not rewrite it, so
-/// on a blog's host it would read or change every blog's rows (a series'
-/// sibling titles, a book's pages). Until raw SQL is scoped (BG54b) it fails
-/// closed there, with the code an undeclared table already returns, so the
-/// SDK is unchanged: over the kernel's per blog and blog tagged tables, and
-/// over every table a plugin declares per blog except the trigger stamped
-/// plugin blog content tables ([`crate::tenant_scope::is_raw_refused_on_blog_host`]).
-/// Outside a `host` mode request, and on the network host, nothing changes.
-fn refuse_per_blog_on_blog_host<'a>(
-    tables: impl IntoIterator<Item = &'a str>,
-) -> std::result::Result<(), i32> {
-    if !crate::tenant_scope::on_blog_host() {
-        return Ok(());
-    }
-    match tables
-        .into_iter()
-        .find(|table| crate::tenant_scope::is_raw_refused_on_blog_host(&table.to_ascii_lowercase()))
-    {
-        Some(table) => {
-            warn!(
-                table,
-                "plugin db call refused: a per blog table on a blog host"
-            );
+/// On a blog's own host in `host` resolution mode, `sql` is rewritten by
+/// [`sql_scope::scope`] so it reads only that blog's rows and writes only that
+/// blog; a statement whose shape cannot be scoped is refused with
+/// `table-not-declared`, the code a refused table has always returned (the SDK
+/// is unchanged), and logged with the statement and the reason. It never runs
+/// unscoped. Outside a `host` mode request, and on the network host, the
+/// statement is returned byte for byte.
+fn scope_raw(sql: &str) -> std::result::Result<ScopedRaw<'_>, i32> {
+    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        return Ok(ScopedRaw {
+            sql: std::borrow::Cow::Borrowed(sql),
+            stamped: Vec::new(),
+            blog: None,
+        });
+    };
+    match sql_scope::scope(sql, blog) {
+        Ok(sql_scope::Scoped::Unchanged) => Ok(ScopedRaw {
+            sql: std::borrow::Cow::Borrowed(sql),
+            stamped: Vec::new(),
+            blog: Some(blog),
+        }),
+        Ok(sql_scope::Scoped::Rewritten {
+            sql: scoped,
+            stamped,
+        }) => Ok(ScopedRaw {
+            sql: std::borrow::Cow::Owned(scoped),
+            stamped,
+            blog: Some(blog),
+        }),
+        Err(reason) => {
+            warn!(sql = sql, reason = %reason, "plugin raw SQL refused on a blog host: it cannot be scoped to the blog");
             Err(host_errors::ERR_TABLE_NOT_DECLARED)
         }
-        None => Ok(()),
     }
 }
 
-/// [`refuse_per_blog_on_blog_host`] for a raw statement: every table it
-/// names. A statement that does not parse was already refused by the guard.
-fn refuse_raw_per_blog_on_blog_host(sql: &str) -> std::result::Result<(), i32> {
-    if !crate::tenant_scope::on_blog_host() {
-        return Ok(());
-    }
-    let tables = sql_guard::relations(sql);
-    refuse_per_blog_on_blog_host(tables.iter().map(String::as_str))
+/// What [`scope_raw`] decided: the text to run, and what to check after a
+/// write.
+struct ScopedRaw<'a> {
+    sql: std::borrow::Cow<'a, str>,
+    /// Trigger stamped tables the statement writes.
+    stamped: Vec<&'static str>,
+    /// The blog the statement was scoped to, `None` off a blog host.
+    blog: Option<uuid::Uuid>,
+}
+
+/// The statement that asks whether the statement just run wrote a row of
+/// another blog to a trigger stamped table (`$1` is the blog): a row this
+/// transaction wrote carries its transaction id in `xmin`. One literal per
+/// table of [`crate::tenant_scope::PLUGIN_BLOG_TABLES`], never built from
+/// plugin input.
+fn stamped_check_sql(table: &str) -> Option<&'static str> {
+    Some(match table {
+        "book_page" => {
+            "SELECT EXISTS (SELECT 1 FROM book_page WHERE tenant_id <> $1 AND xmin::text = (txid_current() % 4294967296)::text)"
+        }
+        "item_translation" => {
+            "SELECT EXISTS (SELECT 1 FROM item_translation WHERE tenant_id <> $1 AND xmin::text = (txid_current() % 4294967296)::text)"
+        }
+        "editing_lock" => {
+            "SELECT EXISTS (SELECT 1 FROM editing_lock WHERE tenant_id <> $1 AND xmin::text = (txid_current() % 4294967296)::text)"
+        }
+        "doc_ingest_status" => {
+            "SELECT EXISTS (SELECT 1 FROM doc_ingest_status WHERE tenant_id <> $1 AND xmin::text = (txid_current() % 4294967296)::text)"
+        }
+        _ => return None,
+    })
 }
 
 /// Build and execute a structured SELECT query.
@@ -2660,28 +2739,56 @@ mod tests {
     }
 
     /// The query a series plugin runs for an item's siblings: it names no
-    /// tenant, so on a blog host it is refused before it reaches the pool.
+    /// tenant, so on a blog host it is scoped to the blog before it reaches
+    /// the pool.
     const SIBLINGS: &str = "SELECT i.id, i.title FROM item i \
                             JOIN series_entry s ON s.item_id = i.id WHERE s.series = $1";
 
     #[tokio::test]
-    async fn raw_sql_over_a_per_blog_table_is_refused_on_a_blog_host() {
-        let refused = crate::tenant_scope::scope(on_blog(), async {
+    async fn raw_sql_over_a_per_blog_table_is_scoped_on_a_blog_host() {
+        let blog = on_blog();
+        let (read, write) = crate::tenant_scope::scope(blog, async {
             (
-                do_query_raw(&lazy_pool(), SIBLINGS, &[]).await.unwrap_err(),
-                do_execute_raw(&lazy_pool(), "UPDATE comment SET status = 0", &[])
-                    .await
-                    .unwrap_err(),
+                scope_raw(SIBLINGS).map(|s| s.sql.into_owned()),
+                scope_raw("UPDATE comment SET status = 0").map(|s| s.sql.into_owned()),
             )
+        })
+        .await;
+        let tenant = format!("'{}'::UUID", blog.tenant);
+        assert_eq!(
+            read.expect("scoped"),
+            format!(
+                "SELECT i.id, i.title FROM item i JOIN series_entry s ON s.item_id = i.id \
+                 WHERE i.tenant_id = {tenant} AND (s.series = $1)"
+            )
+        );
+        assert_eq!(
+            write.expect("scoped"),
+            format!("UPDATE comment SET status = 0 WHERE comment.tenant_id = {tenant}")
+        );
+        // A shape that cannot be scoped is refused with the old code.
+        let refused = crate::tenant_scope::scope(blog, async {
+            do_query_raw(&lazy_pool(), "TABLE item", &[])
+                .await
+                .unwrap_err()
         })
         .await;
         assert_eq!(
             refused,
-            (
-                host_errors::ERR_TABLE_NOT_DECLARED,
-                host_errors::ERR_TABLE_NOT_DECLARED
-            )
+            host_errors::ERR_DDL_REJECTED,
+            "the guard refuses it first"
         );
+        let refused = crate::tenant_scope::scope(blog, async {
+            do_query_raw(
+                &lazy_pool(),
+                "SELECT * FROM ts_stat('SELECT 1 FROM item')",
+                &[],
+            )
+            .await
+            .unwrap_err()
+        })
+        .await;
+        assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
     }
 
     /// A batch op naming a per blog table in any case is scoped to the blog
@@ -2770,77 +2877,103 @@ mod tests {
         .await;
         assert_eq!(reached_the_database, host_errors::ERR_SQL_FAILED);
     }
-
-    /// A plugin's raw SQL over a blog tagged kernel table is refused on a
-    /// blog host; its structured select is no longer refused (BG54a) but
-    /// scoped, which needs the table's shape, so with no database it gets as
-    /// far as the database.
+    /// A plugin's raw SQL over a blog tagged kernel table is scoped on a
+    /// blog host: read as the blog's rows and the network's, written as the
+    /// blog's only. Its structured select is scoped too (BG54a), which needs
+    /// the table's shape, so with no database it gets as far as the database.
     #[tokio::test]
-    async fn a_plugins_raw_sql_reads_no_blog_tagged_kernel_table_on_a_blog_host() {
+    async fn a_plugins_raw_sql_over_a_blog_tagged_kernel_table_is_scoped_on_a_blog_host() {
         for table in ["plugin_queue", "config_revision"] {
             let policy = DbPolicy::from_parts("probe", [table.to_string()], false);
             let q = format!(r#"{{"table":"{table}","columns":["id"]}}"#);
-            let (structured, raw) = crate::tenant_scope::scope(on_blog(), async {
+            let blog = on_blog();
+            let (structured, raw) = crate::tenant_scope::scope(blog, async {
                 (
                     do_select(&policy, &lazy_pool(), &q).await.unwrap_err(),
-                    refuse_raw_per_blog_on_blog_host(&format!("SELECT * FROM {table}")),
+                    scope_raw(&format!("SELECT * FROM {table}")).map(|s| s.sql.into_owned()),
                 )
             })
             .await;
             assert_eq!(structured, host_errors::ERR_SQL_FAILED, "{table}");
-            assert_eq!(raw, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
-            // Off a blog host, as before.
-            assert_eq!(
-                refuse_raw_per_blog_on_blog_host(&format!("SELECT * FROM {table}")),
-                Ok(())
+            let raw = raw.expect("scoped, not refused");
+            assert!(
+                raw.contains(&format!(
+                    "({table}.tenant_id = '{}'::UUID OR {table}.tenant_id IS NULL)",
+                    blog.tenant
+                )),
+                "{raw}"
             );
+            // Off a blog host, as before.
+            let plain = format!("SELECT * FROM {table}");
+            let off = scope_raw(&plain).expect("not refused");
+            assert_eq!(off.sql, plain);
         }
     }
 
     /// A plugin's blog content table (hosted tenancy part 10) stays open to
     /// its plugin on a blog host, read and written by item id: a book's
-    /// outline and a document's status save there, as they did before the
-    /// table named its blog. A statement that also names a per blog table
-    /// is still refused.
+    /// outline and a document's status save there. Its statements are scoped
+    /// to the blog like any other, and a write is reported so the host checks
+    /// that its row landed on the blog.
     #[tokio::test]
-    async fn a_plugin_blog_content_table_stays_open_on_a_blog_host() {
+    async fn a_plugin_blog_content_table_is_scoped_on_a_blog_host() {
         for table in crate::tenant_scope::PLUGIN_BLOG_TABLES {
             let write = format!("INSERT INTO {table} (item_id) VALUES ($1::uuid)");
             let read = format!("SELECT * FROM {table} WHERE item_id = $1::uuid");
             let joined = format!("SELECT t.* FROM {table} t JOIN item i ON i.id = t.item_id");
-            let (write, read, joined) = crate::tenant_scope::scope(on_blog(), async {
+            let blog = on_blog();
+            let (write, read, joined) = crate::tenant_scope::scope(blog, async {
                 (
-                    refuse_raw_per_blog_on_blog_host(&write),
-                    refuse_raw_per_blog_on_blog_host(&read),
-                    refuse_raw_per_blog_on_blog_host(&joined),
+                    scope_raw(&write).map(|s| (s.sql.into_owned(), s.stamped)),
+                    scope_raw(&read).map(|s| (s.sql.into_owned(), s.stamped)),
+                    scope_raw(&joined).map(|s| (s.sql.into_owned(), s.stamped)),
                 )
             })
             .await;
-            assert_eq!(write, Ok(()), "{table}");
-            assert_eq!(read, Ok(()), "{table}");
-            assert_eq!(joined, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
+            let tenant = format!("'{}'::UUID", blog.tenant);
+            let (write_sql, stamped) = write.expect("a write is scoped");
+            assert_eq!(stamped, vec![*table], "{table}");
+            assert!(write_sql.contains(&tenant), "{write_sql}");
+            let (read_sql, stamped) = read.expect("a read is scoped");
+            assert!(stamped.is_empty(), "{table}");
+            assert!(
+                read_sql.contains(&format!("{table}.tenant_id = {tenant}")),
+                "{read_sql}"
+            );
+            let (joined_sql, _) = joined.expect("a join with a per blog table is scoped");
+            assert!(
+                joined_sql.contains(&format!("i.tenant_id = {tenant}")),
+                "{joined_sql}"
+            );
+            assert!(
+                joined_sql.contains(&format!("t.tenant_id = {tenant}")),
+                "{joined_sql}"
+            );
         }
     }
 
     #[tokio::test]
     async fn plugin_sql_is_unchanged_off_a_blog_host() {
-        // No scope (default mode, cron, CLI) and the network host pass.
-        assert_eq!(refuse_raw_per_blog_on_blog_host(SIBLINGS), Ok(()));
+        // No scope (default mode, cron, CLI) and the network host pass, byte
+        // for byte.
+        let off = scope_raw(SIBLINGS).expect("not refused");
+        assert!(matches!(off.sql, std::borrow::Cow::Borrowed(SIBLINGS)));
+        assert_eq!(off.blog, None);
         let network = crate::tenant_scope::Scope {
             tenant: uuid::Uuid::now_v7(),
             network_host: true,
         };
         let outcome = crate::tenant_scope::scope(network, async {
-            refuse_raw_per_blog_on_blog_host(SIBLINGS)
+            scope_raw(SIBLINGS).map(|s| (s.sql.into_owned(), s.blog))
         })
         .await;
-        assert_eq!(outcome, Ok(()));
-        // A plugin's own table passes on a blog host too.
+        assert_eq!(outcome, Ok((SIBLINGS.to_string(), None)));
+        // A plugin's own table passes on a blog host too, as written.
         let own = crate::tenant_scope::scope(on_blog(), async {
-            refuse_raw_per_blog_on_blog_host("SELECT * FROM series_entry")
+            scope_raw("SELECT * FROM series_entry").map(|s| s.sql.into_owned())
         })
         .await;
-        assert_eq!(own, Ok(()));
+        assert_eq!(own, Ok("SELECT * FROM series_entry".to_string()));
     }
 
     #[tokio::test]
@@ -3422,13 +3555,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_sql_over_a_declared_blog_table_is_refused_on_a_blog_host() {
+    async fn raw_sql_over_a_declared_blog_table_is_scoped_on_a_blog_host() {
         crate::tenant_scope::declare_plugin_blog_tables(["bg54_unit_note"]);
         let sql = "SELECT * FROM bg54_unit_note";
-        let refused =
-            crate::tenant_scope::scope(on_blog(), async { refuse_raw_per_blog_on_blog_host(sql) })
-                .await;
-        assert_eq!(refused, Err(host_errors::ERR_TABLE_NOT_DECLARED));
-        assert_eq!(refuse_raw_per_blog_on_blog_host(sql), Ok(()));
+        let blog = on_blog();
+        let scoped = crate::tenant_scope::scope(blog, async {
+            scope_raw(sql).map(|scoped| scoped.sql.into_owned())
+        })
+        .await
+        .expect("a declared table is scoped, not refused");
+        assert!(
+            scoped.contains(&format!(
+                "bg54_unit_note.tenant_id = '{}'::UUID",
+                blog.tenant
+            )),
+            "{scoped}"
+        );
+        let off = scope_raw(sql).expect("off a blog host nothing is refused");
+        assert_eq!(off.sql, sql);
+        assert!(matches!(off.sql, std::borrow::Cow::Borrowed(_)));
     }
 }
