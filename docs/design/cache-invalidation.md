@@ -280,3 +280,38 @@ tests, and the existing ones for owed bumps, baseline, reset and epoch). The
 benchmark (`measure_a_thousand_blogs`, before and after), the single site
 bench (`scripts/bench.sh`), the groups hit rate and the shared cap numbers
 were not run, and so are not in this page.
+
+### Losing stream entries, and the limits that follow
+
+The stream and the hash are separate Redis keys, so the stream can be lost
+while the hash, the epoch and the Redis identity are unchanged (the stream key
+evicted, or evicted and made again by a later write), and a server that falls
+more than the retention behind has entries trimmed unread. Every write of an
+entry therefore also increments `_scoped_seq` in the hash, in the same
+transaction. A poll reads the count and the entries after the server's
+position in one transaction, and the entries it takes must equal the count
+added since that position (a read that stopped at a full batch need only be
+fewer). A shortfall is a loss: the server clears every kind, as after a Redis
+reset. An unread stream key and a trimmed prefix both show this way.
+
+Limits that keep the work bounded:
+
+- **Pending predicates.** A blog's clear leaves a predicate in the cache that
+  each read passes until the cache sweeps it. A poll that names more than 32
+  blogs of one kind clears the whole kind instead (`SCOPED_COLLAPSE`), which
+  leaves none. The cost of a hit with a few pending predicates was not timed.
+- **Owed bumps.** After an outage a poll sends at most 500 owed per blog
+  bumps; more are sent as whole kind bumps, so the recovery transaction stays
+  small.
+- **A Redis that refuses the stream commands** (an ACL). The poll drops the
+  stream reads after logging once, and a writer whose transaction is refused
+  bumps the kind whole, so every server still clears on the counter.
+
+During a rolling upgrade a server that predates this change reads only the
+hash and does not see a per blog bump, so it serves an item or a blog's
+permission entry until its time to live runs out. The Items and Permissions
+caches bound that by their expiry; a rollout that cannot accept it bumps the
+affected kinds whole once the last old server is gone.
+
+Items and Permissions are the converted kinds; every other kind, including
+Gather, still bumps and clears whole, as the later parts above list.

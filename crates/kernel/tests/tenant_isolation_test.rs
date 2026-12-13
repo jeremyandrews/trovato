@@ -12815,6 +12815,25 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (blog_a, blog_b) = (Uuid::now_v7(), Uuid::now_v7());
+        // Registered before anything is created, so a failed setup leaves nothing.
+        {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                for sql in [
+                    "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id IN \
+                     (SELECT id::text FROM item WHERE tenant_id = ANY($1) OR title LIKE 'bg62 %')",
+                    "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE tenant_id = ANY($1) OR title LIKE 'bg62 %')",
+                    "DELETE FROM item WHERE tenant_id = ANY($1) OR title LIKE 'bg62 %'",
+                    "DELETE FROM tenant WHERE id = ANY($1)",
+                ] {
+                    let _ = sqlx::query(sql)
+                        .bind(vec![blog_a, blog_b])
+                        .execute(&db)
+                        .await;
+                }
+            });
+        }
+
         for tenant in [blog_a, blog_b] {
             let name = format!("bg62cache{}", &tenant.simple().to_string()[16..]);
             sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
@@ -12834,24 +12853,6 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
                 .await
                 .expect("move the item onto its blog");
         }
-        {
-            let db = app.db.clone();
-            defer_cleanup(move || async move {
-                for sql in [
-                    "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id IN \
-                     (SELECT id::text FROM item WHERE tenant_id = ANY($1))",
-                    "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE tenant_id = ANY($1))",
-                    "DELETE FROM item WHERE tenant_id = ANY($1)",
-                    "DELETE FROM tenant WHERE id = ANY($1)",
-                ] {
-                    let _ = sqlx::query(sql)
-                        .bind(vec![blog_a, blog_b])
-                        .execute(&db)
-                        .await;
-                }
-            });
-        }
-
         // Both blogs' items cached, as their own blogs' requests do.
         let items = app.state.items();
         items.clear_local();
@@ -12874,10 +12875,13 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
 
         // A write on blog A: its bump drops blog A's entries on this server's
         // poller and every other server's, and no one else's.
-        tenant_scope::scope(scope_of(blog_a), async {
-            items.invalidate(item_a);
-        })
-        .await;
+        // Only the bump, as another server's write sends it: the entry on this
+        // server goes only if the poller applies the blog's clear, and blog B's
+        // only if it does not clear the whole kind.
+        trovato_kernel::cache::generation::bump_tenant(
+            trovato_kernel::cache::generation::CacheKind::Items,
+            blog_a,
+        );
         common::settle_cache_generations().await;
 
         let title = |item, tenant| async move {

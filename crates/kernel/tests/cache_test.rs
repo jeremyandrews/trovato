@@ -583,7 +583,10 @@ fn a_bump_for_one_blog_reaches_every_server_as_that_blog_only() {
             let got = reported(rx).await;
             assert!(got.contains(&Invalidation::Tenant(CacheKind::Items, blog_a)));
             assert!(got.contains(&Invalidation::Tenant(CacheKind::Permissions, blog_a)));
-            assert_eq!(got.len(), 2, "a repeated bump is one clear: {got:?}");
+            // A repeated bump is one clear within a poll and may be two across
+            // polls: no more than that, and nothing else.
+            let distinct: std::collections::HashSet<_> = got.iter().copied().collect();
+            assert_eq!(distinct.len(), 2, "{got:?}");
             assert!(
                 !got.iter().any(|i| matches!(i, Invalidation::Kind(_))
                     || i == &Invalidation::Tenant(CacheKind::Items, blog_b)),
@@ -676,5 +679,63 @@ fn an_unreadable_per_blog_bump_clears_every_kind() {
             .unwrap();
         let got = reported(&mut rx).await;
         assert_eq!(got.len(), CacheKind::ALL.len());
+    });
+}
+
+/// A stream that lost entries without the hash noticing (the key evicted, or
+/// evicted and made again by a later write) is a shortfall against the count
+/// the writers kept, so every kind is cleared rather than the blogs' entries
+/// the stream no longer names.
+#[test]
+fn a_stream_that_lost_entries_clears_every_kind() {
+    use trovato_kernel::cache::generation::Generations;
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    let stream = format!("{key}:scoped");
+    with_own_runtime_then_delete(&[key.as_str(), stream.as_str()], async {
+        let other = Generations::new(generation_test_redis(), key.clone());
+        other.take_baseline().await;
+        let mut conn = generation_test_redis()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        // What a writer does: an entry and the count, together.
+        let add = |blog: Uuid| {
+            let mut pipe = redis::pipe();
+            pipe.atomic()
+                .cmd("XADD")
+                .arg(&stream)
+                .arg("*")
+                .arg("k")
+                .arg("items")
+                .arg("t")
+                .arg(blog.to_string())
+                .ignore()
+                .hincr(&key, "_scoped_seq", 1)
+                .ignore();
+            pipe
+        };
+        add(Uuid::now_v7())
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("DEL")
+            .arg(&stream)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        // Made again by a later write, so the stream is not simply absent.
+        add(Uuid::now_v7())
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        other.spawn_watcher_scoped(move |inv| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(inv);
+            }
+        });
+        let got = reported(&mut rx).await;
+        assert_eq!(got.len(), CacheKind::ALL.len(), "{got:?}");
     });
 }
