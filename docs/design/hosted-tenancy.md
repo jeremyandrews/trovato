@@ -1080,39 +1080,18 @@ blog A's generation bump, or Redis key, never touches blog B's entries:
   10,000-entry cap is shared across all blogs (an LRU-style eviction, not a
   per-blog slice) — acceptable because a redirect miss costs one indexed
   database query, not a page failure.
-- `CacheKind::bump` (`cache/generation.rs`) stays a whole-kind generation
-  bump — bumping `CacheKind::Items` still clears every blog's item cache
-  entries at once. This is deliberately *not* changed to a per-tenant
-  generation: per-tenant generations would need a `HashMap<Uuid, u64>` behind
-  a lock on every cache read, which is a cost on the hot path for every
-  request in every mode, including `Default`. A whole-kind bump already
-  happens only on a write, and a write's cost (recomputing one blog's working
-  set from a cold cache) is paid once per write, by the write path, not by
-  every read. Tenant-qualifying the cache *key* instead gets per-blog
-  correctness (a write to blog A's generation still only matters for reads
-  that ask for blog A's qualified key) without adding a lookup.
-
-  Expected hit rate with writes spread over 1,000 seeded blogs: unchanged
-  from today's *per-key* hit rate, because tenant-qualifying the key does not
-  change how often any one key is re-requested — it only prevents two
-  different blogs' identical-looking keys (e.g. both calling their front page
-  gather `front_page`) from colliding. The measured hit rate and the
-  per-blog memory delta (moka entry overhead times active blogs times
-  average keys-per-blog) are Verification 4 numbers, not design numbers —
-  this run did not reach a working build to measure them (see "What this run
-  built").
-
-  **Measured in part 11 (BG4j).** The prediction held only in the sense it
-  was made: tenant-qualified keys cost a blog nothing a single site does not
-  pay. A read-only pass over 1,000 blogs' posts hits the item cache every
-  time (100%). With one write in ten reads spread over the blogs, the hit
-  rate falls to about 1% (0.2% to 1.1% over five runs), and a single site
-  of 1,000 posts under the same load falls the same way (0.1% to 0.6%):
-  every write's whole-kind bump empties every blog's entries, as this
-  section chose. On a network the writes of every blog add up, so a busy
-  network keeps less in cache than any one of its blogs would alone; that
-  is the measured case for per-tenant generations, left as backlog (see
-  "What was built").
+- A write on one blog invalidates that blog's entries only: `bump_tenant`
+  (`cache/generation.rs`) sends the blog and the kind as an entry in a Redis
+  stream, and every server drops that blog's entries of the kind and no
+  other's. A write that is not one blog's, an operator action on the network
+  host, a catalogue or template change, a Redis reset, still clears the whole
+  kind. The mechanism, the kinds converted and the numbers are in
+  [Invalidation per blog](cache-invalidation.md#invalidation-per-blog).
+  History: until 2026-12-12 this section kept the whole-kind bump, on the
+  argument that a generation per blog would cost a locked map read on every
+  cache read; the measurement (a hit rate of about 1% with one write in ten
+  reads across 1,000 blogs) showed that choice cost more, and the stream needs
+  no read on the hot path.
 - Redis-backed state (sessions, rate limit buckets): sessions are
   user-scoped, not blog-scoped, by the "WebAuthn and login" decision below,
   so they need no tenant key. Rate limit buckets stay per-IP/per-user,
@@ -1842,9 +1821,6 @@ built as a blog's own child theme stored as its data (S18, S19), and per
 tenant cache invalidation is reopened (S24, BG62).
 
 - Self-service custom domains with DNS proof — backlog, per the prompt.
-- Per-tenant cache generations (a `HashMap<Uuid, u64>` behind a lock) instead
-  of tenant-qualified cache keys — rejected because it is a hot-path cost in
-  every mode, including `Default`.
 - Dropping the default on every scoped column in this same change — ordered
   as explicit follow-up after every call site is migrated and tested, to
   avoid a single commit that is both the scoping change and a breaking
