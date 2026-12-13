@@ -486,9 +486,9 @@ fn list_changed_arrives_when_the_user_s_roles_change() {
         let (_, raw) = mint(app, user, &TokenGrant::full()).await;
         let (client, seen) = connect(&fx.served, &raw).await;
         let before = tool_names(&client).await;
-        assert!(!before.contains(&"item_create".to_string()), "{before:?}");
+        assert!(!before.contains(&"stage_publish".to_string()), "{before:?}");
 
-        common::grant_via_role(app, user, &["create content"]).await;
+        common::grant_via_role(app, user, &["publish stages"]).await;
         app.state.permissions().invalidate_user(user);
         for _ in 0..80 {
             if seen.load(Ordering::SeqCst) > 0 {
@@ -503,7 +503,7 @@ fn list_changed_arrives_when_the_user_s_roles_change() {
         assert!(
             tool_names(&client)
                 .await
-                .contains(&"item_create".to_string())
+                .contains(&"stage_publish".to_string())
         );
         let _ = client.cancel().await;
     });

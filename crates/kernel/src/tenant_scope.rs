@@ -188,8 +188,9 @@ pub const PER_BLOG_TABLES: &[&str] = &[
 /// plugin reads by blog: the job queue (`NULL` for a network wide job) and
 /// the settings revisions, and the gather definitions (`NULL` for a shared
 /// gather, hosted tenancy part 5). A plugin's own SQL over them names no
-/// blog, so on a blog host it is refused, as over [`PER_BLOG_TABLES`]; a
-/// plugin reaches its jobs through the `queue` host interface. The search
+/// blog, so on a blog host the kernel adds it (BG54b: read as the blog's
+/// rows and the network's, written as the blog's only); a plugin reaches its
+/// jobs through the `queue` host interface. The search
 /// tables (hosted tenancy part 6) are here too: item embeddings, the search
 /// statistics, the assistant conversations and the proposals name their
 /// blog, and a plugin's SQL over them would read every blog's. So do the
@@ -224,11 +225,11 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
 /// the item's blog, stored by a trigger whatever writes it, so the owning
 /// plugin's own SQL stores each row on the right blog without naming one.
 /// The plugins read and write them by item id, an item the request already
-/// reached on its blog, so unlike [`PER_BLOG_TABLES`] their raw SQL stays
-/// open to their plugin on a blog host: refusing it would stop a book's
-/// outline or a document's conversion status from saving there. A
-/// structured call over them is filtered by blog since BG54a
-/// ([`is_scoped_on_blog_host`]); raw SQL over them is scoped in BG54b.
+/// reached on its blog, so their plugin's raw SQL on a blog host is scoped
+/// to the blog like any other (BG54b), and a write that lands a row on another
+/// blog's item is refused, so a book's outline and a document's conversion
+/// status still save there. A structured call over them is filtered by blog
+/// since BG54a ([`is_scoped_on_blog_host`]).
 /// (`redirect`, the other plugin table that holds blog content, is in
 /// [`PER_BLOG_TABLES`] since part 3.)
 pub const PLUGIN_BLOG_TABLES: &[&str] = &[
@@ -256,9 +257,10 @@ pub fn plugin_blog_item_column(table: &str) -> Option<&'static str> {
         .map(|(_, column)| *column)
 }
 
-/// Whether a plugin's own SQL over `table` is refused on a blog host: a
-/// per blog table ([`PER_BLOG_TABLES`]) or one whose rows name their blog
-/// ([`BLOG_TAGGED_TABLES`]).
+/// Whether `table` is a kernel table that holds or names a blog: a per blog
+/// table ([`PER_BLOG_TABLES`]) or one whose rows name their blog
+/// ([`BLOG_TAGGED_TABLES`]). A plugin's structured calls and raw SQL over it
+/// are scoped to the blog on a blog host.
 pub fn is_refused_on_blog_host(table: &str) -> bool {
     is_per_blog_table(table) || BLOG_TAGGED_TABLES.contains(&table)
 }
@@ -308,15 +310,6 @@ pub fn is_scoped_on_blog_host(table: &str) -> bool {
     is_refused_on_blog_host(table)
         || PLUGIN_BLOG_TABLES.contains(&table)
         || is_declared_blog_table(table)
-}
-
-/// Whether a plugin's raw SQL naming `table` is refused on a blog host:
-/// what [`is_refused_on_blog_host`] refuses, and every table a loaded plugin
-/// declares per blog except the trigger stamped [`PLUGIN_BLOG_TABLES`],
-/// until raw SQL is scoped itself (BG54b).
-pub fn is_raw_refused_on_blog_host(table: &str) -> bool {
-    is_refused_on_blog_host(table)
-        || (is_declared_blog_table(table) && !PLUGIN_BLOG_TABLES.contains(&table))
 }
 
 /// Network tables that record every blog's activity but carry no
@@ -470,7 +463,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_plugins_sql_over_blog_owned_gathers_is_refused_on_a_blog_host() {
+    fn a_plugins_sql_over_blog_owned_gathers_is_scoped_on_a_blog_host() {
         assert!(is_refused_on_blog_host("gather_query"));
     }
 

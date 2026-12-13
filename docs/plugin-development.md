@@ -2409,6 +2409,35 @@ let affected = host::execute_raw(
 )?;
 ```
 
+**On a blog's own host, your statement is scoped to the blog.** A hosted install
+serves many blogs by host name. When a request arrives on a blog's own host, the
+kernel parses each raw statement and adds the blog's predicate to every table
+that holds blog rows (the kernel's per blog and blog tagged tables, the four
+plugin blog content tables, and the tables your manifest lists in
+`blog_tables`) before it runs, so a statement written with no thought of blogs
+reads and writes only that blog's rows: `SELECT ... FROM item i JOIN my_note n
+ON ...` sees the blog's `item` and `my_note` rows only, and an `INSERT` stores
+the blog's `tenant_id` whatever it names. Off a blog's host (a single site, cron,
+the network host) the statement runs exactly as written. What to know:
+
+- A `LEFT JOIN` keeps its outer rows; a subquery, CTE, `UNION` branch and
+  `EXISTS` are each scoped on their own.
+- `ON CONFLICT` must name its columns, and the kernel adds `tenant_id` to them,
+  so a conflict on a primary key alone (which has no `tenant_id`) fails there;
+  conflict on a unique key, which the kernel widens with `tenant_id` for a table
+  you declare in `blog_tables`. The four plugin blog content tables are keyed by
+  their item, and their target is left as you wrote it.
+- An `UPDATE` that sets `tenant_id` is refused. An `INSERT` needs a column list.
+- A write to `book_page`, `item_translation`, `editing_lock` or
+  `doc_ingest_status` for an item that is another blog's is refused with
+  `item-access-denied` and rolled back.
+- A statement whose shape cannot be scoped is refused with `table-not-declared`
+  (the host log has the statement and the reason), never run unscoped (a `TABLE x` is rejected earlier, with `ddl-rejected`): a
+  `FULL JOIN` or an outer join with `USING` over a scoped table, a table used
+  as a function, `ts_stat`, `item_search_vector`, `group_stats`,
+  `group_membership_role`, `audit_log`, a column alias list on a scoped table, an `INSERT ... SELECT *`, `ON CONFLICT ON
+  CONSTRAINT`, and a write to `item_unique` or `item_reference`.
+
 ### The static search index: queue what you change
 
 The site's static search index (Pagefind, under `/pagefind/`) is updated item by

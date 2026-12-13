@@ -357,8 +357,21 @@ fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
 
         let (id, _) = mint(app, user, TokenGrant::new(&[Scope::ContentWrite])).await;
         let principal = Principal::api_token(user, id);
-        let before = catalog(&app.state, &principal).await.unwrap();
-        assert!(before.iter().any(|t| t.name == "item_create"));
+        // `item_create` is listed for anyone who may read, so the create
+        // permission is read through a call, which checks it.
+        let may_create = || async {
+            invoke(
+                &app.state,
+                &principal,
+                Channel::Mcp,
+                "item_create",
+                create_input("scope role"),
+                Mode::Describe,
+            )
+            .await
+            .is_ok()
+        };
+        assert!(may_create().await);
 
         // Warm the role cache, then remove the role underneath it without
         // invalidating: another server removing the role leaves this one's
@@ -379,11 +392,7 @@ fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
             stale.permissions.contains("create content"),
             "the cache is stale, as on a server that has not heard of the change"
         );
-        let after = catalog(&app.state, &principal).await.unwrap();
-        assert!(
-            !after.iter().any(|t| t.name == "item_create"),
-            "the role is gone"
-        );
+        assert!(!may_create().await, "the role is gone");
     });
 }
 

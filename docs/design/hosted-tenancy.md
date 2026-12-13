@@ -1353,11 +1353,10 @@ cache keys, variables and jobs are already per blog (part 4). A plugin owned
 table holding one blog's content names its blog in `tenant_id`, stored by a
 trigger from the item the row is about (`book_page`, `item_translation`,
 `editing_lock`, `doc_ingest_status`; `redirect` since part 3). The owning
-plugin reads and writes those rows by item id, so its SQL over them stays
-open on a blog host (`tenant_scope::PLUGIN_BLOG_TABLES`), and the trigger
+plugin reads and writes those rows by item id, so its SQL over them is
+scoped to the blog on a blog host (`tenant_scope::PLUGIN_BLOG_TABLES`), and the trigger
 stores each row on its item's blog. Structured calls over them are filtered
-by blog since BG54a; see "Plugin storage per blog" below, and BG54b for raw
-SQL.
+by blog since BG54a, and raw SQL since BG54b; see "Plugin storage per blog" below.
 
 Blog uploaded plugin code (tier 2) is after 1.0. Catalogue code is vetted by
 the operator, which is why `raw_sql` and the per plugin table allowlist in
@@ -1470,21 +1469,55 @@ column there and adds the index. Structured calls over them are now filtered
 by blog. A structured write to one of them on a blog host that names an
 item the blog does not hold (or none) is refused with
 `ERR_ITEM_ACCESS_DENIED`: the trigger would store that item's blog, putting
-the row on another blog. Raw SQL over them stays open on a blog host, as
-part 10 left it: their plugins write them by raw SQL there (the book's
-outline, the document ingest's status on every item save), and refusing it
-would break both on a blog. That leaves a plugin's raw read of these four
-able to see another blog's rows, as it could before this part; closing it
-is raw SQL scoping's (BG54b).
+the row on another blog. Raw SQL over them stayed open on a blog host in BG54a, as
+part 10 left it, because their plugins write them by raw SQL (the book's
+outline, the document ingest's status on every item save); BG54b scopes it,
+below.
 
-**Raw SQL (BG54b).** `query-raw` and `execute-raw` are not rewritten.
-`refuse_raw_per_blog_on_blog_host` refuses, on a blog host, raw SQL naming a
-per blog or blog tagged kernel table, as before, and now also a table any
-loaded plugin declares per blog (other than the four above): fail closed,
-so no plugin reads another blog's rows through raw SQL until BG54b scopes
-raw SQL itself. A plugin whose raw read is refused there may fall back to a
-structured call, as `trovato_book` does for its outline reads, which join
-`item`.
+**Raw SQL (BG54b).** On a blog's own host `query-raw` and `execute-raw` are
+parsed with the guard's parser (`host/sql_guard.rs`) and rewritten by
+`host/sql_scope.rs`; the printed statement is what runs. Off a blog host the
+statement runs unchanged, byte for byte. The scoped tables are the same set
+BG54a scopes for structured calls: `PER_BLOG_TABLES`, `BLOG_TAGGED_TABLES`,
+`PLUGIN_BLOG_TABLES` and every table a loaded plugin declares in `blog_tables`.
+Every instance of one gains its blog predicate, by its alias (or its name):
+
+- in the `WHERE` of the `SELECT`, `UPDATE` or `DELETE` that names it in `FROM`,
+  `USING` or an inner join;
+- in the `ON` of an outer join that names it on the nullable side, so a
+  `LEFT JOIN` keeps its outer rows (a `RIGHT JOIN` puts what is on its left in
+  its `ON`);
+- in every subquery, CTE, `UNION` branch and `EXISTS`, each on its own.
+
+A `BLOG_TAGGED_TABLES` read takes `(t.tenant_id = <blog> OR t.tenant_id IS
+NULL)`, the network's rows being every blog's; its writes, and every other
+scoped table, `t.tenant_id = <blog>`. The blog is a printed `Uuid` literal,
+never plugin input.
+
+Writes. An `INSERT` into a scoped table gains a `tenant_id` column set to the
+blog, replacing a value the plugin supplied (logged as a warning); `INSERT ...
+SELECT` has its `SELECT` scoped too, and needs a column list. `ON CONFLICT` must
+name a target, and the target gains `tenant_id` (a widened key of a declared
+table); the four trigger stamped tables are keyed by their item, so their target
+is left as written. An `UPDATE` that sets `tenant_id` is refused. A trigger
+stores the blog of the item a row of those four names, whatever the statement
+says, so before the statement commits the host checks that no row it wrote is
+another blog's, and rolls back and refuses with `item-access-denied` if one is
+(a book page or a conversion status for another blog's item).
+
+**Refused shapes.** The rewriter fails closed: a shape it cannot scope is refused
+with `table-not-declared` and logged with the statement and the reason, never
+run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role` (no blog column) and `audit_log` (the network only);
+a column alias list or an aliased join over a scoped table; a scoped
+table used as a function; a `FULL JOIN`, or an outer join with `USING` or
+`NATURAL`, over a scoped table; an `INSERT` with no column list, `DEFAULT
+VALUES`, `SET`, or a source that is not `VALUES` or a plain `SELECT`; `ON
+CONFLICT` with no target or `ON CONSTRAINT`; a write to `item_unique` or
+`item_reference` (only the kernel writes them); and any statement in which the
+number of scoped table instances found does not equal the number scoped. A
+table named only through a view is not seen: no kernel view covers a scoped
+table. A plugin whose raw read is refused may fall back to a structured call, as
+`trovato_book` does for its outline reads, which join `item`.
 
 **Operator backfill.** A hosted operator whose plugin ran on one blog before
 it declared its tables moves the network's rows onto that blog:
@@ -1499,9 +1532,9 @@ exclusively until it commits, so no switch lands meanwhile. A trigger
 stamped table keeps what its trigger stores, and a row the trigger keeps on
 the network is not counted as moved.
 
-**Left for later** (since BG57: S20 is BG54b, S21 declares the remaining
+**Left for later** (since BG57: S21 declares the remaining
 plugin tables that hold blog data, S22 and S25 take timers, `tap_cron` and
-the registries). Raw SQL scoping and its property test (BG54b). Plugin
+the registries). Plugin
 timers, a plugin's network wide `tap_cron`, the startup registries, and the
 config export of plugin policy (follow ups named in part 10). Uploaded
 plugin code per blog, fuel metering and namespaced migrations (tier 2,
@@ -2057,10 +2090,10 @@ gives jobs a tenant.
   parent that does not exist or is another blog's is refused and the
   hierarchy left as it was (in every mode). A comment or forward revision is
   written only on an item the request's blog can see.
-- **Plugin SQL** names no tenant, so on a blog host a plugin's raw or
-  structured statement over a per blog table is refused with the
-  `table-not-declared` code (the series navigation and book listings come
-  back empty there) until plugin storage is scoped per blog in part 4.
+- **Plugin SQL** names no tenant, so the kernel adds the blog: on a blog host a
+  plugin's structured call and raw statement over a per blog table are scoped
+  to the blog (BG54a, BG54b; they were refused with `table-not-declared` until
+  then).
   Default mode, cron, the CLI and the network host are unchanged.
 - **Caches:** a cached item of another blog answers "not found" without a
   database read. A tag write still clears every blog's tag lists: the

@@ -86,6 +86,9 @@ fi
 step "create-site.sql against PostgreSQL 16, as a master that is not a superuser"
 bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE
 
+step "alert event patterns against sample events"
+TOFU="$TOFU" bash "$AWS/scripts/test-alert-patterns.sh"
+
 step "shellcheck deploy/aws/scripts"
 shellcheck -x -P SCRIPTDIR -s bash "$AWS"/scripts/*.sh "$AWS"/scripts/lib.sh
 # The alert topics' key must let EventBridge in with no condition: AWS does
