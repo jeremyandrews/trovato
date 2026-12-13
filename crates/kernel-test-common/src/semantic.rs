@@ -166,15 +166,34 @@ async fn build_app() -> super::TestApp {
     .await
 }
 
+/// The environment variable that turns a missing pgvector from a skip into a
+/// failure. CI sets it, because CI's database has pgvector: a test that would
+/// skip there means the database lost it, and a skip would report green for
+/// a test that never ran.
+pub const REQUIRE_PGVECTOR_ENV: &str = "TROVATO_TEST_REQUIRE_PGVECTOR";
+
 /// Whether pgvector is installed and the embedding table is there.
+///
+/// # Panics
+///
+/// When it is not and [`REQUIRE_PGVECTOR_ENV`] is set to `1`, so a pgvector
+/// gated test fails instead of skipping where pgvector is required.
 pub async fn pgvector_available(db: &PgPool) -> bool {
-    sqlx::query_scalar::<_, bool>(
+    let available = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM pg_type WHERE typname = 'vector') \
          AND to_regclass('item_embeddings') IS NOT NULL",
     )
     .fetch_one(db)
     .await
-    .unwrap_or(false)
+    .unwrap_or(false);
+    if !available && std::env::var(REQUIRE_PGVECTOR_ENV).is_ok_and(|v| v == "1") {
+        panic!(
+            "pgvector unavailable but {REQUIRE_PGVECTOR_ENV}=1: this database needs the \
+             vector extension and the item_embeddings table (a pgvector image such as \
+             pgvector/pgvector:pg16), or the pgvector gated tests would skip"
+        );
+    }
+    available
 }
 
 /// Write one embedding row directly, as the plugin's host call does: the

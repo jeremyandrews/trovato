@@ -298,6 +298,13 @@ in, and which targets share its database, change whenever the weights do. If it
 needs a plugin's tables, call `common::ensure_plugin_tables`; if it needs a
 plugin enabled, enable it; never rely on a target that sorts before it.
 
+A test that needs pgvector asks `common::semantic::pgvector_available` and
+returns early when it answers no, so a local database without the extension
+still passes. The Test, Flake hunt and Coverage jobs run
+`pgvector/pgvector:pg16` and set `TROVATO_TEST_REQUIRE_PGVECTOR=1`, which makes
+that call panic instead: in CI a pgvector gated test runs or fails, never
+skips (B575k).
+
 Which scope a new test should have, and the lightest tool that covers it, is
 in [the test pyramid](testing-pyramid.md).
 

@@ -1,0 +1,84 @@
+# B575k: the pgvector gated tests
+
+## The failure
+
+`semantic_plugin_test::ranked_ids_stay_access_checked` failed on every
+database with pgvector (the Mac Studio's, and a fresh `pgvector/pgvector:pg16`
+container), and passed in CI only because CI's `postgres:16` has no pgvector
+and the test returned early.
+
+Reproduced on a fresh `pgvector/pgvector:pg16` database at `origin/main`
+`31b8dc783`:
+
+```
+test ranked_ids_stay_access_checked ... FAILED
+thread 'ranked_ids_stay_access_checked' panicked at crates/kernel/tests/semantic_plugin_test.rs:332:9:
+[]
+```
+
+Line 332 is `assert!(anonymous.contains(&public.to_string()))`: the anonymous
+gather listed nothing, not even the published item. The plugin ranked both
+items correctly (the assertion before it passed).
+
+## The cause
+
+A test bug, not an access leak. The gather ran with `QueryContext::default()`,
+whose `viewer` is `None`; `execute_definition` turns that into
+`UserContext::anonymous()`, which holds no permission at all. Viewing any
+item needs `access content` (`ItemService::check_access`), which the anonymous
+role on a real site holds (`role_permissions` on a fresh install: `access
+content`, `search content`, `use ai`) and which routes load into the
+visitor's context. So the test's "visitor" could see nothing, published or
+not, and the test could never pass; it has failed this way since it was
+written (B359d), where no CI job ever ran it.
+
+Proof, with debug output added for the diagnosis and then removed: on the same
+data an administrator listed both items, a gather of every `conference` with
+no filter at all listed nothing (`(0, [])`) for `QueryContext::default()`,
+and the `In` filter gather counted 0. The `In` filter path played no part.
+
+Candidates ruled out: an access leak (the unpublished item was never listed);
+`ensure_conference_type` or per blog setup since BG52b or BG54a (the
+administrator sees both items, and the plain gather fails the same way); the
+plugin's order or set (the ranked assertion passes).
+
+## The fix
+
+The test builds its visitor as `gather_access_test` does: `UserContext::anonymous()`
+with `access content`. It also asserts that an administrator lists both ranked
+items, so the unpublished item's absence for the visitor can only be the
+access check. Every original assertion stays.
+
+Revert check: with the visitor's permissions emptied again, the test fails at
+the visitor assertion with `[]`, exactly as on `main`; with the fix it passes
+5 of 5 alone and 5 of 5 in its full target on pgvector.
+
+## Never silently skipped again
+
+The Test, Flake hunt and Coverage jobs run `pgvector/pgvector:pg16` (B575g's
+mirror is not on `main`, so the image comes from Docker Hub like the
+`postgres:16` it replaces) and set `TROVATO_TEST_REQUIRE_PGVECTOR=1`. With it
+set, `common::semantic::pgvector_available` panics instead of answering no.
+Checked on a plain `postgres:16`: without the flag the test skips and passes,
+with it the test fails with "pgvector unavailable but
+TROVATO_TEST_REQUIRE_PGVECTOR=1".
+
+## Every pgvector gated test
+
+Every test that asks `common::semantic::pgvector_available` (the only gate;
+no test calls a store's `is_available` any more since B359e). "Passes with
+pgvector" is a run on a fresh `pgvector/pgvector:pg16` database.
+
+| Test | Without pgvector | Passes with pgvector |
+|---|---|---|
+| `semantic_plugin_test::ranked_ids_stay_access_checked` | skipped | no before B575k, yes after |
+| `semantic_plugin_test::the_plugin_ranks_the_same_ids_the_similarity_query_does` | checks the plugin answers no ids | yes |
+| `gather_semantic_test::embedding_search_feeds_gather_when_pgvector_available` | skipped | yes |
+| `gather_semantic_test::semantic_relevance_order_default_and_sort_override` | skipped | yes |
+| `semantic_embed_test::a_save_queues_the_embedding_and_the_drain_writes_it` | checks nothing is queued | yes |
+| `semantic_embed_test::a_superseded_job_is_dropped_without_a_provider_call` | skipped | yes |
+| `semantic_embed_test::a_provider_failure_dead_letters_and_marks_the_item_failed` | skipped | yes |
+| `semantic_embed_test::with_ai_search_off_the_item_stays_pending` | skipped | yes |
+| `semantic_embed_test::the_cron_sweep_fills_an_item_with_no_embedding` | skipped | yes |
+| `semantic_embed_test::the_backfill_queues_items_not_indexed_under_the_current_model` | skipped | yes |
+| `tenant_isolation_test::search_on_one_blog_finds_and_counts_only_that_blogs_items` (similarity rows) | those rows skipped | yes |

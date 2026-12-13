@@ -328,7 +328,23 @@ fn ranked_ids_stay_access_checked() {
                     .collect::<Vec<_>>()
             }
         };
-        let anonymous = listed(QueryContext::default()).await;
+        // Both ranked items are listable: an administrator sees the two, so
+        // the visitor's missing row below is the access check and nothing else.
+        let everyone = listed(admin_ctx()).await;
+        assert!(
+            everyone.contains(&public.to_string()) && everyone.contains(&hidden.to_string()),
+            "{everyone:?}"
+        );
+        // A visitor is the anonymous role, which holds `access content`. A bare
+        // `UserContext::anonymous()` holds no permission at all, so it sees
+        // neither item, published or not, and cannot tell the two apart.
+        let mut visitor = UserContext::anonymous();
+        visitor.permissions = vec!["access content".to_string()];
+        let anonymous = listed(QueryContext {
+            viewer: Some(visitor),
+            ..QueryContext::default()
+        })
+        .await;
         assert!(anonymous.contains(&public.to_string()), "{anonymous:?}");
         assert!(
             !anonymous.contains(&hidden.to_string()),
