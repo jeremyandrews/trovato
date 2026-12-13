@@ -57,12 +57,16 @@ docker run --rm -e GITHUB_TOKEN="${GITHUB_TOKEN:-}" -v "$AWS":/data -v "$WORK/tf
 
 step "trivy config (zero findings)"
 docker run --rm -v "$AWS":/src:ro -w /src "$TRIVY_IMAGE" config --ignorefile .trivyignore.yaml \
-    --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 --skip-dirs '**/.terraform' .
+    --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 --skip-dirs '**/.terraform' --skip-dirs '**/testdata/golden' .
 
 step "kubeconform: one rendered site, its migrate Job, the database step and the platform"
 INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" SITES_DIR="$WORK/sites" \
     bash "$AWS/scripts/render-site.sh" trovato-rs \
     "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:$(printf '0%.0s' $(seq 64))"
+# A hosted site too: its config keys, its CronJob and its wildcard host.
+INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" SITES_DIR="$WORK/sites" \
+    bash "$AWS/scripts/render-site.sh" network \
+    "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:$(printf '0%.0s' $(seq 64))"
 site="$WORK/sites/trovato-rs"
 # What deploy.sh and add-site.sh fill in at run time, with fixture values.
 IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:$(printf '0%.0s' $(seq 64))" \
@@ -74,14 +78,20 @@ for f in 00-dba.yaml create-site-job.yaml; do
     bash -c "source '$AWS/scripts/lib.sh'; render '$AWS/kubernetes/dba/$f'" >"$WORK/dba-$f"
 done
 # Nothing left unfilled anywhere.
-if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/dba-*.yaml; then
+if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml; then
     echo "a placeholder was left unfilled"; exit 1
 fi
 # The custom resources have no schema in kubeconform's default location: they
 # are skipped by kind, by name, so a core kind with a mistyped apiVersion
 # still fails instead of being skipped.
 "$KUBECONFORM" -strict -summary -skip ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams \
-    "$site"/*.yaml "$WORK"/dba-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
+    "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
+
+step "render-site.sh: a plain site byte for byte, a hosted site, wildcard and multi zone hosts"
+bash "$AWS/scripts/test-render-site.sh"
+
+step "load-network.sh against a fake kubectl"
+bash "$AWS/scripts/test-load-network.sh"
 
 step "create-site.sql against PostgreSQL 16, as a master that is not a superuser"
 bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE

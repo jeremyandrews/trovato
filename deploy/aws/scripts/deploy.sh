@@ -38,6 +38,10 @@ echo "== rolling out"
 # Keep the committed manifest in step, so a later apply of the directory
 # does not put the old image back.
 sed -i.bak -E "s#^( +image: ).*#\1$image#" "$dir/50-deployment.yaml" && rm -f "$dir/50-deployment.yaml.bak"
+# A hosted site's cron runs the same image.
+if [[ -f "$dir/85-cron.yaml" ]]; then
+    sed -i.bak -E "s#^( +image: ).*#\1$image#" "$dir/85-cron.yaml" && rm -f "$dir/85-cron.yaml.bak"
+fi
 # A cluster it cannot ask stops it: read as "no Deployment", it would apply
 # the manifest over the running one and lose the way back.
 if site_has "$site" deployment; then
@@ -57,4 +61,7 @@ fi
 # A new release ends any rollback that stopped half way (rollback.sh).
 kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="deploy $image" trovato.io/rolling-back-from- --overwrite
 kubectl -n "$site" rollout status deployment/trovato --timeout=15m
-echo "deployed $image to $site; commit $dir/50-deployment.yaml"
+if [[ -f "$dir/85-cron.yaml" ]]; then
+    kubectl apply -f "$dir/85-cron.yaml"
+fi
+echo "deployed $image to $site; commit $dir/50-deployment.yaml$([[ -f "$dir/85-cron.yaml" ]] && echo " and $dir/85-cron.yaml")"
