@@ -38,6 +38,89 @@ use uuid::Uuid;
 /// plugin's queue.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Take this file's turn with the plugin's queue and tables, and put back,
+/// when the test ends, everything the plugin did to them meanwhile.
+///
+/// The cron sweep and the backfill reach every item in the database, not only
+/// the test's own: on a database holding other targets' items they queue
+/// embed jobs and write state rows for all of them, and a drain embeds them.
+/// Left behind, those jobs are served by the next test's drain, which then
+/// counts provider calls it did not cause and may run out of budget before
+/// its own item (B575k). So the turn records the queue's last id, the state
+/// rows, the embedding ids and the sweep's and backfill's places, and its
+/// cleanup removes the plugin's newer jobs and embeddings and restores the
+/// rest. The lock is held until that cleanup has run.
+async fn serial_turn(app: &TestApp) {
+    common::hold_until_cleanup(SERIAL.lock().await);
+    for key in [SWEEP_CURSOR, BACKFILL_CURSOR] {
+        preserve_config(app, key).await;
+    }
+    let last_job: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM plugin_queue")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let states: Option<serde_json::Value> = if table_exists(app, "item_embed_state").await {
+        Some(
+            sqlx::query_scalar(
+                "SELECT COALESCE(jsonb_agg(to_jsonb(s)), '[]'::jsonb) FROM item_embed_state s",
+            )
+            .fetch_one(&app.db)
+            .await
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+    let embeddings: Option<Vec<Uuid>> = if table_exists(app, "item_embeddings").await {
+        Some(
+            sqlx::query_scalar("SELECT id FROM item_embeddings")
+                .fetch_all(&app.db)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1 AND id > $2")
+            .bind(PLUGIN)
+            .bind(last_job)
+            .execute(&db)
+            .await
+            .unwrap();
+        if let Some(ids) = embeddings {
+            sqlx::query("DELETE FROM item_embeddings WHERE id <> ALL($1)")
+                .bind(&ids)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        if let Some(states) = states {
+            sqlx::query(
+                "DELETE FROM item_embed_state WHERE item_key NOT IN \
+                 (SELECT item_key FROM jsonb_populate_recordset(NULL::item_embed_state, $1))",
+            )
+            .bind(&states)
+            .execute(&db)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO item_embed_state \
+                 SELECT * FROM jsonb_populate_recordset(NULL::item_embed_state, $1) \
+                 ON CONFLICT (item_key) DO UPDATE SET state = EXCLUDED.state, \
+                 model = EXCLUDED.model, content_hash = EXCLUDED.content_hash, \
+                 embedded_at = EXCLUDED.embedded_at, last_error = EXCLUDED.last_error, \
+                 updated_at = EXCLUDED.updated_at, tenant_id = EXCLUDED.tenant_id",
+            )
+            .bind(&states)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    });
+}
+
 /// The plugin's name, which is also its queue owner.
 const PLUGIN: &str = "trovato_semantic";
 
@@ -222,13 +305,22 @@ async fn cron_tick(app: &TestApp) {
     panic!("cron never ran");
 }
 
+/// Where the plugin's variable holding the sweep's place is stored.
+const SWEEP_CURSOR: &str = "plugin.trovato_semantic.trovato_semantic_sweep_cursor";
+
+/// Where the plugin's variable holding the backfill's place is stored.
+const BACKFILL_CURSOR: &str = "plugin.trovato_semantic.trovato_semantic_backfill_cursor";
+
 /// Forget the sweep's place, so its next tick starts at the newest items.
 async fn reset_sweep(app: &TestApp) {
-    sqlx::query("DELETE FROM site_config WHERE key = $1")
-        .bind(format!("plugin.{PLUGIN}.trovato_semantic_sweep_cursor"))
-        .execute(&app.db)
-        .await
-        .unwrap();
+    SiteConfig::delete(&app.db, SWEEP_CURSOR).await.unwrap();
+}
+
+/// Forget the backfill's place, so it starts at the newest items. A backfill
+/// that stopped at the end of a short page keeps that page's offset, and the
+/// next one then reads only the oldest items, never the test's own.
+async fn reset_backfill(app: &TestApp) {
+    SiteConfig::delete(&app.db, BACKFILL_CURSOR).await.unwrap();
 }
 
 // ── The plugin off ───────────────────────────────────────────────────────────
@@ -240,7 +332,7 @@ async fn reset_sweep(app: &TestApp) {
 fn with_the_plugin_off_nothing_embeds_on_save_or_cron() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
 
@@ -283,7 +375,7 @@ fn with_the_plugin_off_nothing_embeds_on_save_or_cron() {
 fn a_save_queues_the_embedding_and_the_drain_writes_it() {
     run_test(async {
         let app = common::semantic::app();
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
         let vector = common::semantic::pgvector_available(&app.db).await;
@@ -328,7 +420,7 @@ fn a_superseded_job_is_dropped_without_a_provider_call() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
 
@@ -364,7 +456,7 @@ fn a_superseded_job_is_dropped_without_a_provider_call() {
 fn a_job_for_a_deleted_item_is_dropped() {
     run_test(async {
         let app = common::semantic::app();
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
         let gone = Uuid::now_v7();
@@ -396,7 +488,7 @@ fn a_provider_failure_dead_letters_and_marks_the_item_failed() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(true).await;
         use_provider(app, &base).await;
 
@@ -429,7 +521,7 @@ fn with_ai_search_off_the_item_stays_pending() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
         SiteConfig::set(&app.db, "ai_switch", json!({"features_off": ["search"]}))
@@ -460,7 +552,7 @@ fn the_cron_sweep_fills_an_item_with_no_embedding() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
 
@@ -555,7 +647,7 @@ fn the_backfill_queues_items_not_indexed_under_the_current_model() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        serial_turn(app).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;
 
@@ -587,6 +679,7 @@ fn the_backfill_queues_items_not_indexed_under_the_current_model() {
             true,
         );
         request.form_values = Some(serde_json::Map::new());
+        reset_backfill(app).await;
         let outcome = app
             .state
             .cron()

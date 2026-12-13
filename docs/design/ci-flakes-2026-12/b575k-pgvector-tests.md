@@ -63,6 +63,52 @@ Checked on a plain `postgres:16`: without the flag the test skips and passes,
 with it the test fails with "pgvector unavailable but
 TROVATO_TEST_REQUIRE_PGVECTOR=1".
 
+## A second failure: `semantic_embed_test` leaked the plugin's work
+
+With pgvector, `semantic_embed_test` passed alone on a fresh database but
+failed in a local `cargo test --all` (two tests: `left: 99, right: 0`
+provider calls in `a_superseded_job_is_dropped_without_a_provider_call`, and
+`"pending"` for `"indexed"` in `the_cron_sweep_fills_an_item_with_no_embedding`).
+A test bug again, two of them:
+
+1. **The sweep and the backfill reach every item, and the tests cleaned up
+   only their own.** The cron sweep and the admin backfill queue an embed job
+   and write an `item_embed_state` row for every item in the database they
+   look at, and the drain embeds them. Each test removed only its own item's
+   jobs, so on a database holding other targets' items the next test's drain
+   served the leftovers: it counted provider calls it did not cause, and ran
+   out of budget before its own item. After that local run the database held
+   219 ready `trovato_semantic` embed jobs, 432 state rows and 199 `stub-embed`
+   embeddings for items no test of the target created.
+2. **The backfill test inherited the backfill's place.** The plugin keeps the
+   backfill's offset in a variable; a backfill that ends on a short page
+   stores that page's offset, so the next one reads only the oldest items
+   (`query_items` lists newest changed first) and never the test's. The test
+   reset the sweep's place but not the backfill's, so on a database of more
+   than a page of items it failed every other run.
+
+Proof, on the same database with the 444 items other targets had left, the
+leaked rows cleared first:
+
+- The target as on `main`, three runs: failed, passed, failed (five tests in
+  the third, `left: 99, right: 0` among them), leaving 374 jobs, 460 state
+  rows and 264 embeddings by the end.
+- With only the cleanup fix: no rows left after any run, and the backfill
+  test still failed every other run, `an item under another model is queued
+  again`, `left: 0, right: 1`.
+- With both fixes: 5 of 5, no rows left, the plugin's variables as before.
+- The cursor fix reverted, with the backfill's place set to 400 as a short
+  page leaves it: the same `left: 0, right: 1`; with it, the test passes.
+
+The fix is in the test. Every serialized test takes its turn through
+`serial_turn`, which records the queue's last id, the state rows, the
+embedding ids and both cursors, and puts them back at cleanup while still
+holding the lock. The backfill test resets the backfill's place before it
+asks for a backfill, as the sweep test already did for the sweep. No assertion
+changed. The plugin's behaviour, a backfill that ends on a short page starting
+the next one there, is left as it is: it still reaches every item over
+repeated backfills, as its documentation says.
+
 ## Every pgvector gated test
 
 Every test that asks `common::semantic::pgvector_available` (the only gate;
@@ -76,9 +122,9 @@ pgvector" is a run on a fresh `pgvector/pgvector:pg16` database.
 | `gather_semantic_test::embedding_search_feeds_gather_when_pgvector_available` | skipped | yes |
 | `gather_semantic_test::semantic_relevance_order_default_and_sort_override` | skipped | yes |
 | `semantic_embed_test::a_save_queues_the_embedding_and_the_drain_writes_it` | checks nothing is queued | yes |
-| `semantic_embed_test::a_superseded_job_is_dropped_without_a_provider_call` | skipped | yes |
+| `semantic_embed_test::a_superseded_job_is_dropped_without_a_provider_call` | skipped | alone yes; after other targets no before B575k, yes after |
 | `semantic_embed_test::a_provider_failure_dead_letters_and_marks_the_item_failed` | skipped | yes |
 | `semantic_embed_test::with_ai_search_off_the_item_stays_pending` | skipped | yes |
-| `semantic_embed_test::the_cron_sweep_fills_an_item_with_no_embedding` | skipped | yes |
-| `semantic_embed_test::the_backfill_queues_items_not_indexed_under_the_current_model` | skipped | yes |
+| `semantic_embed_test::the_cron_sweep_fills_an_item_with_no_embedding` | skipped | alone yes; after other targets no before B575k, yes after |
+| `semantic_embed_test::the_backfill_queues_items_not_indexed_under_the_current_model` | skipped | alone yes; after other targets no before B575k, yes after |
 | `tenant_isolation_test::search_on_one_blog_finds_and_counts_only_that_blogs_items` (similarity rows) | those rows skipped | yes |

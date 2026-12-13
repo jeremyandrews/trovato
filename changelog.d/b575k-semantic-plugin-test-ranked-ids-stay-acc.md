@@ -17,3 +17,13 @@ green. The Test, Flake hunt and Coverage jobs now run
 turns `common::semantic::pgvector_available`'s "no" into a panic, so in CI
 a pgvector gated test runs or fails and never silently skips. A local
 database without pgvector still skips them.
+
+Running them showed a second test bug, in `semantic_embed_test`: the cron
+sweep and the backfill queue embed jobs and write state rows for every item
+in the database, and each test removed only its own item's, so on a
+database holding other targets' items the next test's drain served the
+leftovers, counting provider calls it did not cause. The backfill test also
+inherited the backfill's stored place, which after a short page points past
+the test's items. Each test now restores the plugin's queue, state rows,
+embeddings and places at cleanup, and the backfill test starts the backfill
+at the newest items, as the sweep test already did for the sweep.
