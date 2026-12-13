@@ -209,20 +209,18 @@ async fn drain_after_settle(rx: &mut tokio::sync::mpsc::UnboundedReceiver<CacheK
 /// what it had.
 #[test]
 fn a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server() {
-    use trovato_kernel::cache::generation::{bump_now, spawn_watcher};
-    const KEY: &str = "cache:gen";
-    with_own_runtime_then_delete(&[KEY], async {
+    use trovato_kernel::cache::generation::Generations;
+    // A hash of this test's own, not `cache:gen`: two processes of this
+    // binary at once (two local shard lanes, the flake gate's two lanes)
+    // would otherwise empty and refill each other's counters.
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    let stream = format!("{key}:scoped");
+    with_own_runtime_then_delete(&[key.as_str(), stream.as_str()], async {
         let redis = generation_test_redis();
         let mut conn = redis.get_multiplexed_async_connection().await.unwrap();
-        let _: () = redis::cmd("DEL")
-            .arg(KEY)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-
         // The other server: a poller that reports each kind it clears.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        spawn_watcher(redis.clone(), move |kind| {
+        Generations::new(redis.clone(), key.clone()).spawn_watcher(move |kind| {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(kind);
@@ -234,7 +232,14 @@ fn a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server() {
         // absorbed by it.
         let mut synced = false;
         for _ in 0..10 {
-            bump_now(&redis, &[CacheKind::Items]).await.unwrap();
+            // A bump as `bump_now` sends it, to this test's hash.
+            let _: () = redis::pipe()
+                .atomic()
+                .hincr(&key, CacheKind::Items.as_str(), 1)
+                .ignore()
+                .query_async(&mut conn)
+                .await
+                .unwrap();
             if cleared_within_deadline(&mut rx, CacheKind::Items).await {
                 synced = true;
                 break;
@@ -243,7 +248,7 @@ fn a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server() {
         assert!(synced, "the poller never cleared items after a bump");
         drain_after_settle(&mut rx).await;
         let seen: i64 = redis::cmd("HGET")
-            .arg(KEY)
+            .arg(&key)
             .arg(CacheKind::Items.as_str())
             .query_async(&mut conn)
             .await
@@ -253,9 +258,9 @@ fn a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server() {
         // timing: the hash is lost, then as many writes bump items as it
         // takes to reach the value the poller saw.
         let mut pipe = redis::pipe();
-        pipe.atomic().del(KEY).ignore();
+        pipe.atomic().del(&key).ignore();
         for _ in 0..seen {
-            pipe.hincr(KEY, CacheKind::Items.as_str(), 1).ignore();
+            pipe.hincr(&key, CacheKind::Items.as_str(), 1).ignore();
         }
         let _: () = pipe.query_async(&mut conn).await.unwrap();
 

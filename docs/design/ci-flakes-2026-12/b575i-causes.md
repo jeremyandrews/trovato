@@ -209,3 +209,18 @@ the weight and the partition are unchanged. BG62b later added per blog tests
 to the same target (its longest four seconds); with them, the separate sync
 test pushed the target past twice its weight once more (17.0 s), and folding
 it into the failed baseline test, as above, brought it back.
+
+## A neighbour that shared its hash across processes
+
+`a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server`
+worked on the fixed hash `cache:gen` in the generation tests' Redis database,
+and deleted it at its start and end. Two processes of the binary at once (two
+local shard lanes, or the flake gate's two lanes, which runs every test of a
+file whose helpers changed) emptied each other's counters: the flake gate on
+this branch failed with "Response type not convertible to numeric (response
+was nil)" where the test reads back the counter it had just synced. Two
+copies of the test started 0.2 to 1.6 s apart failed 17 times in 40
+processes. It now uses a hash of its own, `cache:gen:test:<uuid>`, and
+deletes that hash and its `:scoped` stream; its steps and its assertion are
+unchanged, and the same 40 processes all passed, as did the flake gate run
+locally (17 tests, 20 runs, both lanes), with the failing seed too.
