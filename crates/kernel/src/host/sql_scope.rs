@@ -1,0 +1,675 @@
+//! Scoping a plugin's raw SQL to its blog (hosted tenancy, BG54b).
+//!
+//! On a blog's own host, `query-raw` and `execute-raw` statements are parsed
+//! (with the parser [`super::sql_guard`] already uses), and every instance of
+//! a table that holds blog rows gains its blog predicate; the rewritten
+//! statement is printed and run. Off a blog host nothing here is called and
+//! the statement runs byte for byte as the plugin wrote it.
+//!
+//! Where the predicate goes, for each relation instance named by its alias
+//! (or its name when unaliased):
+//!
+//! * the `WHERE` of the `SELECT`, `UPDATE` or `DELETE` that names the table
+//!   in `FROM`, `USING` or an inner join;
+//! * the `ON` of an outer join that names it on the nullable side, so a
+//!   `LEFT JOIN` keeps its outer rows;
+//! * every subquery, CTE, `UNION` branch and `EXISTS` on its own.
+//!
+//! A table in [`BLOG_TAGGED_TABLES`] is read as `(t.tenant_id = <blog> OR
+//! t.tenant_id IS NULL)`, because a `NULL` blog is the network's, which every
+//! blog sees; written, and every other scoped table, as `t.tenant_id =
+//! <blog>`. The blog is a printed [`Uuid`], never plugin input.
+//!
+//! Writes: `INSERT` into a scoped table gains the `tenant_id` column set to
+//! the blog (a value the plugin supplied is overridden, with a warning);
+//! `ON CONFLICT` must name a target, which gains `tenant_id`; an `UPDATE`
+//! that sets `tenant_id` is refused.
+//!
+//! The rewriter fails closed. A shape it does not handle is a
+//! [`ScopeRefusal`], and the caller refuses the statement: it never runs
+//! unscoped. After the rewrite, the number of scoped relation instances the
+//! statement named is compared with the number that received a predicate, so
+//! a table the rewriter could not see (and so did not scope) refuses the
+//! statement instead of slipping through.
+
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{
+    BinaryOperator, ConflictTarget, Delete, Expr, FromTable, Ident, Insert, Join, JoinConstraint,
+    JoinOperator, ObjectName, OnConflictAction, OnInsert, Query, Select, SelectItem, SetExpr,
+    Statement, TableFactor, TableObject, TableWithJoins, Update, UpdateTableFromKind, Values,
+    Visit, VisitMut, VisitorMut,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+use uuid::Uuid;
+
+use crate::tenant_scope::{
+    BLOG_TAGGED_TABLES, KERNEL_WRITTEN_TABLES, PLUGIN_BLOG_TABLES, is_declared_blog_table,
+    is_per_blog_table,
+};
+
+/// The column every scoped table names its blog in.
+const TENANT: &str = "tenant_id";
+
+/// Why a raw statement could not be scoped; the caller refuses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRefusal {
+    /// The statement does not parse (the guard judges that first).
+    Unparseable(String),
+    /// A shape the rewriter does not handle, with what it was.
+    Unsupported(&'static str),
+    /// The statement changes `tenant_id` of a scoped table.
+    SetsTenant,
+    /// A scoped table the rewriter saw but could not place a predicate on.
+    Uncovered {
+        /// Scoped relation instances the statement names.
+        named: usize,
+        /// Scoped relation instances that received a predicate.
+        scoped: usize,
+    },
+}
+
+impl std::fmt::Display for ScopeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unparseable(e) => write!(f, "raw SQL does not parse: {e}"),
+            Self::Unsupported(why) => write!(f, "a shape that cannot be scoped to a blog: {why}"),
+            Self::SetsTenant => write!(f, "an UPDATE may not set tenant_id"),
+            Self::Uncovered { named, scoped } => write!(
+                f,
+                "{named} scoped table instances named, only {scoped} could be scoped"
+            ),
+        }
+    }
+}
+
+/// The outcome of scoping a statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scoped {
+    /// The statement names no table that holds blog rows: run it as written.
+    Unchanged,
+    /// The statement, scoped to the blog.
+    Rewritten {
+        /// The printed, rewritten statement.
+        sql: String,
+        /// The trigger stamped plugin tables ([`PLUGIN_BLOG_TABLES`]) the
+        /// statement writes: their trigger stores the item's blog whatever
+        /// the statement says, so the caller checks what landed.
+        stamped: Vec<&'static str>,
+    },
+}
+
+/// How a table's rows name their blog.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// `tenant_id = <blog>` only.
+    Blog,
+    /// A `NULL` blog is the network's: read as `= <blog> OR IS NULL`.
+    Shared,
+}
+
+/// Whether, and how, `table` (folded to lower case) holds blog rows.
+fn class_of(table: &str) -> Option<Class> {
+    if BLOG_TAGGED_TABLES.contains(&table) {
+        Some(Class::Shared)
+    } else if is_per_blog_table(table)
+        || PLUGIN_BLOG_TABLES.contains(&table)
+        || is_declared_blog_table(table)
+    {
+        Some(Class::Blog)
+    } else {
+        None
+    }
+}
+
+/// The bare lowercased name an [`ObjectName`] ends in.
+fn bare(name: &ObjectName) -> Option<String> {
+    name.0
+        .last()?
+        .as_ident()
+        .map(|ident| ident.value.to_ascii_lowercase())
+}
+
+/// Scope `sql`, one statement the guard has accepted, to `blog`.
+///
+/// # Errors
+///
+/// A [`ScopeRefusal`] when the statement has a shape that cannot be scoped.
+pub fn scope(sql: &str, blog: Uuid) -> Result<Scoped, ScopeRefusal> {
+    let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .map_err(|e| ScopeRefusal::Unparseable(e.to_string()))?;
+    if statements.len() != 1 {
+        return Err(ScopeRefusal::Unsupported("not exactly one statement"));
+    }
+    let mut statement = statements.remove(0);
+
+    // What hides a table from the relation walk is refused whatever else the
+    // statement names.
+    let mut finder = TableFinder;
+    if statement.visit(&mut finder).is_break() {
+        return Err(ScopeRefusal::Unsupported(
+            "a TABLE command or a function that runs SQL text",
+        ));
+    }
+
+    let mut named = 0usize;
+    let _ = sqlparser::ast::visit_relations(&statement, |relation| {
+        if bare(relation).is_some_and(|name| class_of(&name).is_some()) {
+            named += 1;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if named == 0 {
+        // Nothing here holds blog rows.
+        return Ok(Scoped::Unchanged);
+    }
+
+    let mut rewriter = Rewriter {
+        blog_literal: blog_literal(blog)?,
+        scoped: 0,
+        stamped: Vec::new(),
+    };
+    if let ControlFlow::Break(refusal) = VisitMut::visit(&mut statement, &mut rewriter) {
+        return Err(refusal);
+    }
+    if rewriter.scoped != named {
+        return Err(ScopeRefusal::Uncovered {
+            named,
+            scoped: rewriter.scoped,
+        });
+    }
+    rewriter.stamped.sort_unstable();
+    rewriter.stamped.dedup();
+    Ok(Scoped::Rewritten {
+        sql: statement.to_string(),
+        stamped: rewriter.stamped,
+    })
+}
+
+/// Finds what hides a table from the relation walk: a `TABLE name` command,
+/// and `ts_stat`, which runs the SQL text it is given.
+struct TableFinder;
+
+impl sqlparser::ast::Visitor for TableFinder {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        match table_command(query) {
+            Some(()) => ControlFlow::Break(()),
+            None => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+        match bare(relation).as_deref() {
+            Some("ts_stat") => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Function(function) if bare(&function.name).is_some_and(|n| n == "ts_stat") => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// A `TABLE name` command anywhere in `query`'s body.
+fn table_command(query: &Query) -> Option<()> {
+    fn walk(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Table(_) => true,
+            SetExpr::SetOperation { left, right, .. } => walk(left) || walk(right),
+            _ => false,
+        }
+    }
+    walk(&query.body).then_some(())
+}
+
+/// `'<blog>'::uuid` as an expression. The blog is a [`Uuid`], whose printed
+/// form is hex and hyphens.
+fn blog_literal(blog: Uuid) -> Result<Expr, ScopeRefusal> {
+    let text = format!("'{blog}'::uuid");
+    Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(&text)
+        .and_then(|mut parser| parser.parse_expr())
+        .map_err(|e| ScopeRefusal::Unparseable(e.to_string()))
+}
+
+/// The rewriting visitor: scopes each `SELECT`, and the `INSERT`, `UPDATE` and
+/// `DELETE` statements themselves.
+struct Rewriter {
+    blog_literal: Expr,
+    /// Scoped relation instances that received a predicate.
+    scoped: usize,
+    /// Trigger stamped tables written.
+    stamped: Vec<&'static str>,
+}
+
+impl VisitorMut for Rewriter {
+    type Break = ScopeRefusal;
+
+    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<Self::Break> {
+        let result = match statement {
+            Statement::Insert(insert) => self.insert(insert),
+            Statement::Update(update) => self.update(update),
+            Statement::Delete(delete) => self.delete(delete),
+            _ => Ok(()),
+        };
+        into_flow(result)
+    }
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        if table_command(query).is_some() {
+            return ControlFlow::Break(ScopeRefusal::Unsupported("a TABLE command"));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        let mut predicates = Vec::new();
+        for table in &mut select.from {
+            if let Err(refusal) = self.table_with_joins(table, Use::Read, &mut predicates) {
+                return ControlFlow::Break(refusal);
+            }
+        }
+        and_into(&mut select.selection, predicates);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        // `ts_stat` runs the SQL text it is given, which names its tables
+        // where the parser cannot see them.
+        if let Expr::Function(function) = expr
+            && bare(&function.name).is_some_and(|name| name == "ts_stat")
+        {
+            return ControlFlow::Break(ScopeRefusal::Unsupported("a function that runs SQL text"));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// `Continue` for `Ok`, `Break` for a refusal.
+fn into_flow(result: Result<(), ScopeRefusal>) -> ControlFlow<ScopeRefusal> {
+    match result {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(refusal) => ControlFlow::Break(refusal),
+    }
+}
+
+/// How a relation is used by the statement that names it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Read,
+    /// The target of an `UPDATE` or `DELETE`.
+    Write,
+}
+
+impl Rewriter {
+    /// The scoping predicate for one relation instance.
+    fn predicate(
+        &self,
+        name: &ObjectName,
+        alias: Option<&Ident>,
+        class: Class,
+        usage: Use,
+    ) -> Result<Expr, ScopeRefusal> {
+        let qualifier = match alias {
+            Some(alias) => alias.clone(),
+            None => name
+                .0
+                .last()
+                .and_then(|part| part.as_ident())
+                .cloned()
+                .ok_or(ScopeRefusal::Unsupported("a relation with no name"))?,
+        };
+        let column = Expr::CompoundIdentifier(vec![qualifier, Ident::new(TENANT)]);
+        let own = Expr::BinaryOp {
+            left: Box::new(column.clone()),
+            op: BinaryOperator::Eq,
+            right: Box::new(self.blog_literal.clone()),
+        };
+        Ok(match (class, usage) {
+            (Class::Shared, Use::Read) => Expr::Nested(Box::new(Expr::BinaryOp {
+                left: Box::new(own),
+                op: BinaryOperator::Or,
+                right: Box::new(Expr::IsNull(Box::new(column))),
+            })),
+            _ => own,
+        })
+    }
+
+    /// Scope the relations of one `FROM` item and its joins. A predicate for
+    /// a relation that is not on a nullable side goes to `predicates` (the
+    /// caller's `WHERE`); one that is goes into its join's `ON`.
+    fn table_with_joins(
+        &mut self,
+        table: &mut TableWithJoins,
+        usage: Use,
+        predicates: &mut Vec<Expr>,
+    ) -> Result<(), ScopeRefusal> {
+        // What is to the left of the join being looked at, not yet placed.
+        let mut left = Vec::new();
+        self.factor(&mut table.relation, usage, &mut left)?;
+        for join in &mut table.joins {
+            let mut right = Vec::new();
+            self.factor(&mut join.relation, Use::Read, &mut right)?;
+            match nullable_side(join) {
+                Nullable::Neither => left.append(&mut right),
+                Nullable::Right => place_in_on(join, right)?,
+                Nullable::Left => {
+                    place_in_on(join, std::mem::take(&mut left))?;
+                    left.append(&mut right);
+                }
+                Nullable::Both => {
+                    if !(left.is_empty() && right.is_empty()) {
+                        return Err(ScopeRefusal::Unsupported(
+                            "a FULL JOIN over a table that holds blog rows",
+                        ));
+                    }
+                }
+                Nullable::Unknown => {
+                    if !(left.is_empty() && right.is_empty()) {
+                        return Err(ScopeRefusal::Unsupported(
+                            "a join kind that cannot be scoped",
+                        ));
+                    }
+                }
+            }
+        }
+        predicates.append(&mut left);
+        Ok(())
+    }
+
+    /// Scope one table factor. A derived table's own query is scoped by the
+    /// visitor, on its own.
+    fn factor(
+        &mut self,
+        factor: &mut TableFactor,
+        usage: Use,
+        predicates: &mut Vec<Expr>,
+    ) -> Result<(), ScopeRefusal> {
+        match factor {
+            TableFactor::Table {
+                name, alias, args, ..
+            } => {
+                let Some(table) = bare(name) else {
+                    return Ok(());
+                };
+                // `ts_stat('SELECT ...')` runs SQL text, which names its tables
+                // where the parser cannot see them.
+                if args.is_some() && table == "ts_stat" {
+                    return Err(ScopeRefusal::Unsupported("a function that runs SQL text"));
+                }
+                let Some(class) = class_of(&table) else {
+                    return Ok(());
+                };
+                if args.is_some() {
+                    return Err(ScopeRefusal::Unsupported("a table used as a function"));
+                }
+                if usage == Use::Write {
+                    self.written(&table)?;
+                }
+                let alias = alias.as_ref().map(|alias| &alias.name);
+                predicates.push(self.predicate(name, alias, class, usage)?);
+                self.scoped += 1;
+                Ok(())
+            }
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => self.table_with_joins(table_with_joins, usage, predicates),
+            _ => Ok(()),
+        }
+    }
+
+    /// Note a write to `table`: refused when only the kernel writes it,
+    /// remembered when a trigger stamps its rows.
+    fn written(&mut self, table: &str) -> Result<(), ScopeRefusal> {
+        if KERNEL_WRITTEN_TABLES.contains(&table) {
+            return Err(ScopeRefusal::Unsupported("a table only the kernel writes"));
+        }
+        if let Some(stamped) = PLUGIN_BLOG_TABLES.iter().find(|name| **name == table) {
+            self.stamped.push(stamped);
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, update: &mut Update) -> Result<(), ScopeRefusal> {
+        let mut predicates = Vec::new();
+        let target_scoped = matches!(
+            &update.table.relation,
+            TableFactor::Table { name, .. } if bare(name).is_some_and(|n| class_of(&n).is_some())
+        );
+        self.table_with_joins(&mut update.table, Use::Write, &mut predicates)?;
+        if let Some(UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from)) =
+            &mut update.from
+        {
+            for table in from {
+                self.table_with_joins(table, Use::Read, &mut predicates)?;
+            }
+        }
+        if target_scoped && sets_tenant(update.assignments.iter().map(|a| &a.target)) {
+            return Err(ScopeRefusal::SetsTenant);
+        }
+        and_into(&mut update.selection, predicates);
+        Ok(())
+    }
+
+    fn delete(&mut self, delete: &mut Delete) -> Result<(), ScopeRefusal> {
+        if !delete.tables.is_empty() {
+            return Err(ScopeRefusal::Unsupported("a multi table DELETE"));
+        }
+        let mut predicates = Vec::new();
+        let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &mut delete.from;
+        for table in from {
+            self.table_with_joins(table, Use::Write, &mut predicates)?;
+        }
+        for table in delete.using.iter_mut().flatten() {
+            self.table_with_joins(table, Use::Read, &mut predicates)?;
+        }
+        and_into(&mut delete.selection, predicates);
+        Ok(())
+    }
+
+    fn insert(&mut self, insert: &mut Insert) -> Result<(), ScopeRefusal> {
+        let TableObject::TableName(name) = &insert.table else {
+            return Ok(());
+        };
+        let Some(table) = bare(name) else {
+            return Ok(());
+        };
+        if class_of(&table).is_none() {
+            return Ok(());
+        }
+        self.written(&table)?;
+        if !insert.assignments.is_empty() {
+            return Err(ScopeRefusal::Unsupported("INSERT ... SET"));
+        }
+        if insert.columns.is_empty() {
+            return Err(ScopeRefusal::Unsupported("an INSERT with no column list"));
+        }
+        let Some(source) = insert.source.as_mut() else {
+            return Err(ScopeRefusal::Unsupported("an INSERT with no source rows"));
+        };
+
+        let at = insert
+            .columns
+            .iter()
+            .position(|column| bare(column).is_some_and(|c| c == TENANT));
+        if at.is_some() {
+            tracing::warn!(
+                table = table.as_str(),
+                "plugin raw INSERT named tenant_id on a blog host: overridden with the blog"
+            );
+        }
+        match source.body.as_mut() {
+            SetExpr::Values(Values { rows, .. }) => {
+                for row in rows {
+                    set_or_push(&mut row.content, at, self.blog_literal.clone())?;
+                }
+            }
+            SetExpr::Select(select) => {
+                if select.projection.iter().any(|item| {
+                    !matches!(
+                        item,
+                        SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                    )
+                }) {
+                    return Err(ScopeRefusal::Unsupported(
+                        "INSERT ... SELECT with a wildcard",
+                    ));
+                }
+                let blog = SelectItem::UnnamedExpr(self.blog_literal.clone());
+                match at {
+                    Some(at) if at < select.projection.len() => select.projection[at] = blog,
+                    Some(_) => {
+                        return Err(ScopeRefusal::Unsupported("INSERT ... SELECT column count"));
+                    }
+                    None => select.projection.push(blog),
+                }
+            }
+            _ => {
+                return Err(ScopeRefusal::Unsupported(
+                    "an INSERT source that is not VALUES or a plain SELECT",
+                ));
+            }
+        }
+        if at.is_none() {
+            insert
+                .columns
+                .push(ObjectName::from(vec![Ident::new(TENANT)]));
+        }
+
+        match insert.on.as_mut() {
+            None => {}
+            Some(OnInsert::OnConflict(conflict)) => {
+                match conflict.conflict_target.as_mut() {
+                    Some(ConflictTarget::Columns(columns)) => {
+                        // A trigger stamped table is keyed by its item (a primary
+                        // key, which stays as it is, and which no two blogs share),
+                        // so its target names one blog's row already; the stamp
+                        // check after the write catches a row of another blog.
+                        let keyed_by_item = PLUGIN_BLOG_TABLES.contains(&table.as_str());
+                        if !keyed_by_item
+                            && !columns.iter().any(|c| c.value.eq_ignore_ascii_case(TENANT))
+                        {
+                            columns.push(Ident::new(TENANT));
+                        }
+                    }
+                    Some(ConflictTarget::OnConstraint(_)) => {
+                        return Err(ScopeRefusal::Unsupported("ON CONFLICT ON CONSTRAINT"));
+                    }
+                    None => {
+                        return Err(ScopeRefusal::Unsupported("ON CONFLICT with no target"));
+                    }
+                }
+                if let OnConflictAction::DoUpdate(update) = &conflict.action
+                    && sets_tenant(update.assignments.iter().map(|a| &a.target))
+                {
+                    return Err(ScopeRefusal::SetsTenant);
+                }
+            }
+            Some(_) => {
+                return Err(ScopeRefusal::Unsupported("ON DUPLICATE KEY UPDATE"));
+            }
+        }
+        self.scoped += 1;
+        Ok(())
+    }
+}
+
+/// Set the value at `at` to `blog`, or add it as a last value.
+fn set_or_push(row: &mut Vec<Expr>, at: Option<usize>, blog: Expr) -> Result<(), ScopeRefusal> {
+    match at {
+        Some(at) if at < row.len() => row[at] = blog,
+        Some(_) => return Err(ScopeRefusal::Unsupported("INSERT row width")),
+        None => row.push(blog),
+    }
+    Ok(())
+}
+
+/// Whether any of `targets` is the `tenant_id` column.
+fn sets_tenant<'a>(targets: impl Iterator<Item = &'a sqlparser::ast::AssignmentTarget>) -> bool {
+    use sqlparser::ast::AssignmentTarget;
+    let mut targets = targets;
+    targets.any(|target| match target {
+        AssignmentTarget::ColumnName(name) => bare(name).is_some_and(|n| n == TENANT),
+        AssignmentTarget::Tuple(names) => {
+            names.iter().any(|n| bare(n).is_some_and(|n| n == TENANT))
+        }
+    })
+}
+
+/// `selection AND predicates...`, the existing condition parenthesized.
+fn and_into(selection: &mut Option<Expr>, predicates: Vec<Expr>) {
+    let Some(first) = predicates.into_iter().reduce(and) else {
+        return;
+    };
+    *selection = Some(match selection.take() {
+        Some(existing) => and(first, Expr::Nested(Box::new(existing))),
+        None => first,
+    });
+}
+
+fn and(left: Expr, right: Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(left),
+        op: BinaryOperator::And,
+        right: Box::new(right),
+    }
+}
+
+/// Which side of a join may be null-extended.
+enum Nullable {
+    Neither,
+    Left,
+    Right,
+    Both,
+    Unknown,
+}
+
+fn nullable_side(join: &Join) -> Nullable {
+    match join.join_operator {
+        JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_) => {
+            Nullable::Neither
+        }
+        JoinOperator::Left(_) | JoinOperator::LeftOuter(_) => Nullable::Right,
+        JoinOperator::Right(_) | JoinOperator::RightOuter(_) => Nullable::Left,
+        JoinOperator::FullOuter(_) => Nullable::Both,
+        _ => Nullable::Unknown,
+    }
+}
+
+/// Put `predicates` in the `ON` of an outer `join`.
+fn place_in_on(join: &mut Join, predicates: Vec<Expr>) -> Result<(), ScopeRefusal> {
+    let Some(extra) = predicates.into_iter().reduce(and) else {
+        return Ok(());
+    };
+    let (JoinOperator::Left(constraint)
+    | JoinOperator::LeftOuter(constraint)
+    | JoinOperator::Right(constraint)
+    | JoinOperator::RightOuter(constraint)) = &mut join.join_operator
+    else {
+        return Err(ScopeRefusal::Unsupported(
+            "a join kind that cannot be scoped",
+        ));
+    };
+    match constraint {
+        JoinConstraint::On(on) => {
+            let existing = std::mem::replace(on, extra.clone());
+            *on = and(Expr::Nested(Box::new(existing)), extra);
+            Ok(())
+        }
+        _ => Err(ScopeRefusal::Unsupported(
+            "an outer join with USING or NATURAL over a table that holds blog rows",
+        )),
+    }
+}
+
+#[cfg(test)]
+#[path = "sql_scope_tests.rs"]
+mod tests;

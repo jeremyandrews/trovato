@@ -1,0 +1,95 @@
+# The raw SQL the in tree plugins run, one statement per block, blocks
+# separated by a line of three dashes. Each block names its call and the
+# parameters it binds in two leading comment lines. Used by the unit tests of
+# `host/sql_scope.rs` and by the isolation test `plugin_raw_scope_test.rs`.
+-- kind: query
+-- params: ["Series"]
+SELECT id::text, title FROM item WHERE type = 'blog' AND status = 1 AND fields->>'field_series_title' = $1 ORDER BY created ASC
+---
+-- kind: query
+-- params: [9999999999, 10]
+SELECT id::text AS id FROM item WHERE status = 0 AND (fields->>'field_publish_on') ~ '^[0-9]+$' AND (fields->>'field_publish_on')::bigint <= $1 ORDER BY id LIMIT $2
+---
+-- kind: query
+-- params: [9999999999, 10]
+SELECT id::text AS id FROM item WHERE status = 1 AND (fields->>'field_unpublish_on') ~ '^[0-9]+$' AND (fields->>'field_unpublish_on')::bigint <= $1 ORDER BY id LIMIT $2
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000", 9999999999]
+UPDATE item SET fields = fields - 'field_publish_on' WHERE id = $1::uuid AND status = 0 AND (fields->>'field_publish_on') ~ '^[0-9]+$' AND (fields->>'field_publish_on')::bigint <= $2
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000", 5]
+UPDATE item SET fields = fields || jsonb_build_object('field_publish_on', $2::bigint) WHERE id = $1::uuid AND NOT (fields ? 'field_publish_on')
+---
+-- kind: query
+-- params: ["00000000-0000-0000-0000-000000000000"]
+SELECT fields, status FROM item WHERE id = $1::uuid
+---
+-- kind: query
+-- params: [1700000000, "UTC"]
+SELECT to_char(t, 'YYYY-MM-DD"T"HH24:MI' || CASE WHEN date_part('second', t) = 0 THEN '' ELSE ':SS' END) AS local FROM (SELECT to_timestamp($1) AT TIME ZONE $2 AS t) AS x
+---
+-- kind: query
+-- params: []
+SELECT count(*) AS queued FROM search_index_queue
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000"]
+INSERT INTO book_page (item_id, book_id, parent_item_id, weight) VALUES ($1::uuid, $1::uuid, NULL, 0)
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000000", null, 1]
+INSERT INTO book_page (item_id, book_id, parent_item_id, weight) VALUES ($1::uuid, $2::uuid, $3::uuid, $4) ON CONFLICT (item_id) DO UPDATE SET book_id = EXCLUDED.book_id, parent_item_id = EXCLUDED.parent_item_id, weight = EXCLUDED.weight
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000"]
+DELETE FROM book_page WHERE book_id = $1::uuid
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000001"]
+UPDATE book_page SET parent_item_id = $1::uuid WHERE parent_item_id = $2::uuid
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000"]
+DELETE FROM book_page WHERE item_id = $1::uuid
+---
+-- kind: query
+-- params: ["00000000-0000-0000-0000-000000000000"]
+SELECT bp.item_id, bp.book_id, bp.parent_item_id, bp.weight, i.title FROM book_page bp JOIN item i ON i.id = bp.item_id WHERE bp.item_id = $1::uuid
+---
+-- kind: query
+-- params: ["00000000-0000-0000-0000-000000000000"]
+SELECT bp.item_id, bp.book_id, bp.parent_item_id, bp.weight, i.title FROM book_page bp JOIN item i ON i.id = bp.item_id WHERE bp.book_id = $1::uuid ORDER BY bp.weight, i.title
+---
+-- kind: query
+-- params: []
+SELECT bp.book_id, i.title, COUNT(*) AS pages FROM book_page bp JOIN item i ON i.id = bp.book_id GROUP BY bp.book_id, i.title ORDER BY i.title
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000", "body", "00000000-0000-0000-0000-000000000001"]
+DELETE FROM doc_ingest_status WHERE item_id = $1::uuid AND source_field = $2 AND file_id = $3::uuid AND status = 'queued'
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000", "body", "00000000-0000-0000-0000-000000000001", "target"]
+INSERT INTO doc_ingest_status (item_id, source_field, file_id, target_field, status, words, warnings, reason, changed) VALUES ($1::uuid, $2, $3::uuid, $4, 'queued', NULL, 0, NULL, EXTRACT(EPOCH FROM NOW())::bigint) ON CONFLICT (item_id, source_field) DO UPDATE SET file_id = EXCLUDED.file_id, target_field = EXCLUDED.target_field, status = 'queued', words = NULL, warnings = 0, reason = NULL, changed = EXCLUDED.changed
+---
+-- kind: execute
+-- params: ["00000000-0000-0000-0000-000000000000", "body", "00000000-0000-0000-0000-000000000001", "why"]
+UPDATE doc_ingest_status SET status = 'failed', reason = $4, words = NULL, changed = EXTRACT(EPOCH FROM NOW())::bigint WHERE item_id = $1::uuid AND source_field = $2 AND file_id = $3::uuid
+---
+-- kind: query
+-- params: ["00000000-0000-0000-0000-000000000000"]
+SELECT file_id::text AS file_id, COALESCE(target_field, '') AS target_field, status, words, warnings, reason FROM doc_ingest_status WHERE item_id = $1::uuid
+---
+-- kind: query
+-- params: [["00000000-0000-0000-0000-000000000000"]]
+SELECT group_id::text AS id, member_count, content_count FROM group_stats WHERE group_id::text IN (SELECT jsonb_array_elements_text($1::text::jsonb))
+---
+-- kind: query
+-- params: []
+SELECT machine_name, label, config->>'join_policy' AS policy, config->>'visibility' AS visibility FROM group_type WHERE tenant_id IS NULL ORDER BY label
+---
+-- kind: query
+-- params: ["00000000-0000-0000-0000-000000000000", 10, 0]
+SELECT gc.target_id::text AS item_id FROM group_relationship gc WHERE gc.group_id = $1::uuid AND gc.kind = 'content' ORDER BY gc.created DESC, gc.target_id LIMIT $2 OFFSET $3

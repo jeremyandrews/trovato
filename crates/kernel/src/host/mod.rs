@@ -20,6 +20,7 @@ pub mod query;
 mod queue;
 mod request_context;
 pub mod sql_guard;
+pub mod sql_scope;
 pub(crate) mod table_shape;
 pub mod text_format;
 pub mod timer;
