@@ -375,6 +375,20 @@ impl PermissionService {
         self.inner.user_cache.invalidate_all();
     }
 
+    /// Clear this server's cache of one blog's entries, and no other blog's:
+    /// what another server's `bump_tenant` does here. Entries made outside
+    /// any blog's request (no blog in the key) go too: they cannot be told
+    /// from the blog's.
+    pub fn clear_local_tenant(&self, tenant: Uuid) {
+        // Infallible: the cache is built with invalidation closures.
+        let _ = self
+            .inner
+            .user_cache
+            .invalidate_entries_if(move |(entry_tenant, _), _| {
+                entry_tenant.is_none_or(|t| t == tenant)
+            });
+    }
+
     /// Get the number of cached entries (for monitoring).
     pub fn cache_size(&self) -> usize {
         self.inner.user_cache.entry_count() as usize

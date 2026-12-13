@@ -31,7 +31,8 @@
 //! and then bumps, as a kernel write does. Until startup registers that clear, a
 //! plugin write only bumps, and the watcher clears this server on its next poll.
 //!
-//! No messages, no payload, no origin: a bump clears the whole kind, including
+//! No messages, no origin: a bump of a kind clears the whole kind, a bump for one
+//! blog ([`bump_tenant`], Items and Permissions) only that blog's entries, including
 //! on the server that wrote. When Redis cannot be reached the poller logs once
 //! and keeps trying, and the caches' own TTLs bound how stale they get (for
 //! content types and gather queries, whose entries never expire, their periodic
@@ -42,17 +43,50 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redis::AsyncCommands;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 /// The Redis hash holding one counter per kind.
 const GENERATION_KEY: &str = "cache:gen";
 
+/// The suffix of the Redis stream that carries the bumps of one blog's entries
+/// (`cache:gen:scoped`), next to the hash.
+const STREAM_SUFFIX: &str = ":scoped";
+
+/// How long the stream keeps an entry, trimmed by the writers (`XADD MINID`).
+const STREAM_RETENTION: Duration = Duration::from_secs(600);
+
+/// The longest a server may go between two successful reads of the stream.
+/// Past it an entry may have been trimmed unread, so the server clears every
+/// kind, as after a Redis reset: half the retention, which leaves room for a
+/// writer whose clock is minutes off.
+const STREAM_GAP_LIMIT: Duration = Duration::from_secs(300);
+
+/// The most stream entries one poll takes; a fuller stream is read on at once.
+const STREAM_BATCH: usize = 2000;
+
 /// The field of the hash holding its epoch. Not a kind's name: those have no
 /// leading underscore.
 const EPOCH_FIELD: &str = "_epoch";
+
+/// The field of the hash counting the entries ever added to the stream, in the
+/// same transaction as each. A watcher compares the count with the entries it
+/// reads, so an entry the stream lost (trimmed unread, or the whole key
+/// evicted) shows as a shortfall. Not a kind's name.
+const SEQ_FIELD: &str = "_scoped_seq";
+
+/// The most distinct blogs of one kind a watcher clears one by one in a poll;
+/// past it the whole kind goes. Each blog's clear leaves a pending predicate
+/// in the cache that every read must pass until the cache has swept it, so
+/// the number bounds that work.
+const SCOPED_COLLAPSE: usize = 32;
+
+/// The most owed per blog bumps one poll sends; past it they are sent as
+/// whole kind bumps, which a transaction of any size cannot delay.
+const OWED_SCOPED_LIMIT: usize = 500;
 
 /// How often each server reads the counters.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -292,11 +326,25 @@ pub fn bump_all(kinds: &[CacheKind]) {
     }
 }
 
+/// Tell every server, this one included, to clear `kind`'s entries of one
+/// blog and no other blog's.
+///
+/// For a write that belongs to `tenant` alone, on a kind whose caches key
+/// their entries by blog (a cache that cannot tell which entries are a blog's
+/// clears the whole kind, as [`bump`] does). Sent as an entry in a Redis
+/// stream, not a counter, so a poll costs what was written, not how many
+/// blogs there are. Owed when Redis cannot be reached, like [`bump`].
+pub fn bump_tenant(kind: CacheKind, tenant: Uuid) {
+    if let Some(generations) = GLOBAL.get() {
+        generations.bump_tenant(kind, tenant);
+    }
+}
+
 /// Bump `kinds` and wait for Redis to answer: for a command line process,
 /// which exits as soon as it is done, and so reports a failure rather than
 /// owing the bump.
 pub async fn bump_now(redis: &redis::Client, kinds: &[CacheKind]) -> anyhow::Result<()> {
-    increment(redis, GENERATION_KEY, kinds).await
+    increment(redis, GENERATION_KEY, kinds, &[]).await
 }
 
 /// `kind`'s current counter, for a caller that wants a cheap stand-in for "has
@@ -310,15 +358,94 @@ pub async fn current(redis: &redis::Client, kind: CacheKind) -> Option<i64> {
     conn.hget(GENERATION_KEY, kind.as_str()).await.ok()
 }
 
-async fn increment(redis: &redis::Client, key: &str, kinds: &[CacheKind]) -> anyhow::Result<()> {
-    let mut conn = redis.bounded_connection().await?;
-    let mut pipe = redis::pipe();
-    pipe.atomic();
+/// The stream next to the counters hash `key`.
+fn stream_key(key: &str) -> String {
+    format!("{key}{STREAM_SUFFIX}")
+}
+
+/// Queue the bumps in `pipe`: a counter increment for each of `kinds` and a
+/// stream entry for each of `scoped`. The stream is trimmed by age as it is
+/// written, so it holds what a server that polls at all can still need.
+fn queue_bumps(
+    pipe: &mut redis::Pipeline,
+    key: &str,
+    kinds: &[CacheKind],
+    scoped: &[(CacheKind, Uuid)],
+) {
     for kind in kinds {
         pipe.hincr(key, kind.as_str(), 1).ignore();
     }
-    pipe.query_async::<()>(&mut conn).await?;
-    Ok(())
+    if scoped.is_empty() {
+        return;
+    }
+    let stream = stream_key(key);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let oldest = now.saturating_sub(STREAM_RETENTION.as_millis());
+    for (kind, tenant) in scoped {
+        pipe.cmd("XADD")
+            .arg(&stream)
+            .arg("MINID")
+            .arg("~")
+            .arg(format!("{oldest}-0"))
+            .arg("*")
+            .arg("k")
+            .arg(kind.as_str())
+            .arg("t")
+            .arg(tenant.to_string())
+            .ignore();
+        pipe.hincr(key, SEQ_FIELD, 1).ignore();
+    }
+}
+
+async fn increment(
+    redis: &redis::Client,
+    key: &str,
+    kinds: &[CacheKind],
+    scoped: &[(CacheKind, Uuid)],
+) -> anyhow::Result<()> {
+    let mut conn = redis.bounded_connection().await?;
+    let mut pipe = redis::pipe();
+    pipe.atomic();
+    queue_bumps(&mut pipe, key, kinds, scoped);
+    match pipe.query_async::<()>(&mut conn).await {
+        Ok(()) => Ok(()),
+        Err(e) if !scoped.is_empty() && !e.is_io_error() && !e.is_timeout() => {
+            // Redis refuses the stream commands (an ACL): bump the kinds
+            // whole, which every server reads.
+            let mut whole = kinds.to_vec();
+            for (kind, _) in scoped {
+                if !whole.contains(kind) {
+                    whole.push(*kind);
+                }
+            }
+            let mut pipe = redis::pipe();
+            pipe.atomic();
+            queue_bumps(&mut pipe, key, &whole, &[]);
+            pipe.query_async::<()>(&mut conn).await?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What a watcher tells a cache to drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Invalidation {
+    /// Everything of one kind, for every blog.
+    Kind(CacheKind),
+    /// One blog's entries of one kind; every other blog's stay.
+    Tenant(CacheKind, Uuid),
+}
+
+impl Invalidation {
+    /// The kind it concerns.
+    pub fn kind(self) -> CacheKind {
+        match self {
+            Invalidation::Kind(kind) | Invalidation::Tenant(kind, _) => kind,
+        }
+    }
 }
 
 /// What a clear callback says: `()` or `true` when the cache was cleared,
@@ -380,6 +507,25 @@ where
     Fut: Future<Output = O> + Send,
     O: ClearOutcome,
 {
+    // A scoped bump clears the whole kind for a watcher that cannot clear one
+    // blog's entries.
+    spawn_watcher_scoped_from(redis, baseline, move |invalidation| {
+        clear(invalidation.kind())
+    });
+}
+
+/// [`spawn_watcher_from`] for caches that can drop one blog's entries: `clear`
+/// gets an [`Invalidation::Tenant`] for a [`bump_tenant`], and may clear the
+/// whole kind instead when the kind's cache cannot tell a blog's entries.
+pub fn spawn_watcher_scoped_from<F, Fut, O>(
+    redis: redis::Client,
+    baseline: Option<Baseline>,
+    clear: F,
+) where
+    F: Fn(Invalidation) -> Fut + Send + 'static,
+    Fut: Future<Output = O> + Send,
+    O: ClearOutcome,
+{
     let seen = baseline.map(|Baseline(snapshot)| snapshot);
     match GLOBAL.get() {
         Some(global) if same_redis(&global.redis, &redis) => global.watch(seen, clear),
@@ -402,6 +548,8 @@ pub struct Generations {
     key: String,
     /// Kinds a bump from this process failed to reach Redis for.
     owed: Mutex<HashSet<CacheKind>>,
+    /// One blog's entries of a kind, likewise.
+    owed_scoped: Mutex<HashSet<(CacheKind, Uuid)>>,
     /// What [`Self::take_baseline`] read, for the first watcher to start from.
     baseline: Mutex<Option<Snapshot>>,
 }
@@ -416,11 +564,47 @@ struct Identity {
     replid: Option<String>,
 }
 
+/// Stream entries as Redis returns them: an id and its field and value list.
+type Entries = Vec<(String, Vec<String>)>;
+
+/// What one poll's transaction returned: `INFO server` and `INFO replication`
+/// when asked, the hash, the newest stream entry, and the entries from the
+/// position on.
+type RawPoll = (
+    Option<String>,
+    Option<String>,
+    HashMap<String, i64>,
+    Entries,
+    Entries,
+);
+
 /// What one poll read.
 struct Snapshot {
     identity: Option<Identity>,
     epoch: Option<i64>,
     counters: HashMap<String, i64>,
+    /// When it was read, to tell a gap longer than the stream keeps.
+    at: Instant,
+    /// The newest stream entry this read saw, whatever it was.
+    stream_last: Option<String>,
+    /// Where the next read of the stream starts, after this one: the last
+    /// entry taken, or the newest one there is.
+    pos: String,
+    /// The stream entries after the position this read started from.
+    scoped: Vec<(CacheKind, Uuid)>,
+    /// A stream entry this server cannot read (a kind it does not know), so
+    /// the read says nothing about which blog's entries changed.
+    unreadable: bool,
+    /// The read stopped at [`STREAM_BATCH`] entries and the stream has more.
+    more: bool,
+    /// The stream's entry count in the hash when this was read.
+    seq: i64,
+    /// How many stream entries this read took, readable or not.
+    taken: usize,
+    /// The count at `pos`: what the entries consumed so far add up to.
+    consumed: i64,
+    /// Whether the stream was read at all (not, when Redis refuses it).
+    streamed: bool,
 }
 
 impl Generations {
@@ -430,6 +614,7 @@ impl Generations {
             redis,
             key: key.into(),
             owed: Mutex::new(HashSet::new()),
+            owed_scoped: Mutex::new(HashSet::new()),
             baseline: Mutex::new(None),
         })
     }
@@ -442,16 +627,28 @@ impl Generations {
     /// [`bump_all`] against this hash:
     /// sent from a background task, owed when it fails.
     pub fn bump_all(self: &Arc<Self>, kinds: &[CacheKind]) {
+        self.send(kinds, &[]);
+    }
+
+    /// [`bump_tenant`] against this hash.
+    pub fn bump_tenant(self: &Arc<Self>, kind: CacheKind, tenant: Uuid) {
+        self.send(&[], &[(kind, tenant)]);
+    }
+
+    fn send(self: &Arc<Self>, kinds: &[CacheKind], scoped: &[(CacheKind, Uuid)]) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             // No runtime to send it from: owe it, for a poller to send.
             self.owe(kinds);
+            self.owe_scoped(scoped);
             return;
         };
         let this = Arc::clone(self);
         let kinds = kinds.to_vec();
+        let scoped = scoped.to_vec();
         handle.spawn(async move {
-            if let Err(e) = increment(&this.redis, &this.key, &kinds).await {
+            if let Err(e) = increment(&this.redis, &this.key, &kinds, &scoped).await {
                 this.owe(&kinds);
+                this.owe_scoped(&scoped);
                 warn!(
                     error = %e,
                     "failed to bump cache generations; this server sends the bump when Redis \
@@ -475,6 +672,19 @@ impl Generations {
         self.owed_set().extend(kinds.iter().copied());
     }
 
+    /// Whether this process owes a bump of `kind` for `tenant` alone.
+    pub fn owes_tenant(&self, kind: CacheKind, tenant: Uuid) -> bool {
+        self.owed_scoped_set().contains(&(kind, tenant))
+    }
+
+    fn owed_scoped_set(&self) -> std::sync::MutexGuard<'_, HashSet<(CacheKind, Uuid)>> {
+        self.owed_scoped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn owe_scoped(&self, scoped: &[(CacheKind, Uuid)]) {
+        self.owed_scoped_set().extend(scoped.iter().copied());
+    }
+
     /// [`take_baseline`] for this hash, kept for the next
     /// [`Self::spawn_watcher`].
     pub async fn take_baseline(&self) {
@@ -486,7 +696,10 @@ impl Generations {
     /// fails.
     async fn read_once(&self) -> Option<Snapshot> {
         let read = match self.redis.bounded_connection().await {
-            Ok(mut conn) => self.poll_with_fallback(&mut conn, &mut true).await,
+            Ok(mut conn) => {
+                self.poll_with_fallback(&mut conn, &mut true, &mut true, "0-0")
+                    .await
+            }
             Err(e) => Err(e),
         };
         match read {
@@ -510,6 +723,17 @@ impl Generations {
         Fut: Future<Output = O> + Send,
         O: ClearOutcome,
     {
+        self.spawn_watcher_scoped(move |invalidation| clear(invalidation.kind()));
+    }
+
+    /// [`spawn_watcher_scoped_from`] on this hash, from the baseline
+    /// [`Self::take_baseline`] kept, if any.
+    pub fn spawn_watcher_scoped<F, Fut, O>(self: &Arc<Self>, clear: F)
+    where
+        F: Fn(Invalidation) -> Fut + Send + 'static,
+        Fut: Future<Output = O> + Send,
+        O: ClearOutcome,
+    {
         let baseline = self
             .baseline
             .lock()
@@ -520,42 +744,53 @@ impl Generations {
 
     fn watch<F, Fut, O>(self: &Arc<Self>, baseline: Option<Snapshot>, clear: F)
     where
-        F: Fn(CacheKind) -> Fut + Send + 'static,
+        F: Fn(Invalidation) -> Fut + Send + 'static,
         Fut: Future<Output = O> + Send,
         O: ClearOutcome,
     {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut seen: Option<Snapshot> = baseline;
-            // Kinds whose last clear did not take effect.
-            let mut uncleared: HashSet<CacheKind> = HashSet::new();
+            // Invalidations whose clear reported failure: tried again on every poll.
+            let mut uncleared: HashSet<Invalidation> = HashSet::new();
+            // The last read left stream entries unread: read again at once.
+            let mut again = false;
             let mut conn = None;
             let mut failing = false;
             let mut ask_info = true;
+            let mut ask_stream = true;
             let mut warned_no_info = false;
             let mut tick = tokio::time::interval(poll_interval());
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
+                if !std::mem::take(&mut again) {
+                    tick.tick().await;
+                }
                 // A clear that failed is tried again on every poll, Redis or
                 // not: the change it was for is already in the past.
-                for kind in std::mem::take(&mut uncleared) {
-                    if !clear(kind).await.cleared() {
-                        uncleared.insert(kind);
+                for invalidation in std::mem::take(&mut uncleared) {
+                    if !clear(invalidation).await.cleared() {
+                        uncleared.insert(invalidation);
                     }
                 }
+                let after = seen.as_ref().map_or("0-0", |s| s.pos.as_str()).to_string();
                 let read = match conn.as_mut() {
-                    Some(c) => this.poll_with_fallback(c, &mut ask_info).await,
+                    Some(c) => {
+                        this.poll_with_fallback(c, &mut ask_info, &mut ask_stream, &after)
+                            .await
+                    }
                     None => match this.redis.bounded_connection().await {
                         Ok(mut c) => {
-                            let r = this.poll_with_fallback(&mut c, &mut ask_info).await;
+                            let r = this
+                                .poll_with_fallback(&mut c, &mut ask_info, &mut ask_stream, &after)
+                                .await;
                             conn = Some(c);
                             r
                         }
                         Err(e) => Err(e),
                     },
                 };
-                let current = match read {
+                let mut current = match read {
                     Ok(current) => current,
                     Err(e) => {
                         conn = None;
@@ -587,27 +822,99 @@ impl Generations {
                         true
                     }
                     Some(previous) => {
-                        let reset = current.epoch != previous.epoch
-                            || current.identity != previous.identity;
-                        if reset {
+                        if current.epoch != previous.epoch || current.identity != previous.identity
+                        {
                             info!(
                                 "Redis restarted, failed over or lost the cache generations; \
                                  clearing every cache"
                             );
+                            true
+                        } else if current.at.duration_since(previous.at) > STREAM_GAP_LIMIT {
+                            info!(
+                                "cache generations not read for longer than the stream of \
+                                 per blog bumps keeps; clearing every cache"
+                            );
+                            true
+                        } else if current.streamed && previous.streamed && {
+                            // Every entry added since the position must be there to
+                            // read: a shortfall is one the stream lost (trimmed
+                            // unread, or the key evicted).
+                            let added = current.seq - previous.consumed;
+                            if current.more {
+                                added <= current.taken as i64
+                            } else {
+                                added != current.taken as i64
+                            }
+                        } {
+                            info!(
+                                "the stream of per blog bumps lost entries; clearing every cache"
+                            );
+                            true
+                        } else if current.unreadable {
+                            info!("a per blog bump this server cannot read; clearing every cache");
+                            true
+                        } else {
+                            false
                         }
-                        reset
                     }
                 };
+                if reset {
+                    // Start the stream over from its newest entry, read in the
+                    // same transaction as the counters.
+                    current.pos = current
+                        .stream_last
+                        .clone()
+                        .unwrap_or_else(|| "0-0".to_string());
+                    current.more = false;
+                } else if let Some(previous) = &seen {
+                    current.consumed = if current.more {
+                        previous.consumed + current.taken as i64
+                    } else {
+                        current.seq
+                    };
+                }
+                // A kind that changed whole needs no per blog clear.
+                let mut whole: HashSet<CacheKind> = HashSet::new();
                 for kind in CacheKind::ALL {
                     let changed = reset
                         || seen.as_ref().is_some_and(|previous| {
                             current.counters.get(kind.as_str())
                                 != previous.counters.get(kind.as_str())
                         });
-                    if changed && !clear(kind).await.cleared() {
-                        uncleared.insert(kind);
+                    if changed {
+                        whole.insert(kind);
+                        if !clear(Invalidation::Kind(kind)).await.cleared() {
+                            uncleared.insert(Invalidation::Kind(kind));
+                        }
                     }
                 }
+                // Many blogs of one kind in one poll: the whole kind, which
+                // leaves no pending predicate behind in the cache.
+                let mut blogs: HashMap<CacheKind, HashSet<Uuid>> = HashMap::new();
+                for (kind, tenant) in &current.scoped {
+                    blogs.entry(*kind).or_default().insert(*tenant);
+                }
+                for (kind, tenants) in blogs {
+                    if !reset && !whole.contains(&kind) && tenants.len() > SCOPED_COLLAPSE {
+                        whole.insert(kind);
+                        if !clear(Invalidation::Kind(kind)).await.cleared() {
+                            uncleared.insert(Invalidation::Kind(kind));
+                        }
+                    }
+                }
+                let mut done: HashSet<(CacheKind, Uuid)> = HashSet::new();
+                if !reset {
+                    for (kind, tenant) in std::mem::take(&mut current.scoped) {
+                        if whole.contains(&kind) || !done.insert((kind, tenant)) {
+                            continue;
+                        }
+                        let invalidation = Invalidation::Tenant(kind, tenant);
+                        if !clear(invalidation).await.cleared() {
+                            uncleared.insert(invalidation);
+                        }
+                    }
+                }
+                again = current.more;
                 seen = Some(current);
             }
         });
@@ -620,67 +927,113 @@ impl Generations {
         &self,
         conn: &mut crate::redis_conn::SharedConnection,
         ask_info: &mut bool,
+        ask_stream: &mut bool,
+        after: &str,
     ) -> redis::RedisResult<Snapshot> {
-        match self.poll(conn, *ask_info).await {
-            Err(e)
-                if *ask_info
-                    && !(e.is_io_error()
-                        || e.is_timeout()
-                        || e.is_connection_dropped()
-                        || e.is_connection_refusal()) =>
-            {
-                *ask_info = false;
-                self.poll(conn, false).await
-            }
-            other => other,
+        let command_error = |e: &redis::RedisError| {
+            !(e.is_io_error()
+                || e.is_timeout()
+                || e.is_connection_dropped()
+                || e.is_connection_refusal())
+        };
+        let mut read = self.poll(conn, *ask_info, *ask_stream, after).await;
+        if matches!(&read, Err(e) if *ask_info && command_error(e)) {
+            *ask_info = false;
+            read = self.poll(conn, false, *ask_stream, after).await;
         }
+        if matches!(&read, Err(e) if *ask_stream && command_error(e)) {
+            *ask_stream = false;
+            warn!(
+                "Redis refuses the stream commands, so a write on one blog clears that kind \
+                 for every blog; allow XADD, XRANGE and XREVRANGE for this Redis user"
+            );
+            read = self.poll(conn, *ask_info, false, after).await;
+        }
+        read
     }
 
     /// One poll, in one round trip and one transaction: send what this
     /// process owes, read which Redis process answers and in which role, set
-    /// the epoch if it is missing, and read the hash.
+    /// the epoch if it is missing, read the hash, and read the stream of
+    /// per blog bumps from the entry after `after`.
     async fn poll(
         &self,
         conn: &mut crate::redis_conn::SharedConnection,
         with_info: bool,
+        with_stream: bool,
+        after: &str,
     ) -> redis::RedisResult<Snapshot> {
-        let owed: Vec<CacheKind> = std::mem::take(&mut *self.owed_set()).into_iter().collect();
+        let mut owed: Vec<CacheKind> = std::mem::take(&mut *self.owed_set()).into_iter().collect();
+        let mut owed_scoped: Vec<(CacheKind, Uuid)> = std::mem::take(&mut *self.owed_scoped_set())
+            .into_iter()
+            .collect();
+        if owed_scoped.len() > OWED_SCOPED_LIMIT || !with_stream {
+            // An outage that touched many blogs (or a Redis without streams):
+            // send whole kind bumps, a bounded transaction that is only ever
+            // too thorough.
+            for (kind, _) in std::mem::take(&mut owed_scoped) {
+                if !owed.contains(&kind) {
+                    owed.push(kind);
+                }
+            }
+        }
         // Positive and never zero.
         let fresh_epoch = (rand::random::<i64>() & i64::MAX) | 1;
+        let stream = stream_key(&self.key);
         let mut pipe = redis::pipe();
         pipe.atomic();
-        for kind in &owed {
-            pipe.hincr(&self.key, kind.as_str(), 1).ignore();
-        }
+        queue_bumps(&mut pipe, &self.key, &owed, &owed_scoped);
         if with_info {
             pipe.cmd("INFO").arg("server");
             pipe.cmd("INFO").arg("replication");
         }
         pipe.hset_nx(&self.key, EPOCH_FIELD, fresh_epoch).ignore();
         pipe.hgetall(&self.key);
-        let read: redis::RedisResult<(Option<String>, Option<String>, HashMap<String, i64>)> =
-            if with_info {
-                pipe.query_async::<(String, String, HashMap<String, i64>)>(conn)
-                    .await
-                    .map(|(server, replication, counters)| {
-                        (Some(server), Some(replication), counters)
-                    })
-            } else {
-                pipe.query_async::<(HashMap<String, i64>,)>(conn)
-                    .await
-                    .map(|(counters,)| (None, None, counters))
-            };
-        let (server, replication, counters) = match read {
+        // The newest entry, and the entries from `after` on (inclusive, which
+        // every Redis with streams takes; `after` itself is dropped below).
+        if with_stream {
+            pipe.cmd("XREVRANGE")
+                .arg(&stream)
+                .arg("+")
+                .arg("-")
+                .arg("COUNT")
+                .arg(1);
+            pipe.cmd("XRANGE")
+                .arg(&stream)
+                .arg(after)
+                .arg("+")
+                .arg("COUNT")
+                .arg(STREAM_BATCH + 2);
+        } else {
+            // Without stream access: two reads of a key that is never there.
+            let none = format!("{stream}:off");
+            pipe.cmd("LRANGE").arg(&none).arg(0).arg(0);
+            pipe.cmd("LRANGE").arg(&none).arg(0).arg(0);
+        }
+        let read: redis::RedisResult<RawPoll> = if with_info {
+            pipe.query_async::<(String, String, HashMap<String, i64>, Entries, Entries)>(conn)
+                .await
+                .map(|(server, replication, counters, newest, entries)| {
+                    (Some(server), Some(replication), counters, newest, entries)
+                })
+        } else {
+            pipe.query_async::<(HashMap<String, i64>, Entries, Entries)>(conn)
+                .await
+                .map(|(counters, newest, entries)| (None, None, counters, newest, entries))
+        };
+        let (server, replication, counters, newest, entries) = match read {
             Ok(read) => read,
             Err(e) => {
                 // The transaction did not run, so neither did the bumps.
                 self.owe(&owed);
+                self.owe_scoped(&owed_scoped);
                 return Err(e);
             }
         };
-        if !owed.is_empty() {
+        if !owed.is_empty() || !owed_scoped.is_empty() {
             info!(
                 kinds = ?owed.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                blog_bumps = owed_scoped.len(),
                 "sent the cache generation bumps owed since Redis was unreachable"
             );
         }
@@ -691,12 +1044,66 @@ impl Generations {
             }),
             _ => None,
         };
+        let stream_last = newest.into_iter().next().map(|(id, _)| id);
+        let mut scoped = Vec::new();
+        let mut unreadable = false;
+        let mut more = false;
+        // Where the next read starts: the newest entry there is, or, when
+        // this read stopped short of it, the last entry taken.
+        let mut last_taken = None;
+        let mut taken = 0;
+        for (id, fields) in entries.into_iter().filter(|(id, _)| id != after) {
+            if taken >= STREAM_BATCH {
+                more = true;
+                break;
+            }
+            match parse_entry(&fields) {
+                Some(entry) => scoped.push(entry),
+                None => unreadable = true,
+            }
+            taken += 1;
+            last_taken = Some(id);
+        }
+        // A first read has no position to be behind: it starts at the newest.
+        if after == "0-0" && more {
+            // More than a batch before any position: no telling which blogs.
+            more = false;
+            unreadable = true;
+        }
+        let pos = match (more, last_taken) {
+            (true, Some(id)) => id,
+            _ => stream_last.clone().unwrap_or_else(|| after.to_string()),
+        };
+        let counters_seq = counters.get(SEQ_FIELD).copied().unwrap_or(0);
         Ok(Snapshot {
             identity,
             epoch: counters.get(EPOCH_FIELD).copied(),
             counters,
+            at: Instant::now(),
+            stream_last,
+            pos,
+            scoped,
+            unreadable,
+            more,
+            seq: counters_seq,
+            taken,
+            consumed: counters_seq,
+            streamed: with_stream,
         })
     }
+}
+
+/// The kind and blog a stream entry's fields (`k`, kind; `t`, blog) name.
+fn parse_entry(fields: &[String]) -> Option<(CacheKind, Uuid)> {
+    let (mut kind, mut tenant) = (None, None);
+    for pair in fields.chunks_exact(2) {
+        match pair[0].as_str() {
+            "k" => kind = CacheKind::from_name(&pair[1]),
+            "t" => tenant = Uuid::parse_str(&pair[1]).ok(),
+            _ => {}
+        }
+    }
+    Some((kind?, tenant?))
 }
 
 /// The value of the `name:` line of an `INFO` section.
