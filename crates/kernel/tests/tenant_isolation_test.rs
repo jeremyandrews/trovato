@@ -12827,17 +12827,12 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
         let item_a = create_item(app, "bg62 blog a item", admin).await;
         let item_b = create_item(app, "bg62 blog b item", admin).await;
         for (item, tenant) in [(item_a, blog_a), (item_b, blog_b)] {
-            for sql in [
-                "UPDATE item SET tenant_id = $1 WHERE id = $2",
-                "UPDATE item_revision SET tenant_id = $1 WHERE item_id = $2",
-            ] {
-                sqlx::query(sql)
-                    .bind(tenant)
-                    .bind(item)
-                    .execute(&app.db)
-                    .await
-                    .expect("move the item onto its blog");
-            }
+            sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+                .bind(tenant)
+                .bind(item)
+                .execute(&app.db)
+                .await
+                .expect("move the item onto its blog");
         }
         {
             let db = app.db.clone();
@@ -12845,7 +12840,7 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
                 for sql in [
                     "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id IN \
                      (SELECT id::text FROM item WHERE tenant_id = ANY($1))",
-                    "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
+                    "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE tenant_id = ANY($1))",
                     "DELETE FROM item WHERE tenant_id = ANY($1)",
                     "DELETE FROM tenant WHERE id = ANY($1)",
                 ] {

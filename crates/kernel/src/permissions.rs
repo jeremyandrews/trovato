@@ -376,7 +376,7 @@ impl PermissionService {
     }
 
     /// Clear this server's cache of one blog's entries, and no other blog's:
-    /// what another server's [`bump_tenant`] does here. Entries made outside
+    /// what another server's `bump_tenant` does here. Entries made outside
     /// any blog's request (no blog in the key) go too: they cannot be told
     /// from the blog's.
     pub fn clear_local_tenant(&self, tenant: Uuid) {
