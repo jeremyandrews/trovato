@@ -142,7 +142,11 @@ fn missing_wasm_file_error() {
         PluginRuntime::new(&PluginConfig::default()).expect("Failed to create runtime");
 
     // Create a temp directory with only .info.toml
-    let temp_dir = std::env::temp_dir().join("trovato_test_plugin");
+    let scratch = tempfile::Builder::new()
+        .prefix("trovato_test_plugin_")
+        .tempdir()
+        .expect("a scratch directory");
+    let temp_dir = scratch.path().to_path_buf();
     std::fs::create_dir_all(&temp_dir).ok();
     std::fs::write(
         temp_dir.join("test.info.toml"),
@@ -172,7 +176,11 @@ fn invalid_info_toml_error() {
     let mut runtime =
         PluginRuntime::new(&PluginConfig::default()).expect("Failed to create runtime");
 
-    let temp_dir = std::env::temp_dir().join("trovato_test_invalid");
+    let scratch = tempfile::Builder::new()
+        .prefix("trovato_test_invalid_")
+        .tempdir()
+        .expect("a scratch directory");
+    let temp_dir = scratch.path().to_path_buf();
     std::fs::create_dir_all(&temp_dir).ok();
     std::fs::write(
         temp_dir.join("invalid.info.toml"),
@@ -198,7 +206,11 @@ fn unknown_tap_rejected() {
     let mut runtime =
         PluginRuntime::new(&PluginConfig::default()).expect("Failed to create runtime");
 
-    let temp_dir = std::env::temp_dir().join("trovato_test_unknown_tap");
+    let scratch = tempfile::Builder::new()
+        .prefix("trovato_test_unknown_tap_")
+        .tempdir()
+        .expect("a scratch directory");
+    let temp_dir = scratch.path().to_path_buf();
     std::fs::create_dir_all(&temp_dir).ok();
     std::fs::write(
         temp_dir.join("bad.info.toml"),
@@ -907,7 +919,11 @@ fn load_rejects_undeclared_host_import_with_declarative_error() {
         ("empty", "\n[capabilities]\nhost_interfaces = []\n"),
     ] {
         let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("runtime");
-        let dir = std::env::temp_dir().join(format!("trovato_wasm1_undeclared_{label}"));
+        let scratch = tempfile::Builder::new()
+            .prefix(&format!("trovato_wasm1_undeclared_{label}_"))
+            .tempdir()
+            .expect("a scratch directory");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(&dir).ok();
         std::fs::write(
             dir.join("dbplug.info.toml"),
@@ -941,7 +957,11 @@ fn load_admits_declared_host_import() {
       (memory (export "memory") 1))
     "#;
     let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("runtime");
-    let dir = std::env::temp_dir().join("trovato_wasm1_declared_ok");
+    let scratch = tempfile::Builder::new()
+        .prefix("trovato_wasm1_declared_ok_")
+        .tempdir()
+        .expect("a scratch directory");
+    let dir = scratch.path().to_path_buf();
     std::fs::create_dir_all(&dir).ok();
     std::fs::write(
         dir.join("dbplug.info.toml"),

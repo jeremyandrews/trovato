@@ -1,0 +1,86 @@
+# B575m: fixed paths under the system temporary directory
+
+`e2e_invocation_test::caller_gate_rejects_undeclared_plugin_api_at_load` wrote
+its plugin fixture to `std::env::temp_dir().join("trovato_e2e_bystander_gate")`,
+loaded it and removed the directory. Two test processes on one machine (two
+local shard lanes with their own target directories, a flake hunt, two
+worktrees) share one temporary directory, so both wrote, read and removed the
+same path. When one removed it between the other's write and its load, the
+other failed with a load error that had nothing to do with the caller gate.
+CI gives each shard a runner of its own, so CI never ran two copies at once.
+
+The test was not alone. The inventory below is every place in the
+workspace's Rust code (`crates/` and `plugins/`, test modules and test
+targets) that names the system temporary directory, from
+
+```sh
+git ls-files 'crates/*.rs' 'plugins/*.rs' | xargs grep -nE 'temp_dir\(\)|"/tmp'
+```
+
+read statement by statement (the name is often built on the lines after
+`temp_dir()`).
+
+## Fixed paths, made unique by this change
+
+Each now takes a `tempfile` directory of its own, removed when the test ends,
+including when it panics. Assertions are unchanged.
+
+| File | Fixed path | Written | Removed before |
+| --- | --- | --- | --- |
+| `crates/kernel/tests/e2e_invocation_test.rs` | `trovato_e2e_bystander_gate` | plugin manifest and `.wasm` | yes, after the load |
+| `crates/kernel/tests/plugin_test.rs` (`missing_wasm_file_error`) | `trovato_test_plugin` | manifest | only when the test passed |
+| `crates/kernel/tests/plugin_test.rs` (`invalid_info_toml_error`) | `trovato_test_invalid` | manifest | only when the test passed |
+| `crates/kernel/tests/plugin_test.rs` (`unknown_tap_rejected`) | `trovato_test_unknown_tap` | manifest | only when the test passed |
+| `crates/kernel/tests/plugin_test.rs` (`load_rejects_undeclared_host_import_with_declarative_error`) | `trovato_wasm1_undeclared_none`, `_empty` | manifest and module | only when the test passed |
+| `crates/kernel/tests/plugin_test.rs` (`load_admits_declared_host_import`) | `trovato_wasm1_declared_ok` | manifest and module | only when the test passed |
+| `crates/kernel/tests/plugin_blog_tables_test.rs` (`cli`) | the temporary directory itself, as the `trovato` command's working directory | nothing known, but the command could | not applicable |
+| `crates/kernel/src/host/plugin_api.rs` (`runtime_with_fixture`) | `trovato_invoke_fixture_<name>` | manifest and module | never: left behind |
+| `crates/kernel/src/tap/dispatcher.rs` (`load_wat_plugin`) | `trovato_wasm4_<name>` | manifest and module | yes, after the load |
+| `crates/kernel/src/plugin/db_policy.rs` (two tests) | `trovato_db_policy_protected_claim`, `trovato_db_policy_derive` | migration files | only when the test passed |
+| `crates/kernel/src/plugin/runtime.rs` | `trovato_plugins_definitely_absent` | removed, must not exist | not applicable |
+| `crates/kernel/src/routes/static_files.rs` | `trovato_static_definitely_absent_dir` | removed, must not exist | not applicable |
+| `crates/kernel/src/theme/engine.rs` | `trovato_tpl_definitely_absent_dir` | removed, must not exist | not applicable |
+
+The three "definitely absent" tests removed a fixed path to be sure it did
+not exist, so a second process could have its own copy removed under it, or
+one could create it in between. They now name a child of a fresh `tempfile`
+directory that is never created.
+
+The unit tests in `plugin_api.rs` and `dispatcher.rs` share a name per fixture
+across tests in one process too (`runtime_with_fixture("echo", ...)` from
+several tests at once), so they could collide inside one `cargo test` run,
+not only across two.
+
+## Unique already, left alone
+
+A `Uuid` in the name (most integration tests), or the process id:
+
+| File | Name | Why it is safe |
+| --- | --- | --- |
+| `crates/kernel/tests/plugin_blog_tables_test.rs` (`a_unique_key_that_only_includes_tenant_id_is_widened`) | `bg54_inc_<Uuid suffix>` | the table name, built with a `Uuid` on the line before; allow listed |
+| `crates/kernel/tests/record_gather_projection_test.rs` | `recproj_import_<Uuid>_config` | `query_id` carries a `Uuid`; allow listed |
+| `crates/kernel/src/config_storage/yaml.rs` | `trovato_test_<name>_<counter>_<pid>` | process id and a per process counter |
+| `crates/kernel/src/style_src_guard_tests.rs` (two tests) | `style_guard_<pid>`, `style_guard_allow_<pid>` | process id, one name per test, removed |
+| `crates/kernel/tests/admin_shell_test.rs` | `b107_site_theme_<pid>` | process id, one test, removed |
+| `crates/pagefind-harness/tests/tokenizer_parity.rs` | `b216-stress-<pid>` | process id, one test, removed |
+| `crates/kernel-test-common/src/lib.rs` | `trovato-test-pagefind-<pid>` | process id; one directory per test process by design |
+
+Two `"/tmp/..."` strings name no path on disk and are allow listed:
+`LocalFileStorage::new("/tmp/uploads", ...)` in `crates/kernel/src/file/storage.rs`
+only builds a public URL, and `files = ["/tmp/malicious.sql"]` in
+`crates/kernel/src/plugin/info_parser.rs` is a manifest the parser must refuse.
+The `/tmp` paths in `crates/kernel/tests/cluster_test.rs` are inside the
+cluster's containers, each run's own.
+
+Outside the scope of the check: `benchmarks/` (not tests;
+`field-bench-saves-<db name>` and `tp6-cold-test-<pid>`).
+
+## The guard
+
+`scripts/test-temp-paths-check.sh` reads every tracked `.rs` file under
+`crates/` and `plugins/` and fails on a statement that names `temp_dir()` or a
+`"/tmp` literal without a `Uuid`, `uuid::`, `std::process::id()` or `tempfile`
+in it. A line that has to stay is listed, with its reason, in
+`scripts/test-temp-paths-allowlist.txt`; an entry that no longer matches fails
+too. It runs in the local gate (`scripts/pre-commit-check.sh`) and in CI (the
+Unit tests job), and `scripts/ci-scripts-test.sh` tests it.

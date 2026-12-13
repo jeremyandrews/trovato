@@ -807,7 +807,11 @@ mod tests {
     /// `runtime`, returning the compiled handle. The fixture imports no host
     /// interfaces, so it loads under deny-all (`capabilities: None`).
     fn load_wat_plugin(runtime: &mut PluginRuntime, name: &str, wat: &str) -> Arc<CompiledPlugin> {
-        let dir = std::env::temp_dir().join(format!("trovato_wasm4_{name}"));
+        let scratch = tempfile::Builder::new()
+            .prefix(&format!("trovato_wasm4_{name}_"))
+            .tempdir()
+            .expect("a scratch directory");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(format!("{name}.info.toml")),

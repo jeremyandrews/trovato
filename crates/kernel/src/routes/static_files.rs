@@ -540,8 +540,8 @@ mod tests {
     async fn missing_directory_is_tolerated() {
         let kernel = scratch_root("kernel_missing");
         write_asset(&kernel, "css/theme.css", "KERNEL");
-        let absent = std::env::temp_dir().join("trovato_static_definitely_absent_dir");
-        std::fs::remove_dir_all(&absent).ok();
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let absent = scratch.path().join("definitely_absent");
 
         let dirs = vec![kernel.clone(), absent];
         let (_, content) = resolve_static_file(&dirs, "css/theme.css")
