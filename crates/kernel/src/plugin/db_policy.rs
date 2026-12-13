@@ -466,7 +466,11 @@ mod tests {
     fn derive_drops_a_protected_table_a_migration_claims() {
         use crate::plugin::info_parser::{MigrationConfig, PluginCapabilities, TapConfig};
 
-        let dir = std::env::temp_dir().join("trovato_db_policy_protected_claim");
+        let scratch = tempfile::Builder::new()
+            .prefix("trovato_db_policy_protected_claim_")
+            .tempdir()
+            .expect("a scratch directory");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(dir.join("migrations")).unwrap();
         std::fs::write(
             dir.join("migrations/001_claim.sql"),
@@ -617,7 +621,11 @@ mod tests {
     fn derive_unions_migration_tables_with_manifest_db_tables() {
         use crate::plugin::info_parser::{MigrationConfig, PluginCapabilities, TapConfig};
 
-        let dir = std::env::temp_dir().join("trovato_db_policy_derive");
+        let scratch = tempfile::Builder::new()
+            .prefix("trovato_db_policy_derive_")
+            .tempdir()
+            .expect("a scratch directory");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(dir.join("migrations")).unwrap();
         std::fs::write(
             dir.join("migrations/001_init.sql"),

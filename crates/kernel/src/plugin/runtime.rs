@@ -1365,8 +1365,8 @@ mod tests {
     async fn absent_directory_on_the_path_is_skipped() {
         let real = scratch_plugins_root("real");
         write_plugin(&real, "present", "1.0.0");
-        let absent = std::env::temp_dir().join("trovato_plugins_definitely_absent");
-        std::fs::remove_dir_all(&absent).ok();
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let absent = scratch.path().join("definitely_absent");
 
         let found = PluginRuntime::discover_plugins(&[absent, real.clone()]).await;
         assert!(found.contains_key("present"));

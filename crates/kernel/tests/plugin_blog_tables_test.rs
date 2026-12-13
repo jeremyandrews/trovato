@@ -1246,10 +1246,13 @@ fn an_update_never_sets_the_blog() {
 async fn cli(args: &[&str]) -> Result<Vec<(String, u64)>, String> {
     trovato_test_utils::env::load_dotenv();
     let root = common::project_root();
+    // A working directory of its own, never the shared temporary directory
+    // (B575m), removed when the command has finished.
+    let cwd = tempfile::tempdir().expect("a scratch working directory");
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
         .args(args)
         .env_clear()
-        .current_dir(std::env::temp_dir())
+        .current_dir(cwd.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env(
             "DATABASE_URL",

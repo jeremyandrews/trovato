@@ -462,8 +462,11 @@ mod tests {
     /// imports it, keeping the callee-gate (`public_functions`) tests focused on
     /// the callee axis.
     fn runtime_with_fixture(name: &str, wat: &str, capabilities: Option<&[&str]>) -> PluginRuntime {
-        let dir = std::env::temp_dir().join(format!("trovato_invoke_fixture_{name}"));
-        std::fs::remove_dir_all(&dir).ok();
+        let scratch = tempfile::Builder::new()
+            .prefix(&format!("trovato_invoke_fixture_{name}_"))
+            .tempdir()
+            .expect("a scratch directory");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(&dir).expect("create fixture dir");
 
         // WASM-1 caller gate: declare plugin-api iff the module imports it.
