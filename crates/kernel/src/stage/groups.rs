@@ -588,7 +588,10 @@ impl StageReview {
                         return Some((on.to_string(), on.to_string()));
                     }
                     if let Some(d) = decisions.iter().find(|d| d.conflict_key == on) {
-                        return Some((d.label.clone(), format!("#{}", d.anchor)));
+                        return Some((
+                            format!("the decision on {}", d.label),
+                            format!("#{}", d.anchor),
+                        ));
                     }
                     entries()
                         .find(|other| other.conflict_key.as_deref() == Some(on))

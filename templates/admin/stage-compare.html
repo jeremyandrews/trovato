@@ -2,7 +2,7 @@
 {% import "admin/macros/diff.html" as diff %}
 
 {% block page_title %}{{ t(s="Compare with Live: {label}", label=compared.entry.label) }}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{{ t(s="What publishing {stage} changes for this entry, field by field: Live on the left, the stage on the right.", stage=stage.label) }}</p>{% endblock page_intro %}
+{% block page_intro %}<p class="page-intro">{{ t(s="What publishing {stage} changes for this entry, field by field: struck through text is on Live and goes, underlined text is staged and comes.", stage=stage.label) }}</p>{% endblock page_intro %}
 {% block page_actions %}<a href="/admin/content/stages/{{ stage.id }}" class="button">{{ t(s="Back to review") }}</a>{% endblock page_actions %}
 
 {% block content %}

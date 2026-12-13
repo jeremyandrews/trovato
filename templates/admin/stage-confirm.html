@@ -39,7 +39,7 @@
             <label for="delete_stage">{{ t(s="Delete this stage after publishing") }}</label>
         </div>
         {% endif %}
-        <div class="form-actions">
+        <div class="stage-actions">
             <input type="submit" class="button button--primary" value="{{ t(s="Publish to Live") }}">
             <a class="button button--secondary" href="/admin/content/stages/{{ stage.id }}{% if back_query %}?{{ back_query }}{% endif %}">{{ t(s="Back to review") }}</a>
         </div>

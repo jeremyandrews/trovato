@@ -31,7 +31,7 @@
     <ul class="stage-entries">
         {% for entry in group.entries %}
         <li>
-            {% if entry.outcome == "held_back" %}<span class="stage-outcome stage-outcome--held">{{ t(s="Held back") }}</span>{% elif entry.outcome == "removed" %}<span class="stage-outcome">{{ t(s="Removed with its item") }}</span>{% else %}<span class="stage-outcome stage-outcome--published">{{ t(s="Published") }}</span>{% endif %}
+            {% if entry.outcome == "held_back" %}<span class="stage-outcome stage-outcome--held">{{ t(s="Held back") }}</span>{% elif entry.outcome == "removed" %}<span class="stage-outcome">{{ t(s="Removed with its item") }}</span>{% else %}<span class="stage-outcome stage-outcome--published">{{ t(s="Published") }}</span>{% endif %}:
             <span class="stage-change">{% if entry.change == "new" %}{{ t(s="New") }}{% elif entry.change == "changed" %}{{ t(s="Changed") }}{% else %}{{ t(s="Deleted") }}{% endif %}</span>
             <strong>{{ entry.label }}</strong>
         </li>
