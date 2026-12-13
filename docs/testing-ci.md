@@ -321,13 +321,16 @@ the source can see.
    item, config key, tenant or schema it changes, under a name no other test
    and no second copy of itself will use, and removes it when it ends, pass or
    fail. Never change a shared fixture account or row (the shared anonymous
-   author, the stock `page` type, a site setting) without holding it for the
-   test's whole turn. Helpers: `common::username(prefix)` for an account,
-   `common::owned_name(prefix)` for any other row's key,
-   `common::create_test_role` for a role, `common::defer_cleanup` to remove
-   what the test made (registered where it makes it), and
-   `common::hold_until_cleanup` for a file level lock on site wide state.
-   Count or list only the rows the test made, never every row in a table.
+   author, the stock `page` type). A test that must change site wide state (a
+   site setting every request reads) holds
+   `common::hold_across_processes(&app.db, "<the state>")` for its whole turn,
+   and so does every other test that changes that state: a file level
+   `static` mutex with `common::hold_until_cleanup` holds off the tests of one
+   process only, and the gate runs two. Helpers: `common::username(prefix)`
+   for an account, `common::owned_name(prefix)` for any other row's key,
+   `common::create_test_role` for a role, and `common::defer_cleanup` to
+   remove what the test made (registered where it makes it). Count or list
+   only the rows the test made, never every row in a table.
 2. **A test owns its temporary directory.** `tempfile::tempdir()` gives it one
    that is removed when the test ends, also on a panic. Never a fixed name
    under `std::env::temp_dir()` or `/tmp`: two processes on one machine (two
@@ -365,17 +368,23 @@ the source can see.
 - every test of an integration test file whose helpers or fixtures it changes
   (any changed line outside a test function), a module a target includes
   (`mod agent_guide;`) counting as part of the target;
-- every test of a unit test module whose helpers it changes, and for a test
-  only helper module (`#[cfg(test)] mod test_log;`), the unit tests of the
-  package that use what changed;
+- every test of a unit test module whose helpers it changes (each module of a
+  file on its own), the tests of a file that use a `#[cfg(test)]` helper
+  outside its test modules, and for a test only helper module
+  (`#[cfg(test)] mod test_log;`), the unit tests of the package that use what
+  changed;
 - every test of each integration file that uses an item changed in a shared
   helper (`crates/kernel-test-common`, `crates/test-utils`, `tests/common/`),
-  directly or through another helper item that calls it;
-- every test of each file that names a changed fixture that is not Rust: a
-  data file under `tests/` (by its name or a directory it is in) or a test
-  plugin (`plugins/test_*`).
+  directly or through another helper item that calls it, and those crates'
+  own unit tests as above;
+- every test of each file that names a changed, added or deleted fixture that
+  is not Rust: a data file under `tests/` (by its name or a directory it is
+  in) or a test plugin (`plugins/test_*`).
 
-A change only to comments or whitespace selects nothing, and nor does
+Where code was removed, the lines there now count as changed whatever they
+hold, so a statement commented out or deleted between two blank lines
+selects its test. A change that only adds or edits comments or whitespace
+selects nothing, and nor does
 production code outside test modules. Doc tests, the Playwright specs under
 `tests/` and the scripts' own tests are not the gate's: their own jobs run
 them. It prints the selection, then runs it:
@@ -386,13 +395,16 @@ them. It prints the selection, then runs it:
   target at a time, its two copies together.
 - Each process runs the selected tests with the rest of their target beside
   them (a target over 20 s in `.config/ci-test-weights.txt` runs only its
-  selected tests, so twenty runs fit the budget), at `--test-threads` of the
+  selected tests, so twenty runs fit the budget; a unit test, the rest of its
+  file's module), at `--test-threads` of the
   machine's cores, in a shuffled order: libtest's `--shuffle-seed`, one per
   lane and run, from one base seed it prints.
 - One failure fails the gate, which stops after that run and prints the test,
   whether it was selected or beside the selection, the run, the lane, the
-  seed, the command that reproduces it and the output.
-  `FLAKE_GATE_SEED=<base seed> ./scripts/flake-gate.sh` repeats the orders.
+  seed, the whole command that reproduces it and the output; every process's
+  output stays in a directory of its own, which it names (in CI, the job's
+  `flake-gate-logs` artifact). `FLAKE_GATE_SEED=<base seed>` before the
+  printed whole gate command repeats the orders.
 - Over 40 selected tests, a printed seeded sample of 40 runs 20 times and the
   rest 5. No selected test runs fewer than 5 times; a test the selection names
   but the binary does not list fails the gate. An `#[ignore]` test, which CI
@@ -406,10 +418,13 @@ still a failure: either the new test disturbs its neighbour (a shared row, a
 global setting), or the neighbour was already flaky, which the output and a
 run on `main` tell apart. Fix the test, not the gate.
 
-In CI it is the *Flake gate* job, required for merge. It runs the flake lint
+In CI it is the *Flake gate* check, required for merge, from its own
+workflow (`.github/workflows/flake-gate.yml`) with no path filter, so a pull
+request CI's Markdown filter skips still reports it. It runs the flake lint
 and the gate's own tests (`scripts/flake_gate_test.py`), selects, and stops
-there in seconds when nothing is selected; otherwise it runs from Build tests'
-prebuilt binaries, as a Test shard does, with the Test job's services and
+there in seconds when nothing is selected; otherwise it waits for the CI
+run of the same commit and runs from its Build tests' prebuilt binaries, as a
+Test shard does (`scripts/ci-wait-prebuilt.sh`), with the Test job's services and
 switches (pgvector, the Pagefind CLI, MinIO), and builds only a selected unit
 test. Locally, `./scripts/pre-commit-check.sh --full` runs it last; it builds
 what it selected and needs Postgres and Redis (`DATABASE_URL`, `REDIS_URL`)

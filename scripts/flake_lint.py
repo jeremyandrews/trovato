@@ -17,13 +17,15 @@
    test cannot find an extension missing and return quietly.
 
 2. A fixed path under the system temporary directory: `temp_dir()` (or
-   `TMPDIR`) joined with a string literal alone, or a `"/tmp/..."`,
+   `TMPDIR`) joined with a string literal alone, directly or through a
+   `let` binding of `temp_dir()`, or a `"/tmp/..."`,
    `"/var/tmp/..."` or `"/private/tmp/..."` literal. Two processes on one
    machine share that directory, so one removes what the other is using.
    `tempfile::tempdir()` gives a test a directory of its own.
 
 Scope: every `.rs` file under crates/ and plugins/ (check 1: test files, the
-shared test helpers and `#[cfg(test)]` modules). A line that must stay is
+shared test helpers, `#[cfg(test)]` modules and the files a parent declares
+as one). A line that must stay is
 listed in scripts/flake-lint-allowlist.txt as `<path>|<text on the line> #
 reason`; an entry that matches nothing is reported, not failed, so a fix
 merged elsewhere never turns this red. Exit 1 on a finding, 0 otherwise.
@@ -37,7 +39,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from flake_gate import code_only, parse_items  # noqa: E402
+from flake_gate import _declared_test_module, code_only, parse_items  # noqa: E402
 
 REQUIRE_SWITCH = re.compile(
     r"\bTROVATO_[A-Z0-9_]*REQUIRE[A-Z0-9_]*\b|\b[A-Z0-9_]*_REQUIRE_[A-Z0-9_]*\b|\bREQUIRE_[A-Z0-9_]*_ENV\b"
@@ -52,10 +54,32 @@ TEMP_JOIN = re.compile(
     r"\.\s*join\s*\(\s*\"[^\"{}]*\"\s*\)"
 )
 TMP_LITERAL = re.compile(r"\"(?:/private)?/(?:var/)?tmp/[^\"]*\"")
+# The same, in two statements: `let root = std::env::temp_dir();` and later
+# `root.join("fixed")`.
+TEMP_BIND = re.compile(
+    r"\blet\s+(?:mut\s+)?([a-z_][A-Za-z0-9_]*)\s*(?::[^=;]*)?=\s*(?:[A-Za-z_]\w*\s*::\s*)*temp_dir\s*\(\s*\)\s*;"
+)
 
 
-def test_scope(path: str) -> bool:
-    return "/tests/" in path or path.startswith(("crates/kernel-test-common/", "crates/test-utils/"))
+def bound_temp_joins(code: str) -> list[int]:
+    """Offsets of `<name>.join("literal")` after `let <name> = temp_dir();`."""
+    out = []
+    for b in TEMP_BIND.finditer(code):
+        use = re.compile(r"(?<![.\w])" + re.escape(b.group(1)) + r"\s*\.\s*join\s*\(\s*\"[^\"{}]*\"\s*\)")
+        out.extend(m.start() for m in use.finditer(code, b.end()))
+    return out
+
+
+def test_scope(root: Path, path: str) -> bool:
+    """Whether the whole file is test code: under a `tests/` directory, a
+    shared test helper, a `src/` file named as tests, or one its parent
+    declares under `#[cfg(test)]` (also by `#[path]`)."""
+    if "/tests/" in path or path.startswith(("crates/kernel-test-common/", "crates/test-utils/")):
+        return True
+    if re.search(r"/src/(?:.*/)?(?:tests|[a-z0-9_]+_tests?)\.rs$", path):
+        return True
+    cfg_file, _ = _declared_test_module(root, path)
+    return cfg_file
 
 
 def load_allowlist(root: Path) -> list[tuple[str, str, str]]:
@@ -119,10 +143,11 @@ def main() -> int:
         lines = code.split("\n")
         raw = src.split("\n")
         cfg_test = [it for it in items if it.kind == "mod" and it.cfg_test]
-        in_tests = test_scope(rel)
+        # Only a file with something to judge pays for the parent lookup.
+        in_tests = bool(items) and test_scope(root, rel)
         helper_call = call_of(requiring | requiring_local.get(rel, set()))
 
-        if not items and not TEMP_JOIN.search(code) and not TMP_LITERAL.search(code):
+        if not items and not TEMP_JOIN.search(code) and not TMP_LITERAL.search(code) and not TEMP_BIND.search(code):
             continue
 
         def is_test_code(n: int) -> bool:
@@ -150,6 +175,11 @@ def main() -> int:
             findings.append((rel, n, raw[n - 1].strip(),
                              "a fixed path under the system temporary directory: two processes share it; "
                              "use tempfile::tempdir() for a directory of the test's own"))
+        for off in bound_temp_joins(code):
+            n = code.count("\n", 0, off) + 1
+            findings.append((rel, n, raw[n - 1].strip(),
+                             "a fixed path under the system temporary directory (bound to a name first): two processes "
+                             "share it; use tempfile::tempdir() for a directory of the test's own"))
         for m in TMP_LITERAL.finditer(code):
             n = code.count("\n", 0, m.start()) + 1
             findings.append((rel, n, raw[n - 1].strip(),

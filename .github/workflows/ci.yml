@@ -12,11 +12,9 @@ on:
     # Markdown path the Rust code reads is listed here, in both filters.
     # (`paths` rather than `paths-ignore`, which cannot re-include a path.)
     #
-    # One check is required on `main` since B575n: the Flake gate job. A pull
-    # request this filter skips (Markdown only) never reports it, so it waits
-    # as "expected" until a run on its head does: dispatch one
-    # (`gh workflow run ci.yml --ref <branch> -f runs=0`), whose Flake gate
-    # selects nothing and passes, or merge as an administrator.
+    # The one check required on `main`, the Flake gate, is in its own
+    # workflow (flake-gate.yml) with no such filter, so a pull request this
+    # filter skips still reports it.
     paths:
       - '**'
       - '!**/*.md'
@@ -675,28 +673,7 @@ jobs:
         timeout-minutes: 40
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          start=$(date +%s); n=0
-          while :; do
-            state=$(gh api "$api/artifacts?name=prebuilt-tests" --jq 'if any(.artifacts[]; .expired | not) then "ready" elif .total_count > 0 then "expired" else "none" end')
-            [ "$state" = ready ] && break
-            if [ "$state" = expired ]; then
-              echo "::error::Build tests' prebuilt-tests artifact has expired (it is kept a day); re-run all jobs, not only the failed ones, to build it again"
-              exit 1
-            fi
-            n=$((n + 1))
-            if [ $((n % 3)) = 0 ]; then
-              c=$(gh api "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "Build tests") | .conclusion // ""')
-              if [ -n "$c" ] && [ "$c" != success ]; then
-                echo "::error::Build tests ended $c, so there are no tests to run"
-                exit 1
-              fi
-            fi
-            sleep 20
-          done
-          echo "waited $(( $(date +%s) - start )) s for Build tests"
+        run: ./scripts/ci-wait-prebuilt.sh "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
       # What Build tests built: the test binaries, the binaries they start
       # and the plugins, unpacked where they were built (the paths are
@@ -969,167 +946,6 @@ jobs:
           path: target/ci-timings/
           if-no-files-found: ignore
           retention-days: 30
-
-  # THE FLAKE GATE (B575n). Every test a pull request adds or changes, and
-  # every test of a file whose helpers or fixtures it changes, runs 20 times
-  # before it may merge: two processes at once on one database, Redis and
-  # temporary directory, each at the runner's parallelism, beside the rest
-  # of its target, in a shuffled order with a printed seed. One failure fails
-  # the job. A pull request that changes no test passes in seconds, after the
-  # flake lint. Required for merge; there is no label or variable that skips
-  # it for a test. scripts/flake_gate.py has the selection and the run;
-  # docs/testing-ci.md, "The flake gate", says how to read a failure.
-  #
-  # It runs from Build tests' prebuilt binaries, as a Test shard does, so it
-  # compiles nothing for an integration test; a selected unit test is built
-  # here. Thirteen tests that each passed once on their author's machine and
-  # flaked on `main` (B575a to B575m) are why it exists.
-  flake-gate:
-    if: github.event_name != 'schedule'
-    name: Flake gate
-    runs-on: ubuntu-latest
-    # Catches a hang only. The wait for Build tests has its own 40 minutes
-    # (as in the Test job); the gate takes about a minute for a pull request
-    # with a few new tests (B575n: 62 s for five). A change that reaches every
-    # test (the fixture's `run_test` plumbing) runs a sample of 40 tests 20
-    # times and every other test 5 times, which is hours; the limit is the
-    # longest a hosted job may run.
-    timeout-minutes: 360
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: trovato
-          POSTGRES_PASSWORD: trovato
-          POSTGRES_DB: trovato_test
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
-      redis:
-        image: redis:7
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 6379:6379
-    env:
-      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
-      TROVATO_TEST_REQUIRE_PGVECTOR: "1"
-      REDIS_URL: redis://127.0.0.1:6379
-      RUST_LOG: warn
-      # As in Build tests, for a unit test built here and the shared cache key.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    steps:
-      # The whole history, for the merge base with the pull request's base.
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      # The two flake causes a reading of the source can see: a skip with no
-      # requirement switch, and a fixed temporary path.
-      - name: Flake lint
-        run: ./scripts/flake-lint.sh
-      - name: Test the flake gate and the lint
-        run: python3 scripts/flake_gate_test.py
-
-      # From here on, `!cancelled()`: a lint finding does not hide what the
-      # gate finds, and the job fails if either does.
-      - name: Select the tests this change adds or changes
-        id: select
-        if: ${{ !cancelled() }}
-        env:
-          BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || 'origin/main' }}
-        run: |
-          echo "base=$BASE" >> "$GITHUB_OUTPUT"
-          ./scripts/flake-gate.sh --select-only --base "$BASE"
-
-      # Everything below only when the selection is not empty.
-      - uses: dtolnay/rust-toolchain@master
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: wasm32-wasip1
-      - name: Key the cache on the dev profile
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        id: profile
-        run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      # Build tests' cache, restored and never saved, for a unit test built here.
-      - uses: Swatinem/rust-cache@v2
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        with:
-          save-if: false
-          shared-key: profile-${{ steps.profile.outputs.hash }}-test
-      # What the Test job gives its tests, so a test that needs them runs
-      # here as it does there (see the Test job's notes).
-      - uses: actions/setup-node@v5
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        with:
-          node-version: 22
-      - name: Install the pinned Pagefind CLI for the index gates
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        run: |
-          curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
-            | tar xz -C "$RUNNER_TEMP" pagefind
-          echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
-          echo "TROVATO_REQUIRE_PAGEFIND_CLI=1" >> "$GITHUB_ENV"
-      - name: Start MinIO for the S3 storage tests
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        run: ./scripts/ci-start-minio.sh
-
-      # The Test job's wait, step for step (see its note there).
-      - name: Wait for Build tests
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        timeout-minutes: 40
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          start=$(date +%s); n=0
-          while :; do
-            state=$(gh api "$api/artifacts?name=prebuilt-tests" --jq 'if any(.artifacts[]; .expired | not) then "ready" elif .total_count > 0 then "expired" else "none" end')
-            [ "$state" = ready ] && break
-            if [ "$state" = expired ]; then
-              echo "::error::Build tests' prebuilt-tests artifact has expired (it is kept a day); re-run all jobs, not only the failed ones, to build it again"
-              exit 1
-            fi
-            n=$((n + 1))
-            if [ $((n % 3)) = 0 ]; then
-              c=$(gh api "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "Build tests") | .conclusion // ""')
-              if [ -n "$c" ] && [ "$c" != success ]; then
-                echo "::error::Build tests ended $c, so there are no tests to run"
-                exit 1
-              fi
-            fi
-            sleep 20
-          done
-          echo "waited $(( $(date +%s) - start )) s for Build tests"
-      - uses: actions/download-artifact@v4
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        with:
-          name: prebuilt-tests
-          path: ${{ runner.temp }}
-      - name: Unpack the tests
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        run: |
-          zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
-          rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
-          mkdir -p target/tmp
-
-      - name: Run the flake gate
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        env:
-          BASE: ${{ steps.select.outputs.base }}
-        run: |
-          start=$(date +%s)
-          ./scripts/flake-gate.sh --base "$BASE" --prebuilt target/ci-prebuilt/manifest.txt
-          echo "the flake gate's own run: $(( $(date +%s) - start )) s"
 
   # The budgets only the whole suite can see, after every Test shard
   # (scripts/ci-time-budgets.sh, .config/ci-budgets.txt): each target's

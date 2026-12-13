@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import json
 import os
 import random
@@ -73,6 +74,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -95,6 +97,7 @@ ITEM_RE = re.compile(
     r"\b(fn|struct|enum|union|trait|impl|mod|const|static|type)\b|\bmacro_rules\s*!"
 )
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+ITEM_NAME_RE = re.compile(r"\s*(?:mut\s+)?(" + IDENT + r")")
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +203,6 @@ def parse_items(src: str) -> list[Item]:
     items: list[Item] = []
     for m in ITEM_RE.finditer(code):
         kw = m.group(1) or "macro_rules"
-        after = code[m.end():]
         if kw == "impl":
             # `impl<T> Trait<T> for Type<T> where ... {`: the last path before
             # `{` names it, after `for` when there is one.
@@ -215,7 +217,7 @@ def parse_items(src: str) -> list[Item]:
             names = re.findall(IDENT, part)
             name = names[-1] if names else "impl"
         else:
-            nm = re.match(r"\s*(?:mut\s+)?(" + IDENT + r")", after)
+            nm = ITEM_NAME_RE.match(code, m.end())
             if not nm:
                 continue  # `fn(` types, `impl Trait` in a position, `type` in a generic, ...
             name = nm.group(1)
@@ -305,10 +307,14 @@ def git(root: Path, *args: str) -> str:
     ).stdout
 
 
-def changed_lines(root: Path, base: str) -> dict[str, set[int] | None]:
+def changed_lines(root: Path, base: str) -> tuple[dict[str, set[int] | None], dict[str, set[int]]]:
     """`path -> changed line numbers in the working tree`, `None` meaning the
-    whole file (new or untracked). Deleted files are left out."""
+    whole file (new or untracked), and `path -> anchors`: the lines where
+    something was removed, which count as a change even when what is there
+    now is blank or a comment (a statement commented out, or deleted between
+    two blank lines). Deleted files are left out."""
     out: dict[str, set[int] | None] = {}
+    anchors: dict[str, set[int]] = {}
     diff = git(root, "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", base, "--", "*.rs")
     path = None
     for line in diff.splitlines():
@@ -318,17 +324,23 @@ def changed_lines(root: Path, base: str) -> dict[str, set[int] | None]:
             if path is not None:
                 out.setdefault(path, set())
         elif line.startswith("@@") and path is not None:
-            m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
+            m = re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
             if not m:
                 continue
-            start, count = int(m.group(1)), int(m.group(2) or "1")
+            start, count = int(m.group(2)), int(m.group(3) or "1")
             lines = out[path]
             assert lines is not None
             if count == 0:
                 # A pure deletion after line `start`: the lines either side.
-                lines.update({start, start + 1})
+                span = {start, start + 1}
             else:
-                lines.update(range(start, start + count))
+                span = set(range(start, start + count))
+            lines.update(span)
+        elif line.startswith("-") and not line.startswith("---") and path is not None:
+            # A removed line of code (not a comment or a blank): the hunk's
+            # lines count whatever they hold now.
+            if code_only(line[1:]).strip():
+                anchors.setdefault(path, set()).update(span)
         elif line.startswith("new file mode") and path is None:
             pass
     for f in git(root, "ls-files", "--others", "--exclude-standard", "--", "*.rs").splitlines():
@@ -336,7 +348,8 @@ def changed_lines(root: Path, base: str) -> dict[str, set[int] | None]:
     # A file new since the base: every line.
     for f in git(root, "diff", "--name-only", "--diff-filter=A", "--no-renames", base, "--", "*.rs").splitlines():
         out[f] = None
-    return {p: v for p, v in out.items() if (root / p).is_file()}
+    keep = {p: v for p, v in out.items() if (root / p).is_file()}
+    return keep, {p: a for p, a in anchors.items() if p in keep and keep[p] is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -378,10 +391,12 @@ def workspace_packages(root: Path) -> list[Package]:
 
 
 def changed_files(root: Path, base: str) -> list[str]:
-    """Every file changed since `base`, any kind, untracked included."""
+    """Every file changed since `base`, any kind, untracked and deleted
+    included: a fixture removed from a directory a test loads changes that
+    test."""
     files = set(git(root, "diff", "--name-only", "--no-renames", base).splitlines())
     files |= set(git(root, "ls-files", "--others", "--exclude-standard").splitlines())
-    return sorted(f for f in files if (root / f).is_file())
+    return sorted(files)
 
 
 def owning_package(pkgs: list[Package], path: str) -> Package | None:
@@ -461,12 +476,17 @@ class Pick:
     def key(self) -> tuple[str, str, str, str]:
         return (self.kind, self.package, self.target, self.test)
 
+    def ident(self) -> tuple[str, str, str, str, str]:
+        """`key()` and the group: two test modules of one file are two picks."""
+        return (*self.key(), self.prefix)
 
-def _changed_code(src_lines: list[str], lines: set[int] | None) -> set[int]:
-    """The changed lines that hold code, not only whitespace or comments."""
+
+def _changed_code(src_lines: list[str], lines: set[int] | None, anchors: set[int] = frozenset()) -> set[int]:
+    """The changed lines that hold code, not only whitespace or comments, and
+    the lines where code was removed, whatever they hold now."""
     if lines is None:
         lines = set(range(1, len(src_lines) + 1))
-    return {n for n in lines if 1 <= n <= len(src_lines) and src_lines[n - 1].strip()}
+    return {n for n in lines if 1 <= n <= len(src_lines) and (src_lines[n - 1].strip() or n in anchors)}
 
 
 GENERIC_DIRS = {"fixtures", "fixture", "data", "golden", "common", "tests", "src"}
@@ -517,6 +537,18 @@ def _closure(seeds: set[str], files: dict[str, tuple[list[str], list[Item]]]) ->
         names |= new
 
 
+@functools.lru_cache(maxsize=None)
+def _lexed_file(path: str, stamp: tuple[int, int]) -> str:
+    """A file's code with its strings kept, read and lexed once per version
+    (`stamp`: modification time and size), however many files ask."""
+    return code_only(Path(path).read_text(encoding="utf-8", errors="replace"), keep_strings=True)
+
+
+def _lexed(p: Path) -> str:
+    st = p.stat()
+    return _lexed_file(str(p), (st.st_mtime_ns, st.st_size))
+
+
 def _declared_test_module(root: Path, path: str) -> tuple[bool, str | None]:
     """Whether a `src/` file is a module its parent declares under
     `#[cfg(test)]`, and, for a file a `#[path]` attribute names, the module
@@ -528,7 +560,9 @@ def _declared_test_module(root: Path, path: str) -> tuple[bool, str | None]:
     for cand in sorted(p.parent.glob("*.rs")):
         if cand == p:
             continue
-        text = code_only(cand.read_text(encoding="utf-8", errors="replace"), keep_strings=True)
+        text = _lexed(cand)
+        if p.name not in text:
+            continue
         m = re.search(r"((?:" + attr + r"))#\s*\[\s*path\s*=\s*\"" + re.escape(p.name) + r"\"\s*\]\s*(" + attr + r")(?:pub(?:\([^)]*\))?\s+)?mod\s+(" + IDENT + r")\s*;", text)
         if m:
             declared_in = cand.relative_to(root).as_posix()
@@ -538,7 +572,7 @@ def _declared_test_module(root: Path, path: str) -> tuple[bool, str | None]:
     for par in parents:
         if par == p or not par.is_file():
             continue
-        text = code_only(par.read_text(encoding="utf-8", errors="replace"), keep_strings=True)
+        text = _lexed(par)
         m = re.search(r"(" + attr + r")(?:pub(?:\([^)]*\))?\s+)?mod\s+" + re.escape(stem) + r"\s*;", text)
         if m:
             return bool(re.search(cfg, m.group(1))), None
@@ -575,7 +609,7 @@ def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
     """The tests the change set selects, and notes for the printout."""
     pkgs = workspace_packages(root)
     by_name = {p.name: p for p in pkgs}
-    changes = changed_lines(root, base)
+    changes, anchors = changed_lines(root, base)
     targets = all_integration_targets(root, pkgs)
     target_code: dict[str, str] = {}
 
@@ -584,13 +618,13 @@ def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
             target_code[tpath] = code_only((root / tpath).read_text(encoding="utf-8", errors="replace"), keep_strings=True)
         return target_code[tpath]
 
-    picks: dict[tuple[str, str, str, str], Pick] = {}
+    picks: dict[tuple[str, str, str, str, str], Pick] = {}
     notes: list[str] = []
     shared_seeds: dict[str, set[str]] = {}  # shared helper file -> names changed in it
     unit_seeds: dict[str, set[str]] = {}  # package -> names changed in its #[cfg(test)] helper files
 
     def add(p: Pick) -> None:
-        picks.setdefault(p.key(), p)
+        picks.setdefault(p.ident(), p)
 
     def including_targets(pkg: Package, rel: str) -> list[tuple[Package, str, str]]:
         """The integration targets of `pkg` that include `tests/<sub>/...` as a module."""
@@ -607,7 +641,7 @@ def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
         # Comments go, string contents stay: a changed line of a multi-line
         # literal (inline JSON, SQL) is a change.
         cl = code_only(src, keep_strings=True).split("\n")
-        changed = _changed_code(cl, changes[path])
+        changed = _changed_code(cl, changes[path], anchors.get(path, set()))
         if not changed:
             continue
         items = parse_items(src)
@@ -648,7 +682,9 @@ def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
             shared = True
         if shared:
             shared_seeds.setdefault(path, set()).update(_seed_names(items, cl, changed))
-            continue
+            # A shared helper crate's own unit tests are unit tests like any.
+            if not (rel.startswith("src/") or "/src/" in rel):
+                continue
 
         if rel.startswith("src/") or "/src/" in rel:
             modpath = _unit_modpath(root, pkg, path)
@@ -669,6 +705,31 @@ def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
                 h = {n for n in loose if mod and mod.start_line <= n <= mod.end_line}
                 if h:
                     add(Pick("unit", pkg.name, modpath, "*", f"test module helper changed ({path}:{min(h)})", False, path, inside, prefix))
+            if not whole:
+                # A `#[cfg(test)]` item outside every test module (a helper
+                # the file's tests share): the tests of the file that use it.
+                mods = [m for m in items if m.kind == "mod" and m.cfg_test]
+                local: set[str] = set()
+                for n in loose:
+                    if any(m.start_line <= n <= m.end_line for m in mods):
+                        continue
+                    around = [it for it in items if it.start_line <= n <= it.end_line]
+                    if any(it.cfg_test for it in around):
+                        inner = [it for it in around if it.kind not in CONTAINERS] or around
+                        local.add(min(inner, key=lambda it: it.end_line - it.start_line).name)
+                if local:
+                    names = _closure(local, {path: (cl, items)})
+                    pat = re.compile(r"\b(?:" + "|".join(re.escape(x) for x in sorted(names)) + r")\b")
+                    why = f"test helper changed ({path}:{min(loose)}: {', '.join(sorted(local))})"
+                    for prefix, inside in groups:
+                        mod = next((m for m in mods if (f"{modpath}::{m.name}" if modpath else m.name) == prefix), None)
+                        if mod and pat.search("\n".join(cl[mod.start_line - 1:mod.end_line])):
+                            add(Pick("unit", pkg.name, modpath, "*", why, False, path, inside, prefix))
+                    for t in tests:
+                        if any(m.start_line <= t.start_line <= m.end_line for m in mods):
+                            continue
+                        if pat.search("\n".join(cl[t.start_line - 1:t.end_line])):
+                            add(Pick("unit", pkg.name, modpath, t.name, why, t.ignored, path))
             if cfg_file:
                 # A test only helper module (`#[cfg(test)] mod test_log;`):
                 # the unit tests that use what changed, anywhere in the package.
@@ -759,7 +820,7 @@ def select(root: Path, base: str) -> tuple[list[Pick], list[str]]:
                 if pat.search(code_only(s)):
                     add(Pick("unit", pkg.name, _unit_modpath(root, pkg, r), "*",
                              f"uses a changed test helper ({', '.join(sorted(seeds))})", False, r, inside, prefix))
-    return sorted(picks.values(), key=lambda p: p.key()), notes
+    return sorted(picks.values(), key=lambda p: p.ident()), notes
 
 
 # ---------------------------------------------------------------------------
@@ -901,8 +962,10 @@ def load_weights(root: Path) -> dict[str, float]:
     f = root / ".config" / "ci-test-weights.txt"
     if f.is_file():
         for line in f.read_text().splitlines():
+            # `<package>::<target> <seconds>`, some lines with a further
+            # column after the seconds.
             parts = line.split()
-            if len(parts) == 2 and "::" in parts[0] and not line.startswith("#"):
+            if len(parts) >= 2 and "::" in parts[0] and not line.startswith("#"):
                 try:
                     w[parts[0]] = float(parts[1])
                 except ValueError:
@@ -1027,7 +1090,9 @@ def plan_units(root: Path, picks: list[Pick], prebuilt: str | None) -> list[Unit
     return units
 
 
-def run_gate(units: list[Unit], seed: int, threads: int) -> int:
+def run_gate(units: list[Unit], seed: int, threads: int, rerun: str = "./scripts/flake-gate.sh") -> int:
+    """Run the units RUNS times in two lanes; 0 when every process passed.
+    `rerun` is the command line that repeats the whole gate."""
     total = sum(len(u.selected) for u in units)
     every = [(u.label, n) for u in units for n in u.selected]
     if total > SAMPLE_CAP:
@@ -1048,8 +1113,15 @@ def run_gate(units: list[Unit], seed: int, threads: int) -> int:
           f"--test-threads={threads}, base seed {seed}")
     for u in units:
         print(f"  {u.label}: {len(u.selected)} selected, {len(u.neighbours)} beside them")
-    work = Path(os.environ.get("FLAKE_GATE_LOGS") or (Path(os.environ.get("TMPDIR", "/tmp")) / f"flake-gate-{os.getpid()}"))
-    work.mkdir(parents=True, exist_ok=True)
+    # The processes' output: a directory made for this invocation alone
+    # (removed when the gate passes), or FLAKE_GATE_LOGS (CI uploads it).
+    if os.environ.get("FLAKE_GATE_LOGS"):
+        work = Path(os.environ["FLAKE_GATE_LOGS"])
+        work.mkdir(parents=True, exist_ok=True)
+        own_dir = False
+    else:
+        work = Path(tempfile.mkdtemp(prefix="flake-gate-"))
+        own_dir = True
     started = time.time()
     for run in range(1, RUNS + 1):
         t0 = time.time()
@@ -1093,17 +1165,18 @@ def run_gate(units: list[Unit], seed: int, threads: int) -> int:
                 kind = "selected" if sel or not failed else "beside the selection"
                 print(f"::error::flake gate: {u.label}: {tests} failed ({kind}) in run {run} of {RUNS}, lane {lane}, seed {lane_seed} (base seed {seed})")
                 print("reproduce, as the gate ran it (the other lane ran at the same time):")
-                shown = cmd if len(cmd) < 40 else cmd[:20] + ["..."] + cmd[-4:]
-                print(f"  (cd {shlex.quote(u.binary.cwd)} && RUSTC_BOOTSTRAP=1 {shlex.join(shown)})")
-                print(f"  or the whole gate: FLAKE_GATE_SEED={seed} ./scripts/flake-gate.sh")
+                print(f"  (cd {shlex.quote(u.binary.cwd)} && RUSTC_BOOTSTRAP=1 {shlex.join(cmd)})")
+                print(f"  or the whole gate: FLAKE_GATE_SEED={seed} {rerun}")
                 print(f"---- output of run {run}, lane {lane}: {u.label} ----")
                 lines = log.read_text(errors="replace").splitlines()
                 print("\n".join(lines[-300:]))
                 print("---- end ----")
-            print(f"flake gate: FAILED in run {run} of {RUNS}, after {time.time() - started:.0f} s")
+            print(f"flake gate: FAILED in run {run} of {RUNS}, after {time.time() - started:.0f} s; every process's output is in {work}")
             return 1
     print(f"flake gate: every selected test passed {RUNS} of {RUNS} runs in both lanes"
           f"{'' if total <= SAMPLE_CAP else f' (the rest {REDUCED_RUNS} of {REDUCED_RUNS})'}, {time.time() - started:.0f} s")
+    if own_dir:
+        shutil.rmtree(work, ignore_errors=True)
     return 0
 
 
@@ -1157,7 +1230,8 @@ def main(argv: list[str]) -> int:
     if not units:
         print("::error::flake gate: the selection names tests, but none was found to run")
         return 1
-    return run_gate(units, seed, threads)
+    rerun = shlex.join(["./scripts/flake-gate.sh", "--base", args.base, *(["--prebuilt", args.prebuilt] if args.prebuilt else [])])
+    return run_gate(units, seed, threads, rerun)
 
 
 if __name__ == "__main__":

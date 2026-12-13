@@ -81,7 +81,9 @@ WORKSPACE = textwrap.dedent('''\
     ''')
 
 
-class SelectionTest(unittest.TestCase):
+class RepoCase(unittest.TestCase):
+    """A made-up workspace in a git repository, committed as `main`."""
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -121,6 +123,7 @@ class SelectionTest(unittest.TestCase):
             }
             ''')
         self.write("crates/kernel/src/lib.rs", '''\
+            pub mod multi;
             pub mod plan;
             pub mod thing;
             #[cfg(test)]
@@ -160,6 +163,14 @@ class SelectionTest(unittest.TestCase):
             pub fn other_helper() -> u32 {
                 2
             }
+
+            #[cfg(test)]
+            mod tests {
+                #[test]
+                fn restores() {
+                    assert!(true);
+                }
+            }
             '''))
         self.write("crates/kernel/tests/alpha_test.rs", '''\
             mod common;
@@ -178,6 +189,15 @@ class SelectionTest(unittest.TestCase):
                 // a comment
                 assert_eq!(2, 2);
             }
+
+            #[test]
+            fn three() {
+                let x = 1;
+
+                assert_eq!(x, 1);
+
+                drop(x);
+            }
             ''')
         self.write("crates/kernel/tests/beta_test.rs", '''\
             #[test]
@@ -193,6 +213,11 @@ class SelectionTest(unittest.TestCase):
             }
 
             #[cfg(test)]
+            fn top_fixture() -> u32 {
+                7
+            }
+
+            #[cfg(test)]
             mod tests {
                 fn fixture() -> u32 {
                     1
@@ -202,6 +227,27 @@ class SelectionTest(unittest.TestCase):
                 fn unit_one() {
                     assert_eq!(super::production(), fixture());
                     let _ = crate::test_log::capture();
+                    let _ = super::top_fixture();
+                }
+            }
+            ''')
+        self.write("crates/kernel/src/multi.rs", '''\
+            #[cfg(test)]
+            mod a_tests {
+                pub fn a_helper() -> u32 {
+                    1
+                }
+            }
+
+            #[cfg(test)]
+            mod b_tests {
+                fn b_helper() -> u32 {
+                    2
+                }
+
+                #[test]
+                fn b_one() {
+                    assert_eq!(super::a_tests::a_helper() + 1, b_helper());
                 }
             }
             ''')
@@ -225,6 +271,8 @@ class SelectionTest(unittest.TestCase):
         picks, _ = g.select(self.root, "main")
         return {p.key() for p in picks}
 
+
+class SelectionTest(RepoCase):
     def test_nothing_changed_selects_nothing(self) -> None:
         self.assertEqual(self.picks(), set())
 
@@ -249,8 +297,10 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(self.picks(), {("it", "trovato-kernel", "alpha_test", "*")})
 
     def test_a_new_test_file_selects_the_whole_file(self) -> None:
-        self.write("crates/kernel/tests/gamma_test.rs", "mod common;\n#[test]\nfn g() {}\n")
-        self.assertIn(("it", "trovato-kernel", "gamma_test", "*"), self.picks())
+        self.assertFalse((self.root / "crates/kernel/tests/epsilon_test.rs").exists())
+        self.write("crates/kernel/tests/epsilon_test.rs", "mod common;\nfn h() {}\n#[test]\nfn e() {\n    h();\n}\n")
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "epsilon_test", "*"),
+                                        ("it", "trovato-kernel", "epsilon_test", "e")})
 
     def test_a_changed_shared_helper_selects_the_files_that_name_it(self) -> None:
         self.edit("crates/kernel-test-common/src/lib.rs", "    1\n", "    1 + 0\n")
@@ -315,6 +365,33 @@ class SelectionTest(unittest.TestCase):
         self.edit("crates/kernel/src/plan_tests.rs", "assert!(true);", "assert!(!false);")
         self.assertEqual(self.picks(), {("unit", "trovato-kernel", "plan::tests", "p1")})
 
+    def test_a_statement_commented_out_selects_its_test(self) -> None:
+        self.edit("crates/kernel/tests/alpha_test.rs", "    assert_eq!(2, 2);", "    // assert_eq!(2, 2);")
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "alpha_test", "two")})
+
+    def test_a_statement_deleted_between_blank_lines_selects_its_test(self) -> None:
+        self.edit("crates/kernel/tests/alpha_test.rs", "\n    assert_eq!(x, 1);\n", "\n")
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "alpha_test", "three")})
+
+    def test_a_deleted_fixture_selects_the_files_that_name_its_directory(self) -> None:
+        (self.root / "crates/kernel/tests/fixtures/config-set/a.yml").unlink()
+        self.assertEqual(self.picks(), {("it", "trovato-kernel", "gamma_test", "*")})
+
+    def test_a_unit_test_in_a_shared_helper_crate_is_selected(self) -> None:
+        self.edit("crates/kernel-test-common/src/lib.rs", "assert!(true);", "assert!(!false);")
+        self.assertEqual(self.picks(), {("unit", "trovato-kernel-test-common", "", "restores")})
+
+    def test_a_cfg_test_helper_outside_the_test_module_selects_the_tests_using_it(self) -> None:
+        self.edit("crates/kernel/src/thing.rs", "    7\n", "    8 - 1\n")
+        self.assertEqual(self.picks(), {("unit", "trovato-kernel", "thing", "*")})
+
+    def test_two_test_modules_of_one_file_are_two_groups(self) -> None:
+        self.edit("crates/kernel/src/multi.rs", "        1\n", "        2 - 1\n")
+        self.edit("crates/kernel/src/multi.rs", "        2\n", "        1 + 1\n")
+        picks, _ = g.select(self.root, "main")
+        self.assertEqual({(p.test, p.prefix, p.names) for p in picks},
+                         {("*", "multi::a_tests", ()), ("*", "multi::b_tests", ("b_one",))})
+
     def test_uncommitted_and_untracked_changes_count(self) -> None:
         self.write("crates/kernel/tests/delta_test.rs", "#[test]\nfn d() {}\n")
         self.assertEqual(self.picks(), {("it", "trovato-kernel", "delta_test", "d")})
@@ -327,8 +404,11 @@ FAKE_BINARY = textwrap.dedent('''\
     import os, sys
     args = sys.argv[1:]
     if args[:1] == ["--list"]:
+        listed = sys.argv[0] + ".tests"
         if "--ignored" in args:
             print("ignored_one: test")
+        elif os.path.exists(listed):
+            print(open(listed).read(), end="")
         else:
             for n in os.environ["FAKE_TESTS"].split(","):
                 print(n + ": test")
@@ -423,6 +503,38 @@ class RunTest(unittest.TestCase):
         self.assertEqual((len(full), len(reduced)), (g.SAMPLE_CAP, 5))
         self.assertIn("the sample:", out)
 
+    def test_a_failure_prints_the_whole_command_and_the_whole_gate_rerun(self) -> None:
+        names = ["flaky"] + [f"t{i:02d}" for i in range(g.SAMPLE_CAP + 5)]
+        os.environ["FAIL_SEED"] = "1000"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = g.run_gate([self.unit(names)], 1000, 4, "./scripts/flake-gate.sh --base origin/x --prebuilt m.txt")
+        text = out.getvalue()
+        self.assertEqual(rc, 1, text)
+        cmd = next(line for line in text.splitlines() if line.startswith("  (cd "))
+        for n in names:
+            self.assertIn(f" {n} ", cmd)
+        self.assertIn("--test-threads=4", cmd)
+        self.assertIn("--shuffle-seed=1000", cmd)
+        self.assertIn("FLAKE_GATE_SEED=1000 ./scripts/flake-gate.sh --base origin/x --prebuilt m.txt", text)
+
+    def test_the_log_directory_is_its_own_and_removed_on_a_pass(self) -> None:
+        os.environ.pop("FLAKE_GATE_LOGS")
+        with tempfile.TemporaryDirectory() as d:
+            saved, tempfile.tempdir = tempfile.tempdir, d
+            try:
+                rc, out = self.gate([self.unit(["steady"])])
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(os.listdir(d), [])
+                os.environ["FAIL_SEED"] = "1000"
+                rc, out = self.gate([self.unit(["flaky"])])
+                self.assertEqual(rc, 1, out)
+                kept = os.listdir(d)
+                self.assertEqual(len(kept), 1)
+                self.assertIn(str(Path(d) / kept[0]), out)
+            finally:
+                tempfile.tempdir = saved
+
     def test_the_counts_are_constants(self) -> None:
         self.assertEqual((g.RUNS, g.REDUCED_RUNS), (20, 5))
         self.assertGreater(g.REDUCED_RUNS, 0)
@@ -431,6 +543,87 @@ class RunTest(unittest.TestCase):
         listed = g.list_tests(g.Binary(str(self.exe), self.tmp.name, ""))
         self.assertIn(("ignored_one", True), listed)
         self.assertIn(("flaky", False), listed)
+
+
+class PlanTest(RepoCase):
+    """A change carried through `select` and `plan_units` into fake test
+    binaries: which tests run, and beside what."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.bins = self.root.parent / (self.root.name + "-bins")
+        self.bins.mkdir()
+        self.log = self.bins / "log"
+        self.saved = {k: os.environ.get(k) for k in ("FAKE_LOG", "FLAKE_GATE_LOGS", "FAKE_TESTS")}
+        os.environ.update(FAKE_LOG=str(self.log), FLAKE_GATE_LOGS=str(self.bins / "logs"), FAKE_TESTS="")
+        self.saved_build = g.cargo_build
+
+    def tearDown(self) -> None:
+        g.cargo_build = self.saved_build
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        subprocess.run(["rm", "-rf", str(self.bins)], check=True)
+        super().tearDown()
+
+    def fake(self, name: str, tests: list[str]) -> str:
+        exe = self.bins / name
+        exe.write_text(FAKE_BINARY)
+        exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+        (self.bins / (name + ".tests")).write_text("".join(f"{t}: test\n" for t in tests))
+        return str(exe)
+
+    def plan(self, prebuilt: str | None = None) -> tuple[list[g.Unit], str]:
+        picks, _ = g.select(self.root, "main")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            units = g.plan_units(self.root, picks, prebuilt)
+        return units, out.getvalue()
+
+    def counts(self) -> dict[str, int]:
+        c: dict[str, int] = {}
+        for line in self.log.read_text().splitlines():
+            c[line.split()[0]] = c.get(line.split()[0], 0) + 1
+        return c
+
+    def test_two_changed_groups_of_one_file_both_run(self) -> None:
+        exe = self.fake("unit", ["multi::b_tests::b_one", "thing::tests::unit_one", "plan::tests::p1"])
+        g.cargo_build = lambda root, its, units: {("trovato-kernel", "unit", ""): [exe]}
+        self.edit("crates/kernel/src/multi.rs", "        1\n", "        2 - 1\n")
+        self.edit("crates/kernel/src/multi.rs", "        2\n", "        1 + 1\n")
+        units, out = self.plan()
+        self.assertEqual([(u.selected, u.neighbours) for u in units], [(["multi::b_tests::b_one"], [])], out)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(g.run_gate(units, 7, 4), 0)
+        self.assertEqual(self.counts(), {"multi::b_tests::b_one": 2 * g.RUNS})
+
+    def test_a_target_weighed_in_three_columns_is_known_heavy(self) -> None:
+        exe = self.fake("alpha", ["one", "two", "three"])
+        manifest = self.bins / "manifest.txt"
+        manifest.write_text(f"test trovato-kernel alpha_test {exe} {self.bins}\n")
+        g.cargo_build = lambda root, its, units: {}
+        (self.root / ".config").mkdir()
+        weights = self.root / ".config/ci-test-weights.txt"
+        self.edit("crates/kernel/tests/alpha_test.rs", "assert_eq!(2, 2);", "assert_eq!(3, 3);")
+        weights.write_text("trovato-kernel::alpha_test 219.4 0.0\n")
+        units, out = self.plan(str(manifest))
+        self.assertEqual([(u.selected, u.neighbours) for u in units], [(["two"], [])], out)
+        self.assertIn("weight 219.4 s", out)
+        weights.write_text("trovato-kernel::alpha_test 5.0 0.1\n")
+        units, out = self.plan(str(manifest))
+        self.assertEqual([(u.selected, u.neighbours) for u in units], [(["two"], ["one", "three"])], out)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(g.run_gate(units, 7, 4), 0)
+        self.assertEqual(self.counts(), {"one": 2 * g.RUNS, "two": 2 * g.RUNS, "three": 2 * g.RUNS})
+
+    def test_load_weights_reads_the_seconds_of_every_line(self) -> None:
+        (self.root / ".config").mkdir()
+        (self.root / ".config/ci-test-weights.txt").write_text(
+            "# a comment\ntrovato-kernel::a 4.4\ntrovato-kernel::b 219.4 0.0\ntrovato-kernel::c 160.3 0.6\n")
+        self.assertEqual(g.load_weights(self.root),
+                         {"trovato-kernel::a": 4.4, "trovato-kernel::b": 219.4, "trovato-kernel::c": 160.3})
 
 
 class LintTest(unittest.TestCase):
@@ -534,6 +727,43 @@ class LintTest(unittest.TestCase):
             '''})
         self.assertEqual(rc, 1, out)
         self.assertEqual(out.count("::error"), 3, out)
+
+    def test_a_temporary_directory_bound_first_then_joined_with_a_literal_fails(self) -> None:
+        rc, out = self.lint({"crates/k/src/lib.rs": '''\
+            fn a() {
+                let root = std::env::temp_dir();
+                let path = root.join("fixed");
+            }
+            fn ok() {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("fixed");
+            }
+            '''})
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("::error"), 1, out)
+        self.assertIn("lib.rs,line=3", out)
+
+    def test_a_skip_in_a_test_module_declared_by_path_fails(self) -> None:
+        rc, out = self.lint({
+            "crates/k/src/plan.rs": '''\
+                pub fn plan() {}
+
+                #[cfg(test)]
+                #[path = "plan_tests.rs"]
+                mod tests;
+                ''',
+            "crates/k/src/plan_tests.rs": '''\
+                #[test]
+                fn t() {
+                    if !q("SELECT 1 FROM pg_extension WHERE extname = 'vector'") {
+                        return;
+                    }
+                }
+                ''',
+        })
+        self.assertEqual(rc, 1, out)
+        self.assertIn("plan_tests.rs", out)
+        self.assertIn("an extension probe", out)
 
     def test_an_allowlisted_line_passes_and_a_stale_entry_is_a_note(self) -> None:
         rc, out = self.lint(
