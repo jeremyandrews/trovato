@@ -110,9 +110,12 @@ fn a_user_without_the_permission_does_not_see_the_tool_and_is_refused_calling_it
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert!(names.contains(&"item_list"), "{names:?}");
-        assert!(!names.contains(&"item_create"), "{names:?}");
+        // item_create is listed for anyone who may read content: its permission is
+        // the site wide or the type's own, which the handler decides, so the
+        // hidden example is a tool with one fixed permission.
+        assert!(!names.contains(&"stage_publish"), "{names:?}");
 
-        let (status, _) = call(app, "GET", "/api/v1/tools/item_create", &raw, None).await;
+        let (status, _) = call(app, "GET", "/api/v1/tools/stage_publish", &raw, None).await;
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
@@ -122,9 +125,9 @@ fn a_user_without_the_permission_does_not_see_the_tool_and_is_refused_calling_it
         let (status, body) = call(
             app,
             "POST",
-            "/api/v1/tools/item_create",
+            "/api/v1/tools/stage_publish",
             &raw,
-            Some(serde_json::json!({"content_type": "page", "title": "no"})),
+            Some(serde_json::json!({"stage": "none", "fingerprint": "x"})),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -133,7 +136,7 @@ fn a_user_without_the_permission_does_not_see_the_tool_and_is_refused_calling_it
         let rows = rows(app, user).await;
         let denied: Vec<_> = rows
             .iter()
-            .filter(|r| sqlx::Row::get::<String, _>(*r, "tool") == "item_create")
+            .filter(|r| sqlx::Row::get::<String, _>(*r, "tool") == "stage_publish")
             .collect();
         assert_eq!(denied.len(), 1);
         assert_eq!(
@@ -280,7 +283,7 @@ fn the_api_list_is_the_catalog() {
         let expected = catalog(&app.state, &principal).await.unwrap();
         let expected = serde_json::to_value(&expected).unwrap();
         assert_eq!(body["data"], expected);
-        assert_eq!(body["data"].as_array().unwrap().len(), 15);
+        assert_eq!(body["data"].as_array().unwrap().len(), 21);
         for tool in body["data"].as_array().unwrap() {
             assert!(tool["input_schema"].is_object());
             assert!(tool["output_schema"].is_object());
