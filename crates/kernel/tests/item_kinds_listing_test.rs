@@ -295,10 +295,17 @@ fn forget_user(app: &TestApp, name: &str) {
     let pool = app.db.clone();
     let name = name.to_string();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
-            .bind(name)
-            .execute(&pool)
-            .await;
+        // The account's items (an import is written under its author) go first,
+        // or the foreign key keeps the account.
+        for sql in [
+            "DELETE FROM item_revision WHERE author_id IN (SELECT id FROM users WHERE name = $1) \
+             OR item_id IN (SELECT id FROM item WHERE author_id IN \
+                            (SELECT id FROM users WHERE name = $1))",
+            "DELETE FROM item WHERE author_id IN (SELECT id FROM users WHERE name = $1)",
+            "DELETE FROM users WHERE name = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&name).execute(&pool).await;
+        }
     });
 }
 
