@@ -26,14 +26,18 @@ use sha2::{Digest, Sha256};
 use super::accent::{AdjustedAccent, OnAccent, adjust};
 use super::colour::{Oklch, contrast};
 use super::palette::{Mode, Palette, Tokens};
-use super::settings::{Density, FontId, LineLength, Scheme, TextSize, ThemeSchema, ThemeSettings};
+use super::settings::{
+    Density, FontId, LineLength, MAX_WEB_FAMILIES, Scheme, TextSize, ThemeSchema, ThemeSettings,
+    web_families,
+};
+use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 
 /// The compiler's version, stored beside each hash (`theme_css.<machine
 /// name>` = `{ "sha256", "compiler", "settings_rev" }`). Bump it whenever the
 /// compiled output for the same settings changes, so a recompile may replace
 /// a hash an older compiler stored, and an older binary never replaces a
 /// newer one's (`choice::store_recompiled`).
-pub const COMPILER: u32 = 2;
+pub const COMPILER: u32 = 3;
 
 /// The number of rules a sheet with a palette holds: `:root` and three
 /// scheme blocks, whichever scheme the owner chose. A sheet without one is
@@ -49,31 +53,34 @@ const CHOSEN_DEVICE: &str = ":root[data-scheme=device]";
 const DEVICE_LIGHT: &str = "@media (prefers-color-scheme: light)";
 const DEVICE_DARK: &str = "@media (prefers-color-scheme: dark)";
 
-/// The system sans serif stack, the same as `static/css/base.css`'s `body`.
-pub const SYSTEM_SANS: &str = "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif";
-
-/// The system serif stack.
-pub const SYSTEM_SERIF: &str =
-    "ui-serif, \"Iowan Old Style\", \"Palatino Linotype\", Palatino, Georgia, serif";
-
-/// The system monospace stack (`docs/design/themes.md`, "Fonts (part (e))").
-pub const SYSTEM_MONO: &str = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
-
 /// Every string the compiler may put in a sheet that is not made of the
-/// characters `[a-z0-9#%.,()\-:;{}\s]`: the font stacks and the scheme
-/// selectors and media queries. The injection test removes these and then
-/// checks every remaining character.
-pub const STATIC_STRINGS: &[&str] = &[
-    SYSTEM_SANS,
-    SYSTEM_SERIF,
-    SYSTEM_MONO,
-    NOT_CHOSEN_LIGHT,
-    CHOSEN_LIGHT,
-    CHOSEN_DARK,
-    CHOSEN_DEVICE,
-    DEVICE_LIGHT,
-    DEVICE_DARK,
-];
+/// characters `[a-z0-9#%.,()\-:;{}\s]`: the font stacks, the `@font-face`
+/// rules and the scheme selectors and media queries. The injection test
+/// removes these and then checks every remaining character.
+#[cfg(test)]
+fn static_strings() -> Vec<&'static str> {
+    // The web stacks first: each holds a system stack, which must not be
+    // taken out of it first.
+    let mut out = Vec::new();
+    for family in &webfont::FAMILIES {
+        out.push(family.stack);
+        for face in std::iter::once(&family.roman).chain(&family.italic) {
+            out.extend(face.rules);
+        }
+    }
+    out.extend([
+        SYSTEM_SANS,
+        SYSTEM_SERIF,
+        SYSTEM_MONO,
+        NOT_CHOSEN_LIGHT,
+        CHOSEN_LIGHT,
+        CHOSEN_DARK,
+        CHOSEN_DEVICE,
+        DEVICE_LIGHT,
+        DEVICE_DARK,
+    ]);
+    out
+}
 
 /// `hundredths / 100` written the shortest exact way: `1`, `1.05`, `1.6`,
 /// `0.75`. Numbers only.
@@ -158,21 +165,13 @@ impl Density {
 }
 
 impl FontId {
-    /// The font's stack. System stacks only for now: a web face is its
-    /// system fallback (a serif face the serif stack, a sans face the sans
-    /// one, the code face the monospace one) until part (e) bundles the files
-    /// and adds the `@font-face` rules.
+    /// The font's stack: a web face's family, its fallback face and the
+    /// system stack, or a system stack alone.
     pub fn stack(self) -> &'static str {
-        match self {
-            FontId::AtkinsonHyperlegibleNext | FontId::PublicSans | FontId::SystemSans => {
-                SYSTEM_SANS
-            }
-            FontId::Literata
-            | FontId::SourceSerif4
-            | FontId::Fraunces
-            | FontId::Newsreader
-            | FontId::SystemSerif => SYSTEM_SERIF,
-            FontId::JetbrainsMono => SYSTEM_MONO,
+        match (webfont::family(self), self) {
+            (Some(family), _) => family.stack,
+            (None, FontId::SystemSerif) => SYSTEM_SERIF,
+            (None, _) => SYSTEM_SANS,
         }
     }
 }
@@ -405,7 +404,11 @@ fn scheme_declarations(colours: &Colours, mode: Mode) -> Vec<Declaration> {
 /// The `:root` declarations: every compiled setting, each from its typed
 /// function, and with a palette the scheme `:root` shows, its colours and
 /// the component aliases.
-fn root_declarations(settings: &ThemeSettings, colours: Option<&Colours>) -> Vec<Declaration> {
+fn root_declarations(
+    settings: &ThemeSettings,
+    colours: Option<&Colours>,
+    code: Option<FontId>,
+) -> Vec<Declaration> {
     let spacing = settings.density.spacing();
     let mut out = vec![
         declaration("--text-scale", settings.text_size.css()),
@@ -414,9 +417,7 @@ fn root_declarations(settings: &ThemeSettings, colours: Option<&Colours>) -> Vec
         declaration("--space-scale", spacing.scale_css()),
         declaration("--font-heading", settings.font_heading.stack()),
         declaration("--font-body", settings.font_body.stack()),
-        // A theme's web code face is part (e)'s; until then every theme's
-        // code is the system monospace stack.
-        declaration("--font-code", SYSTEM_MONO),
+        declaration("--font-code", code.map_or(SYSTEM_MONO, FontId::stack)),
     ];
     if let Some(colours) = colours {
         match colours.fixed() {
@@ -506,14 +507,26 @@ fn write_rule(css: &mut String, indent: &str, selector: &str, declarations: &[De
 /// Compile `settings` to the blog's stylesheet, with `palette` their
 /// [`SheetPalette`] (`None` for a theme without palettes). A pure function
 /// of the typed values: the same input always gives the same bytes.
-pub fn compile(settings: &ThemeSettings, palette: Option<&SheetPalette>) -> String {
+pub fn compile(
+    settings: &ThemeSettings,
+    palette: Option<&SheetPalette>,
+    code: Option<FontId>,
+) -> String {
     let colours = palette.map(|palette| Colours::new(settings, palette));
+    // The theme's web monospace loads only where the page then loads at
+    // most two web families.
+    let code = code.filter(|code| {
+        web_families(&[settings.font_heading, settings.font_body, *code]) <= MAX_WEB_FAMILIES
+    });
     let mut css = String::with_capacity(if colours.is_some() { 6144 } else { 512 });
+    for rule in webfont::rules(settings.font_heading, settings.font_body, code) {
+        css.push_str(rule);
+    }
     write_rule(
         &mut css,
         "",
         ":root",
-        &root_declarations(settings, colours.as_ref()),
+        &root_declarations(settings, colours.as_ref(), code),
     );
     for (media, selector, declarations) in scheme_blocks(colours.as_ref()) {
         match media {
@@ -656,6 +669,15 @@ mod tests {
     /// writes: rules of known selectors, optionally in a known `@media`,
     /// holding `name: value;` declarations.
     fn parse(css: &str) -> Vec<Rule> {
+        let mut css = css.to_string();
+        for family in &webfont::FAMILIES {
+            for face in std::iter::once(&family.roman).chain(&family.italic) {
+                for rule in face.rules {
+                    css = css.replace(rule, "");
+                }
+            }
+        }
+        let css = css.as_str();
         let mut rules = Vec::new();
         let (mut media, mut open) = (None, None::<Rule>);
         for line in css.lines().map(str::trim) {
@@ -711,7 +733,7 @@ mod tests {
     /// nothing outside `allowed` but the kernel's static strings.
     fn check_sheet(css: &str, rules: usize) {
         let mut rest = css.to_string();
-        for s in STATIC_STRINGS {
+        for s in static_strings() {
             rest = rest.replace(s, "");
         }
         if let Some(bad) = rest.chars().find(|c| !allowed(*c)) {
@@ -796,7 +818,7 @@ mod tests {
             accent: accent.map(str::to_string),
             ..ThemeSettings::kernel_defaults()
         };
-        compile(&settings, Some(&sheet_palette(palette, &settings)))
+        compile(&settings, Some(&sheet_palette(palette, &settings)), None)
     }
 
     /// The mode the reader sees: the reader's choice, else the owner's fixed
@@ -953,14 +975,19 @@ mod tests {
         }
         assert_eq!(FontId::SystemSans.stack(), SYSTEM_SANS);
         assert_eq!(FontId::SystemSerif.stack(), SYSTEM_SERIF);
-        assert_eq!(FontId::Literata.stack(), SYSTEM_SERIF);
-        assert_eq!(FontId::AtkinsonHyperlegibleNext.stack(), SYSTEM_SANS);
-        assert_eq!(FontId::JetbrainsMono.stack(), SYSTEM_MONO);
-        for font in FontId::ALL {
-            assert!(
-                STATIC_STRINGS.contains(&font.stack()),
-                "{font:?}: no web font until part (e)"
+        for (font, stack) in [
+            (FontId::Literata, SYSTEM_SERIF),
+            (FontId::AtkinsonHyperlegibleNext, SYSTEM_SANS),
+            (FontId::JetbrainsMono, SYSTEM_MONO),
+        ] {
+            let name = webfont::family(font).unwrap().name;
+            assert_eq!(
+                font.stack(),
+                format!("\"{name}\", \"{name} Fallback\", {stack}")
             );
+        }
+        for font in FontId::ALL {
+            assert!(static_strings().contains(&font.stack()), "{font:?}");
         }
         let colour = Oklch {
             l: 0.4731,
@@ -1026,6 +1053,7 @@ mod tests {
             c: 1.0 / 7.0,
             h: 1000.0 / 7.0,
         };
+        let longest_from = cases.len();
         for scheme in Scheme::ALL {
             let base = &repository_palettes()[0];
             let settings = ThemeSettings {
@@ -1040,16 +1068,44 @@ mod tests {
             palette.accent.dark.accent = unrounded;
             cases.push((settings, Some(palette)));
         }
+        // The longest palette cases again with every font pair and with and without
+        // the theme's web monospace: up to four web files (a heading roman,
+        // a body roman and italic, a code roman) is the most a sheet loads.
+        let with_fonts: Vec<_> = cases
+            .iter()
+            .skip(longest_from)
+            .flat_map(|(settings, palette)| {
+                let mut out = Vec::new();
+                for font_heading in FontId::ALL {
+                    for font_body in FontId::ALL {
+                        for code in [None, Some(FontId::JetbrainsMono)] {
+                            let settings = ThemeSettings {
+                                font_heading: *font_heading,
+                                font_body: *font_body,
+                                ..settings.clone()
+                            };
+                            out.push((settings, palette.clone(), code));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        let cases: Vec<_> = cases
+            .into_iter()
+            .map(|(settings, palette)| (settings, palette, None))
+            .chain(with_fonts)
+            .collect();
         let mut slowest = std::time::Duration::ZERO;
         let mut largest = 0;
-        for (settings, palette) in &cases {
+        for (settings, palette, code) in &cases {
             // The fastest of three runs: a compile's own time, not a pause
             // of the test thread that happened to fall inside one run.
             let mut fastest = std::time::Duration::MAX;
             let mut css = String::new();
             for _ in 0..3 {
                 let start = std::time::Instant::now();
-                css = compile(settings, palette.as_ref());
+                css = compile(settings, palette.as_ref(), *code);
                 fastest = fastest.min(start.elapsed());
             }
             slowest = slowest.max(fastest);
@@ -1085,7 +1141,10 @@ mod tests {
     #[test]
     fn the_sheet_is_a_function_of_the_typed_values() {
         let base = ThemeSettings::kernel_defaults();
-        assert_eq!(compile(&base, None), compile(&base.clone(), None));
+        assert_eq!(
+            compile(&base, None, None),
+            compile(&base.clone(), None, None)
+        );
         let uncompiled = ThemeSettings {
             scheme: Scheme::Dark,
             palette: Some("burrasca".into()),
@@ -1097,8 +1156,8 @@ mod tests {
             ..base.clone()
         };
         assert_eq!(
-            compile(&base, None),
-            compile(&uncompiled, None),
+            compile(&base, None, None),
+            compile(&uncompiled, None, None),
             "a theme without palettes compiles no colour; structural options are classes"
         );
         let palette = &fixtures()[0];
@@ -1110,8 +1169,16 @@ mod tests {
             ..uncompiled.clone()
         };
         assert_eq!(
-            compile(&uncompiled, Some(&sheet_palette(palette, &uncompiled))),
-            compile(&structural, Some(&sheet_palette(palette, &structural)))
+            compile(
+                &uncompiled,
+                Some(&sheet_palette(palette, &uncompiled)),
+                None
+            ),
+            compile(
+                &structural,
+                Some(&sheet_palette(palette, &structural)),
+                None
+            )
         );
         let sheets: std::collections::HashSet<String> = [
             uncompiled.clone(),
@@ -1125,15 +1192,14 @@ mod tests {
             },
         ]
         .iter()
-        .map(|s| compile(s, Some(&sheet_palette(palette, s))))
+        .map(|s| compile(s, Some(&sheet_palette(palette, s)), None))
         .collect();
         assert_eq!(sheets.len(), 3);
         let all = every_compiled_combination();
         let distinct: std::collections::HashSet<String> =
-            all.iter().map(|s| compile(s, None)).collect();
-        // Web faces share their system stack, so heading and body each give
-        // three stacks, not nine.
-        assert_eq!(distinct.len(), 6 * 3 * 3 * 3 * 3);
+            all.iter().map(|s| compile(s, None, None)).collect();
+        // Every heading and body pair is its own sheet: nine stacks each.
+        assert_eq!(distinct.len(), 6 * 3 * 3 * 9 * 9);
     }
 
     /// The stock sheet (the kernel defaults) declares exactly the values
@@ -1155,7 +1221,7 @@ mod tests {
             .filter_map(|l| l.trim().strip_suffix(';'))
             .filter_map(|l| l.split_once(": "))
             .collect();
-        for (name, value) in root_declarations(&ThemeSettings::kernel_defaults(), None) {
+        for (name, value) in root_declarations(&ThemeSettings::kernel_defaults(), None, None) {
             assert_eq!(
                 declared.get(name.as_ref()).copied(),
                 Some(value.as_ref()),
@@ -1169,7 +1235,7 @@ mod tests {
     /// stored.
     #[test]
     fn a_theme_without_palettes_compiles_no_colour() {
-        let css = compile(&ThemeSettings::kernel_defaults(), None);
+        let css = compile(&ThemeSettings::kernel_defaults(), None, None);
         assert_eq!(
             css,
             format!(
@@ -1184,7 +1250,7 @@ mod tests {
                 accent: Some("#aa3300".into()),
                 ..ThemeSettings::kernel_defaults()
             };
-            assert_eq!(compile(&settings, None), css);
+            assert_eq!(compile(&settings, None, None), css);
         }
     }
 
@@ -1551,11 +1617,11 @@ mod tests {
                     continue;
                 };
                 let palette = SheetPalette::new(&schema, &settings);
-                let css = compile(&settings, palette.as_ref());
+                let css = compile(&settings, palette.as_ref(), None);
                 check_sheet(&css, if palette.is_some() { RULE_COUNT } else { 1 });
                 let (read, issues) = ThemeSettings::read(&schema, &settings.to_stored());
                 prop_assert!(issues.is_empty(), "{issues:?}");
-                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(&schema, &read).as_ref()));
+                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(&schema, &read).as_ref(), None));
                 // A sheet made from the kernel defaults with only the
                 // compiled fields copied over is the same sheet: nothing
                 // else of the input reaches it.
@@ -1571,7 +1637,7 @@ mod tests {
                     ..ThemeSettings::kernel_defaults()
                 };
                 let typed_palette = SheetPalette::new(&schema, &typed_only);
-                prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref()));
+                prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref(), None));
                 for value in raw.as_object().unwrap().values() {
                     if let Value::String(s) = value
                         && s.len() >= 2
@@ -1596,6 +1662,7 @@ mod tests {
         let defaults = compile(
             &schema.defaults,
             SheetPalette::new(&schema, &schema.defaults).as_ref(),
+            None,
         );
         let mut compiled_values = 0;
         for _ in 0..2000 {
@@ -1604,7 +1671,11 @@ mod tests {
             // an empty object, or one whose values all equal the defaults,
             // validates without exercising them.
             if let Ok(settings) = ThemeSettings::validate(&schema, &raw)
-                && compile(&settings, SheetPalette::new(&schema, &settings).as_ref()) != defaults
+                && compile(
+                    &settings,
+                    SheetPalette::new(&schema, &settings).as_ref(),
+                    None,
+                ) != defaults
             {
                 compiled_values += 1;
             }
@@ -1613,5 +1684,92 @@ mod tests {
             compiled_values > 100,
             "only {compiled_values} of 2000 validate with a compiled value of their own"
         );
+    }
+
+    fn fonts(heading: FontId, body: FontId) -> ThemeSettings {
+        ThemeSettings {
+            font_heading: heading,
+            font_body: body,
+            ..ThemeSettings::kernel_defaults()
+        }
+    }
+
+    #[test]
+    fn a_sheet_with_web_faces_loads_each_used_file_with_a_metric_matched_fallback() {
+        let css = compile(&fonts(FontId::Fraunces, FontId::Literata), None, None);
+        // The heading's roman and the body's roman and italic, each with a
+        // fallback face.
+        assert_eq!(css.matches("@font-face {").count(), 6, "{css}");
+        assert_eq!(css.matches("font-display: optional;").count(), 3, "{css}");
+        assert_eq!(css.matches("src: url(/static/fonts/").count(), 3, "{css}");
+        assert_eq!(css.matches("src: local(").count(), 3, "{css}");
+        for url in [
+            "/static/fonts/fraunces/roman.woff2?v=",
+            "/static/fonts/literata/roman.woff2?v=",
+            "/static/fonts/literata/italic.woff2?v=",
+        ] {
+            assert_eq!(css.matches(url).count(), 1, "{url} in\n{css}");
+        }
+        assert!(
+            css.contains("    --font-heading: \"Fraunces\", \"Fraunces Fallback\", ui-serif"),
+            "{css}"
+        );
+        assert!(
+            css.contains("    --font-body: \"Literata\", \"Literata Fallback\", ui-serif"),
+            "{css}"
+        );
+    }
+
+    #[test]
+    fn a_file_two_roles_share_loads_once() {
+        let css = compile(&fonts(FontId::Literata, FontId::Literata), None, None);
+        assert_eq!(css.matches("@font-face {").count(), 4, "{css}");
+    }
+
+    #[test]
+    fn a_sheet_on_system_stacks_has_no_font_face() {
+        for (heading, body) in [
+            (FontId::SystemSans, FontId::SystemSans),
+            (FontId::SystemSerif, FontId::SystemSans),
+            (FontId::SystemSans, FontId::SystemSerif),
+            (FontId::SystemSerif, FontId::SystemSerif),
+        ] {
+            let css = compile(&fonts(heading, body), None, None);
+            assert!(!css.contains("@font-face"), "{css}");
+            assert!(css.contains(&format!("--font-heading: {};", heading.stack())));
+            assert!(css.contains(&format!("--font-body: {};", body.stack())));
+        }
+    }
+
+    /// The theme's web monospace loads only when heading, body and code
+    /// together name at most two web families.
+    #[test]
+    fn the_web_monospace_loads_only_within_two_web_families() {
+        let code = FontId::JetbrainsMono;
+        let mut loads = 0;
+        for heading in FontId::ALL {
+            for body in FontId::ALL {
+                let css = compile(&fonts(*heading, *body), None, Some(code));
+                let others: std::collections::HashSet<_> = [heading, body]
+                    .into_iter()
+                    .filter(|font| font.face().web && **font != code)
+                    .collect();
+                let code_is_a_role = *heading == code || *body == code;
+                let expected = code_is_a_role || others.len() < 2;
+                assert_eq!(
+                    css.contains(&format!("--font-code: {};", code.stack())),
+                    expected,
+                    "{heading:?} {body:?}"
+                );
+                if !expected {
+                    assert!(css.contains(&format!("--font-code: {SYSTEM_MONO};")));
+                    assert!(!css.contains("jetbrains-mono"), "{heading:?} {body:?}");
+                }
+                loads += usize::from(expected);
+            }
+        }
+        assert!(loads > 0 && loads < 81, "both outcomes are exercised");
+        let none = compile(&fonts(FontId::SystemSans, FontId::SystemSans), None, None);
+        assert!(none.contains(&format!("--font-code: {SYSTEM_MONO};")));
     }
 }

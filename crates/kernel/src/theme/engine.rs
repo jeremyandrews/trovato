@@ -790,6 +790,9 @@ struct SiteSheets {
     /// The owner's scheme, when that sheet has scheme blocks (its theme has
     /// palettes): the page then carries the reader's colour scheme control.
     scheme: Option<&'static str>,
+    /// The blog's body face to preload (its roman file), when its theme is
+    /// not stock and the face is a web font.
+    font_preload: Option<&'static str>,
 }
 
 impl SiteSheets {
@@ -845,12 +848,16 @@ fn site_stylesheets(
     let scheme = entry
         .filter(|entry| entry.palette.is_some())
         .map(|entry| entry.settings.scheme.as_str());
+    let font_preload = entry
+        .filter(|entry| entry.theme != super::registry::STOCK)
+        .and_then(|entry| super::webfont::preload_url(entry.settings.font_body));
     SiteSheets {
         base: format!("/static/css/base.css?v={version}"),
         theme_css,
         chain,
         blog,
         scheme,
+        font_preload,
     }
 }
 
@@ -1686,6 +1693,7 @@ impl ThemeEngine {
             &blog.theme,
             &blog.settings,
             blog.palette.as_deref(),
+            blog.code,
             &blog.sheet,
             requested,
         );

@@ -15,6 +15,7 @@ pub mod settings;
 pub mod sheet;
 pub mod tokens;
 mod viewer;
+pub mod webfont;
 
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
