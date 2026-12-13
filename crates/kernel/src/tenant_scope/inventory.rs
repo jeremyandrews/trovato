@@ -198,6 +198,13 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "background_turn",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "bg54_coded",
         kind: TableKind::Fixture,
         export: ExportKey::None,
@@ -1558,12 +1565,12 @@ mod tests {
 
     #[test]
     fn the_registry_counts_are_the_designs_with_its_corrections() {
-        // The design's Inventory said 82 blog, 17 both, 15 operator and 9
+        // The design's Inventory said 82 blog, 17 both, 15 operator (16 with `background_turn`) and 9
         // fixtures; `item_embed_state` (plugin `trovato_semantic`) is the
         // one blog table added since it was written.
         assert_eq!(count(TableKind::Blog), 83);
         assert_eq!(count(TableKind::Both), 17);
-        assert_eq!(count(TableKind::Operator), 15);
+        assert_eq!(count(TableKind::Operator), 16);
         assert_eq!(count(TableKind::Fixture), 9);
     }
 }
