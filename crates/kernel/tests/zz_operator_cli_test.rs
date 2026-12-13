@@ -43,7 +43,7 @@ use uuid::Uuid;
 /// for their whole body instead, which made each one's reported time include
 /// the wait for every test before it.
 ///
-/// [`IsolatedRedis::claim`] takes one of databases 1 to 15 by a `SET NX` claim
+/// [`IsolatedRedis::claim`] takes one of databases 6 to 10 by a `SET NX` claim
 /// key in database 0, so two tests never share one, in one process (libtest)
 /// or in many (nextest). It empties the database when it takes and when it
 /// gives it back. While held it is also this thread's Redis: [`command`] and
@@ -83,12 +83,18 @@ fn redis_server_url(url: &str) -> String {
     }
 }
 
+/// The databases this target claims. `test-all.sh` gives lane k database k and
+/// allows at most 5 lanes, and the scale and generation tests keep 11 to 15, so
+/// 6 to 10 belong to this target alone.
+const FIRST_DB: u32 = 6;
+const LAST_DB: u32 = 10;
+
 impl IsolatedRedis {
     fn claim_key(index: u32) -> String {
         format!("trovato:test:zz_operator_cli:redis_db:{index}")
     }
 
-    /// Take a free database, waiting for one if all fifteen are held.
+    /// Take a free database, waiting for one if all five are held.
     fn claim() -> Self {
         let shared = trovato_test_utils::env::redis_url();
         if std::env::var_os("B575D_SHARED_REDIS").is_some() {
@@ -105,10 +111,11 @@ impl IsolatedRedis {
         let client = redis::Client::open(base.as_str()).expect("open Redis");
         let mut conn = client.get_connection().expect("connect to Redis");
         let token = Uuid::now_v7().to_string();
-        let deadline = Instant::now() + Duration::from_secs(600);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            for index in 1..16u32 {
-                // 15 minutes: a claim a crashed run left expires on its own.
+            for index in FIRST_DB..=LAST_DB {
+                // 15 minutes: a claim a crashed run left expires on its own, and a
+                // holder past that finds it gone and empties nothing.
                 let got: Option<String> = redis::cmd("SET")
                     .arg(Self::claim_key(index))
                     .arg(&token)
@@ -132,7 +139,7 @@ impl IsolatedRedis {
             }
             assert!(
                 Instant::now() < deadline,
-                "no free Redis logical database in ten minutes"
+                "no free Redis logical database in two minutes"
             );
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -143,14 +150,35 @@ impl IsolatedRedis {
         REDIS_URL.with(|url| *url.borrow_mut() = Some(self.url.clone()));
     }
 
+    /// Empty this database; a Redis that refuses is an error, never a
+    /// dirty database handed on as clean.
     fn flush(&self) {
-        if self.index == 0 {
-            return;
-        }
         let client = redis::Client::open(self.url.as_str()).expect("open Redis");
-        if let Ok(mut conn) = client.get_connection() {
-            let _: redis::RedisResult<()> = redis::cmd("FLUSHDB").query(&mut conn);
-        }
+        let mut conn = client.get_connection().expect("connect to Redis");
+        redis::cmd("FLUSHDB")
+            .query::<()>(&mut conn)
+            .expect("FLUSHDB the claimed Redis database");
+        let size: u64 = redis::cmd("DBSIZE")
+            .query(&mut conn)
+            .expect("DBSIZE the claimed Redis database");
+        assert_eq!(
+            size, 0,
+            "a claimed Redis database is not empty after FLUSHDB"
+        );
+    }
+
+    /// Whether this test still owns its claim (it expires after 15 minutes).
+    fn owns_claim(&self) -> bool {
+        let Ok(client) = redis::Client::open(self.base.as_str()) else {
+            return false;
+        };
+        let Ok(mut conn) = client.get_connection() else {
+            return false;
+        };
+        let held: redis::RedisResult<Option<String>> = redis::cmd("GET")
+            .arg(Self::claim_key(self.index))
+            .query(&mut conn);
+        matches!(held, Ok(Some(ref t)) if *t == self.token)
     }
 }
 
@@ -162,19 +190,27 @@ impl Drop for IsolatedRedis {
                 *url = None;
             }
         });
-        if self.index == 0 {
+        // Only the owner empties the database: a claim that expired under a
+        // paused test belongs to someone else now.
+        if self.index == 0 || !self.owns_claim() {
             return;
         }
-        self.flush();
+        if let Ok(client) = redis::Client::open(self.url.as_str())
+            && let Ok(mut conn) = client.get_connection()
+        {
+            let _: redis::RedisResult<()> = redis::cmd("FLUSHDB").query(&mut conn);
+        }
+        // Delete the claim only while it is still ours, in one step.
         if let Ok(client) = redis::Client::open(self.base.as_str())
             && let Ok(mut conn) = client.get_connection()
         {
-            let key = Self::claim_key(self.index);
-            let held: redis::RedisResult<Option<String>> =
-                redis::cmd("GET").arg(&key).query(&mut conn);
-            if matches!(held, Ok(Some(ref t)) if *t == self.token) {
-                let _: redis::RedisResult<()> = redis::cmd("DEL").arg(&key).query(&mut conn);
-            }
+            let _: redis::RedisResult<i64> = redis::Script::new(
+                "if redis.call('GET', KEYS[1]) == ARGV[1] then \
+                 return redis.call('DEL', KEYS[1]) else return 0 end",
+            )
+            .key(Self::claim_key(self.index))
+            .arg(&self.token)
+            .invoke(&mut conn);
         }
     }
 }
@@ -609,8 +645,8 @@ async fn installed(pool: &PgPool) -> bool {
 #[tokio::test]
 async fn install_creates_an_administrator_and_cron_runs() {
     // `trovato install` bumps every cache kind on success, the same as `cache
-    // clear` with no `--kind`; serialize with the cache_clear tests below so
-    // neither sees the other's bump mid-assertion.
+    // clear` with no `--kind`; its own Redis database keeps that bump from
+    // reaching the other tests' servers.
     let _redis = IsolatedRedis::claim();
     let db = migrated("install_fresh").await;
 
@@ -1167,10 +1203,14 @@ async fn a_bump_in_one_test_never_reaches_another_tests_server() {
     // The other test: its own Redis database and scratch site, and a clear of
     // every kind, which bumps each counter in the Redis it was given.
     let redis_b = IsolatedRedis::claim();
-    assert_ne!(
-        redis_a.url, redis_b.url,
-        "each claim is a database of its own"
-    );
+    // Not `assert_ne!`: its message would print both URLs, which can carry a
+    // password. With `B575D_SHARED_REDIS` the two are one on purpose.
+    if std::env::var_os("B575D_SHARED_REDIS").is_none() {
+        assert!(
+            redis_a.url != redis_b.url,
+            "each claim is a database of its own"
+        );
+    }
     let db_b = migrated("cli_iso_b").await;
     for args in [
         &["cache", "clear"][..],
@@ -1180,10 +1220,10 @@ async fn a_bump_in_one_test_never_reaches_another_tests_server() {
         assert_eq!(ran.code, Some(0), "{}", ran.all());
     }
 
-    // A write the server hears nothing about, then longer than the poll
-    // interval (250 ms) for a bump to arrive if one were going to.
+    // A write the server hears nothing about. Each clear above returned only
+    // after the cache settle window (several poll intervals), so a bump meant
+    // for this server has already arrived if one were going to.
     retitle(db_a.pool(), id, "Isolated title after").await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
     let page = server.page(&path).await;
     assert!(
         page.contains("Isolated title before") && !page.contains("Isolated title after"),

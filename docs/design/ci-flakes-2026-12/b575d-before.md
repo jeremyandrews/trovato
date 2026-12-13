@@ -10,7 +10,7 @@ the table of per test times is to be filled from the head CI run's artifacts.
 | --- | --- | --- |
 | Target time, both passes, main | 666.6 s | run 48734517363 |
 | Target time, a branch on a slower runner | 699.2 s | run 48740001872 |
-| Budget (twice the `@target` line) | 673.6 s | `.config/slow-tests.txt` |
+| Budget at the time of those runs (twice a 336.8 s `@target` line; the line has since been raised to 744.9 s by another change, which this one is to lower to the measured figure) | 673.6 s | `.config/slow-tests.txt` history |
 
 What the code says costs time:
 
