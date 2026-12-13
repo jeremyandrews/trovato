@@ -22,3 +22,9 @@ Each test's own time with `--test-threads=1`, so nothing waits on anything:
 
 The job logs of earlier main runs are not reachable from this environment (no
 GitHub credential), so there is no CI history in this table.
+
+The table above is wall time, one figure per run. It does not hold each
+test's time per run under four threads, and it is not the figure the gate
+compares (the sum of tests' own times in the faster pass, doubled, divided by
+the runner's calibration, lock waits included). The single threaded table is
+the only per test breakdown recorded.

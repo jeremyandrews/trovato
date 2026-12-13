@@ -28,8 +28,10 @@
 //! lock rather than replaced. `moderation.workflows` and the item_type table
 //! are still site-wide, and `config import`'s own validation scans every
 //! content type in the database, not just the one an import names, so (as in
-//! `stage_workflow_test.rs`) every test in this file holds one lock for its
-//! whole run, serializing them against each other.
+//! `stage_workflow_test.rs`) every test in this file that uses the shared
+//! database holds one lock for its whole run, serializing them against each
+//! other. The config roundtrip test runs in scratch databases of its own and
+//! does not take it.
 //!
 //! Setup mirrors `content_moderation_test.rs` (the item/user/create/moderate
 //! helpers below are its pattern, parameterized by workflow id). The
@@ -63,7 +65,7 @@ fn unique() -> String {
     Uuid::now_v7().simple().to_string()[20..].to_string()
 }
 
-/// Serializes this file's tests, the same reason `stage_workflow_test.rs`
+/// Serializes this file's shared-database tests, the same reason `stage_workflow_test.rs`
 /// does: `moderation.workflows` and the item_type table are site-wide, and
 /// `config import`'s own validation (`validate_moderation_workflows`) scans
 /// every content type in the whole database, not just the one an import
@@ -924,7 +926,7 @@ fn config_export_then_import_into_a_clean_database_keeps_the_workflow_and_assign
     // No `site_wide()` and no shared app: the whole roundtrip runs in two
     // scratch databases of its own, so it reads and writes nothing the other
     // tests share. Holding the file lock through its two migrations (about
-    // 4 s) made every other test in the file wait for it.
+    // 4 s) made the tests queued behind it wait, and each is charged that wait.
     run_test(async {
         let suffix = unique();
         let workflow_id = format!("review_roundtrip_{suffix}");
