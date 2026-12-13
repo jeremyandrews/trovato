@@ -228,6 +228,9 @@ struct AppStateInner {
     /// registry of them.
     batch_executor: Arc<crate::batch::BatchExecutor>,
 
+    /// Runs the background exports of stored gathers.
+    gather_export: Arc<crate::batch::GatherExportExecutor>,
+
     /// Stage service for publish operations.
     stage: Arc<StageService>,
 
@@ -1583,6 +1586,15 @@ impl AppState {
             Arc::new(crate::batch::BulkActionRegistry::kernel_actions()),
         ));
         cron.set_batch_executor(batch_executor.clone());
+        // And the background exports of stored gathers, drained beside it.
+        let gather_export = Arc::new(crate::batch::GatherExportExecutor::new(
+            batch.clone(),
+            gather.clone(),
+            permissions.clone(),
+            files.clone(),
+            db.clone(),
+        ));
+        cron.set_gather_export_executor(gather_export.clone());
 
         // Create stage service
         let stage = Arc::new(
@@ -1973,6 +1985,7 @@ impl AppState {
                 rate_limiter,
                 batch,
                 batch_executor,
+                gather_export,
                 stage,
                 languages: parking_lot::RwLock::new(language_set),
                 languages_reload: tokio::sync::Mutex::new(()),
@@ -2664,6 +2677,11 @@ impl AppState {
     /// The executor of bulk actions, and through it their registry.
     pub fn batch_executor(&self) -> &Arc<crate::batch::BatchExecutor> {
         &self.inner.batch_executor
+    }
+
+    /// The executor of background gather exports.
+    pub fn gather_export(&self) -> &Arc<crate::batch::GatherExportExecutor> {
+        &self.inner.gather_export
     }
 
     /// Get the stage service.
