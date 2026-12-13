@@ -12801,3 +12801,101 @@ fn an_in_process_content_import_for_a_blog_writes_only_its_rows() {
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
+
+/// BG62: a write on one blog leaves another blog's cached item in place, and
+/// the writing blog's own entry is fresh. The rows change under the cache
+/// with no service call, as a write from another server would, so only the
+/// bump decides what is dropped. Before, the bump was for the whole kind and
+/// blog B's entry went with blog A's.
+#[test]
+fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
+    run_test(async {
+        let _turn = CACHE_TURN.write().await;
+        let app = host_app();
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (blog_a, blog_b) = (Uuid::now_v7(), Uuid::now_v7());
+        for tenant in [blog_a, blog_b] {
+            let name = format!("bg62cache{}", &tenant.simple().to_string()[16..]);
+            sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+                .bind(tenant)
+                .bind(&name)
+                .execute(&app.db)
+                .await
+                .expect("a bare tenant");
+        }
+        let item_a = create_item(app, "bg62 blog a item", admin).await;
+        let item_b = create_item(app, "bg62 blog b item", admin).await;
+        for (item, tenant) in [(item_a, blog_a), (item_b, blog_b)] {
+            for sql in [
+                "UPDATE item SET tenant_id = $1 WHERE id = $2",
+                "UPDATE item_revision SET tenant_id = $1 WHERE item_id = $2",
+            ] {
+                sqlx::query(sql)
+                    .bind(tenant)
+                    .bind(item)
+                    .execute(&app.db)
+                    .await
+                    .expect("move the item onto its blog");
+            }
+        }
+        {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                for sql in [
+                    "DELETE FROM audit_log WHERE entity_type = 'item' AND entity_id IN \
+                     (SELECT id::text FROM item WHERE tenant_id = ANY($1))",
+                    "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
+                    "DELETE FROM item WHERE tenant_id = ANY($1)",
+                    "DELETE FROM tenant WHERE id = ANY($1)",
+                ] {
+                    let _ = sqlx::query(sql)
+                        .bind(vec![blog_a, blog_b])
+                        .execute(&db)
+                        .await;
+                }
+            });
+        }
+
+        // Both blogs' items cached, as their own blogs' requests do.
+        let items = app.state.items();
+        items.clear_local();
+        common::settle_cache_generations().await;
+        for (item, tenant) in [(item_a, blog_a), (item_b, blog_b)] {
+            tenant_scope::scope(scope_of(tenant), async {
+                assert!(items.load(item).await.unwrap().is_some());
+            })
+            .await;
+        }
+
+        // Both rows change under the cache.
+        for item in [item_a, item_b] {
+            sqlx::query("UPDATE item SET title = 'bg62 changed' WHERE id = $1")
+                .bind(item)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+
+        // A write on blog A: its bump drops blog A's entries on this server's
+        // poller and every other server's, and no one else's.
+        tenant_scope::scope(scope_of(blog_a), async {
+            items.invalidate(item_a);
+        })
+        .await;
+        common::settle_cache_generations().await;
+
+        let title = |item, tenant| async move {
+            tenant_scope::scope(scope_of(tenant), async {
+                items.load(item).await.unwrap().unwrap().title
+            })
+            .await
+        };
+        assert_eq!(title(item_a, blog_a).await, "bg62 changed", "A is fresh");
+        assert_eq!(
+            title(item_b, blog_b).await,
+            "bg62 blog b item",
+            "B is still served from its cache"
+        );
+    });
+}
