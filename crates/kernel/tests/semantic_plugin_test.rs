@@ -187,7 +187,11 @@ async fn create_conference(app: &'static common::TestApp, title: &str, status: i
         .expect("create conference");
     let (state, id) = (app.state.clone(), item.id);
     common::defer_cleanup(move || async move {
-        state.items().delete(id, &admin).await.ok();
+        state
+            .items()
+            .delete(id, &admin)
+            .await
+            .expect("delete the conference");
     });
     item.id
 }

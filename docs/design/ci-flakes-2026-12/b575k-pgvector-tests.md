@@ -101,9 +101,22 @@ leaked rows cleared first:
   page leaves it: the same `left: 0, right: 1`; with it, the test passes.
 
 The fix is in the test. Every serialized test takes its turn through
-`serial_turn`, which records the queue's last id, the state rows, the
-embedding ids and both cursors, and puts them back at cleanup while still
-holding the lock. The backfill test resets the backfill's place before it
+`serial_turn`, which preserves both cursors and records the plugin's rows
+(`PluginRows`): it takes every queued job of the plugin out of the queue, so
+the test's drain serves only jobs the test queued, and records every state
+row and every embedding under the stub's model, whole. At cleanup, still
+holding the lock, it puts the jobs back and restores the state rows and stub
+model embeddings exactly, removing the ones the test added. Recording only
+the queue's last id and the embedding ids would not do: a job queued before
+the turn would be served and consumed by its drain, and an embedding the
+drain rewrote keeps its id with the new vector. The regression test
+`a_turn_puts_back_the_plugin_rows_it_found` seeds such a job, a stale state
+row and a stub model embedding, runs a sweep and a drain that consume and
+rewrite them, and checks every column comes back. With the job parking
+reverted it fails at "the job is out of the queue"; with the embedding
+restore reverted it fails at "the embedding is back" (same id, `[1,0,0]`
+for `[0,0,1]`). The state snapshot is linear in the table: at 20,000 rows
+the record, delete and upsert took 85, 21 and 166 ms. The backfill test resets the backfill's place before it
 asks for a backfill, as the sweep test already did for the sweep. No assertion
 changed. The plugin's behaviour, a backfill that ends on a short page starting
 the next one there, is left as it is: it still reaches every item over
@@ -158,4 +171,5 @@ pgvector" is a run on a fresh `pgvector/pgvector:pg16` database.
 | `semantic_embed_test::with_ai_search_off_the_item_stays_pending` | skipped | yes |
 | `semantic_embed_test::the_cron_sweep_fills_an_item_with_no_embedding` | skipped | alone yes; after other targets no before B575k, yes after |
 | `semantic_embed_test::the_backfill_queues_items_not_indexed_under_the_current_model` | skipped | alone yes; after other targets no before B575k, yes after |
+| `semantic_embed_test::a_turn_puts_back_the_plugin_rows_it_found` (new) | skipped | yes |
 | `tenant_isolation_test::search_on_one_blog_finds_and_counts_only_that_blogs_items` (similarity rows) | those rows skipped | yes |
