@@ -784,13 +784,11 @@ impl MessageWorker {
         let mut rows = run(crate::background_fair::shares(limit), limit)
             .await
             .context("failed to claim messages")?;
-        if !rows.is_empty() && rows.len() < limit {
-            let rest = limit - rows.len();
-            rows.extend(
-                run(crate::background_fair::fill(rest), rest)
-                    .await
-                    .context("failed to fill a message claim")?,
-            );
+        if let Some((rest, fill)) = crate::background_fair::plan_refill(limit, rows.len()) {
+            match run(fill, rest).await {
+                Ok(more) => rows.extend(more),
+                Err(e) => crate::background_fair::refill_failed("message", &e),
+            }
         }
         Ok(rows)
     }

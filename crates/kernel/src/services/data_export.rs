@@ -155,14 +155,44 @@ impl ArchiveWorker {
             tx.commit().await?;
         }
         let mut tx = self.pool.begin().await?;
+        let hosted = crate::background_fair::hosted();
+        // On a `host` mode install the blogs take turns: the job claimed is
+        // the oldest of the first blog after the one served last, in blog
+        // order, wrapping round (BG66b). Otherwise the oldest job.
+        let turn: Uuid = if hosted {
+            sqlx::query_scalar(
+                "SELECT cursor FROM background_turn WHERE resource='export' FOR UPDATE",
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or_default()
+        } else {
+            Uuid::nil()
+        };
         let job = sqlx::query_as::<_, (Uuid,Uuid,Option<Uuid>,Value)>(
             "SELECT id,user_id,tenant_id,parts FROM data_export_job
              WHERE status='queued' OR (status='running' AND started_at < now() - interval '10 minutes')
-             ORDER BY requested_at LIMIT 1 FOR UPDATE SKIP LOCKED",
-        ).fetch_optional(&mut *tx).await?;
+             ORDER BY ($1 AND COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid) <= $2),
+                      CASE WHEN $1 THEN COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid) END,
+                      requested_at
+             LIMIT 1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(hosted)
+        .bind(turn)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some((id, owner, tenant, old_parts)) = job else {
             return Ok(());
         };
+        if hosted {
+            sqlx::query(
+                "INSERT INTO background_turn (resource, cursor) VALUES ('export', $1)
+                 ON CONFLICT (resource) DO UPDATE SET cursor = EXCLUDED.cursor, updated = now()",
+            )
+            .bind(tenant.unwrap_or_default())
+            .execute(&mut *tx)
+            .await?;
+        }
         remove_parts(&*self.storage, old_parts).await?;
         let attempt: i32 = sqlx::query_scalar(
             "UPDATE data_export_job SET status='running', started_at=clock_timestamp(),

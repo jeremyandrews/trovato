@@ -1066,7 +1066,8 @@ pub async fn claim_queue_fair(
     let mut rows = Vec::new();
     let mut shares = crate::background_fair::shares(limit);
     let mut total = limit;
-    for pass in 0..2 {
+    let mut refilled = false;
+    loop {
         let taken = sqlx::query(QUEUE_CLAIM_FAIR_SQL)
             .bind(&resource)
             .bind(shares.0)
@@ -1077,16 +1078,25 @@ pub async fn claim_queue_fair(
             .bind(now)
             .bind(lease_until)
             .fetch_all(&mut *conn)
-            .await
-            .context("failed to claim plugin queue items")?;
-        rows.extend(taken);
+            .await;
+        match taken {
+            Ok(taken) => rows.extend(taken),
+            Err(e) if !rows.is_empty() => {
+                crate::background_fair::refill_failed(&resource, &e);
+                break;
+            }
+            Err(e) => return Err(e).context("failed to claim plugin queue items"),
+        }
         // The blogs visited had fewer rows than their share: one more claim
         // for what is left, from the blogs next in turn.
-        if pass == 1 || rows.is_empty() || rows.len() >= limit {
-            break;
+        match crate::background_fair::plan_refill(limit, rows.len()) {
+            Some((rest, fill)) if !refilled => {
+                refilled = true;
+                total = rest;
+                shares = fill;
+            }
+            _ => break,
         }
-        total = limit - rows.len();
-        shares = crate::background_fair::fill(total);
     }
     Ok(rows)
 }
@@ -2405,13 +2415,6 @@ impl CronService {
         if let Err(e) = result {
             warn!(error = %e, "could not keep which blogs tap_cron resumes with");
         }
-    }
-
-    /// Set the per blog `tap_cron` budget and the whole tick's, for a deployment
-    /// that tunes them and a test that drives them.
-    pub fn set_tap_cron_budgets(&mut self, blog: Duration, tick: Duration) {
-        self.tap_cron_blog_budget = blog;
-        self.tap_cron_tick_budget = tick;
     }
 
     /// Drain the plugin queue with v2 semantics (P11d / D-45..D-47).

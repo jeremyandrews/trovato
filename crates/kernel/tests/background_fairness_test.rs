@@ -133,7 +133,17 @@ fn a_queued_job_of_blog_b_is_claimed_while_blog_a_floods_the_queue() {
         let app = shared_app().await;
         for limit in [1_usize, 4] {
             let mut tx = app.db.begin().await.unwrap();
-            let s = background_flood::seed(&mut tx, "queue", Flood::default()).await;
+            let s = background_flood::seed(
+                &mut tx,
+                "queue",
+                Flood {
+                    timers: 0,
+                    mail: 0,
+                    messages: 0,
+                    ..Flood::default()
+                },
+            )
+            .await;
             let blogs = ready_blogs(
                 &mut tx,
                 &format!(
@@ -181,7 +191,9 @@ fn the_single_site_queue_claim_still_takes_the_oldest_first() {
         let mut tx = app.db.begin().await.unwrap();
         let flood = Flood {
             queue: 40,
-            ..Flood::default()
+            timers: 0,
+            mail: 0,
+            messages: 0,
         };
         let s = background_flood::seed(&mut tx, "single", flood).await;
         let now = now();
@@ -221,7 +233,17 @@ fn a_timer_of_blog_b_fires_while_blog_a_floods_the_timers() {
         let app = shared_app().await;
         for limit in [1_usize, 4] {
             let mut tx = app.db.begin().await.unwrap();
-            let s = background_flood::seed(&mut tx, "timers", Flood::default()).await;
+            let s = background_flood::seed(
+                &mut tx,
+                "timers",
+                Flood {
+                    queue: 0,
+                    mail: 0,
+                    messages: 0,
+                    ..Flood::default()
+                },
+            )
+            .await;
             let mut served = Served::default();
             for n in 1..=MAX_CLAIMS {
                 let claimed = timer_claim(&mut tx, &s, limit).await;
@@ -264,7 +286,9 @@ fn the_single_site_timer_claim_still_takes_the_earliest_first() {
         let mut tx = app.db.begin().await.unwrap();
         let flood = Flood {
             timers: 10,
-            ..Flood::default()
+            queue: 0,
+            mail: 0,
+            messages: 0,
         };
         let s = background_flood::seed(&mut tx, "timers-single", flood).await;
         let rows = sqlx::query(CLAIM_SQL)
@@ -292,7 +316,17 @@ fn a_password_reset_of_blog_b_is_claimed_while_blog_a_floods_the_outbox() {
     run_test(async {
         let app = shared_app().await;
         let mut tx = app.db.begin().await.unwrap();
-        let s = background_flood::seed(&mut tx, "mail", Flood::default()).await;
+        let s = background_flood::seed(
+            &mut tx,
+            "mail",
+            Flood {
+                queue: 0,
+                timers: 0,
+                messages: 0,
+                ..Flood::default()
+            },
+        )
+        .await;
         let mail_blogs = ready_blogs(
             &mut tx,
             "SELECT DISTINCT tenant_id FROM mail_outbox \
@@ -384,15 +418,14 @@ fn an_import_of_blog_b_starts_before_blog_as_second_import() {
         }
         let mut order = Vec::new();
         for _ in 0..4 {
-            let job = trovato_kernel::import::job::claim(&mut *tx, "bg66b")
+            let job = trovato_kernel::import::job::claim_with(&mut *tx, "bg66b", true)
                 .await
                 .unwrap()
                 .expect("a queued job");
             order.push(job.tenant_id);
             // Finish it, as the server does, so the blog's next one may start.
             sqlx::query(
-                "UPDATE import_job SET state = 'succeeded', \
-                 started = created, finished = created WHERE id = $1",
+                "UPDATE import_job SET state = 'succeeded', finished = created WHERE id = $1",
             )
             .bind(job.id)
             .execute(&mut *tx)
@@ -673,5 +706,182 @@ fn every_fair_claim_is_planned_on_its_index_across_a_hundred_blogs() {
                 "{table}: a fair claim read the whole table:\n{plan}"
             );
         }
+    });
+}
+
+/// Insert blogs (ordered by id) and `rows[i]` ready rows of one queue for
+/// blog `i`; returns the blog ids in order.
+async fn seed_blogs(conn: &mut PgConnection, plugin: &str, rows: &[i64]) -> Vec<Uuid> {
+    let mut blogs: Vec<Uuid> = rows.iter().map(|_| Uuid::now_v7()).collect();
+    blogs.sort();
+    for (blog, n) in blogs.iter().zip(rows) {
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(blog)
+            .bind(format!("bg66b-turn-{}", &blog.simple().to_string()[20..]))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO plugin_queue \
+               (plugin_name, queue_name, payload, created_at, priority, max_attempts, \
+                next_attempt_at, status, attempts, locked_until, tenant_id) \
+             SELECT $1, 'work', '{}'::jsonb, g, 0, 3, 0, 'ready', 0, 0, $2 \
+             FROM generate_series(1, $3::bigint) g",
+        )
+        .bind(plugin)
+        .bind(blog)
+        .bind(n)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    blogs
+}
+
+/// A claim's refill pass moves the turn to the last blog that gave rows, not
+/// to the last blog it visited: the blogs after it are next, none is passed
+/// over.
+#[test]
+fn the_turn_moves_past_only_the_blogs_that_were_served() {
+    run_test(async {
+        let app = shared_app().await;
+        let mut tx = app.db.begin().await.unwrap();
+        let plugin = format!("bg66b_turn_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let blogs = seed_blogs(&mut tx, &plugin, &[1, 1, 9, 9]).await;
+        let now = now();
+        let first = claim_queue_fair(&mut tx, &plugin, "work", 4, now, now + 60)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 4);
+        let next = claim_queue_fair(&mut tx, &plugin, "work", 1, now, now + 60)
+            .await
+            .unwrap();
+        assert_eq!(tenants(&next), vec![Some(blogs[3])]);
+        tx.rollback().await.unwrap();
+    });
+}
+
+/// A width-two queue gives no blog both slots while another has ready rows.
+#[test]
+fn a_width_two_claim_gives_two_blogs_one_slot_each() {
+    run_test(async {
+        let app = shared_app().await;
+        let mut tx = app.db.begin().await.unwrap();
+        let plugin = format!("bg66b_wide_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let blogs = seed_blogs(&mut tx, &plugin, &[9, 9]).await;
+        let now = now();
+        let rows = claim_queue_fair(&mut tx, &plugin, "work", 2, now, now + 60)
+            .await
+            .unwrap();
+        let mut got = tenants(&rows);
+        got.sort();
+        assert_eq!(got, vec![Some(blogs[0]), Some(blogs[1])]);
+        tx.rollback().await.unwrap();
+    });
+}
+
+/// A plugin enabled on two blogs reads and cancels only its own blog's timer.
+#[test]
+fn a_blogs_plugin_cannot_read_or_cancel_another_blogs_timer() {
+    use trovato_kernel::host::timer::{cancel_for, get_for, set_for};
+    use trovato_kernel::tenant_scope;
+    run_test(async {
+        let app = shared_app().await;
+        let pool = app.db.clone();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        for id in [a, b] {
+            sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+                .bind(id)
+                .bind(format!("bg66b-timer-{}", &id.simple().to_string()[20..]))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let cleanup = pool.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tenant WHERE id = ANY($1)")
+                .bind(vec![a, b])
+                .execute(&cleanup)
+                .await;
+        });
+        let plugin = format!("bg66b_timer_{}", &a.simple().to_string()[20..]);
+        let at = chrono::Utc::now().timestamp() + 3600;
+        let request = format!(r#"{{"name":"mine","run_at":{at}}}"#);
+        assert_eq!(
+            tenant_scope::for_job(Some(a), set_for(&pool, &plugin, &request)).await,
+            0
+        );
+        assert!(
+            tenant_scope::for_job(Some(b), get_for(&pool, &plugin, "mine"))
+                .await
+                .unwrap()
+                .is_none(),
+            "blog B cannot read blog A's timer"
+        );
+        assert_eq!(
+            tenant_scope::for_job(Some(b), cancel_for(&pool, &plugin, "mine")).await,
+            0,
+            "blog B cannot cancel blog A's timer"
+        );
+        assert!(
+            tenant_scope::for_job(Some(a), get_for(&pool, &plugin, "mine"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            tenant_scope::for_job(Some(a), cancel_for(&pool, &plugin, "mine")).await,
+            1
+        );
+    });
+}
+
+/// Outside `host` mode the import claim is the oldest queued job, whichever
+/// blog it belongs to.
+#[test]
+fn outside_host_mode_imports_are_claimed_oldest_first() {
+    run_test(async {
+        let app = shared_app().await;
+        let mut tx = app.db.begin().await.unwrap();
+        let s = background_flood::seed(
+            &mut tx,
+            "imports-plain",
+            Flood {
+                queue: 0,
+                timers: 0,
+                mail: 0,
+                messages: 0,
+            },
+        )
+        .await;
+        for (tenant, created) in [(s.a, 1_i64), (s.a, 2), (s.b, 3)] {
+            sqlx::query(
+                "INSERT INTO import_job (id, tenant_id, source, file_uri, dry_run, state, created) \
+                 VALUES ($1, $2, 'bg66b', 'private://bg66b', true, 'queued', $3)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(tenant)
+            .bind(created)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        let mut order = Vec::new();
+        for _ in 0..3 {
+            let job = trovato_kernel::import::job::claim_with(&mut *tx, "bg66b", false)
+                .await
+                .unwrap()
+                .expect("a queued job");
+            order.push(job.tenant_id);
+            sqlx::query(
+                "UPDATE import_job SET state = 'succeeded', finished = created WHERE id = $1",
+            )
+            .bind(job.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.rollback().await.unwrap();
+        assert_eq!(order, vec![s.a, s.a, s.b]);
     });
 }

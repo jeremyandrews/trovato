@@ -52,15 +52,13 @@ impl TickOutcome {
 /// `blogs` in the order a tick visits them: `resume` first (those still among
 /// `blogs`), then the rest in their own order.
 pub fn order(blogs: &[Uuid], resume: &[Uuid]) -> Vec<Uuid> {
-    let mut ordered: Vec<Uuid> = resume
-        .iter()
-        .copied()
-        .filter(|id| blogs.contains(id))
-        .collect();
-    ordered.dedup();
-    for blog in blogs {
-        if !ordered.contains(blog) {
-            ordered.push(*blog);
+    use std::collections::HashSet;
+    let active: HashSet<Uuid> = blogs.iter().copied().collect();
+    let mut placed: HashSet<Uuid> = HashSet::with_capacity(blogs.len());
+    let mut ordered: Vec<Uuid> = Vec::with_capacity(blogs.len());
+    for id in resume.iter().chain(blogs) {
+        if active.contains(id) && placed.insert(*id) {
+            ordered.push(*id);
         }
     }
     ordered

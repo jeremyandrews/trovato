@@ -541,22 +541,26 @@ pub async fn set(
     let tenant = crate::tenant_scope::job_tenant();
     let mut tx = pool.begin().await?;
     if owner != KERNEL_OWNER {
-        // One registration per owner at a time, so two concurrent ones cannot
+        // One registration per owner and blog at a time, so two concurrent ones cannot
         // both pass the count.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('scheduled_timer:' || $1))")
-            .bind(owner)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('scheduled_timer:' || $1 || ':' || $2::text))",
+        )
+        .bind(owner)
+        .bind(tenant.unwrap_or_default())
+        .execute(&mut *tx)
+        .await?;
         // Replacing a timer the owner holds adds none, so only a new name is
         // held to the limit: an owner over a lowered limit can still move the
         // timers it has.
         let (held, exists): (i64, bool) = sqlx::query_as(
             "SELECT count(*), coalesce(bool_or(name = $2), false) \
-             FROM scheduled_timer WHERE owner = $1 AND tenant_id IS NOT DISTINCT FROM $3",
+             FROM scheduled_timer WHERE owner = $1 \
+             AND COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid) = $3",
         )
         .bind(owner)
         .bind(&request.name)
-        .bind(tenant)
+        .bind(tenant.unwrap_or_default())
         .fetch_one(&mut *tx)
         .await?;
         if !exists && held >= i64::from(settings.max_per_plugin) {
@@ -658,6 +662,39 @@ pub async fn cancel(pool: &PgPool, owner: &str, name: &str) -> Result<bool> {
     .fetch_optional(pool)
     .await?;
     Ok(gone.unwrap_or(0) > 0)
+}
+
+/// Cancel `owner`'s timer `name` set from the current blog (or the network),
+/// the host function's cancel: a plugin enabled on two blogs cancels only
+/// the calling blog's timer.
+pub async fn cancel_scoped(pool: &PgPool, owner: &str, name: &str) -> Result<bool> {
+    let gone: Option<i64> = sqlx::query_scalar(
+        "WITH gone AS (DELETE FROM scheduled_timer WHERE owner = $1 AND name = $2 \
+         AND tenant_id IS NOT DISTINCT FROM $4 RETURNING run_at) \
+         SELECT count(*) FROM gone, \
+         LATERAL pg_notify($3, (EXTRACT(EPOCH FROM gone.run_at) * 1000)::bigint::text)",
+    )
+    .bind(owner)
+    .bind(name)
+    .bind(NOTIFY_CHANNEL)
+    .bind(crate::tenant_scope::job_tenant())
+    .fetch_optional(pool)
+    .await?;
+    Ok(gone.unwrap_or(0) > 0)
+}
+
+/// `owner`'s timer `name` set from the current blog (or the network), the
+/// host function's get.
+pub async fn get_scoped(pool: &PgPool, owner: &str, name: &str) -> Result<Option<Timer>> {
+    Ok(sqlx::query_as(safe_sql!(
+        "SELECT {TIMER_COLUMNS} FROM scheduled_timer \
+         WHERE owner = $1 AND name = $2 AND tenant_id IS NOT DISTINCT FROM $3"
+    ))
+    .bind(owner)
+    .bind(name)
+    .bind(crate::tenant_scope::job_tenant())
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// `owner`'s timer `name`.
@@ -1147,14 +1184,6 @@ impl TimerService {
         Ok(rows)
     }
 
-    /// Claim up to `limit` due timers as the scheduler does and report each as
-    /// `(id, blog)`, without firing them. For the fairness scenario and tests;
-    /// the scheduler's own claim is the private `claim`.
-    pub async fn claim_due(&self, limit: usize) -> Result<Vec<(i64, Option<Uuid>)>> {
-        let rows = self.claim(limit as i64).await?;
-        Ok(rows.into_iter().map(|c| (c.id, c.tenant_id)).collect())
-    }
-
     /// [`Self::claim`] for a `host` mode install: timers are taken in turns
     /// across blogs, at most [`crate::background_fair::blog_cap`] of one blog
     /// while another has timers due, and a second claim fills what the blogs
@@ -1178,13 +1207,11 @@ impl TimerService {
         let mut rows = run(crate::background_fair::shares(limit), limit)
             .await
             .context("claim due timers")?;
-        if !rows.is_empty() && rows.len() < limit {
-            let rest = limit - rows.len();
-            rows.extend(
-                run(crate::background_fair::fill(rest), rest)
-                    .await
-                    .context("fill the timer claim")?,
-            );
+        if let Some((rest, fill)) = crate::background_fair::plan_refill(limit, rows.len()) {
+            match run(fill, rest).await {
+                Ok(more) => rows.extend(more),
+                Err(e) => crate::background_fair::refill_failed("timers", &e),
+            }
         }
         Ok(rows)
     }

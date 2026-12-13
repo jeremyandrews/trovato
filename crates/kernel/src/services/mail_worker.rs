@@ -373,7 +373,11 @@ impl MailWorker {
     ) -> Result<Vec<Claimed>> {
         let run = |(ring, cap): (i64, i64), total: usize| {
             sqlx::query_as::<_, Claimed>(MAIL_CLAIM_FAIR_SQL)
-                .bind("mail")
+                .bind(if self.lane == Lane::Transactional {
+                    "mail:transactional"
+                } else {
+                    "mail"
+                })
                 .bind(ring)
                 .bind(cap)
                 .bind(total as i64)
@@ -386,13 +390,11 @@ impl MailWorker {
         let mut rows = run(crate::background_fair::shares(limit), limit)
             .await
             .context("failed to claim mail")?;
-        if !rows.is_empty() && rows.len() < limit {
-            let rest = limit - rows.len();
-            rows.extend(
-                run(crate::background_fair::fill(rest), rest)
-                    .await
-                    .context("failed to fill a mail claim")?,
-            );
+        if let Some((rest, fill)) = crate::background_fair::plan_refill(limit, rows.len()) {
+            match run(fill, rest).await {
+                Ok(more) => rows.extend(more),
+                Err(e) => crate::background_fair::refill_failed("mail", &e),
+            }
         }
         Ok(rows)
     }

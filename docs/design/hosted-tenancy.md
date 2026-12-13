@@ -881,7 +881,7 @@ blog has queued.
 | Plugin timers | `CLAIM_FAIR_SQL` (`timer/mod.rs`) | the same; a timer carries the blog that set it and fires under its scope |
 | Mail | `MAIL_CLAIM_FAIR_SQL` | the same, per lane and priority inside a blog |
 | Text messages | `MESSAGE_CLAIM_FAIR_SQL` | the same |
-| Imports | `import::job::claim` | the blog whose import started longest ago first (a blog never served first), then oldest; one import runs per blog already |
+| Imports | `import::job::claim` | the next blog after the one served last, in blog order, then its oldest job; one import runs per blog already; a single site and the network host keep oldest first |
 | `tap_cron` | `cron/tap_turns.rs` | each blog on its own scope inside `BLOG_BUDGET` (30 s); the tick starts no blog after `TICK_BUDGET` (120 s); the blogs skipped, then those cut off, go first on the next tick (kept in Redis, `cron:tap_cron_resume`); `tap_cron:TIMEOUT` (150 s) stays as the last guard |
 
 How `tap_cron` ran on `main`: once for the install, to every plugin enabled
@@ -898,10 +898,13 @@ defaults four blogs that use their whole budget fill a tick.
 
 **The per blog cap.** `QUEUE_BLOG_CONCURRENCY_CAP` (default 2, at least 1). A
 claim of the queue's width of 4 visits two blogs and takes two rows of each; when
-only one blog has work it takes all four. The default is half the queue's cap:
-in the scenario below at 2 blog B is served by the first claim at width 4,
-and a flooding blog still fills half of every claim; at 1 B waits no less and the
-flood's throughput halves.
+only one blog has work it takes all four. A claim of width 2 gives each of two
+blogs one row: the cap never exceeds the width less one, so no blog holds every
+slot of a claim while another has ready rows. The cap bounds one claim, not the
+work already running on other servers. The default is half the queue's cap: in
+the scenario below at 2 blog B is served by the first claim at width 4, and a
+flooding blog still fills half of every claim. A cap of 1 was not measured
+separately; the default is a choice, and the key is the knob.
 
 **Measured** (`crates/kernel/tests/background_fairness_test.rs`, scenario in
 `crates/kernel-test-common/src/background_flood.rs`, reusable by the capacity
@@ -918,10 +921,10 @@ password reset, all newer. Counted in claims, never time:
 | Messages, claims of 1 | claim 2,001 | claim 2 |
 | Imports, A with three queued | B after A's three | B after A's first |
 
-**Left as they were, and why.** `services/data_export.rs`: one active export per
-account, the oldest request first; a blog's burst needs many accounts and each
-job is bounded by one account's data, so a bound is not claimed here. Follow up
-if exports become a flood shape. `file/service.rs` (erasure retry, 64 oldest),
+**Exports** (`services/data_export.rs`) take turns across blogs the same way, one job
+per claim, in blog order after the blog served last.
+
+**Left as they were, and why.** `file/service.rs` (erasure retry, 64 oldest),
 `gather/field_index.rs` (one build or drop request per field index, bounded by
 the declared gathers), `group/flows.rs` (invitation expiry) and
 `tools/proposals.rs` (expired proposals): sweeps of rows already due that run no

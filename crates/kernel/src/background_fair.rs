@@ -33,9 +33,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// that reaches it; at 1 the flood's throughput halves for no extra bound.
 pub const DEFAULT_BLOG_CAP: usize = 2;
 
-/// The nil key a network wide row (no blog) is visited under.
-pub const NIL_BLOG: uuid::Uuid = uuid::Uuid::nil();
-
 static HOSTED: AtomicBool = AtomicBool::new(false);
 static BLOG_CAP: AtomicUsize = AtomicUsize::new(DEFAULT_BLOG_CAP);
 
@@ -64,7 +61,9 @@ pub fn blog_cap() -> usize {
 /// many rows of each. `(ring, cap)` with `ring * cap >= limit`.
 pub fn shares(limit: usize) -> (i64, i64) {
     let limit = limit.max(1);
-    let cap = blog_cap().min(limit);
+    // Never the whole claim for one blog when the claim has more than one slot:
+    // a width-two queue visits two blogs of one row each, not one blog of two.
+    let cap = blog_cap().min(limit.saturating_sub(1).max(1));
     (limit.div_ceil(cap) as i64, cap as i64)
 }
 
@@ -73,6 +72,24 @@ pub fn shares(limit: usize) -> (i64, i64) {
 /// rows from the blogs next in turn.
 pub fn fill(rest: usize) -> (i64, i64) {
     (rest as i64, rest as i64)
+}
+
+/// What a claim of `limit` rows does after a pass that took `got`: `None` when
+/// the claim is done (nothing was ready, or it is full), else the rows still
+/// wanted and their shares, for one more pass. A failed second pass is not an
+/// error of the claim: the first pass already committed its leases, so the
+/// caller returns those rows (see [`refill_failed`]).
+pub fn plan_refill(limit: usize, got: usize) -> Option<(usize, (i64, i64))> {
+    if got == 0 || got >= limit {
+        return None;
+    }
+    let rest = limit - got;
+    Some((rest, fill(rest)))
+}
+
+/// Note a refill pass that failed after the first pass had committed its rows.
+pub fn refill_failed(resource: &str, error: &dyn std::fmt::Display) {
+    tracing::warn!(resource, error = %error, "a fair claim's second pass failed; the first pass's rows are dispatched");
 }
 
 /// The statement of a fair claim (see the module docs for its parameters).
@@ -105,7 +122,7 @@ macro_rules! fair_claim {
             " AND ",
             $key,
             " > COALESCE( \
-                    (SELECT cursor FROM background_turn WHERE resource = $1), \
+                    (SELECT cursor FROM background_turn WHERE resource = $1 FOR UPDATE), \
                     '00000000-0000-0000-0000-000000000000'::uuid) \
                   ORDER BY ",
             $key,
@@ -147,7 +164,7 @@ macro_rules! fair_claim {
                WHERE r.n < $2 AND nx.k IS NOT NULL AND nx.k <> r.first \
              ), \
              picked AS MATERIALIZED ( \
-               SELECT p.id FROM ring r CROSS JOIN LATERAL ( \
+               SELECT p.id, r.k AS blog, r.n FROM ring r CROSS JOIN LATERAL ( \
                  SELECT id FROM ",
             $table,
             " WHERE ",
@@ -158,11 +175,11 @@ macro_rules! fair_claim {
                  ORDER BY ",
             $order,
             " LIMIT $3 FOR UPDATE SKIP LOCKED \
-               ) p LIMIT $4 \
+               ) p ORDER BY r.n LIMIT $4 \
              ), \
              served AS ( \
                INSERT INTO background_turn (resource, cursor) \
-               SELECT $1, k FROM ring ORDER BY n DESC LIMIT 1 \
+               SELECT $1, blog FROM picked ORDER BY n DESC LIMIT 1 \
                ON CONFLICT (resource) DO UPDATE SET cursor = EXCLUDED.cursor, updated = now() \
              ) ",
             $update
@@ -180,6 +197,11 @@ mod tests {
         assert_eq!(shares(4), (2, 2));
         assert_eq!(shares(1), (1, 1));
         assert_eq!(shares(5), (3, 2));
+        // A width-two claim gives no blog both slots.
+        assert_eq!(shares(2), (2, 1));
+        assert_eq!(plan_refill(4, 3), Some((1, (1, 1))));
+        assert_eq!(plan_refill(4, 0), None);
+        assert_eq!(plan_refill(4, 4), None);
         set_blog_cap(DEFAULT_BLOG_CAP);
     }
 }
