@@ -153,20 +153,32 @@ What each cache, Redis key family, plugin storage call and job is:
 | Plugin `db` tables | structured calls filtered and stamped by the blog on a blog's host over the kernel's per blog tables and every table a plugin declares in `blog_tables` (BG54a); raw SQL naming them refused there, except the four trigger stamped plugin tables |
 | Plugin `queue` jobs and kernel embed jobs (`plugin_queue`) | per blog: the enqueuing blog, `NULL` for network wide |
 | Dead-letter queue endpoints (`/api/v1/queue/dlq`) | per blog on a blog's host; every job on `NETWORK_HOST` |
-| Plugin `timer` timers (`scheduled_timer`) | network wide: unique per plugin and name, not yet per blog |
-| `tap_cron` and the kernel's own cron tasks | network wide |
+| Plugin `timer` timers (`scheduled_timer`) | per blog (`tenant_id`, `NULL` network wide); a timer fires under its blog's scope; a name is still unique per plugin install wide, so a second blog setting a name another holds is refused |
+| `tap_cron` | per blog in `host` mode: each blog's plugins run on its scope, each blog inside a 30 second budget per tick |
+| The kernel's own cron tasks | network wide |
 | Mail outbox (`mail_outbox`) | per blog (its own `tenant_id`) |
 | Search index queue (`search_index_queue`) | network wide; emptied by cron in `host` mode, where the static index is off |
 | Group types (`group_type`) | network types (`tenant_id` NULL) seen by every blog, and each blog's own (part 7) |
 | Group memberships and grouped items (`group_relationship`), counts (`group_stats`), individual roles | per blog, the group's blog (part 7) |
 | Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
+### Background work takes turns
+
+In `host` mode the plugin queue, plugin timers, mail, text messages and imports
+are claimed in turns across blogs, so a blog that queues thousands of jobs delays
+only itself. A claim takes at most `QUEUE_BLOG_CONCURRENCY_CAP` rows of one blog
+while another blog has ready rows (default `2`, at least `1`; the queue's own
+ceiling is 4 workers per queue). When one blog has all the work it uses every
+worker slot. Set the variable in the server's environment and restart. The
+turn is kept in the database (`background_turn`), so every server shares it.
+Details and measured numbers: [Background fairness](../design/hosted-tenancy.md#background-fairness).
+
 Still shared between blogs today (accounts and sessions are each blog's own
 since BG56): the grants the network's `anonymous user` and `authenticated
 user` roles hold that no blog role may (`use ai`), the network's item types, text formats, shared
 gathers, categories (`tags`, `topics`) and workflow stages (every blog reads
 them), the network's group types, search settings, languages and
-translations, plugin timers, `tap_cron` and the cron cycle itself. The
+translations and the cron cycle itself. The
 design ([self contained part plan](../design/hosted-tenancy.md#self-contained-part-plan))
 makes every blog self contained so it can move to another install; until
 those parts land, a blog cannot be moved, and do not point real traffic from

@@ -395,8 +395,8 @@ rebuilt, never exported.
 | Item | file and symbol | Carries its blog | Violation |
 |---|---|---|---|
 | Queued jobs | `plugin_queue`, `host/queue.rs`, worker under `tenant_scope::for_job` | yes (`NULL` network wide) | - |
-| Plugin timers | `scheduled_timer`, `timer/mod.rs` | no: unique per `(owner, name)`, `tap_timer` runs with no blog | V27 |
-| `tap_cron` | `cron/mod.rs` (dispatched once with `UserContext::background()`) | no | V27 |
+| Plugin timers | `scheduled_timer`, `timer/mod.rs` | yes (`tenant_id`, `NULL` network wide); fires under the blog's scope. The name is still unique per `(owner, name)` install wide until the key gains the blog (a later release, expand then contract) | V27 (key only) |
+| `tap_cron` | `cron/mod.rs` `run_tap_cron_per_blog`: in `host` mode once per blog on the blog's scope, each inside its own time budget | yes | - |
 | Kernel cron tasks | `cron/mod.rs` `CronService` | per task; one cycle and one lock | - |
 | Mail and message outboxes | `mail_outbox`, `message_outbox`, `services/mail_worker.rs` | yes | - |
 | Search index queue | `search_index_queue` | no (static index off in `host` mode) | V16 |
@@ -542,7 +542,9 @@ within each group by what breaks a move.
 - **V27. Plugin timers and `tap_cron` are network wide.**
   `scheduled_timer` (`20261211000001_create_scheduled_timer.sql`) is unique
   per `(owner, name)` with no blog; `cron/mod.rs` dispatches `tap_cron` once
-  with a background context. Part S22 (BG66b).
+  with a background context. Part S22 (BG66b) closed it: a timer carries its
+  blog and `tap_cron` runs per blog; only the install wide `(owner, name)` key
+  stays until a later release.
 - **V28. Startup registries are not per blog** (see "Caches and
   registries": declared permissions, assistant scopes, page builder
   components, plugin tools, admin navigation, record types, plugin
@@ -848,6 +850,89 @@ semantics, a site's definitions written into a blog, ids remapped when two
 blogs load one directory. It stays, for new blogs and site moves onto the
 network. A move keeps every id and refuses a collision; it never remaps.
 
+## Background fairness
+
+The rule: in `host` mode nothing one blog puts into background work (queued
+jobs, timers, mail, text messages, imports, its plugins' `tap_cron` time) may
+delay another blog's background work beyond a stated bound. A resource either
+takes turns across blogs or needs none; each is below.
+
+**How a claim takes turns.** `crates/kernel/src/background_fair.rs`
+(`fair_claim!`). A claim visits the blogs that have ready rows in rotation and
+takes at most the per blog cap of each blog's rows, then a second claim fills
+what the visited blogs could not, so one blog with work uses every slot. Where
+the rotation stands is one row per resource in `background_turn`
+(`queue:{plugin}:{queue}`, `timers`, `mail`, `message`), read and advanced in
+the claim's own statement, so every server sees it and a claim costs no extra
+statement. Blogs are found by a loose index scan, one probe per blog, never a
+read of a blog's backlog (EXPLAIN in the pull request). Within a blog the order
+is today's. `MATERIALIZED` and `LIMIT $4` keep the B371 guard: a claim of N takes
+at most N rows. A single site (`default` and `header` mode) never calls any of it
+and runs the claims it always ran.
+
+**The bound.** With every blog's ready rows served in rotation, a blog with a
+ready row waits at most as many claims as there are blogs with ready rows
+(divided by the blogs one claim visits: `ceil(limit / cap)`), whatever any other
+blog has queued.
+
+| Resource | Claim | Turn taking |
+|---|---|---|
+| Plugin queue | `QUEUE_CLAIM_FAIR_SQL` | blogs in rotation, cap per blog per claim (default 2 of the queue's 4) |
+| Plugin timers | `CLAIM_FAIR_SQL` (`timer/mod.rs`) | the same; a timer carries the blog that set it and fires under its scope |
+| Mail | `MAIL_CLAIM_FAIR_SQL` | the same, per lane and priority inside a blog |
+| Text messages | `MESSAGE_CLAIM_FAIR_SQL` | the same |
+| Imports | `import::job::claim` | the blog whose import started longest ago first (a blog never served first), then oldest; one import runs per blog already |
+| `tap_cron` | `cron/tap_turns.rs` | each blog on its own scope inside `BLOG_BUDGET` (30 s); the tick starts no blog after `TICK_BUDGET` (120 s); the blogs skipped, then those cut off, go first on the next tick (kept in Redis, `cron:tap_cron_resume`); `tap_cron:TIMEOUT` (150 s) stays as the last guard |
+
+How `tap_cron` ran on `main`: once for the install, to every plugin enabled
+network wide, with the background principal and no blog scope, under one
+timeout. It still does outside `host` mode. In `host` mode each blog's tick
+dispatches only the plugins that blog runs (`blog_plugins::active_here`), on the
+blog's own scope; the network's own blog runs as the network host. A plugin
+that kept install wide state in `tap_cron` therefore runs once per blog that
+runs it; that is the V27 change.
+
+A blog skipped by one tick runs first in the next, so every blog runs at least
+once in two ticks, provided the blogs a tick skips fit in the next: with the
+defaults four blogs that use their whole budget fill a tick.
+
+**The per blog cap.** `QUEUE_BLOG_CONCURRENCY_CAP` (default 2, at least 1). A
+claim of the queue's width of 4 visits two blogs and takes two rows of each; when
+only one blog has work it takes all four. The default is half the queue's cap:
+in the scenario below at 2 blog B is served by the first claim at width 4,
+and a flooding blog still fills half of every claim; at 1 B waits no less and the
+flood's throughput halves.
+
+**Measured** (`crates/kernel/tests/background_fairness_test.rs`, scenario in
+`crates/kernel-test-common/src/background_flood.rs`, reusable by the capacity
+load test BG64). Blog A queues 50,000 plugin queue rows, 5,000 timers, 2,000
+account mails and 2,000 text messages; blog B queues one of each, its mail a
+password reset, all newer. Counted in claims, never time:
+
+| | before (oldest first) | after |
+|---|---|---|
+| Queue, claims of 1 | B's row is claim 50,001 | claim 2 |
+| Queue, claims of 4 | claim 12,501 | claim 1 |
+| Timers, claims of 1 / 4 | claim 5,001 / 1,251 | claim 2 / 1 |
+| Mail, claims of 1 | claim 2,001 | claim 2 |
+| Messages, claims of 1 | claim 2,001 | claim 2 |
+| Imports, A with three queued | B after A's three | B after A's first |
+
+**Left as they were, and why.** `services/data_export.rs`: one active export per
+account, the oldest request first; a blog's burst needs many accounts and each
+job is bounded by one account's data, so a bound is not claimed here. Follow up
+if exports become a flood shape. `file/service.rs` (erasure retry, 64 oldest),
+`gather/field_index.rs` (one build or drop request per field index, bounded by
+the declared gathers), `group/flows.rs` (invitation expiry) and
+`tools/proposals.rs` (expired proposals): sweeps of rows already due that run no
+plugin code, are bounded per pass and have no per blog queue to flood.
+
+**Stated limit.** `scheduled_timer` stays unique per `(owner, name)` install wide
+this release, because the previous release's `ON CONFLICT (owner, name)` needs
+it (expand then contract). A second blog setting a timer of a name another blog
+holds is refused (`ERR_TIMER_INVALID`) rather than replacing it; the key becomes
+`(tenant_id, owner, name)` in a later release.
+
 ## Noisy neighbours
 
 The second test, beside "can it move": can one blog's load degrade another?
@@ -856,9 +941,9 @@ budget per blog or a reason it does not.
 
 | Shared resource | file and symbol | Budget per blog | Part |
 |---|---|---|---|
-| Cron cycle and lock, kernel cron tasks | `cron/mod.rs` `CronService` | none; one cycle for all | S22 (BG66b) |
-| Job claims | `plugin_queue`, `cron/mod.rs` worker | none; oldest first across blogs | S22 (BG66b) |
-| Plugin timers, `tap_cron` | `timer/mod.rs`, `cron/mod.rs` | none, and not per blog (V27) | S22 (BG66b) |
+| Cron cycle and lock, kernel cron tasks | `cron/mod.rs` `CronService` | one cycle for all: each kernel task is install wide and bounded by `CRON_TASK_TIMEOUT_SECS`; no blog's data decides how long it runs | - |
+| Job claims | `plugin_queue`, `cron/mod.rs` `claim_queue_fair` | turns across blogs, at most `QUEUE_BLOG_CONCURRENCY_CAP` (2) rows of a blog in a claim while another blog has ready rows | - |
+| Plugin timers, `tap_cron`, mail, messages, imports | `timer/mod.rs`, `cron/mod.rs`, `services/mail_worker.rs`, `services/message.rs`, `import/job.rs` | turns across blogs; `tap_cron` a time budget per blog (see "Background fairness") | - |
 | Rate limits | Redis buckets per IP and per user | none | S23 (BG66a) |
 | Redirect cache and the other bounded caches | `services/redirect.rs` (10,000 entries), moka caches | shared capacity | S23 (BG66a) |
 | Router rebuild on a gather save | `routes/live.rs` `build_set` | rebuilds every blog's routers | S23 (BG66a) |
@@ -903,7 +988,8 @@ written work it continues, replaces or must merge beside.
 | S19 | Rendering a blog's child theme with its own Tera instance and serving its assets on its host only (V24) | `theme/engine.rs`, `routes/static_files.rs`, `theme/sheet.rs` | S18 | under 2 h | - |
 | S20 | Raw plugin SQL scoped per blog (V25) | as its prompt says | BG54a | written prompt | is BG54b |
 | S21 | Plugin tables that hold blog data declared per blog: `oauth_client`, `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`, `item_embed_status` and `item_embed_state` (with a backfill by item), `external_identity`, `audit_log` (V26) | those plugins' manifests and migrations | S20 | under 2 h | BG54a's "Left for later" |
-| S22 | Plugin timers and `tap_cron` per blog, and background fairness per blog (V27) | as its prompt says | - | written prompt | is BG66b |
+| S22 | Plugin timers and `tap_cron` per blog, and background fairness per blog (V27) | as its prompt says | - | landed | is BG66b |
+| S22 | Plugin timers and `tap_cron` per blog, and background fairness per blog (V27) | as its prompt says | - | landed | is BG66b |
 | S23 | Request path fairness per blog | as its prompt says | - | written prompt | is BG66a |
 | S24 | Cache invalidation per blog | as its prompt says | - | written prompt | is BG62 |
 | S25 | Startup registries filtered per blog, and the plugin snapshot reloaded by change rather than whole every minute; the API description built and served per blog from the routes that blog serves (V28) | `plugin/permission_registry.rs`, `assistant/registry.rs`, `content/page_builder_components.rs`, `tools/plugin.rs`, `plugin/admin_nav_registry.rs`, `content/record_type.rs`, `theme/engine.rs`, `plugin/blog_plugins.rs`, `state.rs` `openapi`, `routes/api_v1.rs` | - | 1.5 h | replaces BG50's list; beside BG68 (merged); the per blog route choice of BG53 (merged) decides which plugin route the description lists |

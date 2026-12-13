@@ -522,3 +522,156 @@ fn a_claim_of_n_takes_at_most_n_rows_on_a_near_empty_table() {
         );
     });
 }
+
+/// The plan of each fair claim on 100,000 rows across 100 blogs: found by the
+/// loose index scan, never by reading a table. Prints the plans, which the
+/// design records, and refuses a sequential scan of the claimed table.
+#[test]
+fn every_fair_claim_is_planned_on_its_index_across_a_hundred_blogs() {
+    run_test(async {
+        let app = shared_app().await;
+        let mut tx = app.db.begin().await.unwrap();
+        for n in 0..100 {
+            let id = Uuid::now_v7();
+            sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+                .bind(id)
+                .bind(format!(
+                    "bg66b-explain-{n}-{}",
+                    &id.simple().to_string()[20..]
+                ))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let owner = "bg66b-explain";
+        // 1,000 rows of every blog in each table.
+        sqlx::query(
+            "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at, priority, \
+               max_attempts, next_attempt_at, status, attempts, locked_until, tenant_id) \
+             SELECT 'bg66b_explain', 'work', '{}'::jsonb, g, 0, 3, 0, 'ready', 0, 0, \
+                    (ids)[1 + g % 100] \
+             FROM generate_series(1, 100000) g, \
+                  (SELECT array_agg(id) ids FROM tenant WHERE machine_name LIKE 'bg66b-explain-%') t",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_timer (owner, name, run_at, slot_at, tenant_id) \
+             SELECT $1, g::text, now() - interval '1 hour', now() - interval '1 hour', (ids)[1 + g % 100] \
+             FROM generate_series(1, 100000) g, \
+                  (SELECT array_agg(id) ids FROM tenant WHERE machine_name LIKE 'bg66b-explain-%') t",
+        )
+        .bind(owner)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mail_outbox (tenant_id, kind, priority, category, recipient, subject) \
+             SELECT (ids)[1 + g % 100], 'transactional', 0, 'verify', 'x@bg66b.test', 'x' \
+             FROM generate_series(1, 100000) g, \
+                  (SELECT array_agg(id) ids FROM tenant WHERE machine_name LIKE 'bg66b-explain-%') t",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO message_outbox (tenant_id, recipient, body, origin) \
+             SELECT (ids)[1 + g % 100], '+15550000000', 'x', 'cli' \
+             FROM generate_series(1, 100000) g, \
+                  (SELECT array_agg(id) ids FROM tenant WHERE machine_name LIKE 'bg66b-explain-%') t",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for table in [
+            "plugin_queue",
+            "scheduled_timer",
+            "mail_outbox",
+            "message_outbox",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+
+        let now = now();
+        let mut plans = Vec::new();
+        for (table, sql) in [
+            ("plugin_queue", trovato_kernel::cron::QUEUE_CLAIM_FAIR_SQL),
+            ("scheduled_timer", CLAIM_FAIR_SQL),
+            ("mail_outbox", MAIL_CLAIM_FAIR_SQL),
+            ("message_outbox", MESSAGE_CLAIM_FAIR_SQL),
+        ] {
+            let explain = sqlx::AssertSqlSafe(format!(
+                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY ON) {sql}"
+            ));
+            let query = sqlx::query_scalar::<_, String>(explain).bind("bg66b-explain");
+            let lines: Vec<String> = match table {
+                "plugin_queue" => query
+                    .bind(2_i64)
+                    .bind(2_i64)
+                    .bind(4_i64)
+                    .bind("bg66b_explain")
+                    .bind("work")
+                    .bind(now)
+                    .bind(now + 60)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .unwrap(),
+                "scheduled_timer" => query
+                    .bind(2_i64)
+                    .bind(2_i64)
+                    .bind(4_i64)
+                    .bind(vec![owner.to_string()])
+                    .bind("bg66b")
+                    .bind(60.0_f64)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .unwrap(),
+                "mail_outbox" => query
+                    .bind(2_i64)
+                    .bind(2_i64)
+                    .bind(4_i64)
+                    .bind(true)
+                    .bind(vec![0_i16, 1, 2])
+                    .bind(60.0_f64)
+                    .bind("bg66b")
+                    .fetch_all(&mut *tx)
+                    .await
+                    .unwrap(),
+                _ => query
+                    .bind(2_i64)
+                    .bind(2_i64)
+                    .bind(4_i64)
+                    .bind(60.0_f64)
+                    .bind("bg66b")
+                    .fetch_all(&mut *tx)
+                    .await
+                    .unwrap(),
+            };
+            plans.push((table, lines.join("\n")));
+        }
+        tx.rollback().await.unwrap();
+        // ANALYZE's row estimates are not rolled back: take true ones again.
+        for table in [
+            "plugin_queue",
+            "scheduled_timer",
+            "mail_outbox",
+            "message_outbox",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        for (table, plan) in &plans {
+            eprintln!("=== {table}\n{plan}");
+            assert!(
+                !plan.contains(&format!("Seq Scan on {table}")),
+                "{table}: a fair claim read the whole table:\n{plan}"
+            );
+        }
+    });
+}

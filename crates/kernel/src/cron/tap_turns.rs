@@ -96,6 +96,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)] // a poisoned lock in a test is a test failure
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
