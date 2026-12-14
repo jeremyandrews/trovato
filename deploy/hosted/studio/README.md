@@ -5,8 +5,8 @@ Mac Studio, the single host reference install for `deploy/hosted/`. Its
 secrets stay in `install.env` there.
 
 One hosted network install (`TENANT_RESOLUTION_METHOD=host`) that every hosted
-site move loads its blog into. It stays up between runs. Never reinstall,
-reset, prune or remove it, its containers, its volumes or any blog on it.
+site move loads its site into. It stays up between runs. Never reinstall,
+reset, prune or remove it, its containers, its volumes or any site on it.
 Created by BG33 on 2026-12-11.
 
 - **Kernel:** `a050b1509906d0c24dfd52ec91cb34b09806c72f` (`a050b15`, kernel
@@ -21,21 +21,21 @@ Created by BG33 on 2026-12-11.
 - **Ports:** HTTP `3100` on `0.0.0.0` (the home LAN reaches it on the Studio's
   address); Mailpit UI `3101` on `127.0.0.1` only.
 - **Hosts:** `NETWORK_HOST=trovato.site`, `BASE_DOMAIN=trovato.site`,
-  `SITE_URL=http://trovato.site:3100`. A blog answers on
-  `<blog>.trovato.site:3100`; from a phone on the LAN on
-  `<blog>.10-20-229-200.sslip.io:3100` (a domain each run adds to its own
-  blog with `trovato blog domain add`, on this install only).
-  A blog created before the move keeps the hostname stored when it was
-  created; the new base applies to blogs created after it, and an existing
-  blog is recreated, or its stored domain row is rewritten by the operator,
-  to move to `<blog>.trovato.site`.
+  `SITE_URL=http://trovato.site:3100`. A site answers on
+  `<site>.trovato.site:3100`; from a phone on the LAN on
+  `<site>.10-20-229-200.sslip.io:3100` (a domain each run adds to its own
+  site with `trovato site domain add`, on this install only).
+  A site created before the move keeps the hostname stored when it was
+  created; the new base applies to sites created after it, and an existing
+  site is recreated, or its stored domain row is rewritten by the operator,
+  to move to `<site>.trovato.site`.
 - **Secrets:** `install.env` (mode 0600): the Postgres password, `CRON_KEY` and
   the network administrator `operator`'s password. Never print or commit it.
 - **Site plugins:** `plugins-extra/` (mounted read only, appended to
   `PLUGINS_DIR`), one directory per plugin (`<name>/<name>.info.toml`,
   `<name>.wasm`, `migrations/`). Network policy set at creation:
-  `trovato_comments` and `trovato_redirects` are `blog_choice` (each blog that
-  uses them gets them with `trovato blog plugin enable`); every other plugin is
+  `trovato_comments` and `trovato_redirects` are `site_choice` (each site that
+  uses them gets them with `trovato site plugin enable`); every other plugin is
   at the default, `required`.
 
 ## Running a command
@@ -44,7 +44,7 @@ Created by BG33 on 2026-12-11.
 cd /Users/jandrews/trovato-hosted
 dc() { docker compose -p trovato-hosted --project-directory /Users/jandrews/trovato-hosted \
        --env-file /Users/jandrews/trovato-hosted/install.env "$@"; }
-dc exec -T trovato ./trovato blog member list rudere   # any trovato command
+dc exec -T trovato ./trovato site member list rudere   # any trovato command
 curl -s --resolve rudere.trovato.site:3100:127.0.0.1 http://rudere.trovato.site:3100/
 ```
 
@@ -86,11 +86,11 @@ test -s "$DUMP" && echo "dumped to $DUMP"
 1. Pick the newest kernel `main` commit whose push `CI` run is green on every
    job, and its `nightly-<sha7>` index digest
    (`docker buildx imagetools inspect ghcr.io/jeremyandrews/trovato:nightly-<sha7>`).
-2. Record every blog's front page status and `<title>` (`curl --resolve`).
+2. Record every site's front page status and `<title>` (`curl --resolve`).
 3. Dump (above).
 4. Change the digest (and its comment) in `compose.yaml`, then
    `dc up -d --wait`. Migrations run at start.
-5. Check every blog's front page answers as in 2; append one line to
+5. Check every site's front page answers as in 2; append one line to
    `UPGRADES.md` (date, prompt ID, old and new commit, dump file, the check).
 
 ## Restore (holding the lock)
