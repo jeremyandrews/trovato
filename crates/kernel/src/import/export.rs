@@ -53,22 +53,7 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
         out.push(record);
     }
 
-    type GroupRow = (
-        Uuid,
-        String,
-        String,
-        Uuid,
-        i64,
-        i64,
-        i16,
-        i16,
-        i16,
-        String,
-        Value,
-        Option<Uuid>,
-        Option<String>,
-    );
-    let groups: Vec<GroupRow> = sqlx::query_as(
+    let groups: Vec<ItemRow> = sqlx::query_as(
         "SELECT i.id, i.type, i.title, i.author_id, i.created, i.changed, i.status, i.promote, \
          i.sticky, i.language, i.fields, i.current_revision_id, i.comment_mode \
          FROM item i JOIN group_type gt ON gt.machine_name = i.type \
@@ -79,22 +64,7 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
     .fetch_all(&mut *tx)
     .await
     .context("failed to read the groups")?;
-    for g in &groups {
-        let mut record = json!({
-            "type": "item", "id": g.0, "item_type": g.1, "title": g.2, "author_id": g.3,
-            "created": g.4, "changed": g.5, "status": g.6, "promote": g.7, "sticky": g.8,
-            "language": g.9, "fields": g.10,
-        });
-        if let Some(obj) = record.as_object_mut() {
-            if let Some(rev) = g.11 {
-                obj.insert("revision_id".into(), json!(rev));
-            }
-            if let Some(mode) = &g.12 {
-                obj.insert("comment_mode".into(), json!(mode));
-            }
-        }
-        out.push(record);
-    }
+    out.extend(groups.iter().map(item_record));
 
     type Rel = (Uuid, Uuid, Uuid, Option<Uuid>, String, i64, Value);
     let members: Vec<Rel> = sqlx::query_as(
@@ -210,4 +180,131 @@ pub async fn export_users(pool: &PgPool) -> Result<Vec<Value>> {
             })
         })
         .collect())
+}
+
+/// An `item` row as an export reads it: id, type, title, author, dates, flags,
+/// language, fields, current revision and comment mode.
+type ItemRow = (
+    Uuid,
+    String,
+    String,
+    Uuid,
+    i64,
+    i64,
+    i16,
+    i16,
+    i16,
+    String,
+    Value,
+    Option<Uuid>,
+    Option<String>,
+);
+
+/// The `item` record of a stored item, as an import reads it.
+fn item_record(g: &ItemRow) -> Value {
+    let mut record = json!({
+        "type": "item", "id": g.0, "item_type": g.1, "title": g.2, "author_id": g.3,
+        "created": g.4, "changed": g.5, "status": g.6, "promote": g.7, "sticky": g.8,
+        "language": g.9, "fields": g.10,
+    });
+    if let Some(obj) = record.as_object_mut() {
+        if let Some(rev) = g.11 {
+            obj.insert("revision_id".into(), json!(rev));
+        }
+        if let Some(mode) = &g.12 {
+            obj.insert("comment_mode".into(), json!(mode));
+        }
+    }
+    record
+}
+
+/// The book outlines of the current scope's site (`trovato_book`): the `item`
+/// record of every page, then the `book_page` records, so a page's place
+/// follows the item it names. Books are in the order of their roots' ids, and
+/// within a book a parent comes before its children, siblings by weight and
+/// then id. Nothing when the plugin's table does not exist.
+///
+/// Importing the file into a site that has the pages' authors and content
+/// types reproduces every outline; importing it again changes nothing.
+pub async fn export_books(pool: &PgPool) -> Result<Vec<Value>> {
+    let tenant = crate::tenant_scope::write_tenant();
+    let mut tx = pool.begin().await.context("failed to start the export")?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .context("failed to start the export snapshot")?;
+    let present: bool = sqlx::query_scalar("SELECT to_regclass('book_page') IS NOT NULL")
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to look for the book_page table")?;
+    if !present {
+        return Ok(Vec::new());
+    }
+    let places: Vec<(Uuid, Uuid, Option<Uuid>, i32)> = sqlx::query_as(
+        "SELECT bp.item_id, bp.book_id, bp.parent_item_id, bp.weight \
+         FROM book_page bp JOIN item i ON i.id = bp.item_id \
+         WHERE i.tenant_id = $1 AND i.stage_id = $2 \
+         ORDER BY bp.book_id, bp.weight, bp.item_id",
+    )
+    .bind(tenant)
+    .bind(crate::models::stage::LIVE_STAGE_ID)
+    .fetch_all(&mut *tx)
+    .await
+    .context("failed to read the outlines")?;
+
+    // Parents first: from each root, its children in order, and so on. A page
+    // unreachable from a root (its parent is gone) is written last, as the
+    // plugin lists such a page: as a page of its own book.
+    let mut children: std::collections::HashMap<Uuid, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, (_, _, parent, _)) in places.iter().enumerate() {
+        if let Some(parent) = parent {
+            children.entry(*parent).or_default().push(i);
+        }
+    }
+    let mut order = Vec::with_capacity(places.len());
+    let mut placed = vec![false; places.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let roots = places
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, parent, _))| parent.is_none())
+        .map(|(i, _)| i);
+    for root in roots {
+        stack.push(root);
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut placed[i], true) {
+                continue;
+            }
+            order.push(i);
+            if let Some(kids) = children.get(&places[i].0) {
+                stack.extend(kids.iter().rev());
+            }
+        }
+    }
+    order.extend((0..places.len()).filter(|i| !placed[*i]));
+
+    let ids: Vec<Uuid> = places.iter().map(|p| p.0).collect();
+    let rows: Vec<ItemRow> = sqlx::query_as(
+        "SELECT i.id, i.type, i.title, i.author_id, i.created, i.changed, i.status, i.promote, \
+         i.sticky, i.language, i.fields, i.current_revision_id, i.comment_mode \
+         FROM item i WHERE i.id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await
+    .context("failed to read the pages' items")?;
+    tx.commit().await.context("failed to end the export")?;
+    let by_id: std::collections::HashMap<Uuid, &ItemRow> =
+        rows.iter().map(|row| (row.0, row)).collect();
+
+    let mut out: Vec<Value> = order
+        .iter()
+        .filter_map(|i| by_id.get(&places[*i].0).map(|row| item_record(row)))
+        .collect();
+    out.extend(order.iter().map(|i| {
+        let (item, book, parent, weight) = &places[*i];
+        json!({"type": "book_page", "item": item, "book": book, "parent": parent, "weight": weight})
+    }));
+    Ok(out)
 }
