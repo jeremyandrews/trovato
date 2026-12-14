@@ -13169,11 +13169,8 @@ struct MailFixture {
 }
 
 static MAIL_APP: std::sync::OnceLock<MailFixture> = std::sync::OnceLock::new();
-static MAIL_PLUGIN_PRIOR: std::sync::OnceLock<Option<i16>> = std::sync::OnceLock::new();
 /// Held by every test that opens registration or spends the plugin's mail
 /// buckets, so two of them never change the same setting at once.
-/// How many running tests use the mail fixture's plugin row.
-static MAIL_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
 static MAIL_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A host mode app that mails through a sink, with the mail plugin installed
@@ -13191,13 +13188,6 @@ fn mail_fixture() -> &'static MailFixture {
                     .connect(&database_url)
                     .await
                     .expect("connect for fixture setup");
-                let prior: Option<i16> =
-                    sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-                        .bind(MAIL_PLUGIN)
-                        .fetch_optional(&pool)
-                        .await
-                        .expect("read the plugin status");
-                let _ = MAIL_PLUGIN_PRIOR.set(prior);
                 trovato_kernel::plugin::status::install_plugin(&pool, MAIL_PLUGIN, "0.107.0")
                     .await
                     .unwrap_or_else(|e| panic!("failed to install '{MAIL_PLUGIN}': {e:#}"));
@@ -13238,24 +13228,37 @@ fn mail_fixture() -> &'static MailFixture {
     })
 }
 
-/// Put the mail plugin's catalogue row back as the fixture found it.
-async fn restore_mail_plugin(db: &sqlx::PgPool) {
-    match MAIL_PLUGIN_PRIOR.get() {
-        Some(Some(status)) => {
-            let _ = sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                .bind(status)
-                .bind(MAIL_PLUGIN)
-                .execute(db)
-                .await;
+/// Hold the mail plugin's catalogue row against every other process for the
+/// whole test: install it (it may have been removed or disabled by a copy of
+/// this binary that finished first) and put the row back as found at the end.
+async fn hold_mail_plugin(db: &sqlx::PgPool) {
+    common::hold_across_processes(db, "tenant_isolation_test:mail_plugin").await;
+    let prior: Option<(i16,)> = sqlx::query_as("SELECT status FROM plugin_status WHERE name = $1")
+        .bind(MAIL_PLUGIN)
+        .fetch_optional(db)
+        .await
+        .expect("read the plugin status");
+    trovato_kernel::plugin::status::install_plugin(db, MAIL_PLUGIN, "0.107.0")
+        .await
+        .unwrap_or_else(|e| panic!("failed to install '{MAIL_PLUGIN}': {e:#}"));
+    let db = db.clone();
+    defer_cleanup(move || async move {
+        match prior {
+            Some((status,)) => {
+                let _ = sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                    .bind(status)
+                    .bind(MAIL_PLUGIN)
+                    .execute(&db)
+                    .await;
+            }
+            None => {
+                let _ = sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(MAIL_PLUGIN)
+                    .execute(&db)
+                    .await;
+            }
         }
-        Some(None) => {
-            let _ = sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                .bind(MAIL_PLUGIN)
-                .execute(db)
-                .await;
-        }
-        None => {}
-    }
+    });
 }
 
 /// A blog with a name of its own, so a mail naming the wrong one shows.
@@ -13521,16 +13524,7 @@ async fn ask_reset_on(app: &TestApp, host: &str, address: &str) {
 
 /// Two blogs, the first one's owner being a network administrator.
 async fn two_mail_blogs(f: &MailFixture, label: &str) -> (MailBlog, MailBlog) {
-    // The last test of the file to finish puts the mail plugin's row back.
-    *MAIL_USERS.lock().await += 1;
-    let db = f.app.db.clone();
-    defer_cleanup(move || async move {
-        let mut users = MAIL_USERS.lock().await;
-        *users -= 1;
-        if *users == 0 {
-            restore_mail_plugin(&db).await;
-        }
-    });
+    hold_mail_plugin(&f.app.db).await;
     let (owner, _) = admin_on(&f.app, NETWORK_HOST).await;
     let a = mail_blog(&f.app, &format!("{label}a"), owner).await;
     let b = mail_blog(&f.app, &format!("{label}b"), owner).await;

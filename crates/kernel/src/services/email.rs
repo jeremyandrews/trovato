@@ -386,7 +386,11 @@ impl EmailService {
     pub fn link_base(&self) -> String {
         // Any blog, known to the directory yet or not: the worker resolves the
         // marker at send time and falls back to `SITE_URL` itself.
-        match crate::tenant_scope::job_tenant() {
+        // The default tenant is the network itself: the worker fills no marker
+        // for its rows, so it must never get one.
+        match crate::tenant_scope::job_tenant()
+            .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
+        {
             Some(_) => BLOG_URL_MARKER.to_string(),
             None => self.site_url.trim_end_matches('/').to_string(),
         }
