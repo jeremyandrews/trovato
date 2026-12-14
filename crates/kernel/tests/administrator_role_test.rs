@@ -58,16 +58,14 @@ async fn world(label: &str) -> World {
 
 /// An account with no role at all, active (`status` 1) or blocked.
 async fn account(pool: &PgPool, id: Uuid, name: &str, status: i16) -> User {
-    sqlx::query(
-        "INSERT INTO users (id, name, pass, mail, status) VALUES ($1, $2, 'x', $3, $4)",
-    )
-    .bind(id)
-    .bind(name)
-    .bind(format!("{name}@example.invalid"))
-    .bind(status)
-    .execute(pool)
-    .await
-    .expect("insert the account");
+    sqlx::query("INSERT INTO users (id, name, pass, mail, status) VALUES ($1, $2, 'x', $3, $4)")
+        .bind(id)
+        .bind(name)
+        .bind(format!("{name}@example.invalid"))
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("insert the account");
     User::find_by_id(pool, id)
         .await
         .expect("load the account")
@@ -472,12 +470,14 @@ async fn a_network_administrator_role_grants_nothing_on_a_blog_host() {
     .execute(&w.pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO user_tenant (user_id, tenant_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-        .bind(member)
-        .bind(blog)
-        .execute(&w.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO user_tenant (user_id, tenant_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(member)
+    .bind(blog)
+    .execute(&w.pool)
+    .await
+    .unwrap();
     let blog_role = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO roles (id, name, local_name, tenant_id, is_admin) \

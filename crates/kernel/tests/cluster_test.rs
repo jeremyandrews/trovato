@@ -1326,11 +1326,12 @@ async fn s09_chat_limit_is_shared() {
     // A new administrator each run, so earlier runs' counts do not carry over.
     let name = format!("chat_{}", unique());
     let password = "cluster-user-password";
-    let administrator: uuid::Uuid =
-        sqlx::query_scalar("SELECT id FROM roles WHERE is_admin AND tenant_id IS NULL ORDER BY name LIMIT 1")
-            .fetch_one(&c.db)
-            .await
-            .expect("the administrator role");
+    let administrator: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM roles WHERE is_admin AND tenant_id IS NULL ORDER BY name LIMIT 1",
+    )
+    .fetch_one(&c.db)
+    .await
+    .expect("the administrator role");
     create_user(
         &c,
         &name,

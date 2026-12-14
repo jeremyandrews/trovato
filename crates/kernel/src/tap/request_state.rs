@@ -99,11 +99,11 @@ pub struct UserContext {
     /// not what the account may do.
     actor: Actor,
 
-    /// The `users.is_admin` column, carried rather than inferred.
+    /// Whether the user holds a role with `is_admin`, carried rather than inferred.
     ///
     /// Set only by [`UserContext::administrator`], which
     /// [`context_from_permissions`](crate::permissions::context_from_permissions)
-    /// calls when the loaded user has the column. It is the *same* superuser
+    /// calls when the loaded user holds such a role. It is the *same* superuser
     /// flag `require_admin` and `require_permission` read, so the kernel has
     /// one notion of administrator instead of two.
     ///
@@ -170,7 +170,7 @@ impl UserContext {
     /// Create context for authenticated user.
     ///
     /// Not an administrator: a permission list, however powerful, does not
-    /// make one. A user carrying the `users.is_admin` column is built with
+    /// make one. A user holding a role with `is_admin` is built with
     /// [`UserContext::administrator`] instead.
     pub fn authenticated(id: Uuid, permissions: Vec<String>) -> Self {
         Self {
@@ -187,7 +187,7 @@ impl UserContext {
     }
 
     /// Create context for an authenticated user who carries the
-    /// `users.is_admin` column.
+    /// a role with `is_admin`.
     ///
     /// The permissions are still the user's own role set, and they still
     /// matter: [`has_permission`](Self::has_permission) answers from that set
@@ -310,7 +310,7 @@ impl UserContext {
 
     /// Whether this user may do a thing: the **effective** permission.
     ///
-    /// A site administrator (the `users.is_admin` column) holds everything;
+    /// A site administrator (a user holding a role with `is_admin`) holds everything;
     /// everyone else holds what their roles grant. This is the one place the
     /// administrator bypass lives for context-based checks, so a call site
     /// cannot forget it or spell it differently, which is how the two notions
@@ -357,7 +357,7 @@ impl UserContext {
         self.scope_limited
     }
 
-    /// Whether this user carries the `users.is_admin` column.
+    /// Whether this user holds a role with `is_admin`.
     ///
     /// The site administrator, not a permission holder. A check that is really
     /// "may this person do X" wants [`can`](Self::can) instead; this one is for

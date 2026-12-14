@@ -369,10 +369,10 @@ async fn account(pool: &PgPool, name: &str) -> Option<Account> {
          JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = users.id AND r.is_admin) AS is_admin \
          FROM users WHERE name = $1",
     )
-        .bind(name)
-        .fetch_optional(pool)
-        .await
-        .unwrap()
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
 }
 
 /// Make `user` an administrator the only way there is: hold the role with the
@@ -3820,7 +3820,10 @@ async fn grant_role_is_the_way_back_and_role_remove_keeps_the_last_administrator
     .await;
     assert_eq!(ran.code, Some(0), "{}", ran.all());
     let rescuer = account(db.pool(), "rescuer").await.unwrap();
-    assert!(!rescuer.is_admin, "a new account holds no administrator role");
+    assert!(
+        !rescuer.is_admin,
+        "a new account holds no administrator role"
+    );
 
     let ran = run(
         &db.url(),

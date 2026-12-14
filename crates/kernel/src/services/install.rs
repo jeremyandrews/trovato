@@ -51,7 +51,7 @@ pub async fn admin_count(pool: &sqlx::PgPool) -> Result<i64> {
          JOIN user_roles ur ON ur.user_id = u.id \
          JOIN roles r ON r.id = ur.role_id \
          WHERE r.is_admin AND r.tenant_id IS NULL \
-           AND u.id != '00000000-0000-0000-0000-000000000000'"
+           AND u.id != '00000000-0000-0000-0000-000000000000'",
     )
     .fetch_one(pool)
     .await?;
