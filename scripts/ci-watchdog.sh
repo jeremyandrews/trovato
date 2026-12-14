@@ -30,10 +30,10 @@
 #
 # The watchdog must never be the thing that hangs or fails a shard: every
 # probe it runs is bounded by `timeout` where the system has one, and every
-# report (the first and last lines, each heartbeat, each dump) runs in a
-# process group of its own that is killed outright when it overruns, so a
-# probe that ignores TERM, or a system with no `timeout`, cannot hold back the
-# stop or the step's end. Probes read only /proc, ps and df, and their
+# report (the machine's state at the start, the end and each heartbeat, and
+# each dump) runs in a process group of its own that is killed outright when
+# it overruns, so a probe that ignores TERM, or a system with no `timeout`,
+# cannot hold back the stop or the step's end. Probes read only /proc, ps and df, and their
 # failures are ignored. Bash 3.2 safe: scripts/ci-scripts-test.sh tests it on
 # macOS too.
 set -uo pipefail
@@ -199,7 +199,9 @@ low() {
   fi
 }
 
-heartbeat() { echo "[watchdog $(stamp)] heartbeat: running $(running); $(machine)"; }
+# machine_line <when>: the machine's state on a line of its own, so a probe
+# that hangs costs only this line, never the line before it.
+machine_line() { echo "[watchdog] machine $1: $(machine)"; }
 
 monitor() { # monitor <pid>
   local pid=$1 next dumped=0 now pids
@@ -221,7 +223,8 @@ monitor() { # monitor <pid>
       dumped=1
     fi
     if [ "$now" -ge "$next" ]; then
-      limited 15 heartbeat
+      echo "[watchdog $(stamp)] heartbeat: running $(running)"
+      limited 15 machine_line now
       next=$((now + BEAT))
     fi
   done
@@ -266,8 +269,8 @@ STARTED="$STARTED" STATE="$STATE" awk '
 ' < "$STATE/out" &
 FILTER=$!
 
-first() { echo "[watchdog $(stamp)] watching: $1; job limit ${LIMIT} s, heartbeat every ${BEAT} s; $(machine)"; }
-limited 15 first "$*"
+echo "[watchdog $(stamp)] watching: $*; job limit ${LIMIT} s, heartbeat every ${BEAT} s"
+limited 15 machine_line "at the start"
 # In a process group of its own (job control on for this one job), so a
 # stop reaches every process the command started.
 set -m
@@ -300,8 +303,8 @@ if kill -0 "$FILTER" 2> /dev/null; then
 fi
 wait "$FILTER" 2> /dev/null
 if [ -e "$STATE/stopped" ]; then rc=124; fi
-last() { echo "[watchdog $(stamp)] the command exited $1; $(machine)"; }
-limited 15 last "$rc"
+echo "[watchdog $(stamp)] the command exited $rc"
+limited 15 machine_line "at the end"
 if [ -s "$STATE/low" ]; then
   read -r a sw rest < "$STATE/low"
   echo "[watchdog] least memory available: $a MiB (swap used $sw MiB) at $rest"

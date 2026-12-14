@@ -1465,7 +1465,14 @@ trap '' TERM
 echo $$ >> "$WD/df.pid"
 exec sleep 600
 STUB
-chmod +x "$WORK/wd/stuck/df"
+# And a `timeout` that bounds nothing, as on a system with none (macOS):
+# only the watchdog's own limit stands between the stuck probe and the stop.
+cat > "$WORK/wd/stuck/timeout" <<'STUB'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ] && case "$1" in -* | [0-9]*) true ;; *) false ;; esac; do shift; done
+exec "$@"
+STUB
+chmod +x "$WORK/wd/stuck/df" "$WORK/wd/stuck/timeout"
 export WD="$WORK/wd"
 # gone <file>: none of the pids in the file is still running; kills any that
 # is, so a failed check leaves nothing behind.
