@@ -1051,6 +1051,7 @@ async fn expire_at(f: &Fixture, group: Uuid, at: i64) {
 fn cron_deletes_a_lapsed_invitation_and_keeps_an_open_one() {
     run_test(async {
         let app = common::shared_app().await;
+        let _turn = common::sweep_turn(&app.db).await;
         watch_events(app);
         let f = fixture(app, "cronexp").await;
         let groups = app.state.groups();
@@ -1093,6 +1094,7 @@ fn cron_deletes_a_lapsed_invitation_and_keeps_an_open_one() {
 fn a_backlog_of_lapsed_invitations_clears_within_three_cron_runs() {
     run_test(async {
         let app = common::shared_app().await;
+        let _turn = common::sweep_turn(&app.db).await;
         watch_events(app);
         let f = fixture(app, "backlog").await;
         app.state
@@ -1135,6 +1137,7 @@ fn a_backlog_of_lapsed_invitations_clears_within_three_cron_runs() {
 fn a_lapsed_invitation_by_email_leaves_no_address_and_no_account_is_removed() {
     run_test(async {
         let app = common::shared_app().await;
+        let _turn = common::sweep_turn(&app.db).await;
         let f = fixture(app, "mailexp").await;
         let groups = app.state.groups();
         groups

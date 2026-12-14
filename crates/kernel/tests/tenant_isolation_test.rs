@@ -13180,6 +13180,7 @@ fn expire_scope_of(group: Uuid) -> Vec<Option<Uuid>> {
 fn the_invitation_sweep_runs_each_blogs_events_in_that_blogs_scope() {
     run_test(async {
         let app = host_app();
+        let _sweep = common::sweep_turn(&app.db).await;
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         static ONCE: std::sync::Once = std::sync::Once::new();
