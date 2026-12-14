@@ -67,6 +67,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # No workflow or CI script pulls an image from Docker Hub when a mirror
+      # of it exists: an anonymous Docker Hub pull fails the job whenever
+      # Docker Hub's token service has a bad minute (B575g). Here because this
+      # job is the cheapest; scripts/ci-scripts-test.sh tests the check.
+      - name: No Docker Hub images
+        run: ./scripts/ci-check-image-registries.py
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -372,7 +378,7 @@ jobs:
     timeout-minutes: 25
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -385,7 +391,7 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: redis:7
+        image: public.ecr.aws/docker/library/redis:7
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -594,7 +600,7 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: redis:7
+        image: public.ecr.aws/docker/library/redis:7
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1049,7 +1055,7 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: redis:7
+        image: public.ecr.aws/docker/library/redis:7
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1160,7 +1166,7 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: redis:7
+        image: public.ecr.aws/docker/library/redis:7
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1546,7 +1552,7 @@ jobs:
     timeout-minutes: 40
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1559,7 +1565,7 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: redis:7
+        image: public.ecr.aws/docker/library/redis:7
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1747,6 +1753,7 @@ jobs:
           context: .
           target: cook
           platforms: linux/amd64
+          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
           cache-from: type=gha,scope=cluster-cook
           cache-to: type=gha,scope=cluster-cook,mode=max
       # The release Dockerfile, as before, reading the dependency layer from
@@ -1761,6 +1768,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          # The Dockerfile's base images, same digests, from Docker's ECR
+          # Public mirror rather than Docker Hub (B575g).
+          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
           load: true
           tags: trovato-cluster:local
           cache-from: type=gha,scope=cluster-cook
@@ -1810,7 +1820,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1823,7 +1833,7 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: redis:7
+        image: public.ecr.aws/docker/library/redis:7
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s

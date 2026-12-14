@@ -10,7 +10,8 @@
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the image contents check
-# (scripts/ci-check-image-contents.sh), the Coverage shard script
+# (scripts/ci-check-image-contents.sh), the Docker Hub image guard
+# (scripts/ci-check-image-registries.py), the Coverage shard script
 # (scripts/ci-coverage-shard.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
@@ -1992,6 +1993,48 @@ temp_case "temp guard: rand_bytes(0) in the default directory fails" 1 'let d = 
 temp_case "temp guard: a Uuid in a block comment fails" 1 'let d = std::env::temp_dir().join("fixed"); /* Uuid::now_v7() */'
 temp_case "temp guard: a fixed path in a block comment passes" 0 '/* std::env::temp_dir().join("fixed"); */'
 temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.join("x");'
+
+# ── ci-check-image-registries.py (B575g) ─────────────────────────────────────
+
+reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; "$ROOT/scripts/ci-check-image-registries.py" "$WORK/reg.yml"; }
+expect "registries: the repository passes" 0 "$ROOT/scripts/ci-check-image-registries.py"
+expect "registries: a missing file fails" 1 "$ROOT/scripts/ci-check-image-registries.py" "$WORK/no-such-file.yml"
+expect "registries: a bare official image fails" 1 reg '        image: postgres:16'
+expect "registries: a quoted one fails" 1 reg '        image: "redis:7"'
+expect "registries: a tagless one fails" 1 reg '        image: redis'
+expect "registries: library/ fails" 1 reg '        image: library/postgres:16'
+expect "registries: docker.io/ fails" 1 reg '        image: docker.io/library/postgres:16'
+expect "registries: index.docker.io fails" 1 reg '        image: index.docker.io/library/redis:7'
+expect "registries: a Docker Hub user image fails" 1 reg '        image: aquasec/trivy:0.76.2'
+expect "registries: a matrix entry fails" 1 reg '          - image: postgres:16'
+expect "registries: a job container fails" 1 reg '    container: node:20'
+expect "registries: a docker:// action fails" 1 reg '      - uses: docker://alpine:3.20'
+expect "registries: docker run fails" 1 reg '        run: docker run --rm -e A=b -v "$X":/x -p 1:2 postgres:16 psql'
+expect "registries: a continued docker run fails" 1 reg 'docker run --rm \
+  --name x \
+  redis:7 redis-server'
+expect "registries: docker pull fails" 1 reg 'if docker pull --quiet redis:7; then :; fi'
+expect "registries: docker container run fails" 1 reg 'docker container run -d redis:7'
+expect "registries: an IMAGE assignment fails" 1 reg 'TRIVY_IMAGE="aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"'
+expect "registries: docker.io text anywhere fails" 1 reg '        run: echo pulling docker.io/library/postgres:16'
+expect "registries: a build without BASE_REGISTRY fails" 1 reg '      - uses: docker/build-push-action@v6
+        with:
+          context: .'
+expect "registries: a build from Docker Hub fails" 1 reg '      - uses: docker/build-push-action@v6
+        with:
+          build-args: BASE_REGISTRY=docker.io/library'
+expect "registries: a build from the mirror passes" 0 reg '      - uses: docker/build-push-action@v6
+        with:
+          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
+      - run: true'
+expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
+expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
+expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
+expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg16'
+expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}'
+expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
+expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
+expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
 
 echo
 if [ "$FAILS" -ne 0 ]; then
