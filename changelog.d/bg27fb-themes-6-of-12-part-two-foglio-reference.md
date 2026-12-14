@@ -15,4 +15,5 @@ stay within budget. `trovato theme set <host> <theme> [--settings <file>]`
 sets a blog's theme and settings from the command line, checked as a save
 from the appearance screen is. A theme's structural options are now classes
 on `<body>`, and `theme.toml` may name a dark screenshot with
-`screenshot_dark`. The Docker image carries `themes/`.
+`screenshot_dark`, and how many titles a `titles` front page lists with
+`titles_per_page` (ten when left out). The Docker image carries `themes/`.
