@@ -2,7 +2,7 @@ Foglio, the first Trovato base theme: one column, words only, light and dark.
 
 Foglio sets the blog's words in the device's own serif at a readable
 measure, the meta in its sans, with no rules, cards or shadows. Its front
-page lists every title under a heading for its year, thirty at a time. It
+page lists its thirty newest titles under a heading for each year. It
 has three palettes, Bianco, Seppia and Inchiostro, each in light and dark,
 and loads no web font unless the owner picks one. A post with no images is
 17 KB gzipped, its HTML and stylesheets together.

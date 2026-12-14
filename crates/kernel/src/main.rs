@@ -1232,6 +1232,8 @@ async fn run_theme_command(action: ThemeAction) -> Result<()> {
         .context("failed to initialize application state")?;
     theme::choice::set_for_host(state.db(), state.theme(), &host, &machine_name, settings).await?;
     println!("The blog at {host} now uses {machine_name}.");
+    // `write` bumped the generation already; this clear also waits the four
+    // reads every server makes, so the command returns once they serve it.
     println!("{}", bump_from_cli(&config, &[CacheKind::Themes]).await);
     Ok(())
 }

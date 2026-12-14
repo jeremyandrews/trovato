@@ -3,7 +3,8 @@
 import { expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { get } from 'node:http';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,7 +67,13 @@ export async function open(page, address, shows) {
 export async function useSettings(settings) {
   const file = join(mkdtempSync(join(tmpdir(), 'theme-a11y-')), 'settings.json');
   writeFileSync(file, JSON.stringify(settings));
-  const before = await sheet(blogs[0]);
+  // The settings last applied, kept in a file so a new worker (Playwright
+  // starts one after a failure) knows them; the seed leaves the defaults.
+  const state = join(results, 'settings.json');
+  const last = existsSync(state) ? readFileSync(state, 'utf8') : JSON.stringify({ palette: palettes[0] });
+  const changed = JSON.stringify(settings) !== last;
+  const before = new Map();
+  for (const host of blogs) before.set(host, await sheet(host));
   for (const host of blogs) {
     execFileSync(
       process.env.TROVATO || 'target/debug/trovato',
@@ -74,19 +81,33 @@ export async function useSettings(settings) {
       { cwd: root, stdio: 'pipe' },
     );
   }
-  // The server rebuilds its theme map on the generation bump; wait for it
-  // when the sheet must change (the seed left each blog on its defaults).
-  const last = useSettings.last ?? { palette: palettes[0] };
-  const changed = JSON.stringify(settings) !== JSON.stringify(last);
-  for (let i = 0; changed && i < 100 && (await sheet(blogs[0])) === before; i++) {
-    await new Promise((r) => setTimeout(r, 100));
+  mkdirSync(results, { recursive: true });
+  writeFileSync(state, JSON.stringify(settings));
+  // The server rebuilds its theme map on the generation bump; until every
+  // blog serves a new sheet, a check would test the previous settings.
+  if (!changed) return;
+  for (const host of blogs) {
+    const deadline = Date.now() + 10_000;
+    while ((await sheet(host)) === before.get(host)) {
+      if (Date.now() > deadline) {
+        throw new Error(`${host} still serves ${before.get(host)} 10 s after ${JSON.stringify(settings)}`);
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
   }
-  useSettings.last = settings;
 }
 
 async function sheet(host) {
-  const html = await (await fetch(`http://127.0.0.1:${port}/user/login`, { headers: { host } })).text();
-  return html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
+  // node:http, because fetch drops a `host` header and would ask the stock site.
+  const html = await new Promise((resolve, reject) => {
+    get({ host: '127.0.0.1', port, path: '/user/login', headers: { host } }, (response) => {
+      let body = '';
+      response.setEncoding('utf8').on('data', (chunk) => (body += chunk)).on('end', () => resolve(body));
+    }).on('error', reject);
+  });
+  const found = html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
+  if (!found) throw new Error(`${host} links no blog stylesheet`);
+  return found;
 }
 
 // The requests a page makes to any host but its own.

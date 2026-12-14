@@ -342,6 +342,23 @@ kinds they may have written.
 Which plugins run is not a cache: enabling or disabling one still takes a
 restart.
 
+## `trovato theme set`
+
+```
+trovato theme set <host> <theme> [--settings <file.json>]
+```
+
+Puts the blog that answers at `<host>` on `<theme>`, as a network
+administrator saving the appearance screen would, with the same checks: the
+theme must be one the blog is offered, and every setting must be one the theme
+declares ([themes](design/themes.md), "Settings schema"). The settings file is
+a JSON object such as `{"palette": "seppia", "post_list": "titles"}`; left
+out, the blog keeps the settings it saved for that theme. A refusal prints the
+save's own message, stores nothing and exits 1; an unknown host is refused
+too. It ends with the clear of `themes` that `trovato cache clear` does, so
+running servers serve the new sheet without a restart. The theme
+accessibility job (`tests/theme-a11y/`) switches palettes with it.
+
 ## `trovato mail`
 
 ```
