@@ -1329,6 +1329,54 @@ pre .tok-comment { color: var(--code-comment); }
     flex-shrink: 0;
 }
 
+/* Regions (templates/elements/region.html, docs/design/themes.md "Regions").
+   Every standard region has a style here, built from the palette's custom
+   properties only, so a theme's light and dark palettes carry through. A
+   region with no tile emits no markup, so none of these draws an empty box. */
+.region-band--top_bar {
+    background: var(--hero-fill);
+    color: var(--on-hero);
+    font-size: 0.8125rem;
+    padding: 0.5rem 0;
+}
+
+.region-band--hero {
+    background: var(--hero-fill);
+    color: var(--on-hero);
+    padding: 3rem 0;
+}
+
+.region--content_top {
+    margin-bottom: 1.5rem;
+}
+
+.region--content_bottom {
+    margin-top: 2rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--rule-strong);
+}
+
+.region--breadcrumb {
+    display: inline;
+}
+
+.region--footer_top {
+    margin-bottom: 1.5rem;
+    padding-bottom: 1.5rem;
+    border-bottom: 1px solid currentColor;
+}
+
+.region--footer_bottom {
+    margin-top: 1.5rem;
+    padding-top: 1rem;
+    border-top: 1px solid currentColor;
+    font-size: 0.8125rem;
+}
+
+.region--sidebar_second {
+    margin-top: 0;
+}
+
 /* The closed state static/js/site-nav.js sets on the nav below 768px.
    Behaviour, not look: without it the Menu button reports the nav closed
    while it stays open. Two classes, so a theme's `.site-nav { display }`

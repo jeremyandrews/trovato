@@ -10,6 +10,7 @@ pub mod compile;
 pub mod derive;
 mod engine;
 pub mod palette;
+pub mod regions;
 pub mod registry;
 mod render;
 pub mod settings;

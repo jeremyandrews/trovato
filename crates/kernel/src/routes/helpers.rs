@@ -271,6 +271,7 @@ pub fn refusal_for(viewer: &UserContext, reason: impl Into<String>) -> crate::er
 ///
 /// Adds: `site_name`, `site_slogan`, `menus`, `user_authenticated`, `user_name`
 /// (signed-in only), `current_path`,
+/// `regions` (region name to its tiles' HTML), `region_list`, and the older
 /// `header_tiles`, `navigation_tiles`, `sidebar_tiles`, `footer_tiles`
 ///
 /// `active_language` and `text_direction` are a *fallback*, not a value: they
@@ -633,19 +634,31 @@ pub async fn inject_site_context_for(
         assets: &tile_assets,
         visitor_chat,
     };
-    for region in &["header", "navigation", "sidebar", "footer"] {
-        let region_html = state
-            .tiles()
-            .render_region(region, LIVE_STAGE_ID, path, &tile_render)
-            .await
-            .unwrap_or_default();
-        context.insert(format!("{region}_tiles"), &region_html);
+    // One statement loads every tile of the page; the theme's regions decide
+    // which are drawn. `regions` maps a region's machine name to its HTML,
+    // leaving out a region with nothing to show; `region_list` is the
+    // theme's regions in order, for a template that wants their labels.
+    let tenant = crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+    let theme_regions = state.theme().front_regions(tenant);
+    let rendered = state
+        .tiles()
+        .render_regions(&theme_regions, LIVE_STAGE_ID, path, &tile_render)
+        .await
+        .unwrap_or_default();
+    // The four variables themes read before regions were declared. They go
+    // in the release after this one (UPGRADING.md); `regions` replaces them.
+    for legacy in ["header", "navigation", "sidebar", "footer"] {
+        context.insert(
+            format!("{legacy}_tiles"),
+            rendered.get(legacy).map_or("", String::as_str),
+        );
     }
+    context.insert("regions", &rendered);
+    context.insert("region_list", &theme_regions);
     // The stylesheets and modules the tiles' spreads need, beside the
     // page's own.
     let (stylesheets, scripts) = tile_assets.take();
     merge_page_assets(context, &stylesheets, &scripts);
-    // Keep sidebar_tiles for backwards compatibility (page.html uses it)
     context.insert("current_path", &path);
 
     // The status messages waiting for this session (`routes::flash`), shown

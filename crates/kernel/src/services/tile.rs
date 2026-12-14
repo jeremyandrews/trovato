@@ -209,6 +209,40 @@ impl TileService {
         }
         Ok(html)
     }
+
+    /// Render the visible tiles of every region in `regions` as HTML, keyed
+    /// by region machine name, loading all the page's tiles in one statement.
+    ///
+    /// A region with no visible tile is absent from the map, so a template
+    /// emits no markup for it. A tile in a region `regions` does not list is
+    /// left alone: it stays stored and shows again under a theme that
+    /// declares its region.
+    pub async fn render_regions(
+        &self,
+        regions: &[crate::theme::regions::Region],
+        stage_id: uuid::Uuid,
+        path: &str,
+        render: &TileRenderContext<'_>,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let tiles = Tile::list_active(&self.db, stage_id).await?;
+        let item_type = render.current_item.map(|item| item.item_type.as_str());
+        let mut out = std::collections::HashMap::new();
+        for region in regions {
+            let mut html = String::new();
+            for tile in tiles.iter().filter(|t| t.region == region.name) {
+                if !tile.is_visible(path, render.roles, render.viewer.authenticated, item_type) {
+                    continue;
+                }
+                if let Some(tile_html) = render_tile_html(tile, render).await {
+                    html.push_str(&tile_html);
+                }
+            }
+            if !html.is_empty() {
+                out.insert(region.name.clone(), html);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Render a single tile to an HTML string: its body by type, in the wrapper.
