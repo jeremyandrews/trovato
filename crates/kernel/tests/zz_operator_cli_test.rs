@@ -912,10 +912,13 @@ impl Server {
         // The server binds port 0 itself and says which port it got: a port
         // chosen here and released first can be taken by another process
         // before the server binds it.
-        let child = command(database_url, &work)
+        let mut child = command(database_url, &work)
             .arg("serve")
             .env("PORT", "0")
             .env("RUST_LOG", "warn,trovato=info")
+            // The port is not known until the server has bound it, so the
+            // site address cannot name it.
+            .env("SITE_URL", "http://localhost:3000")
             .env("CRON_KEY", CRON_TEST_KEY)
             // Long enough that only an invalidation, never the TTL, can
             // explain a fresh read inside this test.
@@ -930,14 +933,21 @@ impl Server {
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn trovato serve");
-        let mut child = child;
         let stdout = child.stdout.take().expect("piped stdout");
         let port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
         let seen = port.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt;
-            let mut lines = tokio::io::BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            // Bytes, not `lines()`: a line that is not UTF-8 must not stop the
+            // draining, or the server would write to a closed pipe.
+            let mut reader = tokio::io::BufReader::new(stdout);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                if !matches!(reader.read_until(b'\n', &mut raw).await, Ok(n) if n > 0) {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&raw);
                 if line.contains("Server listening")
                     && let Some(port) = bound_port(&line)
                 {
@@ -3692,11 +3702,11 @@ async fn domain_check_refuses_settings_that_cannot_work() {
 async fn a_server_binds_its_own_port_and_reports_it() {
     let db = migrated("cli_port_race").await;
 
-    // The old window, closed by hand: probe, release, another process binds.
-    let probe = StdListener::bind("0.0.0.0:0").unwrap();
-    let taken = probe.local_addr().unwrap().port();
-    drop(probe);
-    let squatter = StdListener::bind(("0.0.0.0", taken)).expect("the squatter takes the port");
+    // The old window, closed by hand: a port another process holds when the
+    // server binds it. The squatter takes its port from the kernel and keeps
+    // it, so this setup has no window of its own.
+    let squatter = StdListener::bind("0.0.0.0:0").expect("the squatter takes a port");
+    let taken = squatter.local_addr().unwrap().port();
     let work = TempDir::new("serve-taken");
     let refused = tokio::time::timeout(
         Duration::from_secs(120),

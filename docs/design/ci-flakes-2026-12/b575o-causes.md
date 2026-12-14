@@ -40,8 +40,9 @@ it probes a port, releases it, binds it from a second socket and starts the
 server on it, and asserts the server refuses with "address already in use".
 That is the failure the CI run showed, made deterministic. The same test
 then starts a server through the helper, asserts it reports a port and that
-the port is held. With the fix to `main.rs` reverted the test fails with
-`server never reported its port`.
+the port is held. With the `main.rs` change reverted the test fails with
+`server never reported its port`, after the harness's 180 second wait for it.
+The harness also pins `SITE_URL`, which would otherwise name port 0.
 
 The 20 run series did not reproduce the race (it is rarer than 1 in 20), so
 the proof is the forcing test, not a failing series.
