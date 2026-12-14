@@ -1024,12 +1024,17 @@ async fn run_gather_export_job(
             Ok(JobOutcome::Succeeded)
         }
         Err(e) => {
+            // The full chain (database and storage details) goes to the log and
+            // the queue row; the requester is told only that it failed.
             let err = format!("gather export job failed: {e:#}");
             let outcome =
                 mark_job_failed(&pool, &job, crate::batch::KERNEL_GATHER_EXPORT_PLUGIN, &err)
                     .await?;
             if matches!(outcome, JobOutcome::DeadLettered) {
-                executor.abandon(export_id, &err).await;
+                warn!(%export_id, error = %err, "gather export job dead-lettered");
+                executor
+                    .abandon(export_id, part, "The export could not be completed.")
+                    .await;
             }
             Ok(outcome)
         }
@@ -2178,23 +2183,24 @@ impl CronService {
                 Some(Err(e)) => warn!(error = %e, "gather export queue drain failed"),
                 None => {}
             }
-            // Exports nobody downloaded in time lose their parts.
-            match bounded(
-                "gather_export_sweep",
-                self.drain_timeout(),
-                &mut tasks_run,
-                self.sweep_gather_exports(),
-            )
-            .await
-            {
-                Some(Ok(swept)) => {
-                    if swept > 0 {
-                        tasks_run.push(format!("gather_export_sweep: {swept}"));
-                    }
+        }
+        // Exports nobody downloaded in time lose their parts. Not a queue
+        // drain, so it runs whoever owns the drains.
+        match bounded(
+            "gather_export_sweep",
+            self.drain_timeout(),
+            &mut tasks_run,
+            self.sweep_gather_exports(),
+        )
+        .await
+        {
+            Some(Ok(swept)) => {
+                if swept > 0 {
+                    tasks_run.push(format!("gather_export_sweep: {swept}"));
                 }
-                Some(Err(e)) => warn!(error = %e, "gather export sweep failed"),
-                None => {}
             }
+            Some(Err(e)) => warn!(error = %e, "gather export sweep failed"),
+            None => {}
         }
 
         // Prune search analytics past the retention window, at most once a day.
@@ -2899,8 +2905,8 @@ impl CronService {
             .await
         {
             Ok(payloads) => {
-                for (id, _) in payloads.iter().filter_map(crate::batch::job_of) {
-                    executor.abandon(id, ABANDONED_CLAIM_REASON).await;
+                for (id, part) in payloads.iter().filter_map(crate::batch::job_of) {
+                    executor.abandon(id, part, ABANDONED_CLAIM_REASON).await;
                 }
             }
             Err(e) => warn!(error = %e, "failed to reap exhausted gather export queue items"),

@@ -349,15 +349,19 @@ impl GatherExportExecutor {
         }
 
         // A cancelled export stops at the next job.
-        let cancelled = matches!(
-            self.batch.get(job.batch_id).await,
-            Ok(Some(op)) if op.status == BatchStatus::Cancelled
-        );
+        // A tracker that is gone (the owner deleted it, the day ran out) stops
+        // the export as well: nothing can read its progress any more.
+        let cancelled = match self.batch.get(job.batch_id).await {
+            Ok(Some(op)) => op.status == BatchStatus::Cancelled,
+            Ok(None) => true,
+            Err(_) => false,
+        };
         if cancelled {
             self.finish_unsuccessfully(&mut tx, export_id, "cancelled", "Cancelled.")
                 .await?;
             delete_queue_row(&mut tx, queue_row).await?;
             tx.commit().await.context("commit cancelled export")?;
+            self.delete_unrecorded(job.tenant_id, export_id, part).await;
             return Ok(());
         }
 
@@ -382,6 +386,7 @@ impl GatherExportExecutor {
                     .await?;
                 delete_queue_row(&mut tx, queue_row).await?;
                 tx.commit().await.context("commit failed export")?;
+                self.delete_unrecorded(job.tenant_id, export_id, part).await;
                 if let Err(e) = self.batch.fail(job.batch_id, &reason).await {
                     tracing::warn!(error = %e, "could not fail the export's progress record");
                 }
@@ -448,11 +453,17 @@ impl GatherExportExecutor {
                         .await
                 } else {
                     self.batch
-                        .update_progress(
+                        .record_progress(
                             job.batch_id,
                             total_rows as u64,
                             0,
-                            Some(format!("Exported {total_rows} rows")),
+                            Some(format!("Exported {total_rows} rows in {} parts", part + 1)),
+                            Some(serde_json::json!({
+                                "rows": total_rows,
+                                "skipped": job.skipped + skipped as i64,
+                                "parts": part + 1,
+                                "export_id": export_id,
+                            })),
                         )
                         .await
                 };
@@ -569,37 +580,43 @@ impl GatherExportExecutor {
     }
 
     /// Fail an export whose job the queue gave up on.
-    pub async fn abandon(&self, export_id: Uuid, reason: &str) {
+    ///
+    /// Only the job of `part` can: a delivery of an earlier part that the queue
+    /// gave up on, after the export went on without it, changes nothing.
+    pub async fn abandon(&self, export_id: Uuid, part: i32, reason: &str) {
         let failed = sqlx::query(
             "UPDATE gather_export_job SET status = 'failed', error = $2, finished_at = now(), \
                     expires_at = now() \
-             WHERE id = $1 AND status IN ('queued', 'running') \
+             WHERE id = $1 AND status IN ('queued', 'running') AND next_part = $3 \
              RETURNING batch_id, tenant_id, next_part",
         )
         .bind(export_id)
         .bind(reason)
+        .bind(part)
         .fetch_optional(&self.pool)
         .await;
         match failed {
             Ok(Some(row)) => {
                 // A job that wrote its part and then could not record it
                 // leaves a file no `parts` entry names: delete it here.
-                let (extension, _) = self.format();
-                let orphan = part_uri(
-                    row.get("tenant_id"),
-                    export_id,
-                    row.get("next_part"),
-                    extension,
-                );
-                if let Err(e) = self.files.storage().delete(&orphan).await {
-                    tracing::warn!(error = %e, "could not delete an unrecorded export part");
-                }
+                self.delete_unrecorded(row.get("tenant_id"), export_id, row.get("next_part"))
+                    .await;
                 if let Err(e) = self.batch.fail(row.get("batch_id"), reason).await {
                     tracing::warn!(error = %e, "could not fail an abandoned export's record");
                 }
             }
             Ok(None) => {}
             Err(e) => tracing::warn!(error = %e, "could not fail an abandoned export"),
+        }
+    }
+
+    /// Delete the file of part `part`, which a job may have written without
+    /// the export recording it.
+    async fn delete_unrecorded(&self, tenant: Option<Uuid>, export_id: Uuid, part: i32) {
+        let (extension, _) = self.format();
+        let orphan = part_uri(tenant, export_id, part, extension);
+        if let Err(e) = self.files.storage().delete(&orphan).await {
+            tracing::warn!(error = %e, "could not delete an unrecorded export part");
         }
     }
 
@@ -697,6 +714,16 @@ impl GatherExportExecutor {
                 armed: true,
             };
             for uri in &download.uris {
+                // A stream that is still sending keeps its claim, so no other
+                // download or sweep takes the file from under it.
+                match executor.renew_download(export_id, lease.claim).await {
+                    Some(renewed) => lease.claim = renewed,
+                    None => {
+                        lease.armed = false;
+                        Err(std::io::Error::other("the download was taken over"))?;
+                        return;
+                    }
+                }
                 let part = match executor.files.storage().read_stream(uri, None).await {
                     Ok(part) => part,
                     Err(e) => {
@@ -715,10 +742,34 @@ impl GatherExportExecutor {
                     }
                 }
             }
-            if executor.finish_download(export_id, download.claim, &download.uris).await {
+            if executor.finish_download(export_id, lease.claim, &download.uris).await {
                 lease.armed = false;
+            } else {
+                // Not marked downloaded: the response must not end as a
+                // complete file while the export stays available.
+                Err(std::io::Error::other("the download could not be completed"))?;
             }
         }
+    }
+
+    /// Extend a download claimed at `claim`: the new claim, or `None` when it
+    /// is no longer this stream's.
+    async fn renew_download(
+        &self,
+        export_id: Uuid,
+        claim: chrono::DateTime<chrono::Utc>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        sqlx::query_scalar(
+            "UPDATE gather_export_job SET download_started_at = clock_timestamp() \
+             WHERE id = $1 AND download_started_at = $2 AND downloaded_at IS NULL \
+             RETURNING download_started_at",
+        )
+        .bind(export_id)
+        .bind(claim)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Give a download claimed at `claim` back.

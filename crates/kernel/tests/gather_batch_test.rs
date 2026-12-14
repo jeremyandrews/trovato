@@ -447,6 +447,7 @@ fn twenty_five_thousand_rows_run_in_jobs_of_a_thousand() {
         assert_eq!(status, StatusCode::OK);
         let ids = ids_of(&body);
         assert_eq!(ids.len(), 25_000);
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids are not ascending");
         let unique: BTreeSet<&String> = ids.iter().collect();
         assert_eq!(unique.len(), 25_000, "an id appeared twice");
         let seeded: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE type = $1")
@@ -532,6 +533,21 @@ fn no_statement_of_the_executor_has_an_offset() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        let snapshot = profile.snapshot();
+        assert!(
+            snapshot
+                .statements
+                .iter()
+                .any(|s| s.contains("gather_export_job")),
+            "the download recorded no export statement: {:?}",
+            snapshot.statements
+        );
+        for statement in &snapshot.statements {
+            assert!(
+                !statement.to_ascii_uppercase().contains("OFFSET"),
+                "an OFFSET in: {statement}"
+            );
+        }
     });
 }
 
@@ -1069,5 +1085,75 @@ fn a_deleted_requester_leaves_nothing_to_download_and_the_parts_are_swept() {
         .unwrap();
         app.state.cron().sweep_gather_exports().await.unwrap();
         assert!(!app.state.files().storage().exists(&uri).await.unwrap());
+    });
+}
+
+/// A cancelled export whose tracker the owner then deleted stays cancelled and
+/// cannot be downloaded.
+#[test]
+fn a_cancelled_export_stays_cancelled_when_its_tracker_is_deleted() {
+    run_test(async {
+        let _serial = serial().await;
+        let app = field_app();
+        let item_type = format!("gbx_can_{}", suffix());
+        make_type(app, &item_type).await;
+        let (user, cookies, ip) = requester(app, "gbxcan").await;
+        seed_items(app, &item_type, 10, user, None).await;
+        let query_id = format!("gbx_can_{}", suffix());
+        register(app, gather_over(&query_id, type_definition(&item_type))).await;
+        clean_exports_of(app, &query_id);
+
+        let export_id = request_direct(app, user, &query_id).await;
+        let batch_id: Uuid =
+            sqlx::query_scalar("SELECT batch_id FROM gather_export_job WHERE id = $1::uuid")
+                .bind(&export_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        app.state.batch().cancel(batch_id).await.unwrap();
+        app.state.batch().delete(batch_id).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            app.state.cron().drain_gather_export_jobs().await.unwrap();
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM gather_export_job WHERE id = $1::uuid")
+                    .bind(&export_id)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            if status == "cancelled" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline && status != "ready",
+                "the export went on: {status}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let (status, _, _) = download(app, None, &cookies, &ip, &export_id).await;
+        assert_eq!(status, StatusCode::GONE);
+    });
+}
+
+/// Definitions an export cannot honour are refused before anything is queued.
+#[test]
+fn a_definition_that_would_lose_part_of_itself_is_refused() {
+    run_test(async {
+        let _serial = serial().await;
+        let app = field_app();
+        let item_type = format!("gbx_ref_{}", suffix());
+        make_type(app, &item_type).await;
+        let (user, cookies, ip) = requester(app, "gbxref").await;
+        seed_items(app, &item_type, 3, user, None).await;
+
+        let mut shadowing = type_definition(&item_type);
+        shadowing.fields = vec![
+            serde_json::from_value(json!({"field_name": "fields.title", "label": "type"})).unwrap(),
+        ];
+        let query_id = format!("gbx_shadow_{}", suffix());
+        register(app, gather_over(&query_id, shadowing)).await;
+        clean_exports_of(app, &query_id);
+        let (status, _) = request_export(app, None, &cookies, &ip, &query_id).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     });
 }
