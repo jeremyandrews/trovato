@@ -37,6 +37,14 @@ nextest, and the slow test budget over their JUnit reports.
 **Doc tests**: every doc test (`cargo test --all --doc`), and the slow test
 budget over their times.
 
+**Scripts under macOS bash 3.2**, one small job on a macOS runner: every
+tracked shell script must parse under the stock `/bin/bash` (3.2), and the
+timing scripts' tests run with it first on `PATH`. Every other job runs
+bash 5 on Linux, where a construct 3.2 cannot parse passes unseen and then
+breaks the local gate on every Mac (B575h). Write scripts for 3.2: no
+`mapfile`, no associative arrays, no `${var,,}`, and a case statement inside
+a `$( )` gives each pattern its leading `(`, as in `("$ROOT"/*)`.
+
 **Test time budgets**, one small job after the Test shards: the weights
 drift and suite gates, which need every shard's timings, and a job summary
 of each shard and the suite against their budgets.
