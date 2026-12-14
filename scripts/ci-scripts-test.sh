@@ -1916,11 +1916,11 @@ ta 0 "everything passing passes, from a path with a space"
 ta 1 "a failing nextest run fails" FAKE_NEXTEST_RC=1
 ta 1 "a failing doc test run fails" FAKE_DOC_RC=1
 ta 1 "a failing integration binary fails" FAKE_BIN_RC=1
-# A lane past 10 would use a Redis database a test keeps and empties.
+# A lane past 5 would use a Redis database a test keeps and empties.
 rc=0
 env PATH="$TA_WS/bin:$PATH" DATABASE_URL="postgres://u:p@localhost/db" REDIS_URL="redis://localhost" \
-  "$TA_WS/scripts/test-all.sh" --lanes 11 > "$WORK/ta.out" 2>&1 || rc=$?
-if [ "$rc" -eq 2 ] && grep -q "at most 10" "$WORK/ta.out"; then
+  "$TA_WS/scripts/test-all.sh" --lanes 6 > "$WORK/ta.out" 2>&1 || rc=$?
+if [ "$rc" -eq 2 ] && grep -q "at most 5" "$WORK/ta.out"; then
   pass "test-all: more lanes than free Redis databases is refused"
 else
   fail "test-all: more lanes than free Redis databases is refused (exit $rc)"; sed 's/^/     /' "$WORK/ta.out"
