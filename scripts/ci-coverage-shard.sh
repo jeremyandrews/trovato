@@ -92,6 +92,10 @@ echo "ci-coverage-shard: report"
 # A healthy shard goes straight to the report. Only when the report fails are the
 # profiles checked, and only a file llvm-profdata reports as having a corrupt
 # header (checked by merging it alone, as `show` did not catch it in run 48288747984) is dropped; any other failure stays a failure with its diagnostic.
+# A failed report must fail the shard even when it leaves an lcov.info behind
+# (empty, partial, or a previous run's): the summary below reads whatever is
+# there, so the report's own status decides, and the file starts absent.
+rm -f lcov.info
 if ! cargo llvm-cov report --lcov --output-path lcov.info; then
   PROFDATA=$(find "$(rustc --print sysroot)" -name llvm-profdata -type f 2>/dev/null | head -n 1)
   dropped=0
@@ -108,7 +112,8 @@ if ! cargo llvm-cov report --lcov --output-path lcov.info; then
     done < <(find "$CARGO_LLVM_COV_TARGET_DIR" -name '*.profraw' -type f 2>/dev/null)
   fi
   [ "$dropped" -eq 1 ] || exit 1
-  cargo llvm-cov report --lcov --output-path lcov.info
+  rm -f lcov.info
+  cargo llvm-cov report --lcov --output-path lcov.info || exit 1
 fi
 # What the report holds, so a shard's coverage can be compared run to run.
 awk -F'[:,]' '/^SF:/ { f++ } /^LF:/ { lf += $2 } /^LH:/ { lh += $2 }

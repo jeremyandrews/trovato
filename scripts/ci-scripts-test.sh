@@ -1369,7 +1369,15 @@ case "$*" in
     echo "export __CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES=trovato_kernel"
     exit 0 ;;
   *nextest*) echo "unit env $LLVM_PROFILE_FILE" >> "$COV_LOG"; exit "${UNIT_EXIT:-0}" ;;
-  "llvm-cov report"*) : > lcov.info ;;
+  "llvm-cov report"*)
+    # REPORT=corrupt: every report fails on a corrupt profile; REPORT=once:
+    # only the first. Either way a failed report leaves an lcov.info behind.
+    n=$(($(cat "$COV_LOG.reports" 2> /dev/null || echo 0) + 1)); echo "$n" > "$COV_LOG.reports"
+    if [ "${REPORT:-}" = corrupt ] || { [ "${REPORT:-}" = once ] && [ "$n" = 1 ]; }; then
+      printf 'SF:/stale.rs\nLF:10\nLH:5\nend_of_record\n' > lcov.info
+      echo "error: file header is corrupt" >&2; exit 1
+    fi
+    : > lcov.info ;;
 esac
 exit 0
 STUB
@@ -1380,9 +1388,19 @@ echo "integration env $LLVM_PROFILE_FILE $__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_N
 [ -n "${NO_PROFILE:-}" ] || : > "$CARGO_LLVM_COV_TARGET_DIR/x-$$-$RANDOM.profraw"
 exit "${INTEGRATION_EXIT:-0}"
 STUB
-chmod +x "$WORK/cov/bin/cargo" "$WORK/cov/shard"
+mkdir -p "$WORK/cov/sysroot/bin"
+cat > "$WORK/cov/bin/rustc" <<STUB
+#!/usr/bin/env bash
+echo "$WORK/cov/sysroot"
+STUB
+cat > "$WORK/cov/sysroot/bin/llvm-profdata" <<'STUB'
+#!/usr/bin/env bash
+echo "error: \$3: file header is corrupt" >&2
+exit 1
+STUB
+chmod +x "$WORK/cov/bin/cargo" "$WORK/cov/shard" "$WORK/cov/bin/rustc" "$WORK/cov/sysroot/bin/llvm-profdata"
 cov() { # cov <shard> <unit exit> <integration exit>
-  rm -rf "$WORK/cov/log" "$WORK/cov/lcov.info" "$WORK/cov/t"
+  rm -rf "$WORK/cov/log" "$WORK/cov/log.reports" "$WORK/cov/lcov.info" "$WORK/cov/t"
   mkdir -p "$WORK/cov/t/llvm-cov-target"
   (cd "$WORK/cov" && COV_LOG="$WORK/cov/log" PATH="$WORK/cov/bin:$PATH" SHARD=$1 CARGO_TARGET_DIR="$WORK/cov/t" \
     UNIT_EXIT=$2 INTEGRATION_EXIT=$3 CI_TEST_SHARD="$WORK/cov/shard" \
@@ -1402,6 +1420,10 @@ cov_no_env() { NO_ENV=1 cov 3 0 0; }
 expect "coverage: integration targets that write no profile fail" 1 cov_src_only
 expect "coverage: no instrumentation environment fails" 1 cov_no_env
 if grep -q "integration with" "$WORK/cov/log"; then fail "coverage: and runs nothing"; else pass "coverage: and runs nothing"; fi
+cov_report_once() { REPORT=once cov 3 0 0; }
+cov_report_corrupt() { REPORT=corrupt cov 3 0 0; }
+expect "coverage: a report that passes once a corrupt profile is dropped passes" 0 cov_report_once
+expect "coverage: a report that fails again fails, whatever lcov.info it leaves" 1 cov_report_corrupt
 
 # ── ci-watchdog.sh (B575f) ──────────────────────────────────────────────────
 # The Coverage step's wrapper: passes the command's output and exit status
@@ -1418,13 +1440,53 @@ echo "     Running tests/quick_test.rs (target/debug/deps/quick_test-0123abcd)"
 echo "test result: ok. 2 passed; 0 failed; finished in 0.01s"
 echo "     Running tests/stuck_test.rs (target/debug/deps/stuck_test-0123abcd)"
 echo "test stuck::waits has been running for over 60 seconds"
-[ -z "${LEAVE:-}" ] || (sleep "$LEAVE" &)
-sleep "${HANG:-0}"
+# LEAVE: a process left behind in the command's group. IGNORE: the command
+# itself exits on TERM, leaving a child in its group and one in a group of
+# its own, both ignoring TERM. ORPHAN: a process that holds the output open
+# after a normal exit. Each writes its pid to <name>.pid, for the checks.
+[ -z "${LEAVE:-}" ] || { sleep "$LEAVE" & echo $! > "$WD/leave.pid"; }
+if [ -n "${IGNORE:-}" ]; then
+  trap 'exit 0' TERM
+  (trap '' TERM; exec sleep 611) & echo $! > "$WD/same.pid"
+  set -m; (trap '' TERM; exec sleep 612) & echo $! > "$WD/own.pid"; set +m
+fi
+sleep "${HANG:-0}" & wait $!
 echo "test result: ok. 1 passed; 0 failed; finished in 0.01s"
-[ -z "${ORPHAN:-}" ] || (sleep 60 &)
+[ -z "${ORPHAN:-}" ] || { sleep 600 & echo $! > "$WD/orphan.pid"; }
 exit "${RC:-0}"
 STUB
 chmod +x "$WORK/wd/cmd"
+# A probe that hangs and ignores TERM: stands in for a `df` or `ps` stuck on
+# a stalled runner.
+mkdir -p "$WORK/wd/stuck"
+cat > "$WORK/wd/stuck/df" <<'STUB'
+#!/usr/bin/env bash
+trap '' TERM
+echo $$ >> "$WD/df.pid"
+exec sleep 600
+STUB
+chmod +x "$WORK/wd/stuck/df"
+export WD="$WORK/wd"
+# gone <file>: none of the pids in the file is still running; kills any that
+# is, so a failed check leaves nothing behind.
+gone() {
+  local p left=0
+  for p in $(cat "$1" 2> /dev/null); do
+    if kill -0 "$p" 2> /dev/null; then left=1; kill -KILL "$p" 2> /dev/null; fi
+  done
+  [ -s "$1" ] && [ "$left" = 0 ]
+}
+# guarded <seconds> <command...>: the command, killed and failed if it is
+# still running after <seconds>, a bound far above what it needs, so a
+# watchdog that hangs fails here rather than hanging the test.
+guarded() {
+  local secs=$1 g n=0
+  shift
+  set -m; "$@" & g=$!; set +m
+  while kill -0 "$g" 2> /dev/null && [ "$n" -lt "$secs" ]; do sleep 1; n=$((n + 1)); done
+  if kill -0 "$g" 2> /dev/null; then kill -KILL -- "-$g" 2> /dev/null; wait "$g" 2> /dev/null; echo "still running after $secs s"; return 1; fi
+  wait "$g"
+}
 wd() { "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" > "$WORK/wd/log" 2>&1; }
 expect "watchdog: a passing command passes" 0 wd
 has "watchdog: its output passes through" "$WORK/wd/log" "test result: ok. 2 passed; 0 failed; finished in 0.01s"
@@ -1439,11 +1501,28 @@ if grep -q '^::error::the watchdog stopped this step 4 s before .*still running:
   && grep -q '^\[watchdog\]   test stuck::waits has been running for over 60 seconds$' "$WORK/wd/log"; then
   pass "watchdog: and names the target and the slow test"
 else fail "watchdog: and names the target and the slow test"; sed 's/^/     /' "$WORK/wd/log"; fi
-if pgrep -f "sleep 613" > /dev/null 2>&1; then fail "watchdog: and stops what the command left behind"; pkill -f "sleep 613"
-else pass "watchdog: and stops what the command left behind"; fi
-before=$(date +%s)
-expect "watchdog: a process left behind does not hold the step" 0 env ORPHAN=1 WATCHDOG_DRAIN=2 "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd"
-if [ $(($(date +%s) - before)) -lt 30 ]; then pass "watchdog: it waits only WATCHDOG_DRAIN for it"; else fail "watchdog: it waits only WATCHDOG_DRAIN for it"; fi
+expect "watchdog: and stops what the command left behind" 0 gone "$WORK/wd/leave.pid"
+rm -f "$WORK/wd/same.pid" "$WORK/wd/own.pid"
+expect "watchdog: a command that exits on TERM is stopped" 0 guarded 120 env HANG=600 IGNORE=1 WATCHDOG_JOB_STARTED="$(date +%s)" \
+  WATCHDOG_JOB_LIMIT=8 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' \
+  "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" "$WORK/wd/log"
+expect "watchdog: and so is its child that ignores TERM" 0 gone "$WORK/wd/same.pid"
+expect "watchdog: and its child in a group of its own" 0 gone "$WORK/wd/own.pid"
+rm -f "$WORK/wd/df.pid"
+expect "watchdog: a probe that hangs and ignores TERM does not hold the stop" 0 guarded 240 env HANG=600 PATH="$WORK/wd/stuck:$PATH" \
+  WATCHDOG_JOB_STARTED="$(date +%s)" WATCHDOG_JOB_LIMIT=8 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 \
+  bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" "$WORK/wd/log"
+if grep -q '^\[watchdog .*\] the command exited 124' "$WORK/wd/log"; then pass "watchdog: and the end is still reported, as stopped"; else fail "watchdog: and the end is still reported, as stopped"; sed 's/^/     /' "$WORK/wd/log"; fi
+expect "watchdog: and the stuck probes are killed" 0 gone "$WORK/wd/df.pid"
+rm -f "$WORK/wd/orphan.pid"
+expect "watchdog: a process left behind does not hold the step" 0 guarded 120 env ORPHAN=1 WATCHDOG_DRAIN=2 \
+  bash -c '"$0" "$1" > "$2" 2>&1' "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" "$WORK/wd/log"
+if grep -q '^\[watchdog .*\] a process the command started still holds its output open; not waiting for it$' "$WORK/wd/log"; then
+  pass "watchdog: it stops waiting for it after WATCHDOG_DRAIN"
+else fail "watchdog: it stops waiting for it after WATCHDOG_DRAIN"; sed 's/^/     /' "$WORK/wd/log"; fi
+# The watchdog leaves a process a passing command left behind alone; the
+# test cleans up its own.
+gone "$WORK/wd/orphan.pid" || true
 # The Coverage job's WATCHDOG_JOB_LIMIT is its timeout-minutes in seconds.
 cov_limits=$(awk '/^  coverage:/ { inc = 1; next } inc && /^  [a-z]/ { inc = 0 }
   inc && /^    timeout-minutes:/ { m = $2 } inc && /^      WATCHDOG_JOB_LIMIT:/ { l = $2 }

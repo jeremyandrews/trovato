@@ -73,7 +73,7 @@ the disk.
 | Shard 1 | mean 23 min, max 30 | mean 20m08s, max 21m37s |
 | Shards 2 to 4 | mean 18 to 21 min, max 30 | mean 14m46s to 16m53s, max 19m51s |
 | Integration build | 8 to 13 min a shard | 1 to 6 min |
-| Disk written by the step | 61 to 63 GB | 2 to 11 GB |
+| Disk used by the step (fall in free space) | 61 to 63 GB | 2 to 11 GB |
 | Least memory available | 7.7 GB | 6.9 to 7.9 GB |
 
 What each shard's report covers did not move: shard 3, for instance,

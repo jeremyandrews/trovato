@@ -29,9 +29,13 @@
 # passes through unchanged; the watchdog's own lines start `[watchdog`.
 #
 # The watchdog must never be the thing that hangs or fails a shard: every
-# probe it runs is bounded by `timeout` where the system has one, reads only
-# /proc and ps, and ignores its own failures; it is stopped when the command
-# ends. Bash 3.2 safe: scripts/ci-scripts-test.sh tests it on macOS too.
+# probe it runs is bounded by `timeout` where the system has one, and every
+# report (the first and last lines, each heartbeat, each dump) runs in a
+# process group of its own that is killed outright when it overruns, so a
+# probe that ignores TERM, or a system with no `timeout`, cannot hold back the
+# stop or the step's end. Probes read only /proc, ps and df, and their
+# failures are ignored. Bash 3.2 safe: scripts/ci-scripts-test.sh tests it on
+# macOS too.
 set -uo pipefail
 
 if [ "$#" -eq 0 ]; then
@@ -59,9 +63,29 @@ echo "starting" > "$STATE/current"
 echo "$NOW" > "$STATE/since"
 : > "$STATE/log"
 
-# bounded <command...>: at most 10 s, where `timeout` exists (Linux).
+# bounded <command...>: at most 10 s, then KILL 2 s later if TERM did not
+# end it, where `timeout` exists (Linux).
 bounded() {
-  if command -v timeout > /dev/null 2>&1; then timeout 10 "$@"; else "$@"; fi
+  if command -v timeout > /dev/null 2>&1; then timeout -k 2 10 "$@"; else "$@"; fi
+}
+
+# limited <seconds> <function> [<arg>...]: runs a report in a process group
+# of its own and, if it is still running after <seconds>, kills the whole
+# group with KILL and says so. What a killed report had printed stays.
+limited() {
+  local secs=$1 d n=0
+  shift
+  set -m
+  "$@" &
+  d=$!
+  set +m
+  while kill -0 "$d" 2> /dev/null && [ "$n" -lt "$secs" ]; do sleep 1; n=$((n + 1)); done
+  if kill -0 "$d" 2> /dev/null; then
+    kill -KILL -- "-$d" 2> /dev/null
+    echo "[watchdog] ($1 took over $secs s and was cut short)"
+  fi
+  wait "$d" 2> /dev/null
+  return 0
 }
 
 stamp() { # the job clock: +MMmSSs since the job started, and UTC time
@@ -126,7 +150,7 @@ dump() { # dump <pid> <why>
   echo "[watchdog] the largest processes on the machine:"
   bounded ps -eo pid=,rss=,pcpu=,comm= 2> /dev/null | sort -k2 -n -r | head -n 8 | cut -c1-200 | sed 's/^/[watchdog]   /'
   echo "[watchdog] tests libtest reported as running over 60 s:"
-  grep 'has been running for over 60 seconds' "$STATE/log" 2> /dev/null | tail -n 20 | sed 's/^/[watchdog]   /'
+  tail -n 20 "$STATE/slow" 2> /dev/null | cut -c1-300 | sed 's/^/[watchdog]   /'
   echo "[watchdog] the command's last 40 lines:"
   tail -n 40 "$STATE/log" 2> /dev/null | cut -c1-300 | sed 's/^/[watchdog]   /'
   if [ -r /proc/meminfo ]; then
@@ -136,28 +160,28 @@ dump() { # dump <pid> <why>
   echo "[watchdog] ===== end of dump ====="
 }
 
-# stop <pid> <signal>: the command's process group (it runs in one of its
-# own, below), which takes in a process a test started and left behind, and
-# every process under the command besides, in case one made a group of its
-# own.
+# stop <pgid> <pids>: TERM to the command's process group (it runs in one
+# of its own, below), which takes in a process a test started and left
+# behind, and to <pids>, every process under the command when the stop began,
+# in case one made a group of its own; then, once they are gone or 10 s have
+# passed, KILL to the same. The pids are taken before any signal, while the
+# processes still hang under the command, and the KILL is sent whether or not
+# the command itself ended on TERM.
 stop() {
-  local p
-  kill "-$2" -- "-$1" 2> /dev/null
-  for p in $(tree "$1" | awk '{ print $1 }'); do kill "-$2" "$p" 2> /dev/null; done
-}
-
-# bounded_dump <pid> <why> <seconds>: the dump, given at most <seconds>, so
-# a runner too stalled to answer `ps` cannot hold the stop back.
-bounded_dump() {
-  local d n=0
-  dump "$1" "$2" &
-  d=$!
-  while kill -0 "$d" 2> /dev/null && [ "$n" -lt "$3" ]; do sleep 1; n=$((n + 1)); done
-  if kill -0 "$d" 2> /dev/null; then
-    kill "$d" 2> /dev/null
-    echo "[watchdog] (the dump took over $3 s and was cut short)"
-  fi
-  wait "$d" 2> /dev/null
+  local g=$1 pids=$2 p n=0 alive
+  kill -TERM -- "-$g" 2> /dev/null
+  for p in $pids; do kill -TERM "$p" 2> /dev/null; done
+  while [ "$n" -lt 10 ]; do
+    alive=0
+    kill -0 -- "-$g" 2> /dev/null && alive=1
+    for p in $pids; do kill -0 "$p" 2> /dev/null && alive=1; done
+    [ "$alive" = 1 ] || return 0
+    sleep 1
+    n=$((n + 1))
+  done
+  kill -KILL -- "-$g" 2> /dev/null
+  for p in $pids; do kill -KILL "$p" 2> /dev/null; done
+  return 0
 }
 
 # low <now>: keeps the least memory available seen, sampled every 2 s, with
@@ -175,8 +199,10 @@ low() {
   fi
 }
 
+heartbeat() { echo "[watchdog $(stamp)] heartbeat: running $(running); $(machine)"; }
+
 monitor() { # monitor <pid>
-  local pid=$1 next dumped=0 now
+  local pid=$1 next dumped=0 now pids
   next=$(($(date +%s) + BEAT))
   while kill -0 "$pid" 2> /dev/null; do
     sleep 2
@@ -185,18 +211,17 @@ monitor() { # monitor <pid>
     if [ "$LIMIT" -gt 0 ] && [ "$STOP_BEFORE" -gt 0 ] && [ "$now" -ge $((STARTED + LIMIT - STOP_BEFORE)) ]; then
       echo "::error::the watchdog stopped this step $STOP_BEFORE s before the job's ${LIMIT} s limit; still running: $(running)"
       echo stopped > "$STATE/stopped"
-      bounded_dump "$pid" "$STOP_BEFORE s before the job limit: stopping the command so its log is kept" 45
-      stop "$pid" TERM
-      sleep 10
-      stop "$pid" KILL
+      limited 45 dump "$pid" "$STOP_BEFORE s before the job limit: stopping the command so its log is kept"
+      pids=$(limited 15 tree "$pid" | awk '$1 ~ /^[0-9]+$/ { print $1 }')
+      stop "$pid" "$pids"
       return 0
     fi
     if [ "$dumped" = 0 ] && [ "$LIMIT" -gt 0 ] && [ "$now" -ge $((STARTED + LIMIT - DUMP_BEFORE)) ]; then
-      bounded_dump "$pid" "$DUMP_BEFORE s before the job limit" 45
+      limited 45 dump "$pid" "$DUMP_BEFORE s before the job limit"
       dumped=1
     fi
     if [ "$now" -ge "$next" ]; then
-      echo "[watchdog $(stamp)] heartbeat: running $(running); $(machine)"
+      limited 15 heartbeat
       next=$((now + BEAT))
     fi
   done
@@ -223,6 +248,7 @@ STARTED="$STARTED" STATE="$STATE" awk '
     started = t
   }
   { print; fflush(); print >> (ENVIRON["STATE"] "/log"); fflush(ENVIRON["STATE"] "/log"); line = $0; gsub(/\033\[[0-9;]*m/, "", line) }
+  line ~ /has been running for over 60 seconds/ { print >> (ENVIRON["STATE"] "/slow"); fflush(ENVIRON["STATE"] "/slow") }
   line ~ /^ *Running / && match(line, /\([^)]*\)$/) {
     t = substr(line, RSTART + 1, RLENGTH - 2); sub(/.*\//, "", t); sub(/^ci_shard_bundle::/, "", t); sub(/-[0-9a-f]+$/, "", t)
     target = t; set("target " t)
@@ -240,7 +266,8 @@ STARTED="$STARTED" STATE="$STATE" awk '
 ' < "$STATE/out" &
 FILTER=$!
 
-echo "[watchdog $(stamp)] watching: $*; job limit ${LIMIT} s, heartbeat every ${BEAT} s; $(machine)"
+first() { echo "[watchdog $(stamp)] watching: $1; job limit ${LIMIT} s, heartbeat every ${BEAT} s; $(machine)"; }
+limited 15 first "$*"
 # In a process group of its own (job control on for this one job), so a
 # stop reaches every process the command started.
 set -m
@@ -251,8 +278,15 @@ monitor "$CMD" &
 MON=$!
 wait "$CMD"
 rc=$?
-kill "$MON" 2> /dev/null
-wait "$MON" 2> /dev/null
+# A stopping monitor still has a KILL to send, to whatever under the command
+# ignored TERM; its stop is bounded, so wait for it. Otherwise it only
+# watches, and goes.
+if [ -e "$STATE/stopped" ]; then
+  wait "$MON" 2> /dev/null
+else
+  kill "$MON" 2> /dev/null
+  wait "$MON" 2> /dev/null
+fi
 # The filter ends when the last writer closes the pipe. A process the
 # command left behind can hold it open; the step must not wait on that.
 waited=0
@@ -266,7 +300,8 @@ if kill -0 "$FILTER" 2> /dev/null; then
 fi
 wait "$FILTER" 2> /dev/null
 if [ -e "$STATE/stopped" ]; then rc=124; fi
-echo "[watchdog $(stamp)] the command exited $rc; $(machine)"
+last() { echo "[watchdog $(stamp)] the command exited $1; $(machine)"; }
+limited 15 last "$rc"
 if [ -s "$STATE/low" ]; then
   read -r a sw rest < "$STATE/low"
   echo "[watchdog] least memory available: $a MiB (swap used $sw MiB) at $rest"

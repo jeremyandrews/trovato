@@ -251,8 +251,9 @@ its profile where `cargo llvm-cov report` reads it. Before, it built one
 instrumented binary per target, about 95 a shard: 8 to 13 minutes of a green
 shard's 21 to 24, some 60 GB of the runner's disk, and the cause of the
 shards cut at the job limit in December 2026
-(`docs/design/ci-flakes-2026-12/b575f-before.md`). `BUNDLE=0` still turns
-the bundle off.
+(`docs/design/ci-flakes-2026-12/b575f-before.md`). `BUNDLE=0` turns the
+bundle off for `scripts/ci-test-shard.sh` run directly; the Coverage shard
+always runs it bundled.
 
 ### The shared fixture is a library
 
