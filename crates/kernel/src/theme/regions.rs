@@ -177,7 +177,10 @@ mod tests {
         let all = combine(&standard(), &own).unwrap();
         assert_eq!(all.len(), 13);
         assert_eq!(all.last().unwrap().name, "promo");
-        assert_eq!(all.iter().find(|r| r.name == "hero").unwrap().label, "Banner image");
+        assert_eq!(
+            all.iter().find(|r| r.name == "hero").unwrap().label,
+            "Banner image"
+        );
     }
 
     #[test]

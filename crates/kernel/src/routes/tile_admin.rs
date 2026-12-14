@@ -140,7 +140,10 @@ fn region_choices(state: &AppState, current: &str) -> Vec<(String, String)> {
         .map(|r| (r.name.clone(), r.label.clone()))
         .collect();
     if !current.is_empty() && !regions.iter().any(|r| r.name == current) {
-        options.push((current.to_string(), format!("{current} (not shown by this theme)")));
+        options.push((
+            current.to_string(),
+            format!("{current} (not shown by this theme)"),
+        ));
     }
     options
 }

@@ -155,16 +155,25 @@ fn every_standard_region_renders_with_its_landmark() {
                 "{name} has its wrapper"
             );
         }
-        assert!(page.contains(r#"<aside class="region region--sidebar page-layout__sidebar" aria-label="Sidebar">"#));
+        assert!(page.contains(
+            r#"<aside class="region region--sidebar page-layout__sidebar" aria-label="Sidebar">"#
+        ));
         assert!(page.contains(r#"<aside class="region region--sidebar_second page-layout__sidebar" aria-label="Second sidebar">"#));
-        assert!(page.contains(r#"<nav class="region region--navigation container" aria-label="Navigation">"#));
-        assert!(page.contains(r#"<section class="region region--hero container" aria-label="Hero">"#));
+        assert!(page.contains(
+            r#"<nav class="region region--navigation container" aria-label="Navigation">"#
+        ));
+        assert!(
+            page.contains(r#"<section class="region region--hero container" aria-label="Hero">"#)
+        );
         assert_eq!(page.matches("<header ").count(), 1, "one banner");
         assert_eq!(page.matches("<footer ").count(), 1, "one contentinfo");
         // The footer rows are inside that one footer.
         let footer = &page[page.find("<footer ").unwrap()..];
         for name in ["footer_top", "footer", "footer_bottom"] {
-            assert!(footer.contains(&format!("region--{name}")), "{name} in footer");
+            assert!(
+                footer.contains(&format!("region--{name}")),
+                "{name} in footer"
+            );
         }
         // Two sidebars follow the content in the document, so they stack
         // after it on a narrow screen.
@@ -184,7 +193,10 @@ fn an_empty_region_emits_no_markup() {
         use_theme(app, "promoplus").await;
         let page = get(app, "", "/").await;
         for name in ["promo", "sidebar_third"] {
-            assert!(!page.contains(&format!("region--{name}")), "{name} is empty");
+            assert!(
+                !page.contains(&format!("region--{name}")),
+                "{name} is empty"
+            );
         }
     });
 }
@@ -198,9 +210,18 @@ fn a_child_themes_added_regions_are_offered_and_render() {
         common::hold_until_cleanup(THEMES.lock().await);
         restore_stock_on_exit(app);
         let themes = registry::discover(&[themes_dir()]);
-        let plus = themes.iter().find(|t| t.machine_name == "promoplus").unwrap();
+        let plus = themes
+            .iter()
+            .find(|t| t.machine_name == "promoplus")
+            .unwrap();
         let names: Vec<&str> = plus.regions.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(&names[..12], standard().iter().map(|r| r.name.as_str()).collect::<Vec<_>>());
+        assert_eq!(
+            &names[..12],
+            standard()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+        );
         assert_eq!(&names[12..], ["promo", "sidebar_third"]);
         assert!(ThemeEngine::empty(Default::default()).is_ok());
 
@@ -238,7 +259,10 @@ fn the_tile_form_lists_the_active_themes_regions() {
             assert!(form.contains(&format!(r#"value="{name}""#)), "{name}");
             assert!(form.contains(label), "{label}");
         }
-        assert!(!form.contains(r#"value="promo""#), "stock does not declare promo");
+        assert!(
+            !form.contains(r#"value="promo""#),
+            "stock does not declare promo"
+        );
     });
 }
 
@@ -259,12 +283,23 @@ fn a_tile_survives_a_theme_switch() {
 
         use_theme(app, "stock").await;
         assert!(!get(app, "", "/").await.contains(&m), "not shown by stock");
-        let stored = Tile::find_by_machine_name(&app.db, &m).await.unwrap().unwrap();
+        let stored = Tile::find_by_machine_name(&app.db, &m)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.region, "promo", "the placement is kept");
         let listing = get(app, &cookies, "/admin/structure/tiles").await;
         assert!(listing.contains("Not shown by this theme"));
-        let edit = get(app, &cookies, &format!("/admin/structure/tiles/{}/edit", stored.id)).await;
-        assert!(edit.contains("not shown by this theme"), "editing keeps the region");
+        let edit = get(
+            app,
+            &cookies,
+            &format!("/admin/structure/tiles/{}/edit", stored.id),
+        )
+        .await;
+        assert!(
+            edit.contains("not shown by this theme"),
+            "editing keeps the region"
+        );
 
         use_theme(app, "promo").await;
         assert!(get(app, "", "/").await.contains(&m), "back again");
