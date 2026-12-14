@@ -23,7 +23,6 @@ pub mod perf;
 pub mod plugin_copy;
 pub mod search_index;
 pub mod semantic;
-pub mod site_log;
 pub mod smtp_sink;
 
 use axum::Router;

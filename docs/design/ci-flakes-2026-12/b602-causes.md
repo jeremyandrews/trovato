@@ -75,8 +75,8 @@ log's details. A boolean or a number reads exactly as before
 as JSON, escaped.
 
 The reader: `admin_i18n_test` no longer reads the whole site log. A new
-fixture file, `common::site_log` (`crates/kernel-test-common/src/site_log.rs`),
-gives a test a marker of its own, writes its rows with the marker in each
+module of the test targets that use it, `site_log_rows`
+(`crates/kernel/tests/site_log_rows/mod.rs`), gives a test a marker of its own, writes its rows with the marker in each
 message and registers their removal in the same call, and gives the log page
 filtered to the marker. The admin crawl writes one switch-shaped row and reads
 the log filtered to it, the first time the crawl meets the log's address
@@ -100,3 +100,9 @@ across every copy of the test running at once. The flake gate runs two copies
 together, and one copy's delete would sign the other out mid crawl. Each test
 now registers the deletion of its own account by exact name with
 `defer_cleanup` where it creates it.
+
+The helper is a module of the two targets (`mod site_log_rows;`), not a part
+of `crates/kernel-test-common`: the flake gate treats a change to the shared
+fixture as a change to every target that uses any name it reaches, and a first
+version there selected 447 targets. As a target's own module it selects the
+two targets that include it.

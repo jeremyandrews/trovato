@@ -14,6 +14,9 @@
 //! removal in the same call, and reads them through [`page_for`], the page
 //! filtered to that marker. The marker is the only thing the filter and the
 //! cleanup match on, so neither can reach another test's rows.
+//!
+//! A module of the targets that say `mod site_log_rows;`, not a part of the
+//! shared fixture: a change here reruns those targets only.
 
 use sqlx::PgPool;
 
@@ -46,7 +49,7 @@ pub fn marker(prefix: &str) -> String {
 }
 
 /// Write `rows`, each message ending in ` {marker}`, and register their
-/// removal when the running test ends (see [`crate::defer_cleanup`]),
+/// removal when the running test ends (see `common::defer_cleanup`),
 /// whether it passes or fails.
 ///
 /// # Panics
@@ -60,7 +63,7 @@ pub async fn own_rows(db: &PgPool, marker: &str, rows: &[Row<'_>]) {
     // Registered before the insert: a cleanup below a failing statement never runs.
     let pool = db.clone();
     let owned = marker.to_string();
-    crate::defer_cleanup(move || async move {
+    super::common::defer_cleanup(move || async move {
         sqlx::query("DELETE FROM system_log WHERE strpos(message, $1) > 0")
             .bind(owned)
             .execute(&pool)

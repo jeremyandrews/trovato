@@ -9,6 +9,7 @@
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
 mod common;
+mod site_log_rows;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -176,15 +177,15 @@ fn the_log_screen_lists_and_filters_entries() {
 
         // Rows of its own, read through the log filtered to them (B602): the
         // unfiltered first page is the newest 50 rows of every target's.
-        let tag = common::site_log::marker("b107log");
+        let tag = site_log_rows::marker("b107log");
         let log_type = format!("b107test{}", &tag[tag.len() - 8..]);
-        let row = |level, log_type, message| common::site_log::Row {
+        let row = |level, log_type, message| site_log_rows::Row {
             level,
             log_type,
             message,
             context: serde_json::json!({}),
         };
-        common::site_log::own_rows(
+        site_log_rows::own_rows(
             &app.db,
             &tag,
             &[
@@ -195,7 +196,7 @@ fn the_log_screen_lists_and_filters_entries() {
         )
         .await;
 
-        let (status, html) = get(app, &cookies, &common::site_log::page_for(&tag, "")).await;
+        let (status, html) = get(app, &cookies, &site_log_rows::page_for(&tag, "")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains(&format!("disk on fire {tag}")));
         assert!(html.contains(&format!("disk getting warm {tag}")));

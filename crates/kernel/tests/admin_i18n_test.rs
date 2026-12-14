@@ -18,6 +18,7 @@
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
 mod common;
+mod site_log_rows;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -271,8 +272,8 @@ fn forget_when_done(app: &TestApp, name: &str) {
 /// A site log row as the AI switch writes one (`services::ai_switch`): its
 /// context holds booleans and a number beside the strings, where the kernel's
 /// own rows hold strings only.
-fn switch_shaped_row() -> common::site_log::Row<'static> {
-    common::site_log::Row {
+fn switch_shaped_row() -> site_log_rows::Row<'static> {
+    site_log_rows::Row {
         level: "warn",
         log_type: "b602test",
         message: "AI switch changed",
@@ -317,14 +318,14 @@ fn every_admin_page_passes_all_its_interface_text_through_the_translation_functi
         // The site log lists whatever every target wrote; the crawl reads
         // the log filtered to a row of its own (B602), one written like an
         // AI switch audit row, its context booleans and a number.
-        let log_marker = common::site_log::marker("b602crawl");
-        common::site_log::own_rows(&app.db, &log_marker, &[switch_shaped_row()]).await;
+        let log_marker = site_log_rows::marker("b602crawl");
+        site_log_rows::own_rows(&app.db, &log_marker, &[switch_shaped_row()]).await;
 
         let mut queue: VecDeque<String> = VecDeque::new();
         queue.push_back("/admin".to_string());
         // Before any link to the unfiltered log: the log page's shape is
         // read once, and this is the reading.
-        queue.push_back(common::site_log::page_for(&log_marker, ""));
+        queue.push_back(site_log_rows::page_for(&log_marker, ""));
         for slug in [
             "content",
             "structure",
@@ -402,11 +403,11 @@ fn the_site_log_prints_every_context_value_as_escaped_data() {
     markers_on();
     run_test(async {
         let app = shared_app().await;
-        let marker = common::site_log::marker("b602kinds");
+        let marker = site_log_rows::marker("b602kinds");
         let mut row = switch_shaped_row();
         row.context["tags"] = serde_json::json!(["<em>b602</em>", 2]);
         row.context["nested"] = serde_json::json!({"on": true});
-        common::site_log::own_rows(&app.db, &marker, &[row]).await;
+        site_log_rows::own_rows(&app.db, &marker, &[row]).await;
         let name = common::username("b602log");
         forget_when_done(app, &name);
         let cookies = app
@@ -416,7 +417,7 @@ fn the_site_log_prints_every_context_value_as_escaped_data() {
                 &format!("{name}@test.local"),
             )
             .await;
-        let (status, _, html) = get(app, &cookies, &common::site_log::page_for(&marker, "")).await;
+        let (status, _, html) = get(app, &cookies, &site_log_rows::page_for(&marker, "")).await;
         assert_eq!(status, StatusCode::OK);
         let shown = i18n::strip_markers(&html);
         assert!(
