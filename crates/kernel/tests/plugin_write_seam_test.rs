@@ -678,7 +678,7 @@ fn a_background_translation_needs_item_background() {
         );
         let refused = call(&wat, UserContext::system_unloaded(), false, true).await;
         assert_eq!(refused.code, host_errors::ERR_ITEM_BACKGROUND_DENIED);
-        let allowed = call(&wat, UserContext::system_unloaded(), true, true).await;
+        let allowed = call(&wat, common::system_context(&app.db).await, true, true).await;
         assert!(allowed.code > 0, "with the capability: {}", allowed.code);
     });
 }

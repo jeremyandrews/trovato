@@ -5730,11 +5730,10 @@ mod tests {
             ..Default::default()
         };
 
-        let (resolved, _) = GatherService::resolve_contextual_values(def, &context);
-        match &resolved.filters[0].value {
-            FilterValue::Uuid(u) => assert_eq!(*u, Uuid::nil()),
-            other => panic!("expected nil Uuid, got {other:?}"),
-        }
+        // An anonymous viewer has no account to match: the gather is unsatisfiable
+        // (it lists nothing), never one that matches an id standing for nobody.
+        let (_, missing) = GatherService::resolve_contextual_values(def, &context);
+        assert!(missing, "an anonymous viewer matches no one's rows");
     }
 
     // =======================================================================

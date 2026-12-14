@@ -486,7 +486,6 @@ pub(crate) async fn erase(
     id: uuid::Uuid,
     service: Option<(&crate::content::ItemService, &crate::tap::UserContext)>,
 ) -> anyhow::Result<Impact> {
-    anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
     loop {

@@ -91,7 +91,7 @@ async fn ensure_queries(app: &TestApp, declared_id: &str, star_id: &str) -> Stri
                 language: Some("en".to_string()),
                 log: Some("gather table format test".to_string()),
             },
-            &UserContext::system_unloaded(),
+            &common::system_context(&app.db).await,
         )
         .await
         .expect("create the probe conference");
