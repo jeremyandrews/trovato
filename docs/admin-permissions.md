@@ -250,8 +250,10 @@ role from the last such user, blocking or deleting that user, deleting the last
 such role, unticking the setting on it. The check runs in the service layer, so
 the screens, `trovato user role-remove`, `config import` and `trovato import`
 all meet it. The way back, with shell access only, is
-`trovato user grant-role <username> administrator` (the same command as
-`role-add`); no account or id is special.
+`trovato user grant-role <username> <role>` (the same command as `role-add`)
+with a role that has the every permission setting, `administrator` unless that
+name was already taken by an ordinary role (see `UPGRADING.md`); no account or
+id is special.
 
 **One rule covers every screen here: a non-administrator acts only within the
 permissions they hold.** The role checkboxes above were the first place it was

@@ -277,12 +277,27 @@ impl RoleService {
         name: &str,
         is_admin: Option<bool>,
     ) -> Result<Option<Role>> {
+        // The two implicit roles are held by nobody's assignment, so a role
+        // property read from assignments would never reach their holders:
+        // refuse it rather than advertise authority it cannot give.
+        if is_admin == Some(true)
+            && (id == crate::models::role::well_known::ANONYMOUS_ROLE_ID
+                || id == crate::models::role::well_known::AUTHENTICATED_ROLE_ID)
+        {
+            anyhow::bail!(
+                "the every permission setting cannot be turned on for a built-in role, \
+                 which nobody is assigned"
+            );
+        }
         let mut tx = self.inner.pool.begin().await?;
         let guard = AdminGuard::begin(&mut tx).await?;
         let mut role = Role::update(&mut *tx, id, name).await?;
+        // Set when the every permission setting changed, for the audit event.
+        let mut property_change: Option<(bool, bool)> = None;
         if let (Some(is_admin), Some(current)) = (is_admin, role.as_ref())
             && current.is_admin != is_admin
         {
+            property_change = Some((current.is_admin, is_admin));
             role = Role::set_is_admin(&mut *tx, id, is_admin).await?;
             if !is_admin {
                 guard
@@ -294,13 +309,11 @@ impl RoleService {
             }
         }
         if let Some(ref r) = role {
-            self.inner
-                .audit
-                .security_in(
-                    &mut tx,
-                    role_event(SecurityEventKind::RoleChanged, r.id, &r.name),
-                )
-                .await?;
+            let mut event = role_event(SecurityEventKind::RoleChanged, r.id, &r.name);
+            if let Some((was, now)) = property_change {
+                event = event.detail("was_admin", was).detail("is_admin", now);
+            }
+            self.inner.audit.security_in(&mut tx, event).await?;
         }
         tx.commit().await?;
         if let Some(ref r) = role {
