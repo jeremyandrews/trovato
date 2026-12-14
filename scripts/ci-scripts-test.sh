@@ -15,7 +15,8 @@
 # (scripts/ci-coverage-shard.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
-# and the import memory script's database handling (scripts/import-memory.sh). Fed
+# and the import memory script's database handling (scripts/import-memory.sh)
+# and the bash 3.2 check (scripts/ci-check-bash32.sh). Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
@@ -2064,6 +2065,71 @@ expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}
 expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
 expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
+
+# ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
+
+B32="$ROOT/scripts/ci-check-bash32.sh"
+expect "bash 3.2: the repository's scripts pass" 0 "$B32"
+b32repo() { # b32repo <dir>: an empty git work tree to stage fixture scripts in
+  rm -rf "$1" && mkdir -p "$1" && git -C "$1" init -q
+}
+b32repo "$WORK/b32"
+mkdir -p "$WORK/b32/scripts"
+printf '#!/usr/bin/env bash\necho fine\n' > "$WORK/b32/scripts/my check.sh"
+printf '#!/bin/bash\necho hook\n' > "$WORK/b32/hook"
+printf '#!/bin/sh\necho not bash\n' > "$WORK/b32/posix"
+printf 'not a script, though it says bash:\n#!/bin/bash\n' > "$WORK/b32/notes.txt"
+git -C "$WORK/b32" add -A
+expect "bash 3.2: a name with a space, a suffixless hook" 0 "$B32" "$WORK/b32"
+has "bash 3.2: each script is checked once, under its own name" "$WORK/out" \
+  "ci-check-bash32: 2 scripts work under /bin/bash"
+
+printf '#!/usr/bin/env bash\nmapfile -t lines < /dev/null\n' > "$WORK/b32/scripts/unrun.sh"
+git -C "$WORK/b32" add -A
+expect "bash 3.2: mapfile in a script no test runs fails" 1 "$B32" "$WORK/b32" # bash32: ok
+has "bash 3.2: and names the line" "$WORK/out" \
+  "::error file=scripts/unrun.sh,line=2::needs a bash newer than 3.2: mapfile -t lines < /dev/null" # bash32: ok
+# One construct per line; the marker keeps this file itself passing, and is
+# cut before the construct goes into the fixture.
+while IFS= read -r construct; do
+  construct=${construct% \# bash32: ok}
+  printf '#!/usr/bin/env bash\n%s\n' "$construct" > "$WORK/b32/scripts/unrun.sh"
+  expect "bash 3.2: $construct fails" 1 "$B32" "$WORK/b32"
+done <<'CONSTRUCTS'
+declare -A seen # bash32: ok
+local -n ref=x # bash32: ok
+echo "${v,,}" # bash32: ok
+echo "${v^^}" # bash32: ok
+echo "${v@Q}" # bash32: ok
+echo "${a[-1]}" # bash32: ok
+x=$(ls |& cat) # bash32: ok
+echo x &>> log # bash32: ok
+[[ -v x ]] # bash32: ok
+wait -n # bash32: ok
+shopt -s globstar # bash32: ok
+echo "$EPOCHSECONDS" # bash32: ok
+printf '%(%F)T' -1 # bash32: ok
+coproc cat # bash32: ok
+CONSTRUCTS
+cat > "$WORK/b32/scripts/unrun.sh" <<'FIXTURE'
+#!/usr/bin/env bash
+# mapfile and declare -A, in a comment
+local -a list
+echo "${#v}" "${v: -1}" "${a[@]}" >> log 2>&1
+echo "mapfile is bash 4" # bash32: ok
+FIXTURE
+expect "bash 3.2: a comment, an indexed array and a marked line pass" 0 "$B32" "$WORK/b32"
+
+printf '#!/usr/bin/env bash\nif then\n' > "$WORK/b32/scripts/unrun.sh"
+expect "bash 3.2: a script that does not parse fails" 1 "$B32" "$WORK/b32"
+# The construct that broke scripts/test-changed.sh parses in bash 4 and 5, so
+# this one runs only where /bin/bash is 3.2 (the macOS CI job, a Mac).
+if /bin/bash -c '[ "${BASH_VERSINFO[0]}" -lt 4 ]'; then
+  printf '#!/usr/bin/env bash\nx=$(case a in\n  "a") echo hit ;;\nesac)\n' > "$WORK/b32/scripts/unrun.sh"
+  expect "bash 3.2: a bare case pattern inside \$( ) fails" 1 "$B32" "$WORK/b32"
+  printf '#!/usr/bin/env bash\nx=$(case a in\n  ("a") echo hit ;;\nesac)\n' > "$WORK/b32/scripts/unrun.sh"
+  expect "bash 3.2: and its \"(\" form passes" 0 "$B32" "$WORK/b32"
+fi
 
 echo
 if [ "$FAILS" -ne 0 ]; then
