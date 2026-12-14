@@ -74,7 +74,8 @@ async fn build_field_app() -> TestApp {
         source.join(&wasm).exists(),
         "fixture '{FIELD_PLUGIN}' is not built: ./scripts/ci-build-plugins.sh"
     );
-    let plugins_dir = std::env::temp_dir().join(format!("trovato-gbx-fa-{}", suffix()));
+    let plugins_dir =
+        std::env::temp_dir().join(format!("trovato-gbx-fa-{}", Uuid::now_v7().simple()));
     let target = plugins_dir.join(FIELD_PLUGIN);
     std::fs::create_dir_all(&target).expect("temporary plugins directory");
     for file in [&wasm, &info] {
