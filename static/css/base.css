@@ -1913,3 +1913,22 @@ main.error-fallback {
     color: inherit;
     text-decoration: underline;
 }
+
+/* The four regions the page has always had keep their own looks (the site
+   header, the navigation band, the sidebar, the footer); these hooks are the
+   generic region class, so a theme can restyle any region by one name. */
+.region--header {
+    min-width: 0;
+}
+
+.region--navigation {
+    min-width: 0;
+}
+
+.region--sidebar {
+    min-width: 0;
+}
+
+.region--footer {
+    min-width: 0;
+}

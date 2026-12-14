@@ -149,6 +149,44 @@ pub fn combine(base: &[Region], own: &[ManifestRegion]) -> Result<Vec<Region>, S
 mod tests {
     use super::*;
 
+    fn repo_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .to_path_buf()
+    }
+
+    /// Every theme in the repository (the stock theme, and each directory
+    /// under `themes/`) supports every standard region.
+    #[test]
+    fn every_theme_in_the_repository_has_the_standard_regions() {
+        let themes = crate::theme::registry::discover(&[repo_root().join("themes")]);
+        assert!(!themes.is_empty());
+        for theme in themes {
+            for (name, _, _) in STANDARD {
+                assert!(
+                    theme.regions.iter().any(|r| r.name == *name),
+                    "theme {} lacks the standard region {name}",
+                    theme.machine_name
+                );
+            }
+        }
+    }
+
+    /// Every standard region has a rule in the kernel sheet every theme
+    /// links (`.region--NAME`, or `.region-band--NAME` for the two full width
+    /// bands), so none is left unstyled.
+    #[test]
+    fn every_standard_region_is_styled() {
+        let css = std::fs::read_to_string(repo_root().join("static/css/base.css")).unwrap();
+        for (name, _, _) in STANDARD {
+            assert!(
+                css.contains(&format!(".region--{name} {{"))
+                    || css.contains(&format!(".region-band--{name} {{")),
+                "no style for region {name}"
+            );
+        }
+    }
+
     #[test]
     fn standard_has_twelve_unique_valid_names() {
         let set = standard();
