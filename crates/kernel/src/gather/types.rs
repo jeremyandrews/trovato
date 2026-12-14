@@ -116,7 +116,7 @@ pub struct QueryDefinition {
     pub network_wide: bool,
 
     /// The kinds of item this gather lists: names from
-    /// [`crate::content::kind::ItemKind`] (`content`, `comment`, `tag`, `form`,
+    /// the `item_kind` registry (`content`, `comment`, `tag`, `form`,
     /// `profile`). Empty, the default and what a stored gather without the key
     /// reads as, means `["content"]`. Applies to a gather over `item` only; one
     /// over another base table ignores it. A kind other than content shows

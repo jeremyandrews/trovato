@@ -2,79 +2,28 @@
 //!
 //! Content, comments, category tags, form submissions and user profiles are
 //! all items in the one `item` table. A type has a kind (`item_type.kind`, the
-//! name); the database copies it onto each item row as a small code
-//! (`item.kind`), so a listing filters without joining `item_type`. A listing
-//! shows content only unless it asks for another kind.
+//! name of a row of the `item_kind` registry table); the database copies the
+//! row's code onto each item row (`item.kind`), so a listing filters without
+//! joining `item_type`. A listing shows content only unless it asks for
+//! another kind.
 //!
-//! The predicates here are literal SQL text, never a bound parameter, so a
-//! generic plan can still prove a partial index on `kind`. They are built from
-//! [`ItemKind`] alone, never from request text.
+//! The kinds are rows, not code: registering one is an `INSERT` into
+//! `item_kind`. Only content, the default every listing shows, is known here,
+//! as the literal `kind = 0` of [`listable_predicate`].
+//!
+//! The predicates are literal SQL text, never a bound parameter, so a generic
+//! plan can still prove a partial index on `kind`. An explicit list of kinds
+//! names rows of the registry, and only names of the shape [`is_kind_name`]
+//! accepts reach the SQL text.
 
-use std::fmt;
+use anyhow::Result;
+use sqlx::PgPool;
 
-/// The kind of an item type, and of every item of the type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ItemKind {
-    /// Content: what the site publishes. The default.
-    Content,
-    /// A comment on an item.
-    Comment,
-    /// A category tag.
-    Tag,
-    /// A form submission.
-    Form,
-    /// A user profile.
-    Profile,
-}
+/// The name of the content kind, the default of every type and gather.
+pub const CONTENT_KIND: &str = "content";
 
-impl ItemKind {
-    /// Every kind, in the order of its code.
-    pub const ALL: [ItemKind; 5] = [
-        ItemKind::Content,
-        ItemKind::Comment,
-        ItemKind::Tag,
-        ItemKind::Form,
-        ItemKind::Profile,
-    ];
-
-    /// The name stored in `item_type.kind`.
-    pub fn name(self) -> &'static str {
-        match self {
-            ItemKind::Content => "content",
-            ItemKind::Comment => "comment",
-            ItemKind::Tag => "tag",
-            ItemKind::Form => "form",
-            ItemKind::Profile => "profile",
-        }
-    }
-
-    /// The code stored in `item.kind`.
-    pub fn code(self) -> i16 {
-        match self {
-            ItemKind::Content => 0,
-            ItemKind::Comment => 1,
-            ItemKind::Tag => 2,
-            ItemKind::Form => 3,
-            ItemKind::Profile => 4,
-        }
-    }
-
-    /// The kind with this name, if there is one.
-    pub fn from_name(name: &str) -> Option<ItemKind> {
-        Self::ALL.into_iter().find(|k| k.name() == name)
-    }
-
-    /// The kind with this code, if there is one.
-    pub fn from_code(code: i16) -> Option<ItemKind> {
-        Self::ALL.into_iter().find(|k| k.code() == code)
-    }
-}
-
-impl fmt::Display for ItemKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
+/// The code of the content kind, which every listing shows by default.
+pub const CONTENT_CODE: i16 = 0;
 
 /// The constraint name the kind triggers raise a refused change under, so a
 /// caller can tell it from any other check violation.
@@ -98,39 +47,48 @@ pub fn listable_predicate_on(alias: &str) -> String {
     format!("{alias}.kind = 0")
 }
 
-/// The kinds as a bit set, bit `code` for each: what the explicit-list
-/// predicate is built from, so a list of any length costs no more than five
-/// bits.
-pub fn kinds_mask(kinds: impl IntoIterator<Item = ItemKind>) -> u8 {
-    kinds.into_iter().fold(0, |mask, k| mask | 1 << k.code())
+/// Whether `name` has the shape of a kind name: lowercase letters, digits and
+/// underscores, starting with a letter, at most 32 characters. Whether a row
+/// of that name exists is [`kind_exists`].
+pub fn is_kind_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// The predicate for an explicit list of kinds: a literal `IN (...)` of codes
-/// (`item.kind` when `qualified`). An empty list is content only, the default
-/// of a gather.
-pub fn kinds_predicate(kinds: &[ItemKind], qualified: bool) -> String {
-    kinds_mask_predicate(kinds_mask(kinds.iter().copied()), qualified)
-}
-
-/// [`kinds_predicate`] for a set made by [`kinds_mask`]. An empty set is
-/// content only.
-pub fn kinds_mask_predicate(mask: u8, qualified: bool) -> String {
-    if mask == 0 || mask == 1 {
-        return if qualified {
-            listable_predicate_qualified().to_string()
-        } else {
-            listable_predicate().to_string()
-        };
+/// The predicate for an explicit list of kind names (`item.kind` always
+/// qualified). An empty list is content only, the default of a gather. The
+/// codes come from the registry in the same statement, so a kind added as a
+/// row needs no code; names that are not [`is_kind_name`]-shaped are dropped,
+/// and a list of only such names matches nothing.
+pub fn kinds_predicate(names: &[String]) -> String {
+    if names.is_empty() {
+        return listable_predicate_qualified().to_string();
     }
-    let codes: Vec<String> = ItemKind::ALL
+    let quoted: Vec<String> = names
         .iter()
-        .filter(|k| mask & (1 << k.code()) != 0)
-        .map(|k| k.code().to_string())
+        .filter(|n| is_kind_name(n))
+        .map(|n| format!("'{n}'"))
         .collect();
+    if quoted.is_empty() {
+        return "1 = 0".to_string();
+    }
     format!(
-        "{} IN ({})",
-        if qualified { "item.kind" } else { "kind" },
-        codes.join(", ")
+        "item.kind IN (SELECT code FROM item_kind WHERE name IN ({}))",
+        quoted.join(", ")
+    )
+}
+
+/// Whether a kind of this name is registered.
+pub async fn kind_exists(pool: &PgPool, name: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM item_kind WHERE name = $1)")
+            .bind(name)
+            .fetch_one(pool)
+            .await?,
     )
 }
 
@@ -139,36 +97,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_kind_round_trips_by_name_and_code() {
-        for kind in ItemKind::ALL {
-            assert_eq!(ItemKind::from_name(kind.name()), Some(kind));
-            assert_eq!(ItemKind::from_code(kind.code()), Some(kind));
-            assert_eq!(kind.to_string(), kind.name());
+    fn kind_names_have_a_shape() {
+        for ok in ["content", "form", "my_kind2"] {
+            assert!(is_kind_name(ok), "{ok}");
         }
-        assert_eq!(ItemKind::from_name("nonsense"), None);
-        assert_eq!(ItemKind::from_code(5), None);
-        let codes: Vec<i16> = ItemKind::ALL.iter().map(|k| k.code()).collect();
-        assert_eq!(codes, [0, 1, 2, 3, 4]);
+        for bad in ["", "Form", "1x", "a b", "a'b", "x;--", &"a".repeat(33)] {
+            assert!(!is_kind_name(bad), "{bad}");
+        }
     }
 
     #[test]
     fn no_predicate_binds_a_parameter() {
-        let mut texts = vec![
+        let names = vec!["form".to_string(), "tag".to_string()];
+        let texts = [
             listable_predicate().to_string(),
             listable_predicate_qualified().to_string(),
-            kinds_predicate(&[], false),
+            listable_predicate_on("i"),
+            kinds_predicate(&[]),
+            kinds_predicate(&names),
         ];
-        for qualified in [false, true] {
-            texts.push(kinds_predicate(&ItemKind::ALL, qualified));
-            texts.push(kinds_predicate(&[ItemKind::Form], qualified));
-        }
         for text in texts {
             assert!(!text.contains('$'), "{text}");
         }
+        assert_eq!(kinds_predicate(&[]), "item.kind = 0");
         assert_eq!(
-            kinds_predicate(&[ItemKind::Form, ItemKind::Tag], true),
-            "item.kind IN (2, 3)"
+            kinds_predicate(&names),
+            "item.kind IN (SELECT code FROM item_kind WHERE name IN ('form', 'tag'))"
         );
-        assert_eq!(kinds_predicate(&[ItemKind::Content], false), "kind = 0");
+    }
+
+    #[test]
+    fn a_name_that_could_inject_never_reaches_the_text() {
+        let names = vec!["x') OR 1=1 --".to_string()];
+        assert_eq!(kinds_predicate(&names), "1 = 0");
     }
 }

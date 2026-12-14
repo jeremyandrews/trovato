@@ -6,36 +6,48 @@
 -- listing filters on `kind = 0` without joining `item_type`, and a later part
 -- can key partial indexes on it.
 --
---   item_type.kind (text)   item.kind (smallint)
---   content (default)       0
---   comment                 1
---   tag                     2
---   form                    3
---   profile                 4
+-- The kinds are rows, not code: registering a kind is one `INSERT` into
+-- `item_kind`, and nothing in SQL or Rust lists their names. `item_type.kind`
+-- names a row; `item.kind` copies its code. `searchable` says whether items of
+-- the kind enter the search index. The table is global (no `tenant_id`): the
+-- kinds are the same for every blog. The five seeded here:
+--
+--   name      code   searchable
+--   content   0      yes (the default kind)
+--   comment   1      yes
+--   tag       2      no
+--   form      3      no
+--   profile   4      no
 --
 -- Every existing type is content and every existing item is content: both
 -- columns take a constant default, which does not rewrite the table. The
 -- previous release never reads either column, and its inserts take the
--- defaults. This file creates no index.
+-- defaults. This file creates no index beyond the new table's own keys.
+
+CREATE TABLE item_kind (
+    code SMALLINT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    searchable BOOLEAN NOT NULL
+);
+
+INSERT INTO item_kind (code, name, searchable) VALUES
+    (0, 'content', TRUE),
+    (1, 'comment', TRUE),
+    (2, 'tag', FALSE),
+    (3, 'form', FALSE),
+    (4, 'profile', FALSE);
 
 ALTER TABLE item_type
-    ADD COLUMN kind TEXT NOT NULL DEFAULT 'content'
-        CHECK (kind IN ('content', 'comment', 'tag', 'form', 'profile'));
+    ADD COLUMN kind TEXT NOT NULL DEFAULT 'content' REFERENCES item_kind (name);
 
 ALTER TABLE item
     ADD COLUMN kind SMALLINT NOT NULL DEFAULT 0;
 
--- The code of a kind name. A name no kind has is content, so an item of a type
--- that is not in `item_type` (a blog's own type) is content.
+-- The code of a kind name. A name no kind has is content (0), so an item of a
+-- type that is not in `item_type` (a blog's own type) is content.
 CREATE OR REPLACE FUNCTION item_kind_code(p_kind TEXT) RETURNS SMALLINT AS $$
-    SELECT CASE p_kind
-        WHEN 'comment' THEN 1::smallint
-        WHEN 'tag' THEN 2::smallint
-        WHEN 'form' THEN 3::smallint
-        WHEN 'profile' THEN 4::smallint
-        ELSE 0::smallint
-    END
-$$ LANGUAGE sql IMMUTABLE;
+    SELECT COALESCE((SELECT code FROM item_kind WHERE name = p_kind), 0::smallint)
+$$ LANGUAGE sql STABLE;
 
 -- Set `item.kind` from the item's type, whatever the writer sent, so the
 -- writers that bypass `ItemService` (an import, a config import, generated
@@ -84,8 +96,8 @@ CREATE TRIGGER item_type_keep_kind
     BEFORE UPDATE OF kind ON item_type
     FOR EACH ROW EXECUTE FUNCTION item_type_keep_kind();
 
--- Redefine item_search_vector: a type whose kind is neither `content` nor
--- `comment` gets an empty vector. Unchanged otherwise from its last definition
+-- Redefine item_search_vector: a type whose kind is not searchable gets an
+-- empty vector. Unchanged otherwise from its last definition
 -- (20261231001901_item_search_vector_has_page.sql).
 CREATE OR REPLACE FUNCTION item_search_vector(
     p_id UUID,
@@ -101,11 +113,14 @@ DECLARE
     switches JSONB;
     item_comment_mode TEXT;
     type_settings JSONB;
-    type_kind TEXT;
+    kind_searchable BOOLEAN;
 BEGIN
-    SELECT settings, kind INTO type_settings, type_kind FROM item_type WHERE type = p_type;
-    -- Only content and comments are searched (item kinds, BG11 part 5a).
-    IF type_kind IS NOT NULL AND type_kind NOT IN ('content', 'comment') THEN
+    SELECT it.settings, k.searchable INTO type_settings, kind_searchable
+    FROM item_type it
+    LEFT JOIN item_kind k ON k.name = it.kind
+    WHERE it.type = p_type;
+    -- Only the kinds marked searchable are searched (item kinds, BG11 part 5a).
+    IF kind_searchable IS NOT NULL AND NOT kind_searchable THEN
         RETURN ''::tsvector;
     END IF;
     IF type_settings->>'has_page' = 'false' THEN

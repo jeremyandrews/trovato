@@ -362,12 +362,21 @@ fn a_gather_naming_an_unknown_kind_is_refused() {
             &format!("k5a_bad_{}", seed.stamp),
             Some(vec!["nonsense"]),
         );
-        let errors = GatherService::validate_definition(&query.definition);
+        // The name has a valid shape, so validation alone passes it; the
+        // registry check where the gather is saved refuses it.
+        let shape = gather_over_stamp(&seed, "k5a_shape", Some(vec!["Not A Name!"]));
+        let errors = GatherService::validate_definition(&shape.definition);
         assert!(
-            errors.iter().any(|e| e.contains("nonsense")),
+            errors.iter().any(|e| e.contains("Not A Name!")),
             "validation must name the kind: {errors:?}"
         );
-        assert!(app.state.gather().register_query(query).await.is_err());
+        let err = app
+            .state
+            .gather()
+            .register_query(query)
+            .await
+            .expect_err("an unregistered kind is refused");
+        assert!(err.to_string().contains("nonsense"), "{err}");
         // A stored gather without the key still reads as `["content"]`.
         let stored: QueryDefinition =
             serde_json::from_value(json!({ "base_table": "item" })).unwrap();
@@ -1015,7 +1024,7 @@ fn a_types_kind_survives_config_and_a_plugin_cannot_redeclare_a_non_content_type
         assert_eq!(row.kind, "form");
         assert_eq!(
             app.state.content_types().kind_of(form),
-            trovato_kernel::content::kind::ItemKind::Form
+            "form"
         );
     });
 }
@@ -1030,7 +1039,7 @@ fn the_registry_forgets_the_kind_of_a_deleted_type() {
         registry.reload_from_db().await.unwrap();
         assert_eq!(
             registry.kind_of(&name),
-            trovato_kernel::content::kind::ItemKind::Form
+            "form"
         );
         // Evicted from the definitions cache first, then deleted behind this
         // server's back.
@@ -1043,7 +1052,7 @@ fn the_registry_forgets_the_kind_of_a_deleted_type() {
         registry.reload_from_db().await.unwrap();
         assert_eq!(
             registry.kind_of(&name),
-            trovato_kernel::content::kind::ItemKind::Content
+            "content"
         );
     });
 }
@@ -1075,5 +1084,80 @@ fn the_search_vector_is_empty_for_form_tag_and_profile_items() {
                 _ => assert_eq!(len, 0, "{kind} must have an empty vector"),
             }
         }
+    });
+}
+
+#[test]
+fn a_kind_registered_as_one_row_works_with_no_code_change() {
+    run_test(async {
+        let app = shared_app().await;
+        let seed = seed(app).await;
+        // A kind no code names, code 900 so it cannot meet a real one.
+        let kind = format!("k5a_reg_{}", &seed.stamp[seed.stamp.len() - 8..]);
+        sqlx::query("INSERT INTO item_kind (code, name, searchable) VALUES (900, $1, FALSE)")
+            .bind(&kind)
+            .execute(&app.db)
+            .await
+            .expect("register a kind as one row");
+        let pool = app.db.clone();
+        let kind_for_cleanup = kind.clone();
+        let type_name = format!("k5a_regt_{}", &seed.stamp[seed.stamp.len() - 12..]);
+        // Deferred cleanups run in reverse order: the type goes first, then
+        // the kind it names.
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item_kind WHERE name = $1")
+                .bind(&kind_for_cleanup)
+                .execute(&pool)
+                .await;
+        });
+        forget_types(app, vec![type_name.clone()]);
+        ItemType::create(
+            &app.db,
+            CreateItemType {
+                type_name: type_name.clone(),
+                label: type_name.clone(),
+                description: None,
+                has_title: Some(true),
+                title_label: None,
+                plugin: "core".to_string(),
+                settings: None,
+                kind: kind.clone(),
+            },
+        )
+        .await
+        .expect("a type of the new kind");
+        let title = format!("REG {}", seed.stamp);
+        let id = insert_item(&app.db, &type_name, &title, 1, 1).await;
+        let code: i16 = sqlx::query_scalar("SELECT kind FROM item WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(code, 900, "the item takes the code of its type's kind");
+        let len: i32 =
+            sqlx::query_scalar("SELECT length(item_search_vector($1, $2, $3, '{}'::jsonb))")
+                .bind(id)
+                .bind(&type_name)
+                .bind(&title)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(len, 0, "the kind is not searchable");
+        // A type naming a kind that is not registered is refused.
+        let err = ItemType::create(
+            &app.db,
+            CreateItemType {
+                type_name: format!("{type_name}_x"),
+                label: "x".to_string(),
+                description: None,
+                has_title: Some(true),
+                title_label: None,
+                plugin: "core".to_string(),
+                settings: None,
+                kind: "k5a_unregistered".to_string(),
+            },
+        )
+        .await;
+        assert!(err.is_err(), "an unregistered kind must be refused");
     });
 }

@@ -75,7 +75,7 @@ struct ContentTypeRegistryInner {
     /// The types whose kind is not content, by machine name: what
     /// [`ContentTypeRegistry::kind_of`] reads. A plain map, never a bounded
     /// cache, and kept apart from `types` for the reason `no_page` is.
-    kinds: parking_lot::RwLock<std::collections::HashMap<String, crate::content::kind::ItemKind>>,
+    kinds: parking_lot::RwLock<std::collections::HashMap<String, String>>,
 
     /// Every site's own content types, by (site, machine name) (hosted
     /// tenancy part 9). A request on a site's own host reads its site's
@@ -701,29 +701,24 @@ impl ContentTypeRegistry {
         self.inner.no_page.read().iter().cloned().collect()
     }
 
-    /// Record `row`'s kind.
+    /// Record `row`'s kind (content is the default and is not stored).
     fn remember_kind(&self, row: &ItemType) {
-        use crate::content::kind::ItemKind;
         let mut kinds = self.inner.kinds.write();
-        match ItemKind::from_name(&row.kind) {
-            Some(kind) if kind != ItemKind::Content => {
-                kinds.insert(row.type_name.clone(), kind);
-            }
-            _ => {
-                kinds.remove(&row.type_name);
-            }
+        if row.kind == crate::content::kind::CONTENT_KIND {
+            kinds.remove(&row.type_name);
+        } else {
+            kinds.insert(row.type_name.clone(), row.kind.clone());
         }
     }
 
-    /// The kind of a content type's items: [`crate::content::kind::ItemKind::Content`] for a type
-    /// that is not known.
-    pub fn kind_of(&self, type_name: &str) -> crate::content::kind::ItemKind {
+    /// The kind name of a type's items: `content` for a type that is not known.
+    pub fn kind_of(&self, type_name: &str) -> String {
         self.inner
             .kinds
             .read()
             .get(type_name)
-            .copied()
-            .unwrap_or(crate::content::kind::ItemKind::Content)
+            .cloned()
+            .unwrap_or_else(|| crate::content::kind::CONTENT_KIND.to_string())
     }
 
     /// Record `row`'s `has_page` setting.

@@ -309,9 +309,10 @@ applying it in one helper and testing every path.
 
 **Decision.**
 
-- `item_type.kind`, a text enum: `content` (default), `comment`, `tag`,
-  `form`, `profile`. A type's kind is set when it is created and cannot
-  change once it has items.
+- `item_type.kind`, the name of a row of the global `item_kind` registry
+  (`code`, `name`, `searchable`), a foreign key: seeded `content` (default), `comment`, `tag`,
+  `form`, `profile`, and a new kind is one more row.
+  A type's kind is set when it is created and cannot change once it has items.
 - `item.kind`, a `SMALLINT NOT NULL` copy of the type's kind, so listings
   filter without joining `item_type` and partial indexes can be keyed on it.
   0 content, 1 comment, 2 tag, 3 form submission, 4 profile. A `BEFORE INSERT

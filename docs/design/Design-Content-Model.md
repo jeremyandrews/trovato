@@ -38,7 +38,7 @@ for fields a site marks as filterable.
 
 | Table | Holds |
 |---|---|
-| `item_type` | One row per content type: `type` (the machine name, the primary key), `label`, `description`, `has_title`, `title_label`, `plugin` (the plugin that declared it) and `settings` (JSONB). And `kind`, a text enum (`content`, the default, `comment`, `tag`, `form`, `profile`), set when the type is created. |
+| `item_type` | One row per content type: `type` (the machine name, the primary key), `label`, `description`, `has_title`, `title_label`, `plugin` (the plugin that declared it) and `settings` (JSONB). And `kind`, the name of a row of `item_kind` (`content` by default), set when the type is created. |
 | `item` | One row per item. |
 | `item_revision` | One row per saved version of an item. |
 
@@ -87,6 +87,8 @@ items in the one `item` table, told apart by a kind. A type has a kind
 | `form` | 3 |
 | `profile` | 4 |
 
+The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The five above are seeded.
+
 A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
 (`trovato import`, config import, `trovato generate`, a stage publish) cannot
@@ -94,7 +96,7 @@ store a submission as content. Changing an item's type to a type of another
 kind is refused, and so is changing a type's kind once it has items (a
 `BEFORE UPDATE OF kind` trigger on `item_type`). A plugin declared type is
 always `content`; a site's own type is content. `item_search_vector` returns an
-empty vector for every kind except `content` and `comment`.
+empty vector for a kind whose `item_kind.searchable` is false (all but `content` and `comment` as seeded).
 
 Every gather, feed and item listing in `models::Item` returns content only
 unless it asks for another kind. The predicate is the literal SQL text

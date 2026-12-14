@@ -486,26 +486,15 @@ impl GatherQueryBuilder {
 
     /// The kind predicate of an item gather: content only, or the gather's
     /// own `kinds`. Literal SQL, never bound, so a generic plan can still
-    /// prove a partial index on `kind`; built from [`crate::content::kind::ItemKind`] alone, never
-    /// from the definition's text. A gather over another table ignores it.
+    /// prove a partial index on `kind`. Only kind names of a safe shape reach the text, never
+    /// anything else. A gather over another table ignores it.
     fn add_kind_filter(&self, query: &mut SelectStatement) {
         if !self.is_item_table() {
             return;
         }
-        use crate::content::kind::{ItemKind, kinds_mask, kinds_mask_predicate};
-        let mask = kinds_mask(
-            self.definition
-                .kinds
-                .iter()
-                .filter_map(|name| ItemKind::from_name(name)),
-        );
-        let predicate = if mask == 0 && !self.definition.kinds.is_empty() {
-            // Only names no kind has (validation refuses them first): nothing.
-            "1 = 0".to_string()
-        } else {
-            kinds_mask_predicate(mask, true)
-        };
-        query.and_where(Expr::cust(predicate));
+        query.and_where(Expr::cust(crate::content::kind::kinds_predicate(
+            &self.definition.kinds,
+        )));
     }
 
     /// Returns `true` when the base table is `"item"` — the only table

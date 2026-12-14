@@ -42,7 +42,7 @@ pub struct ItemType {
     pub settings: serde_json::Value,
 
     /// What the type's items are (`content`, `comment`, `tag`, `form` or
-    /// `profile`, see [`crate::content::kind::ItemKind`]). Set when the type
+    /// `profile`, see [`crate::content::kind`]). Set when the type
     /// is created; it cannot change once the type has items. Read as
     /// `content` when absent from a config file.
     #[serde(default = "default_kind")]
@@ -51,7 +51,7 @@ pub struct ItemType {
 
 /// The kind of a type that names none: `content`.
 fn default_kind() -> String {
-    crate::content::kind::ItemKind::Content.name().to_string()
+    crate::content::kind::CONTENT_KIND.to_string()
 }
 
 /// A site's own type, with its site.
@@ -89,22 +89,23 @@ pub struct CreateItemType {
 }
 
 impl CreateItemType {
-    /// Refuse a kind no item has, and a kind other than content on a site's
-    /// own type (a site's types are not in `item_type`, whose kind the
-    /// database copies onto items).
-    fn check_kind(&self, site: Option<Uuid>) -> Result<()> {
-        use crate::content::kind::ItemKind;
-        let Some(kind) = ItemKind::from_name(&self.kind) else {
+    /// Refuse a kind the registry does not hold, and a kind other than content
+    /// on a site's own type (a site's types are not in `item_type`, whose kind
+    /// the database copies onto items).
+    async fn check_kind(&self, pool: &PgPool, site: Option<Uuid>) -> Result<()> {
+        use crate::content::kind::{CONTENT_KIND, kind_exists};
+        if site.is_some() && self.kind != CONTENT_KIND {
             anyhow::bail!(
-                "item type '{}': '{}' is not a kind (content, comment, tag, form, profile)",
+                "item type '{}': a site's own type is content, not {}",
                 self.type_name,
                 self.kind
             );
-        };
-        if site.is_some() && kind != ItemKind::Content {
+        }
+        if self.kind != CONTENT_KIND && !kind_exists(pool, &self.kind).await? {
             anyhow::bail!(
-                "item type '{}': a site's own type is content, not {kind}",
-                self.type_name
+                "item type '{}': '{}' is not a registered item kind",
+                self.type_name,
+                self.kind
             );
         }
         Ok(())
@@ -235,7 +236,9 @@ impl ItemType {
 
     /// Create a new content type, the request's site's own on a site's host.
     pub async fn create(pool: &PgPool, input: CreateItemType) -> Result<Self> {
-        input.check_kind(crate::tenant_scope::site_host_tenant())?;
+        input
+            .check_kind(pool, crate::tenant_scope::site_host_tenant())
+            .await?;
         let sql = match crate::tenant_scope::site_host_tenant() {
             Some(_) => format!(
                 "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
@@ -294,7 +297,7 @@ impl ItemType {
     /// a site's host a name the network holds, or the site itself, is taken.
     pub async fn insert_if_absent(pool: &PgPool, input: CreateItemType) -> Result<Option<Self>> {
         let site = crate::tenant_scope::site_host_tenant();
-        input.check_kind(site)?;
+        input.check_kind(pool, site).await?;
         let sql = match site {
             Some(_) => format!(
                 "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
@@ -351,7 +354,7 @@ impl ItemType {
 
     async fn upsert_with(pool: &PgPool, input: CreateItemType, set_kind: bool) -> Result<Self> {
         let site = crate::tenant_scope::site_host_tenant();
-        input.check_kind(site)?;
+        input.check_kind(pool, site).await?;
         let type_name = input.type_name.clone();
         let kind_update = if set_kind {
             ", kind = EXCLUDED.kind"
