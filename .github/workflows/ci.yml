@@ -1215,7 +1215,15 @@ jobs:
       # shrinking the instrumented artifacts that drive this job's target/ size.
       # cargo-llvm-cov appends its own flags to RUSTFLAGS, so this composes.
       RUSTFLAGS: "-C debuginfo=line-tables-only"
+      # The job's limit in seconds, for scripts/ci-watchdog.sh: it must equal
+      # `timeout-minutes` above, which scripts/ci-scripts-test.sh checks.
+      WATCHDOG_JOB_LIMIT: 2400
     steps:
+      # The job's clock for the watchdog (B575f). The first step starts a
+      # minute or two after the clock GitHub holds to `timeout-minutes`; the
+      # watchdog's margins allow for that.
+      - name: Note when the job started
+        run: echo "WATCHDOG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
 
       # Same root-cause fix as the Test job — see that job's comment. Coverage is
@@ -1277,10 +1285,17 @@ jobs:
       # nextest for those: see scripts/ci-test-shard.sh). Neither runs doc
       # tests. `--no-fail-fast` everywhere, so one red test does not hide the
       # rest.
+      #
+      # Under scripts/ci-watchdog.sh (B575f): every target's start and end
+      # with the time, a heartbeat with memory, swap, load and disk each
+      # minute, a dump of what still runs 7 minutes before the job limit, and
+      # 3.5 minutes before it the shard is stopped and fails naming what ran.
+      # A shard cut by the limit itself lost its whole log, three times out
+      # of four in December 2026.
       - name: Generate coverage report
         env:
           SHARD: ${{ matrix.shard }}
-        run: ./scripts/ci-coverage-shard.sh
+        run: ./scripts/ci-watchdog.sh ./scripts/ci-coverage-shard.sh
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5

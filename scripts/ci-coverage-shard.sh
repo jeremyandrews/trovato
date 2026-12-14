@@ -11,6 +11,9 @@
 # used to stop at the first failure under `set -e`. The shard fails if either
 # part failed, and the report is written only when both passed.
 #
+# Each part starts with a `ci-coverage-shard: <phase>` line, which
+# scripts/ci-watchdog.sh (the step's wrapper in CI) reports with the time.
+#
 # CI_TEST_SHARD names the integration runner, scripts/ci-test-shard.sh unless
 # set; scripts/ci-scripts-test.sh points it at a stub.
 set -uo pipefail
@@ -23,11 +26,15 @@ cargo llvm-cov clean --workspace || exit 1
 
 unit=0
 case "$SHARD" in
+  1 | 2) echo "ci-coverage-shard: unit tests" ;;
+esac
+case "$SHARD" in
   1) cargo llvm-cov nextest --no-report --no-fail-fast --workspace --lib || unit=$? ;;
   2) cargo llvm-cov nextest --no-report --no-fail-fast --workspace --bins || unit=$? ;;
 esac
 
 integration=0
+echo "ci-coverage-shard: integration targets"
 CARGO_TEST="cargo llvm-cov --no-report" "$RUN_SHARD" || integration=$?
 
 if [ "$unit" -ne 0 ] || [ "$integration" -ne 0 ]; then
@@ -35,6 +42,7 @@ if [ "$unit" -ne 0 ] || [ "$integration" -ne 0 ]; then
   [ "$integration" -ne 0 ] && echo "::error::the shard's integration tests failed (exit $integration)"
   exit 1
 fi
+echo "ci-coverage-shard: report"
 # A test that kills a child process at a random moment (incremental.rs) can leave
 # a profile file with a corrupt header, and one bad file fails the whole merge.
 # A healthy shard goes straight to the report. Only when the report fails are the

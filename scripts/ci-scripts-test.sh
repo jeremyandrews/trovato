@@ -12,7 +12,7 @@
 # (scripts/ci-check-no-gha-cache-to.sh), the image contents check
 # (scripts/ci-check-image-contents.sh), the Docker Hub image guard
 # (scripts/ci-check-image-registries.py), the Coverage shard script
-# (scripts/ci-coverage-shard.sh), the Test job's step conditions, the
+# (scripts/ci-coverage-shard.sh) and its watchdog (scripts/ci-watchdog.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
 # and the import memory script's database handling (scripts/import-memory.sh)
@@ -1385,6 +1385,52 @@ expect "coverage: a failing integration part fails the shard" 1 cov 2 0 1
 expect "coverage: both passing writes the report" 0 cov 3 0 0
 has "coverage: the report is written" "$WORK/cov/log" "cargo llvm-cov report --lcov --output-path lcov.info"
 if grep -q nextest "$WORK/cov/log"; then fail "coverage: shard 3 runs no unit part"; else pass "coverage: shard 3 runs no unit part"; fi
+
+# ── ci-watchdog.sh (B575f) ──────────────────────────────────────────────────
+# The Coverage step's wrapper: passes the command's output and exit status
+# through, notes each target's start and end, stops a command still running
+# near the job limit naming its target, and never waits on a process the
+# command left behind.
+
+mkdir -p "$WORK/wd"
+cat > "$WORK/wd/cmd" <<'STUB'
+#!/usr/bin/env bash
+echo "   Compiling trovato v1"
+echo "    Finished test profile"
+echo "     Running tests/quick_test.rs (target/debug/deps/quick_test-0123abcd)"
+echo "test result: ok. 2 passed; 0 failed; finished in 0.01s"
+echo "     Running tests/stuck_test.rs (target/debug/deps/stuck_test-0123abcd)"
+echo "test stuck::waits has been running for over 60 seconds"
+sleep "${HANG:-0}"
+echo "test result: ok. 1 passed; 0 failed; finished in 0.01s"
+[ -z "${ORPHAN:-}" ] || (sleep 60 &)
+exit "${RC:-0}"
+STUB
+chmod +x "$WORK/wd/cmd"
+wd() { "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" > "$WORK/wd/log" 2>&1; }
+expect "watchdog: a passing command passes" 0 wd
+has "watchdog: its output passes through" "$WORK/wd/log" "test result: ok. 2 passed; 0 failed; finished in 0.01s"
+if grep -q '^\[watchdog .*\] start quick_test$' "$WORK/wd/log" && grep -q '^\[watchdog .*\] end quick_test (ok, [0-9]*s)$' "$WORK/wd/log"; then
+  pass "watchdog: a target's start and end are logged"
+else fail "watchdog: a target's start and end are logged"; sed 's/^/     /' "$WORK/wd/log"; fi
+expect "watchdog: a failing command fails with its own status" 0 env RC=3 bash -c '"$0" "$1"; [ "$?" = 3 ]' "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd"
+expect "watchdog: a hung command is stopped before the limit" 0 env HANG=600 WATCHDOG_JOB_STARTED="$(date +%s)" \
+  WATCHDOG_JOB_LIMIT=8 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' \
+  "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" "$WORK/wd/log"
+if grep -q '^::error::the watchdog stopped this step 4 s before .*still running: target stuck_test' "$WORK/wd/log" \
+  && grep -q '^\[watchdog\]   test stuck::waits has been running for over 60 seconds$' "$WORK/wd/log"; then
+  pass "watchdog: and names the target and the slow test"
+else fail "watchdog: and names the target and the slow test"; sed 's/^/     /' "$WORK/wd/log"; fi
+before=$(date +%s)
+expect "watchdog: a process left behind does not hold the step" 0 env ORPHAN=1 WATCHDOG_DRAIN=2 "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd"
+if [ $(($(date +%s) - before)) -lt 30 ]; then pass "watchdog: it waits only WATCHDOG_DRAIN for it"; else fail "watchdog: it waits only WATCHDOG_DRAIN for it"; fi
+# The Coverage job's WATCHDOG_JOB_LIMIT is its timeout-minutes in seconds.
+cov_limits=$(awk '/^  coverage:/ { inc = 1; next } inc && /^  [a-z]/ { inc = 0 }
+  inc && /^    timeout-minutes:/ { m = $2 } inc && /^      WATCHDOG_JOB_LIMIT:/ { l = $2 }
+  END { print m * 60, l }' "$ROOT/.github/workflows/ci.yml")
+set -- $cov_limits
+if [ "$#" = 2 ] && [ "$1" = "$2" ] && [ "$1" != 0 ]; then pass "watchdog: the Coverage job's limit matches timeout-minutes"
+else fail "watchdog: the Coverage job's limit matches timeout-minutes ($cov_limits)"; fi
 
 # ── the Test job's step conditions (B371) ───────────────────────────────────
 # From the unpacking of the prebuilt tests on (the plugin build, before
