@@ -360,9 +360,13 @@ async fn parts_of(app: &TestApp, export_id: &str) -> Value {
         .unwrap()
 }
 
-/// Drain the export queue until the export is `ready`, at most 40 passes.
+/// Drain the export queue until the export is `ready`. A drain started by the
+/// route (which nudges the queue when an export is requested) may hold the
+/// claimed job while this one finds nothing to claim, so a pass that did not
+/// finish waits a moment and asks again, for as long as five minutes.
 async fn run_to_ready(app: &TestApp, export_id: &str) {
-    for _ in 0..40 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while std::time::Instant::now() < deadline {
         app.state.cron().drain_gather_export_jobs().await.unwrap();
         let (status, error): (String, Option<String>) =
             sqlx::query_as("SELECT status, error FROM gather_export_job WHERE id = $1::uuid")
@@ -373,7 +377,7 @@ async fn run_to_ready(app: &TestApp, export_id: &str) {
         match status.as_str() {
             "ready" => return,
             "failed" => panic!("the export failed: {error:?}"),
-            _ => {}
+            _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
         }
     }
     panic!("the export never became ready");
