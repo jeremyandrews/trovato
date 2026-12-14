@@ -5,5 +5,5 @@
 #
 # One 40-character commit id, nothing else. Everything above it is commentary.
 #
-# Set 2026-12-05 to include the Wasmtime advisories through RUSTSEC-2026-0648.
-7720381ba9643c278c87f0a39c94c5e129d1522d
+# Set 2026-12-14 to include the lettre and serde_json advisories RUSTSEC-2026-0649 to 0669.
+4081303592937a8b694ad89284832bd4e6889197
