@@ -11,8 +11,8 @@
 //! a Drupal hash is stored as given and replaced by an Argon2id hash on the
 //! account's first sign in. Anything else is refused, never stored,
 //! and never echoed. No `tap_user_register`: a migrated account gets no
-//! welcome mail. Roles are granted by name; none is taken away, and the
-//! superuser flag is not something a file can set.
+//! welcome mail. Roles are granted by name, the administrator role like any
+//! other (an import runs with an operator's authority); none is taken away.
 //!
 //! Not through `UserService` (no tap, the file's id and date, one
 //! transaction), but with the same security events it writes, built by the
@@ -232,6 +232,9 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     }
 
     if stored.is_some() {
+        // Blocking the last active holder of an administrator role is refused
+        // here as everywhere else.
+        let guard = crate::models::role::AdminGuard::begin(&mut run.tx).await?;
         // `pass_changed` only moves when the hash actually changes (compared
         // to `pass` as the row held it before this statement, which is what
         // every expression in its `SET` list reads from); a re-import that
@@ -254,6 +257,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .execute(&mut *run.tx)
         .await
         .context("failed to update the user")?;
+        guard.finish(&mut run.tx, "blocking this user").await?;
     } else {
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status, created, display_name, \
@@ -348,7 +352,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 /// something stored still points at it (an item, a revision, a comment, a
 /// file it owns, or one of the two administrative provenance columns
 /// `User::delete_in` otherwise clears silently) or it is the site's one
-/// remaining active superuser, in which case the import fails naming the
+/// remaining active administrator, in which case the import fails naming the
 /// record, and nothing is written (`docs/design/import.md`, "Delete"). Every
 /// other deletion path (`UserService::delete`, the admin delete button) hands
 /// referencing rows to the anonymous author instead of refusing; import does

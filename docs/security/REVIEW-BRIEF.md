@@ -426,14 +426,17 @@ omitting it is silent and nothing at the type level or in a router layer forces
 a new admin handler to carry one. The posture rests on roughly 111 correct call
 sites.
 
-**The superuser short circuit.** `users.is_admin` bypasses every permission
-check, at three layers (`permissions.rs:57-64`, `routes/helpers.rs:115-118`,
-`tap/request_state.rs:163-165`). There is no "user 1" magic; the column is set
-by the installer on the first user and thereafter only by an existing
-superuser. It is not grantable through a role, not in `KERNEL_PERMISSIONS`, and
-not writable by config import or the CLI. BL-33 (fixed at `7ef8c15`) separated
-this from the permission string `administer site`, which had been a forgeable
-authority and is now an ordinary permission.
+**The administrator short circuit.** Holding a role with `roles.is_admin` (the
+`administrator` role the installer and the BG94 migration create) bypasses every
+permission check, at the layers that read `UserAccess.is_admin`
+(`permissions.rs`, `routes/helpers.rs`, `tap/request_state.rs`). There is no
+"user 1" magic and no flag on the account; the property is cached with the
+user's roles. It is set on a role by an administrator only (the role form, config
+import, the CLI), and a change that would leave no active holder is refused
+(`models::role::AdminGuard`). On a blog's host a network role with it grants
+nothing. BL-33 (fixed at `7ef8c15`) separated this from the permission string
+`administer site`, which had been a forgeable authority and is now an ordinary
+permission.
 
 **Admin routes still gated on `is_admin`.** This is the list a reviewer should
 have, because `docs/admin-permissions.md` claims at line 160 that exactly two

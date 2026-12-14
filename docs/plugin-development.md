@@ -3158,13 +3158,13 @@ The kernel decides:
 
 - an anonymous user is sent to sign in, whatever the tap says;
 - `not_found()` (no owner id) is a 404;
-- `deny` refuses everyone but a superuser;
+- `deny` refuses everyone but an administrator;
 - `grant` admits;
-- `neutral` admits a superuser, or a holder of the declared `permission`, and
+- `neutral` admits an administrator, or a holder of the declared `permission`, and
   refuses everyone else.
 
 A plugin that does not implement the tap treats the `{owner}` segment as the owner
-id, and only the declared permission (or a superuser) admits.
+id, and only the declared permission (or an administrator) admits.
 
 A vocabulary, or a term, that belongs to another owner is a 404 under this
 owner's route.
