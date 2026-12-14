@@ -13365,7 +13365,7 @@ async fn starter_ids(app: &TestApp, tenant: Uuid) -> Vec<(&'static str, Vec<Uuid
 /// Every reference inside blog `tenant`'s copy that names a row, and the
 /// blog that holds the row it names: all must be `tenant`.
 async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
-    let mut problems = Vec::new();
+    let problems = std::sync::Mutex::new(Vec::<String>::new());
     let held_by = |sql: &'static str, id: String| {
         let db = app.db.clone();
         async move {
@@ -13377,9 +13377,12 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
                 .flatten()
         }
     };
-    let mut check = |what: String, holder: Option<Uuid>| {
+    let check = |what: String, holder: Option<Uuid>| {
         if holder != Some(tenant) {
-            problems.push(format!("{what}: held by {holder:?}, expected {tenant}"));
+            problems
+                .lock()
+                .expect("problems")
+                .push(format!("{what}: held by {holder:?}, expected {tenant}"));
         }
     };
     let strip = |s: &str| s.trim_start_matches("/item/").to_string();
@@ -13391,7 +13394,10 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     .await
     .expect("alias sources");
     if sources.len() != 2 {
-        problems.push(format!("expected 2 alias sources, found {}", sources.len()));
+        problems
+            .lock()
+            .expect("problems")
+            .push(format!("expected 2 alias sources, found {}", sources.len()));
     }
     for source in sources {
         let holder = held_by(
@@ -13409,7 +13415,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     .await
     .expect("menu links");
     if paths.len() != 2 || paths.iter().filter(|(_, p)| p.is_some()).count() != 1 {
-        problems.push(format!(
+        problems.lock().expect("problems").push(format!(
             "expected 2 menu links, one with a parent: {paths:?}"
         ));
     }
@@ -13451,7 +13457,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     .await
     .expect("item fields");
     if fields.len() != 1 {
-        problems.push(format!(
+        problems.lock().expect("problems").push(format!(
             "expected 1 item with references, found {}",
             fields.len()
         ));
@@ -13498,7 +13504,10 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     .await
     .expect("tag parents");
     if parents.len() != 1 {
-        problems.push(format!("expected 1 tag parent, found {}", parents.len()));
+        problems
+            .lock()
+            .expect("problems")
+            .push(format!("expected 1 tag parent, found {}", parents.len()));
     }
     for parent in parents {
         let holder = held_by(
@@ -13508,7 +13517,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
         .await;
         check(format!("tag parent {parent}"), holder);
     }
-    problems
+    problems.into_inner().expect("problems")
 }
 
 /// One starter directory imported into blog A, then blog B, gives two copies:
