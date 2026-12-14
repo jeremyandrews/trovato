@@ -4,9 +4,10 @@ This is the official process for getting a font outside Trovato's bundled set
 onto a blog. It is written for a network operator who has never done it. The
 design, and the reasons for each rule, is in
 [docs/design/themes.md](../design/themes.md#site-fonts-installed-by-the-operator).
-The commands named here are built by the parts of that design's part plan (n);
-until a part lands, the step it builds is done by hand as written, and the
-sign off still happens.
+The commands named here are built by the parts of that design's part plan (n).
+Until they land, the whole process cannot be run: do not install a font by hand,
+because the kernel has no way to load or serve it yet. Only the request, the
+reading of the licence and the record can be done today.
 
 Owners cannot upload fonts. A font reaches a blog only through you.
 
@@ -61,8 +62,7 @@ and write the answer in the record (step 4):
    the fallback metrics it computed. Look at the gaps against the blog's
    language. An owner writing in Polish needs the Polish letters.
 5. **Budget fits.** The command prints the font's weight against each theme's
-   budget with the theme's own faces. Tell the owner in plain words ("This font
-   adds 90 KB; with Foglio your pages load 140 KB of fonts"), and if it fits no
+   budget with the theme's own faces. Tell the owner in plain words (for example "This font adds 90 KB, so with this theme your pages load 140 KB of fonts"), and if it fits no
    theme the owner wants, stop here and tell them.
 
 ## 4. Sign off
@@ -110,8 +110,7 @@ domain changes, or the record fails the check.
 
 `trovato font withdraw <id>` removes it from every blog's `fonts_extra`. A blog
 that used it shows the theme's default font for that setting at once, with no
-broken page, because a fallback matched to the font's metrics is not needed for
-a bundled or system face. The owner sees a notice in the admin, and the command
+broken page,. The owner sees a notice in the admin, and the command
 lists the blogs that were using it and mails each owner. The owner's choice is
 kept, so offering the font again restores it. After withdrawing, delete the
 files from `FONTS_DIR`, and keep the licence document and record for as long as
@@ -151,15 +150,14 @@ domains from a foundry, and asks you by mail to use it.
    `signed_off_by`. The PDF goes to `FONT_LICENCES_DIR` as
    `harbourline-2026-licence.pdf`.
 5. **Check.** `trovato font check harbourline/` prints: both files parse; sizes
-   71 KB and 74 KB; Latin Extended A "gaps": two characters, which you copy into
+   71 KB and 74 KB; Latin Extended A "gaps": two characters, listed by the command, which you copy into
    `gaps` after confirming Mara's posts do not use them; metrics computed against
-   Arial; weight with Foglio 145 KB, over that theme's 120 KB default, so Mara
-   must use a theme whose budget allows it or take the heading only. You tell
+   Arial; weight with the theme Mara uses 145 KB, over that theme's budget, so she must choose a theme whose budget allows it or use the font for headings only. You tell
    her so in the reply.
 6. **Install and ship.** Copy the directory and the PDF to the nodes with your
    usual deployment, run `trovato font install harbourline/`, then
    `trovato font list` to see `harbourline` with its licensee and domains.
-7. **Offer.** `trovato font offer harbourline news-harbourlines`. The command
+7. **Offer.** `trovato font offer harbourline news-harbourlines` (the blog's machine name as `trovato blog` lists it; its hosts are `news.harbourlines.test` and `harbourlines.test`, both named by the licence). The command
    checks both hosts of the blog against the licence and accepts.
 8. **Tell Mara.** She opens Appearance, Customise, Type, picks "Harbourline
    Text" under "Fonts for your site" for headings, and sees the preview.
