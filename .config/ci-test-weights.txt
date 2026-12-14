@@ -185,6 +185,7 @@ trovato-kernel::front_page_test 9.6
 trovato-kernel::full_html_trusted_render_test 4.2
 trovato-kernel::generate_demo_test 12.0
 trovato-kernel::gather_access_test 8.7
+trovato-kernel::gather_batch_test 51.0
 trovato-kernel::gather_builder_shapes_test 4.5
 trovato-kernel::gather_builder_value_roundtrip_test 4.9
 trovato-kernel::gather_capability_audit_test 4.9
