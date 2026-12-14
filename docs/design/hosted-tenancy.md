@@ -3064,7 +3064,7 @@ a directory that holds them still stops the second import, naming the file.
 A directory meant for several blogs puts its tags under the network's
 categories or leaves those three out. The content importer (`trovato
 import`) is unchanged and keeps refusing another blog's ids
-(`refuse_other_site`); the Drupal extractor already namespaces its ids with
+(`refuse_other_site`); the extractor already namespaces its ids with
 `--site-key`.
 
 ## What BG52a built: a blog's own name, slogan, front page and plugin settings
