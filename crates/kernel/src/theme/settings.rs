@@ -1430,4 +1430,60 @@ mod tests {
         assert!(!logged.first_time("b", 2));
         assert_eq!(logged.seen.len(), 2);
     }
+
+    #[test]
+    fn body_classes_name_each_offered_structural_value_and_nothing_else() {
+        let schema = bolina();
+        let classes = |stored: Value| {
+            ThemeSettings::read(&schema, &stored)
+                .0
+                .body_classes(&schema.options)
+        };
+        let cases: &[(Value, &[&str])] = &[
+            (
+                json!({ "v": 1, "values": {} }),
+                &[
+                    "theme-sidebar--none",
+                    "theme-header--plain",
+                    "theme-list--log",
+                    "theme-images--on",
+                ],
+            ),
+            (
+                json!({ "v": 1, "values": { "sidebar": "right", "header_style": "photo", "post_list": "full", "featured_images": "off" } }),
+                &[
+                    "theme-sidebar--right",
+                    "theme-header--photo",
+                    "theme-list--full",
+                    "theme-images--off",
+                ],
+            ),
+            // Stored strings that are no value, or a value the theme does not
+            // offer, read as the defaults: nothing stored reaches the class.
+            (
+                json!({ "v": 1, "values": { "sidebar": "\" onclick=\"x", "post_list": "titles", "header_style": "plain x" } }),
+                &[
+                    "theme-sidebar--none",
+                    "theme-header--plain",
+                    "theme-list--log",
+                    "theme-images--on",
+                ],
+            ),
+        ];
+        for (stored, expected) in cases {
+            assert_eq!(classes(stored.clone()), *expected, "{stored}");
+        }
+
+        // An option the theme does not declare gives no class, whatever the
+        // settings hold.
+        let mut settings = ThemeSettings::kernel_defaults();
+        settings.sidebar = Some(Sidebar::Right);
+        settings.post_list = Some(PostList::Titles);
+        assert!(settings.body_classes(&ThemeOptions::default()).is_empty());
+        let options = ThemeOptions {
+            post_list: vec![PostList::Titles],
+            ..ThemeOptions::default()
+        };
+        assert_eq!(settings.body_classes(&options), ["theme-list--titles"]);
+    }
 }

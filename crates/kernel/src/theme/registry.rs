@@ -792,4 +792,52 @@ post_list = "cards"
         assert!(!is_safe_relative("/etc/passwd"));
         assert!(!is_safe_relative("a/../../b"));
     }
+
+    /// Every theme under `themes/` loads: discovery refuses a palette that
+    /// breaks a part (d) rule, so none refused means every palette passes.
+    /// Each font it offers fits its budget as the body face, and each
+    /// screenshot it names is there.
+    #[test]
+    fn the_shipped_themes_load_whole() {
+        use crate::theme::settings::{FontId, font_kb};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes");
+        let (themes, refused) = discover_with_refusals(&[root]);
+        assert!(refused.is_empty(), "{refused:?}");
+        let foglio = themes
+            .iter()
+            .find(|t| t.machine_name == "foglio")
+            .expect("themes/foglio");
+        let palettes: Vec<&str> = foglio
+            .schema
+            .palettes
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(palettes, ["bianco", "seppia", "inchiostro"]);
+        let d = &foglio.schema.defaults;
+        assert_eq!(
+            font_kb(d.font_heading, d.font_body, None),
+            0,
+            "Foglio loads no web font by default"
+        );
+
+        for theme in &themes[1..] {
+            let schema = &theme.schema;
+            for &font in &schema.options.fonts {
+                let kb = font_kb(FontId::SystemSans, font, schema.font_code);
+                assert!(
+                    kb <= schema.font_budget_kb,
+                    "{}: {} as the body face loads {kb} KB, over {}",
+                    theme.machine_name,
+                    font.as_str(),
+                    schema.font_budget_kb
+                );
+            }
+            for shot in [theme.screenshot_path(), theme.screenshot_dark_path()] {
+                let shot =
+                    shot.unwrap_or_else(|| panic!("{} names both screenshots", theme.machine_name));
+                assert!(shot.is_file(), "{}", shot.display());
+            }
+        }
+    }
 }

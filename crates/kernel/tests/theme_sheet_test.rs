@@ -950,3 +950,70 @@ fn the_theme_prefix_is_reserved() {
     assert!(is_reserved_path(&format!("/_theme/{}.css", "a".repeat(64))));
     assert!(!is_reserved_path("/_themes"));
 }
+
+/// `trovato theme set` refuses what a save refuses, in the save's own words,
+/// and then stores nothing; what it sets, the blog's pages draw, with the
+/// theme's structural options as classes on `<body>`.
+#[test]
+fn the_theme_command_refuses_and_sets_as_a_save_does() {
+    use serde_json::json;
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let engine = app.state.theme();
+        let (host, blog) = seed_blog(app, "bg27fb-cmd").await;
+        let set = |theme: &'static str, settings: Option<serde_json::Value>| {
+            choice::set_for_host(&app.db, engine, &host, theme, settings)
+        };
+        choice::write(
+            &app.db,
+            engine,
+            DEFAULT_TENANT_ID,
+            Writer::NetworkAdmin,
+            "themes_offered",
+            json!(["mast"]),
+        )
+        .await
+        .unwrap();
+
+        let invalid = json!({ "post_list": "titles" });
+        let cases = [
+            ("keel", None, "theme_default", json!("keel")),
+            (
+                "mast",
+                Some(invalid.clone()),
+                "theme_settings.mast",
+                invalid,
+            ),
+        ];
+        for (theme, settings, key, value) in cases {
+            let saved = choice::write(&app.db, engine, blog, Writer::NetworkAdmin, key, value)
+                .await
+                .unwrap_err();
+            let refused = set(theme, settings).await.unwrap_err();
+            assert!(matches!(refused, WriteError::Refused(_)), "{refused}");
+            assert_eq!(refused.to_string(), saved.to_string());
+        }
+        assert_eq!(engine.blog_theme(blog).theme, "stock", "nothing stored");
+        let e = choice::set_for_host(&app.db, engine, "nowhere.invalid", "mast", None)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("nowhere.invalid"), "{e}");
+
+        assert_eq!(
+            set("mast", Some(json!({ "post_list": "full" })))
+                .await
+                .unwrap(),
+            blog
+        );
+        assert_eq!(engine.blog_theme(blog).theme, "mast");
+        let page = get(app, &host, "/user/login", None).await;
+        assert!(
+            page.body.contains("<body class=\"theme-list--full\">"),
+            "{}",
+            page.body
+        );
+        let stock = get(app, NETWORK_HOST, "/user/login", None).await;
+        assert!(stock.body.contains("<body>\n"), "stock: {}", stock.body);
+    });
+}
