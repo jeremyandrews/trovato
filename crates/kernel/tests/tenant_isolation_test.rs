@@ -13156,6 +13156,8 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
 /// but by UUID, so the same directory loads into every blog.
 struct StarterSet {
     dir: tempfile::TempDir,
+    /// Ends every name this set owns, so a cleanup removes only its own rows.
+    suffix: String,
     item: Uuid,
 }
 
@@ -13219,13 +13221,13 @@ fn starter_set(app: &TestApp) -> StarterSet {
         (
             format!("menu_link.{link}.yml"),
             json!({"id": link, "menu_name": "main", "path": format!("/item/{item}"),
-                "title": "BG43b link", "weight": 0, "hidden": false, "plugin": "core",
+                "title": format!("BG43b link {m}"), "weight": 0, "hidden": false, "plugin": "core",
                 "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
         ),
         (
             format!("menu_link.{child}.yml"),
             json!({"id": child, "menu_name": "main", "path": format!("/item/{other}"),
-                "title": "BG43b child", "parent_id": link, "weight": 0, "hidden": false,
+                "title": format!("BG43b child {m}"), "parent_id": link, "weight": 0, "hidden": false,
                 "plugin": "core", "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
         ),
         (
@@ -13234,35 +13236,44 @@ fn starter_set(app: &TestApp) -> StarterSet {
         ),
         (
             format!("file.{file}.yml"),
-            json!({"id": file, "filename": "bg43b.txt", "filemime": "text/plain",
-                "path": "files/bg43b.txt"}),
+            json!({"id": file, "filename": format!("bg43b-{m}.txt"), "filemime": "text/plain",
+                "path": format!("files/bg43b-{m}.txt")}),
         ),
         (
             format!("tag.{tag}.yml"),
-            json!({"id": tag, "category_id": "topics", "label": "BG43b parent",
+            json!({"id": tag, "category_id": "topics", "label": format!("BG43b parent {m}"),
                 "description": null, "slug": null, "weight": 0, "created": at, "changed": at}),
         ),
         (
             format!("tag.{child_tag}.yml"),
-            json!({"id": child_tag, "category_id": "topics", "label": "BG43b child tag",
+            json!({"id": child_tag, "category_id": "topics", "label": format!("BG43b child tag {m}"),
                 "description": null, "slug": null, "weight": 0, "created": at, "changed": at,
                 "parents": [tag]}),
         ),
     ];
     let dir = tempfile::tempdir().expect("config dir");
     std::fs::create_dir(dir.path().join("files")).expect("files dir");
-    std::fs::write(dir.path().join("files/bg43b.txt"), b"BG43b file").expect("file bytes");
+    std::fs::write(
+        dir.path().join(format!("files/bg43b-{m}.txt")),
+        b"BG43b file",
+    )
+    .expect("file bytes");
     for (name, content) in rows {
         std::fs::write(dir.path().join(name), content.to_string()).expect("config file");
     }
     // The blogs' own cleanup removes their rows; the types are the blogs' too.
-    let db = app.db.clone();
+    let (db, type_name) = (app.db.clone(), type_name.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM blog_item_type WHERE type LIKE 'bg43b_type_%'")
+        let _ = sqlx::query("DELETE FROM blog_item_type WHERE type = $1")
+            .bind(type_name)
             .execute(&db)
             .await;
     });
-    StarterSet { dir, item }
+    StarterSet {
+        dir,
+        suffix: m,
+        item,
+    }
 }
 
 /// `import_into` with the file service, which a set holding a file needs.
@@ -13301,7 +13312,7 @@ async fn starter_ids(app: &TestApp, tenant: Uuid) -> Vec<(&'static str, Vec<Uuid
         ),
         (
             "file_managed",
-            "SELECT id FROM file_managed WHERE tenant_id = $1 AND filename = 'bg43b.txt'",
+            "SELECT id FROM file_managed WHERE tenant_id = $1 AND filename LIKE 'bg43b-%'",
         ),
         (
             "category_tag",
@@ -13674,20 +13685,20 @@ fn an_import_with_no_blog_keeps_every_id() {
         std::fs::remove_file(set.dir.path().join("variable.site_front_page.yml"))
             .expect("drop the variable");
         let db = app.db.clone();
-        let item = set.item;
+        let (item, suffix) = (set.item, set.suffix.clone());
         defer_cleanup(move || async move {
             for sql in [
-                "DELETE FROM url_alias WHERE alias LIKE '/bg43b-%'",
-                "DELETE FROM menu_link WHERE title LIKE 'BG43b %' AND parent_id IS NOT NULL",
-                "DELETE FROM menu_link WHERE title LIKE 'BG43b %'",
-                "DELETE FROM file_reference WHERE file_id IN (SELECT id FROM file_managed WHERE filename = 'bg43b.txt')",
-                "DELETE FROM file_managed WHERE filename = 'bg43b.txt'",
-                "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type LIKE 'bg43b_type_%')",
-                "DELETE FROM item WHERE type LIKE 'bg43b_type_%'",
-                "DELETE FROM item_type WHERE type LIKE 'bg43b_type_%'",
-                "DELETE FROM category_tag WHERE label LIKE 'BG43b %'",
+                "DELETE FROM url_alias WHERE alias LIKE '/bg43b-%' || $1",
+                "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1 AND parent_id IS NOT NULL",
+                "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1",
+                "DELETE FROM file_reference WHERE file_id IN (SELECT id FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt')",
+                "DELETE FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt'",
+                "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = 'bg43b_type_' || $1)",
+                "DELETE FROM item WHERE type = 'bg43b_type_' || $1",
+                "DELETE FROM item_type WHERE type = 'bg43b_type_' || $1",
+                "DELETE FROM category_tag WHERE label LIKE 'BG43b %' || $1",
             ] {
-                let _ = sqlx::query(sql).execute(&db).await;
+                let _ = sqlx::query(sql).bind(&suffix).execute(&db).await;
             }
         });
 
@@ -13704,6 +13715,48 @@ fn an_import_with_no_blog_keeps_every_id() {
         assert!(
             stored == Some(item) && result.remapped.is_empty(),
             "{result:?}"
+        );
+    });
+}
+
+/// B keeps its own copy under its own ids when A drops the original rows: a
+/// rerun into B finds its rows and changes nothing.
+#[test]
+fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_blog_drops_the_originals() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43b-fa", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43b-fb", admin).await;
+        let set = starter_set(app);
+        for tenant in [tenant_a, tenant_b] {
+            import_starter(app, tenant, set.dir.path(), false)
+                .await
+                .expect("import");
+        }
+        let before = starter_ids(app, tenant_b).await;
+        for sql in [
+            "DELETE FROM url_alias WHERE tenant_id = $1",
+            "DELETE FROM menu_link WHERE tenant_id = $1 AND parent_id IS NOT NULL",
+            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM item_revision WHERE tenant_id = $1",
+            "DELETE FROM item WHERE tenant_id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant_a)
+                .execute(&app.db)
+                .await
+                .expect("drop A's rows");
+        }
+
+        let again = import_starter(app, tenant_b, set.dir.path(), false)
+            .await
+            .expect("rerun into B");
+
+        assert!(
+            again.total() == 0 && starter_ids(app, tenant_b).await == before,
+            "{again:?}"
         );
     });
 }

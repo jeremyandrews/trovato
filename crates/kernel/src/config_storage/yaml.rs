@@ -1081,9 +1081,18 @@ async fn remap_ids(
         };
         let keys: Vec<String> = entities.iter().map(|pe| pe.entity.id()).collect();
         let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
-        for key in held.other_blog {
-            if let Ok(old) = key.parse::<Uuid>() {
-                table.insert(old, Uuid::new_v5(&blog, old.as_bytes()));
+        let ids: Vec<(Uuid, Uuid)> = keys
+            .iter()
+            .filter_map(|key| key.parse::<Uuid>().ok())
+            .map(|old| (old, Uuid::new_v5(&blog, old.as_bytes())))
+            .collect();
+        let derived: Vec<String> = ids.iter().map(|(_, new)| new.to_string()).collect();
+        let copies = super::blog::holders(storage, pool, entity_type, blog, &derived).await?;
+        for (old, new) in ids {
+            // The blog's own copy of an id stays the copy even after the other
+            // blog drops the original, so a rerun finds its rows.
+            if held.other_blog.contains(&old.to_string()) || copies.own.contains(&new.to_string()) {
+                table.insert(old, new);
                 *result.remapped.entry(entity_type.to_string()).or_default() += 1;
             }
         }

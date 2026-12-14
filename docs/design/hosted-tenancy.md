@@ -3027,8 +3027,9 @@ ids as JSON strings.
 once, after the files are read and before they are checked against what the
 blogs hold. For each of `item`, `url_alias`, `file`, `menu_link`, `tag` and
 `tile` it asks `blog::holders` which ids of the set another blog holds. Those,
-and only those, get a new id: a UUIDv5 of the target blog's id and the old
-id, so a rerun gives the same copy. An id that is free or already the blog's
+and the ids the blog already holds a copy of (the other blog may have
+dropped the original since), get a new id: a UUIDv5 of the target blog's id
+and the old id, so a rerun gives the same copy. An id that is free or already the blog's
 keeps its id, so a blog's own export imports back unchanged and the first
 import of a directory keeps the source's ids. An id the network holds is
 decided as in BG43a (inherited, or refused). A translation is keyed by its
