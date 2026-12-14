@@ -1,0 +1,38 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ stage.label }}{% endblock page_title %}
+{% block page_intro %}
+<p class="page-intro stage-summary">
+{%- if groups -%}
+{{ t(s="{count} change will go to Live.", plural="{count} changes will go to Live.", count=summary.publishes) }}
+{%- if summary.conflicts > 0 %} {{ t(s="{count} needs a decision.", plural="{count} need a decision.", count=summary.conflicts) }}{% endif -%}
+{%- if summary.held_back > 0 %} {{ t(s="{count} is held back.", plural="{count} are held back.", count=summary.held_back) }}{% endif -%}
+{%- else -%}
+{{ t(s="Nothing to publish: this stage holds no changes.") }}
+{%- endif -%}
+</p>
+{% endblock page_intro %}
+{% block page_actions %}<a href="/admin/content/stages" class="button button--secondary">{{ t(s="All stages") }}</a>{% endblock page_actions %}
+
+{% block content %}
+{% if not groups %}
+<div class="admin-card">
+    <h2>{{ t(s="Nothing to publish") }}</h2>
+    <p>{{ t(s="Content saved to this stage will be listed here.") }}</p>
+</div>
+{% else %}
+{{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; its markup element is admin/stage-review-entries.html, escaped by autoescape #}
+{% endif %}
+
+{% if publishes %}
+<section class="admin-card stage-section" aria-labelledby="publishes-heading">
+    <h2 id="publishes-heading">{{ t(s="Recent publishes") }}</h2>
+    <ul>
+        {% for p in publishes %}
+        <li><a href="/admin/content/stages/{{ stage.id }}/publishes/{{ p.id }}">{% if p.by %}{{ t(s="{date} by {name}", date=admin_time_text(ts=p.finished), name=p.by) }}{% else %}{{ admin_time_text(ts=p.finished) }}{% endif %}</a>:
+        {{ t(s="{count} item published", plural="{count} items published", count=p.items_published) }}, {{ t(s="{count} deleted", plural="{count} deleted", count=p.items_deleted) }}</li>
+        {% endfor %}
+    </ul>
+</section>
+{% endif %}
+{% endblock content %}

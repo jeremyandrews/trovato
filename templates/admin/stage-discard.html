@@ -1,0 +1,15 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Remove {label} from {stage}?", label=preview.entry.label, stage=stage.label) }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    <p>{{ t(s=preview.group_heading) }}: <strong>{{ preview.entry.label }}</strong></p>
+    <p>{{ t(s="It is removed from this stage only. Live is not changed.") }}</p>
+    {% if preview.goes_with %}
+    <p>{{ t(s="These go with it:") }}</p>
+    <ul>{% for what in preview.goes_with %}<li>{{ what }}</li>{% endfor %}</ul>
+    {% endif %}
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}

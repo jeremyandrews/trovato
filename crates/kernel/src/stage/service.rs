@@ -9,17 +9,41 @@ use uuid::Uuid;
 
 use super::plan::{self, MENU_LINK, PublishPlan, URL_ALIAS, item_paths};
 use super::review::{
-    self, DiscardOutcome, DiscardPreview, DiscardTarget, PublishOutcome, PublishRecordCounts,
-    StagePublishRecord, StagePublishSummary, StageRequestError, StageReview, StaleReview,
+    self, DiscardChanged, DiscardOutcome, DiscardPreview, DiscardTarget, PublishOutcome,
+    PublishRecordCounts, StagePublishRecord, StagePublishSummary, StageRequestError, StageReview,
+    StaleReview,
 };
 use super::{ConflictResolution, PublishResult, StageService, execute};
 use crate::models::stage::{LIVE_STAGE_ID, Stage};
 use crate::tap::UserContext;
 
 /// What a review needs read inside one transaction.
-struct Loaded {
-    snapshot: plan::PublishSnapshot,
-    details: review::ReviewDetails,
+pub(super) struct Loaded {
+    pub(super) snapshot: plan::PublishSnapshot,
+    pub(super) details: review::ReviewDetails,
+}
+
+impl Loaded {
+    /// The review of what was loaded of `stage_id`, planned under
+    /// `resolution`, for a viewer who may (or may not) be told other
+    /// stages' names. Pure: every review of one `Loaded` is of one moment.
+    pub(super) fn review(
+        &self,
+        stage_id: Uuid,
+        resolution: &ConflictResolution,
+        sees_stages: bool,
+    ) -> StageReview {
+        let plan = plan::plan_publish(&self.snapshot, resolution);
+        review::build_review(
+            stage_id,
+            &self.snapshot,
+            &plan,
+            resolution,
+            &self.details,
+            sees_stages,
+            chrono::Utc::now().timestamp(),
+        )
+    }
 }
 
 /// Load the canonical snapshot and the review details of `stage_id`.
@@ -44,7 +68,7 @@ pub(super) fn refuse_blog_host(what: &str) -> Result<()> {
 }
 
 /// The refusal for a stage that is Live.
-fn refuse_live(stage_id: Uuid) -> Result<()> {
+pub(super) fn refuse_live(stage_id: Uuid) -> Result<()> {
     if stage_id == LIVE_STAGE_ID {
         return Err(StageRequestError::Refused(
             "Live is what stages publish to; it has nothing of its own to review, publish or discard"
@@ -82,6 +106,14 @@ impl StageService {
         viewer: &UserContext,
         resolution: &ConflictResolution,
     ) -> Result<StageReview> {
+        let loaded = self.load_for_review(stage_id).await?;
+        Ok(loaded.review(stage_id, resolution, viewer.can(crate::content::USE_STAGES)))
+    }
+
+    /// What [`Self::review`] reads of `stage_id`, in one read-only
+    /// repeatable read transaction: every review planned from it is of the
+    /// same moment.
+    pub(super) async fn load_for_review(&self, stage_id: Uuid) -> Result<Loaded> {
         refuse_blog_host("review")?;
         refuse_live(stage_id)?;
         if Stage::find_by_id(&self.pool, stage_id).await?.is_none() {
@@ -94,16 +126,7 @@ impl StageService {
             .context("failed to make the review read only")?;
         let loaded = load(&mut tx, stage_id, false).await?;
         tx.rollback().await.context("failed to end review")?;
-        let plan = plan::plan_publish(&loaded.snapshot, resolution);
-        Ok(review::build_review(
-            stage_id,
-            &loaded.snapshot,
-            &plan,
-            resolution,
-            &loaded.details,
-            viewer.can(crate::content::USE_STAGES),
-            chrono::Utc::now().timestamp(),
-        ))
+        Ok(loaded)
     }
 
     /// Publish `stage_id` with `resolution`, only if it is what was reviewed:
@@ -162,7 +185,18 @@ impl StageService {
             .context("failed to wait for other publishes")?;
         let loaded = load(&mut tx, stage_id, true).await?;
         let plan = plan::plan_publish(&loaded.snapshot, resolution);
-        let fingerprint = review::fingerprint(&loaded.snapshot, &plan, &loaded.details.covered());
+        // Built once, and hashed once: the fingerprint checked here is the
+        // review's, and its groups are what the record keeps.
+        let reviewed = review::build_review(
+            stage_id,
+            &loaded.snapshot,
+            &plan,
+            resolution,
+            &loaded.details,
+            actor.is_some_and(|u| u.can(crate::content::USE_STAGES)),
+            chrono::Utc::now().timestamp(),
+        );
+        let fingerprint = reviewed.fingerprint.clone();
         if let Some(expected) = expected
             && fingerprint != expected
         {
@@ -171,18 +205,9 @@ impl StageService {
                 .await
                 .context("failed to roll back a stale publish")?;
             info!(stage_id = %stage_id, "publish refused: the review is stale");
-            let fresh = review::build_review(
-                stage_id,
-                &loaded.snapshot,
-                &plan,
-                resolution,
-                &loaded.details,
-                actor.is_some_and(|u| u.can(crate::content::USE_STAGES)),
-                chrono::Utc::now().timestamp(),
-            );
             return Err(StaleReview {
                 expected: expected.to_string(),
-                review: Box::new(fresh),
+                review: Box::new(reviewed),
             }
             .into());
         }
@@ -247,6 +272,8 @@ impl StageService {
         };
 
         let items = review::published_items(&loaded.snapshot, &plan, &loaded.details);
+        // What the review showed, by group, for the record's result page.
+        let groups = reviewed.groups();
         let mut result = PublishResult::success_with_conflicts(
             stage_id,
             counts.items_published,
@@ -264,8 +291,8 @@ impl StageService {
         let publish_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO stage_publish (id, stage_id, stage_label, user_id, started, finished, \
-             fingerprint, resolution, plan, counts, items) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+             fingerprint, resolution, plan, counts, items, groups) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(publish_id)
         .bind(stage_id)
@@ -278,6 +305,7 @@ impl StageService {
         .bind(serde_json::to_value(&plan).context("serialize the plan")?)
         .bind(serde_json::to_value(&record_counts).context("serialize the counts")?)
         .bind(serde_json::to_value(&items).context("serialize the items")?)
+        .bind(serde_json::to_value(&groups).context("serialize the groups")?)
         .execute(&mut *tx)
         .await
         .context("failed to record the publish")?;
@@ -306,11 +334,22 @@ impl StageService {
     /// Every publish record of `stage_id`, newest first, without the plan
     /// and items each holds (read one whole with [`Self::publish_record`]).
     pub async fn publishes(&self, stage_id: Uuid) -> Result<Vec<StagePublishSummary>> {
+        self.recent_publishes(stage_id, None).await
+    }
+
+    /// [`Self::publishes`], the newest `limit` of them when a limit is
+    /// given: the database returns no more.
+    pub async fn recent_publishes(
+        &self,
+        stage_id: Uuid,
+        limit: Option<i64>,
+    ) -> Result<Vec<StagePublishSummary>> {
         let rows = sqlx::query(
             "SELECT id, stage_id, stage_label, user_id, started, finished, counts \
-             FROM stage_publish WHERE stage_id = $1 ORDER BY started DESC, id DESC",
+             FROM stage_publish WHERE stage_id = $1 ORDER BY started DESC, id DESC LIMIT $2",
         )
         .bind(stage_id)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await
         .context("failed to list publish records")?;
@@ -366,6 +405,22 @@ impl StageService {
         user: &UserContext,
         entity_key: &str,
     ) -> Result<DiscardOutcome> {
+        self.discard_expecting(stage_id, user, entity_key, None)
+            .await
+    }
+
+    /// [`Self::discard`], only if it removes exactly `expected` when one is
+    /// given (a [`Self::discard_preview`] shown before): checked under the
+    /// discard's own row locks, so an edit of the entry or a change to what
+    /// goes with it since the preview is a [`DiscardChanged`] and nothing is
+    /// removed.
+    pub async fn discard_expecting(
+        &self,
+        stage_id: Uuid,
+        user: &UserContext,
+        entity_key: &str,
+        expected: Option<&DiscardPreview>,
+    ) -> Result<DiscardOutcome> {
         refuse_blog_host("discard")?;
         refuse_live(stage_id)?;
         let target = DiscardTarget::parse(entity_key)?;
@@ -386,6 +441,14 @@ impl StageService {
                 .context("failed to lock the revision's item")?;
         }
         let removed = discard_set(&mut tx, stage_id, entity_key, &target, true).await?;
+        if let Some(expected) = expected
+            && removed != *expected
+        {
+            tx.rollback()
+                .await
+                .context("failed to roll back a changed discard")?;
+            return Err(DiscardChanged { now: removed }.into());
+        }
 
         for id in &removed.menu_links {
             crate::models::MenuLink::delete_any_blog_in(&mut tx, *id).await?;
@@ -508,6 +571,7 @@ fn record_of(row: &sqlx::postgres::PgRow) -> Result<StagePublishRecord> {
         plan: row.get("plan"),
         counts: serde_json::from_value(row.get("counts")).context("bad publish record counts")?,
         items: serde_json::from_value(row.get("items")).context("bad publish record items")?,
+        groups: serde_json::from_value(row.get("groups")).context("bad publish record groups")?,
     })
 }
 
@@ -614,8 +678,8 @@ async fn discard_set(
         }
         DiscardTarget::Revision(id) => {
             // By its primary key (stage, item): one row, whatever the stage holds.
-            preview.revisions = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
-                "SELECT item_id FROM stage_item_revision WHERE stage_id = $1 \
+            let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT item_id, revision_id FROM stage_item_revision WHERE stage_id = $1 \
                  AND item_id = $2{lock_clause}"
             )))
             .bind(stage_id)
@@ -623,6 +687,8 @@ async fn discard_set(
             .fetch_all(&mut **tx)
             .await
             .context("failed to find the pending revision")?;
+            preview.revisions = rows.iter().map(|(item, _)| *item).collect();
+            preview.revision_ids = rows.iter().map(|(_, revision)| *revision).collect();
         }
         DiscardTarget::AliasId(id) => {
             preview.aliases = stage_ids(

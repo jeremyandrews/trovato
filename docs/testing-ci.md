@@ -136,6 +136,30 @@ volume and 87 GB free before anything was deleted. It still starts the
 reclaim of the preinstalled toolchains in the background, waits for it only
 on a runner with under 40 GB free, and prints the free space at the end.
 
+### Where CI's images come from
+
+No job pulls a container image from Docker Hub when a mirror of the same
+image exists. An anonymous Docker Hub pull fails the job whenever Docker
+Hub's token service answers 504 or rate limits the runner, which turned
+unrelated pull requests red (B575g). The official images, the service
+containers' `postgres:16` and `redis:7`, the Cluster compose file's Redis
+and HAProxy and the Dockerfile's base images in the Cluster build (its
+`BASE_REGISTRY` build argument), come from Docker's own mirror on Amazon ECR
+Public, `public.ecr.aws/docker/library/<name>:<tag>`, which serves the same
+manifest digests under the same tags and needs no account; other images come
+from their publisher's own registry (Trivy from `ghcr.io/aquasecurity`,
+tflint from `ghcr.io/terraform-linters`, MinIO from `cgr.dev`).
+Two images are published only to Docker Hub and stay there:
+`pgvector/pgvector` and the BuildKit builder the Cluster job's
+`docker/setup-buildx-action` starts (`moby/buildkit:buildx-stable-1`, named
+in the step so the check sees it).
+`scripts/ci-check-image-registries.py`, the Format job's first step, fails
+on any other Docker Hub reference in a workflow, a compose file or a CI
+script (test scripts, which only feed it made up files, aside); an image
+with no mirror goes on its allowlist with the reason. The two exceptions
+mean a Docker Hub outage can still fail the jobs that pull them. The production image (`docker-publish.yml`) still builds from
+Docker Hub by default.
+
 ### Unit tests under nextest, integration targets under libtest
 
 Unit tests build nothing on start, so nextest's one process per test costs

@@ -1,0 +1,32 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Publish {label} to Live?", label=stage.label) }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    <p>{{ t(s="{count} change will go to Live.", plural="{count} changes will go to Live.", count=summary.publishes) }}</p>
+    <ul>
+        {% for group in groups %}
+        <li>{{ t(s=group.heading) }}: {{ t(s="{count} entry", plural="{count} entries", count=group.entries | length) }}</li>
+        {% endfor %}
+    </ul>
+    {% if summary.overwritten > 0 %}
+    <p>{{ t(s="{count} conflict will be overwritten:", plural="{count} conflicts will be overwritten:", count=summary.overwritten) }}</p>
+    <ul>
+        {% for d in overwrites %}
+        <li><strong>{{ d.label }}</strong> ({{ t(s=d.noun) }}): {{ t(s="Overwrite: {loses}", loses=d.overwrite_loses) }}</li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+    {% if summary.skipped > 0 %}
+    <p>{{ t(s="{count} conflict is skipped: Live keeps it as it is.", plural="{count} conflicts are skipped: Live keeps them as they are.", count=summary.skipped) }}</p>
+    {% endif %}
+    {% if summary.held_back > 0 %}
+    <p>{{ t(s="{count} entry is held back and stays on this stage.", plural="{count} entries are held back and stay on this stage.", count=summary.held_back) }}</p>
+    {% else %}
+    <p>{{ t(s="Nothing is held back.") }}</p>
+    {% endif %}
+
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}

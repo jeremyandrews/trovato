@@ -1026,10 +1026,19 @@
        or "Cancel" link alone in its paragraph) is a target, and gets the
        24px a target needs (WCAG 2.5.8) whatever the font's line height. */
     .operations a,
-    main p > a:only-child {
+    main p > a:only-child,
+    .stage-links a {
         display: inline-flex;
         align-items: center;
         min-block-size: var(--target);
+    }
+
+    /* A stage conflict's Compare and View links (B430): targets in a row,
+       apart. */
+    .stage-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-2) var(--space-4);
     }
 
     .inline-form {
