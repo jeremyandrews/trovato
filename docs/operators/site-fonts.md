@@ -82,9 +82,16 @@ to your name. A record without a name is refused.
    `themes_extra`: on the hosted install, into `fonts-extra` beside
    `plugins-extra`; on AWS, with the rest of the install's files. A font that
    is on one node and not another renders as not installed on the second.
-3. `trovato font install <directory>` (part (n4)) runs the checks again against
-   the installed copy and loads the font. Run `trovato font list` and confirm
-   the font appears with its licensee, domains and the check marks.
+3. `trovato font install <directory>` (part (n4a)) runs the checks again against
+   the installed copy and records the licence document's checksum. A running
+   kernel reads its fonts only at start up, so a new font, or a renewed or
+   replaced one, reaches a node when that node restarts.
+4. Restart every node (a rolling restart is fine), then run `trovato font list`
+   on each and confirm the font appears with its licensee, domains and the check
+   marks. Do not offer the font until every node shows it: `trovato font offer`
+   refuses a font missing from the node it runs on, but only you can confirm the
+   others. A node whose copy fails its checks shows the font as unavailable and
+   serves nothing for it, and offers already made stay in place.
 
 ## 6. Offer
 
@@ -110,7 +117,7 @@ domain changes, or the record fails the check.
 
 `trovato font withdraw <id>` removes it from every blog's `fonts_extra`. A blog
 that used it shows the theme's default font for that setting at once, with no
-broken page,. The owner sees a notice in the admin, and the command
+broken page. The owner sees a notice in the admin, and the command
 lists the blogs that were using it and mails each owner. The owner's choice is
 kept, so offering the font again restores it. After withdrawing, delete the
 files from `FONTS_DIR`, and keep the licence document and record for as long as
@@ -155,15 +162,15 @@ domains from a foundry, and asks you by mail to use it.
    Arial; weight with the theme Mara uses 145 KB, over that theme's budget, so she must choose a theme whose budget allows it or use the font for headings only. You tell
    her so in the reply.
 6. **Install and ship.** Copy the directory and the PDF to the nodes with your
-   usual deployment, run `trovato font install harbourline/`, then
+   usual deployment, run `trovato font install harbourline/`, restart each node, then
    `trovato font list` to see `harbourline` with its licensee and domains.
-7. **Offer.** `trovato font offer harbourline news-harbourlines` (the blog's machine name as `trovato blog` lists it; its hosts are `news.harbourlines.test` and `harbourlines.test`, both named by the licence). The command
+7. **Offer.** `trovato font offer harbourline news-harbourlines` (the blog's machine name, the one it was created with by `trovato blog create`; its hosts are `news.harbourlines.test` and `harbourlines.test`, both named by the licence). The command
    checks both hosts of the blog against the licence and accepts.
 8. **Tell Mara.** She opens Appearance, Customise, Type, picks "Harbourline
    Text" under "Fonts for your site" for headings, and sees the preview.
 9. **Later, a new domain.** Mara adds `shop.harbourlines.test`. Adding the
    domain to the blog is refused because the licence does not name it. She asks
-   the foundry to extend the licence; you update the PDF, `allowed_domains` and
+   the foundry to extend the licence; you update the PDF, its `document_sha256`, `allowed_domains` and
    `checked_on`, and run install again.
 10. **End of the licence.** On 2027-12-31 the font is treated as withdrawn. If
     Mara has renewed, you set the new `expires_on` and run install; otherwise

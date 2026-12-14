@@ -46,7 +46,7 @@ Three real blogs are the reference readers for every decision here:
 | (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c); uploads on blogs other than the default tenant's wait for BG4e |
 | (k) | Theme gallery and customise screen controls | (d), (e), (j) |
 | (l) | Owner only preview route, preview stylesheet, the one frame header override | (k) |
-| (n) | Site fonts: `FONTS_DIR` and `font.toml` checks (n1a, n1b), `fonts_extra` and its write checks (n2), serving and removal fallback (n3), operator CLI (n4), the Type group listing (n5, waits on BG27kb); see "Site fonts (installed by the operator)" | (e), (k) |
+| (n) | Site fonts: `font.toml` and file checks (n1a), licence record checks (n1b), `FONTS_DIR` and the loaded table (n1c), `fonts_extra` and its write checks (n2a), choosing and compiling a site face (n2b), serving and removal fallback (n3), operator CLI (n4a, n4b), the Type group listing (n5, waits on BG27kb); see "Site fonts (installed by the operator)" | (e), (k) |
 
 ## Facts on `main`, rechecked
 
@@ -963,7 +963,7 @@ later operator can see who said what and when.
 What the code does enforce about a commercial font:
 
 - **Offer check.** A write to `fonts_extra` is refused when the font is
-  commercial and any host of the blog (its default host and each custom domain,
+  commercial and today is before the record's `starts_on`, or any host of the blog (its default host and each custom domain,
   by the same host list the blog is served on; a blog whose default host is a
   network domain the licence does not name therefore cannot be offered a
   commercial font until the licence names that host or the blog is served only on
@@ -973,7 +973,7 @@ What the code does enforce about a commercial font:
   domain to a blog that already holds a commercial font runs the same check, and
   is refused when the domain falls outside the licence, so a domain change
   cannot silently leave the licence.
-- **Serve check.** The font route (below) repeats the host test on every
+- **Serve check.** The font route (below) repeats the start date and host tests on every
   request, so a font is never served on a host the licence does not name even
   if a row was edited by hand.
 - **Page view limits.** The kernel does not meter page views for a licence. A
@@ -982,9 +982,10 @@ What the code does enforce about a commercial font:
   date they put in the record (`review_by`, a date the check warns on when it
   passes). The limit is an operator duty with a reminder, not an enforced
   count; the design says so rather than imply otherwise.
-- **Expiry.** A record may carry `expires_on`. The loaded table drops the font at
-  start up when the date has passed, and the route and the offer check compare
-  the date on every request and write, so a kernel that runs past the date stops
+- **Start and expiry.** A font is usable from `starts_on` to `expires_on`
+  (optional) inclusive. The loaded table marks a font outside that window
+  unavailable at start up, and the route and the offer check compare both dates
+  on every request and write, so a kernel that runs past the date stops
   serving the font that day without a restart; a blog then reads as in removal
   below until the operator records a renewal.
 
@@ -998,8 +999,12 @@ or not, with no theme change.
 
 **Choosing it: the Type group.** The customise screen's heading and body
 controls list the theme's fonts, then the blog's site fonts, under a visible
-label "Fonts for your site", each with a specimen and its weight in plain
-words. `font_heading` and `font_body` validate against the theme's list plus
+label "Fonts for your site", each with its name and its weight in plain
+words. The list does not set each name in its own face: four site faces loaded
+for specimens would break the two family cap and the budget on the one screen
+that teaches them. The screen's live preview is set only in the current
+selection, which write validation has already held to the cap and the budget, so
+the screen never loads more than the rules allow. `font_heading` and `font_body` validate against the theme's list plus
 the blog's `fonts_extra`, read on write and on read, so a font removed from the
 offer is refused on write and falls back on read (below). The schema keeps one
 enum per setting and stays data only: an owner still types no CSS, and a site
@@ -1017,8 +1022,8 @@ quoted string that cannot end itself. A site font never becomes a theme's
 | WOFF2 only | The install check refuses a file whose first four bytes are not `wOF2` |
 | `font-display: optional`, no layout shift | The compiler writes the same two rules per face as for a bundled font |
 | Metric matched fallback computed from the file | The install check computes `size-adjust`, `ascent-override`, `descent-override` and `line-gap-override` with the `ttf-parser` code `fonts_tests.rs` uses, against `local("Arial")`, `local("Georgia")` or the platform monospace chosen by `category`, and stores them in the loaded table; a file with no usable `hhea`/`OS/2` metrics is refused |
-| At most two web families per page | The cap counts a site family like any other; the existing rule that switches `font_code` to `ui-monospace` still applies, and a heading and body pair over two families is refused on write |
-| Font budget | The sizes of the chosen faces (body roman and italic, heading roman) are summed from the files as installed, against the theme's budget, on write; a pair over budget is refused with the same plain sentence, and the install check reports the font's weight at each theme's budget so the operator sees it before offering |
+| At most two web families per page | The cap counts a site family like any other, as `check_fonts` in `theme/settings.rs` does today: the theme's web code face is counted with the heading and body, so on a theme whose code font is a bundled web face a selection of two distinct web families is refused on write. The compiler's render time fallback of the code font to `ui-monospace` does not make such a selection writable, and this design does not change that. The install report lists, per theme, the pairs that stay within the cap |
+| Font budget | The sizes of every distinct file loaded (heading roman, body roman and italic, and the theme's web code face roman; a file two roles share counts once, as `font_kb` does today) are summed from the files as installed, against the theme's budget, on write and in the install report; a pair over budget is refused with the same plain sentence, and the install check reports the font's weight at each theme's budget so the operator sees it before offering |
 | Latin Extended A | Computed from the file's `cmap`; full coverage, or the gaps listed in `font.toml` and compared with the file by the check, so a recorded gap cannot be wrong |
 | Preload of the body face | Same one file, roman only, when the saved `font_body` is a site font |
 
@@ -1031,15 +1036,24 @@ quoted string that cannot end itself. A site font never becomes a theme's
   A `file`, a `document` and every other name in `font.toml` must be a bare file name:
   a value holding a path separator, `..` or a leading dot is refused, so no entry can
   reach outside its directory. The
-  check also refuses a file over 300 KB (a family over 600 KB), an empty
-  `cmap`, a file whose declared table lengths run past the file, and a
+  check also refuses a file over 300 KB (a family over 600 KB), a WOFF2 header
+  whose declared unpacked size (`totalSfntSize`) is over 1 MB, read from the
+  header before any unpacking so that no file can make the unpack allocate more
+  than that, an empty `cmap`, a file whose declared table lengths run past the file, and a
   `font.toml` checksum that does not match.
+- At kernel start a file is checksummed first and parsed only if it matches the
+  `sha256` the install check recorded, so start up only unpacks bytes that
+  already passed the install check, under the same size bounds.
 - The result of the parse (the metrics, coverage and sizes) is held in memory
   in the loaded table. The route serves the file's bytes as read at start up
   and checked against `sha256`; it never re-parses and never opens a path the
   request names, only a path in the table.
 - The URL is `/_fonts/<id>/<sha256 prefix>.woff2`, versioned by content like a
-  bundled face (`Cache-Control: public, max-age=31536000, immutable`). The
+  bundled face, but for the browser only (`Cache-Control: private,
+  max-age=31536000, immutable`). `private` keeps a CDN or other shared cache
+  from holding the file: a shared cache would answer after a withdrawal, an
+  expiry or a host moving to another blog without running the host and licence
+  test, and the design has no purge for it. The
   `<id>` and hash are looked up in the table; any other value is a 404 with no
   filesystem access. A font is served by the kernel with
   `Content-Type: font/woff2` and `X-Content-Type-Options: nosniff`.
@@ -1051,22 +1065,33 @@ quoted string that cannot end itself. A site font never becomes a theme's
 
 **Served only where offered.** `/_fonts/` checks the request host's blog
 and answers 404 unless its `fonts_extra` names the id (and, for a commercial
-font, the host passes the licence's domain test). Because a CDN or page cache
-must not hand the file to another host, the response is sent with
-`Vary: Host`; the preload link and the stylesheet are per blog already. A blog
+font, the host passes the licence's domain test). The response is
+`private` (above) and also sent with `Vary: Host`, so no shared cache keeps it
+and a browser cache keys it by host; the preload link and the stylesheet are per blog already. A blog
 that is not offered a font cannot probe for it: 404 is the same whether the id
 is missing, installed or offered elsewhere.
 
-**Removal and fallback.** An operator withdraws a font, or a font's licence
-expires or its record fails the check at start up (a missing file, a changed
-checksum, a changed `font.toml` that no longer passes).
+**Removal and fallback.** Two different things end a font. *Withdrawal* is the
+operator's act, `trovato font withdraw`, and the only operation that writes
+`fonts_extra`, network wide. *Unavailability* is local and writes nothing: a
+licence outside its dates, or a node whose copy fails its checks at start up (a
+missing file, a changed checksum, a `font.toml` that no longer passes), drops
+the font from that node's loaded table only. That node serves 404 and reads the
+font as not installed (steps 2 to 4 below, on that node), the offers stay in
+`fonts_extra`, and a healthy node is unaffected; fixing or renewing the font
+restores the choice. A partially deployed node can therefore never erase an
+offer other nodes use.
 
-1. The font leaves the loaded table and every `fonts_extra`.
+1. On withdrawal the font leaves the loaded table and every `fonts_extra`.
 2. A blog whose saved `font_heading` or `font_body` named it reads as the
    theme's default for that setting (the same read time fallback as an
    uninstalled theme), so the page renders, with no error and no layout break
    (the fallback face is a bundled or system font under the same rules). The
    saved value stays in `site_config` so a later re-offer restores the choice.
+   The effective pair is then checked again against the cap and the budget, as
+   `read` in `theme/settings.rs` does for a stored pair: if the remaining
+   setting cannot coexist with the default that replaces the withdrawn one, both
+   settings read as the theme's defaults.
 3. The owner sees one sentence on the customise screen and the appearance
    screen ("The font X is no longer available for your site, so your pages use
    the theme's font."), and the operator's CLI lists the blogs that were using it
@@ -1096,12 +1121,15 @@ prompt.
 
 | Part | Builds | Size | Waits on | Gate |
 |---|---|---|---|---|
-| (n1a) | `FONTS_DIR`, `font.toml` parsing (bare file names only), `wuff` and `ttf-parser` as kernel dependencies, the file checks (WOFF2, size, parse, metrics, coverage, checksum) and the loaded table, with fixtures for each refusal. **Runnable without the customise screen**: `trovato font check <dir>` prints the result | about 2 hours | (e) | fixture tests refuse each bad file; the metrics agree with `fonts_tests.rs`'s method |
-| (n1b) | The licence record checks (open fingerprint table shared with `check-font-licences.sh`, commercial record complete, `FONT_LICENCES_DIR`, expiry), and the budget report against each installed theme's budget | about 1.5 hours | (n1a), (b) | fixtures for each refusal; the script's fixtures still pass |
-| (n2) | `fonts_extra` key, its write checks (installed, offer check against blog hosts, at most 4, administrator only), the same check on adding a custom domain, validation of `font_heading` and `font_body` against theme plus offered fonts, budget and two family counts with site fonts, the compiler's rules for a site face | about 2 hours | (n1a), (n1b) | write checks and compile tests, a stylesheet test with a site face, the injection property test extended to family names |
-| (n3) | Serving: `/_fonts/` route, host and licence check, headers, preload; removal fallback on read and cache invalidation | about 1.5 hours | (n1a), (n2) | route tests: offered host 200, other host 404, wrong hash 404, licence host mismatch 404 |
-| (n4) | Operator CLI: `trovato font install`, `list`, `offer`, `withdraw`, the owner notices and the mail on withdraw, hosted and AWS file shipping for `FONTS_DIR` and `FONT_LICENCES_DIR` | about 2 hours | (n1a) to (n3) | integration tests per subcommand; the worked example of the operator document runs as a test |
-| (n5) | The Type group listing site fonts with the "Fonts for your site" label and the removal sentence | about 1.5 hours | (n2), (n3), (k); BG27kb, which builds the customise screen's Type group | screen tests, keyboard and screen reader checks, the font weight in plain words, and each specimen is real text set in the chosen family with a readable label |
+| (n1a) | `font.toml` parsing (bare file names only), `wuff` and `ttf-parser` as kernel dependencies, the file checks (WOFF2, size, declared unpacked size, parse, metrics, coverage, checksum). **Runnable without the customise screen**: `trovato font check <dir>` prints the result | about 1.5 hours | (e) | fixture tests refuse each bad file, including a header declaring an oversize unpack that is refused before unpacking; the metrics agree with `fonts_tests.rs`'s method |
+| (n1b) | The licence record checks (open fingerprint table shared with `check-font-licences.sh`, commercial record complete with `starts_on`, `FONT_LICENCES_DIR`) | about 1.5 hours | (n1a) | fixtures for each refusal; the script's fixtures still pass |
+| (n1c) | `FONTS_DIR` search path, the loaded table built at start up (checksum first, local unavailability for a failing copy or a date outside the window), and the budget and family report against each installed theme | about 1.5 hours | (n1a), (n1b), (b) | start up tests: a bad copy is unavailable on that node only and writes nothing; the report counts the theme's code face |
+| (n2a) | `fonts_extra` key and its write checks (installed, offer check against blog hosts and `starts_on`, at most 4, administrator only), the same check on adding a custom domain | about 1.5 hours | (n1c) | write checks, including an offer before `starts_on` and a refused custom domain |
+| (n2b) | Validation of `font_heading` and `font_body` against theme plus offered fonts, the budget (every distinct file, code face included) and family counts with site fonts, the compiler's rules for a site face | about 1.5 hours | (n2a) | validation and compile tests, a stylesheet test with a site face, the injection property test extended to family names |
+| (n3) | Serving: `/_fonts/` route, start, expiry and host checks, headers (`private`), preload; removal fallback on read, including the second check of the effective pair, and cache invalidation | about 1.5 hours | (n1c), (n2b) | route tests: offered host 200, other host 404, wrong hash 404, licence host mismatch 404, before `starts_on` 404; a test that warms the font route and the stylesheet cache, then withdraws or expires the font without a restart and sees 404, a stylesheet and preload without it, and the fallback pair, including a pair that fails the check once the default replaces the withdrawn font |
+| (n4a) | Operator CLI: `trovato font install` (also records the document checksum), `list`, `offer`, `withdraw`; `offer` refuses a font missing from the loaded table of the node it runs on | about 1.5 hours | (n1c) to (n3) | integration tests per subcommand |
+| (n4b) | The owner notices and the mail on withdraw, hosted and AWS file shipping for `FONTS_DIR` and `FONT_LICENCES_DIR`, the restart and per node `font list` step | about 1.5 hours | (n4a) | the worked example of the operator document runs as a test |
+| (n5) | The Type group listing site fonts with the "Fonts for your site" label and the removal sentence | about 1.5 hours | (n2b), (n3), (k); BG27kb, which builds the customise screen's Type group | screen tests, keyboard and screen reader checks, the font weight in plain words, and the live preview loads only the current selection's faces, within the two family cap and the budget |
 
 (n1a) is the first part and does not touch the customise screen, so it can ship
 while BG27kb is still in progress; (n5) is the only part that waits on it.
