@@ -4,7 +4,8 @@
 schema, per blog theme choice and `base` inheritance, and part (c), the per
 blog stylesheet, are built (see "Part (a): what this run built", "Part (b):
 what this run built" and "Part (c): what this run built" at the end). Parts
-(d) to (l) and (o) build against this document in order, one pull request each.
+(d) to (l) build against this document in order, one pull request each; part
+(o) is four pull requests, (o1) to (o4), in order ("Part (o) plan").
 
 **Read against:** `origin/main` at `b5356190` (2026-12-02), every fact below
 rechecked on that commit.
@@ -154,8 +155,10 @@ device. Complaints: the editor is powerful and confusing, sites drift into
 fragile one-offs, a theme update and the owner's template edits collide,
 `theme.json` grew a large, version-dependent schema, and the output carries a
 lot of inline CSS. *Lesson:* tokens as data, and named variations as a cheap
-way to look different. *Refused:* template editing and custom CSS for owners,
-and a schema that tries to describe every block.
+way to look different. *Refused:* template editing and custom CSS as an
+unchecked editor open to every owner, and a schema that tries to describe
+every block. Part (o) builds the bounded form: owner CSS and template
+overrides behind their own permissions, validated on save, with history.
 
 **Ghost (Casper, Source and custom settings).** A Handlebars theme declares
 up to about twenty `custom` settings in `package.json` (select, boolean,
@@ -169,9 +172,10 @@ system setting, chosen by the owner, with no reader toggle. Complaints: one
 accent colour with no contrast check gives unreadable buttons, the setting
 types are thin (free text strings end up in markup), and switching theme loses
 the settings. *Lesson:* a short list of typed settings per theme, grouped for
-the owner, and a platform level accent. *Refused:* theme uploads, code
-injection, settings that vanish on a switch, and any free text setting
-reaching markup or CSS.
+the owner, and a platform level accent. *Refused:* unvalidated theme
+uploads and code injection (part (o)'s archive import runs every check a save
+runs, and has no script or third party host to inject), settings that vanish
+on a switch, and any free text setting reaching markup or CSS.
 
 **Hugo themes.** A theme is templates plus assets in a repository; a site
 overrides any template by placing a file of the same name, and
@@ -1184,7 +1188,8 @@ while BG27kb is still in progress; (n5) is the only part that waits on it.
   over the base's base, over stock; `static/` lookups do the same.
 - `base` is checked with `is_machine_name` (or equals `stock`) and resolved
   only through `discover()`'s list, never joined into a path.
-- Cycles are refused, depth is capped at 3 (child, base, stock), and an
+- Cycles are refused, depth is capped at 3 (child, base, stock; `MAX_DEPTH`
+  in `registry.rs`, which counts deployed themes only), and an
   unknown base refuses the child with a warning; a refused theme is listed
   with its reason on the appearance screen, as B138 does for templates that
   do not parse.
@@ -1397,7 +1402,15 @@ Nothing about a blog's look lives anywhere else.
 
 **What it is.** A site theme is created the first time anything about the
 blog's look is saved. It is a child of the base theme the owner picked
-("Inheritance"), and holds the same folder a deployed theme holds:
+("Inheritance"), and holds the same folder a deployed theme holds. **Depth.** The site theme is
+one layer above the chain it extends and is not a deployed theme, so it is not
+counted by `MAX_DEPTH`: the chosen base keeps the existing cap (an offered
+child, its base and stock are three, valid today), and the site theme adds a
+fourth, last layer. The registry validates the base chain with the unchanged
+rule and the site theme with its own check (`base` names an offered, loaded
+theme; the chain below it is already valid), so no existing operator child
+becomes invalid. A unit test builds the chain site theme, offered child,
+base, stock and passes it, and builds a deployed chain of four and refuses it.
 
 ```
 theme.toml                  base, narrowed options, defaults, palettes
@@ -1413,20 +1426,29 @@ are the `[defaults]` of the site theme, not a second store beside it. The
 logo, dark logo, header image and favicon are **media references** in
 `theme.toml` (the file id, checked as in part (j): same blog, allowed type,
 size caps, not deleted), never copied into the folder, so a replaced image is
-one change and the export (below) can carry the file by id.
+one change and the export (below) can carry the file by id. **Retained media.**
+Part (j)'s rule that a replaced image is deleted when nothing references it
+now counts every retained revision as a reference, so a restore or an export
+of an earlier revision never meets a dangling id; the image is released when
+the last revision naming it is pruned. A file referenced only by a non live
+revision stays unservable to the public (part (j)'s serving rule counts the
+live revision only; the owner and administrators see it in the editor). A test
+replaces a logo, restores and exports the earlier revision, and checks the
+old file is not publicly served while inactive.
 
 **Where it lives.** In the database, scoped to the blog (`tenant_id`), never
 under the install's `themes/` directory, so every node serves it, a blog move
 (BG57 in [hosted-tenancy.md](hosted-tenancy.md)) carries it as blog rows, and
 the operator's file shipping is not involved. Two tables, created by one
-migration in part (o2), expand only:
+migration in part (o1), expand only:
 
 - `site_theme_revision`: `id`, `tenant_id`, `revision` (a per blog counter),
   `author_id`, `created` (a timestamp), `note` (one line, at most 200
   characters), `base_theme` and `base_version`, `files` (JSONB: path to
   content, text files inline; images are media references, never bytes), and
   `sha256` (the hash of the canonical `files` value). A row is **immutable**:
-  nothing updates or deletes it except the blog's own removal. Every save
+  nothing updates it (a trigger refuses), and only retention (below) or the
+  blog's own removal deletes it. Every save
   writes a full new row, never a delta, so any revision is complete on its own.
 - `site_theme_live`: one row per blog, `tenant_id`, `revision`, and
   `settings_rev` as part (b) uses it. The live revision is a **pointer**;
@@ -1434,10 +1456,13 @@ migration in part (o2), expand only:
   on the revision the editor started from.
 
 The two tables are listed in the BG57 inventory as blog tables
-(`tenant_id`, "Export by `tenant_id`"). Total stored size is capped per blog
-(see "Limits") so history cannot grow a blog's rows without bound; the oldest
-revisions past 200 are pruned by the cron tap, except the live one and any a
-restore pointed at.
+(`tenant_id`, "Export by `tenant_id`"). **Retention** is one rule, applied inside
+the save's own transaction (not deferred to cron, so no growth between runs):
+keep the newest 200 revisions and at most 16 MB of `files` per blog, whichever
+is fewer; delete the oldest first; never the live one. A restore writes a full
+new revision, so its target needs no protection and nothing is exempt. A
+test saves and restores more than 200 distinct revisions and asserts the row
+count and byte total stay within both limits.
 
 **Reading and compiling.** Part (c)'s compilation is the path. On save the
 kernel validates the revision, compiles the settings to the token sheet and
@@ -1450,14 +1475,43 @@ the blog's template set at save and are cached by `(tenant_id, revision hash)`;
 a blog with no site theme reads the schema defaults exactly as today. The
 theme map (part (b)) carries the live revision number, so rendering a page reads
 no extra row. A revision is cached on every node by hash, so nodes agree
-without a restart; the existing `Themes` cache generation is bumped on every
-pointer move.
+without a restart. **Invalidation is bounded to the blog.** The theme map
+holds only the small live pointer (revision number, hash, base theme), never
+revision contents, which load on demand by hash. A pointer move does not use
+the whole map rebuild of part (b): it publishes the blog's `tenant_id` on the
+existing invalidation channel and each node reloads that one
+`site_theme_live` row and swaps one map entry, under the same lock but for one
+entry. This adds no per blog generation (the whole kind generation of
+hosted-tenancy.md is untouched, and still serves operator and network key
+writes). Part (o1)'s gate includes a measurement at 10,000 configured blogs
+of the lock time of one pointer move; a design that needs the full rebuild
+for it is not accepted.
 
-**Migration of what exists.** On the first read after part (o1) ships, a
-blog with `theme_settings.<machine name>` rows gets a site theme whose first
-revision is built from them (note: "Imported from your earlier settings"); the
-old rows are left in place for one release (expand, then contract) and read
-only when no site theme exists. Part (o1) writes through the site theme only.
+**Settings kept per theme.** Part (b) keeps one settings row per theme so a
+switch and back restores each. The site theme keeps that promise inside
+`theme.toml`: `[defaults]` is the chosen base's, and one `[kept.<machine name>]`
+table holds the settings last saved under each other base. Switching base
+moves the current defaults into `kept.<old base>` and takes the new base's
+defaults from `kept.<new base>` when present; switching back restores them
+exactly. A test saves different settings under two bases, migrates, switches
+away and back, and compares.
+
+**Migration of what exists, and the rolling upgrade.** On the first read after
+part (o1) ships, a blog with `theme_settings.<machine name>` rows gets a site
+theme whose first revision is built from them: the `theme_default` theme is
+the base and its row the `[defaults]`, every other theme's row a
+`[kept.<machine name>]` table (note: "Imported from your earlier settings").
+The old rows stay for one release (expand, then contract), and the release
+keeps them **in step**: a save writes the new revision and, in the same
+transaction, the legacy row of the chosen base and its `settings_rev`, and
+`site_theme_live` records that `settings_rev` as `legacy_rev`. A server still
+on the previous release writes only the legacy row and bumps `settings_rev`.
+A new server that finds a legacy `settings_rev` different from `legacy_rev`
+treats it as an edit made by an older server and imports it as a new
+revision (note "Imported from an earlier server's save") before its own
+compare and swap, so writes accepted by either release stay visible and
+conflict detection sees both. A mixed version test writes through each and
+reads through both. The following release drops the legacy writes and rows.
 
 **The controls write into it.** Save on the customise screen builds a new
 revision from the live one with the changed `[defaults]` (and media
@@ -1505,10 +1559,15 @@ the seeded defaults.
   and protocol relative `//host` are caught; the policy is the backstop.
 - Size limit: 64 KB per file and 128 KB per theme (CSS plus templates),
   checked on save.
-- The CSS is parsed on save with the kernel's CSS parser (the one the
-  compiler tests use) and **refused on a syntax error**, with line and column.
-  Parsing never happens on the request path; the request path serves stored,
-  already compiled bytes.
+- The CSS is parsed on save and **refused on a syntax error**, with line and
+  column. The parser in `compile.rs` is a test helper for the compiler's own
+  fixed output (it knows only those selectors and asserts on anything else),
+  so it cannot read owner CSS. Part (o2) adds a general CSS Syntax Level 3
+  tokenizer and parser, taken from a maintained crate (such as `cssparser`)
+  after the dependency review of CONTRIBUTING.md, never a hand written one;
+  it returns errors with positions and never panics, pinned by a property test
+  over arbitrary bytes. Parsing never happens on the request path; the request
+  path serves stored, already compiled bytes.
 - **Contrast and colour vision checks run on save and warn, never block.**
   The checks of "Colour and contrast" run on the rendered result against
   the demo content (part (f)) in light and dark: the warning names the
@@ -1532,8 +1591,9 @@ the seeded defaults.
 **Owner template rules (Tera).**
 
 - Overrides only of templates the base theme or the kernel offers, **by name**
-  (the registry's template list); a name outside the list is refused. A new
-  template name cannot be added.
+  (the registry's template list); a name outside the list is refused on a
+  save. A new template name cannot be added. (Inactive overrides left by a base
+  switch, and those an import keeps, stay in the files and are never rendered.)
 - **Autoescape is always on** and cannot be switched: `{% autoescape false %}`,
   and any `safe` filter or `safe` test in an owner template, are refused on
   save (the kernel's own `| safe` rule, "SAFE" comments, stays for kernel
@@ -1546,22 +1606,36 @@ the seeded defaults.
   function, no filter, and a template cannot call a function that takes a
   tenant argument. Template functions that reach the database are the
   kernel's existing ones, which already resolve against the request's blog,
-  and a test renders an override from blog A against a request to blog B's host
-  and asserts it never sees A's rows.
+  and a two blog test gives each blog a distinct template marker and distinct
+  data sentinels, requests both hosts in both directions, also after the
+  caches are warm, and asserts that neither the other blog's marker nor its
+  data ever appears.
 - **Limits Tera can enforce.** Tera renders synchronously and cannot be
-  interrupted, so a wall clock limit is not promised. The owner template set is
+  interrupted, so the time limit is a **static work bound** checked on save
+  plus a watchdog, not a timer alone. The bound: the deepest nesting of `for`
+  along the include, macro and call graph (a macro or include inside a loop
+  adds its own loops) is at most 2; every `range()` argument is an integer
+  literal at most 1,000; a loop over a context list counts as 1,000; `macro`
+  recursion is refused. Work per template is then at most about 10^6 loop
+  bodies times the template's bounded size, which finishes in well under a
+  second, and a fixture of two nested 1,000 loops that emits nothing pins it.
+  At run time the override renders on the blocking pool with a short
+  deadline; on expiry the request answers with the base template at once, the
+  revision's override is switched off on that node until the next save
+  (a circuit breaker, so a bad override costs one deadline, not one per
+  request), and at most a fixed number of override renders run at once per
+  node, the rest using the base. The owner template set is
   built with an allow list of functions and filters: the built in `get_env`,
   `get_random` and `now` are not registered for it, so an override cannot read
   the process environment, and it adds no function of its own. The limits are
-  checked on save: source size per template, nesting depth of `for`, `if` and
-  `macro`, no `macro` recursion, and no `range()` with a bound above 1,000.
+  checked on save: source size per template, nesting depth of `if` and `macro`
+  (8), and the loop bound above.
   After each render the output is checked against 1 MB (the render writes
   into a bounded buffer that stops at the limit). On breach the request renders
   the base template instead, a notice (`role="status"`, shown to users who hold
   the template permission) names the override, and the breach is logged against
-  the revision. Where a render still runs long, the per request deadline of the
-  kernel (not part (o)) answers the request, and part (o3) records any override
-  that hit it so the owner is told on the editor.
+  the revision. The breaker's trips are recorded against the revision so the owner is told on
+  the editor.
 - A template that **fails to compile is refused on save** with the Tera error
   and the line. Compile includes resolving every `include` and `extends`, and
   checking each variable path against the context's known names when the
@@ -1574,7 +1648,7 @@ the seeded defaults.
 time, note, the base theme's name, and any warnings. Per revision a **diff per
 file** (unified, text only; an image shows its media id and name). **Restore**
 any revision writes it as a **new revision** (note "Restored revision 14"); no
-revision is ever edited or removed, and undoing the restore is another
+revision is ever edited, and only retention removes one, and undoing the restore is another
 restore. **No silent overwrite**: every save carries the revision the editor
 began from; if the live revision moved since, the save is refused and the
 screen shows the other person's change (author, time, note and the diff
@@ -1583,11 +1657,23 @@ revision (which then contains both sets of changes only if the owner merged
 them by hand; the diff makes that visible) or "Discard mine". The refusal is
 the compare and swap on the pointer, so two saves in one second cannot both win.
 
+**Authorization covers the whole difference.** Every save, restore and
+import is checked against the live revision, file by file: adding, changing or
+deleting `static/css/` files needs `edit site theme css`, and doing so to
+anything under `templates/` needs `edit site theme templates`. A restore or an
+import whose full replacement drops or alters a file the actor may not edit is
+refused whole, naming the file. The permission matrix tests removal and
+replacement as well as addition.
+
 **Switching the base theme** keeps the owner's CSS and templates, and says which
 no longer apply: the screen lists every template override whose name the
 new base does not offer (it stays in the revision, inactive, and applies again
-if the owner switches back) and every CSS rule whose selector or `var(--…)`
-token the new base does not define, found by the same parser. Defaults the
+if the owner switches back) and every `var(--…)` token the new base's
+token sheet does not define (found with the parser above) and every class
+selector that names a class found in no template of the new base's chain
+(read from the class attributes of the chain's template sources), shown as
+"may no longer match", a warning and not a verdict, since a selector can match
+markup the sheet never mentions. Defaults the
 new base cannot hold fall back to its own, named in one sentence each.
 
 **Export and import.** The site theme exports as **one archive** (a `.zip`,
@@ -1611,11 +1697,13 @@ with the reason**, what the target lacks: a base theme that is not installed
 font), a media file whose type, size or dimensions fail part (j), an archive
 past the size limits, an entry with an absolute path or `..` (never extracted
 to disk: entries are read in memory by name), a symlink, more than 500 entries,
-and a template override the target's base theme does not offer. A refusal
+and a template override whose name is not a valid template name (an
+override the target's base merely does not offer is kept **inactive**, as when
+switching base, and listed; kernel template names count as offered). A refusal
 writes nothing: import is all or nothing, in one transaction. The import runs
-the owner's permissions: CSS needs `edit site theme css`; an archive with
-templates needs `edit site theme templates`, and without it the import is
-refused whole (never partly applied), saying so.
+the owner's permissions on the full difference from the live revision
+("Authorization covers the whole difference"), so an archive without
+templates cannot remove existing overrides unless the importer may edit them.
 
 **Operator themes and promotion.** Operator deployed child themes
 (`themes_extra`, part (b), the "Inheritance" section) stay for themes an
@@ -1636,17 +1724,24 @@ a blog's own revisions never write there.
 | Template overrides per theme | 40 |
 | Revisions kept per blog | 200 |
 | Archive | 10 MB compressed and 40 MB unpacked (counted while reading, so a bomb stops early), 500 entries, media within part (j)'s caps |
-| Output per template, `range()` bound, nesting depth | 1 MB, 1,000, 8 |
+| Output per template, `range()` bound, `for` nesting, `if` and `macro` nesting | 1 MB, 1,000, 2, 8 |
 | Revision note | 200 characters |
 
 **Safety, summed.** A blog's CSS and templates reach only its own host's pages
 and render context. Nothing in the site theme can name another blog's data, add
-a script (a `<script>` element, an `on…` attribute, a `javascript:` URL, a `<form>`
-whose `action` is off host, `<base>`, `<meta http-equiv>`, `<iframe>`,
+a script (a `<script>` element, an `on…` attribute, a `javascript:` URL, a `<form>` whose `action`, or a
+control whose `formaction`, is not a literal path on the blog's own host (any
+Tera expression in either attribute is refused), `<base>`, `<meta http-equiv>`, `<iframe>`,
 `<object>` or `<embed>` in an override is refused on save, because the
 content security policy does not cover `form-action` or `base-uri`; the
 sandbox suite pins each), or
-load a third party resource. Template overrides are the one new place an owner
+load a third party resource. The same checks run on the HTML rendered from
+the demo content (part (f)) at save, so markup assembled through expressions
+and includes is checked as output, not only as source. For a blog with a live
+override, (o3) adds `form-action 'self'` and `base-uri 'self'` to the content
+security policy of its public pages, so the browser enforces what the check
+claims; a header test pins it, and a browser level test (where the repository's
+harness allows one) tries a submit to another origin. Template overrides are the one new place an owner
 writes code, which is why they sit behind their own permission that nobody holds
 by default.
 
@@ -1660,7 +1755,7 @@ permission matrix (no permission, CSS only, template only, both, a network
 administrator); a revision immutability test (no code path updates a row; a
 trigger refuses it in the migration); the concurrent save test; the restore
 test; export, then import onto a second `TestApp` blog, then equal compiled
-sheets; and an accessibility test that every new screen meets the rules of
+sheets, also after switching bases so inactive overrides round trip; and an accessibility test that every new screen meets the rules of
 "Picking and customising" and that every warning names its pair and its
 location.
 
@@ -1668,9 +1763,9 @@ location.
 
 | Part | Builds | Size | Waits on | Gate |
 |---|---|---|---|---|
-| (o1) = BG90b | The store: the two tables, the revision model, the live pointer, reading and compiling through part (c), the controls (part (k), (l)) writing into it, the first read migration of existing settings, the BG57 inventory rows, the media references of part (j) | about 2 hours | (k), (l), (j); BG27ka (the customise screen, for the controls to write through) | store and compile tests, the revision immutability test, the first read migration test, a blog move test that carries the theme, the part (c) injection test unchanged |
-| (o2) = BG90c | The CSS editor: `edit site theme css`, parse on save, the off host refusals, limits, contrast and colour vision warnings, safe mode, history list with diffs, restore, the concurrent save refusal | about 2 hours | (o1); BG27ka | the parser fixtures, the permission matrix for CSS, the warnings test naming the pair, the safe mode test, the concurrency test, keyboard and screen reader checks of the editor |
-| (o3) = BG90d | Template overrides: `edit site theme templates` (nobody by default), the Tera sandbox rules, render limits with the base template fallback and notice, compile on save, the base switch listing | about 2 hours | (o1), (o2); BG27ka | the sandbox suite, the cross blog leak test, the limits tests (output cap, `range()` bound, nesting), the permission matrix for templates, the notice's `role="status"` check |
+| (o1) = BG90b | The store: the two tables, the revision model, the live pointer, reading and compiling through part (c), the controls (part (k), (l)) writing into it, the first read migration of existing settings with per theme kept settings and the legacy row sync, the bounded pointer invalidation, the BG57 inventory rows, the media references of part (j) | about 2 hours | (k), (l), (j); BG27ka (the customise screen, for the controls to write through) | store and compile tests, the revision immutability test, the first read migration test, the mixed version test, the retention test over 200 restores, the 10,000 blog pointer move measurement, the retained media test, a blog move test that carries the theme, the part (c) injection test unchanged |
+| (o2) = BG90c | The CSS editor: `edit site theme css`, the general CSS parser (a crate, never panicking) and parse on save, the off host refusals, limits, contrast and colour vision warnings, safe mode, history list with diffs, restore, the concurrent save refusal | about 2 hours | (o1); BG27ka | the parser fixtures, the permission matrix for CSS, the warnings test naming the pair, the safe mode test, the concurrency test, keyboard and screen reader checks of the editor |
+| (o3) = BG90d | Template overrides: `edit site theme templates` (nobody by default), the Tera sandbox rules with the static work bound, watchdog and breaker, the form and CSP checks, the whole difference authorization, render limits with the base template fallback and notice, compile on save, the base switch listing | about 2 hours | (o1), (o2); BG27ka | the sandbox suite, the cross blog leak test, the limits tests (output cap, `range()` bound, nested silent loops, nesting), the permission matrix for templates, the notice's `role="status"` check |
 | (o4) = BG90e | Export and import: the archive, the manifest, `trovato theme export` and `import`, promotion to and from `themes_extra` folders, the refusals | about 2 hours | (o1); (o2), (o3) for their file kinds | the archive round trip test, a refusal fixture for each item of the import list, an archive with a zip slip, an import onto an install without the base theme, the promotion round trip |
 
 BG27ka is the customise screen: (o2) and (o3) need it for their editors to sit
