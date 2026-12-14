@@ -122,7 +122,7 @@ impl BatchService {
         // A late report of an earlier step never undoes how the operation ended.
         if matches!(
             operation.status,
-            BatchStatus::Complete | BatchStatus::Failed | BatchStatus::Cancelled
+            BatchStatus::Complete | BatchStatus::Failed
         ) {
             return Ok(());
         }

@@ -10856,6 +10856,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/api/v1/chat"),
     ("GET", "/api/v1/content-types"),
     ("POST", "/api/v1/gather/query"),
+    ("POST", "/api/v1/gather/{none}/export"),
+    ("GET", "/api/v1/gather-export/{none}/download"),
     ("POST", "/api/v1/lock/break"),
     ("POST", "/api/v1/lock/heartbeat"),
     ("POST", "/api/v1/lock/release"),

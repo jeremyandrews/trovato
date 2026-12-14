@@ -530,6 +530,12 @@ impl GatherExportExecutor {
             .user_context_fresh(&user)
             .await
             .context("read the requesting user's permissions")?;
+        // A query another server saved may not have reached this one yet.
+        if self.gather.get_query(&job.query_id).is_none()
+            && let Err(e) = self.gather.reload_from_db().await
+        {
+            tracing::warn!(error = %e, "could not reload the gathers");
+        }
         let Some(query) = self.gather.get_query(&job.query_id) else {
             return Ok(WindowOutcome::Failed(
                 "The gather no longer exists on this blog.".to_string(),
