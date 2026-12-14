@@ -12,10 +12,12 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const results = join(root, 'tests/theme-a11y/test-results');
 
 export const theme = process.env.THEME || 'foglio';
-const manifest = readFileSync(join(root, 'themes', theme, 'theme.toml'), 'utf8');
-export const palettes = [...manifest.matchAll(/^\[\[palettes\]\]\nid = "([a-z0-9_-]+)"/gm)].map(
-  (m) => m[1],
-);
+const themesDir = process.env.THEMES_DIR?.split(',')[0] || join(root, 'themes');
+const manifest = readFileSync(join(themesDir, theme, 'theme.toml'), 'utf8');
+// A child theme that adds no palette of its own names its base's here.
+export const palettes = process.env.THEME_PALETTES?.split(',') ??
+  [...manifest.matchAll(/^\[\[palettes\]\]\nid = "([a-z0-9_-]+)"/gm)].map((m) => m[1]);
+if (palettes.length === 0) throw new Error(`no palettes for ${theme}: set THEME_PALETTES`);
 export const fontBudget = 1000 * Number(manifest.match(/^font_budget_kb = (\d+)/m)?.[1] ?? 120);
 export const firstWebFont = manifest
   .match(/^fonts = \[(.*)\]/m)?.[1]
@@ -25,8 +27,8 @@ export const firstWebFont = manifest
 
 // The blog each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
-const signature = { foglio: 'family' }[theme];
-if (!signature) throw new Error(`no signature blog for ${theme}`);
+const signature = process.env.THEME_BLOG || { foglio: 'family' }[theme];
+if (!signature) throw new Error(`no signature blog for ${theme}: set THEME_BLOG`);
 
 const port = process.env.THEME_A11Y_PORT || '3000';
 export const url = (blog, path = '/') => `http://${blog}.demo.test:${port}${path}`;
