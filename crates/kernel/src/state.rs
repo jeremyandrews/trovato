@@ -1736,6 +1736,9 @@ impl AppState {
         };
 
         let tenant_domains = Arc::new(crate::middleware::TenantDirectory::default());
+        if let Some(email) = &email {
+            email.set_domains(tenant_domains.clone());
+        }
 
         let comments = OnceLock::new();
         if enabled_set.contains("trovato_comments") {
@@ -2807,6 +2810,17 @@ impl AppState {
             .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
             .and_then(|tenant| self.inner.tenant_domains.address_of(tenant));
         crate::tenant_scope::base_url_for(&self.inner.runtime.site_url, address.as_deref())
+    }
+
+    /// What a link in account mail queued by this request starts with: the
+    /// blog's own marker ([`services::email::BLOG_URL_MARKER`], which the mail
+    /// worker resolves to the blog's primary domain when it sends) on a blog,
+    /// and exactly [`Self::base_url`] on a single site and the network host.
+    pub fn mail_base_url(&self) -> String {
+        match self.inner.email.as_ref() {
+            Some(email) => email.link_base(),
+            None => self.base_url().into_owned(),
+        }
     }
 
     /// The hostname-to-tenant directory `TenantResolution::Host` reads.

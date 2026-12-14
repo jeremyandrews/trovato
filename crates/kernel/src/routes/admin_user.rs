@@ -886,7 +886,7 @@ async fn send_welcome_mail(state: AppState, user: User) {
     let subject = format!("An administrator created an account for you at {site_name}");
     let action_url = format!(
         "{}/user/password-reset/{}",
-        state.base_url(),
+        state.mail_base_url(),
         crate::services::email::SECRET_MARKER
     );
     let mut context = tera::Context::new();

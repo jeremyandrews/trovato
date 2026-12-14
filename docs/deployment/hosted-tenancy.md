@@ -391,10 +391,22 @@ row of **Network > Blogs** or with
 remove <blog> <hostname>` then removes the old address if it should no
 longer answer (the primary itself is never removed).
 
-These stay on `SITE_URL`, the network's address, on every blog: password
-reset, account verification and unsubscribe links in mail (accounts are the
-network's), the links in group invitation mail, and the WebAuthn relying
-party. Passkeys therefore work on `SITE_URL`'s own host only: the relying
+Every link Trovato mails to a person who acted on a blog opens on that blog's
+primary domain (when the owner's own domain is primary, that domain, never the
+network subdomain), and the mail names that blog where it names the site:
+account verification, password reset, an administrator's account mail, the
+unsubscribe link of a plugin's mail, group invitation and join request links,
+and the "my groups" link. The address is read when the mail is sent, from the
+in-memory domain map, so a domain made primary while a mail waits in the
+queue is the one it carries. Accounts, sessions and the tokens in these links
+stay the network's: a token is not bound to a blog. A mail sent with no blog
+(the `trovato user reset-password` command, a network wide job) uses
+`SITE_URL`.
+
+These stay on `SITE_URL`, the network's address, on every blog: the WebAuthn
+relying party, and the form action origin kept by `full_html` (a process wide
+filter with no blog at hand; on a blog an absolute form action to the blog's
+own address is dropped rather than kept, which is the safe side). Passkeys therefore work on `SITE_URL`'s own host only: the relying
 party's ID is that host and its origin is exactly `SITE_URL`
 (`services/webauthn.rs` `build_webauthn`, which allows no subdomains), so a
 passkey ceremony started on a blog's host, a subdomain of `BASE_DOMAIN` or

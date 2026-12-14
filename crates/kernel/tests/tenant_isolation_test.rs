@@ -13149,3 +13149,753 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// Hosted tenancy part 11 (BG39): the links in mail name the blog they came
+// from. Two blogs with distinct domains, mail through a loopback SMTP sink.
+// ---------------------------------------------------------------------------
+
+use common::smtp_sink::{Envelope, SmtpSink};
+
+/// The plugin that mails a member by id, whose footer carries the
+/// unsubscribe link.
+const MAIL_PLUGIN: &str = "test_members";
+
+struct MailFixture {
+    app: TestApp,
+    sink: SmtpSink,
+}
+
+static MAIL_APP: std::sync::OnceLock<MailFixture> = std::sync::OnceLock::new();
+static MAIL_PLUGIN_PRIOR: std::sync::OnceLock<Option<i16>> = std::sync::OnceLock::new();
+/// Held by every test that opens registration or spends the plugin's mail
+/// buckets, so two of them never change the same setting at once.
+static MAIL_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A host mode app that mails through a sink, with the mail plugin installed
+/// (a catalogue plugin is `required` by default: it runs on every blog).
+fn mail_fixture() -> &'static MailFixture {
+    MAIL_APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                trovato_test_utils::env::load_dotenv();
+                let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+                common::ensure_database_migrated(&database_url).await;
+                let pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("connect for fixture setup");
+                let prior: Option<i16> =
+                    sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+                        .bind(MAIL_PLUGIN)
+                        .fetch_optional(&pool)
+                        .await
+                        .expect("read the plugin status");
+                let _ = MAIL_PLUGIN_PRIOR.set(prior);
+                trovato_kernel::plugin::status::install_plugin(&pool, MAIL_PLUGIN, "0.107.0")
+                    .await
+                    .unwrap_or_else(|e| panic!("failed to install '{MAIL_PLUGIN}': {e:#}"));
+                pool.close().await;
+                let sink = SmtpSink::start().await;
+                let port = sink.port;
+                let app = TestApp::with_config(move |config| {
+                    config.runtime.tenant_resolution = TenantResolution::Host;
+                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                    if std::env::var_os("PLUGINS_DIR").is_none() {
+                        config.plugins_dirs = vec![common::project_root().join("plugins")];
+                    }
+                    config.smtp_host = Some("127.0.0.1".to_string());
+                    config.smtp_port = port;
+                    config.smtp_encryption = "none".to_string();
+                    config.smtp_from_email = "no-reply@bg39.example.test".to_string();
+                    // A public address, so account mail is sent on a blog's host.
+                    config.site_url = format!("http://{NETWORK_HOST}");
+                    config.runtime.site_url = format!("http://{NETWORK_HOST}");
+                })
+                .await;
+                MailFixture { app, sink }
+            })
+        })
+        .join()
+        .expect("mail fixture init thread panicked")
+    })
+}
+
+/// Put the mail plugin's catalogue row back as the fixture found it.
+async fn restore_mail_plugin(db: &sqlx::PgPool) {
+    match MAIL_PLUGIN_PRIOR.get() {
+        Some(Some(status)) => {
+            let _ = sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                .bind(status)
+                .bind(MAIL_PLUGIN)
+                .execute(db)
+                .await;
+        }
+        Some(None) => {
+            let _ = sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(MAIL_PLUGIN)
+                .execute(db)
+                .await;
+        }
+        None => {}
+    }
+}
+
+/// A blog with a name of its own, so a mail naming the wrong one shows.
+struct MailBlog {
+    host: String,
+    tenant: Uuid,
+    machine: String,
+    name: String,
+}
+
+async fn mail_blog(app: &TestApp, label: &str, owner: Uuid) -> MailBlog {
+    let (host, tenant) = seed_blog(app, label, owner).await;
+    let machine = machine_of(app, tenant).await;
+    let name = format!(
+        "{label} journal {}",
+        &Uuid::now_v7().simple().to_string()[20..]
+    );
+    trovato_kernel::models::SiteConfig::set_for_tenant(&app.db, "site_name", json!(name), tenant)
+        .await
+        .expect("the blog's name");
+    // Registered after the blog's own, so it runs before the blog goes.
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM mail_outbox WHERE tenant_id = $1")
+            .bind(tenant)
+            .execute(&db)
+            .await;
+    });
+    MailBlog {
+        host,
+        tenant,
+        machine,
+        name,
+    }
+}
+
+/// An account on `blog` with an address of its own, removed with the test.
+async fn mail_member(app: &TestApp, blog: &MailBlog, prefix: &str) -> (Uuid, String, String) {
+    let name = common::username(prefix);
+    let address = format!("{name}@member.bg39.example.test");
+    app.create_test_user(&name, PASSWORD, &address).await;
+    app.put_account_on_host(&name, &blog.host).await;
+    let id = common::user_id_of(app, &name).await;
+    forget_mail_of(app, &address);
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    (id, name, address)
+}
+
+/// Remove the mail queued for `address` when the test ends.
+fn forget_mail_of(app: &TestApp, address: &str) {
+    let (db, address) = (app.db.clone(), address.to_string());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM mail_outbox WHERE recipient = $1")
+            .bind(&address)
+            .execute(&db)
+            .await;
+    });
+}
+
+/// A message as one string: folded lines joined, quoted printable undone.
+fn flat(message: &Envelope) -> String {
+    message
+        .data
+        .replace("=\r\n", "")
+        .replace("=\n", "")
+        .replace("\r\n ", " ")
+        .replace("=3D", "=")
+}
+
+/// Send what is queued for `address` and return the last message it got.
+async fn delivered(f: &MailFixture, address: &str) -> String {
+    // Some mail is queued after the answer, from a task of its own.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM mail_outbox WHERE recipient = $1 AND status = 'queued'",
+    )
+    .bind(address)
+    .fetch_one(&f.app.db)
+    .await
+    .unwrap()
+        == 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no mail queued for {address}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    f.app.deliver_mail_to(&[address]).await;
+    let message = f
+        .sink
+        .messages()
+        .into_iter()
+        .rfind(|m| m.recipients.iter().any(|r| r.contains(address)))
+        .unwrap_or_else(|| panic!("no mail reached {address}"));
+    flat(&message)
+}
+
+/// The first link in `mail` whose path starts with `prefix`, as
+/// `(origin, path)`.
+fn link_with(mail: &str, prefix: &str) -> (String, String) {
+    let at = mail
+        .find(prefix)
+        .unwrap_or_else(|| panic!("no {prefix} link in the mail: {mail}"));
+    let start = mail[..at]
+        .rfind(|c: char| c.is_whitespace() || c == '"' || c == '<')
+        .map_or(0, |i| i + 1);
+    let path: String = mail[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_'))
+        .collect();
+    (mail[start..at].to_string(), path)
+}
+
+/// `mail` names `own` and nothing else: its link opens on `own`'s address,
+/// and neither another blog, the network nor `SITE_URL` appears.
+fn assert_names_only(f: &MailFixture, mail: &str, own: &MailBlog, others: &[&MailBlog]) {
+    assert!(
+        mail.contains(&format!("://{}/", own.host)),
+        "a link on {}: {mail}",
+        own.host
+    );
+    assert!(
+        mail.contains(&own.name),
+        "the mail names {}: {mail}",
+        own.name
+    );
+    for other in others {
+        assert!(
+            !mail.contains(&other.host),
+            "{} appears: {mail}",
+            other.host
+        );
+        assert!(
+            !mail.contains(&other.name),
+            "{} appears: {mail}",
+            other.name
+        );
+    }
+    assert!(
+        !mail.contains(NETWORK_HOST),
+        "the network host appears: {mail}"
+    );
+    let site = url::Url::parse(&f.app.state.runtime().site_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .expect("SITE_URL has a host");
+    assert!(
+        !mail.contains(&format!("://{site}")),
+        "SITE_URL appears: {mail}"
+    );
+}
+
+/// Registration open for the length of the test.
+async fn open_mail_registration(app: &TestApp) {
+    use trovato_kernel::models::{RegistrationMode, SiteConfig};
+    common::hold_until_cleanup(MAIL_TURN.lock().await);
+    let mut saved = Vec::new();
+    for key in ["user_registration", "allow_user_registration"] {
+        saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));
+    }
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        for (key, value) in saved {
+            match value {
+                Some(value) => {
+                    let _ = SiteConfig::set(&db, key, value).await;
+                }
+                None => {
+                    let _ = SiteConfig::delete(&db, key).await;
+                }
+            }
+        }
+    });
+    RegistrationMode::Open
+        .save(&app.db)
+        .await
+        .expect("open registration");
+}
+
+/// Sign up as `name` on `host`.
+async fn sign_up_on(app: &TestApp, host: &str, name: &str, address: &str) {
+    let ip = common::test_ip_for(name);
+    app.state.rate_limiter().reset("register", &ip).await.ok();
+    let response = app
+        .request(
+            Request::post("/user/register/json")
+                .header(header::HOST, host)
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", &ip)
+                .body(Body::from(
+                    json!({
+                        "username": name,
+                        "mail": address,
+                        "password": "correct-horse-battery-staple",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    let status = response.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "sign up on {host}: {}",
+        text_of(response).await
+    );
+}
+
+/// Ask for a password reset for `address` on `host`.
+async fn ask_reset_on(app: &TestApp, host: &str, address: &str) {
+    let ip = common::test_ip_for(address);
+    let limiter = app.state.rate_limiter();
+    limiter.reset("recovery", &ip).await.ok();
+    limiter
+        .reset("recovery", &format!("password-reset:{ip}"))
+        .await
+        .ok();
+    limiter
+        .reset("reset_mail", &address.to_lowercase())
+        .await
+        .ok();
+    let response = app
+        .request(
+            Request::post("/user/password-reset")
+                .header(header::HOST, host)
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", &ip)
+                .body(Body::from(json!({ "email": address }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "ask a reset on {host}");
+}
+
+/// Two blogs, the first one's owner being a network administrator.
+async fn two_mail_blogs(f: &MailFixture, label: &str) -> (MailBlog, MailBlog) {
+    let (owner, _) = admin_on(&f.app, NETWORK_HOST).await;
+    let a = mail_blog(&f.app, &format!("{label}a"), owner).await;
+    let b = mail_blog(&f.app, &format!("{label}b"), owner).await;
+    (a, b)
+}
+
+#[test]
+fn a_signup_on_a_blog_mails_a_verification_link_on_that_blog() {
+    run_test(async {
+        let f = mail_fixture();
+        let (a, b) = two_mail_blogs(f, "bg39su").await;
+        open_mail_registration(&f.app).await;
+        let name = common::username("bg39signup");
+        let address = format!("{name}@member.bg39.example.test");
+        forget_mail_of(&f.app, &address);
+        let db = f.app.db.clone();
+        let who = name.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(&who)
+                .execute(&db)
+                .await;
+        });
+
+        sign_up_on(&f.app, &a.host, &name, &address).await;
+        let mail = delivered(f, &address).await;
+        assert_names_only(f, &mail, &a, &[&b]);
+        let (origin, path) = link_with(&mail, "/user/verify/");
+        assert!(
+            origin.ends_with(&a.host),
+            "the link opens on {}: {origin}",
+            a.host
+        );
+
+        let (status, page) = get_on(&f.app, &a.host, &path).await;
+        assert!(
+            status.is_success() || status.is_redirection(),
+            "the link works on {}: {status} {page}",
+            a.host
+        );
+    });
+}
+
+#[test]
+fn a_password_reset_asked_on_a_blog_mails_a_link_that_works_there() {
+    run_test(async {
+        let f = mail_fixture();
+        let (a, b) = two_mail_blogs(f, "bg39pr").await;
+        let (_, _, address) = mail_member(&f.app, &a, "bg39reset").await;
+
+        ask_reset_on(&f.app, &a.host, &address).await;
+        let mail = delivered(f, &address).await;
+        assert_names_only(f, &mail, &a, &[&b]);
+        let (_, path) = link_with(&mail, "/user/password-reset/");
+        let (status, page) = get_on(&f.app, &a.host, &path).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the link works on {}: {page}",
+            a.host
+        );
+    });
+}
+
+#[test]
+fn an_administrators_account_mail_names_the_blog_it_was_sent_from() {
+    run_test(async {
+        let f = mail_fixture();
+        let (a, b) = two_mail_blogs(f, "bg39ad").await;
+        let (_, cookies) = admin_on(&f.app, &a.host).await;
+        let name = common::username("bg39made");
+        let address = format!("{name}@member.bg39.example.test");
+        forget_mail_of(&f.app, &address);
+        let db = f.app.db.clone();
+        let who = name.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(&who)
+                .execute(&db)
+                .await;
+        });
+
+        let (status, body) = send(
+            &f.app,
+            &a.host,
+            &cookies,
+            Method::POST,
+            "/admin/people/add",
+            Some(RowBody::RenderedForm {
+                page: "/admin/people/add".to_string(),
+                form_id: "user_form".to_string(),
+                fields: format!(
+                    "name={name}&mail={}&password=correct-horse-battery-staple&status=1&notify=1",
+                    urlencoding::encode(&address)
+                ),
+            }),
+        )
+        .await;
+        assert!(
+            status.is_success() || status.is_redirection(),
+            "create the account: {status} {body}"
+        );
+        let mail = delivered(f, &address).await;
+        assert_names_only(f, &mail, &a, &[&b]);
+        let (_, path) = link_with(&mail, "/user/password-reset/");
+        let (status, page) = get_on(&f.app, &a.host, &path).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the link works on {}: {page}",
+            a.host
+        );
+    });
+}
+
+#[test]
+fn a_plugin_mail_to_a_user_on_a_blog_unsubscribes_on_that_blog() {
+    run_test(async {
+        let f = mail_fixture();
+        let app = &f.app;
+        common::hold_until_cleanup(MAIL_TURN.lock().await);
+        let db = app.db.clone();
+        defer_cleanup(move || async move { restore_mail_plugin(&db).await });
+        let (a, b) = two_mail_blogs(f, "bg39un").await;
+        let (caller, _, _) = mail_member(app, &a, "bg39caller").await;
+        let (target, _, address) = mail_member(app, &a, "bg39target").await;
+        let raw = common::tool_token(app, caller).await;
+        let limiter = app.state.rate_limiter();
+        limiter
+            .reset("mail_users", &format!("plugin:{MAIL_PLUGIN}"))
+            .await
+            .ok();
+        limiter
+            .reset(
+                "mail_recipient",
+                &format!("plugin:{MAIL_PLUGIN}:user:{target}"),
+            )
+            .await
+            .ok();
+
+        let response = app
+            .request(
+                Request::post("/api/v1/tools/test_members_mail_user")
+                    .header(header::HOST, &a.host)
+                    .header(header::AUTHORIZATION, format!("Bearer {raw}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", common::test_ip_for(&address))
+                    .body(Body::from(
+                        json!({
+                            "user_id": target.to_string(),
+                            "subject": "A note from your blog",
+                            "body": "Hello",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        let status = response.status();
+        let answer = text_of(response).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer.contains("\"sent\":true"), "{answer}");
+
+        let mail = delivered(f, &address).await;
+        assert_names_only(f, &mail, &a, &[&b]);
+        let (origin, path) = link_with(&mail, "/user/mail/unsubscribe/");
+        assert!(
+            origin.ends_with(&a.host),
+            "the link opens on {}: {origin}",
+            a.host
+        );
+        let header_line = mail
+            .lines()
+            .find(|line| line.starts_with("List-Unsubscribe: <"))
+            .unwrap_or_else(|| panic!("a List-Unsubscribe header: {mail}"));
+        assert!(
+            header_line.contains(&format!("://{}{path}>", a.host)),
+            "the header names {}: {header_line}",
+            a.host
+        );
+
+        let (status, page) = get_on(app, &a.host, &path).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let response = app
+            .request(
+                Request::post(&path)
+                    .header(header::HOST, &a.host)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", common::test_ip_for(&address))
+                    .body(Body::from("List-Unsubscribe=One-Click"))
+                    .unwrap(),
+            )
+            .await;
+        let status = response.status();
+        let page = text_of(response).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let opted_out: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT opted_out_at FROM user_mail_preference WHERE user_id = $1 AND plugin = $2",
+        )
+        .bind(target)
+        .bind(MAIL_PLUGIN)
+        .fetch_one(&app.db)
+        .await
+        .expect("the preference row");
+        assert!(opted_out.is_some(), "unsubscribing on {} works", a.host);
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM user_mail_preference WHERE user_id = $1")
+                .bind(target)
+                .execute(&db)
+                .await;
+        });
+    });
+}
+
+#[test]
+fn a_group_invitation_and_the_my_groups_link_open_on_the_blog() {
+    use trovato_kernel::group::{GroupRole, GroupType, GroupVisibility, JoinPolicy, RoleScope};
+    run_test(async {
+        let f = mail_fixture();
+        let app = &f.app;
+        let (a, b) = two_mail_blogs(f, "bg39gr").await;
+        let (manager_id, _, manager_mail) = mail_member(app, &a, "bg39mgr").await;
+        let (invitee_id, _, invitee_mail) = mail_member(app, &a, "bg39inv").await;
+        let (asker_id, _, _) = mail_member(app, &a, "bg39ask").await;
+        let manager = UserContext::authenticated(manager_id, vec!["publish content".to_string()])
+            .with_roles(vec!["authenticated user".to_string()]);
+        let asker = UserContext::authenticated(asker_id, vec![])
+            .with_roles(vec!["authenticated user".to_string()]);
+
+        let machine = format!("bg39g{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let role = |name: &str, scope: RoleScope, admin: bool, permissions: &[&str]| GroupRole {
+            name: name.to_string(),
+            label: name.to_string(),
+            scope,
+            site_roles: if scope == RoleScope::Individual {
+                vec![]
+            } else {
+                vec!["authenticated user".to_string()]
+            },
+            admin,
+            permissions: permissions.iter().map(|p| p.to_string()).collect(),
+        };
+        let mut group_type = GroupType::new(&machine, "BG39 team", GroupVisibility::Public);
+        group_type.join_policy = JoinPolicy::Request;
+        group_type.creator_roles = vec!["manager".to_string()];
+        group_type.roles = vec![
+            role("visitor", RoleScope::Outsider, false, &["view group"]),
+            role("member", RoleScope::Insider, false, &["view group"]),
+            role("manager", RoleScope::Individual, true, &[]),
+        ];
+        app.state
+            .groups()
+            .save_type(&group_type)
+            .await
+            .expect("group type");
+        let db = app.db.clone();
+        let type_name = machine.clone();
+        defer_cleanup(move || async move {
+            let _ = app.state.groups().delete_type(&type_name).await;
+            let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                .bind(&type_name)
+                .execute(&db)
+                .await;
+            let _ = trovato_kernel::models::ItemType::delete(&db, &type_name).await;
+        });
+
+        let on_a = scope_of(a.tenant);
+        let group = tenant_scope::scope(on_a, async {
+            let group = app
+                .state
+                .groups()
+                .create_group(&machine, "A team", 1, &manager)
+                .await
+                .expect("a group on A");
+            // A request to join mails the group's managers the members page.
+            app.state
+                .groups()
+                .request(group.id, &asker)
+                .await
+                .expect("ask to join");
+            group
+        })
+        .await;
+        let mail = delivered(f, &manager_mail).await;
+        assert_names_only(f, &mail, &a, &[&b]);
+        let (origin, path) = link_with(&mail, "/group/");
+        assert!(
+            origin.ends_with(&a.host),
+            "the group link opens on {}: {origin}",
+            a.host
+        );
+        assert_eq!(path, format!("/group/{}/members", group.id));
+
+        // An invitation links the "my groups" page.
+        group_type.join_policy = JoinPolicy::Invite;
+        app.state
+            .groups()
+            .save_type(&group_type)
+            .await
+            .expect("invite only");
+        tenant_scope::scope(on_a, async {
+            app.state
+                .groups()
+                .invite_by_name_or_email(group.id, &invitee_mail, &manager)
+                .await
+                .expect("invite")
+        })
+        .await;
+        let _ = invitee_id;
+        let mail = delivered(f, &invitee_mail).await;
+        assert_names_only(f, &mail, &a, &[&b]);
+        let (origin, path) = link_with(&mail, "/my-groups");
+        assert!(
+            origin.ends_with(&a.host),
+            "my groups opens on {}: {origin}",
+            a.host
+        );
+        assert_eq!(path, "/my-groups");
+    });
+}
+
+#[test]
+fn a_queued_mail_sent_by_a_worker_for_a_blog_links_that_blog() {
+    use trovato_kernel::services::email::NewMail;
+    run_test(async {
+        let f = mail_fixture();
+        let app = &f.app;
+        let (a, b) = two_mail_blogs(f, "bg39wk").await;
+        let (_, _, address) = mail_member(app, &a, "bg39job").await;
+        let email = app.state.email().expect("mail is configured").clone();
+
+        // What a background job of A queues: no request, only the job's blog.
+        let text = tenant_scope::for_job(Some(a.tenant), async {
+            let site = trovato_kernel::models::SiteConfig::site_name_here(&app.db)
+                .await
+                .expect("the blog's name");
+            let text = format!("From {site}: {}/user/data-export\n", email.link_base());
+            email
+                .queue_now(NewMail::account("bg39", &address, "A job's mail", &text))
+                .await
+                .expect("queue");
+            text
+        })
+        .await;
+        assert!(
+            !text.contains(&a.host),
+            "queued with the marker, not an address: {text}"
+        );
+        let mail = delivered(f, &address).await;
+        assert_names_only(f, &mail, &a, &[&b]);
+    });
+}
+
+#[test]
+fn every_link_uses_the_owners_own_domain_when_it_is_primary() {
+    run_test(async {
+        let f = mail_fixture();
+        let app = &f.app;
+        let (a, b) = two_mail_blogs(f, "bg39pd").await;
+        let (_, _, queued_early) = mail_member(app, &a, "bg39early").await;
+        let (_, _, later) = mail_member(app, &a, "bg39later").await;
+        let subdomain = a.host.clone();
+
+        // Asked on the subdomain while it is still the primary: the mail waits.
+        ask_reset_on(app, &subdomain, &queued_early).await;
+
+        // The owner's own domain is added and made primary.
+        let own = format!(
+            "own-{}.bg39.invalid",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
+        trovato_kernel::services::tenant_service::add_domain(
+            &app.db,
+            &a.machine,
+            &own,
+            Some(BASE_DOMAIN),
+            Some(NETWORK_HOST),
+        )
+        .await
+        .expect("add the owner's domain");
+        trovato_kernel::services::tenant_service::set_primary_domain(&app.db, &a.machine, &own)
+            .await
+            .expect("make it primary");
+        app.state
+            .tenant_domains()
+            .reload_from_db(&app.db)
+            .await
+            .expect("reload the directory");
+        wait_for_route(app, &own, a.tenant).await;
+        let owned = MailBlog {
+            host: own.clone(),
+            tenant: a.tenant,
+            machine: a.machine.clone(),
+            name: a.name.clone(),
+        };
+
+        // The mail minted while the subdomain was primary resolves the primary
+        // domain at send time.
+        let mail = delivered(f, &queued_early).await;
+        assert_names_only(f, &mail, &owned, &[&b]);
+        assert!(!mail.contains(&subdomain), "the subdomain appears: {mail}");
+        let (_, path) = link_with(&mail, "/user/password-reset/");
+        let (status, page) = get_on(app, &own, &path).await;
+        assert_eq!(status, StatusCode::OK, "the link works on {own}: {page}");
+
+        // An action that comes in on the subdomain links the primary too.
+        ask_reset_on(app, &subdomain, &later).await;
+        let mail = delivered(f, &later).await;
+        assert_names_only(f, &mail, &owned, &[&b]);
+        assert!(!mail.contains(&subdomain), "the subdomain appears: {mail}");
+    });
+}
