@@ -730,6 +730,21 @@ enum ExportAction {
         #[arg(long)]
         blog: Option<String>,
     },
+    /// Write the site's book outlines (`trovato_book`) as import records: the
+    /// item of every page, then the `book_page` records that place them
+    /// (`docs/design/import.md`, "Book outlines").
+    ///
+    /// The file imports into a site that has the pages' authors and content
+    /// types and `trovato_book` enabled, and importing it again changes nothing.
+    Books {
+        /// Write the records here instead of standard output.
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
+        /// Export this blog's outlines (its machine name) rather than the
+        /// network's own site's.
+        #[arg(long)]
+        blog: Option<String>,
+    },
     /// Write a blog's own accounts as `user` import records: id, name,
     /// address, display name, status and creation date, with no password and
     /// no roles. With `--blog`, that blog's accounts; without it, the
@@ -4197,6 +4212,12 @@ async fn run_export_command(action: ExportAction) -> Result<()> {
             let pool = db::create_pool(&config).await?;
             let scope = export_scope(&pool, blog.as_deref()).await?;
             let records = tenant_scope::scope(scope, import::export_groups(&pool)).await?;
+            write_export(&records, output)?;
+        }
+        ExportAction::Books { output, blog } => {
+            let pool = db::create_pool(&config).await?;
+            let scope = export_scope(&pool, blog.as_deref()).await?;
+            let records = tenant_scope::scope(scope, import::export_books(&pool)).await?;
             write_export(&records, output)?;
         }
         ExportAction::Users { output, blog } => {

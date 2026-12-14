@@ -14,6 +14,7 @@
 //! No route, API or plugin host function calls [`import`].
 
 mod alias;
+mod book;
 mod comment;
 mod export;
 mod file;
@@ -36,7 +37,7 @@ use crate::cache::generation::CacheKind;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
-pub use export::{export_groups, export_users};
+pub use export::{export_books, export_groups, export_users};
 pub use record::RECORD_TYPES;
 use record::Record;
 
@@ -195,6 +196,9 @@ pub(crate) struct Run<'a> {
     /// unchanged. A later `delete` naming one of these fails: a delete and a
     /// create of the same id in one file are refused, in either order.
     touched: HashSet<(&'static str, Uuid)>,
+    /// Whether `trovato_book`'s table exists, once a record has asked
+    /// ([`book`]); asking also takes the outline lock.
+    book_table: Option<bool>,
     /// `(kind, id)` a `delete` on an earlier line in this run removed or
     /// found already gone. A later create or change naming one of these
     /// fails, for the same reason.
@@ -218,6 +222,9 @@ pub(crate) struct Run<'a> {
     pub(crate) group_types: HashSet<(String, Option<Uuid>)>,
     /// Users whose memberships a group record wrote, for the same.
     pub(crate) group_users: HashSet<Uuid>,
+    /// `(line, item)` of every `book_page` record this run placed: the outlines
+    /// are checked as a whole once the file has been read ([`book::verify`]).
+    pub(crate) book_pages: Vec<(usize, Uuid)>,
 }
 
 /// What became of one record.
@@ -307,6 +314,8 @@ pub(crate) async fn import_from<R: BufRead>(
         warnings: Vec::new(),
         group_types: HashSet::new(),
         group_users: HashSet::new(),
+        book_pages: Vec::new(),
+        book_table: None,
     };
     let mut report = ImportReport {
         dry_run,
@@ -332,6 +341,7 @@ pub(crate) async fn import_from<R: BufRead>(
         let bucket = record.bucket().map_err(|e| fail(e.to_string()))?;
         let key = (bucket, record.id());
         let mut newly_touched = false;
+        let is_delete = matches!(record, Record::Delete(_));
         if let Record::Delete(_) = &record {
             if run.touched.contains(&key) {
                 return Err(fail(format!(
@@ -376,6 +386,9 @@ pub(crate) async fn import_from<R: BufRead>(
         if bucket == "item" && matches!(outcome, Outcome::Created | Outcome::Updated) {
             written_items.push(key.1);
         }
+        if bucket == "book_page" && !is_delete {
+            run.book_pages.push((number, key.1));
+        }
         let counts = report.counts.entry(bucket).or_default();
         match outcome {
             Outcome::Created => counts.created += 1,
@@ -384,6 +397,11 @@ pub(crate) async fn import_from<R: BufRead>(
             Outcome::Deleted => counts.deleted += 1,
         }
     }
+
+    // A page's parent may be written after it, so the outlines are checked
+    // with every record stored.
+    let outlines = std::mem::take(&mut run.book_pages);
+    book::verify(&mut run, &outlines).await?;
 
     // A record may name an item a later line creates: with all of them
     // stored, the items' references are written again.
@@ -578,6 +596,7 @@ async fn apply(run: &mut Run<'_>, record: Record) -> Result<Outcome> {
         Record::Membership(r) => group::import_membership(run, r).await,
         Record::Invitation(r) => group::import_invitation(run, r).await,
         Record::Relationship(r) => group::import_relationship(run, r).await,
+        Record::BookPage(r) => book::import_book_page(run, r).await,
         Record::Delete(r) => match record::delete_kind(&r.kind)? {
             "item" => item::delete_item(run, r.id).await,
             "comment" => comment::delete_comment(run, r.id).await,
@@ -585,6 +604,7 @@ async fn apply(run: &mut Run<'_>, record: Record) -> Result<Outcome> {
             "tile" => tile::delete_tile(run, r.id).await,
             "file" => file::delete_file(run, r.id).await,
             "user" => user::delete_user(run, r.id).await,
+            "book_page" => book::delete_book_page(run, r.id).await,
             other => unreachable!("record::delete_kind only returns a known kind: {other}"),
         },
     }
