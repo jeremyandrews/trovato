@@ -23,6 +23,9 @@
 #                         command and fail the step (210; 0 never stops).
 #   WATCHDOG_DRAIN        seconds to wait, once the command exits, for a
 #                         process it left behind to close its output (30).
+#   WATCHDOG_LINE_LIMIT   seconds a line of the machine's state may take
+#                         before it is cut short (15).
+#   WATCHDOG_DUMP_LIMIT   seconds a dump may take before it is cut short (45).
 #
 # The command's exit status is the watchdog's, except that a stopped command
 # exits 124 with an ::error:: naming what ran. Every line the command prints
@@ -50,7 +53,9 @@ BEAT="${WATCHDOG_HEARTBEAT:-60}"
 DUMP_BEFORE="${WATCHDOG_DUMP_BEFORE:-420}"
 STOP_BEFORE="${WATCHDOG_STOP_BEFORE:-210}"
 DRAIN="${WATCHDOG_DRAIN:-30}"
-for v in "$STARTED" "$LIMIT" "$BEAT" "$DUMP_BEFORE" "$STOP_BEFORE" "$DRAIN"; do
+LINE_LIMIT="${WATCHDOG_LINE_LIMIT:-15}"
+DUMP_LIMIT="${WATCHDOG_DUMP_LIMIT:-45}"
+for v in "$STARTED" "$LIMIT" "$BEAT" "$DUMP_BEFORE" "$STOP_BEFORE" "$DRAIN" "$LINE_LIMIT" "$DUMP_LIMIT"; do
   case "$v" in
     '' | *[!0-9]*) echo "::error::ci-watchdog: every WATCHDOG_ setting is a whole number of seconds, not '$v'" >&2; exit 2 ;;
   esac
@@ -213,18 +218,18 @@ monitor() { # monitor <pid>
     if [ "$LIMIT" -gt 0 ] && [ "$STOP_BEFORE" -gt 0 ] && [ "$now" -ge $((STARTED + LIMIT - STOP_BEFORE)) ]; then
       echo "::error::the watchdog stopped this step $STOP_BEFORE s before the job's ${LIMIT} s limit; still running: $(running)"
       echo stopped > "$STATE/stopped"
-      limited 45 dump "$pid" "$STOP_BEFORE s before the job limit: stopping the command so its log is kept"
-      pids=$(limited 15 tree "$pid" | awk '$1 ~ /^[0-9]+$/ { print $1 }')
+      limited "$DUMP_LIMIT" dump "$pid" "$STOP_BEFORE s before the job limit: stopping the command so its log is kept"
+      pids=$(limited "$LINE_LIMIT" tree "$pid" | awk '$1 ~ /^[0-9]+$/ { print $1 }')
       stop "$pid" "$pids"
       return 0
     fi
     if [ "$dumped" = 0 ] && [ "$LIMIT" -gt 0 ] && [ "$now" -ge $((STARTED + LIMIT - DUMP_BEFORE)) ]; then
-      limited 45 dump "$pid" "$DUMP_BEFORE s before the job limit"
+      limited "$DUMP_LIMIT" dump "$pid" "$DUMP_BEFORE s before the job limit"
       dumped=1
     fi
     if [ "$now" -ge "$next" ]; then
       echo "[watchdog $(stamp)] heartbeat: running $(running)"
-      limited 15 machine_line now
+      limited "$LINE_LIMIT" machine_line now
       next=$((now + BEAT))
     fi
   done
@@ -270,7 +275,7 @@ STARTED="$STARTED" STATE="$STATE" awk '
 FILTER=$!
 
 echo "[watchdog $(stamp)] watching: $*; job limit ${LIMIT} s, heartbeat every ${BEAT} s"
-limited 15 machine_line "at the start"
+limited "$LINE_LIMIT" machine_line "at the start"
 # In a process group of its own (job control on for this one job), so a
 # stop reaches every process the command started.
 set -m
@@ -304,7 +309,7 @@ fi
 wait "$FILTER" 2> /dev/null
 if [ -e "$STATE/stopped" ]; then rc=124; fi
 echo "[watchdog $(stamp)] the command exited $rc"
-limited 15 machine_line "at the end"
+limited "$LINE_LIMIT" machine_line "at the end"
 if [ -s "$STATE/low" ]; then
   read -r a sw rest < "$STATE/low"
   echo "[watchdog] least memory available: $a MiB (swap used $sw MiB) at $rest"

@@ -1516,7 +1516,8 @@ expect "watchdog: a command that exits on TERM is stopped" 0 guarded 120 env HAN
 expect "watchdog: and so is its child that ignores TERM" 0 gone "$WORK/wd/same.pid"
 expect "watchdog: and its child in a group of its own" 0 gone "$WORK/wd/own.pid"
 rm -f "$WORK/wd/df.pid"
-expect "watchdog: a probe that hangs and ignores TERM does not hold the stop" 0 guarded 240 env HANG=600 PATH="$WORK/wd/stuck:$PATH" \
+expect "watchdog: a probe that hangs and ignores TERM does not hold the stop" 0 guarded 120 env HANG=600 PATH="$WORK/wd/stuck:$PATH" \
+  WATCHDOG_LINE_LIMIT=2 WATCHDOG_DUMP_LIMIT=3 \
   WATCHDOG_JOB_STARTED="$(date +%s)" WATCHDOG_JOB_LIMIT=8 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 \
   bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" "$WORK/wd/log"
 if grep -q '^\[watchdog .*\] the command exited 124' "$WORK/wd/log"; then pass "watchdog: and the end is still reported, as stopped"; else fail "watchdog: and the end is still reported, as stopped"; sed 's/^/     /' "$WORK/wd/log"; fi
