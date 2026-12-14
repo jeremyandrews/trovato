@@ -286,7 +286,7 @@ fn admin() -> UserContext {
 }
 
 fn background() -> UserContext {
-    UserContext::background()
+    UserContext::system_unloaded()
 }
 
 fn anonymous() -> UserContext {

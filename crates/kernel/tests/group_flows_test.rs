@@ -966,7 +966,7 @@ fn an_administrator_adds_a_member_by_name_and_a_background_caller_may_not() {
             trovato_sdk::host_errors::ERR_GROUP_DENIED
         );
         assert_eq!(
-            host_group::add_relationship(services, &UserContext::background(), &gid, &add)
+            host_group::add_relationship(services, &UserContext::system_unloaded(), &gid, &add)
                 .await
                 .unwrap_err(),
             trovato_sdk::host_errors::ERR_GROUP_DENIED

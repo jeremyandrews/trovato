@@ -76,15 +76,15 @@ pub use crate::access::decide::{BYPASS_GROUP_ACCESS, GroupDecision};
 /// item check does not skip group facts for it, since `bypass group access`
 /// keeps what a group grants ([`skips_group_facts`]).
 pub fn bypasses(user: &UserContext) -> bool {
-    user.is_admin() || user.is_background() || user.has_permission(BYPASS_GROUP_ACCESS)
+    user.is_admin() || user.has_permission(BYPASS_GROUP_ACCESS)
 }
 
 /// Whether group facts cannot change the item check for `user`: the site
-/// administrator and the background principal, whom its first step allows,
-/// so a caller can skip gathering them. A holder of `bypass group access`
+/// administrator, whom its first step allows, so a caller can skip gathering
+/// them. A holder of `bypass group access`
 /// is not one: a group may still allow them what site rules do not.
 pub fn skips_group_facts(user: &UserContext) -> bool {
-    user.is_admin() || user.is_background()
+    user.is_admin()
 }
 
 /// The viewer as group roles see them.
@@ -811,7 +811,7 @@ fn predicate_sql(
     let governed_template = format!("({})", governed.join(" OR "));
     let governed_values = g.params.values;
 
-    if viewer.admin || viewer.background || !rule::has_permission(viewer, BYPASS_GROUP_ACCESS) {
+    if viewer.admin || !rule::has_permission(viewer, BYPASS_GROUP_ACCESS) {
         return Some(GroupPredicate {
             template,
             values,

@@ -234,13 +234,13 @@ fn a_background_call_needs_item_background() {
         // Declared: the queue worker may convert any stored file.
         let app = capable();
         let (owner, file) = owner_with_docx(app).await;
-        let out = call(app, UserContext::background(), &file.to_string(), "").await;
+        let out = call(app, UserContext::system_unloaded(), &file.to_string(), "").await;
         let ok = out.get("ok").unwrap_or_else(|| panic!("a refusal: {out}"));
         assert!(ok["markdown"].as_str().unwrap().contains("Annual Report"));
         // A file that does not exist is `not-found` there: no user to protect.
         let out = call(
             app,
-            UserContext::background(),
+            UserContext::system_unloaded(),
             &Uuid::now_v7().to_string(),
             "",
         )
@@ -251,7 +251,7 @@ fn a_background_call_needs_item_background() {
         // Not declared: the same call is denied.
         let app = without_capability();
         let (owner, file) = owner_with_docx(app).await;
-        let out = call(app, UserContext::background(), &file.to_string(), "").await;
+        let out = call(app, UserContext::system_unloaded(), &file.to_string(), "").await;
         assert_eq!(out["error"], "denied", "{out}");
         assert_eq!(out["code"], host_errors::ERR_DOC_DENIED);
         // A request in the same app still works for the owner.

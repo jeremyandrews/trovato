@@ -1,0 +1,201 @@
+-- BG95: explicit principals.
+--
+-- Background work acts as a real `system` service account, and the content of a
+-- deleted account belongs to a real `deleted user` account. Neither is
+-- identified by a special id: a column says what an account is, and a row says
+-- who holds it, per tenant.
+--
+-- Expand only. The previous release keeps working on this schema: it still
+-- writes the nil id as an author, which stays a valid row until a later
+-- release drops the anonymous account (the contract step).
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS service_kind VARCHAR(16) NULL;
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_service_kind_check;
+ALTER TABLE users ADD CONSTRAINT users_service_kind_check
+    CHECK (service_kind IS NULL OR service_kind IN ('system', 'deleted'));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_service_kind
+    ON users (tenant_id, service_kind) WHERE service_kind IS NOT NULL;
+
+-- The `system` role: exactly what background work needs, derived from what the
+-- cron, queue and plugin background paths do. An operator edits it like any
+-- role at /admin/people/permissions.
+INSERT INTO roles (id, name) VALUES (gen_random_uuid(), 'system')
+    ON CONFLICT (name) DO NOTHING;
+INSERT INTO role_permissions (role_id, permission)
+SELECT r.id, p.permission
+FROM roles r
+CROSS JOIN (VALUES
+    ('access content'),
+    ('search content'),
+    ('create content'),
+    ('view any content'),
+    ('create any content'),
+    ('edit any content'),
+    ('delete any content'),
+    ('bypass group access'),
+    ('publish content'),
+    ('administer content'),
+    ('view revisions'),
+    ('delete revisions'),
+    ('view latest version'),
+    ('set item retention'),
+    ('set item comment status'),
+    ('use page builder'),
+    ('use editorial transition create_new_draft'),
+    ('use editorial transition publish'),
+    ('use editorial transition archive'),
+    ('use editorial transition archived_draft'),
+    ('use editorial transition archived_published')
+) AS p (permission)
+WHERE r.name = 'system' AND r.tenant_id IS NULL
+ON CONFLICT DO NOTHING;
+
+-- Give `tenant` its `system` and `deleted user` accounts, and a blog its
+-- `system` role. Accounts are blocked and carry no password: nobody signs in
+-- as them. Idempotent.
+CREATE OR REPLACE FUNCTION seed_principals(tenant UUID) RETURNS VOID
+LANGUAGE plpgsql AS $$
+DECLARE
+    net CONSTANT UUID := '0193a5a0-0001-7000-8000-000000000001';
+    sys_id UUID;
+    blog_role UUID;
+    kind TEXT;
+    wanted TEXT;
+    taken TEXT;
+BEGIN
+    FOREACH kind IN ARRAY ARRAY['system', 'deleted'] LOOP
+        IF NOT EXISTS (SELECT 1 FROM users WHERE tenant_id = tenant AND service_kind = kind) THEN
+            wanted := CASE kind WHEN 'system' THEN 'system' ELSE 'deleted user' END;
+            taken := wanted;
+            IF EXISTS (SELECT 1 FROM users WHERE tenant_id = tenant AND LOWER(name) = LOWER(wanted)) THEN
+                taken := wanted || ' (service)';
+            END IF;
+            INSERT INTO users (id, name, pass, mail, is_admin, status, tenant_id, service_kind)
+            VALUES (gen_random_uuid(), taken, '', '', FALSE, 0, tenant, kind);
+        END IF;
+    END LOOP;
+
+    INSERT INTO user_tenant (user_id, tenant_id, is_active)
+    SELECT id, tenant, TRUE FROM users WHERE tenant_id = tenant AND service_kind IS NOT NULL
+    ON CONFLICT DO NOTHING;
+
+    SELECT id INTO sys_id FROM users WHERE tenant_id = tenant AND service_kind = 'system';
+    IF tenant = net THEN
+        INSERT INTO user_roles (user_id, role_id)
+        SELECT sys_id, r.id FROM roles r WHERE r.name = 'system' AND r.tenant_id IS NULL
+        ON CONFLICT DO NOTHING;
+    ELSE
+        INSERT INTO roles (id, name, tenant_id, local_name)
+        VALUES (gen_random_uuid(), 'system@' || tenant::text, tenant, 'system')
+        ON CONFLICT (name) DO NOTHING;
+        SELECT id INTO blog_role FROM roles WHERE tenant_id = tenant AND local_name = 'system';
+        INSERT INTO role_permissions (role_id, permission)
+        SELECT blog_role, rp.permission
+        FROM role_permissions rp JOIN roles n ON n.id = rp.role_id
+        WHERE n.name = 'system' AND n.tenant_id IS NULL
+          AND blog_implicit_role_may_hold(rp.permission)
+        ON CONFLICT DO NOTHING;
+        INSERT INTO user_tenant_role (user_id, tenant_id, role_id)
+        VALUES (sys_id, tenant, blog_role)
+        ON CONFLICT DO NOTHING;
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION tenant_seed_principals() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM seed_principals(NEW.id);
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS tenant_seed_principals ON tenant;
+CREATE TRIGGER tenant_seed_principals
+    AFTER INSERT ON tenant
+    FOR EACH ROW EXECUTE FUNCTION tenant_seed_principals();
+
+SELECT seed_principals(id) FROM tenant;
+
+-- A revision's author may be reattributed to a service account (the deleted
+-- user), or away from the nil id; nothing else about a revision changes.
+CREATE OR REPLACE FUNCTION prevent_item_revision_update()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF OLD.author_id <> NEW.author_id
+       AND (to_jsonb(NEW) - 'author_id') = (to_jsonb(OLD) - 'author_id')
+       AND (
+            NEW.author_id = '00000000-0000-0000-0000-000000000000'::uuid
+            OR OLD.author_id = '00000000-0000-0000-0000-000000000000'::uuid
+            OR EXISTS (SELECT 1 FROM users WHERE id = NEW.author_id AND service_kind IS NOT NULL)
+       )
+    THEN
+        RETURN NEW;
+    END IF;
+
+    RAISE EXCEPTION 'item_revision rows are immutable — the only permitted update is reattributing author_id when the author''s account is deleted';
+END;
+$$ LANGUAGE plpgsql;
+
+-- Rows authored by the nil id move to the account that holds them, by
+-- provenance. An item with no revision at all was written by the config
+-- importer (which writes none) and goes to `system`; everything else, deleted
+-- accounts' content and what has no provenance, goes to `deleted user`. A row
+-- belongs to its own tenant's accounts.
+CREATE TEMP TABLE bg95_moved (what TEXT, target TEXT, n BIGINT) ON COMMIT DROP;
+DO $$
+DECLARE
+    nil CONSTANT UUID := '00000000-0000-0000-0000-000000000000';
+    n BIGINT;
+BEGIN
+    UPDATE item i SET author_id = a.id
+    FROM users a
+    WHERE i.author_id = nil AND a.tenant_id = i.tenant_id AND a.service_kind = 'system'
+      AND NOT EXISTS (SELECT 1 FROM item_revision r WHERE r.item_id = i.id);
+    GET DIAGNOSTICS n = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('item', 'system', n);
+
+    UPDATE item i SET author_id = a.id
+    FROM users a
+    WHERE i.author_id = nil AND a.tenant_id = i.tenant_id AND a.service_kind = 'deleted';
+    GET DIAGNOSTICS n = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('item', 'deleted user', n);
+
+    UPDATE item_revision r SET author_id = a.id
+    FROM users a
+    WHERE r.author_id = nil AND a.tenant_id = r.tenant_id AND a.service_kind = 'deleted';
+    GET DIAGNOSTICS n = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('item_revision', 'deleted user', n);
+
+    UPDATE comment c SET author_id = a.id
+    FROM users a
+    WHERE c.author_id = nil AND a.tenant_id = c.tenant_id AND a.service_kind = 'deleted';
+    GET DIAGNOSTICS n = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('comment', 'deleted user', n);
+
+    -- A file the config importer wrote is one an item it wrote shows.
+    UPDATE file_managed f SET owner_id = a.id
+    FROM users a
+    WHERE f.owner_id = nil AND a.tenant_id = f.tenant_id AND a.service_kind = 'system'
+      AND EXISTS (SELECT 1 FROM file_reference fr JOIN item i ON i.id = fr.item_id
+                  WHERE fr.file_id = f.id AND i.author_id = a.id)
+      AND NOT EXISTS (SELECT 1 FROM file_reference fr JOIN item i ON i.id = fr.item_id
+                      WHERE fr.file_id = f.id AND i.author_id <> a.id);
+    GET DIAGNOSTICS n = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('file_managed', 'system', n);
+
+    UPDATE file_managed f SET owner_id = a.id
+    FROM users a
+    WHERE f.owner_id = nil AND a.tenant_id = f.tenant_id AND a.service_kind = 'deleted';
+    GET DIAGNOSTICS n = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('file_managed', 'deleted user', n);
+
+    UPDATE config_revision c SET author_id = a.id
+    FROM users a
+    WHERE c.author_id = nil AND a.tenant_id = c.tenant_id AND a.service_kind = 'system';
+    GET DIAGNOSTICS n = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('config_revision', 'system', n);
+
+    RAISE NOTICE 'BG95 moved: %', (SELECT string_agg(what || ' -> ' || target || ': ' || n, ', ') FROM bg95_moved);
+END;
+$$;

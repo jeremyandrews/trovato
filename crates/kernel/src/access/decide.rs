@@ -86,14 +86,17 @@ pub struct AccessFacts {
 /// The viewer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewerFacts {
-    /// Their user id (nil for the anonymous visitor and the background
-    /// principal).
+    /// The account they act as. Names no account for the anonymous visitor: who
+    /// is acting is [`ViewerFacts::authenticated`] and
+    /// [`ViewerFacts::background`], never this id.
     pub id: Uuid,
     /// Signed in.
     pub authenticated: bool,
     /// The site administrator (the `users.is_admin` column).
     pub admin: bool,
-    /// The kernel's background principal (cron and the queue worker).
+    /// The kernel's background principal, the `system` service account (cron and
+    /// the queue worker). It bypasses nothing: it holds its role's grants, and it
+    /// is never the author of anything ([`ViewerFacts::is_author`]).
     pub background: bool,
     /// The site permissions their roles grant.
     pub permissions: Vec<String>,
@@ -371,7 +374,9 @@ pub fn decide_item_access(facts: &AccessFacts) -> AccessDecision {
 
 /// Step 1: the administrator and the background principal.
 pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
-    (facts.viewer.admin || facts.viewer.background)
+    facts
+        .viewer
+        .admin
         .then_some(AccessDecision::allow(AccessStep::Bypass))
 }
 
@@ -474,7 +479,7 @@ pub fn step_roles(facts: &AccessFacts) -> AccessDecision {
     // and only to a signed in viewer: the anonymous visitor is nobody's
     // author, though their nil id matches the author of every config
     // imported item (B378).
-    if facts.viewer.authenticated && facts.viewer.id == facts.item.author_id {
+    if facts.viewer.is_author(facts.item.author_id) {
         if ROLE_GRANTS.iter().filter(|g| g.own).any(held) {
             return AccessDecision::allow(AccessStep::RoleOwn);
         }
@@ -591,19 +596,19 @@ pub const ROLE_GRANTS: [RoleGrant; 5] = [
 
 /// Whether `viewer` skips group rules.
 pub fn bypasses_groups(viewer: &ViewerFacts) -> bool {
-    viewer.admin || viewer.background || has_permission(viewer, BYPASS_GROUP_ACCESS)
+    viewer.admin || has_permission(viewer, BYPASS_GROUP_ACCESS)
 }
 
 /// What group rules say about the operation on the item for the viewer.
 ///
-/// - Skipped entirely by the site administrator and the background
-///   principal, whom step 1 has already allowed.
+/// - Skipped entirely by the site administrator, whom step 1 has already allowed.
+///   The background principal is governed like anyone else.
 /// - For a holder of `bypass group access`, the answer any viewer would get
 ///   with its Deny dropped (`exempt`): the permission exempts them from
 ///   group rules but keeps what a group role grants them.
 /// - Everyone else gets `governed_decision`.
 pub fn group_decision(facts: &AccessFacts) -> GroupDecision {
-    if facts.viewer.admin || facts.viewer.background {
+    if facts.viewer.admin {
         return GroupDecision::Ungoverned;
     }
     exempt(
@@ -745,7 +750,7 @@ fn meets(facts: &AccessFacts, cond: Cond) -> bool {
         Cond::Published => facts.item.published,
         Cond::Unpublished => !facts.item.published,
         // The anonymous visitor is nobody's author.
-        Cond::Own => facts.viewer.authenticated && facts.item.author_id == facts.viewer.id,
+        Cond::Own => facts.viewer.is_author(facts.item.author_id),
     }
 }
 
@@ -968,6 +973,22 @@ pub fn stage_is_internal(stage: &StageFacts) -> bool {
 // ---------------------------------------------------------------------------
 // Building facts from the kernel's own types
 // ---------------------------------------------------------------------------
+
+impl ViewerFacts {
+    /// Whether the viewer is a signed in person: the only kind of viewer that is
+    /// ever the author of a row. False for the anonymous visitor and for the
+    /// background principal.
+    pub fn signed_in_person(&self) -> bool {
+        self.authenticated && !self.background
+    }
+
+    /// Whether the viewer is the author (or owner) named by `author`: the one
+    /// ownership check, false for every viewer that is not a signed in person
+    /// (B378).
+    pub fn is_author(&self, author: Uuid) -> bool {
+        self.signed_in_person() && self.id == author
+    }
+}
 
 impl ViewerFacts {
     /// The viewer facts of `user`.

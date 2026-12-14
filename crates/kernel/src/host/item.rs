@@ -70,17 +70,13 @@ use crate::tap::UserContext;
 ///
 /// A request-scoped call acts as the user the plugin is handling the request
 /// for, anonymous included, because that is whose authority the plugin is
-/// borrowing. A background call has no such user, so it acts with kernel
-/// authority only if the plugin declared that it needs to, and is refused
-/// otherwise.
+/// borrowing. A background call has no such user, so it acts as the `system`
+/// account, holding its role's grants, only if the plugin declared that it
+/// needs to, and is refused otherwise.
 enum Acting {
     /// Decide as this user. Owned, because the `Caller` borrow does not
     /// survive the awaits that follow.
     As(Box<UserContext>),
-    /// Kernel authority: a background call from a plugin holding
-    /// `item_background`. Reads skip the decision; writes go to the service as
-    /// the background principal.
-    Kernel,
     /// Refuse: a background call from a plugin without the capability.
     BackgroundDenied,
 }
@@ -91,7 +87,6 @@ impl Acting {
     fn writer(&self) -> Option<UserContext> {
         match self {
             Self::As(user) => Some((**user).clone()),
-            Self::Kernel => Some(UserContext::background()),
             Self::BackgroundDenied => None,
         }
     }
@@ -105,7 +100,9 @@ fn acting_for(state: &PluginState) -> Acting {
         return Acting::As(Box::new(user.clone()));
     }
     if state.item_background {
-        Acting::Kernel
+        // The `system` account, holding what its role grants: the capability
+        // says the plugin may ask, the role says what the account may do.
+        Acting::As(Box::new(user.clone()))
     } else {
         Acting::BackgroundDenied
     }
@@ -224,7 +221,6 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     // id that does not exist.
                     let item = match &acting {
                         Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
-                        Acting::Kernel => loaded,
                         Acting::As(user) => match loaded {
                             None => None,
                             Some(item) => {
@@ -559,7 +555,6 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     // not allowed to see.
                     let visible = match &acting {
                         Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
-                        Acting::Kernel => fetched,
                         Acting::As(user) => {
                             let items = match decide_with(
                                 &caller.data().plugin_name,
@@ -712,7 +707,6 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let acting = acting_for(caller.data());
                     let user = match &acting {
                         Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
-                        Acting::Kernel => UserContext::background(),
                         Acting::As(user) => {
                             // `/search` refuses a viewer without both
                             // permissions; so does this.

@@ -242,7 +242,7 @@ fn an_aliased_model_is_priced_from_the_model_that_was_requested() {
             reqwest::Client::new(),
         )
         .with_plugin_runtime(dispatcher.runtime().clone());
-        let state = RequestState::new(UserContext::background(), services);
+        let state = RequestState::new(UserContext::system_unloaded(), services);
 
         let result = dispatcher
             .dispatch_to_plugin("tap_cron", "{}", FIXTURE, state)

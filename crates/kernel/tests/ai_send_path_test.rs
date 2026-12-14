@@ -252,7 +252,7 @@ fn the_plugin_path_refuses_a_private_ip_literal_base_url() {
             reqwest::Client::new(),
         )
         .with_plugin_runtime(dispatcher.runtime().clone());
-        let state = RequestState::new(UserContext::background(), services);
+        let state = RequestState::new(UserContext::system_unloaded(), services);
         let result = dispatcher
             .dispatch_to_plugin("tap_cron", "{}", "test_ai_background", state)
             .await
@@ -338,7 +338,7 @@ fn switches_refuse_plugin_ai_and_preserve_unrelated_http() {
             )
             .with_plugin_runtime(runtime.clone());
             for user in [
-                UserContext::background(),
+                UserContext::system_unloaded(),
                 UserContext::authenticated(
                     uuid::Uuid::new_v4(),
                     vec!["use ai".into(), "use ai chat".into()],
@@ -356,7 +356,7 @@ fn switches_refuse_plugin_ai_and_preserve_unrelated_http() {
                 if url == &other_url {
                     point_chat_at(app, "https://provider.example").await;
                 }
-                let state = RequestState::new(UserContext::background(), services.clone());
+                let state = RequestState::new(UserContext::system_unloaded(), services.clone());
                 let result = dispatcher
                     .dispatch_to_plugin(
                         "tap_cron",
@@ -937,7 +937,7 @@ fn plugin_http_to_other_hosts_survives_an_unreadable_switch() {
         let fetch = |services: RequestServices, url: String| {
             let dispatcher = &dispatcher;
             async move {
-                let state = RequestState::new(UserContext::background(), services);
+                let state = RequestState::new(UserContext::system_unloaded(), services);
                 let result = dispatcher
                     .dispatch_to_plugin(
                         "tap_cron",

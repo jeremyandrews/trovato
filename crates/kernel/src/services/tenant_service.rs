@@ -200,7 +200,7 @@ async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) 
     use crate::models::tenant::DEFAULT_TENANT_ID;
     let moved = sqlx::query(
         "UPDATE users SET tenant_id = $2 \
-         WHERE id = $1 AND tenant_id = $3 AND NOT is_admin AND id <> $4 \
+         WHERE id = $1 AND tenant_id = $3 AND NOT is_admin AND service_kind IS NULL \
            AND NOT EXISTS (SELECT 1 FROM user_roles WHERE user_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM item WHERE author_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM item_revision WHERE author_id = $1) \
@@ -212,7 +212,6 @@ async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) 
     .bind(source)
     .bind(tenant)
     .bind(DEFAULT_TENANT_ID)
-    .bind(Uuid::nil())
     .execute(&mut *tx)
     .await
     .context("failed to adopt the owner's account")?

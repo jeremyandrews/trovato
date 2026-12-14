@@ -35,7 +35,7 @@ pub const USE_PAGE_BUILDER: &str = "use page builder";
 
 /// Whether this writer may change a layout.
 pub fn may_edit_layout(user: &crate::tap::UserContext) -> bool {
-    user.is_background() || user.can(USE_PAGE_BUILDER)
+    user.can(USE_PAGE_BUILDER)
 }
 
 use std::collections::HashMap;

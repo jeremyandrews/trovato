@@ -347,7 +347,7 @@ async fn the_background_principal_writes_every_field() {
     // session or auth path, so this is not a channel a user can reach.
     let out = items
         .gate_field_writes(
-            &UserContext::background(),
+            &UserContext::system_unloaded(),
             "person",
             Some(&obj(&[("ssn", "999-99-9999")])),
             Some(&obj(&[("ssn", "123-45-6789")])),

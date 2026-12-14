@@ -1160,7 +1160,6 @@ impl TestApp {
         self.ensure_conference_type().await;
 
         let now = chrono::Utc::now().timestamp();
-        let nil_author = Uuid::nil();
         let live_stage = trovato_kernel::models::stage::LIVE_STAGE_ID;
 
         // One lock for the whole batch, so a concurrent seeder either sees all
@@ -1171,6 +1170,13 @@ impl TestApp {
             .execute(&mut *tx)
             .await
             .expect("take conference seed lock");
+        let author = trovato_kernel::models::user::User::service_account_id(
+            &mut *tx,
+            trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+            trovato_kernel::models::user::ServiceKind::System,
+        )
+        .await
+        .expect("the system account");
 
         let conferences = [
             (
@@ -1234,7 +1240,7 @@ impl TestApp {
             )
             .bind(item_id)
             .bind(title)
-            .bind(nil_author)
+            .bind(author)
             .bind(now)
             .bind(fields)
             .bind(live_stage)
@@ -1248,7 +1254,7 @@ impl TestApp {
             )
             .bind(rev_id)
             .bind(item_id)
-            .bind(nil_author)
+            .bind(author)
             .bind(title)
             .bind(fields)
             .bind(now)
@@ -1978,4 +1984,25 @@ pub async fn boot_with_plugins_enabled(
         .await
         .expect("release the boot lock");
     app
+}
+
+/// The principal of background work as a running site loads it: the `system`
+/// account holding the `system` role's grants.
+pub async fn system_context(pool: &PgPool) -> trovato_kernel::tap::UserContext {
+    trovato_kernel::services::system_account::context(pool)
+        .await
+        .expect("load the system account")
+}
+
+/// The network's `deleted user` account: the author of content kept from a
+/// deleted account.
+pub async fn deleted_user_id(pool: &PgPool) -> Uuid {
+    let mut conn = pool.acquire().await.expect("a connection");
+    trovato_kernel::models::user::User::service_account_id(
+        &mut conn,
+        trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+        trovato_kernel::models::user::ServiceKind::Deleted,
+    )
+    .await
+    .expect("the deleted user account")
 }

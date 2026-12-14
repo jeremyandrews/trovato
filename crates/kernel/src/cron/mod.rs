@@ -696,8 +696,11 @@ async fn run_queue_job_inner(
     // `services` comes from `CronService::background_services`, the builder
     // `tap_cron` uses too, so the rate limiter and the email service reach a
     // queue worker exactly as they reach cron.
-    let state = RequestState::new(crate::tap::UserContext::background(), services)
-        .with_invocation_sink(invocation_sink);
+    let state = RequestState::new(
+        crate::services::system_account::context_or_unloaded(&services.db).await,
+        services,
+    )
+    .with_invocation_sink(invocation_sink);
 
     let budget = dispatcher
         .runtime()
@@ -1986,7 +1989,7 @@ impl CronService {
                 // capability may call AI from `tap_cron`. The marker never
                 // reaches a web/session context.
                 let state = RequestState::new(
-                    crate::tap::UserContext::background(),
+                    crate::services::system_account::context_or_unloaded(&self.pool).await,
                     self.background_services(dispatcher),
                 );
                 if crate::background_fair::hosted() {
@@ -2379,19 +2382,21 @@ impl CronService {
             |site| {
                 let dispatcher = dispatcher.clone();
                 let ran = ran.clone();
-                let state = RequestState::new(
-                    crate::tap::UserContext::background(),
-                    self.background_services(&dispatcher),
-                );
+                let services = self.background_services(&dispatcher);
+                let pool = self.pool.clone();
                 async move {
                     let scope = crate::tenant_scope::Scope {
                         tenant: site,
                         network_host: site == crate::models::tenant::DEFAULT_TENANT_ID,
                     };
-                    let results = crate::tenant_scope::scope(
-                        scope,
-                        dispatcher.dispatch("tap_cron", input_json, state),
-                    )
+                    let results = crate::tenant_scope::scope(scope, async {
+                        // Inside the blog's scope: the blog's own `system` account.
+                        let state = RequestState::new(
+                            crate::services::system_account::context_or_unloaded(&pool).await,
+                            services,
+                        );
+                        dispatcher.dispatch("tap_cron", input_json, state).await
+                    })
                     .await;
                     if let Ok(mut ran) = ran.lock() {
                         ran.extend(
@@ -2968,7 +2973,7 @@ impl CronService {
         {
             return BTreeMap::new();
         }
-        let state = self.background_state(dispatcher);
+        let state = self.background_state(dispatcher).await;
         match dispatcher
             .dispatch_to_plugin("tap_queue_info", "{}", plugin_name, state)
             .await
@@ -2988,7 +2993,7 @@ impl CronService {
         input_json: &str,
     ) -> Option<crate::tap::DispatchOutcome> {
         let dispatcher = self.tap_dispatcher.as_ref()?;
-        let state = self.background_state(dispatcher);
+        let state = self.background_state(dispatcher).await;
         Some(
             dispatcher
                 .dispatch_to_plugin_outcome(tap_name, input_json, plugin_name, state)
@@ -3006,12 +3011,12 @@ impl CronService {
 
     /// Build a background `RequestState` for kernel-internal tap dispatch.
     ///
-    /// Carries the P11c / D-40 background principal so a plugin holding the
-    /// `ai_background` capability may call AI from `tap_queue_worker`; the marker
-    /// never reaches a web/session context.
-    fn background_state(&self, dispatcher: &Arc<TapDispatcher>) -> RequestState {
+    /// Carries the `system` service account (holding its role's grants) so a
+    /// plugin holding the `ai_background` capability may call AI from
+    /// `tap_queue_worker`; it never reaches a web/session context.
+    async fn background_state(&self, dispatcher: &Arc<TapDispatcher>) -> RequestState {
         RequestState::new(
-            crate::tap::UserContext::background(),
+            crate::services::system_account::context_or_unloaded(&self.pool).await,
             self.background_services(dispatcher),
         )
     }
@@ -3764,7 +3769,7 @@ mod tests {
             "the one gather service, not a copy"
         );
 
-        let state = cron.background_state(&dispatcher);
+        let state = cron.background_state(&dispatcher).await;
         assert!(state.user.is_background(), "still the background principal");
         let carried = state
             .services()

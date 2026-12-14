@@ -487,3 +487,28 @@ site's own types get them for the site's roles. The grid shows a name under
 provider and description; the set is the union. A type named `any`, `own` or
 `content` does not derive `{op} any content` or `{op} own content`, because
 those names are the site wide grants.
+
+## The `system` and `deleted user` accounts
+
+Two accounts exist on every install, and on every blog, that nobody signs in as.
+The people list marks them as service accounts and they cannot be deleted.
+
+- **`system`** is who cron, the queue worker, plugin background calls and the
+  command line act as. It holds the `system` role and nothing else: being
+  background grants no access. To change what background work may do, edit the
+  `system` role at `/admin/people/permissions` like any other role. A job that
+  starts failing with "access denied" after you removed a grant needs that grant
+  back. `trovato <command> --as <user>` runs a command as a named person with
+  exactly their access instead.
+- **`deleted user`** owns the content kept from deleted accounts (items,
+  revisions, comments, files), so deleting an account never takes the writing
+  with it and never assigns it to the anonymous visitor.
+
+### Upgrading
+
+The upgrade creates both accounts per site and per blog and moves every row that
+was authored by the old nil id: items with no revision (written by configuration
+import) to `system`, everything else to `deleted user`. The `system` role starts
+with exactly what background work needed before, so cron, the queue and plugin
+jobs keep working. If you restricted access in a way that relied on background
+work being unrestricted, grant it to the `system` role explicitly.

@@ -35,7 +35,6 @@ use uuid::Uuid;
 
 use crate::cache::generation::CacheKind;
 use crate::state::AppState;
-use crate::tap::UserContext;
 
 pub use export::{export_books, export_groups, export_users};
 pub use record::RECORD_TYPES;
@@ -293,7 +292,7 @@ pub(crate) async fn import_from<R: BufRead>(
         .await?
         .map(|l| l.id)
         .unwrap_or_else(|| "en".to_string());
-    let operator = UserContext::administrator(Uuid::nil(), Vec::new());
+    let operator = crate::services::operator::context(state).await?;
     let mut run = Run {
         state,
         tx: state

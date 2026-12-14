@@ -18,7 +18,6 @@ use uuid::Uuid;
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
-use crate::models::user::ANONYMOUS_USER_ID;
 use crate::models::{CreateUser, UpdateUser, User};
 use crate::routes::helpers::validate_username;
 use crate::services::audit::AuditTrail;
@@ -391,10 +390,10 @@ impl UserService {
         unique.sort_unstable();
         unique.dedup();
 
-        let found: HashMap<Uuid, String> = match self.find_many(&unique).await {
+        let found: HashMap<Uuid, (String, bool)> = match self.find_many(&unique).await {
             Ok(users) => users
                 .into_iter()
-                .map(|(id, u)| (id, u.shown_name().to_string()))
+                .map(|(id, u)| (id, (u.shown_name().to_string(), u.is_service())))
                 .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to load author names");
@@ -407,12 +406,12 @@ impl UserService {
             .into_iter()
             .map(|id| {
                 let view = match found.get(&id) {
-                    Some(name) if id != ANONYMOUS_USER_ID => AuthorView {
+                    Some((name, false)) => AuthorView {
                         name: name.clone(),
                         url: may_link.then(|| format!("/user/{id}")),
                     },
                     other => AuthorView {
-                        name: other.cloned().unwrap_or_else(|| {
+                        name: other.map(|(name, _)| name.clone()).unwrap_or_else(|| {
                             crate::models::user::ANONYMOUS_DISPLAY_NAME.to_string()
                         }),
                         url: None,
@@ -1279,6 +1278,7 @@ mod tests {
             data_retention_days: None,
             credential_grant: None,
             underlying_admin: false,
+            service_kind: None,
             pass_changed: None,
             tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,
         }
