@@ -301,3 +301,52 @@ tests 6 to 9.
 | 151472129238 | 2 | 3m26s bins, 6m22s integration | 10m04s | 6m55s |
 | 151472129181 | 3 | 10m15s | 10m25s | 9m44s |
 | 151472129879 | 4 | 8m14s | 8m16s | 6m20s |
+
+## What the watchdog showed on the old build
+
+The first commit of B575f only wrapped the step in `scripts/ci-watchdog.sh`
+and changed nothing else. Three shards of run 49259781126 (head `32b3cd3e3`,
+one binary per target as before):
+
+| Job | Shard | Job time | Integration build | Least memory available | Disk free, step start to end |
+| --- | --- | --- | --- | --- | --- |
+| 151550555551 | 2 | 21m18s | 3m24s bins, 5m19s integration | 7741 MiB, no swap | 101 GiB to 38 GiB |
+| 151550555423 | 3 | 22m01s | 10m04s | 7736 MiB, no swap | 101 GiB to 38 GiB |
+| 151550555505 | 4 | 23m12s | 9m23s | 7842 MiB, no swap | 101 GiB to 40 GiB |
+
+Memory was never short (a 16 GB runner kept 7.7 GB free at the build's
+peak), so the lost runners were not an out of memory thrash. What the shard
+did instead was write **61 to 63 GB** to the runner's disk in about twenty
+minutes, nearly all of it the build: each of ~95 instrumented test binaries
+links the whole kernel. That build was 8 to 13 minutes of every shard, and
+it is the part a slow runner stretches most (run 49159843984's runner took
+3 minutes for a 1 second migration step before the shard began).
+
+## The cause
+
+Slow, not hung. No test target hung: the one shard with a log (48262862119)
+was still moving from target to target when it was cut, after a 27 minute
+build on a cold cache, and the two shards of PR 592 that lost their logs had
+passed on the same commit in 17 to 21 minutes. A green shard left ten of its
+forty minutes; a shard on a slow runner, or with a cold build, spent them in
+the build of ~95 separate instrumented binaries and the 63 GB it writes. For
+the three shards with no log, the last step is an inference, as nothing of
+theirs survived: a runner stalled under that load did not close the step or
+upload its log (49159843984's runner was slow before the shard began, and
+hung again in "Stop containers" after the cancel).
+
+## Locally, shard 3 old and new (Mac Studio, 2026-12-14)
+
+The same shard 3, one after the other on one database, under the watchdog:
+the old script from `origin/main` (one binary per target) and the new one
+(the bundle).
+
+| Build | Shard time | Report |
+| --- | --- | --- |
+| one binary per target | 13m17s | 95,007 of 171,165 lines in 503 files |
+| the bundle | 8m17s | 95,228 of 171,165 lines in 503 files |
+
+The same 503 files and the same 171,165 lines; the hits differ in eight
+kernel files (`routes/admin_content_type.rs` +203, `routes/feed.rs` -13, the
+rest within 16), which is what data left in the shared database by the first
+run changes, not a test missing.
