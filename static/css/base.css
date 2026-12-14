@@ -1932,3 +1932,19 @@ main.error-fallback {
 .region--footer {
     min-width: 0;
 }
+
+/* A tile is a card with its own surface. In the bands and the footer, which
+   set their own text colour for what they hold directly, the card keeps its
+   own text and link colours, so a tile reads the same in every region. */
+.region-band .tile,
+.site-footer .tile,
+.breadcrumb .tile {
+    background: var(--surface);
+    color: var(--gray-800);
+    text-align: left;
+}
+
+.region .tile a {
+    color: var(--primary-dark);
+    text-decoration: underline;
+}
