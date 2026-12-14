@@ -75,6 +75,10 @@ async fn take_turn(app: &'static TestApp) {
     // The theme keys are shared with the other theme test binary and with a
     // second copy of this one (the flake gate runs two at once).
     common::hold_across_processes(&app.db, "theme_test:site_config_theme_keys").await;
+    // The last holder may have been another process, whose cleanup deletes
+    // rows without telling this one: start from what is stored, not from a
+    // map this process rebuilt while that turn ran.
+    registry::load_active(&app.db, app.state.theme()).await;
     defer_cleanup(move || async move {
         let _ = sqlx::query(
             "DELETE FROM site_config WHERE key = ANY($1) OR starts_with(key, 'theme_settings.') \
