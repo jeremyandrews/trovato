@@ -741,6 +741,41 @@ impl ThemeSettings {
         (out, issues)
     }
 
+    /// The `<body>` classes of the structural values, one per option
+    /// `options` declares, each built from the enum's own text.
+    pub fn body_classes(&self, options: &ThemeOptions) -> Vec<String> {
+        fn class<T: Copy + PartialEq>(
+            prefix: &str,
+            value: Option<T>,
+            offered: &[T],
+            text: fn(T) -> &'static str,
+        ) -> Option<String> {
+            value
+                .filter(|v| offered.contains(v))
+                .map(|v| format!("theme-{prefix}--{}", text(v)))
+        }
+        let o = options;
+        [
+            class("sidebar", self.sidebar, &o.sidebar, Sidebar::as_str),
+            class(
+                "header",
+                self.header_style,
+                &o.header_style,
+                HeaderStyle::as_str,
+            ),
+            class("list", self.post_list, &o.post_list, PostList::as_str),
+            class(
+                "images",
+                self.featured_images,
+                &o.featured_images,
+                FeaturedImages::as_str,
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     /// The stored values as a map, for display and tests.
     pub fn values(&self) -> BTreeMap<String, Value> {
         match serde_json::to_value(self) {

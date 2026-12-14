@@ -8,8 +8,8 @@
 //! is: entries in order, a later entry's theme replacing an earlier one of the
 //! same name. A theme directory holds
 //!
-//! - `theme.toml`: `name`, `description`, and optionally `screenshot`, a file
-//!   in the theme directory;
+//! - `theme.toml`: `name`, `description`, and optionally `screenshot` and
+//!   `screenshot_dark`, files in the theme directory;
 //! - `templates/`: templates laid over the stock theme's, so a template the
 //!   theme does not provide falls back to the stock one;
 //! - `static/`: files served at `/static/themes/<machine name>/…`.
@@ -58,6 +58,8 @@ pub struct ThemeInfo {
     pub description: String,
     /// The screenshot's file name within the theme directory, if it has one.
     pub screenshot: Option<String>,
+    /// The dark mode screenshot's file name, the same way (`screenshot_dark`).
+    pub screenshot_dark: Option<String>,
     /// The theme directory; `None` for the stock theme.
     #[serde(skip)]
     pub dir: Option<PathBuf>,
@@ -93,6 +95,7 @@ impl ThemeInfo {
                           back to for a template it does not provide."
                 .to_string(),
             screenshot: None,
+            screenshot_dark: None,
             dir: None,
             for_line: String::new(),
             base: STOCK.to_string(),
@@ -142,11 +145,17 @@ impl ThemeInfo {
     /// The screenshot's path on disk, if it has one that stays inside the
     /// theme directory.
     pub fn screenshot_path(&self) -> Option<PathBuf> {
+        self.theme_file(self.screenshot.as_deref())
+    }
+
+    /// The dark mode screenshot's path, as [`Self::screenshot_path`].
+    pub fn screenshot_dark_path(&self) -> Option<PathBuf> {
+        self.theme_file(self.screenshot_dark.as_deref())
+    }
+
+    fn theme_file(&self, file: Option<&str>) -> Option<PathBuf> {
         let dir = self.dir.as_ref()?;
-        let file = self.screenshot.as_ref()?;
-        if !is_safe_relative(file) {
-            return None;
-        }
+        let file = file.filter(|f| is_safe_relative(f))?;
         Some(dir.join(file))
     }
 }
@@ -162,6 +171,8 @@ struct Manifest {
     description: String,
     #[serde(default)]
     screenshot: Option<String>,
+    #[serde(default)]
+    screenshot_dark: Option<String>,
     #[serde(default, rename = "for")]
     for_line: String,
     #[serde(default)]
@@ -285,6 +296,10 @@ pub fn discover_with_refusals(
                 },
                 description: manifest.description.clone(),
                 screenshot: manifest.screenshot.clone().filter(|s| is_safe_relative(s)),
+                screenshot_dark: manifest
+                    .screenshot_dark
+                    .clone()
+                    .filter(|s| is_safe_relative(s)),
                 dir: Some(dir),
                 for_line: manifest.for_line.clone(),
                 base: manifest.base.clone().unwrap_or_else(|| STOCK.to_string()),

@@ -82,7 +82,9 @@
     <link rel="stylesheet" href="{{ href }}">{% endfor %}{% endif %}
     {% block head %}{% endblock %}
 </head>
-<body>
+{#- The blog theme's structural options as classes, each from the kernel's own value names (theme::settings::ThemeSettings::body_classes); none for stock. #}
+{% set body_classes = theme_body_classes() -%}
+<body{% if body_classes %} class="{{ body_classes }}"{% endif %}>
     {% block body %}
     <a href="#main-content" class="skip-link">{{ t(s="Skip to main content") }}</a>
 
