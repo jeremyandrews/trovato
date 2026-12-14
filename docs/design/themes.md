@@ -1497,8 +1497,7 @@ the seeded defaults.
 **Owner CSS rules.**
 
 - Served from the blog's own host only, through the hashed sheet above. The
-  content security policy stays as it is (the one frame override of part (l)
-  is unaffected): no third party host is added, so `url()` to another host and
+  content security policy stays as it is: no third party host is added, so `url()` to another host and
   `@import` from another host fail in the browser. They are also refused on
   save, with the line and the URL named, so the owner learns why. `@import` of
   the blog's own stylesheets and `url()` of the blog's own media are allowed.
