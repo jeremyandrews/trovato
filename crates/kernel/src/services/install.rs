@@ -40,13 +40,18 @@ pub enum CreateAdminError {
     Failed(anyhow::Error),
 }
 
-/// How many administrators exist (excluding the anonymous account).
+/// How many users hold a role with the every permission setting (excluding the
+/// anonymous account), active or not.
 ///
 /// Zero means the installer's admin step has not run yet; the web installer
 /// and `trovato install` both use this to decide whether to create one.
 pub async fn admin_count(pool: &sqlx::PgPool) -> Result<i64> {
     let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM users WHERE is_admin = true AND id != '00000000-0000-0000-0000-000000000000'"
+        "SELECT COUNT(DISTINCT u.id) FROM users u \
+         JOIN user_roles ur ON ur.user_id = u.id \
+         JOIN roles r ON r.id = ur.role_id \
+         WHERE r.is_admin AND r.tenant_id IS NULL \
+           AND u.id != '00000000-0000-0000-0000-000000000000'"
     )
     .fetch_one(pool)
     .await?;
@@ -124,18 +129,51 @@ pub async fn create_admin(
         name: username.to_string(),
         password,
         mail: email.to_string(),
-        is_admin: true,
         display_name: String::new(),
     };
 
     // Anonymous context: no user exists yet to act as.
     let anon = UserContext::anonymous();
-    let created = state.users().create(input, &anon, path).await;
+    let created = create_administrator(state, input, &anon, path).await;
     // The account is written (or not): the next caller may count.
     if let Err(e) = lock.commit().await {
         tracing::warn!(error = %e, "failed to release the installer's admin lock");
     }
     created.map_err(CreateAdminError::Failed)
+}
+
+/// Create the account and give it the `administrator` role, in one
+/// transaction: the role is reused when it exists (the migration creates it)
+/// and created with the every permission setting when it does not. No
+/// account is an administrator but by holding it.
+async fn create_administrator(
+    state: &AppState,
+    input: CreateUser,
+    acting: &UserContext,
+    path: &str,
+) -> Result<User> {
+    let pass = crate::models::user::stored_password(&input.password)?;
+    let mut tx = state.db().begin().await?;
+    let user = state
+        .users()
+        .create_in(&mut tx, input, &pass, 1, acting, path)
+        .await?;
+    let role = sqlx::query_scalar::<_, uuid::Uuid>(
+        "INSERT INTO roles (id, name, is_admin) VALUES ($1, $2, true) \
+         ON CONFLICT (name) DO UPDATE SET is_admin = true RETURNING id",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(crate::models::role::ADMINISTRATOR_ROLE_NAME)
+    .fetch_one(&mut *tx)
+    .await?;
+    let change = state.roles().assign_in(&mut tx, user.id, role).await?;
+    tx.commit().await?;
+    state.users().created_with_status(&user, 1, acting).await;
+    state
+        .roles()
+        .membership_committed(user.id, change.as_ref())
+        .await;
+    Ok(user)
 }
 
 /// Why [`finish_site_setup`] could not complete the site step.

@@ -262,7 +262,7 @@ pub(crate) async fn write_document(
         "account": {
             "id": user.id, "username": user.name, "email": user.mail, "url": profile,
             "created": user.created.timestamp(), "last_login": user.login.map(|t| t.timestamp()),
-            "status": user.status, "is_admin": user.is_admin
+            "status": user.status
         },
         "consent": {
             "given": user.consent_given,
