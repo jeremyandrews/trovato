@@ -201,6 +201,9 @@ struct World {
 async fn world() -> World {
     let app = app();
     common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+    // The gate runs two processes of this binary on one database: the plugin's
+    // catalogue rows and the blogs' plugin snapshot are shared between them.
+    common::hold_across_processes(&app.db, "bg61-book-import-catalogue").await;
     catalogue(app).await;
     let owner = owner(app).await;
     let (one_machine, one, host_one) = seed_blog(app, "bg61-one", owner).await;
