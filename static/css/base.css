@@ -66,6 +66,22 @@
     --rule: #eee;
     --rule-strong: #ddd;
 
+    /* Highlighted code's token colours (docs/design/themes.md, "Code token
+       colours"), each 4.5:1 on the stock page and card greys and on the
+       darkest point of theme.css's background mesh
+       (#ecedfa, where its first gradient's centre lies over the faint third,
+       whatever the viewport's size). A palette's sheet sets
+       --code-l, --code-c, --code-keyword and --code-comment for each mode. */
+    --code-l: 0.5213;
+    --code-c: 0.1038;
+    --code-keyword: oklch(0.5389 0.12 277.1173);
+    --code-string: oklch(var(--code-l) var(--code-c) 145);
+    --code-constant: oklch(var(--code-l) var(--code-c) 300);
+    --code-function: oklch(var(--code-l) var(--code-c) 230);
+    --code-type: oklch(var(--code-l) var(--code-c) 75);
+    --code-comment: color-mix(in oklab, var(--gray-900) 58.42%, var(--gray-50));
+    --code-punctuation: var(--gray-900);
+
     /* Controls, the skip link and the hero lens's fill, each its own
        property so a theme's palette can hold it to its contrast
        (docs/design/themes.md, "Colour and contrast"); by default the
@@ -1008,6 +1024,29 @@ pre {
     max-width: 100%;
     overflow-x: auto;
 }
+
+/* Highlighted code: syntect scopes, one tok- class per scope atom, to the
+   seven token roles, in this one place, and only inside a code block.
+   Where a span matches two roles of equal weight the later wins, so a
+   string's quotes take the string colour and a comment's markers the
+   comment colour. */
+pre .tok-punctuation { color: var(--code-punctuation); }
+pre .tok-keyword,
+pre .tok-storage { color: var(--code-keyword); }
+pre .tok-entity.tok-name.tok-function,
+pre .tok-support.tok-function,
+pre .tok-support.tok-macro { color: var(--code-function); }
+pre .tok-entity.tok-name.tok-type,
+pre .tok-entity.tok-name.tok-class,
+pre .tok-entity.tok-name.tok-struct,
+pre .tok-entity.tok-name.tok-enum,
+pre .tok-entity.tok-name.tok-trait,
+pre .tok-entity.tok-other.tok-inherited-class,
+pre .tok-support.tok-type,
+pre .tok-support.tok-class { color: var(--code-type); }
+pre .tok-constant { color: var(--code-constant); }
+pre .tok-string { color: var(--code-string); }
+pre .tok-comment { color: var(--code-comment); }
 
 /* ═══════════════════════════════════════════════════════════════
    COMMENT DEPTH
