@@ -2,7 +2,7 @@
 
 {% block title %}{{ t(s="Active sessions") }}{% endblock %}
 
-{% block content %}
+{% block page_body %}
 <div id="sessions-page" data-admin-view="{% if is_admin_view %}true{% else %}false{% endif %}" data-subject-id="{{ user.id }}" class="account-page account-page--sessions">
     {% if is_admin_view %}
     <h1 class="account-page__title account-page__title--tight">{{ t(s="Active sessions for {name}", name=user.name) }}</h1>

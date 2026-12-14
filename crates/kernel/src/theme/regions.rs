@@ -113,6 +113,13 @@ pub fn combine(base: &[Region], own: &[ManifestRegion]) -> Result<Vec<Region>, S
                 added.name
             ));
         }
+        let standard_name = STANDARD.iter().any(|(n, _, _)| *n == added.name);
+        if !standard_name && matches!(added.landmark, Landmark::Banner | Landmark::Contentinfo) {
+            return Err(format!(
+                "region {:?} cannot be a banner or contentinfo landmark: the page has one of each, the header and footer regions; use region, complementary, navigation or none",
+                added.name
+            ));
+        }
         let region = Region {
             name: added.name.clone(),
             label: if added.label.trim().is_empty() {
@@ -165,11 +172,15 @@ mod tests {
     fn every_standard_region_is_styled() {
         let css = std::fs::read_to_string(repo_root().join("static/css/base.css")).unwrap();
         for (name, _, _) in STANDARD {
-            assert!(
-                css.contains(&format!(".region--{name} {{"))
-                    || css.contains(&format!(".region-band--{name} {{")),
-                "no style for region {name}"
-            );
+            let rest = [
+                format!(".region--{name} {{"),
+                format!(".region-band--{name} {{"),
+            ]
+            .iter()
+            .find_map(|sel| css.find(sel.as_str()).map(|at| &css[at + sel.len()..]))
+            .unwrap_or_else(|| panic!("no style for region {name}"));
+            let body = &rest[..rest.find('}').expect("a closed rule")];
+            assert!(body.contains(':'), "the rule for region {name} is empty");
         }
     }
 
@@ -182,6 +193,18 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), 12);
+    }
+
+    #[test]
+    fn a_custom_region_cannot_be_a_page_landmark() {
+        for landmark in [Landmark::Banner, Landmark::Contentinfo] {
+            let own = vec![ManifestRegion {
+                name: "promo".into(),
+                label: "Promo".into(),
+                landmark,
+            }];
+            assert!(combine(&standard(), &own).is_err());
+        }
     }
 
     #[test]

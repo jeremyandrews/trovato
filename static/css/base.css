@@ -1316,11 +1316,12 @@ pre .tok-comment { color: var(--code-comment); }
    rules gets its sidebar under the content at full width on every screen. */
 .page-layout {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--layout-gap);
 }
 
 .page-layout__main {
-    flex: 1;
+    flex: 1 1 20rem;
     min-width: 0;
 }
 
@@ -1483,6 +1484,11 @@ pre .tok-comment { color: var(--code-comment); }
 
     .page-layout {
         flex-direction: column;
+        flex-wrap: nowrap;
+    }
+
+    .page-layout__main {
+        flex: 0 1 auto;
     }
 
     .page-layout__sidebar {
@@ -1943,6 +1949,12 @@ main.error-fallback {
 .region .tile a {
     color: var(--primary-dark);
     text-decoration: underline;
+}
+
+/* Beats `.site-footer a:hover` (white), which would vanish on the card. */
+.region .tile a:hover {
+    color: var(--primary-dark);
+    text-decoration: none;
 }
 
 .region--breadcrumb {

@@ -4183,7 +4183,7 @@ mod tests {
         let stock = read("theme.css");
         for rule in [
             ".page-layout { display: flex;",
-            ".page-layout__main { flex: 1;",
+            ".page-layout__main { flex: 1 1 20rem;",
             ".page-layout__sidebar { width: var(--sidebar-width);",
             ".site-nav.site-nav--closed { display: none; }",
             ".field-field_body .field__label, .field-field_content .field__label { display: none; }",

@@ -156,7 +156,7 @@ changed or were wrong are marked **changed**.
   `paths` is set, `paths_exclude` is never read (the `paths` branch returns).
   There is no language condition.
 - **Changed**: tiles carry a `stage_id`, but every page renders
-  `render_region(region, LIVE_STAGE_ID, ...)` (`routes/helpers.rs`), so a
+  `render_regions(&regions, LIVE_STAGE_ID, ...)` (`routes/helpers.rs`), so a
   tile saved in a stage is never shown in that stage's preview.
 - **Changed (BG101)**: one statement, `Tile::list_active`, loads every active
   tile of the stage and the page groups them by region, so the cost is one
@@ -759,7 +759,7 @@ per region.
 - Per request, in memory: judge each region's set against the three paths,
   then the audience, roles, item type and language conditions, then the tile
   item's access for the viewer (the tile Kind rule, below), then render.
-- Statement count: today four tile statements on every page that renders
+- Statement count: before BG101 four tile statements on every page that renders
   regions, warm and cold (the front, item, category and search pages of
   `performance_counts.toml`; feeds render none); after BG15r, **0 warm and 2
   cold** (3 cold in another language), independent of the number of

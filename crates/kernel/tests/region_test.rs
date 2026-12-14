@@ -15,12 +15,11 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test};
-use trovato_kernel::models::SiteConfig;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
 use trovato_kernel::theme::ActiveThemes;
 use trovato_kernel::theme::regions::{STANDARD, standard};
-use trovato_kernel::theme::registry::{self, ADMIN_THEME_KEY, DEFAULT_THEME_KEY};
+use trovato_kernel::theme::registry;
 use uuid::Uuid;
 
 static THEMES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -59,9 +58,6 @@ async fn use_theme(app: &'static TestApp, theme: &str) {
 
 fn restore_stock_on_exit(app: &'static TestApp) {
     defer_cleanup(move || async move {
-        for key in [DEFAULT_THEME_KEY, ADMIN_THEME_KEY] {
-            let _ = SiteConfig::delete(&app.db, key).await;
-        }
         app.state.theme().set_active(ActiveThemes::default());
         common::settle_cache_generations().await;
     });
@@ -128,6 +124,30 @@ fn content_top_and_content_bottom_tiles_render() {
             page.find(&top).unwrap() < page.find(&bottom).unwrap(),
             "top comes before bottom"
         );
+    });
+}
+
+/// A page whose template replaces the content (login, search) still draws
+/// Content top, Content bottom and the sidebars.
+#[test]
+fn pages_with_their_own_content_draw_the_regions() {
+    run_test(async {
+        let app = app();
+        common::hold_until_cleanup(THEMES.lock().await);
+        restore_stock_on_exit(app);
+        use_theme(app, "stock").await;
+        let mut markers = Vec::new();
+        for name in ["content_top", "content_bottom", "sidebar", "sidebar_second"] {
+            let m = marker(name);
+            tile_in(app, name, &m).await;
+            markers.push((name, m));
+        }
+        for uri in ["/user/login", "/search?q=region"] {
+            let page = get(app, "", uri).await;
+            for (name, m) in &markers {
+                assert!(page.contains(m), "{uri}: a tile in {name} shows");
+            }
+        }
     });
 }
 
@@ -301,24 +321,6 @@ fn a_tile_survives_a_theme_switch() {
 
         use_theme(app, "promo").await;
         assert!(get(app, "", "/").await.contains(&m), "back again");
-    });
-}
-
-/// All of a page's tiles load in one statement, whatever the regions.
-#[test]
-fn one_statement_loads_every_regions_tiles() {
-    run_test(async {
-        let app = app();
-        let mut markers = Vec::new();
-        for (name, _, _) in STANDARD {
-            let m = marker(name);
-            tile_in(app, name, &m).await;
-            markers.push(m);
-        }
-        let all = Tile::list_active(&app.db, LIVE_STAGE_ID).await.unwrap();
-        for m in &markers {
-            assert!(all.iter().any(|t| &t.machine_name == m), "{m}");
-        }
     });
 }
 

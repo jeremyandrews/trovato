@@ -160,56 +160,6 @@ impl TileService {
         Ok(deleted)
     }
 
-    /// Get visible tiles for a region, filtered by path, role, audience and
-    /// item-type visibility rules. `authenticated` decides an `audience`
-    /// rule; it is the viewer's actual signed-in state, not derived from
-    /// `user_roles` (every viewer, signed in or not, can carry `anonymous
-    /// user` there). `item_type`, when given, is the type of the item the
-    /// page shows (B186), for an `item_types` rule.
-    pub async fn get_visible_tiles(
-        &self,
-        region: &str,
-        stage_id: uuid::Uuid,
-        path: &str,
-        user_roles: &[String],
-        authenticated: bool,
-        item_type: Option<&str>,
-    ) -> Result<Vec<Tile>> {
-        let tiles = Tile::list_by_region(&self.db, region, stage_id).await?;
-
-        Ok(tiles
-            .into_iter()
-            .filter(|t| t.is_visible(path, user_roles, authenticated, item_type))
-            .collect())
-    }
-
-    /// Render all visible tiles for a region as a single HTML string.
-    pub async fn render_region(
-        &self,
-        region: &str,
-        stage_id: uuid::Uuid,
-        path: &str,
-        render: &TileRenderContext<'_>,
-    ) -> Result<String> {
-        let tiles = self
-            .get_visible_tiles(
-                region,
-                stage_id,
-                path,
-                render.roles,
-                render.viewer.authenticated,
-                render.current_item.map(|item| item.item_type.as_str()),
-            )
-            .await?;
-        let mut html = String::new();
-        for tile in &tiles {
-            if let Some(tile_html) = render_tile_html(tile, render).await {
-                html.push_str(&tile_html);
-            }
-        }
-        Ok(html)
-    }
-
     /// Render the visible tiles of every region in `regions` as HTML, keyed
     /// by region machine name, loading all the page's tiles in one statement.
     ///
@@ -226,10 +176,21 @@ impl TileService {
     ) -> Result<std::collections::HashMap<String, String>> {
         let tiles = Tile::list_active(&self.db, stage_id).await?;
         let item_type = render.current_item.map(|item| item.item_type.as_str());
+        let mut by_region: std::collections::HashMap<&str, Vec<&Tile>> =
+            std::collections::HashMap::new();
+        for tile in &tiles {
+            by_region
+                .entry(tile.region.as_str())
+                .or_default()
+                .push(tile);
+        }
         let mut out = std::collections::HashMap::new();
         for region in regions {
+            let Some(in_region) = by_region.get(region.name.as_str()) else {
+                continue;
+            };
             let mut html = String::new();
-            for tile in tiles.iter().filter(|t| t.region == region.name) {
+            for tile in in_region {
                 if !tile.is_visible(path, render.roles, render.viewer.authenticated, item_type) {
                     continue;
                 }

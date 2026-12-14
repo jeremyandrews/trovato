@@ -40,7 +40,7 @@ Declare regions in `theme.toml`:
 [[regions]]
 name = "promo"            # lowercase letters, digits, underscores
 label = "Promo strip"     # what the tile form shows
-landmark = "region"       # region (default), complementary, navigation, banner, contentinfo, none
+landmark = "region"       # region (default), complementary, navigation, none (banner and contentinfo belong to the standard header and footer regions)
 ```
 
 A theme gets the twelve standard regions from the stock theme; a theme whose
@@ -51,7 +51,9 @@ Where a region is drawn:
 
 - The stock `page.html` draws every standard region, and every region a theme
   declares beyond them, after Content bottom.
-- To place a region yourself, in your own `page.html`:
+- To place a region yourself, in your own `page.html`, empty the
+  `extra_regions` block (`{% block extra_regions %}{% endblock %}`) so the
+  region is not drawn a second time, then:
 
   ```
   {% set region_name = "promo" %}{% set region_class = "" %}

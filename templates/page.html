@@ -109,7 +109,9 @@
 <div class="page-layout">
     <div class="page-layout__main">
         {% if breadcrumbs is defined and breadcrumbs %}
-        <nav class="breadcrumb" aria-label="{{ t(s='Breadcrumb') }}">
+        {% set crumb_label = "Breadcrumb" %}
+        {% for r in region_list | default(value=[]) %}{% if r.name == "breadcrumb" %}{% set_global crumb_label = r.label %}{% endif %}{% endfor %}
+        <nav class="breadcrumb" aria-label="{{ t(s=crumb_label) }}">
             {% for crumb in breadcrumbs %}
             {% if loop.last %}
             <span aria-current="page">{{ crumb.title }}</span>
@@ -136,10 +138,12 @@
         {% include "elements/region.html" %}
         {# A region the theme declares beyond the standard set (`extra_regions`,
            from the kernel), drawn here unless the theme's own layout places it. #}
+        {% block extra_regions %}
         {% for r in extra_regions | default(value=[]) %}
         {% set region_name = r.name %}{% set region_class = "" %}
         {% include "elements/region.html" %}
         {% endfor %}
+        {% endblock extra_regions %}
     </div>
     {% set region_name = "sidebar" %}{% set region_class = "page-layout__sidebar" %}
     {% include "elements/region.html" %}

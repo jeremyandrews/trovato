@@ -274,7 +274,8 @@ a region named like an inherited one replaces its label and landmark in
 place. A name must be lowercase letters, digits and underscores.
 
 The page draws a region declared beyond the standard set after Content
-bottom, unless the theme's own layout places it with
+bottom (the `extra_regions` block), unless the theme's own layout empties
+that block and places it with
 `{% set region_name = "promo" %}{% include "elements/region.html" %}`.
 
 ### What the kernel does
