@@ -270,8 +270,8 @@ fn forget_when_done(app: &TestApp, name: &str) {
 }
 
 /// A site log row as the AI switch writes one (`services::ai_switch`): its
-/// context holds booleans and a number beside the strings, where the kernel's
-/// own rows hold strings only.
+/// context holds booleans, a number and a null (an emergency switch names no
+/// feature) beside the strings, where the kernel's own rows hold strings only.
 fn switch_shaped_row() -> site_log_rows::Row<'static> {
     site_log_rows::Row {
         level: "warn",
@@ -279,6 +279,7 @@ fn switch_shaped_row() -> site_log_rows::Row<'static> {
         message: "AI switch changed",
         context: serde_json::json!({
             "level": "emergency",
+            "feature": null,
             "off": true,
             "emergency_off": false,
             "changed_at": 1_765_000_000,
@@ -441,6 +442,8 @@ fn the_site_log_prints_every_context_value_as_escaped_data() {
             "changed_by=b602",
             "level=emergency",
             "nested={&quot;on&quot;:true}",
+            // A null (an emergency switch names no feature) prints nothing.
+            "feature=</span>",
         ] {
             assert!(shown.contains(pair), "{pair} is printed: {shown}");
         }

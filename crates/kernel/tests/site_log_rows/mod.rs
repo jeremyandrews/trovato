@@ -58,7 +58,7 @@ pub fn marker(prefix: &str) -> String {
 pub async fn own_rows(db: &PgPool, marker: &str, rows: &[Row<'_>]) {
     assert!(
         marker.len() > 32 && marker.chars().all(|c| c.is_ascii_alphanumeric()),
-        "use site_log::marker for a site log marker: {marker:?}"
+        "use site_log_rows::marker for a site log marker: {marker:?}"
     );
     // Registered before the insert: a cleanup below a failing statement never runs.
     let pool = db.clone();

@@ -71,8 +71,11 @@ The kernel: `templates/admin/reports/log.html` prints a value that is not a
 string through `json_encode`, which returns a string and so is escaped and
 marked, as `templates/admin/reports/audit.html` already did for the audit
 log's details. A boolean or a number reads exactly as before
-(`emergency_off=false`); a list or an object, which nothing writes, now reads
-as JSON, escaped.
+(`emergency_off=false`), and a null (the switch stores `"feature": null` for
+an emergency change) still prints nothing, as Tera printed it; a list or an
+object, which nothing writes, now reads as JSON, escaped. The review caught
+that a first version printed the null as `null`; the regression test now
+writes one and asserts it prints nothing.
 
 The reader: `admin_i18n_test` no longer reads the whole site log. A new
 module of the test targets that use it, `site_log_rows`

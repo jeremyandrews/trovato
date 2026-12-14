@@ -204,7 +204,7 @@ fn the_log_screen_lists_and_filters_entries() {
         let (status, html) = get(
             app,
             &cookies,
-            &format!("/admin/reports/log?level=error&type={log_type}"),
+            &site_log_rows::page_for(&tag, &format!("level=error&type={log_type}")),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
