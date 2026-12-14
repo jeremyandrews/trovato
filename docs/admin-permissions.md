@@ -5,13 +5,13 @@ table is the whole list; it is what `crates/kernel/src/routes/` actually checks,
 not a summary of intent.
 
 Before this table existed, all but a handful of these routes called
-`require_admin`, which gates on the `users.is_admin` column. That column is not
-a permission: it cannot be granted to a role, it cannot be named in a
-`role.*.yml` config file, and it does not appear in the permission grid. The
-practical consequence was that a role holding a plugin's own permissions still
-could not use the admin UI to exercise them: a role granted `administer argus`
-could not open `/admin/content/add/argus_feed`, because that screen asked
-whether you were a superuser rather than whether you could create that content.
+`require_admin`, which gates on holding a role with the every permission setting
+(`is_admin`, the administrator role). That is not a permission: it does not
+appear in the permission grid. The practical consequence was that a role holding
+a plugin's own permissions still could not use the admin UI to exercise them: a
+role granted `administer argus` could not open `/admin/content/add/argus_feed`,
+because that screen asked whether you were an administrator rather than whether
+you could create that content.
 
 ## How the checks behave
 
@@ -20,8 +20,9 @@ helper every row below goes through. It:
 
 - redirects to `/user/login` when there is no valid session, or the user is
   blocked;
-- returns the user unconditionally when `users.is_admin` is set, so **the
-  superuser bypass is preserved on every route in this table**;
+- returns the user unconditionally when they hold a role with `is_admin` set
+  (the `administrator` role is one), so **the administrator bypass is preserved
+  on every route in this table**;
 - otherwise returns the user if any of their roles grants the named permission,
   and 403 if not.
 
@@ -232,14 +233,25 @@ seen by a running server until its permission cache expires, which the commands
 say; that is the same limitation `config import` has always had, for the same
 reason.
 
-**The superuser flag itself is not delegated.** The user add and edit forms
-carry an `is_admin` checkbox. `administer users` is a grantable permission and
-the superuser flag is what grants it, so honouring that checkbox for a
-non-superuser would turn `administer users` into a self-escalation to superuser,
-and would equally let a delegated user administrator revoke the real superusers
-and lock them out. The check is therefore on the field rather than the route:
-only a superuser may set or clear `is_admin`, and for anyone else the stored
-value is preserved whatever the form submitted.
+**Administrator is a role, and it is not delegated.** There is no administrator
+flag on an account. An account is an administrator by holding a role with the
+"Administrator role: has every permission" setting (`is_admin`), which the
+role form carries and the migration and the installer set on the role they create,
+named `administrator`. `administer users` is a grantable permission, so a delegated
+user administrator who could give such a role, or tick that setting, could
+escalate to administrator, or revoke the real administrators and lock them out.
+Only an administrator may therefore tick or untick the setting, give such a
+role to anyone or take it away; for anyone else the stored value is preserved
+whatever the form submitted.
+
+**The site always keeps an administrator.** A change that would leave no active
+user holding a role with the setting is refused with its reason: removing the
+role from the last such user, blocking or deleting that user, deleting the last
+such role, unticking the setting on it. The check runs in the service layer, so
+the screens, `trovato user role-remove`, `config import` and `trovato import`
+all meet it. The way back, with shell access only, is
+`trovato user grant-role <username> administrator` (the same command as
+`role-add`); no account or id is special.
 
 **One rule covers every screen here: a non-superuser acts only within the
 permissions they hold.** The role checkboxes above were the first place it was
@@ -301,8 +313,8 @@ or in a shipped plugin, so they take `administer site`, which is the declared
 catch-all. No parallel name was invented for them.
 
 This is still a real change: `administer site` is a grantable permission that a
-role can hold and a `role.*.yml` file can name, where `users.is_admin` is
-neither.
+role can hold and a `role.*.yml` file can name, which the administrator role
+(`is_admin`) is not needed for.
 
 | Route | Method | Permission |
 |---|---|---|
