@@ -286,7 +286,10 @@ impl RoleService {
             role = Role::set_is_admin(&mut *tx, id, is_admin).await?;
             if !is_admin {
                 guard
-                    .finish(&mut tx, "unticking the every permission setting on this role")
+                    .finish(
+                        &mut tx,
+                        "unticking the every permission setting on this role",
+                    )
                     .await?;
             }
         }

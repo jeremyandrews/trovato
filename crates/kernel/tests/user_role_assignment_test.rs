@@ -468,7 +468,10 @@ fn a_delegated_administrator_cannot_give_the_administrator_role() {
             app,
             &cookies,
             &path,
-            format!("{token}&name={delegate}&mail={delegate}%40example.com&status=1&{}", administrator_box(app).await),
+            format!(
+                "{token}&name={delegate}&mail={delegate}%40example.com&status=1&{}",
+                administrator_box(app).await
+            ),
             "rolesuper",
         )
         .await;

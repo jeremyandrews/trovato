@@ -2,7 +2,7 @@
 //! Admin screens gate on a permission, not on the superuser flag.
 //!
 //! Every admin route in `crates/kernel/src/routes/` used to call
-//! `require_admin`, which reads the `users.is_admin` column. That column cannot
+//! `require_admin`, which reads the administrator role property (once the `users.is_admin` column). That column cannot
 //! be granted to a role or named in a `role.*.yml` file, so a role holding a
 //! plugin's own permissions still could not use the admin UI to exercise them:
 //! the friction log's case was a role granted `administer argus` that could not
