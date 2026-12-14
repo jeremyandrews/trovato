@@ -19,9 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::accent;
-use super::colour::{
-    Oklab, Oklch, Vision, apca_lc, contrast, distance, luminance, luminance_ratio,
-};
+use super::colour::{Oklab, Oklch, Vision, apca_lc, contrast, distance, luminance};
 
 /// The share of a state colour in its message and notice fills, mixed into
 /// the surface.
@@ -34,10 +32,13 @@ pub const BUTTON_SECONDARY_HOVER: f64 = 0.14;
 
 /// What every code token colour reaches against `--surface-code`.
 const CODE_CONTRAST: f64 = 4.5;
-/// The chroma of a code token colour with a hue, before the gamut lowers it.
+/// The most chroma the code token roles at a fixed hue are drawn with.
 const CODE_CHROMA: f64 = 0.12;
-/// The steps a code token colour's search moves in: [`Oklch::DECIMALS`]
-/// places, so the colour checked is the colour a sheet holds.
+/// The hues of the string, constant, function and type roles, as
+/// `static/css/base.css` draws them: `oklch(var(--code-l) var(--code-c) <hue>)`.
+pub const CODE_HUES: [f64; 4] = [145.0, 300.0, 230.0, 75.0];
+/// The steps a code token search moves in: [`Oklch::DECIMALS`] places, so
+/// what is checked is what a sheet writes.
 const CODE_STEPS: i32 = 10_000;
 
 /// A colour scheme.
@@ -127,61 +128,60 @@ impl Tokens {
         ]
     }
 
-    /// The code token colours (`docs/design/themes.md`, "Code token
-    /// colours"), each the custom property `--code-<role>`: the keyword in
-    /// the accent's hue and the string, constant, function and type at fixed
-    /// hues, each at the lightness nearest `--surface-code`'s that reaches
-    /// 4.5:1 on it; the comment on the text to page line as near the page as
-    /// that allows; punctuation `--text`.
-    pub fn code(&self) -> [(&'static str, Oklch); 7] {
-        let ground = luminance(self.surface_code.to_linear());
-        let reads = |colour: Oklch| {
-            luminance_ratio(luminance(colour.to_linear()), ground) >= CODE_CONTRAST
+    /// `--code-l` and `--code-c` (`docs/design/themes.md`, "Code token
+    /// colours"): the lightness nearest `--surface-code`'s, towards the text,
+    /// at which every fixed hue code role ([`CODE_HUES`]) reaches 4.5:1 on
+    /// `--surface-code`, and the chroma they share there: [`CODE_CHROMA`], or
+    /// less where one of the hues would leave the gamut.
+    pub fn code_lightness_chroma(&self) -> (f64, f64) {
+        let steps = f64::from(CODE_STEPS);
+        let at = |k: i32| {
+            let l = f64::from(k) / steps;
+            let c = CODE_HUES
+                .iter()
+                .map(|&h| {
+                    Oklch {
+                        l,
+                        c: CODE_CHROMA,
+                        h,
+                    }
+                    .fit_gamut()
+                    .c
+                })
+                .fold(CODE_CHROMA, f64::min);
+            // Down, so the chroma written stays in the gamut.
+            (l, (c * steps).floor() / steps)
         };
-        let step = |n: f64| (n * f64::from(CODE_STEPS)).round() / f64::from(CODE_STEPS);
-        let hued = |h: f64| {
-            let at = |k: i32| {
-                let fitted = Oklch {
-                    l: f64::from(k) / f64::from(CODE_STEPS),
-                    c: CODE_CHROMA,
-                    h: step(h),
-                }
-                .fit_gamut();
-                // Down, so rounding never leaves the gamut.
-                let c = (fitted.c * f64::from(CODE_STEPS)).floor() / f64::from(CODE_STEPS);
-                Oklch { c, ..fitted }
-            };
-            // Away from the code surface, towards the text's end of the scale.
-            let from = (self.surface_code.l * f64::from(CODE_STEPS)).round() as i32;
-            let to = if self.text.l < self.surface_code.l {
-                0
-            } else {
-                CODE_STEPS
-            };
-            at(nearest_passing(from, to, |k| reads(at(k))))
+        let from = (self.surface_code.l * steps).round() as i32;
+        let to = if self.text.l < self.surface_code.l {
+            0
+        } else {
+            CODE_STEPS
         };
-        let comment = {
-            let (text, page) = (self.text.to_oklab(), self.page.to_oklab());
-            let at = |k: i32| {
-                let mixed =
-                    Oklch::from_linear(text.mix(page, f64::from(k) / f64::from(CODE_STEPS)).to_linear());
-                Oklch {
-                    l: step(mixed.l),
-                    c: step(mixed.c),
-                    h: step(mixed.h),
-                }
-            };
-            at(nearest_passing(0, CODE_STEPS, |k| reads(at(k))))
-        };
-        [
-            ("keyword", hued(self.accent.h)),
-            ("string", hued(145.0)),
-            ("constant", hued(300.0)),
-            ("function", hued(230.0)),
-            ("type", hued(75.0)),
-            ("comment", comment),
-            ("punctuation", self.text),
-        ]
+        at(nearest_passing(from, to, |k| {
+            let (l, c) = at(k);
+            CODE_HUES
+                .iter()
+                .all(|&h| self.reads_on_code(Oklch { l, c, h }.to_oklab()))
+        }))
+    }
+
+    /// The share of `--text`, in percent to two places, that
+    /// `--code-comment` mixes with `--page` in OKLab: the least at which the
+    /// comment reaches 4.5:1 on `--surface-code`, so it sits on the text to
+    /// page line as near the page as it can.
+    pub fn comment_percent(&self) -> f64 {
+        let percent = |k: i32| f64::from(k) / 100.0;
+        let (text, page) = (self.text.to_oklab(), self.page.to_oklab());
+        percent(nearest_passing(0, CODE_STEPS, |k| {
+            self.reads_on_code(text.mix(page, percent(k) / 100.0))
+        }))
+    }
+
+    /// Whether `colour`, as a display shows it, reaches 4.5:1 on
+    /// `--surface-code`.
+    fn reads_on_code(&self, colour: Oklab) -> bool {
+        contrast(colour.to_display(), self.surface_code.to_linear()) >= CODE_CONTRAST
     }
 
     /// Every rule of the design but the accent's, which [`accent::check`]

@@ -135,9 +135,9 @@ impl Default for ActiveThemes {
 pub(crate) fn is_language_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'#' | b'-'))
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'#' | b'-')
+        })
 }
 
 /// Whether one class value survives sanitization on `element`: a language
@@ -2910,10 +2910,18 @@ mod tests {
                       > A quote -- with \"quotes\" and ... dots.\n\n\
                       1. one\n2. two\n\n* a\n* b\n\n---\n\n\
                       A | B\n\n~single tilde~ and [ ] brackets [^x]\n";
-        assert_eq!(both_ways(source), COMMONMARK_BASELINE);
+        // The fenced block is highlighted since BG46a, which is not an
+        // extension: the rest of the bytes are the baseline's.
+        let highlighted = |baseline: &str| {
+            baseline.replace(
+                "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>",
+                &crate::content::block_render::code_block("fn main() {}\n", "rust"),
+            )
+        };
+        assert_eq!(both_ways(source), highlighted(COMMONMARK_BASELINE));
         assert_eq!(
             render_markdown(source, 2),
-            COMMONMARK_BASELINE_MIN_HEADING_2
+            highlighted(COMMONMARK_BASELINE_MIN_HEADING_2)
         );
     }
 

@@ -66,6 +66,20 @@
     --rule: #eee;
     --rule-strong: #ddd;
 
+    /* Highlighted code's token colours (docs/design/themes.md, "Code token
+       colours"), each 4.5:1 on the page and card greys. A palette's sheet
+       sets --code-l, --code-c and --code-comment for each mode, and the
+       keyword and punctuation follow its --primary and --gray-900. */
+    --code-l: 0.5341;
+    --code-c: 0.1064;
+    --code-keyword: var(--primary);
+    --code-string: oklch(var(--code-l) var(--code-c) 145);
+    --code-constant: oklch(var(--code-l) var(--code-c) 300);
+    --code-function: oklch(var(--code-l) var(--code-c) 230);
+    --code-type: oklch(var(--code-l) var(--code-c) 75);
+    --code-comment: color-mix(in oklab, var(--gray-900) 56.74%, var(--gray-50));
+    --code-punctuation: var(--gray-900);
+
     /* Controls, the skip link and the hero lens's fill, each its own
        property so a theme's palette can hold it to its contrast
        (docs/design/themes.md, "Colour and contrast"); by default the
@@ -1008,6 +1022,30 @@ pre {
     max-width: 100%;
     overflow-x: auto;
 }
+
+/* Highlighted code: syntect scopes, one tok- class per scope atom, to the
+   seven token roles, in this one place. Where a span matches two roles of
+   equal weight the later wins, so a string's quotes take the string colour
+   and a comment's markers the comment colour. */
+.tok-punctuation { color: var(--code-punctuation); }
+.tok-keyword,
+.tok-storage { color: var(--code-keyword); }
+.tok-entity.tok-name.tok-function,
+.tok-support.tok-function,
+.tok-support.tok-macro,
+.tok-variable.tok-function { color: var(--code-function); }
+.tok-entity.tok-name.tok-type,
+.tok-entity.tok-name.tok-class,
+.tok-entity.tok-name.tok-struct,
+.tok-entity.tok-name.tok-enum,
+.tok-entity.tok-name.tok-trait,
+.tok-entity.tok-other.tok-inherited-class,
+.tok-support.tok-type,
+.tok-support.tok-class { color: var(--code-type); }
+.tok-constant,
+.tok-support.tok-constant { color: var(--code-constant); }
+.tok-string { color: var(--code-string); }
+.tok-comment { color: var(--code-comment); }
 
 /* ═══════════════════════════════════════════════════════════════
    COMMENT DEPTH

@@ -76,3 +76,5 @@ Non-whitelisted URLs render as safe anchor links.
 ## Syntax Highlighting
 
 Code blocks with a `language` field use syntect for server-side syntax highlighting. Supported languages include all syntect defaults (Rust, Python, JavaScript, Go, C, C++, Java, Ruby, and many more). Unknown languages fall back to plain text rendering.
+
+Highlighted tokens are `<span>`s with `tok-` classes, one per part of the token's syntect scope, never inline styles. `static/css/base.css` colours them from the blog's palette, in light and dark, each at 4.5:1 or more on the code block's surface (see "Code token colours" in `docs/design/themes.md`). Fenced Markdown code that names a language (```` ```rust ````) is highlighted the same way.

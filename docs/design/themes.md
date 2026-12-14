@@ -739,20 +739,30 @@ scheduled theme changes, settings import and export (BL candidates later).
 - **Code token colours.** Highlighted code carries classes, never colours
   (`tok-` plus each atom of the syntect scope, so `keyword.control.rust`
   is `tok-keyword tok-control tok-rust`); `base.css` maps scopes to seven
-  roles in one place, and each palette defines the roles per mode:
-  `--code-keyword` (in the accent's hue, the adjusted accent when the owner
-  chose one), `--code-string` (hue 145), `--code-constant` (300),
-  `--code-function` (230), `--code-type` (75), each at chroma 0.12 (less
-  only to stay in gamut) and at the lightness nearest `--surface-code`'s
-  that reaches 4.5:1 against it; `--code-comment` on the `--text` to
-  `--page` line, as near the page as 4.5:1 against `--surface-code` allows,
-  like `--text-muted`; and `--code-punctuation` equal to `--text`. They are
-  derived when the sheet compiles, never written in `theme.toml`. The stock
-  theme, which has one mode, gives them fixed values in `base.css`, held to
-  4.5:1 on the stock page and card greys. A test holds every role of every
-  palette, in both modes and with every accent of the colour vision test,
-  to 4.5:1 on `--surface-code`. Tokens differ by hue and are never the only
-  signal: the code text itself is unchanged.
+  roles in one place and defines the roles from a few palette values, so
+  the compiled sheet stays inside its 8 KB:
+  - `--code-string`, `--code-constant`, `--code-function` and `--code-type`
+    are `oklch(var(--code-l) var(--code-c) <hue>)` at hues 145, 300, 230
+    and 75. Each palette sets `--code-l` per mode: the lightness nearest
+    `--surface-code`'s, towards the text, at which all four reach 4.5:1
+    against `--surface-code`, with `--code-c` the chroma they share there
+    (0.12, or less where one hue would leave the gamut). One lightness for
+    the four, so the role that needs the most sets it and the others read
+    a little above 4.5:1.
+  - `--code-keyword` is `--primary`, so under a palette the adjusted accent,
+    which already reaches 4.5:1 on every surface.
+  - `--code-comment` is `--text` mixed with `--page` in OKLab (the line
+    `--text-muted` sits on), with the least share of `--text` that reaches
+    4.5:1 against `--surface-code` in both modes, declared once.
+  - `--code-punctuation` is `--text` (`--gray-900`).
+
+  They are derived when the sheet compiles, never written in `theme.toml`.
+  The stock theme, which has one mode, gives `--code-l`, `--code-c` and
+  `--code-comment` fixed values in `base.css`, held to 4.5:1 on the stock
+  page and card greys. A test holds every role of every palette, in both
+  modes and with every accent of the colour vision test, to 4.5:1 on
+  `--surface-code`. Tokens differ by hue and are never the only signal: the
+  code text itself is unchanged.
 - **APCA.** Body text in both modes also reports APCA Lc; the dark mode floor
   below is enforced; elsewhere Lc is reported in the test output, not
   enforced.

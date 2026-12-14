@@ -354,13 +354,10 @@ impl ModeColours {
             .named()
             .into_iter()
             .map(|(name, colour)| (format!("--{name}").into(), colour.css().into()))
-            .chain(
-                self.tokens
-                    .code()
-                    .into_iter()
-                    .map(|(role, colour)| (format!("--code-{role}").into(), colour.css().into())),
-            )
             .collect();
+        let (l, c) = self.tokens.code_lightness_chroma();
+        out.push(declaration("--code-l", l.to_string()));
+        out.push(declaration("--code-c", c.to_string()));
         out.push(declaration("--on-accent", self.on_accent.css()));
         out.push(declaration("--on-danger", self.on_danger.css()));
         out
@@ -381,6 +378,20 @@ impl Colours {
             light: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Light),
             dark: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Dark),
         }
+    }
+
+    /// `--code-comment`, declared once: the share of `--text` that reads
+    /// in both modes, since `--text` and `--page` change with the mode.
+    fn code_comment(&self) -> Declaration {
+        let percent = self
+            .light
+            .tokens
+            .comment_percent()
+            .max(self.dark.tokens.comment_percent());
+        declaration(
+            "--code-comment",
+            format!("color-mix(in oklab, var(--text) {percent}%, var(--page))"),
+        )
     }
 
     fn mode(&self, mode: Mode) -> &ModeColours {
@@ -438,6 +449,7 @@ fn root_declarations(
                 .iter()
                 .map(|(name, value)| declaration(name, *value)),
         );
+        out.push(colours.code_comment());
     }
     out
 }
@@ -794,6 +806,13 @@ mod tests {
                 let p = share.strip_suffix('%').unwrap().parse::<f64>().unwrap() / 100.0;
                 return eval(props, a, depth + 1).mix(eval(props, b, depth + 1), p);
             }
+            if let Some((before, rest)) = value
+                .split_once("var(")
+                .filter(|_| value.starts_with("oklch("))
+            {
+                let (name, after) = rest.split_once(')').unwrap();
+                return eval(props, &format!("{before}{}{after}", props[name]), depth + 1);
+            }
             if let Some(hex) = value.strip_prefix('#') {
                 let rgb = u32::from_str_radix(hex, 16).unwrap();
                 return Oklab::from_linear(
@@ -881,6 +900,11 @@ mod tests {
                     "--sidebar-width",
                     "--space-scale",
                     "--button-hover-opacity",
+                    // Derived in `base.css` from `--code-l`, `--primary` and
+                    // `--gray-900`, which the sheet sets, and from
+                    // `--code-comment`; held to their contrast by
+                    // `every_code_token_reaches_4_5_to_1_on_its_ground`.
+                    "--code-",
                 ]
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
@@ -1263,9 +1287,11 @@ mod tests {
             for accent in accents() {
                 let css = palette_sheet(&palette, Scheme::Device, accent.as_deref());
                 for mode in Mode::ALL {
+                    let mut props = base_css_root();
+                    props.extend(resolve(&css, Some(mode.as_str()), mode));
                     cases.push((
                         format!("{} {} {accent:?}", palette.id, mode.as_str()),
-                        resolve(&css, Some(mode.as_str()), mode),
+                        props,
                         &["--surface-code"],
                     ));
                 }
