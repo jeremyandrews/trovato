@@ -99,8 +99,14 @@ jobs:
       - name: Every shell script parses under /bin/bash
         run: |
           /bin/bash --version | head -n 1
+          # Every *.sh, and every other tracked file whose first line is a
+          # bash shebang (.githooks/pre-commit runs on every Mac commit).
+          files=$(git ls-files '*.sh')
+          for f in $(git grep -lIE '^#!.*[/ ]bash( |$)' -- ':!*.sh'); do
+            head -n 1 "$f" | grep -qE '^#!.*[/ ]bash( |$)' && files="$files $f"
+          done
           failed=0
-          for f in $(git ls-files '*.sh'); do
+          for f in $files; do
             if ! /bin/bash -n "$f"; then
               echo "::error file=$f::does not parse under macOS /bin/bash 3.2"
               failed=1
