@@ -1,0 +1,104 @@
+# Roles: a machine name that stays and a label people read (BG96)
+
+A role used to have one name, and that name did two jobs. It was what an
+administrator read on the roles screen, and it was the string that group rules,
+upload limits, AI token budgets, per role rate limits, tile visibility and a
+blog's implicit roles used to find the role. The edit form renamed any role,
+the built in ones included, so renaming "authenticated user" quietly stopped
+every grant that named it, and nothing said so.
+
+## The model
+
+A role has two names.
+
+- The **machine name** is the identity. It is lowercase letters, digits and
+  underscores, at most 64 long. It is unique among the network's roles, and
+  unique among each blog's own roles. It is set when the role is created and
+  never changes: a trigger on `roles` refuses an update that changes it,
+  whatever writes the row, so the form, the CLI, config import and a plugin's
+  SQL all meet the same refusal.
+- The **label** is what a person reads. It is free text, unique among the
+  network's roles, and the edit form changes it and nothing else.
+
+The two built in roles keep their ids (`00000000-0000-0000-0000-000000000001`
+and `...02`) and their machine names, `anonymous` and `authenticated`. Their
+labels start as "anonymous user" and "authenticated user" and an administrator
+may change them. Kernel code refers to them only through the constants
+`ANONYMOUS_MACHINE_NAME` and `AUTHENTICATED_MACHINE_NAME` in
+`models::role::well_known`.
+
+Kubernetes and most IAM systems reference a role by a stable key and show a
+display name beside it; Drupal 8 role configuration entities do the same with
+`id` and `label`. This follows them.
+
+## Where a role is referred to
+
+Every one of these holds a machine name, never a label.
+
+| Reference | Where |
+| --- | --- |
+| Group role mappings (`site_roles` of a group role) | `group_type.config`, `access/decide.rs` |
+| Upload limits by role | `site_config` key `upload_limits`, `file/service.rs` |
+| AI token budgets by role | `site_config` key `ai_token_budgets`, `services/ai_token_budget.rs` |
+| Rate limits by role | `rate_limit.<bucket>.<role>` and `TROVATO_RATE_LIMIT_<BUCKET>__<ROLE>` |
+| Tile visibility `roles` | `tile.visibility` |
+| The roles a request's user holds | `UserContext::roles`, so a plugin's `tap` input |
+| A blog's implicit roles | `models/role.rs` `blog_assignments` |
+| Config files | `role.<id>.yml` carries `machine_name` and `label` |
+| `trovato user role-add` and `roles` | the CLI takes and prints machine names |
+| `trovato import` user files | a user's `roles` are machine names |
+
+A role is also referred to by its row id where a foreign key is the right tool
+(`user_roles`, `role_permissions`, `user_tenant_role`).
+
+### The plugin interface
+
+The WIT surface does not change. Where it carried role names (the `roles` of
+the user a tap receives), it now carries machine names. Function names and
+signatures are the same, so no plugin is rebuilt. A plugin that compared a role
+name to the literal "authenticated user" must compare to `authenticated`; none
+in this repository did.
+
+## One authenticated row in the AI budget table
+
+The AI budget page listed every role and then added a pseudo role named
+"authenticated" of its own, so the table showed "authenticated user" and
+"authenticated" side by side. The second column was never a role: it was a
+key the budget code also read as a fallback for every signed in user. With
+machine names the real role is the only column, keyed `authenticated`, and the
+fallback reads the same key. The migration merges a stored "authenticated user"
+entry and a stored "authenticated" entry into one, keeping the more generous
+limit (`0`, unlimited, wins).
+
+## Blogs
+
+A blog's roles have machine names unique within the blog. A blog's two
+implicit roles use the same `anonymous` and `authenticated` machine names,
+scoped to the blog, found by machine name, so a blog renaming a label changes
+nothing a visitor or account holds. A blog role's storage key
+(`roles.name`, `<name>@<blog id>`) is unchanged and its label is `local_name`.
+Renaming a blog's label never touches a network role: `Role::update` writes only
+rows with `tenant_id IS NULL`.
+
+## Migration
+
+`20261231003101_incompatible_role_machine_names.sql` adds `machine_name`,
+derives one for every role from its current label (lowercase, every run of
+other characters one underscore, a numeric suffix when two collide, the older
+role keeping the plain name), keeps the current name as the label, and
+rewrites every stored reference in the table above. It is named
+`_incompatible_` because the previous release reads labels in those places; see
+`UPGRADING.md`.
+
+A network role named like a built in one (`authenticated`, `Authenticated
+User`) is merged into the built in role, its members kept, only when it grants
+nothing the built in role does not already grant. Otherwise merging would hand
+its grants to every signed in user, so it stays a role of its own under a
+suffixed machine name and the migration says so in a notice.
+
+Before and after, over seeded users and blogs, every account holds the same
+permissions, which `role_machine_names_migration_test` asserts.
+
+## Not in this change
+
+Administrator as a role (BG94), principals (BG95) and new permissions.

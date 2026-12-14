@@ -621,7 +621,7 @@ impl RateLimitConfig {
         match caller {
             RateLimitCaller::Anonymous => by_role
                 .get(&role_key(
-                    crate::models::role::well_known::ANONYMOUS_ROLE_NAME,
+                    crate::models::role::well_known::ANONYMOUS_MACHINE_NAME,
                 ))
                 .copied()
                 .unwrap_or(default),

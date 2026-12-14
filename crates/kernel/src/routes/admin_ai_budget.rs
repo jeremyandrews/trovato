@@ -250,20 +250,18 @@ async fn render_dashboard(
         })
         .collect();
 
-    // Build role entries
-    let role_entries: Vec<serde_json::Value> = {
-        let mut rv: Vec<serde_json::Value> = roles
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "name": r.name,
-                })
+    // One column per role: `name` is its machine name, which keys the limit,
+    // `label` what the heading reads. The authenticated role is the real one,
+    // listed once; the page used to add a second, invented column for it.
+    let role_entries: Vec<serde_json::Value> = roles
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "name": r.machine_name,
+                "label": r.name,
             })
-            .collect();
-        // Add "authenticated" pseudo-role
-        rv.push(serde_json::json!({ "name": "authenticated" }));
-        rv
-    };
+        })
+        .collect();
 
     // The defaults grid for the template: provider_id -> role_name -> limit,
     // or what was posted when the form is shown again.

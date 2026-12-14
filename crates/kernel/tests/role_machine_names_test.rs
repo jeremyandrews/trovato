@@ -299,7 +299,7 @@ fn the_budget_table_lists_authenticated_once() {
         app.create_test_admin(&admin, "test-password-123", &format!("{admin}@example.com"))
             .await;
         let cookies = app.login(&admin, "test-password-123").await;
-        let page = get(app, &cookies, "/admin/config/ai/budgets").await;
+        let page = get(app, &cookies, "/admin/system/ai-budgets").await;
         let rows = page.matches("authenticated").count();
         assert!(rows > 0, "the page mentions the authenticated role");
         let labels: HashSet<&str> = page

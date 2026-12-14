@@ -160,7 +160,7 @@ impl UserContext {
             permissions: Vec::new(),
             actor: Actor::Anonymous,
             is_admin: false,
-            roles: vec![crate::models::role::well_known::ANONYMOUS_ROLE_NAME.to_string()],
+            roles: vec![crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string()],
             name: None,
             admin_ceiling: None,
             scope_limited: false,

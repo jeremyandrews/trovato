@@ -1,0 +1,342 @@
+-- BG96: a role has a machine name that never changes and a label people read.
+--
+-- Until now a role's `name` was both: the edit form renamed it, and the group
+-- rules, upload limits, AI token budgets, rate limits, tile visibility and the
+-- blogs' implicit roles all found the role by that very string. Renaming
+-- "authenticated user" silently stopped every grant that named it.
+--
+-- `roles.machine_name` is the identity (lowercase letters, digits and
+-- underscores; unique among the network's roles and among each blog's own;
+-- immutable, which a trigger enforces whatever writes it). The existing `name`
+-- column stays and is the label of a network role, `local_name` the label of a
+-- blog's role, so no column is dropped. The built in roles are `anonymous` and
+-- `authenticated`.
+--
+-- Every stored reference to a role by its old name is rewritten to the
+-- machine name: group type role mappings, the upload limits, the AI token
+-- budgets, the per role rate limits and tile visibility. A role found under
+-- the name of a built in one ("authenticated", "Authenticated User") is merged
+-- into the built in role with its grants and assignments kept; the AI budget
+-- page used to list a pseudo role `authenticated` beside the real
+-- `authenticated user`, which is where the second row came from.
+--
+-- This file rewrites what the previous release reads by label, so it is named
+-- `_incompatible_`: an older binary refuses to start on this schema and the
+-- upgrade needs the planned downtime `UPGRADING.md` describes.
+
+ALTER TABLE roles ADD COLUMN IF NOT EXISTS machine_name VARCHAR(255) NULL;
+
+-- A label as a machine name: lowercase, every run of other characters one
+-- underscore, none at either end. `models::role::machine_name_from_label`
+-- applies the same rule.
+CREATE OR REPLACE FUNCTION role_machine_name_slug(label TEXT) RETURNS TEXT
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT COALESCE(
+        NULLIF(trim(BOTH '_' FROM regexp_replace(lower(label), '[^a-z0-9]+', '_', 'g')), ''),
+        'role')
+$$;
+
+-- 1. The built in roles.
+UPDATE roles SET machine_name = 'anonymous'
+ WHERE id = '00000000-0000-0000-0000-000000000001';
+UPDATE roles SET machine_name = 'authenticated'
+ WHERE id = '00000000-0000-0000-0000-000000000002';
+
+-- 2. Merge any other network role that is the built in role under another
+-- name into it, keeping every assignment and grant.
+DO $$
+DECLARE
+    dup RECORD;
+    target UUID;
+BEGIN
+    FOR dup IN
+        SELECT id, name, role_machine_name_slug(name) AS slug FROM roles
+        WHERE tenant_id IS NULL
+          AND id NOT IN ('00000000-0000-0000-0000-000000000001',
+                         '00000000-0000-0000-0000-000000000002')
+          AND role_machine_name_slug(name) IN
+              ('anonymous', 'authenticated', 'anonymous_user', 'authenticated_user')
+    LOOP
+        target := CASE WHEN dup.slug LIKE 'anonymous%'
+                       THEN '00000000-0000-0000-0000-000000000001'::uuid
+                       ELSE '00000000-0000-0000-0000-000000000002'::uuid END;
+        -- A role holding grants the built in one lacks is not merged: that
+        -- would give every signed in or anonymous user what only its holders
+        -- have. It stays a role of its own and step 3 gives it a suffixed name.
+        IF EXISTS (SELECT 1 FROM role_permissions p
+                   WHERE p.role_id = dup.id
+                     AND NOT EXISTS (SELECT 1 FROM role_permissions t
+                                     WHERE t.role_id = target AND t.permission = p.permission)) THEN
+            RAISE NOTICE 'role % not merged: it holds grants % lacks', dup.name, target;
+            CONTINUE;
+        END IF;
+        INSERT INTO user_roles (user_id, role_id)
+            SELECT user_id, target FROM user_roles WHERE role_id = dup.id
+            ON CONFLICT DO NOTHING;
+        RAISE NOTICE 'role % merged into %', dup.name, target;
+        DELETE FROM roles WHERE id = dup.id;
+    END LOOP;
+END $$;
+
+-- 3. A machine name for every other role, from its label, made unique with a
+-- numeric suffix in creation order. Network roles first, then each blog's.
+DO $$
+DECLARE
+    r RECORD;
+    base TEXT;
+    candidate TEXT;
+    n INT;
+BEGIN
+    FOR r IN
+        SELECT id, tenant_id, COALESCE(local_name, name) AS label, local_name
+        FROM roles
+        WHERE machine_name IS NULL
+        ORDER BY tenant_id NULLS FIRST,
+                 (local_name IN ('anonymous user', 'authenticated user')) DESC NULLS LAST,
+                 created, id
+    LOOP
+        base := CASE r.local_name
+                    WHEN 'anonymous user' THEN 'anonymous'
+                    WHEN 'authenticated user' THEN 'authenticated'
+                    ELSE role_machine_name_slug(r.label) END;
+        candidate := base;
+        n := 1;
+        WHILE EXISTS (SELECT 1 FROM roles o
+                      WHERE o.machine_name = candidate
+                        AND o.tenant_id IS NOT DISTINCT FROM r.tenant_id)
+              OR (r.tenant_id IS NULL AND candidate IN ('anonymous', 'authenticated'))
+              OR (r.tenant_id IS NOT NULL AND candidate IN ('anonymous', 'authenticated')
+                  AND r.local_name IS DISTINCT FROM
+                      (CASE candidate WHEN 'anonymous' THEN 'anonymous user'
+                                      ELSE 'authenticated user' END))
+        LOOP
+            n := n + 1;
+            candidate := base || '_' || n;
+        END LOOP;
+        UPDATE roles SET machine_name = candidate WHERE id = r.id;
+        RAISE NOTICE 'role % (%): machine name %', r.label, r.id, candidate;
+    END LOOP;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS roles_network_machine_name
+    ON roles (machine_name) WHERE tenant_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS roles_blog_machine_name
+    ON roles (tenant_id, machine_name) WHERE tenant_id IS NOT NULL;
+
+-- 4. Rewrite every stored reference from the label to the machine name.
+-- `role_ref_machine`: the machine name of the role `ref` names for `t`, the
+-- blog's own role of that label first, then the network's, else `ref` itself
+-- (a name that is not a role, or already a machine name).
+CREATE FUNCTION role_ref_machine(t UUID, ref TEXT) RETURNS TEXT
+LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(
+        (SELECT machine_name FROM roles WHERE tenant_id = t AND local_name = ref),
+        (SELECT machine_name FROM roles WHERE tenant_id IS NULL AND name = ref),
+        (SELECT machine_name FROM roles WHERE tenant_id IS NULL AND machine_name = ref),
+        CASE ref WHEN 'anonymous user' THEN 'anonymous'
+                 WHEN 'authenticated user' THEN 'authenticated' END,
+        ref)
+$$;
+
+CREATE FUNCTION role_ref_array(t UUID, arr JSONB) RETURNS JSONB
+LANGUAGE sql STABLE AS $$
+    SELECT CASE WHEN arr IS NULL OR jsonb_typeof(arr) <> 'array' THEN arr
+        ELSE COALESCE((
+            SELECT jsonb_agg(to_jsonb(m) ORDER BY first) FROM (
+                SELECT m, min(ord) AS first FROM (
+                    SELECT role_ref_machine(t, e.value) AS m, e.ord
+                    FROM jsonb_array_elements_text(arr) WITH ORDINALITY AS e(value, ord)
+                ) mapped GROUP BY m ORDER BY first
+            ) deduped), '[]'::jsonb) END
+$$;
+
+-- Two entries that become one keep the more generous limit (`0` is unlimited
+-- where `zero_unlimited`, a budget; an upload limit of `null` sets nothing).
+CREATE FUNCTION role_ref_merge(a JSONB, b JSONB, zero_unlimited BOOLEAN) RETURNS JSONB
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE
+        WHEN a IS NULL OR a = 'null'::jsonb THEN b
+        WHEN b IS NULL OR b = 'null'::jsonb THEN a
+        WHEN jsonb_typeof(a) <> 'number' OR jsonb_typeof(b) <> 'number' THEN b
+        WHEN zero_unlimited AND (a = '0'::jsonb OR b = '0'::jsonb) THEN '0'::jsonb
+        WHEN (a #>> '{}')::numeric >= (b #>> '{}')::numeric THEN a
+        ELSE b END
+$$;
+
+CREATE FUNCTION role_ref_rekey(t UUID, obj JSONB, zero_unlimited BOOLEAN) RETURNS JSONB
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    result JSONB := '{}'::jsonb;
+    k TEXT;
+    v JSONB;
+    nk TEXT;
+BEGIN
+    IF obj IS NULL OR jsonb_typeof(obj) <> 'object' THEN
+        RETURN obj;
+    END IF;
+    FOR k, v IN SELECT * FROM jsonb_each(obj) LOOP
+        nk := role_ref_machine(t, k);
+        IF result ? nk THEN
+            v := role_ref_merge(result -> nk, v, zero_unlimited);
+        END IF;
+        result := jsonb_set(result, ARRAY[nk], v, true);
+    END LOOP;
+    RETURN result;
+END;
+$$;
+
+-- Group types: the site roles each group role is mapped from.
+UPDATE group_type gt SET config = jsonb_set(gt.config, '{roles}', (
+    SELECT COALESCE(jsonb_agg(
+        CASE WHEN r ? 'site_roles'
+             THEN jsonb_set(r, '{site_roles}',
+                            role_ref_array(COALESCE(gt.tenant_id, '00000000-0000-0000-0000-000000000000'::uuid),
+                                           r -> 'site_roles'))
+             ELSE r END), '[]'::jsonb)
+    FROM jsonb_array_elements(gt.config -> 'roles') AS r))
+WHERE jsonb_typeof(gt.config -> 'roles') = 'array';
+
+-- Upload limits: `roles` is keyed by role.
+UPDATE site_config SET value = jsonb_set(value, '{roles}',
+        role_ref_rekey(tenant_id, value -> 'roles', false))
+WHERE key = 'upload_limits' AND jsonb_typeof(value -> 'roles') = 'object';
+
+-- AI token budgets: `defaults` is provider, then role.
+UPDATE site_config sc SET value = jsonb_set(sc.value, '{defaults}', (
+    SELECT COALESCE(jsonb_object_agg(p.key, role_ref_rekey(sc.tenant_id, p.value, true)),
+                    '{}'::jsonb)
+    FROM jsonb_each(sc.value -> 'defaults') AS p))
+WHERE key = 'ai_token_budgets' AND jsonb_typeof(value -> 'defaults') = 'object';
+
+-- Rate limits: `rate_limit.<bucket>.<role key>` is one entry per role.
+DO $$
+DECLARE
+    e RECORD;
+    new_key TEXT;
+    new_role TEXT;
+BEGIN
+    FOR e IN
+        SELECT tenant_id, key, value,
+               split_part(key, '.', 2) AS bucket, split_part(key, '.', 3) AS role
+        FROM site_config
+        WHERE key LIKE 'rate\_limit.%.%' AND split_part(key, '.', 4) = ''
+    LOOP
+        new_role := (SELECT COALESCE(
+            (SELECT machine_name FROM roles
+              WHERE tenant_id = e.tenant_id AND role_machine_name_slug(local_name) = e.role
+              ORDER BY created, id LIMIT 1),
+            (SELECT machine_name FROM roles
+              WHERE tenant_id IS NULL AND role_machine_name_slug(name) = e.role
+              ORDER BY created, id LIMIT 1),
+            e.role));
+        new_key := 'rate_limit.' || e.bucket || '.' || new_role;
+        IF new_key <> e.key THEN
+            INSERT INTO site_config (tenant_id, key, value)
+                VALUES (e.tenant_id, new_key, e.value)
+                ON CONFLICT (tenant_id, key) DO UPDATE
+                SET value = CASE WHEN jsonb_typeof(site_config.value) = 'number'
+                                      AND jsonb_typeof(EXCLUDED.value) = 'number'
+                                      AND (EXCLUDED.value #>> '{}')::numeric
+                                          > (site_config.value #>> '{}')::numeric
+                                 THEN EXCLUDED.value ELSE site_config.value END;
+            DELETE FROM site_config WHERE tenant_id = e.tenant_id AND key = e.key;
+        END IF;
+    END LOOP;
+END $$;
+
+-- Tiles: `visibility.roles` lists the roles a tile is shown to.
+UPDATE tile SET visibility = jsonb_set(visibility, '{roles}',
+        role_ref_array(tenant_id, visibility -> 'roles'))
+WHERE jsonb_typeof(visibility -> 'roles') = 'array';
+
+DROP FUNCTION role_ref_rekey(UUID, JSONB, BOOLEAN);
+DROP FUNCTION role_ref_merge(JSONB, JSONB, BOOLEAN);
+DROP FUNCTION role_ref_array(UUID, JSONB);
+DROP FUNCTION role_ref_machine(UUID, TEXT);
+
+-- 5. A role inserted from now on, by any code (the previous release writes no
+-- machine name), gets one derived from its label, unique in its scope.
+CREATE OR REPLACE FUNCTION roles_default_machine_name() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    base TEXT;
+    candidate TEXT;
+    n INT := 1;
+BEGIN
+    IF NEW.machine_name IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
+    base := role_machine_name_slug(COALESCE(NEW.local_name, NEW.name));
+    candidate := base;
+    WHILE EXISTS (SELECT 1 FROM roles o
+                  WHERE o.machine_name = candidate
+                    AND o.tenant_id IS NOT DISTINCT FROM NEW.tenant_id)
+          OR (candidate IN ('anonymous', 'authenticated')
+              AND NEW.id NOT IN ('00000000-0000-0000-0000-000000000001',
+                                 '00000000-0000-0000-0000-000000000002'))
+    LOOP
+        n := n + 1;
+        candidate := base || '_' || n;
+    END LOOP;
+    NEW.machine_name := candidate;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER roles_default_machine_name
+    BEFORE INSERT ON roles
+    FOR EACH ROW EXECUTE FUNCTION roles_default_machine_name();
+
+-- A machine name is fixed once set, whatever writes the row.
+CREATE OR REPLACE FUNCTION roles_machine_name_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.machine_name IS NOT NULL AND NEW.machine_name IS DISTINCT FROM OLD.machine_name THEN
+        RAISE EXCEPTION 'the machine name of a role cannot be changed (% to %)',
+            OLD.machine_name, NEW.machine_name
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER roles_machine_name_immutable
+    BEFORE UPDATE ON roles
+    FOR EACH ROW EXECUTE FUNCTION roles_machine_name_immutable();
+
+-- 6. A blog's implicit roles are found by machine name, so renaming their
+-- label cannot lose them. The storage name (`anonymous user@<blog>`) stays.
+CREATE OR REPLACE FUNCTION seed_blog_implicit_roles(blog UUID) RETURNS VOID
+LANGUAGE plpgsql AS $$
+DECLARE
+    implicit RECORD;
+    blog_role UUID;
+BEGIN
+    IF blog = '0193a5a0-0001-7000-8000-000000000001' THEN
+        RETURN;
+    END IF;
+    FOR implicit IN
+        SELECT * FROM (VALUES
+            ('anonymous', 'anonymous user', '00000000-0000-0000-0000-000000000001'::uuid),
+            ('authenticated', 'authenticated user', '00000000-0000-0000-0000-000000000002'::uuid)
+        ) AS v (machine_name, local_name, network_role)
+    LOOP
+        INSERT INTO roles (id, name, tenant_id, local_name, machine_name)
+        VALUES (gen_random_uuid(), implicit.local_name || '@' || blog::text, blog,
+                implicit.local_name, implicit.machine_name)
+        ON CONFLICT (name) DO NOTHING;
+        SELECT id INTO blog_role FROM roles
+        WHERE tenant_id = blog AND machine_name = implicit.machine_name;
+        IF blog_role IS NULL THEN
+            RAISE EXCEPTION 'the role name %@% is taken by a network role', implicit.local_name, blog
+                USING ERRCODE = 'unique_violation';
+        END IF;
+        INSERT INTO role_permissions (role_id, permission)
+        SELECT blog_role, rp.permission
+        FROM role_permissions rp
+        WHERE rp.role_id = implicit.network_role
+          AND blog_implicit_role_may_hold(rp.permission)
+        ON CONFLICT DO NOTHING;
+    END LOOP;
+END;
+$$;

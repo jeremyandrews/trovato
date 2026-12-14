@@ -47,7 +47,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&viewer).ok(),
             Some(
-                serde_json::json!({"id": null, "authenticated": false, "roles": ["anonymous user"]})
+                serde_json::json!({"id": null, "authenticated": false, "roles": ["anonymous"]})
             )
         );
     }
@@ -56,10 +56,10 @@ mod tests {
     fn a_signed_in_viewer_has_their_id_and_sorted_roles() {
         let id = Uuid::now_v7();
         let user = UserContext::authenticated(id, vec!["access content".to_string()])
-            .with_roles(vec!["zeta".to_string(), "authenticated user".to_string()]);
+            .with_roles(vec!["zeta".to_string(), "authenticated".to_string()]);
         let viewer = Viewer::of(&user);
         assert_eq!(viewer.id, Some(id.to_string()));
         assert!(viewer.authenticated);
-        assert_eq!(viewer.roles, ["authenticated user", "zeta"]);
+        assert_eq!(viewer.roles, ["authenticated", "zeta"]);
     }
 }

@@ -96,6 +96,9 @@ fn posted_map(posted: &PostedForm) -> std::collections::HashMap<String, String> 
 #[derive(Debug, serde::Serialize)]
 struct RoleRow {
     id: uuid::Uuid,
+    /// The machine name: fixed, what everything refers to the role by.
+    machine_name: String,
+    /// The label: what a person reads, and the one thing the edit form changes.
     name: String,
     /// How many users hold the role. Deleting it removes these assignments.
     members: i64,
@@ -288,9 +291,7 @@ async fn list_users(
             .await
             .unwrap_or_default()
         {
-            if name != "authenticated user" && name != "anonymous user" {
-                user_roles.entry(id.to_string()).or_default().push(name);
-            }
+            user_roles.entry(id.to_string()).or_default().push(name);
         }
     }
 
@@ -1797,6 +1798,7 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
         let built_in = role.id == ANONYMOUS_ROLE_ID || role.id == AUTHENTICATED_ROLE_ID;
         rows.push(RoleRow {
             id: role.id,
+            machine_name: role.machine_name,
             name: role.name,
             members,
             permissions,
@@ -1819,10 +1821,39 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
     .await
 }
 
+/// The machine name on the role form: a field on the add form (left empty, it
+/// is made from the label), and on the edit form text only, because a machine
+/// name is fixed when the role is created.
+fn machine_name_element(editing: bool, machine_name: &str) -> FormElement {
+    if editing {
+        // A machine name is lowercase letters, digits and underscores only.
+        FormElement::markup(format!(
+            "<p><strong>Machine name</strong>: <code>{machine_name}</code><br>\n\
+             <small>Everything that refers to this role (group rules, limits, \
+             budgets, config files) uses this name. It cannot be changed.</small></p>"
+        ))
+        .weight(1)
+    } else {
+        FormElement::textfield()
+            .title("Machine name")
+            .description(
+                "Lowercase letters, digits and underscores. It names the role for good and \
+                 cannot be changed. Left empty, it is made from the label.",
+            )
+            .default_value(machine_name.to_string())
+            .weight(1)
+    }
+}
+
 /// The add and edit role form, showing `name`. `editing` is the role being
 /// edited, `None` on the add form; `cancel` is the Cancel link beside the
 /// button.
-fn role_form(editing: Option<uuid::Uuid>, name: &str, cancel: String) -> crate::form::Form {
+fn role_form(
+    editing: Option<uuid::Uuid>,
+    name: &str,
+    machine_name: &str,
+    cancel: String,
+) -> crate::form::Form {
     let action = match editing {
         Some(id) => format!("/admin/people/roles/{id}/edit"),
         None => "/admin/people/roles/add".to_string(),
@@ -1832,11 +1863,18 @@ fn role_form(editing: Option<uuid::Uuid>, name: &str, cancel: String) -> crate::
         .element(
             "name",
             FormElement::textfield()
-                .title("Role name")
-                .description("The human-readable name of this role.")
+                .title("Label")
+                .description(
+                    "What people read. It can be changed at any time; nothing refers to a \
+                     role by its label.",
+                )
                 .default_value(name.to_string())
                 .required()
                 .weight(0),
+        )
+        .element(
+            "machine_name",
+            machine_name_element(editing.is_some(), machine_name),
         )
         .element(
             "op",
@@ -1858,8 +1896,21 @@ async fn render_role_form(
     actor: &User,
     editing: Option<uuid::Uuid>,
     name: &str,
+    machine_name: &str,
     errors: &[ValidationError],
 ) -> Response {
+    // The edit page shows the stored machine name, whatever was posted.
+    let stored = match editing {
+        Some(id) => state
+            .roles()
+            .find_by_id(id)
+            .await
+            .ok()
+            .flatten()
+            .map(|role| role.machine_name),
+        None => None,
+    };
+    let machine_name = stored.as_deref().unwrap_or(machine_name);
     let path = match editing {
         Some(id) => format!("/admin/people/roles/{id}/edit"),
         None => "/admin/people/roles/add".to_string(),
@@ -1869,7 +1920,7 @@ async fn render_role_form(
         state,
         session,
         actor,
-        role_form(editing, name, cancel),
+        role_form(editing, name, machine_name, cancel),
         errors,
     )
     .await
@@ -1903,7 +1954,7 @@ async fn add_role_form(State(state): State<AppState>, session: Session) -> Respo
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    render_role_form(&state, &session, &user, None, "", &[]).await
+    render_role_form(&state, &session, &user, None, "", "", &[]).await
 }
 
 /// Handle add role form submission.
@@ -1920,6 +1971,17 @@ async fn add_role_submit(
         Err(redirect) => return redirect,
     };
     let name = posted.get("name").unwrap_or_default().to_string();
+    // The machine name is typed, or made from the label when left empty.
+    let typed = posted
+        .get("machine_name")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let machine_name = if typed.is_empty() {
+        crate::models::role::machine_name_from_label(&name)
+    } else {
+        typed
+    };
 
     // Validate
     let mut errors = Vec::new();
@@ -1928,7 +1990,25 @@ async fn add_role_submit(
         errors.push(ValidationError::field("name", "Role name is required."));
     }
 
-    // Check if role name already exists
+    if !name.trim().is_empty() && !crate::models::role::is_valid_machine_name(&machine_name) {
+        errors.push(ValidationError::field(
+            "machine_name",
+            "A machine name is lowercase letters, digits and underscores.",
+        ));
+    } else if let Ok(Some(_)) = state.roles().find_by_machine_name(&machine_name).await {
+        errors.push(ValidationError::field(
+            "machine_name",
+            words(
+                &state,
+                Some(&user),
+                "A role with the machine name '{name}' already exists.",
+                &[("name", &machine_name)],
+            )
+            .await,
+        ));
+    }
+
+    // Check if the label is already in use
     if let Ok(Some(_)) = state.roles().find_by_name(&name).await {
         errors.push(ValidationError::field(
             "name",
@@ -1946,12 +2026,25 @@ async fn add_role_submit(
         match admin_form::check(&state, &session, &user, &posted, ROLE_FORM_ID, errors).await {
             Ok(form_state) => form_state,
             Err(Ok(errors)) => {
-                return render_role_form(&state, &session, &user, None, &name, &errors).await;
+                return render_role_form(
+                    &state,
+                    &session,
+                    &user,
+                    None,
+                    &name,
+                    &machine_name,
+                    &errors,
+                )
+                .await;
             }
             Err(Err(response)) => return response,
         };
 
-    match state.roles().create(&name).await {
+    match state
+        .roles()
+        .create_with_machine_name(&machine_name, &name)
+        .await
+    {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(name = %name, "role created");
@@ -1981,7 +2074,15 @@ async fn edit_role_form(
         return render_not_found();
     };
 
-    render_role_form(&state, &session, &user, Some(role_id), &role.name, &[]).await
+    render_role_form(
+        &state,
+        &session,
+        &user,
+        Some(role_id),
+        &role.name,
+        &role.machine_name,
+        &[],
+    ).await
 }
 
 /// Handle edit role form submission.
@@ -2035,7 +2136,8 @@ async fn edit_role_submit(
     let form_state = match checked {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            return render_role_form(&state, &session, &user, Some(role_id), &name, &errors).await;
+            return render_role_form(&state, &session, &user, Some(role_id), &name, "", &errors)
+                .await;
         }
         Err(Err(response)) => return response,
     };
