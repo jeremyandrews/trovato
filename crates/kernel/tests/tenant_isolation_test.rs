@@ -13156,7 +13156,6 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
 /// but by UUID, so the same directory loads into every blog.
 struct StarterSet {
     dir: tempfile::TempDir,
-    type_name: String,
     item: Uuid,
 }
 
@@ -13263,11 +13262,7 @@ fn starter_set(app: &TestApp) -> StarterSet {
             .execute(&db)
             .await;
     });
-    StarterSet {
-        dir,
-        type_name,
-        item,
-    }
+    StarterSet { dir, item }
 }
 
 /// `import_into` with the file service, which a set holding a file needs.
@@ -13439,7 +13434,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     }
     let parents: Vec<Uuid> = sqlx::query_scalar(
         "SELECT h.parent_id FROM category_tag_hierarchy h JOIN category_tag t ON t.id = h.tag_id \
-         WHERE t.tenant_id = $1 AND t.label LIKE 'BG43b %'",
+         WHERE t.tenant_id = $1 AND t.label LIKE 'BG43b %' AND h.parent_id IS NOT NULL",
     )
     .bind(tenant)
     .fetch_all(&app.db)

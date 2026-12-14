@@ -3919,6 +3919,9 @@ fn print_config_summary(
             println!("  {label}: {count}");
         }
     }
+    for (entity_type, count) in &result.remapped {
+        println!("  remapped {entity_type} ids: {count}");
+    }
     if !warnings.is_empty() {
         println!("{} warning(s):", warnings.len());
         for warning in warnings {

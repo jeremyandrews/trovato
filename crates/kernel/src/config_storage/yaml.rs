@@ -860,6 +860,7 @@ pub async fn import_config_with_env(
     .await?;
     let blog = crate::tenant_scope::blog_host_tenant();
     if let Some(blog) = blog {
+        remap_ids(storage, pool, blog, &mut parsed, &mut result, &mut failures).await?;
         narrow_to_blog(storage, pool, blog, &mut parsed, &mut result, &mut failures).await?;
     }
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
@@ -1047,6 +1048,171 @@ pub async fn import_config_with_env(
     info!(total = result.total(), "Config import complete");
 
     Ok(result)
+}
+
+/// Entity types keyed by a UUID that is unique across every blog, so a second
+/// blog loading the same files needs new ids.
+const REMAPPED_TYPES: &[&str] = &[
+    entity_types::TAG,
+    entity_types::URL_ALIAS,
+    entity_types::FILE,
+    entity_types::ITEM,
+    entity_types::TILE,
+    entity_types::MENU_LINK,
+];
+
+/// Replace, in every file of an import into `blog`, each id another blog
+/// holds with a UUIDv5 of `blog` and the old id, so the same files always
+/// give the same copy. An id that is free, or already the blog's, stays. The
+/// table is built from the whole set first and then applied to every
+/// reference, so a file naming another file's id is rewritten with it.
+async fn remap_ids(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    blog: Uuid,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    result: &mut ConfigOpResult,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    let mut table = HashMap::new();
+    for entity_type in REMAPPED_TYPES {
+        let Some(entities) = parsed.get(*entity_type) else {
+            continue;
+        };
+        let keys: Vec<String> = entities.iter().map(|pe| pe.entity.id()).collect();
+        let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
+        for key in held.other_blog {
+            if let Ok(old) = key.parse::<Uuid>() {
+                table.insert(old, Uuid::new_v5(&blog, old.as_bytes()));
+                *result.remapped.entry(entity_type.to_string()).or_default() += 1;
+            }
+        }
+    }
+    if table.is_empty() {
+        return Ok(());
+    }
+    for pe in parsed.values_mut().flatten() {
+        if let Err(e) = rewrite_ids(pe, &table) {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!(
+                    "{e}, and an import into a blog never leaves one naming another blog's row"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+static UUID_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("a fixed pattern")
+});
+
+/// `table`'s new id for `id`, when it has one.
+fn swap_id(id: &mut Uuid, table: &HashMap<Uuid, Uuid>) {
+    if let Some(new) = table.get(id) {
+        *id = *new;
+    }
+}
+
+/// Every id of `table` inside the string values of `value` (an item field, a
+/// path, a body linking `/item/<id>`), replaced. An object key naming one
+/// cannot be rewritten without guessing what reads it, so it is refused.
+fn rewrite_json(
+    value: &mut serde_json::Value,
+    table: &HashMap<Uuid, Uuid>,
+) -> std::result::Result<(), String> {
+    match value {
+        serde_json::Value::String(s) => rewrite_text(s, table),
+        serde_json::Value::Array(values) => {
+            for v in values {
+                rewrite_json(v, table)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(key) = map.keys().find(|k| UUID_TEXT.is_match(k)) {
+                let named = UUID_TEXT.find_iter(key).any(|m| {
+                    m.as_str()
+                        .parse::<Uuid>()
+                        .is_ok_and(|id| table.contains_key(&id))
+                });
+                if named {
+                    return Err(format!("the key '{key}' names an id that is remapped"));
+                }
+            }
+            for v in map.values_mut() {
+                rewrite_json(v, table)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn rewrite_text(text: &mut String, table: &HashMap<Uuid, Uuid>) {
+    let swapped = UUID_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
+        match caps[0].parse::<Uuid>().ok().and_then(|id| table.get(&id)) {
+            Some(new) => new.to_string(),
+            None => caps[0].to_string(),
+        }
+    });
+    if let std::borrow::Cow::Owned(new) = swapped {
+        *text = new;
+    }
+}
+
+/// Point every id `pe` holds or names at its new one.
+fn rewrite_ids(
+    pe: &mut ParsedEntity,
+    table: &HashMap<Uuid, Uuid>,
+) -> std::result::Result<(), String> {
+    for parent in &mut pe.tag_parents {
+        swap_id(parent, table);
+    }
+    match &mut pe.entity {
+        ConfigEntity::Item(item) => {
+            swap_id(&mut item.id, table);
+            rewrite_json(&mut item.fields, table)?;
+        }
+        ConfigEntity::ItemTranslation(t) => {
+            swap_id(&mut t.item_id, table);
+            rewrite_json(&mut t.fields, table)?;
+        }
+        ConfigEntity::UrlAlias(a) => {
+            swap_id(&mut a.id, table);
+            rewrite_text(&mut a.source, table);
+        }
+        ConfigEntity::MenuLink(l) => {
+            swap_id(&mut l.id, table);
+            l.parent_id.iter_mut().for_each(|p| swap_id(p, table));
+            rewrite_text(&mut l.path, table);
+        }
+        ConfigEntity::Tile(t) => {
+            swap_id(&mut t.id, table);
+            rewrite_json(&mut t.config, table)?;
+            rewrite_json(&mut t.visibility, table)?;
+        }
+        ConfigEntity::Tag(t) => swap_id(&mut t.id, table),
+        ConfigEntity::File(f) => swap_id(&mut f.id, table),
+        ConfigEntity::Variable { value, .. } => rewrite_json(value, table)?,
+        ConfigEntity::PluginRow(row) => {
+            for value in row.row.values_mut() {
+                rewrite_json(value, table)?;
+            }
+        }
+        ConfigEntity::GatherQuery(query) => {
+            let mut definition =
+                serde_json::to_value(&query.definition).map_err(|e| e.to_string())?;
+            let mut display = serde_json::to_value(&query.display).map_err(|e| e.to_string())?;
+            rewrite_json(&mut definition, table)?;
+            rewrite_json(&mut display, table)?;
+            query.definition = serde_json::from_value(definition).map_err(|e| e.to_string())?;
+            query.display = serde_json::from_value(display).map_err(|e| e.to_string())?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Keep, of an import into `blog`, what a blog holds: a variable no blog
@@ -1261,11 +1427,20 @@ async fn same_as_stored(
 }
 
 /// An entity as its export file holds it (a tag without its parents, which
-/// [`same_parents`] compares).
+/// [`same_parents`] compares, and without its timestamps, which the store sets
+/// itself on insert).
 fn entity_yaml(entity: &ConfigEntity) -> Option<String> {
     let mut ignored = Vec::new();
     match entity {
-        ConfigEntity::Tag(tag) => serialize_tag_entity(tag, Vec::new(), &mut ignored),
+        ConfigEntity::Tag(tag) => serialize_tag_entity(
+            &Tag {
+                created: 0,
+                changed: 0,
+                ..tag.clone()
+            },
+            Vec::new(),
+            &mut ignored,
+        ),
         // Where an export put the bytes (two files of one name take two
         // paths) is not stored; the bytes are compared by `same_bytes`.
         ConfigEntity::File(file) => serialize_entity(
