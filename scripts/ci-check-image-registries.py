@@ -65,8 +65,8 @@ HUB_HOSTS = {"docker.io", "index.docker.io", "registry-1.docker.io", "registry.h
 def default_files():
     files = sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
     files += sorted((ROOT / ".github" / "actions").glob("**/action.y*ml"))
-    files.append(ROOT / "docker-compose.cluster.yml")
-    for f in sorted((ROOT / "scripts").glob("*")):
+    files += sorted(ROOT.glob("docker-compose*.y*ml"))
+    for f in sorted((ROOT / "scripts").rglob("*")):
         if f.suffix not in (".sh", ".py", ".bash") or f.name == pathlib.Path(__file__).name:
             continue
         # Test scripts feed the checks made up workflows and Dockerfiles; they
@@ -153,6 +153,14 @@ DOCKER_CMD = re.compile(
 
 
 def docker_command_images(line):
+    """The image of every docker command on the line, one per command."""
+    images = []
+    for command in re.split(r"&&|\|\||;|\|", line):
+        images += command_image(command)
+    return images
+
+
+def command_image(line):
     m = DOCKER_CMD.search(line)
     if not m:
         return []
@@ -180,7 +188,8 @@ def docker_command_images(line):
 
 
 IMAGE_KEY = re.compile(r"^\s*(?:-\s+)?['\"]?(image|container)['\"]?:\s*(\S.*?)\s*$")
-DRIVER_IMAGE = re.compile(r"\bdriver-opts:.*?\bimage=([^\s,'\"]+)")
+# buildx driver options, on the driver-opts line or the lines of its block.
+DRIVER_IMAGE = re.compile(r"(?:^|[\s,'\"])image=([^\s,'\"]+)")
 FLOW_IMAGE = re.compile(r"[{,]\s*['\"]?image['\"]?:\s*([^,}\s]+)")
 USES_DOCKER = re.compile(r"\buses:\s*['\"]?(docker://[^\s'\"]+)")
 IMAGE_ASSIGN = re.compile(
@@ -206,9 +215,16 @@ def check_file(path, rel):
         if reg in HUB_HOSTS and name_tag(ref) not in ALLOWED:
             problems.append(f"{rel}:{n}: {how} {ref!r} resolves to Docker Hub")
 
-    for n, line in logical_lines(text):
+    lines = logical_lines(text)
+    for k, (n, line) in enumerate(lines):
         m = IMAGE_KEY.match(line)
-        if m and not m.group(2).startswith(("|", ">", "{")):
+        if m and m.group(2).startswith(("|", ">")):
+            # A block scalar: the value is on the next line that has one.
+            for n2, value in lines[k + 1:k + 4]:
+                if value.strip():
+                    consider(n2, value.strip(), f"{m.group(1)}:")
+                    break
+        elif m and not m.group(2).startswith("{"):
             consider(n, m.group(2), f"{m.group(1)}:")
         for m in DRIVER_IMAGE.finditer(line):
             consider(n, m.group(1), "buildx driver image")
@@ -220,7 +236,7 @@ def check_file(path, rel):
             consider(n, ref, "docker command image")
         for m in IMAGE_ASSIGN.finditer(line):
             val = m.group(1)
-            if re.search(r"[:/@]", val) and not val.startswith(("./", "/", "http")):
+            if re.search(r"[:/@]", val) and not val.startswith(("./", "/", "http://", "https://")):
                 consider(n, val, "image assignment")
         for m in HUB_TEXT.finditer(line):
             if name_tag(m.group(0)) not in ALLOWED:

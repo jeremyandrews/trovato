@@ -154,9 +154,10 @@ Two images are published only to Docker Hub and stay there:
 `docker/setup-buildx-action` starts (`moby/buildkit:buildx-stable-1`, named
 in the step so the check sees it).
 `scripts/ci-check-image-registries.py`, the Format job's first step, fails
-on any other Docker Hub reference in a workflow, the cluster compose file
-or a CI script; an image with no mirror goes on its allowlist with the
-reason. The production image (`docker-publish.yml`) still builds from
+on any other Docker Hub reference in a workflow, a compose file or a CI
+script (test scripts, which only feed it made up files, aside); an image
+with no mirror goes on its allowlist with the reason. The two exceptions
+mean a Docker Hub outage can still fail the jobs that pull them. The production image (`docker-publish.yml`) still builds from
 Docker Hub by default.
 
 ### Unit tests under nextest, integration targets under libtest

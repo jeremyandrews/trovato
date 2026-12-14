@@ -2047,6 +2047,15 @@ expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-
           driver: docker'
 expect "registries: a value flag is not the image" 0 reg 'docker run --pids-limit 100 --rm public.ecr.aws/docker/library/redis:7'
 expect "registries: a Docker action Dockerfile passes" 0 reg '  image: Dockerfile'
+expect "registries: a second docker command on a line fails" 1 reg 'run: docker pull ghcr.io/example/app:1 && docker pull postgres:16'
+expect "registries: a block scalar image fails" 1 reg '    image: >-
+      postgres:16'
+expect "registries: a builder image in a driver-opts block fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=moby/buildkit:latest'
+expect "registries: an image named http... fails" 1 reg 'IMAGE=httpd:2.4'
+expect "registries: a URL assigned to an IMAGE name passes" 0 reg 'IMAGE_URL=https://example.com/a/b'
 expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
 expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
 expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
