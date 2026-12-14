@@ -128,6 +128,9 @@ async fn restore_status(pool: &PgPool, name: &str, saved: SavedStatus) {
 
 /// A connection holding [`FIXTURE_LOCK`], and the pool it came from.
 async fn locked() -> (PgPool, sqlx::pool::PoolConnection<sqlx::Postgres>) {
+    // Every test here builds an `AppState`, whose HTTP clients need the TLS
+    // provider; installed here, not by whichever test happens to run first.
+    trovato_kernel::tls::install_crypto_provider();
     trovato_test_utils::env::load_dotenv();
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     common::ensure_database_migrated(&database_url).await;
