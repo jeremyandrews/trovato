@@ -654,26 +654,69 @@ fn a_failed_startup_leaves_tap_install_pending() {
     });
 }
 
-/// A command that sets a blog's theme leaves every pending `tap_install`
-/// pending, refused or not.
+/// A command that sets a blog's theme makes none of the writes a starting
+/// server makes for itself.
 ///
-/// The command loads the plugins and themes as a server does and exits. A
-/// claim stands whether or not its dispatch runs, so a hook claimed by a
-/// command that then exits would be skipped by the next server to start.
+/// It loads the plugins and themes as a server does, then exits. Started as
+/// a server, it could claim a pending `tap_install` it would never run (a
+/// claim stands whether or not its dispatch runs, so the next server to
+/// start would skip the hook). That claim waits on the plugin's module and
+/// is rarely reached before the command exits, so what is checked is the
+/// write the same start makes at once: a catalogue row for a plugin it finds
+/// on disk with none.
 #[test]
-fn the_theme_command_leaves_tap_install_pending() {
-    const NAME: &str = "test_item_background_install_cli";
+fn the_theme_command_makes_no_starting_servers_writes() {
+    const NAME: &str = "test_item_background_cli_found";
     run_test(async {
         let (pool, lock) = locked().await;
+
+        // A blog to set, with an owner of its own, both removed at the end.
+        let suffix = &Uuid::now_v7().simple().to_string()[16..];
+        let owner = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, status, is_admin) \
+             VALUES ($1, $2, '', $3, 1, false)",
+        )
+        .bind(owner)
+        .bind(format!("u40-cli-owner-{suffix}"))
+        .bind(format!("u40-cli-owner-{suffix}@example.com"))
+        .execute(&pool)
+        .await
+        .expect("an owner");
+        let created = trovato_kernel::services::tenant_service::create_blog(
+            &pool,
+            "Theme command",
+            &format!("u40-cli-{suffix}"),
+            owner,
+            Some("u40-cli.test"),
+            Some("network.u40-cli.test"),
+            None,
+        )
+        .await
+        .expect("a blog");
+        let tenant = created.tenant.id;
+        let host = created.primary_domain.expect("a primary domain");
+        let db = pool.clone();
+        common::defer_cleanup(move || async move {
+            for statement in [
+                "DELETE FROM site_config WHERE tenant_id = $1",
+                "DELETE FROM tenant WHERE id = $1",
+            ] {
+                let _ = sqlx::query(statement).bind(tenant).execute(&db).await;
+            }
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(owner)
+                .execute(&db)
+                .await;
+        });
+
+        // A plugin on disk with no catalogue row.
         let saved = save_status(&pool, NAME).await;
-        trovato_kernel::plugin::status::install_plugin(&pool, NAME, "1.0.0")
-            .await
-            .expect("enable the fixture");
-        sqlx::query("UPDATE plugin_status SET tap_install_called = FALSE WHERE name = $1")
+        sqlx::query("DELETE FROM plugin_status WHERE name = $1")
             .bind(NAME)
             .execute(&pool)
             .await
-            .expect("mark tap_install pending");
+            .expect("no catalogue row");
 
         let plugins = fixture_dir(NAME, true);
         let uploads =
@@ -695,21 +738,26 @@ fn the_theme_command_leaves_tap_install_pending() {
             .env("THEMES_DIR", root.join("themes"))
             .env("UPLOADS_DIR", &uploads)
             .env("PLUGINS_DIR", &plugins)
-            .args(["theme", "set", "nobody.invalid", "foglio"])
+            .args(["theme", "set", &host, "foglio"])
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output()
             .await
             .expect("run trovato");
 
-        // A claim lands within milliseconds of startup; give it far longer.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let called: bool =
-            sqlx::query_scalar("SELECT tap_install_called FROM plugin_status WHERE name = $1")
+        let catalogued: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM plugin_status WHERE name = $1)")
                 .bind(NAME)
                 .fetch_one(&pool)
                 .await
-                .expect("read the claim");
+                .expect("read the catalogue");
+        let theme: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT value FROM site_config WHERE tenant_id = $1 AND key = 'theme_default'",
+        )
+        .bind(tenant)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the blog's theme");
 
         restore_status(&pool, NAME, saved).await;
         unlock(pool, lock).await;
@@ -717,8 +765,11 @@ fn the_theme_command_leaves_tap_install_pending() {
         std::fs::remove_dir_all(&uploads).ok();
 
         let stderr = String::from_utf8_lossy(&ran.stderr);
-        assert!(!ran.status.success(), "an unknown host is refused");
-        assert!(stderr.contains("No blog answers at"), "{stderr}");
-        assert!(!called, "the theme command claimed tap_install");
+        assert!(ran.status.success(), "{stderr}");
+        assert_eq!(theme, Some(json!("foglio")), "the command set the theme");
+        assert!(
+            !catalogued,
+            "the theme command wrote a starting server's rows"
+        );
     });
 }
