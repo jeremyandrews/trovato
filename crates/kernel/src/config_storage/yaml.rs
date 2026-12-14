@@ -181,6 +181,9 @@ pub struct ConfigOpResult {
     /// Entities an import into one blog found already stored as the file
     /// says, so left alone.
     pub unchanged: usize,
+    /// Per entity type, the ids an import into one blog replaced because
+    /// another blog holds them.
+    pub remapped: BTreeMap<String, usize>,
 }
 
 impl ConfigOpResult {
