@@ -755,12 +755,24 @@ impl MailWorker {
         }
         // The blog's address as it is now, not as it was when the mail was queued.
         let base = resolve_base(&self.site_url, self.domains.as_deref(), Some(row.tenant_id));
-        text = text.replace(BLOG_URL_MARKER, &base);
-        html = html.map(|h| h.replace(BLOG_URL_MARKER, &base));
+        // Only a blog's mail carries the marker; a single site and the network
+        // host send every byte as queued, and marker free mail is not copied.
+        let fill = |s: String| {
+            if s.contains(BLOG_URL_MARKER) {
+                s.replace(BLOG_URL_MARKER, &base)
+            } else {
+                s
+            }
+        };
+        let blog_mail = row.tenant_id != crate::models::tenant::DEFAULT_TENANT_ID;
+        if blog_mail {
+            text = fill(text);
+            html = html.map(fill);
+        }
         let unsubscribe_url = row
             .unsubscribe_url
-            .as_ref()
-            .map(|u| u.replace(BLOG_URL_MARKER, &base));
+            .clone()
+            .map(|u| if blog_mail { fill(u) } else { u });
         let attachments = decode_attachments(row.attachments.as_ref())?;
         Ok(OutgoingMail {
             message_id: crate::services::email::message_id(&self.from_email, row.id),
