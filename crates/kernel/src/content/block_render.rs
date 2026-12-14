@@ -3,7 +3,7 @@
 //! Converts Editor.js block JSON into semantic HTML:
 //! - Paragraph, heading, image, list, quote, code, delimiter, embed
 //! - Code blocks use `syntect` for syntax highlighting (24.6), as classed
-//!   tokens ([`code_block`])
+//!   tokens (`code_block`)
 //! - Embed blocks enforce a URL whitelist for iframe rendering (24.7)
 
 use serde_json::Value;

@@ -131,7 +131,7 @@ impl Tokens {
     /// `--code-l` and `--code-c` (`docs/design/themes.md`, "Code token
     /// colours"): the lightness nearest `--surface-code`'s, towards the text,
     /// at which every fixed hue code role ([`CODE_HUES`]) reaches 4.5:1 on
-    /// every surface, and the chroma they share there: [`CODE_CHROMA`], or
+    /// every surface, and the chroma they share there: `CODE_CHROMA`, or
     /// less where one of the hues would leave the gamut.
     pub fn code_lightness_chroma(&self) -> (f64, f64) {
         let steps = f64::from(CODE_STEPS);
