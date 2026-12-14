@@ -1753,7 +1753,7 @@ impl GatherService {
         // (an aggregate gather would otherwise still return its one row).
         let provider_errors = Self::ranked_provider_errors(definition);
         if !provider_errors.is_empty() {
-            if viewer.is_admin() || viewer.has_permission("administer site") {
+            if viewer.can("administer site") {
                 anyhow::bail!("{}", provider_errors.join("; "));
             }
             tracing::error!(
@@ -3448,7 +3448,7 @@ impl GatherService {
             };
             match candidates {
                 ranked::Candidates::Unregistered => {
-                    if viewer.is_admin() || viewer.has_permission("administer site") {
+                    if viewer.can("administer site") {
                         anyhow::bail!("{}", ranked::unregistered_message(&filter.field, name));
                     }
                     tracing::error!(provider = %name, "gather names an unregistered ranked provider");
