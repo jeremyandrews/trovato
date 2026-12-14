@@ -93,7 +93,7 @@ impl PermissionService {
         // call.
         let principal = principal_of_user(user);
         if principal.is_admin() {
-            return Ok(true);
+            return Ok(crate::models::role::administrator_holds(permission));
         }
         if !principal.in_scope(permission) {
             return Ok(false);

@@ -141,8 +141,8 @@ impl Seed {
             pool,
             "users",
             format!(
-                "INSERT INTO users (id, name, pass, mail, status, is_admin) \
-                 SELECT {id}, '{prefix}' || n, 'x', '{prefix}' || n || '@example.invalid', 1, false \
+                "INSERT INTO users (id, name, pass, mail, status) \
+                 SELECT {id}, '{prefix}' || n, 'x', '{prefix}' || n || '@example.invalid', 1 \
                  FROM generate_series(1, {users}) AS n",
                 id = expr(USER_ID, "n"),
                 prefix = self.prefix,

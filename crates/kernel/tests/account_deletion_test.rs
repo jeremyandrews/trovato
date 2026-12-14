@@ -823,18 +823,28 @@ async fn the_active_admin_count_is_exact_and_excludes_the_anonymous_sentinel() {
         ("plain_user", false, 1i16, 1),
         ("second_admin", true, 1i16, 2),
     ] {
+        let id = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, is_admin, status, created) \
-             VALUES ($1, $2, 'x', $3, $4, $5, NOW())",
+            "INSERT INTO users (id, name, pass, mail, status, created) \
+             VALUES ($1, $2, 'x', $3, $4, NOW())",
         )
-        .bind(Uuid::now_v7())
+        .bind(id)
         .bind(format!("{label}_{}", Uuid::now_v7().simple()))
         .bind(format!("{label}@example.invalid"))
-        .bind(is_admin)
         .bind(status)
         .execute(&pool)
         .await
         .expect("insert");
+        if is_admin {
+            sqlx::query(
+                "INSERT INTO user_roles (user_id, role_id) \
+                 SELECT $1, id FROM roles WHERE is_admin",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("give the administrator role");
+        }
 
         let count = trovato_kernel::models::User::active_admin_count(&pool)
             .await

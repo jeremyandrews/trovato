@@ -316,6 +316,9 @@ impl UserContext {
     /// cannot forget it or spell it differently, which is how the two notions
     /// of administrator drifted apart (BL-33).
     pub fn can(&self, permission: &str) -> bool {
+        if self.is_admin && !crate::models::role::administrator_holds(permission) {
+            return self.has_permission(permission);
+        }
         self.principal()
             .allows(|p| self.has_permission(p), permission)
     }

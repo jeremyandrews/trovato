@@ -603,8 +603,8 @@ fn deleting_an_account_writes_the_ledger_and_a_restore_is_erased_again() {
         // A restore from a backup taken before the deletion: the account and
         // one of its items are back.
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, status, is_admin) \
-             VALUES ($1, $2, '', $3, 1, false)",
+            "INSERT INTO users (id, name, pass, mail, status) \
+             VALUES ($1, $2, '', $3, 1)",
         )
         .bind(id)
         .bind(&name)
