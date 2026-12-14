@@ -122,3 +122,26 @@ so the test now takes `common::hold_across_processes(&app.db, "queue_runner")`
 before it registers the cleanup that restores the row; the other copy waits
 until the row is back. `zz_operator_cli_test` saves the same setting in a
 database of its own and needs no lock.
+
+## What a filled database showed
+
+`admin_i18n_test` run against a database the full suite had filled once
+failed in its front-end crawl, not the admin one: nine page types printed
+"Replying to comment" and "Cancel" outside every marker. They were items
+`language_navigation_test` had left behind, with main menu links pointing at
+them (`/docs-<id>`, `/gnav-<id>`, `/tr-<id>`), and a type with comments open.
+That target removes its items at the end of each test, so a run that fails
+leaves them; here they came from a failed run. Signed in, such an item shows
+the inline comment form, whose reply bar `routes::comment::build_comment_form`
+wrote in English as raw markup: a real gap, which any reader of a site in
+another language sees, reached by the crawl only through someone else's
+leftovers. The words now go through `crate::i18n::html`, as the login form's
+"Forgot password?" does, and so does the comment page's Cancel link beside it.
+`admin_i18n_test::the_comment_reply_bar_is_translated` makes an item of its
+own with comments open and checks the page; without the kernel change it fails
+with `left: ["Replying to comment", "Cancel"]`. After the change the whole
+target passes on the same filled database (578 items, 2,036 accounts).
+
+`language_navigation_test`'s cleanup on success only is left as a follow up:
+it is another target's leak on failure, and with the reply bar translated its
+leftovers no longer fail this test.

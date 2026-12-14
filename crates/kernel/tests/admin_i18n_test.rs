@@ -450,6 +450,95 @@ fn the_site_log_prints_every_context_value_as_escaped_data() {
     });
 }
 
+/// The inline comment form's reply bar ("Replying to comment", its Cancel
+/// button) is interface text built in Rust, translated before it goes in
+/// (B602). The front-end crawl reaches an item with comments open only when
+/// some other target has left one behind, which is how a database the suite
+/// had filled once showed the bar's words untranslated; this item is the
+/// test's own.
+#[test]
+fn the_comment_reply_bar_is_translated() {
+    markers_on();
+    run_test(async {
+        let app = shared_app().await;
+        common::ensure_plugin_tables(app, "trovato_comments");
+        app.ensure_plugin_enabled("trovato_comments").await;
+        let name = format!(
+            "b602cmt{}",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        );
+        let settings = serde_json::json!({ "fields": [] });
+        let db = app.db.clone();
+        let owned = name.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(owned)
+                .execute(&db)
+                .await
+                .expect("remove this test's item type");
+        });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, $1, '', true, 'Title', 'b602_test', $2)",
+        )
+        .bind(&name)
+        .bind(&settings)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state
+            .content_types()
+            .replace(&name, &name, None, settings)
+            .await
+            .ok();
+        let system = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let item = app
+            .state
+            .items()
+            .create(
+                trovato_kernel::models::CreateItem {
+                    item_type: name.clone(),
+                    title: format!("Comment bar {name}"),
+                    author_id: uuid::Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({})),
+                    stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &system,
+            )
+            .await
+            .expect("create this test's item")
+            .id;
+        let items = app.state.clone();
+        common::defer_cleanup(move || async move {
+            items.items().delete(item, &system).await.ok();
+        });
+        let admin = common::username("b602cmt");
+        forget_when_done(app, &admin);
+        let cookies = app
+            .create_and_login_admin(
+                &admin,
+                "correct-horse-battery-staple",
+                &format!("{admin}@test.local"),
+            )
+            .await;
+        let (status, _, html) = get(app, &cookies, &format!("/item/{item}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains(r#"id="replying-to""#),
+            "the inline comment form and its reply bar: {html}"
+        );
+        assert_eq!(untranslated(&without_snippets(&html)), Vec::<String>::new());
+    });
+}
+
 /// The same-site front-end page links on a page: not the admin, not files,
 /// feeds, scripts or the API, and not a link that acts when followed.
 fn front_end_links(html: &str) -> Vec<String> {
