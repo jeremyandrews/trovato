@@ -10,7 +10,7 @@
 -- `item_kind`, and nothing in SQL or Rust lists their names. `item_type.kind`
 -- names a row; `item.kind` copies its code. `searchable` says whether items of
 -- the kind enter the search index. The table is global (no `tenant_id`): the
--- kinds are the same for every blog. The five seeded here:
+-- kinds are the same for every site. The five seeded here:
 --
 --   name      code   searchable
 --   content   0      yes (the default kind)
@@ -44,7 +44,7 @@ ALTER TABLE item
     ADD COLUMN kind SMALLINT NOT NULL DEFAULT 0;
 
 -- The code of a kind name. A name no kind has is content (0), so an item of a
--- type that is not in `item_type` (a blog's own type) is content.
+-- type that is not in `item_type` (a site's own type) is content.
 CREATE OR REPLACE FUNCTION item_kind_code(p_kind TEXT) RETURNS SMALLINT AS $$
     SELECT COALESCE((SELECT code FROM item_kind WHERE name = p_kind), 0::smallint)
 $$ LANGUAGE sql STABLE;
