@@ -1,4 +1,4 @@
-# Themes: Six Base Themes, Settings Instead of Templates
+# Themes: Seven Base Themes, Settings Instead of Templates
 
 **Status:** Design. Part (a), the stock CSS split, part (b), the settings
 schema, per blog theme choice and `base` inheritance, and part (c), the per
@@ -15,7 +15,7 @@ theme"), [Design-Render-Theme.md](Design-Render-Theme.md) (the template engine).
 
 ## Goal
 
-Trovato ships six original base themes. A blog owner picks one and customises
+Trovato ships seven original base themes. A blog owner picks one and customises
 it entirely through validated settings: colours, fonts, sizes, layout, light
 and dark. Each theme is readable by blind, low vision and colour blind
 readers, comfortable from a 320 pixel phone to a wide desktop, and safe to
@@ -30,7 +30,7 @@ Three real blogs are the reference readers for every decision here:
 - a **Linux kernel news site**: dense technical articles, quoted mailing list
   text, code and patches, long comment threads.
 
-## The twelve parts
+## The thirteen parts
 
 | Part | Builds | Depends on |
 |---|---|---|
@@ -46,6 +46,7 @@ Three real blogs are the reference readers for every decision here:
 | (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c); uploads on blogs other than the default tenant's wait for BG4e |
 | (k) | Theme gallery and customise screen controls | (d), (e), (j) |
 | (l) | Owner only preview route, preview stylesheet, the one frame header override | (k) |
+| (m) | Manuale, in three runs: BG46a (this design and palette aware code highlighting), BG46b (the theme, its docs navigation and in page contents), BG46c (the demo blog and the palettes' final numbers); lands before (k) | (f), (g) |
 
 ## Facts on `main`, rechecked
 
@@ -205,7 +206,7 @@ screen reader, and forced colours support. That is the design below.
 
 ## Design principles
 
-1. **Smallest design that gives variety.** Six themes times three palettes
+1. **Smallest design that gives variety.** Seven themes times three palettes
    times an accent, two fonts, size, line length, density and up to three
    structural options each give thousands of combinations without one line
    of owner CSS.
@@ -221,7 +222,7 @@ screen reader, and forced colours support. That is the design below.
    colour vision, reflow, focus, forced colours, reduced motion and layout
    shift are measured in CI on every theme and palette in both schemes.
 5. **Nothing new leaves the origin.** No third party font, script or image
-   host. The six themes do not use any CSP allowance the stock theme still
+   host. The seven themes do not use any CSP allowance the stock theme still
    relies on.
 
 ## Decisions
@@ -735,6 +736,23 @@ scheduled theme changes, settings import and export (BL candidates later).
   pass. The test is pure
   Rust, a unit test of the palette module, with the matrices as constants and
   a source citation.
+- **Code token colours.** Highlighted code carries classes, never colours
+  (`tok-` plus each atom of the syntect scope, so `keyword.control.rust`
+  is `tok-keyword tok-control tok-rust`); `base.css` maps scopes to seven
+  roles in one place, and each palette defines the roles per mode:
+  `--code-keyword` (in the accent's hue, the adjusted accent when the owner
+  chose one), `--code-string` (hue 145), `--code-constant` (300),
+  `--code-function` (230), `--code-type` (75), each at chroma 0.12 (less
+  only to stay in gamut) and at the lightness nearest `--surface-code`'s
+  that reaches 4.5:1 against it; `--code-comment` on the `--text` to
+  `--page` line, as near the page as 4.5:1 against `--surface-code` allows,
+  like `--text-muted`; and `--code-punctuation` equal to `--text`. They are
+  derived when the sheet compiles, never written in `theme.toml`. The stock
+  theme, which has one mode, gives them fixed values in `base.css`, held to
+  4.5:1 on the stock page and card greys. A test holds every role of every
+  palette, in both modes and with every accent of the colour vision test,
+  to 4.5:1 on `--surface-code`. Tokens differ by hue and are never the only
+  signal: the code text itself is unchanged.
 - **APCA.** Body text in both modes also reports APCA Lc; the dark mode floor
   below is enforced; elsewhere Lc is reported in the test output, not
   enforced.
@@ -1079,7 +1097,7 @@ and "Customise" and "Use this theme" buttons.
 - Hashed renamed static files (the manifest scheme in `static_files.rs`
   stays unused; a query version is enough and never 404s).
 
-## The six themes
+## The seven themes
 
 Each theme is original to Trovato: no layout, artwork or code is taken from
 any theme surveyed above or from the legacy blog themes in other
@@ -1098,8 +1116,8 @@ test is moved, not the test).
 
 No two themes share a default post list style, so no two share both the
 default list and the front page signature. The signature belongs to the theme,
-not the list style: Bolina's strip and Rivista's lead stay above whichever
-`post_list` is chosen, Cronaca's aside lives in its sidebar, and Pietra's,
+not the list style: Bolina's strip and Rivista's lead and Manuale's project landing
+stay above whichever `post_list` is chosen, Cronaca's aside lives in its sidebar, and Pietra's,
 Foglio's and Pellicola's signatures are their default list and change with it.
 
 | Theme | For | Default post list | Front page signature |
@@ -1110,6 +1128,7 @@ Foglio's and Pellicola's signatures are their default list and change with it.
 | Foglio | Writers who want only words | `titles` | titles grouped by year |
 | Rivista | Group and multi topic blogs | `sections` | lead story over sections |
 | Pellicola | Photography | `grid` | the edge to edge grid |
+| Manuale | Open source projects and documentation | `cards` | the project landing |
 
 **Renamed:** the working name **Galleria** is replaced by **Pellicola**
 ("film"). Galleria is the name of a long established JavaScript image
@@ -1404,15 +1423,108 @@ hierarchy.*
 - **Neutral surfaces:** palettes keep chroma under 0.01 on page and surface,
   so the frame never tints a photograph's perceived colour.
 
-### How the six stay distinct at a glance
+### Manuale: a project's manual
 
-| | Bolina | Pietra | Cronaca | Foglio | Rivista | Pellicola |
-|---|---|---|---|---|---|---|
-| First thing seen | position strip | a whole story | two column index | title list by year | lead story | photo grid |
-| Images on the list | small square | one lead photo | none | none | per item | everything |
-| Faces | Atkinson + Literata | Fraunces + Source Serif | Public Sans + JetBrains Mono | system serif | Newsreader + Public Sans | Public Sans |
-| Default density | regular | airy | compact | regular | regular | regular |
-| Colour temperature | cool sea | warm stone | neutral | paper | bright, red accent (Edicola) | neutral grey |
+*For open source project and documentation sites: a project front page, docs
+read in order, code first, news.* A manuale is a handbook.
+
+- **Type:** headings and body Public Sans, code **JetBrains Mono**
+  (`font_code = "jetbrains-mono"` in Manuale's `theme.toml`), density
+  `regular` by default (line height 1.6). One family for text and one for
+  code, so the two family cap holds with the web monospace loaded: Public
+  Sans roman and italic and JetBrains Mono roman are 34, 36 and 93 KB, 163 KB
+  in all, Cronaca's load, declared as Manuale's `font_budget_kb`.
+  **Inter was considered and refused.** Its SIL OFL 1.1 licence is allowed,
+  but the budget counts the body roman and italic plus the web code face
+  against the 250 KB cap and forbids local subsetting, and Inter 4.1's
+  shipped WOFF2 (`web/Inter-Regular.woff2`, 111,268 bytes, and
+  `web/Inter-Italic.woff2`, 117,700 bytes, measured 2026-12-14; the variable
+  files are 352,240 and 387,976 bytes) come to 112 and 118 KB, so with
+  JetBrains Mono's 93 KB the theme would load 323 KB. The stock theme's
+  `static/fonts/inter/` files do not help: they are per script subsets of
+  the variable roman as Google Fonts served them, with no italic, and a base
+  theme takes upstream files as shipped.
+- **Post list `cards` (default):** the shared teaser on a `--surface` card,
+  title, summary and byline, as "Settings schema" describes `cards`; with
+  `featured_images` `off` (Manuale's default) the cards carry no image. Also
+  offered: `dense`, `titles`. No other theme defaults to `cards`.
+- **Front page signature, the project landing:** in order, each block left
+  out when its source is empty, never an empty box:
+  1. the blog's name large (`h1`) with its slogan under it;
+  2. the first two links of the blog's main menu as buttons, the first
+     filled with the accent (`--on-accent` text) and the second outlined in
+     the accent, side by side and wrapping onto two rows when they do not
+     fit; one link gives one button;
+  3. a "Documentation" grid (`h2`, then a list of cards in
+     `repeat(auto-fill, minmax(min(100%, 16rem), 1fr))`): one card per top
+     level entry of the blog's `docs` menu, its title as the link and the
+     linked item's summary under it (no summary, no line);
+  4. the latest posts (`h2` "News") in the chosen `post_list`, paged.
+- **Docs pages** (an item reached from the `docs` menu; markup is BG46b's):
+  - a navigation sidebar, `<nav>` labelled "Documentation", holding the
+    `docs` menu as a nested list, the current page's link carrying
+    `aria-current="page"` and every ancestor of it open (a `<details open>`
+    per entry with children, so the tree works with scripts off);
+  - an "On this page" contents list built from the body's `h2` and `h3`
+    (each heading gets an id the server derives from its position, never
+    from its text), shown only when the page has at least three of them: at
+    the inline end from 75rem, and below that as a closed `<details>` with
+    the summary "On this page" above the body;
+  - previous and next links at the end of the body, in the `docs` menu's
+    depth first order, each naming its page ("Previous: Install"), left out
+    at either end.
+- **Code:** blocks on `--surface-code` with a 1px `--border`, horizontal
+  scroll inside the block only (never the page), and the same keyboard rule
+  as Cronaca's overflowing blocks (`tabindex="0"`, `role="region"` and an
+  `aria-label` naming the block, set by the server from the longest line);
+  `tab-size: 4`; tokens in the palette's classed token colours ("Code token
+  colours"), so highlighting follows the mode and never carries meaning
+  alone. Inline code on the tinted `--surface-code` with 0.1em padding.
+- **Header styles:** `compact` (default: the name at the inline start, the
+  navigation and the language switcher at the inline end, one row that
+  wraps; sticky from 64rem, with `scroll-padding-top` on the root equal to
+  the header's height so an anchor lands below it), `plain` (name and
+  navigation on the page colour, not sticky).
+- **Sidebar:** `left` (default, "Before the text": the docs tree), `right`
+  ("After the text"), `none` (the tree moves into a closed `<details>`
+  "Documentation" above the body). Pages outside the docs show no tree.
+- **Featured images:** `on` or `off`, default `off`.
+- **Bilingual:** every label ("Documentation", "On this page", "Previous",
+  "Next", "News") comes from the locale strings; the language switcher sits
+  in the header on every width; navigation has no fixed widths, so long
+  Italian labels ("Documentazione", "In questa pagina") wrap rather than
+  overflow at 320 pixels.
+- **Palettes:**
+  - *Lavagna* (slate, the default): light page `oklch(0.985 0.004 240)`,
+    text `oklch(0.23 0.02 250)`, accent `oklch(0.48 0.10 200)` (teal); dark
+    page `oklch(0.20 0.015 250)`, text `oklch(0.93 0.008 240)`, accent
+    `oklch(0.80 0.09 195)`.
+  - *Quaderno* (exercise book): light page `oklch(0.98 0.008 95)`, text
+    `oklch(0.25 0.02 265)`, accent `oklch(0.47 0.12 300)`; dark page
+    `oklch(0.20 0.015 265)`, text `oklch(0.93 0.01 95)`, accent
+    `oklch(0.80 0.09 300)`.
+  - *Officina* (workshop): light page `oklch(0.975 0.006 70)`, text
+    `oklch(0.24 0.012 60)`, accent `oklch(0.50 0.12 60)`; dark page
+    `oklch(0.20 0.01 60)`, text `oklch(0.93 0.008 70)`, accent
+    `oklch(0.80 0.11 75)`.
+
+  Every other token is derived by this section's rules; a value that fails
+  part (d)'s checks moves in BG46c, never the check.
+- **Distinct from Cronaca at a glance:** the two share faces, so layout
+  tells them apart: Manuale opens on the project's name and buttons over a
+  grid of docs cards, Cronaca on a two column dense index with a solid
+  masthead; Manuale's docs pages keep a navigation tree beside the text,
+  which no other theme has.
+
+### How the seven stay distinct at a glance
+
+| | Bolina | Pietra | Cronaca | Foglio | Rivista | Pellicola | Manuale |
+|---|---|---|---|---|---|---|---|
+| First thing seen | position strip | a whole story | two column index | title list by year | lead story | photo grid | project name over a docs grid |
+| Images on the list | small square | one lead photo | none | none | per item | everything | none by default |
+| Faces | Atkinson + Literata | Fraunces + Source Serif | Public Sans + JetBrains Mono | system serif | Newsreader + Public Sans | Public Sans | Public Sans + JetBrains Mono (Cronaca's faces, told apart by layout) |
+| Default density | regular | airy | compact | regular | regular | regular | regular |
+| Colour temperature | cool sea | warm stone | neutral | paper | bright, red accent (Edicola) | neutral grey | cool slate, teal accent |
 
 ## Tests and CI for later parts
 
@@ -1471,7 +1583,7 @@ with the demo content, for every theme, every palette, light and dark:
 normally **and** with every font request delayed 3 seconds (route
 interception), on the front page and a post. The compiled per blog sheet is
 at most 4 KB gzip (8 KB raw) and compiles in under 5 ms. The `Theme accessibility` job is
-sharded by theme (six jobs), each under the existing 30 minute job limit,
+sharded by theme (seven jobs), each under the existing 30 minute job limit,
 and fails a page that takes over 30 s of checks.
 
 **Demo content (part (f)):** a seed command (`trovato generate --demo
@@ -1950,7 +2062,7 @@ and no stylesheet or template changed.
   a family is static when its variable files do not fit the most a theme
   may declare (250 KB) for a body face's roman and italic. A static family
   ships one file per face, because the budget counts one roman and one
-  italic. The two families the six themes use only for headings ship the cut
+  italic. The two families the seven themes use only for headings ship the cut
   their theme names: Fraunces 9pt Soft SemiBold (Pietra) and Newsreader
   72pt Bold (Rivista). The body families ship Regular and Italic.
 
