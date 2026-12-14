@@ -508,6 +508,13 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "item_kind",
+        kind: TableKind::Operator,
+        export: ExportKey::CatalogueHash,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "item_reference",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -537,13 +544,6 @@ pub const TABLES: &[TableEntry] = &[
             plugin_site: true,
             ..Lists::NONE
         },
-    },
-    TableEntry {
-        name: "item_kind",
-        kind: TableKind::Operator,
-        export: ExportKey::CatalogueHash,
-        violation: None,
-        lists: Lists::NONE,
     },
     TableEntry {
         name: "item_type",
