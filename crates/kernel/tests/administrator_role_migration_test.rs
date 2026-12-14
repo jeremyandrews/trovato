@@ -152,7 +152,8 @@ async fn run(database: &str, existing: Existing) {
             .to_string(),
         format!(
             "INSERT INTO users (id, name, pass, mail, is_admin, tenant_id) VALUES \
-             ('aaaaaaaa-0000-7000-8000-000000000005', 'blogger', 'x', 'blogger@x.test', FALSE, '{BLOG}')"
+             ('aaaaaaaa-0000-7000-8000-000000000005', 'blogger', 'x', 'blogger@x.test', FALSE, '{BLOG}'), \
+             ('aaaaaaaa-0000-7000-8000-000000000006', 'blogadmin', 'x', 'blogadmin@x.test', TRUE, '{BLOG}')"
         ),
         "INSERT INTO roles (id, name) VALUES ('cccccccc-0000-7000-8000-000000000001', 'editor role')"
             .to_string(),
@@ -308,6 +309,33 @@ async fn run(database: &str, existing: Existing) {
     .await
     .unwrap();
     assert_eq!(blogger_roles, 0, "a blog's account gets no network role");
+    let blogadmin_roles: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM user_roles WHERE user_id = 'aaaaaaaa-0000-7000-8000-000000000006'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        blogadmin_roles, 0,
+        "a blog account that carried the flag is given no network role (it is noted)"
+    );
+
+    // Running the file again changes nothing: it is idempotent.
+    let again = std::fs::read_to_string(
+        migrations_dir().join("20261231003100_incompatible_administrator_role.sql"),
+    )
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(again))
+        .execute(&pool)
+        .await
+        .expect("the migration runs again without error");
+    let holders_again: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE r.is_admin",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(holders_again, 2, "a replay changes nothing");
 
     pool.close().await;
 }

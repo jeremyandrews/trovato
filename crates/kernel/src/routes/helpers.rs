@@ -1427,6 +1427,14 @@ fn write_stage_of(
     }
 }
 
+/// The `403` page for a write the last administrator guard stopped
+/// ([`crate::models::role::AdminGuard`]), carrying its reason; `None` for any
+/// other error, which the caller reports as it always did.
+pub fn last_administrator_refusal(error: &anyhow::Error) -> Option<Response> {
+    error
+        .downcast_ref::<crate::models::role::LastAdministrator>()
+        .map(|refusal| render_forbidden(&refusal.to_string()))
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod write_stage_tests {
@@ -2656,13 +2664,4 @@ mod tests {
         // set is otherwise indistinguishable from a working permission model.
         assert_eq!(metrics.permission_load_failures.get(), 1);
     }
-}
-
-/// The `403` page for a write the last administrator guard stopped
-/// ([`crate::models::role::AdminGuard`]), carrying its reason; `None` for any
-/// other error, which the caller reports as it always did.
-pub fn last_administrator_refusal(error: &anyhow::Error) -> Option<Response> {
-    error
-        .downcast_ref::<crate::models::role::LastAdministrator>()
-        .map(|refusal| render_forbidden(&refusal.to_string()))
 }

@@ -6,7 +6,7 @@
 //! `administer text formats`; every form goes through `FormService`.
 //!
 //! Which roles may use a format is the `use <format>` permission on each role,
-//! the same grant the permission grid shows. A non-superuser may grant or
+//! the same grant the permission grid shows. A non-administrator may grant or
 //! revoke it only when they hold it themselves, as on the grid.
 
 use super::flash;

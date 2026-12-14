@@ -524,3 +524,92 @@ async fn a_network_administrator_role_grants_nothing_on_a_blog_host() {
             .unwrap()
     );
 }
+
+/// A config delete of the last administrator role is refused like any other
+/// way of deleting it.
+#[tokio::test]
+async fn a_config_delete_of_the_last_administrator_role_is_refused() {
+    use trovato_kernel::config_storage::ConfigStorage;
+
+    let w = world("bg94_cfgdel").await;
+    let admin = administrator_role(&w.pool).await;
+    let holder = account(&w.pool, Uuid::now_v7(), "holder", 1).await;
+    hold(&w.pool, holder.id, admin.id).await;
+
+    let storage = DirectConfigStorage::new(w.pool.clone());
+    let error = storage
+        .delete("role", &admin.id.to_string())
+        .await
+        .expect_err("the last administrator role is kept");
+    refusal(&error);
+    assert!(Role::find_by_id(&w.pool, admin.id).await.unwrap().is_some());
+}
+
+/// A blog's own administrator role is not the network's: the gate the
+/// network's admin screens use (`require_admin`) does not open for it.
+#[tokio::test]
+async fn a_blog_administrator_is_not_a_network_administrator() {
+    use trovato_kernel::tenant_scope::{Scope, scope};
+
+    let w = world("bg94_blogadm").await;
+    let blog = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'blog', 'blogtwo')")
+        .bind(blog)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let member = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+         VALUES ($1, 'bloggerb', 'x', 'bloggerb@example.invalid', 1, $2)",
+    )
+    .bind(member)
+    .bind(blog)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_tenant (user_id, tenant_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(member)
+    .bind(blog)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let role = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO roles (id, name, local_name, tenant_id, is_admin) \
+         VALUES ($1, $2, 'boss', $3, true)",
+    )
+    .bind(role)
+    .bind(format!("boss@{blog}"))
+    .bind(blog)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3)")
+        .bind(member)
+        .bind(blog)
+        .bind(role)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let blogger = User::find_by_id(&w.pool, member).await.unwrap().unwrap();
+    let on_blog = Scope {
+        tenant: blog,
+        network_host: false,
+    };
+    scope(on_blog, async {
+        assert!(
+            !w.permissions.is_administrator(&blogger).await,
+            "a blog's administrator role does not pass the network's administrator gate"
+        );
+        assert!(
+            w.permissions
+                .user_has_permission(&blogger, "edit any content")
+                .await
+                .unwrap()
+        );
+    })
+    .await;
+}

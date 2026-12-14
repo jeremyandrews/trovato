@@ -252,7 +252,10 @@ async fn extract_writes_config_that_imports_and_reports_the_rest() {
             .fetch_one(trovato.pool())
             .await
             .unwrap();
-    assert!(admin_property, "the Drupal is_admin role keeps its property");
+    assert!(
+        admin_property,
+        "the Drupal is_admin role keeps its property"
+    );
     let format_filter: String =
         sqlx::query_scalar("SELECT filter FROM text_format WHERE format = 'basic_html'")
             .fetch_one(trovato.pool())
