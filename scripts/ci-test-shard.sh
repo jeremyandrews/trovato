@@ -507,7 +507,10 @@ fi
 
 # run_bundled <target>: one target's tests from the bundle that holds it, in
 # a process of their own, labelled as the target's (see THE BUNDLE above).
-# The process gets what cargo gives a test process that these tests read:
+# Its lines pass on as they come (flushed each line, not held in a pipe's
+# buffer until the target ends), so the log, and the Coverage watchdog's dump
+# of it, shows a target still running. The process gets what cargo gives a
+# test process that these tests read:
 # the package directory as its working directory, CARGO_MANIFEST_DIR and
 # CARGO.
 run_bundled() {
@@ -528,7 +531,7 @@ run_bundled() {
   # shellcheck disable=SC2086 # one argument per test name
   (cd "$KERNEL_DIR" && env RUSTC_BOOTSTRAP=1 CARGO_MANIFEST_DIR="$KERNEL_DIR" CARGO="$(command -v cargo)" \
     "$bin" --exact $names -Z unstable-options --report-time 2>&1) \
-    | sed "s/^test $t::/test /"
+    | awk -v p="test $t::" '{ if (index($0, p) == 1) $0 = "test " substr($0, length(p) + 1); print; fflush() }'
 }
 
 if [ -n "$BUNDLED" ]; then

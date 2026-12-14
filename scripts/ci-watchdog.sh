@@ -222,7 +222,7 @@ STARTED="$STARTED" STATE="$STATE" awk '
     print t > (ENVIRON["STATE"] "/since"); close(ENVIRON["STATE"] "/since")
     started = t
   }
-  { print; fflush(); print >> (ENVIRON["STATE"] "/log"); line = $0; gsub(/\033\[[0-9;]*m/, "", line) }
+  { print; fflush(); print >> (ENVIRON["STATE"] "/log"); fflush(ENVIRON["STATE"] "/log"); line = $0; gsub(/\033\[[0-9;]*m/, "", line) }
   line ~ /^ *Running / && match(line, /\([^)]*\)$/) {
     t = substr(line, RSTART + 1, RLENGTH - 2); sub(/.*\//, "", t); sub(/^ci_shard_bundle::/, "", t); sub(/-[0-9a-f]+$/, "", t)
     target = t; set("target " t)
