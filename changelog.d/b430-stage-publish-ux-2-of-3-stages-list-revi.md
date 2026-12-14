@@ -5,18 +5,16 @@ holders of `publish stages`) lists every stage with its changes, its conflicts
 line what will go to Live, asks for a decision on each conflict in a plain
 sentence with Skip (keep Live as it is) chosen by default, lists what is held
 back and what it waits on, and lists what will publish, group by group, each
-entry with who staged it, when, a compare with Live and a discard. A confirm
+entry with who staged it and when (items and deletions), a compare with Live,
+links to the item as Live and as the stage show it, and a discard. A confirm
 step says it again in sentences and lists every Overwrite with what it loses;
 the publish then writes exactly what was reviewed, or, when the stage or Live
 changed in between, goes back to the review with the choices kept and nothing
-written. Each publish has a result page listing what was published, skipped
-and held back, with links to the changed Live items and to compare their Live
-revisions before and after.
+written. A discard likewise removes what its confirm page showed, or nothing.
+Each publish has a result page listing what was published, skipped and held
+back, with links to the changed Live items and, for each item changed on Live,
+a comparison of Live before and after the publish.
 
-The screens read a review as groups of entries (`StageReview::groups`, in
-`stage/groups.rs`): one registered kind per group, today Items, URL aliases,
-Menu links and Deletions, and every entry addressed by its key. No route or
-template names a kind, so when menu links and aliases become stage revisions
-they change one registration each, not the screens. A publish record now keeps
-those groups (a new `stage_publish.groups` column, defaulting to empty for the
-publishes recorded before), which is what its result page lists.
+An item page now takes `?stage=<id>` to show the item as that stage (or Live,
+by its id) shows it, for a holder of `use stages`, whatever stage the session
+reads.

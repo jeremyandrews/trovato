@@ -32,6 +32,7 @@ use super::plan::{
 /// takes, and how the review lists it.
 pub const REVISION: &str = "revision";
 use super::{ConflictInfo, ConflictResolution, ConflictType, PublishResult, Resolution};
+use crate::models::stage::LIVE_STAGE_ID;
 
 /// What a viewer who may not use stages is told instead of a stage's name.
 pub const ANOTHER_STAGE: &str = "another stage";
@@ -479,7 +480,32 @@ pub struct DiscardPreview {
     /// Items whose pending revision on the stage goes (B441).
     #[serde(default)]
     pub revisions: Vec<Uuid>,
+    /// The pending revisions that go, by revision id, in the order of
+    /// `revisions`: a later edit on the stage is another revision, so a
+    /// discard expecting this preview refuses it.
+    #[serde(default)]
+    pub revision_ids: Vec<Uuid>,
 }
+
+/// A discard refused because the stage no longer holds what was previewed:
+/// an entry edited, or one added to or gone from what goes with it. Nothing
+/// was removed; `now` is what the discard would remove now.
+#[derive(Debug)]
+pub struct DiscardChanged {
+    /// What a discard of the entry removes now.
+    pub now: DiscardPreview,
+}
+
+impl std::fmt::Display for DiscardChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the entry changed on the stage since its discard was previewed; nothing was \
+             removed: preview it again",
+        )
+    }
+}
+
+impl std::error::Error for DiscardChanged {}
 
 /// What `discard` did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -615,6 +641,9 @@ pub struct ReviewDetails {
     pub staged_links: BTreeMap<Uuid, StagedLinkFields>,
     /// Aliases the stage deletes by record: their path.
     pub alias_paths: HashMap<Uuid, String>,
+    /// What each staged alias's path points at on Live now, by the staged
+    /// alias's id: the Live alias of the same path, language and blog.
+    pub live_alias_sources: HashMap<Uuid, String>,
     /// Other stages' labels.
     pub stage_labels: HashMap<Uuid, String>,
     /// Who made each pending revision and when, by revision id (B441): the
@@ -777,6 +806,27 @@ pub async fn load_details(
         .context("failed to load the deleted aliases")?;
     for r in &rows {
         details.alias_paths.insert(r.get("id"), r.get("alias"));
+    }
+
+    // The Live alias each staged alias replaces: the same path, language and
+    // blog on Live. The snapshot holds only the Live aliases deletions take.
+    let staged_aliases: Vec<Uuid> = snapshot.aliases.iter().map(|a| a.id).collect();
+    let rows = sqlx::query(
+        "SELECT s.id, l.source FROM url_alias s \
+         JOIN url_alias l ON l.alias = s.alias AND l.language = s.language \
+         AND l.tenant_id = s.tenant_id AND l.stage_id = $2 AND l.id <> s.id \
+         WHERE s.id = ANY($1) ORDER BY s.id, l.id",
+    )
+    .bind(&staged_aliases)
+    .bind(LIVE_STAGE_ID)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the Live aliases the staged ones replace")?;
+    for r in &rows {
+        details
+            .live_alias_sources
+            .entry(r.get("id"))
+            .or_insert_with(|| r.get("source"));
     }
 
     let others: Vec<Uuid> = snapshot
@@ -1123,12 +1173,7 @@ pub fn build_review(
             alias: a.alias.clone(),
             language: a.language.clone(),
             source: a.source.clone(),
-            live_source: snapshot
-                .live
-                .aliases
-                .iter()
-                .find(|l| l.alias == a.alias && l.id != a.id)
-                .map(|l| l.source.clone()),
+            live_source: details.live_alias_sources.get(&a.id).cloned(),
             outcome: outcome(
                 steps.has(&PublishStep::MoveAlias { id: a.id }),
                 steps.has(&PublishStep::DeleteAlias { id: a.id }),

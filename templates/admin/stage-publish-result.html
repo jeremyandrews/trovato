@@ -17,8 +17,8 @@
         {% for item in items %}
         <li>
             <span class="stage-change stage-change--{{ item.change }}">{% if item.change == "new" %}{{ t(s="New") }}{% elif item.change == "changed" %}{{ t(s="Changed") }}{% else %}{{ t(s="Deleted") }}{% endif %}</span>
-            {% if item.live_url %}<a href="/item/{{ item.item_id }}">{{ item.title }}</a>{% else %}<strong>{{ item.title }}</strong>{% endif %}
-            {% if item.compare_url %}<a href="/item/{{ item.item_id }}/revisions/compare?from={{ item.before }}&amp;to={{ item.after }}">{{ t(s="Compare Live before and after") }}<span class="visually-hidden">: {{ item.title }}</span></a>{% endif %}
+            {% if item.live_url %}<a href="{{ item.live_url }}">{{ item.title }}</a>{% else %}<strong>{{ item.title }}</strong>{% endif %}
+            {% if item.compare_url %}<a href="{{ item.compare_url }}">{{ t(s="Compare Live before and after") }}<span class="visually-hidden">: {{ item.title }}</span></a>{% endif %}
         </li>
         {% endfor %}
     </ul>

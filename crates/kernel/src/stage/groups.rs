@@ -15,6 +15,7 @@
 //! [`StageReview::decisions`] and [`StageReview::held`] present the conflicts
 //! and what is held back the same way, by key.
 
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use anyhow::Result;
@@ -27,6 +28,7 @@ use super::review::{
     ConflictCode, DiscardPreview, EntryOutcome, ItemChange, REVISION, StageReview,
 };
 use super::{ConflictResolution, Resolution};
+use crate::models::stage::LIVE_STAGE_ID;
 use crate::tap::UserContext;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -65,9 +67,9 @@ pub struct ReviewEntry {
     pub compare: Option<CompareSpec>,
     /// Where it is seen on Live, when it is there.
     pub live_url: Option<String>,
-    /// Where its staged version is seen, when a kind has such a page. None
-    /// of the kernel's kinds has one yet: an item is seen on a stage from
-    /// the stage switcher.
+    /// Where its staged version is seen, when a kind has such a page: an
+    /// item's page read in the stage ([`stage_item_url`]). Aliases and menu
+    /// links have none.
     pub stage_url: Option<String>,
     /// What else goes from Live with it (a deletion's aliases and menu
     /// links), each in words.
@@ -123,6 +125,17 @@ pub enum CompareSpec {
         /// On the stage, `None` when the stage removes it.
         staged: Option<serde_json::Value>,
     },
+}
+
+/// Item `id`'s page as Live shows it, whatever stage the session reads.
+pub fn live_item_url(id: Uuid) -> String {
+    format!("/item/{id}?stage={LIVE_STAGE_ID}")
+}
+
+/// Item `id`'s page as stage `stage_id` shows it, whatever stage the
+/// session reads.
+pub fn stage_item_url(id: Uuid, stage_id: Uuid) -> String {
+    format!("/item/{id}?stage={stage_id}")
 }
 
 /// A page anchor for `key`: `prefix-` and the key with every character
@@ -212,47 +225,83 @@ pub fn group_kinds() -> Vec<Arc<dyn GroupKind>> {
         .clone()
 }
 
-/// The kind that claims `key`, if any.
+/// How many kinds are the kernel's own: the first registered, so a kind
+/// registered later never claims a key one of them claims.
+const KERNEL_KINDS: usize = 4;
+
+/// The kind that claims `key`, if any: the first registered that does.
 pub fn kind_of(key: &str) -> Option<Arc<dyn GroupKind>> {
     group_kinds().into_iter().find(|k| k.claims(key))
+}
+
+/// Who answers for the entry `key`: the one rule the discard screen, the
+/// `stage_discard` tool and its description all follow.
+pub enum Owner {
+    /// One of the kernel's kinds, or no kind at all: the service's own
+    /// discard reads the key (and refuses one it does not know).
+    Kernel,
+    /// A kind registered beyond the kernel's.
+    Registered(Arc<dyn GroupKind>),
+}
+
+/// Who answers for `key`, by [`kind_of`]'s rule: the first kind registered
+/// that claims it.
+pub fn owner_of(key: &str) -> Owner {
+    match group_kinds()
+        .into_iter()
+        .enumerate()
+        .find(|(_, k)| k.claims(key))
+    {
+        Some((at, kind)) if at >= KERNEL_KINDS => Owner::Registered(kind),
+        _ => Owner::Kernel,
+    }
 }
 
 /// The other entries a discard of `key` takes from the stage, in words,
 /// from the ids `preview` names and the labels `review` gives them.
 pub fn describe_discard(review: &StageReview, key: &str, preview: &DiscardPreview) -> Vec<String> {
     let mut out = Vec::new();
+    let items: HashMap<&str, &str> = review
+        .items
+        .iter()
+        .map(|i| (i.key.as_str(), i.title.as_str()))
+        .collect();
+    let aliases: HashMap<Uuid, &str> = review
+        .aliases
+        .iter()
+        .map(|a| (a.id, a.alias.as_str()))
+        .collect();
+    let links: HashMap<Uuid, &str> = review
+        .menu_links
+        .iter()
+        .map(|l| (l.id, l.title.as_str()))
+        .collect();
     for id in &preview.items {
         let own = format!("{ITEM}:{id}");
         if own == key {
             continue;
         }
-        let title = review
-            .items
-            .iter()
-            .find(|i| i.key == own)
-            .map_or_else(|| id.to_string(), |i| i.title.clone());
+        let title = items
+            .get(own.as_str())
+            .map_or_else(|| id.to_string(), |t| (*t).to_string());
         out.push(format!("The staged item \u{201c}{title}\u{201d}"));
     }
     for id in &preview.aliases {
         if format!("{URL_ALIAS}:{id}") == key {
             continue;
         }
-        let path = review
-            .aliases
-            .iter()
-            .find(|a| a.id == *id)
-            .map_or_else(|| id.to_string(), |a| a.alias.clone());
+        let path = aliases
+            .get(id)
+            .map_or_else(|| id.to_string(), |a| (*a).to_string());
         out.push(format!("The staged URL alias {path}"));
     }
     for id in &preview.menu_links {
         if format!("{MENU_LINK}:{id}") == key {
             continue;
         }
-        let title = review
-            .menu_links
-            .iter()
-            .find(|l| l.id == *id)
-            .map_or_else(|| id.to_string(), |l| l.title.clone());
+        let title = links
+            .get(id)
+            .map_or_else(|| id.to_string(), |t| (*t).to_string());
         out.push(format!("The staged menu link \u{201c}{title}\u{201d}"));
     }
     out
@@ -294,7 +343,8 @@ impl GroupKind for Items {
                         live: if on_live { i.live_revision_id } else { None },
                         staged: i.revision_id,
                     }),
-                    live_url: on_live.then(|| format!("/item/{}", i.id)),
+                    live_url: on_live.then(|| live_item_url(i.id)),
+                    stage_url: Some(stage_item_url(i.id, review.stage_id)),
                     conflict_key: Some(format!("{ITEM}:{}", i.id)),
                     ..ReviewEntry::new(i.key.clone(), i.title.clone(), i.change)
                 }
@@ -412,12 +462,14 @@ impl GroupKind for Deletions {
         key.starts_with("deletion:")
     }
     fn entries(&self, review: &StageReview) -> Vec<ReviewEntry> {
+        let items: HashMap<&str, &super::review::ReviewItem> =
+            review.items.iter().map(|i| (i.key.as_str(), i)).collect();
         review
             .deletions
             .iter()
             .map(|d| {
                 let item = (d.entity_type == ITEM)
-                    .then(|| review.items.iter().find(|i| i.key == d.key))
+                    .then(|| items.get(d.key.as_str()).copied())
                     .flatten();
                 let mut takes_with: Vec<String> = d
                     .takes_with_aliases
@@ -441,7 +493,7 @@ impl GroupKind for Deletions {
                     }),
                     live_url: item
                         .filter(|i| i.live_item_id.is_some())
-                        .map(|i| format!("/item/{}", i.id)),
+                        .map(|i| live_item_url(i.id)),
                     takes_with,
                     conflict_key: Some(format!("{}:{}", d.entity_type, d.entity_id)),
                     ..ReviewEntry::new(d.key.clone(), d.label.clone(), ItemChange::Deleted)
@@ -522,79 +574,110 @@ impl StageReview {
             .collect()
     }
 
-    /// Each conflict as a decision, with the entry it is about found in
-    /// `groups` by its conflict key.
+    /// The conflicts as decisions, one per conflict key, in the conflicts'
+    /// order, with the entry each is about found in `groups` by its conflict
+    /// key. One key can carry more than one conflict (a pending revision
+    /// another stage also changes, of an item Live changed since): Skip or
+    /// Overwrite is one choice for the key, so they are one decision whose
+    /// sentence says each.
     pub fn decisions(&self, groups: &[ReviewGroup]) -> Vec<Decision> {
         let kinds = group_kinds();
-        self.conflicts
-            .iter()
-            .map(|c| {
-                let found = groups.iter().find_map(|g| {
-                    g.entries
-                        .iter()
-                        .find(|e| e.conflict_key.as_deref() == Some(c.entity_key.as_str()))
-                        .map(|e| (g, e))
-                });
-                let noun = found
-                    .and_then(|(g, _)| kinds.iter().find(|k| k.kind() == g.kind))
-                    .map(|k| k.noun().to_string())
-                    .unwrap_or_else(|| c.entity_type.replace('_', " "));
-                let sentence = match c.code {
-                    ConflictCode::CrossStage => format!(
-                        "{} also changes it.",
-                        capitalized(c.other_stage.as_deref().unwrap_or("Another stage"))
-                    ),
-                    ConflictCode::LiveModified => match &c.live_changed_by {
-                        Some(who) => format!("{who} changed it on Live after it was staged."),
-                        None => "It changed on Live after it was staged.".to_string(),
-                    },
-                    ConflictCode::MissingTarget => format!(
-                        "It points at {}, which will not be on Live.",
-                        c.target.as_deref().unwrap_or("something")
-                    ),
-                };
-                let loses = c
-                    .overwrite_loses
-                    .strip_prefix("Overwrite ")
-                    .unwrap_or(&c.overwrite_loses)
-                    .to_string();
-                Decision {
-                    conflict_key: c.entity_key.clone(),
-                    anchor: anchor("decision", &c.entity_key),
-                    label: found.map_or_else(|| c.label.clone(), |(_, e)| e.label.clone()),
-                    noun,
-                    sentence,
-                    skip_keeps: c.skip_keeps.clone(),
-                    overwrite_loses: loses,
-                    overwrite: c.choice == Some(Resolution::Overwrite),
-                    entry: found.map(|(_, e)| e.clone()),
+        let mut by_conflict_key: HashMap<&str, (&ReviewGroup, &ReviewEntry)> = HashMap::new();
+        for g in groups {
+            for e in &g.entries {
+                if let Some(key) = e.conflict_key.as_deref() {
+                    by_conflict_key.entry(key).or_insert((g, e));
                 }
-            })
-            .collect()
+            }
+        }
+        let mut out: Vec<Decision> = Vec::new();
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        for c in &self.conflicts {
+            let sentence = match c.code {
+                ConflictCode::CrossStage => format!(
+                    "{} also changes it.",
+                    capitalized(c.other_stage.as_deref().unwrap_or("Another stage"))
+                ),
+                ConflictCode::LiveModified => match &c.live_changed_by {
+                    Some(who) => format!("{who} changed it on Live after it was staged."),
+                    None => "It changed on Live after it was staged.".to_string(),
+                },
+                ConflictCode::MissingTarget => format!(
+                    "It points at {}, which will not be on Live.",
+                    c.target.as_deref().unwrap_or("something")
+                ),
+            };
+            let loses = c
+                .overwrite_loses
+                .strip_prefix("Overwrite ")
+                .unwrap_or(&c.overwrite_loses)
+                .to_string();
+            if let Some(&i) = at.get(c.entity_key.as_str()) {
+                let d = &mut out[i];
+                d.sentence = format!("{} {sentence}", d.sentence);
+                if !d.skip_keeps.contains(&c.skip_keeps) {
+                    d.skip_keeps = format!("{} {}", d.skip_keeps, c.skip_keeps);
+                }
+                if !d.overwrite_loses.contains(&loses) {
+                    d.overwrite_loses = format!("{}; {loses}", d.overwrite_loses);
+                }
+                continue;
+            }
+            let found = by_conflict_key.get(c.entity_key.as_str()).copied();
+            let noun = found
+                .and_then(|(g, _)| kinds.iter().find(|k| k.kind() == g.kind))
+                .map(|k| k.noun().to_string())
+                .unwrap_or_else(|| c.entity_type.replace('_', " "));
+            at.insert(c.entity_key.as_str(), out.len());
+            out.push(Decision {
+                conflict_key: c.entity_key.clone(),
+                anchor: anchor("decision", &c.entity_key),
+                label: found.map_or_else(|| c.label.clone(), |(_, e)| e.label.clone()),
+                noun,
+                sentence,
+                skip_keeps: c.skip_keeps.clone(),
+                overwrite_loses: loses,
+                overwrite: c.choice == Some(Resolution::Overwrite),
+                entry: found.map(|(_, e)| e.clone()),
+            });
+        }
+        out
     }
 
     /// Every entry of `groups` that will not publish, with why and what it
     /// waits on.
     pub fn held(&self, groups: &[ReviewGroup], decisions: &[Decision]) -> Vec<HeldEntry> {
         let entries = || groups.iter().flat_map(|g| g.entries.iter());
+        let held_back: HashMap<&str, &super::review::HeldBack> =
+            self.held_back.iter().map(|h| (h.key.as_str(), h)).collect();
+        let decision_of: HashMap<&str, &Decision> = decisions
+            .iter()
+            .map(|d| (d.conflict_key.as_str(), d))
+            .collect();
+        let mut by_conflict_key: HashMap<&str, &ReviewEntry> = HashMap::new();
+        for e in entries() {
+            if let Some(key) = e.conflict_key.as_deref() {
+                by_conflict_key.entry(key).or_insert(e);
+            }
+        }
         entries()
             .filter(|e| e.outcome == EntryOutcome::HeldBack)
             .map(|e| {
-                let held = self.held_back.iter().find(|h| h.key == e.key);
+                let held = held_back.get(e.key.as_str()).copied();
                 let reason =
                     held.map_or_else(|| "It does not publish.".to_string(), |h| h.detail.clone());
                 let waits_on = held.and_then(|h| h.waits_on.as_deref()).and_then(|on| {
                     if on.starts_with('/') {
                         return Some((on.to_string(), on.to_string()));
                     }
-                    if let Some(d) = decisions.iter().find(|d| d.conflict_key == on) {
+                    if let Some(d) = decision_of.get(on) {
                         return Some((
                             format!("the decision on {}", d.label),
                             format!("#{}", d.anchor),
                         ));
                     }
-                    entries()
-                        .find(|other| other.conflict_key.as_deref() == Some(on))
+                    by_conflict_key
+                        .get(on)
                         .map(|other| (other.label.clone(), format!("#{}", other.anchor)))
                 });
                 HeldEntry {
@@ -606,21 +689,25 @@ impl StageReview {
             .collect()
     }
 
-    /// The counts of `groups` a screen says in sentences.
+    /// The counts of `groups` a screen says in sentences. Conflicts count
+    /// by key, as [`Self::decisions`] asks them.
     pub fn summary(&self, groups: &[ReviewGroup]) -> Summary {
         let entries = || groups.iter().flat_map(|g| g.entries.iter());
-        let overwritten = self
-            .conflicts
-            .iter()
-            .filter(|c| c.choice == Some(Resolution::Overwrite))
-            .count();
+        let mut keys: HashMap<&str, bool> = HashMap::new();
+        for c in &self.conflicts {
+            keys.insert(
+                c.entity_key.as_str(),
+                c.choice == Some(Resolution::Overwrite),
+            );
+        }
+        let overwritten = keys.values().filter(|o| **o).count();
         Summary {
             publishes: entries()
                 .filter(|e| e.outcome == EntryOutcome::Publishes)
                 .count(),
-            conflicts: self.conflicts.len(),
+            conflicts: keys.len(),
             overwritten,
-            skipped: self.conflicts.len() - overwritten,
+            skipped: keys.len() - overwritten,
             held_back: entries()
                 .filter(|e| e.outcome == EntryOutcome::HeldBack)
                 .count(),
@@ -657,6 +744,40 @@ fn capitalized(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A kind registered late that claims the kernel's item keys.
+    struct Shadow;
+
+    impl GroupKind for Shadow {
+        fn kind(&self) -> &str {
+            "shadow"
+        }
+        fn heading(&self) -> &str {
+            "Shadow"
+        }
+        fn entries(&self, _review: &StageReview) -> Vec<ReviewEntry> {
+            Vec::new()
+        }
+        fn claims(&self, key: &str) -> bool {
+            key.starts_with("item:") || key.starts_with("shadow:")
+        }
+    }
+
+    #[test]
+    fn a_key_has_one_owner_and_the_kernel_kinds_come_first() {
+        register_group_kind(Arc::new(Shadow));
+        let item = format!("item:{}", Uuid::from_u128(7));
+        assert!(matches!(owner_of(&item), Owner::Kernel));
+        assert_eq!(
+            kind_of(&item).map(|k| k.kind().to_string()).as_deref(),
+            Some("items")
+        );
+        match owner_of("shadow:1") {
+            Owner::Registered(kind) => assert_eq!(kind.kind(), "shadow"),
+            Owner::Kernel => panic!("a registered kind owns its own keys"),
+        }
+        assert!(matches!(owner_of("nothing:1"), Owner::Kernel));
+    }
+
     #[test]
     fn anchors_are_letters_digits_and_hyphens() {
         assert_eq!(anchor("entry", "url_alias:/a b"), "entry-url-alias--a-b");
@@ -684,5 +805,83 @@ mod tests {
             .map(|k| k.heading().to_string())
             .collect();
         assert_eq!(names, ["Items", "URL aliases", "Menu links", "Deletions"]);
+    }
+
+    /// A pending revision another stage also changes, of an item Live
+    /// changed since it was staged: two conflicts, one key.
+    fn twice_conflicted() -> StageReview {
+        use crate::stage::plan::{
+            LiveCurrent, LiveItem, LiveState, OtherStageTouch, OtherTouch, PendingRevision,
+            PublishSnapshot, plan_publish,
+        };
+        use crate::stage::review::{ReviewDetails, build_review, resolution_from};
+        let live = Uuid::from_u128(1);
+        let snapshot = PublishSnapshot {
+            stage_id: Uuid::from_u128(99),
+            revisions: vec![PendingRevision {
+                item: live,
+                group: live,
+                revision: Uuid::from_u128(10),
+                base: Some(Uuid::from_u128(20)),
+                staged_at: 100,
+                title: "Page".into(),
+            }],
+            live: LiveState {
+                items: vec![LiveItem {
+                    id: live,
+                    group: live,
+                    changed: 200,
+                    title: "Page".into(),
+                }],
+                current: vec![LiveCurrent {
+                    item: live,
+                    revision: Some(Uuid::from_u128(21)),
+                }],
+                ..LiveState::default()
+            },
+            other_stages: vec![OtherStageTouch {
+                stage_id: Uuid::from_u128(77),
+                touch: OtherTouch::ItemGroup { group: live },
+            }],
+            ..PublishSnapshot::default()
+        };
+        let mut details = ReviewDetails::default();
+        details
+            .stage_labels
+            .insert(Uuid::from_u128(77), "Autumn".into());
+        let r = resolution_from(&[], false);
+        let plan = plan_publish(&snapshot, &r);
+        build_review(
+            Uuid::from_u128(99),
+            &snapshot,
+            &plan,
+            &r,
+            &details,
+            true,
+            300,
+        )
+    }
+
+    #[test]
+    fn two_conflicts_on_one_key_are_one_decision() {
+        let review = twice_conflicted();
+        assert_eq!(review.conflicts.len(), 2, "{:?}", review.conflicts);
+        let groups = review.groups();
+        let decisions = review.decisions(&groups);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        let d = &decisions[0];
+        assert_eq!(d.conflict_key, format!("item:{}", Uuid::from_u128(1)));
+        assert!(
+            d.sentence.contains("Autumn also changes it."),
+            "{}",
+            d.sentence
+        );
+        assert!(
+            d.sentence.contains("changed it on Live") || d.sentence.contains("changed on Live"),
+            "{}",
+            d.sentence
+        );
+        let summary = review.summary(&groups);
+        assert_eq!((summary.conflicts, summary.skipped), (1, 1), "{summary:?}");
     }
 }

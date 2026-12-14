@@ -745,6 +745,13 @@ fn every_screen_is_refused_without_publish_stages() {
             seed.review_path(),
             format!("{}/compare/revision:{}", seed.review_path(), seed.live1),
             format!("{}/discard/item:{}", seed.review_path(), seed.new_item),
+            format!("{}/publishes/{}", seed.review_path(), Uuid::now_v7()),
+            format!(
+                "{}/publishes/{}/compare/{}",
+                seed.review_path(),
+                Uuid::now_v7(),
+                seed.live1
+            ),
         ] {
             let (status, _, _) = get(app, &cookies, &path).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "GET {path}");
@@ -1054,8 +1061,11 @@ fn a_successful_publish_lands_on_its_result_page() {
         let (_, result) = get_ok(app, &cookies, &to).await;
         assert!(result.contains("B430 new page"), "published: {result}");
         assert!(
-            result.contains(&format!("href=\"/item/{}\"", seed.new_item)),
-            "links the changed Live item: {result}"
+            result.contains(&format!(
+                "href=\"/item/{}?stage={LIVE_STAGE_ID}\"",
+                seed.new_item
+            )),
+            "links the changed item as Live shows it: {result}"
         );
         assert!(result.contains("B430 doomed"), "deleted: {result}");
         assert!(result.contains("Skipped"), "{result}");
@@ -1091,11 +1101,11 @@ fn compare_shows_live_and_staged_differences() {
         assert!(html.contains("Staged"), "the staged value: {html}");
         assert!(html.contains("words"), "{html}");
         assert!(
-            html.contains("diff-removed"),
+            html.contains("<del class=\"diff-removed\">Live</del>"),
             "the Live value removed: {html}"
         );
         assert!(
-            html.contains("diff-added"),
+            html.contains("<ins class=\"diff-added\">Staged</ins>"),
             "the staged value added: {html}"
         );
 
@@ -1340,5 +1350,431 @@ fn the_service_presents_groups_decisions_confirm_compare_and_records_groups() {
             .find(|e| e.key == format!("revision:{}", seed.live2))
             .expect("the overwritten revision");
         assert_eq!(published.outcome, EntryOutcome::Publishes);
+    });
+}
+
+// =============================================================================
+// What each link and step shows, exactly
+// =============================================================================
+
+/// The CSRF token of `cookies`'s session, from a page's meta tag.
+async fn csrf(app: &TestApp, cookies: &str) -> String {
+    let (_, _, html) = get(app, cookies, "/user/profile").await;
+    let pos = html.find("csrf-token").expect("csrf-token meta tag");
+    let start = html[pos..].find("content=\"").map(|p| pos + p + 9).unwrap();
+    let end = html[start..].find('"').map(|p| start + p).unwrap();
+    html[start..end].to_string()
+}
+
+/// Make `stage` the session's stage, as the toolbar's switcher does.
+async fn switch_stage(app: &TestApp, cookies: &str, stage: Uuid) {
+    let token = csrf(app, cookies).await;
+    let status = app
+        .request_with_cookies(
+            Request::post("/admin/stage/switch")
+                .header("content-type", "application/json")
+                .header("x-csrf-token", token)
+                .body(Body::from(
+                    serde_json::json!({ "stage_id": stage.to_string() }).to_string(),
+                ))
+                .unwrap(),
+            cookies,
+        )
+        .await
+        .status();
+    assert!(status.is_success(), "switch to the stage: {status}");
+}
+
+/// A pending revision another stage also changes, of an item Live changed
+/// since: two conflicts on one key are one decision, one radio group.
+#[test]
+fn two_conflicts_on_one_item_are_one_decision_on_the_page() {
+    run_test(async {
+        let app = shared_app().await;
+        let seed = seed(&app.db, "b430tw").await;
+        let now = chrono::Utc::now().timestamp();
+        add_revision(
+            &app.db,
+            seed.live2,
+            seed.author,
+            "B430 live two",
+            "Two words on Live",
+            now - 10,
+        )
+        .await;
+        let cookies = admin_session(app).await;
+        let (_, html) = get_ok(app, &cookies, &seed.review_path()).await;
+        let key = format!("item:{}", seed.live2);
+        let name = format!("name=\"{}\"", decision(&key));
+        assert_eq!(
+            html.matches(&name).count(),
+            2,
+            "one Skip and one Overwrite for the item: {html}"
+        );
+        let mut ids: Vec<&str> = inputs(&html)
+            .into_iter()
+            .filter_map(|tag| attr(tag, "id"))
+            .collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "every control id is its own: {html}");
+        assert!(html.contains("also changes it."), "{html}");
+        assert!(html.contains("on Live after it was staged."), "{html}");
+    });
+}
+
+/// An overwrite of a Live edit made after the stage's revision: the result
+/// compares Live before the publish (the Live edit) with Live after (the
+/// staged revision, older though it is).
+#[test]
+fn the_result_compares_live_before_the_publish_with_after() {
+    run_test(async {
+        let app = shared_app().await;
+        let seed = seed(&app.db, "b430rc").await;
+        let cookies = admin_session(app).await;
+        let overwrite = format!("item:{}", seed.live1);
+        let (cookies, html) =
+            confirm_with(app, &cookies, &seed, &[(overwrite.clone(), "overwrite")]).await;
+        let fields = posted_fields(&html, PUBLISH_FORM);
+        let response = post_form(
+            app,
+            &cookies,
+            &format!("{}/publish", seed.review_path()),
+            &fields,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let to = location(&response);
+        let cookies = cookies_after(&cookies, &response);
+        let (cookies, result) = get_ok(app, &cookies, &to).await;
+        let compare = format!("{to}/compare/{}", seed.live1);
+        assert!(
+            result.contains(&format!("href=\"{compare}\"")),
+            "the overwritten item's comparison: {result}"
+        );
+        let (_, compared) = get_ok(app, &cookies, &compare).await;
+        assert!(
+            compared.contains("<del class=\"diff-removed\">Live</del>"),
+            "the Live edit went: {compared}"
+        );
+        assert!(
+            compared.contains("<ins class=\"diff-added\">Staged</ins>"),
+            "the staged revision came: {compared}"
+        );
+
+        // An item the publish did not change on Live has no comparison.
+        let (status, _, _) = get(app, &cookies, &format!("{to}/compare/{}", seed.new_item)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    });
+}
+
+/// "View on Live" shows Live and "View on the stage" the stage's revision,
+/// whatever stage the session reads.
+#[test]
+fn item_links_show_the_version_they_name() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage = create_stage(&app.db, "b430vl").await;
+        let (author, _) = create_user(&app.db, "b430vl").await;
+        let now = chrono::Utc::now().timestamp();
+        let item = insert_item(
+            &app.db,
+            LIVE_STAGE_ID,
+            author,
+            "B430 shown on Live",
+            "Live",
+            now - 100,
+        )
+        .await;
+        add_pending(
+            &app.db,
+            stage.id,
+            item,
+            author,
+            "B430 shown on the stage",
+            "Staged",
+            now - 50,
+        )
+        .await;
+        let cookies = admin_session(app).await;
+        let (cookies, review) = get_ok(app, &cookies, &format!("{BASE}/{}", stage.id)).await;
+        let live_url = format!("/item/{item}?stage={LIVE_STAGE_ID}");
+        let stage_url = format!("/item/{item}?stage={}", stage.id);
+        assert!(review.contains(&format!("href=\"{live_url}\"")), "{review}");
+        assert!(
+            review.contains(&format!("href=\"{stage_url}\"")),
+            "{review}"
+        );
+
+        // On the stage, Live's link still shows Live.
+        switch_stage(app, &cookies, stage.id).await;
+        let (_, on_live) = get_ok(app, &cookies, &live_url).await;
+        assert!(on_live.contains("B430 shown on Live"), "{on_live}");
+        assert!(!on_live.contains("B430 shown on the stage"), "{on_live}");
+
+        // On Live, the stage's link shows the stage.
+        switch_stage(app, &cookies, LIVE_STAGE_ID).await;
+        let (_, on_stage) = get_ok(app, &cookies, &stage_url).await;
+        assert!(on_stage.contains("B430 shown on the stage"), "{on_stage}");
+    });
+}
+
+/// A staged alias is compared with the Live alias of its own path,
+/// language and blog, not another language's, and not only the aliases a
+/// deletion takes.
+#[test]
+fn an_alias_compares_with_the_live_alias_of_its_path_and_language() {
+    run_test(async {
+        use trovato_kernel::stage::review::resolution_from;
+        use trovato_kernel::tap::UserContext;
+
+        let app = shared_app().await;
+        let stage = create_stage(&app.db, "b430al").await;
+        let (author, _) = create_user(&app.db, "b430al").await;
+        let now = chrono::Utc::now().timestamp();
+        let path = format!("/b430-alias-{}", Uuid::now_v7().simple());
+        let other_language =
+            insert_item(&app.db, LIVE_STAGE_ID, author, "B430 de", "de", now).await;
+        let before = insert_item(&app.db, LIVE_STAGE_ID, author, "B430 before", "b", now).await;
+        let after = insert_item(&app.db, LIVE_STAGE_ID, author, "B430 after", "a", now).await;
+        // A language of this test's own (the row only: the site's language
+        // list is not reloaded), removed after the alias in it (cleanups run
+        // last registered first).
+        let language = format!("x{}", &Uuid::now_v7().simple().to_string()[21..]);
+        sqlx::query(
+            "INSERT INTO language (id, label, weight, is_default, direction) \
+             VALUES ($1, 'B430 other', 99, false, 'ltr')",
+        )
+        .bind(&language)
+        .execute(&app.db)
+        .await
+        .expect("insert language");
+        let pool = app.db.clone();
+        let cleanup_language = language.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM language WHERE id = $1")
+                .bind(cleanup_language)
+                .execute(&pool)
+                .await
+                .ok();
+        });
+        // Made first, so a match on the path alone would find it first.
+        let other = insert_alias(
+            &app.db,
+            LIVE_STAGE_ID,
+            &format!("/item/{other_language}"),
+            &path,
+        )
+        .await;
+        sqlx::query("UPDATE url_alias SET language = $1 WHERE id = $2")
+            .bind(&language)
+            .bind(other)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        insert_alias(&app.db, LIVE_STAGE_ID, &format!("/item/{before}"), &path).await;
+        let staged = insert_alias(&app.db, stage.id, &format!("/item/{after}"), &path).await;
+
+        let operator = UserContext::administrator(Uuid::nil(), Vec::new());
+        let review = app
+            .stage()
+            .review(stage.id, &operator, &resolution_from(&[], false))
+            .await
+            .expect("review");
+        let alias = review
+            .aliases
+            .iter()
+            .find(|a| a.id == staged)
+            .expect("the staged alias");
+        assert_eq!(
+            alias.live_source.as_deref(),
+            Some(format!("/item/{before}").as_str())
+        );
+
+        let cookies = admin_session(app).await;
+        let (_, html) = get_ok(
+            app,
+            &cookies,
+            &format!("{BASE}/{}/compare/url_alias:{staged}", stage.id),
+        )
+        .await;
+        assert!(html.contains(&format!("/item/{before}")), "{html}");
+        assert!(!html.contains(&format!("/item/{other_language}")), "{html}");
+    });
+}
+
+/// A discard removes what its confirm page showed, or nothing: a staged
+/// alias added to the item since, or a later edit of a pending revision,
+/// sends the editor back to the confirm page with nothing removed.
+#[test]
+fn a_discard_refuses_what_changed_since_its_confirm() {
+    run_test(async {
+        let app = shared_app().await;
+        let seed = seed(&app.db, "b430dx").await;
+        let cookies = admin_session(app).await;
+
+        // A staged item, and an alias to it staged after the page was shown.
+        let path = format!("{}/discard/item:{}", seed.review_path(), seed.new_item);
+        let (cookies, html) = get_ok(app, &cookies, &path).await;
+        let late_path = format!("/b430-late-{}", Uuid::now_v7().simple());
+        insert_alias(
+            &app.db,
+            seed.stage,
+            &format!("/item/{}", seed.new_item),
+            &late_path,
+        )
+        .await;
+        let response = post_form(app, &cookies, &path, &posted_fields(&html, DISCARD_FORM)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&response), path, "back to the confirm page");
+        let cookies = cookies_after(&cookies, &response);
+        let kept: Option<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE id = $1")
+            .bind(seed.new_item)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(kept, Some(seed.new_item), "nothing was removed");
+        let (cookies, again) = get_ok(app, &cookies, &path).await;
+        assert!(
+            again.contains("This entry changed since you looked at it."),
+            "{again}"
+        );
+        assert!(again.contains(&late_path), "what goes with it now: {again}");
+        let response = post_form(app, &cookies, &path, &posted_fields(&again, DISCARD_FORM)).await;
+        assert_eq!(location(&response), seed.review_path(), "removed this time");
+        let cookies = cookies_after(&cookies, &response);
+
+        // A pending revision edited on the stage after the page was shown.
+        let path = format!("{}/discard/revision:{}", seed.review_path(), seed.live2);
+        let (cookies, html) = get_ok(app, &cookies, &path).await;
+        let edit = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, stage_id) \
+             VALUES ($1, $2, $3, 'B430 live two', 1, '{}', $4, $5)",
+        )
+        .bind(edit)
+        .bind(seed.live2)
+        .bind(seed.author)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(seed.stage)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE stage_item_revision SET revision_id = $1 WHERE stage_id = $2 AND item_id = $3",
+        )
+        .bind(edit)
+        .bind(seed.stage)
+        .bind(seed.live2)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let response = post_form(app, &cookies, &path, &posted_fields(&html, DISCARD_FORM)).await;
+        assert_eq!(
+            location(&response),
+            path,
+            "the later edit is not discarded unseen"
+        );
+        let pending: Option<Uuid> = sqlx::query_scalar(
+            "SELECT revision_id FROM stage_item_revision WHERE stage_id = $1 AND item_id = $2",
+        )
+        .bind(seed.stage)
+        .bind(seed.live2)
+        .fetch_optional(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(pending, Some(edit), "the edit is still on the stage");
+    });
+}
+
+/// A stage with nothing skipped or held back offers to delete itself after
+/// publishing, checked: left checked, the stage goes; unchecked, it stays.
+/// A publisher who is not an administrator, holding `publish stages` and
+/// the item and revision access compare asks, does each step.
+#[test]
+fn a_publisher_deletes_the_stage_after_publishing_only_when_asked() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = format!("b430pub_{}", Uuid::now_v7().simple());
+        app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        let publisher: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(publisher)
+                .execute(&pool)
+                .await
+                .ok();
+        });
+        common::grant_via_role(
+            app,
+            publisher,
+            &[
+                "access administration pages",
+                "publish stages",
+                "use stages",
+                "access content",
+                // An item on an internal stage is seen by a role grant, and
+                // its revisions by this or edit access: compare shows
+                // fields only to who may read them.
+                "view any content",
+                "view revisions",
+            ],
+        )
+        .await;
+        let now = chrono::Utc::now().timestamp();
+        for (delete, prefix) in [(true, "b430dy"), (false, "b430dn")] {
+            let stage = create_stage(&app.db, prefix).await;
+            let item =
+                insert_item(&app.db, stage.id, publisher, "B430 lone page", "Lone", now).await;
+            let cookies = app.login(&name, "test-password-123").await;
+            let review_path = format!("{BASE}/{}", stage.id);
+            let (cookies, review) = get_ok(app, &cookies, &review_path).await;
+            let (cookies, compared) =
+                get_ok(app, &cookies, &format!("{review_path}/compare/item:{item}")).await;
+            assert!(compared.contains("Not on Live yet"), "{compared}");
+            let response = post_form(
+                app,
+                &cookies,
+                &format!("{review_path}/confirm"),
+                &posted_fields(&review, REVIEW_FORM),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let cookies = cookies_after(&cookies, &response);
+            let confirm = html_unescape(&body_text(response).await);
+            let checkbox = inputs(&confirm)
+                .into_iter()
+                .find(|tag| attr(tag, "name") == Some("delete_stage"))
+                .expect("the delete stage checkbox");
+            assert!(
+                checkbox.contains(" checked"),
+                "checked by default: {checkbox}"
+            );
+            let mut fields = posted_fields(&confirm, PUBLISH_FORM);
+            if !delete {
+                fields.retain(|(k, _)| k != "delete_stage");
+            }
+            let response =
+                post_form(app, &cookies, &format!("{review_path}/publish"), &fields).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let on: Uuid = sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
+                .bind(item)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert_eq!(on, LIVE_STAGE_ID, "published");
+            let left = Stage::find_by_id(&app.db, stage.id).await.unwrap();
+            assert_eq!(left.is_some(), !delete, "deleted only when asked");
+            let cookies = cookies_after(&cookies, &response);
+            let (_, result) = get_ok(app, &cookies, &location(&response)).await;
+            assert!(result.contains("B430 lone page"), "{result}");
+        }
     });
 }

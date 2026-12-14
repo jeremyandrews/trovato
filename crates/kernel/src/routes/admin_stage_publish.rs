@@ -64,12 +64,14 @@ const REVIEWED_FINGERPRINT: &str = "stage_fingerprint";
 /// Where the review form's saved state keeps the conflicts it was reviewed
 /// with as Overwrite.
 const REVIEWED: &str = "stage_reviewed";
+/// The discard form's saved state: what its page showed goes.
+const DISCARD_REMOVES: &str = "stage_discard_removes";
 
 /// What the review says when a publish or confirm finds the stage changed.
 const STALE: &str = "This stage changed since you reviewed it. Check it again before publishing.";
 
 /// How many publishes the review page lists.
-const RECENT_PUBLISHES: usize = 10;
+const RECENT_PUBLISHES: i64 = 10;
 
 // =============================================================================
 // Shared
@@ -150,18 +152,20 @@ struct PublishRow {
     items_deleted: i64,
 }
 
+/// `publishes` as rows, every publisher's name read in one lookup.
 async fn publish_rows(
     state: &AppState,
-    stage_id: Uuid,
     publishes: Vec<crate::stage::review::StagePublishSummary>,
 ) -> Vec<PublishRow> {
-    let ids: Vec<Uuid> = publishes.iter().filter_map(|p| p.user_id).collect();
+    let mut ids: Vec<Uuid> = publishes.iter().filter_map(|p| p.user_id).collect();
+    ids.sort();
+    ids.dedup();
     let names = user_names(state, ids).await;
     publishes
         .into_iter()
         .map(|p| PublishRow {
             id: p.id,
-            url: format!("{BASE}/{stage_id}/publishes/{}", p.id),
+            url: format!("{BASE}/{}/publishes/{}", p.stage_id, p.id),
             finished: p.finished,
             by: p.user_id.and_then(|id| names.get(&id).cloned()),
             items_published: p.counts.items_published,
@@ -218,19 +222,25 @@ async fn list_page(State(state): State<AppState>, session: Session) -> Response 
         Ok(overview) => overview,
         Err(e) => return service_error(&e, "list the stages"),
     };
-    let mut rows = Vec::with_capacity(overview.len());
-    for mut stage in overview {
-        let last = stage.last_publish.take();
-        let last_publish = match last {
-            Some(p) => publish_rows(&state, stage.id, vec![p]).await.pop(),
-            None => None,
-        };
-        rows.push(StageListRow {
+    // Every stage's last publish, with every publisher named in one lookup.
+    let mut overview = overview;
+    let lasts: Vec<_> = overview
+        .iter_mut()
+        .filter_map(|stage| stage.last_publish.take())
+        .collect();
+    let stage_ids: Vec<Uuid> = lasts.iter().map(|p| p.stage_id).collect();
+    let mut last_rows: std::collections::HashMap<Uuid, PublishRow> = stage_ids
+        .into_iter()
+        .zip(publish_rows(&state, lasts).await)
+        .collect();
+    let rows: Vec<StageListRow> = overview
+        .into_iter()
+        .map(|stage| StageListRow {
             review_url: format!("{BASE}/{}", stage.id),
+            last_publish: last_rows.remove(&stage.id),
             overview: stage,
-            last_publish,
-        });
-    }
+        })
+        .collect();
     let mut context = tera::Context::new();
     context.insert("path", BASE);
     context.insert("stages", &rows);
@@ -265,11 +275,12 @@ async fn render_review(
             Err(response) => return response,
         }
     };
-    let publishes = match state.stage().publishes(stage.id).await {
-        Ok(mut publishes) => {
-            publishes.truncate(RECENT_PUBLISHES);
-            publish_rows(state, stage.id, publishes).await
-        }
+    let publishes = match state
+        .stage()
+        .recent_publishes(stage.id, Some(RECENT_PUBLISHES))
+        .await
+    {
+        Ok(publishes) => publish_rows(state, publishes).await,
         Err(e) => return service_error(&e, "list the stage's publishes"),
     };
     let mut context = tera::Context::new();
@@ -615,9 +626,6 @@ async fn publish(
 /// One item a publish changed, with its links.
 #[derive(Debug, Serialize)]
 struct ResultItem {
-    item_id: Uuid,
-    before: Option<Uuid>,
-    after: Option<Uuid>,
     title: String,
     change: crate::stage::review::ItemChange,
     live_url: Option<String>,
@@ -649,19 +657,16 @@ async fn result_page(
         .map(|i| {
             let deleted = i.change == crate::stage::review::ItemChange::Deleted;
             ResultItem {
-                item_id: i.item_id,
-                before: i.live_revision_before,
-                after: i.live_revision_after,
                 title: i.title.clone(),
                 change: i.change,
-                live_url: (!deleted).then(|| format!("/item/{}", i.item_id)),
-                compare_url: match (i.live_revision_before, i.live_revision_after) {
-                    (Some(before), Some(after)) => Some(format!(
-                        "/item/{}/revisions/compare?from={before}&to={after}",
-                        i.item_id
-                    )),
-                    _ => None,
-                },
+                live_url: (!deleted).then(|| crate::stage::groups::live_item_url(i.item_id)),
+                compare_url: (i.live_revision_before.is_some() && i.live_revision_after.is_some())
+                    .then(|| {
+                        format!(
+                            "{BASE}/{stage_id}/publishes/{publish_id}/compare/{}",
+                            i.item_id
+                        )
+                    }),
             }
         })
         .collect();
@@ -680,6 +685,41 @@ async fn result_page(
     context.insert("groups", &record.groups);
     context.insert("items", &items);
     render_admin_template(&state, &viewer, "admin/stage-publish-result.html", context).await
+}
+
+/// GET /admin/content/stages/{stage}/publishes/{id}/compare/{item}
+async fn result_compare_page(
+    State(state): State<AppState>,
+    session: Session,
+    Path((stage_id, publish_id, item_id)): Path<(Uuid, Uuid, Uuid)>,
+) -> Response {
+    let (_, viewer) = match editor(&state, &session).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let compared = match state
+        .stage()
+        .compare_published(
+            stage_id,
+            publish_id,
+            item_id,
+            &viewer,
+            state.items(),
+            state.content_types(),
+        )
+        .await
+    {
+        Ok(compared) => compared,
+        Err(e) => return service_error(&e, "compare the published item"),
+    };
+    let mut context = tera::Context::new();
+    context.insert("path", &format!("{BASE}/{stage_id}"));
+    context.insert(
+        "result_url",
+        &format!("{BASE}/{stage_id}/publishes/{publish_id}"),
+    );
+    context.insert("compared", &compared);
+    render_admin_template(&state, &viewer, "admin/stage-publish-compare.html", context).await
 }
 
 // =============================================================================
@@ -731,7 +771,7 @@ async fn discard_form(
     session: Session,
     Path((stage_id, key)): Path<(Uuid, String)>,
 ) -> Response {
-    let (user, viewer) = match editor(&state, &session).await {
+    let (_, viewer) = match editor(&state, &session).await {
         Ok(found) => found,
         Err(response) => return response,
     };
@@ -761,9 +801,22 @@ async fn discard_form(
                 ))
                 .weight(10),
         );
-    let form_html = match admin_form::render(&state, &session, &user, form, &[]).await {
-        Ok(html) => html,
+    // What this page shows goes: the discard removes exactly that, or
+    // nothing if the stage changed since.
+    let extra = std::collections::HashMap::from([(
+        DISCARD_REMOVES.to_string(),
+        serde_json::to_value(&preview.removes).unwrap_or(serde_json::Value::Null),
+    )]);
+    let built = match admin_form::build_with(&state, &session, &viewer, form, extra).await {
+        Ok(built) => built,
         Err(response) => return response,
+    };
+    let form_html = match text.scope(|| state.theme().render_form_with_errors(&built, &[])) {
+        Ok(html) => html,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to render the discard form");
+            return render_server_error("The form could not be displayed.");
+        }
     };
     let mut context = tera::Context::new();
     context.insert("path", &format!("{BASE}/{stage_id}"));
@@ -793,9 +846,31 @@ async fn discard_submit(
         Ok(form_state) => form_state,
         Err(response) => return response,
     };
-    let input = serde_json::json!({ "stage": stage_id.to_string(), "entity": key });
-    if let Err(e) = super::web_tool::run(&state, user.id, "stage_discard", input).await {
-        return super::web_tool::refusal(&e, "Failed to discard the entry.");
+    let expected = form_state
+        .extra
+        .get(DISCARD_REMOVES)
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let mut input = serde_json::json!({ "stage": stage_id.to_string(), "entity": key });
+    if !expected.is_null() {
+        input["expected"] = expected;
+    }
+    match super::web_tool::run(&state, user.id, "stage_discard", input).await {
+        Ok(_) => {}
+        Err(ToolError::Conflict { .. }) => {
+            // The entry changed since its confirm page: nothing was removed,
+            // and the page is shown again as the stage is now.
+            flash::set(
+                &session,
+                flash::Level::Warning,
+                crate::i18n::UiMessage::new(
+                    "This entry changed since you looked at it. Nothing was removed; check what goes with it again.",
+                ),
+            )
+            .await;
+            return Redirect::to(&format!("{BASE}/{stage_id}/discard/{key}")).into_response();
+        }
+        Err(e) => return super::web_tool::refusal(&e, "Failed to discard the entry."),
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     flash::set(
@@ -822,6 +897,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/content/stages/{stage}/publishes/{id}",
             get(result_page),
+        )
+        .route(
+            "/admin/content/stages/{stage}/publishes/{id}/compare/{item}",
+            get(result_compare_page),
         )
         .route(
             "/admin/content/stages/{stage}/compare/{key}",

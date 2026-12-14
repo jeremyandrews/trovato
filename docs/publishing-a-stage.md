@@ -3,7 +3,11 @@
 A stage holds changes that are not on Live yet: new items, edits of Live
 items, URL aliases, menu links and deletions. Publishing a stage puts them on
 Live in one step. This page is for the editor who does that. You need the
-`publish stages` permission; administrators have it.
+`publish stages` permission; administrators have it. Comparing an item also
+asks what its revision pages ask: that you may view the item (on an internal
+stage, a role grant such as `view any content`) and read its revisions
+(`view revisions`, or edit access to it). Without them the comparison is not
+shown; the rest of the screens are.
 
 Nothing on these screens needs JavaScript, and every control can be reached
 with the keyboard.
@@ -34,8 +38,13 @@ sentence and offers two choices:
 - *Overwrite*, followed by what you would lose, such as the Live edit someone
   made after you staged yours.
 
+One choice covers everything in conflict about one change: an edit of a Live
+item that Live and another stage both changed is one decision, and its
+sentence says both.
+
 *Compare with Live* shows the difference field by field; *View on Live* opens
-the page as visitors see it now.
+the page as visitors see it now, and *View on the stage* as this stage shows
+it, whichever stage you are working in.
 
 ![A conflict up close](screenshots/B430/03-conflict.png)
 
@@ -45,7 +54,8 @@ skips it, or the page it points at.
 
 **Will publish.** One section per kind of change (Items, URL aliases, Menu
 links, Deletions). Each entry says whether it is New, Changed or Deleted, who
-staged it and when, and links to its compare and its discard. A deletion also
+staged it and when (for items and deletions; a URL alias or menu link does not
+record who staged it), and links to its compare and its discard. A deletion also
 lists what goes from Live with it, such as the item's URL alias and menu link.
 
 **Recent publishes.** The last ten publishes of this stage, each linking to
@@ -85,7 +95,9 @@ it again before publishing.*
 
 Otherwise you land on the result page: what was published, what was skipped
 and what was held back, links to each changed Live item, and for each item
-changed on Live a link to compare its Live version before and after.
+changed on Live a link to compare its Live version before the publish with
+the one after. A deleted item has no such comparison: its revisions went with
+it. Compare it before publishing.
 
 ![The result page](screenshots/B430/05-result.png)
 
@@ -103,7 +115,9 @@ Live fields that will go.
 *Discard* removes one change from the stage. A confirm page says what goes
 with it (a new item's staged URL alias and menu link, for example), and that
 Live is not changed. After you confirm, the review says *Removed from Spring
-campaign. Live was not changed.*
+campaign. Live was not changed.* If the change was edited, or something was
+added to what goes with it, after the confirm page was shown, nothing is
+removed: the confirm page comes back, saying so, with what goes with it now.
 
 ![Discard, confirm](screenshots/B430/08-discard-confirm.png)
 

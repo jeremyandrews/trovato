@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Add the stages the stage review and publish screens show (B430), to a
-# generated site: "Spring campaign", published once and then holding one of
+# generated site: "Spring campaign", published once (a new item and an edit
+# of a Live item) and then holding one of
 # every kind of change and conflict; "Summer launch", which changes an item
 # Spring campaign also changes; and "Autumn ideas", which is empty.
 #
@@ -67,6 +68,7 @@ INSERT INTO users (id, name, pass, mail, status) VALUES
 DO \$\$
 DECLARE now_s bigint := extract(epoch FROM now())::bigint;
   st record;
+  delivery uuid;
 BEGIN
   FOR st IN SELECT * FROM (VALUES
       ('01a2b430-0000-7000-8000-00000000000a'::uuid, 'Spring campaign', 'spring_campaign', 10),
@@ -80,6 +82,12 @@ BEGIN
   END LOOP;
   PERFORM pg_temp.item('01a2b430-0000-7000-8000-00000000000a', 'Spring campaign announcement', 'maria',
     'Our spring campaign starts next week.', now_s - 7200);
+  -- An edit of a Live item, so the publish changes one on Live and its
+  -- result compares Live before and after.
+  delivery := pg_temp.item('0193a5a0-0000-7000-8000-000000000001', 'Delivery', 'tom',
+    'We deliver within the town.', now_s - 90000);
+  PERFORM pg_temp.pending('01a2b430-0000-7000-8000-00000000000a', delivery, 'maria',
+    'We deliver within the town and to the villages nearby.', now_s - 7100);
 END \$\$;
 SQL
 

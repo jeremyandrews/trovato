@@ -10621,6 +10621,10 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/content/stages/{none}/compare/item:{item}"),
     ("GET", "/admin/content/stages/{none}/discard/item:{item}"),
     ("GET", "/admin/content/stages/{none}/publishes/{none}"),
+    (
+        "GET",
+        "/admin/content/stages/{none}/publishes/{none}/compare/{item}",
+    ),
     ("GET", "/admin/content/{item}/clone"),
     ("POST", "/admin/content/{item}/clone"),
     ("GET", "/admin/content/{item}/translate"),

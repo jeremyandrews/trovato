@@ -1072,6 +1072,9 @@ fn stage_error(e: anyhow::Error) -> ToolError {
     if let Some(stale) = e.downcast_ref::<StaleReview>() {
         return ToolError::conflict(stale.to_string(), serde_json::to_value(&stale.review).ok());
     }
+    if let Some(changed) = e.downcast_ref::<crate::stage::review::DiscardChanged>() {
+        return ToolError::conflict(changed.to_string(), serde_json::to_value(&changed.now).ok());
+    }
     match e.downcast_ref::<StageRequestError>() {
         Some(StageRequestError::NotFound(m)) => ToolError::not_found(m.clone()),
         Some(StageRequestError::Refused(m)) => ToolError::invalid("", m.clone()),
@@ -1269,6 +1272,11 @@ struct StageDiscardInput {
     /// The entry's key: `item:<id>`, `url_alias:<id or path>`,
     /// `menu_link:<id>` or `deletion:<type>:<id>`.
     entity: String,
+    /// What the discard must remove: the `details` this tool's description
+    /// gave for the entry. When given, a stage that changed since (the entry
+    /// edited, or what goes with it) is a conflict and nothing is removed.
+    #[serde(default)]
+    expected: Option<serde_json::Value>,
 }
 
 fn stage_discard() -> Tool {
@@ -1286,10 +1294,17 @@ fn stage_discard() -> Tool {
                 .require_stage(&input.stage)
                 .await
                 .map_err(stage_error)?;
+            let expected: Option<crate::stage::review::DiscardPreview> = input
+                .expected
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| {
+                    ToolError::invalid("/expected", format!("not a discard preview: {e}"))
+                })?;
             let outcome = ctx
                 .state
                 .stage()
-                .discard_entry(stage.id, &input.entity, &ctx.user)
+                .discard_entry(stage.id, &input.entity, &ctx.user, expected.as_ref())
                 .await
                 .map_err(stage_error)?;
             obj(&outcome)
@@ -1302,7 +1317,10 @@ fn stage_discard() -> Tool {
             .require_stage(&input.stage)
             .await
             .map_err(stage_error)?;
-        if crate::stage::review::DiscardTarget::parse(&input.entity).is_err() {
+        if matches!(
+            crate::stage::groups::owner_of(&input.entity),
+            crate::stage::groups::Owner::Registered(_)
+        ) {
             // An entry of a kind registered beyond the kernel's own.
             let preview = ctx
                 .state

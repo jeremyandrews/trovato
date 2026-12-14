@@ -80,6 +80,9 @@ const LISTED_ON = {
   '/admin/content/stages/{stage}/compare/{key}': '/admin/content/stages/01a2b430-0000-7000-8000-00000000000a',
   '/admin/content/stages/{stage}/discard/{key}': '/admin/content/stages/01a2b430-0000-7000-8000-00000000000a',
   '/admin/content/stages/{stage}/publishes/{id}': '/admin/content/stages/01a2b430-0000-7000-8000-00000000000a',
+  // Its first publish changed a Live item; the result page links the
+  // comparison of Live before and after.
+  '/admin/content/stages/{stage}/publishes/{id}/compare/{item}': '/admin/content/stages/{stage}/publishes/{id}',
 };
 
 /** Pages that link to no instance of a route, and where one is found. */
