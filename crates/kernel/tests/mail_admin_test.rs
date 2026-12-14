@@ -5,8 +5,8 @@
 //! The webhook takes only signed, fresh, unseen Mailgun events; a hard bounce
 //! fails the message it names and stops later mail to the address, a
 //! complaint stops bulk mail only. The network pages take `administer site`
-//! and every action a CSRF token; the blog owner page shows its own blog and
-//! nothing else, and only to an active member holding `view own blog mail`.
+//! and every action a CSRF token; the site owner page shows its own site and
+//! nothing else, and only to an active member holding `view own site mail`.
 //!
 //! One app with mail and a signing key, over a loopback SMTP sink, serves the
 //! file. Each test uses addresses of its own and drains only those, because
@@ -502,7 +502,7 @@ fn without_a_key_the_webhook_does_not_exist() {
 // --- the network pages -----------------------------------------------------
 
 /// Every network page and action takes `administer site`: refused to the
-/// anonymous, to a member without it, and to a blog owner.
+/// anonymous, to a member without it, and to a site owner.
 #[test]
 fn the_network_pages_take_administer_site() {
     run_test(async {
@@ -511,7 +511,7 @@ fn the_network_pages_take_administer_site() {
         clean_up(&app.db, &to);
         let id = queue(app, NewMail::notification("test", &to, "Gate", "Hello")).await;
         let (_, member) = user_holding(app, "bg18mailmember", &[]).await;
-        let (_, owner) = user_holding(app, "bg18mailowner", &["view own blog mail"]).await;
+        let (_, owner) = user_holding(app, "bg18mailowner", &["view own site mail"]).await;
         let pages = [
             "/admin/reports/mail".to_string(),
             format!("/admin/reports/mail/{id}"),
@@ -929,19 +929,19 @@ fn suppressions_are_added_and_removed_with_a_token() {
     });
 }
 
-// --- the blog owner page ---------------------------------------------------
+// --- the site owner page ---------------------------------------------------
 
-/// A blog owner sees their own blog's mail and no other blog's, whatever the
+/// A site owner sees their own site's mail and no other site's, whatever the
 /// query string says, and only as an active member.
 #[test]
-fn a_blog_owner_sees_their_own_blog_only() {
+fn a_site_owner_sees_their_own_site_only() {
     run_test(async {
         let app = app();
         let pool = &app.db;
         let other = Uuid::now_v7();
         sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $3)")
             .bind(other)
-            .bind(format!("BG18 other blog {}", other.simple()))
+            .bind(format!("BG18 other site {}", other.simple()))
             .bind(format!("bg18_other_{}", other.simple()))
             .execute(pool)
             .await
@@ -963,29 +963,29 @@ fn a_blog_owner_sees_their_own_blog_only() {
         )
         .await;
 
-        let (owner_id, owner) = user_holding(app, "bg18blogowner", &["view own blog mail"]).await;
-        // A member of the other blog, with the permission, but not of this one.
+        let (owner_id, owner) = user_holding(app, "bg18siteowner", &["view own site mail"]).await;
+        // A member of the other site, with the permission, but not of this one.
         let (outsider_id, outsider) =
-            user_holding(app, "bg18outsider", &["view own blog mail"]).await;
+            user_holding(app, "bg18outsider", &["view own site mail"]).await;
         let (member_id, member) = user_holding(app, "bg18plainmember", &[]).await;
-        // Accounts belong to one tenant: the outsider is the other blog's.
+        // Accounts belong to one tenant: the outsider is the other site's.
         sqlx::query("UPDATE users SET tenant_id = $2 WHERE id = $1")
             .bind(outsider_id)
             .bind(other)
             .execute(pool)
             .await
             .unwrap();
-        for (user, blog) in [
+        for (user, site) in [
             (owner_id, DEFAULT_TENANT_ID),
             (outsider_id, other),
-            // A member of this blog without the permission.
+            // A member of this site without the permission.
             (member_id, DEFAULT_TENANT_ID),
         ] {
             sqlx::query(
                 "INSERT INTO user_tenant (user_id, tenant_id, is_active) VALUES ($1, $2, TRUE)",
             )
             .bind(user)
-            .bind(blog)
+            .bind(site)
             .execute(pool)
             .await
             .unwrap();
@@ -1012,16 +1012,16 @@ fn a_blog_owner_sees_their_own_blog_only() {
         assert!(!html.contains(&format!("/admin/reports/mail/{ours}")));
         assert!(!html.contains("/admin/reports/mail/suppressions"));
 
-        let (_, html) = get(app, &format!("{list}&blog={other}"), &owner).await;
+        let (_, html) = get(app, &format!("{list}&site={other}"), &owner).await;
         assert!(html.contains("Ours"));
         assert!(
             !html.contains("Theirs"),
-            "the blog filter reached another blog"
+            "the site filter reached another site"
         );
         let _ = theirs;
 
         let (status, _) = get(app, &list, &outsider).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "not a member of the blog");
+        assert_eq!(status, StatusCode::FORBIDDEN, "not a member of the site");
         let (status, _) = get(app, &list, &member).await;
         assert_eq!(
             status,
@@ -1037,7 +1037,7 @@ fn a_blog_owner_sees_their_own_blog_only() {
         let (status, _) = get(app, &list, &owner).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "an inactive membership");
 
-        // The administrator sees both blogs on the network list.
+        // The administrator sees both sites on the network list.
         let cookies = admin(app).await;
         let (_, html) = get(
             app,
@@ -1049,7 +1049,7 @@ fn a_blog_owner_sees_their_own_blog_only() {
         let (_, html) = get(
             app,
             &format!(
-                "/admin/reports/mail?blog={other}&q={}",
+                "/admin/reports/mail?site={other}&q={}",
                 urlencoding::encode(&to)
             ),
             &cookies,

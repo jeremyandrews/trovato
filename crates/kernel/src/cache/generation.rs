@@ -32,7 +32,7 @@
 //! plugin write only bumps, and the watcher clears this server on its next poll.
 //!
 //! No messages, no origin: a bump of a kind clears the whole kind, a bump for one
-//! blog ([`bump_tenant`], Items and Permissions) only that blog's entries, including
+//! site ([`bump_tenant`], Items and Permissions) only that site's entries, including
 //! on the server that wrote. When Redis cannot be reached the poller logs once
 //! and keeps trying, and the caches' own TTLs bound how stale they get (for
 //! content types and gather queries, whose entries never expire, their periodic
@@ -52,7 +52,7 @@ use uuid::Uuid;
 /// The Redis hash holding one counter per kind.
 const GENERATION_KEY: &str = "cache:gen";
 
-/// The suffix of the Redis stream that carries the bumps of one blog's entries
+/// The suffix of the Redis stream that carries the bumps of one site's entries
 /// (`cache:gen:scoped`), next to the hash.
 const STREAM_SUFFIX: &str = ":scoped";
 
@@ -78,13 +78,13 @@ const EPOCH_FIELD: &str = "_epoch";
 /// evicted) shows as a shortfall. Not a kind's name.
 const SEQ_FIELD: &str = "_scoped_seq";
 
-/// The most distinct blogs of one kind a watcher clears one by one in a poll;
-/// past it the whole kind goes. Each blog's clear leaves a pending predicate
+/// The most distinct sites of one kind a watcher clears one by one in a poll;
+/// past it the whole kind goes. Each site's clear leaves a pending predicate
 /// in the cache that every read must pass until the cache has swept it, so
 /// the number bounds that work.
 const SCOPED_COLLAPSE: usize = 32;
 
-/// The most owed per blog bumps one poll sends; past it they are sent as
+/// The most owed per site bumps one poll sends; past it they are sent as
 /// whole kind bumps, which a transaction of any size cannot delay.
 const OWED_SCOPED_LIMIT: usize = 500;
 
@@ -162,9 +162,9 @@ pub enum CacheKind {
     Lenses,
     /// Vote kinds (`votes::kinds`, B294a).
     VoteKinds,
-    /// Plugin blog policies and which blogs enabled which plugins
-    /// (`plugin::blog_plugins`, hosted tenancy part 10).
-    BlogPlugins,
+    /// Plugin site policies and which sites enabled which plugins
+    /// (`plugin::site_plugins`, hosted tenancy part 10).
+    SitePlugins,
 }
 
 impl CacheKind {
@@ -188,7 +188,7 @@ impl CacheKind {
         CacheKind::GroupTypes,
         CacheKind::Lenses,
         CacheKind::VoteKinds,
-        CacheKind::BlogPlugins,
+        CacheKind::SitePlugins,
     ];
 
     /// The field name in the Redis hash.
@@ -212,7 +212,7 @@ impl CacheKind {
             CacheKind::GroupTypes => "group_types",
             CacheKind::Lenses => "lenses",
             CacheKind::VoteKinds => "vote_kinds",
-            CacheKind::BlogPlugins => "blog_plugins",
+            CacheKind::SitePlugins => "site_plugins",
         }
     }
 
@@ -244,7 +244,7 @@ impl CacheKind {
             "group_type" => CacheKind::GroupTypes,
             "lens_config" => CacheKind::Lenses,
             "vote_kind" => CacheKind::VoteKinds,
-            "plugin_blog_policy" | "plugin_tenant" => CacheKind::BlogPlugins,
+            "plugin_site_policy" | "plugin_tenant" => CacheKind::SitePlugins,
             _ => return None,
         })
     }
@@ -327,13 +327,13 @@ pub fn bump_all(kinds: &[CacheKind]) {
 }
 
 /// Tell every server, this one included, to clear `kind`'s entries of one
-/// blog and no other blog's.
+/// site and no other site's.
 ///
 /// For a write that belongs to `tenant` alone, on a kind whose caches key
-/// their entries by blog (a cache that cannot tell which entries are a blog's
+/// their entries by site (a cache that cannot tell which entries are a site's
 /// clears the whole kind, as [`bump`] does). Sent as an entry in a Redis
 /// stream, not a counter, so a poll costs what was written, not how many
-/// blogs there are. Owed when Redis cannot be reached, like [`bump`].
+/// sites there are. Owed when Redis cannot be reached, like [`bump`].
 pub fn bump_tenant(kind: CacheKind, tenant: Uuid) {
     if let Some(generations) = GLOBAL.get() {
         generations.bump_tenant(kind, tenant);
@@ -433,9 +433,9 @@ async fn increment(
 /// What a watcher tells a cache to drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Invalidation {
-    /// Everything of one kind, for every blog.
+    /// Everything of one kind, for every site.
     Kind(CacheKind),
-    /// One blog's entries of one kind; every other blog's stay.
+    /// One site's entries of one kind; every other site's stay.
     Tenant(CacheKind, Uuid),
 }
 
@@ -508,15 +508,15 @@ where
     O: ClearOutcome,
 {
     // A scoped bump clears the whole kind for a watcher that cannot clear one
-    // blog's entries.
+    // site's entries.
     spawn_watcher_scoped_from(redis, baseline, move |invalidation| {
         clear(invalidation.kind())
     });
 }
 
-/// [`spawn_watcher_from`] for caches that can drop one blog's entries: `clear`
+/// [`spawn_watcher_from`] for caches that can drop one site's entries: `clear`
 /// gets an [`Invalidation::Tenant`] for a [`bump_tenant`], and may clear the
-/// whole kind instead when the kind's cache cannot tell a blog's entries.
+/// whole kind instead when the kind's cache cannot tell a site's entries.
 pub fn spawn_watcher_scoped_from<F, Fut, O>(
     redis: redis::Client,
     baseline: Option<Baseline>,
@@ -548,7 +548,7 @@ pub struct Generations {
     key: String,
     /// Kinds a bump from this process failed to reach Redis for.
     owed: Mutex<HashSet<CacheKind>>,
-    /// One blog's entries of a kind, likewise.
+    /// One site's entries of a kind, likewise.
     owed_scoped: Mutex<HashSet<(CacheKind, Uuid)>>,
     /// What [`Self::take_baseline`] read, for the first watcher to start from.
     baseline: Mutex<Option<Snapshot>>,
@@ -593,7 +593,7 @@ struct Snapshot {
     /// The stream entries after the position this read started from.
     scoped: Vec<(CacheKind, Uuid)>,
     /// A stream entry this server cannot read (a kind it does not know), so
-    /// the read says nothing about which blog's entries changed.
+    /// the read says nothing about which site's entries changed.
     unreadable: bool,
     /// The read stopped at [`STREAM_BATCH`] entries and the stream has more.
     more: bool,
@@ -832,7 +832,7 @@ impl Generations {
                         } else if current.at.duration_since(previous.at) > STREAM_GAP_LIMIT {
                             info!(
                                 "cache generations not read for longer than the stream of \
-                                 per blog bumps keeps; clearing every cache"
+                                 per site bumps keeps; clearing every cache"
                             );
                             true
                         } else if current.streamed && previous.streamed && {
@@ -847,11 +847,11 @@ impl Generations {
                             }
                         } {
                             info!(
-                                "the stream of per blog bumps lost entries; clearing every cache"
+                                "the stream of per site bumps lost entries; clearing every cache"
                             );
                             true
                         } else if current.unreadable {
-                            info!("a per blog bump this server cannot read; clearing every cache");
+                            info!("a per site bump this server cannot read; clearing every cache");
                             true
                         } else {
                             false
@@ -873,7 +873,7 @@ impl Generations {
                         current.seq
                     };
                 }
-                // A kind that changed whole needs no per blog clear.
+                // A kind that changed whole needs no per site clear.
                 let mut whole: HashSet<CacheKind> = HashSet::new();
                 for kind in CacheKind::ALL {
                     let changed = reset
@@ -888,13 +888,13 @@ impl Generations {
                         }
                     }
                 }
-                // Many blogs of one kind in one poll: the whole kind, which
+                // Many sites of one kind in one poll: the whole kind, which
                 // leaves no pending predicate behind in the cache.
-                let mut blogs: HashMap<CacheKind, HashSet<Uuid>> = HashMap::new();
+                let mut sites: HashMap<CacheKind, HashSet<Uuid>> = HashMap::new();
                 for (kind, tenant) in &current.scoped {
-                    blogs.entry(*kind).or_default().insert(*tenant);
+                    sites.entry(*kind).or_default().insert(*tenant);
                 }
-                for (kind, tenants) in blogs {
+                for (kind, tenants) in sites {
                     if !reset && !whole.contains(&kind) && tenants.len() > SCOPED_COLLAPSE {
                         whole.insert(kind);
                         if !clear(Invalidation::Kind(kind)).await.cleared() {
@@ -944,8 +944,8 @@ impl Generations {
         if matches!(&read, Err(e) if *ask_stream && command_error(e)) {
             *ask_stream = false;
             warn!(
-                "Redis refuses the stream commands, so a write on one blog clears that kind \
-                 for every blog; allow XADD, XRANGE and XREVRANGE for this Redis user"
+                "Redis refuses the stream commands, so a write on one site clears that kind \
+                 for every site; allow XADD, XRANGE and XREVRANGE for this Redis user"
             );
             read = self.poll(conn, *ask_info, false, after).await;
         }
@@ -955,7 +955,7 @@ impl Generations {
     /// One poll, in one round trip and one transaction: send what this
     /// process owes, read which Redis process answers and in which role, set
     /// the epoch if it is missing, read the hash, and read the stream of
-    /// per blog bumps from the entry after `after`.
+    /// per site bumps from the entry after `after`.
     async fn poll(
         &self,
         conn: &mut crate::redis_conn::SharedConnection,
@@ -968,7 +968,7 @@ impl Generations {
             .into_iter()
             .collect();
         if owed_scoped.len() > OWED_SCOPED_LIMIT || !with_stream {
-            // An outage that touched many blogs (or a Redis without streams):
+            // An outage that touched many sites (or a Redis without streams):
             // send whole kind bumps, a bounded transaction that is only ever
             // too thorough.
             for (kind, _) in std::mem::take(&mut owed_scoped) {
@@ -1033,7 +1033,7 @@ impl Generations {
         if !owed.is_empty() || !owed_scoped.is_empty() {
             info!(
                 kinds = ?owed.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
-                blog_bumps = owed_scoped.len(),
+                site_bumps = owed_scoped.len(),
                 "sent the cache generation bumps owed since Redis was unreachable"
             );
         }
@@ -1066,7 +1066,7 @@ impl Generations {
         }
         // A first read has no position to be behind: it starts at the newest.
         if after == "0-0" && more {
-            // More than a batch before any position: no telling which blogs.
+            // More than a batch before any position: no telling which sites.
             more = false;
             unreadable = true;
         }
@@ -1093,7 +1093,7 @@ impl Generations {
     }
 }
 
-/// The kind and blog a stream entry's fields (`k`, kind; `t`, blog) name.
+/// The kind and site a stream entry's fields (`k`, kind; `t`, site) name.
 fn parse_entry(fields: &[String]) -> Option<(CacheKind, Uuid)> {
     let (mut kind, mut tenant) = (None, None);
     for pair in fields.chunks_exact(2) {

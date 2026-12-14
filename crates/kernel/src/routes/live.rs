@@ -14,15 +14,15 @@
 //! A request the kernel's own routes do not match reaches the kernel
 //! router's fallback, [`dispatch`], which reads the current set once (a
 //! read lock and one reference count, no allocation) and hands the request
-//! to the router for the request's blog. That router tries the live routes,
+//! to the router for the request's site. That router tries the live routes,
 //! then URL aliases ([`crate::middleware::path_alias_fallback`]), which
 //! forward the rewritten request to the kernel routes and then the same live
 //! routes. Only a rebuild pays the cost of building routers.
 //!
-//! In `host` mode a blog's own gathers (a gather first saved on the blog's
-//! host, `gather_query.tenant_id`) are routed on that blog only: each blog
+//! In `host` mode a site's own gathers (a gather first saved on the site's
+//! host, `gather_query.tenant_id`) are routed on that site only: each site
 //! that owns a gather gets its own router (the shared gathers and its own);
-//! every other blog, and the network host, share one router of the shared
+//! every other site, and the network host, share one router of the shared
 //! gathers. Outside a `host` scope (a single site) one router serves every
 //! gather, as the startup router did.
 
@@ -45,18 +45,18 @@ use crate::state::AppState;
 struct RouteSet {
     /// Every gather: a request outside a `host` scope (a single site).
     unscoped: Router,
-    /// The shared gathers only: the network host and every blog that owns
+    /// The shared gathers only: the network host and every site that owns
     /// no gather of its own.
     shared: Router,
-    /// A blog that owns gathers: the shared ones and its own.
-    blogs: HashMap<Uuid, Router>,
+    /// A site that owns gathers: the shared ones and its own.
+    sites: HashMap<Uuid, Router>,
 }
 
 impl RouteSet {
     fn for_tenant(&self, tenant: Option<Uuid>) -> &Router {
         match tenant {
             None => &self.unscoped,
-            Some(tenant) => self.blogs.get(&tenant).unwrap_or(&self.shared),
+            Some(tenant) => self.sites.get(&tenant).unwrap_or(&self.shared),
         }
     }
 }
@@ -88,7 +88,7 @@ impl LiveRoutes {
     /// A plugin route never does: one that would overlap is skipped and
     /// logged (`plugin_api::build_plugin_routes`). At startup that stops the server, as the overlap did before;
     /// a later rebuild that meets one keeps the routes it had and logs the
-    /// error. A blog's own gather that collides is left out of its blog's
+    /// error. A site's own gather that collides is left out of its site's
     /// router and logged, never an error (see `build_tolerant`).
     pub fn install(
         state: &AppState,
@@ -147,7 +147,7 @@ impl LiveRoutes {
     }
 }
 
-/// The kernel router's fallback: the live routes for the request's blog,
+/// The kernel router's fallback: the live routes for the request's site,
 /// then URL aliases. See the module docs.
 pub async fn dispatch(live: Arc<LiveRoutes>, request: Request<Body>) -> Response {
     use tower::ServiceExt;
@@ -215,7 +215,7 @@ fn canonical(value: serde_json::Value) -> serde_json::Value {
 /// Build the router of `base` and `extra`. When their routes collide, the
 /// gathers of `extra` are added one at a time in query id order and each one
 /// whose routes collide with what is already in is left out and logged, so
-/// one blog's gather never takes down the routes of anything else.
+/// one site's gather never takes down the routes of anything else.
 fn build_tolerant<T>(
     build: &impl Fn(&[GatherQuery]) -> anyhow::Result<T>,
     base: &[GatherQuery],
@@ -246,8 +246,8 @@ fn build_tolerant<T>(
 }
 
 /// The gathers each audience is built from: the shared ones, and each
-/// blog's own. A blog's own gather that claims a path a shared gather already
-/// claims (a route, a feed or its Atom path) is left out and logged, so a blog
+/// site's own. A site's own gather that claims a path a shared gather already
+/// claims (a route, a feed or its Atom path) is left out and logged, so a site
 /// never takes over a shared route on its host, whatever the query ids.
 struct Audiences {
     shared: Vec<GatherQuery>,
@@ -267,9 +267,9 @@ impl Audiences {
                 if let Some(path) = &clash {
                     tracing::error!(
                         query_id = %query.query_id,
-                        blog = %tenant,
+                        site = %tenant,
                         path = %path,
-                        "not routing a blog's gather at a path a shared gather serves; \
+                        "not routing a site's gather at a path a shared gather serves; \
                          change its paths"
                     );
                 }
@@ -299,7 +299,7 @@ fn claimed_paths(query: &GatherQuery) -> Vec<String> {
     paths
 }
 
-/// Whether `state` resolves blogs by host (`host` mode): where each blog's
+/// Whether `state` resolves sites by host (`host` mode): where each site's
 /// own gathers are served apart.
 pub(crate) fn is_host_mode(state: &AppState) -> bool {
     matches!(
@@ -333,12 +333,12 @@ impl FeedAdverts {
 pub struct FeedAudiences {
     unscoped: Arc<FeedAdverts>,
     shared: Arc<FeedAdverts>,
-    blogs: HashMap<Uuid, Arc<FeedAdverts>>,
+    sites: HashMap<Uuid, Arc<FeedAdverts>>,
 }
 
 impl FeedAudiences {
     /// The feeds of each audience of `gather`'s registry. In `host` mode no
-    /// set mixes two blogs' own gathers.
+    /// set mixes two sites' own gathers.
     pub fn from_gather(gather: &crate::gather::GatherService, host_mode: bool) -> Self {
         Self::of(&Audiences::of(gather), host_mode)
     }
@@ -346,14 +346,14 @@ impl FeedAudiences {
     fn of(audiences: &Audiences, host_mode: bool) -> Self {
         let shared = FeedAdverts::of(&audiences.shared);
         let mut every = audiences.shared.clone();
-        let mut blogs = HashMap::with_capacity(audiences.owned.len());
+        let mut sites = HashMap::with_capacity(audiences.owned.len());
         for (tenant, own) in &audiences.owned {
             if !host_mode {
                 every.extend(own.iter().cloned());
             }
             let mut queries = audiences.shared.clone();
             queries.extend(own.iter().cloned());
-            blogs.insert(*tenant, FeedAdverts::of(&queries));
+            sites.insert(*tenant, FeedAdverts::of(&queries));
         }
         let unscoped = if host_mode || audiences.owned.is_empty() {
             Arc::clone(&shared)
@@ -363,7 +363,7 @@ impl FeedAudiences {
         Self {
             unscoped,
             shared,
-            blogs,
+            sites,
         }
     }
 
@@ -371,7 +371,7 @@ impl FeedAudiences {
     pub fn for_tenant(&self, tenant: Option<Uuid>) -> Arc<FeedAdverts> {
         Arc::clone(match tenant {
             None => &self.unscoped,
-            Some(tenant) => self.blogs.get(&tenant).unwrap_or(&self.shared),
+            Some(tenant) => self.sites.get(&tenant).unwrap_or(&self.shared),
         })
     }
 }
@@ -385,7 +385,7 @@ fn build_set(
     let menus: Vec<_> = state.menu_registry().all().cloned().collect();
     let audiences = Audiences::of(state.gather());
     // In `host` mode every request is scoped, so the router of every gather
-    // would never be read: the shared one stands in for it, and two blogs'
+    // would never be read: the shared one stands in for it, and two sites'
     // own gathers are never built into one router.
     let host_mode = is_host_mode(state);
     // Asked once per build which paths the kernel answers: a plugin route
@@ -397,22 +397,22 @@ fn build_set(
     let (shared_router, shared_skips) =
         build_tolerant(&build, &[], audiences.shared.clone(), "shared gathers")?;
     let mut every = Vec::new();
-    let mut blogs = HashMap::with_capacity(audiences.owned.len());
-    let mut blog_skips = BTreeMap::new();
+    let mut sites = HashMap::with_capacity(audiences.owned.len());
+    let mut site_skips = BTreeMap::new();
     for (tenant, own) in &audiences.owned {
         if !host_mode {
             every.extend(own.iter().cloned());
         }
-        let audience = format!("blog {tenant}");
+        let audience = format!("site {tenant}");
         let (router, skips) = build_tolerant(&build, &audiences.shared, own.clone(), &audience)?;
         let own_skips: Vec<_> = skips
             .into_iter()
             .filter(|route| !shared_skips.contains(route))
             .collect();
         if !own_skips.is_empty() {
-            blog_skips.insert(*tenant, own_skips);
+            site_skips.insert(*tenant, own_skips);
         }
-        blogs.insert(*tenant, router);
+        sites.insert(*tenant, router);
     }
     let unscoped = if host_mode || audiences.owned.is_empty() {
         shared_router.clone()
@@ -420,17 +420,17 @@ fn build_set(
         build_tolerant(&build, &audiences.shared, every, "every gather")?.0
     };
     // The pages advertise exactly the feeds these routers serve, and the
-    // API document and a blog's plugin enabling read what they skipped.
+    // API document and a site's plugin enabling read what they skipped.
     state.set_feeds(FeedAudiences::of(&audiences, host_mode));
     state.set_plugin_route_skips(PluginRouteSkips {
         shared: shared_skips,
-        blogs: blog_skips,
+        sites: site_skips,
     });
     Ok((
         RouteSet {
             unscoped,
             shared: shared_router,
-            blogs,
+            sites,
         },
         fingerprint,
     ))
@@ -438,22 +438,22 @@ fn build_set(
 
 /// The plugin routes the live routes do not serve, with the reason, as
 /// their last build found them: what `trovato plugin list` reports, what
-/// `/api/openapi.json` leaves out, and what a blog's plugin enabling does
-/// not count as served (`plugin::blog_plugins::enable_for_blog`).
+/// `/api/openapi.json` leaves out, and what a site's plugin enabling does
+/// not count as served (`plugin::site_plugins::enable_for_site`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginRouteSkips {
     /// Skipped network wide: beside the kernel's routes and the shared
     /// gathers'.
     pub shared: Vec<super::plugin_api::SkippedRoute>,
-    /// Skipped only on one blog, beside a gather the blog owns, by blog id.
-    pub blogs: BTreeMap<Uuid, Vec<super::plugin_api::SkippedRoute>>,
+    /// Skipped only on one site, beside a gather the site owns, by site id.
+    pub sites: BTreeMap<Uuid, Vec<super::plugin_api::SkippedRoute>>,
 }
 
 impl PluginRouteSkips {
-    /// Every plugin route not served on `blog`'s host.
-    pub fn on(&self, blog: Uuid) -> Vec<super::plugin_api::SkippedRoute> {
+    /// Every plugin route not served on `site`'s host.
+    pub fn on(&self, site: Uuid) -> Vec<super::plugin_api::SkippedRoute> {
         let mut skipped = self.shared.clone();
-        skipped.extend(self.blogs.get(&blog).into_iter().flatten().cloned());
+        skipped.extend(self.sites.get(&site).into_iter().flatten().cloned());
         skipped
     }
 }

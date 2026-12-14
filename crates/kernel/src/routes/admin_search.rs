@@ -705,7 +705,7 @@ mod tests {
                 ("priority_path", ""),
                 ("type_boost[conference]", "2"),
                 ("type_boost[page]", "1"),
-                ("type_boost[blog]", ""),
+                ("type_boost[site]", ""),
             ]),
             english,
         );

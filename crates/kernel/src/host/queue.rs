@@ -23,9 +23,9 @@ use trovato_sdk::host_errors;
 /// Insert a job into `plugin_queue` with an explicit priority and first-attempt
 /// time. Shared by `push` (priority 0, no delay) and `enqueue`.
 ///
-/// The job is stored with the blog it is enqueued from
+/// The job is stored with the site it is enqueued from
 /// ([`crate::tenant_scope::job_tenant`], `NULL` for a network wide job), and
-/// the drain runs it on that blog.
+/// the drain runs it on that site.
 ///
 /// The `sender` is the plugin that pushed into another plugin's shared queue,
 /// `None` for a plugin's own job.
@@ -358,11 +358,11 @@ async fn owner_shares_queue(
     queue: &str,
     sender: &str,
 ) -> bool {
-    // On a blog that does not run the owner (hosted tenancy part 10) it is
+    // On a site that does not run the owner (hosted tenancy part 10) it is
     // absent, and an absent owner shares nothing.
     let Some(plugin) = runtime
         .get_plugin(owner)
-        .filter(|_| crate::plugin::blog_plugins::active_here(owner))
+        .filter(|_| crate::plugin::site_plugins::active_here(owner))
     else {
         return false;
     };

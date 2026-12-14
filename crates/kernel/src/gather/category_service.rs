@@ -18,16 +18,16 @@ use uuid::Uuid;
 /// Maximum entries in each category cache.
 const MAX_CAPACITY: u64 = 1_000;
 
-/// A category cache key: the request's blog ([`crate::tenant_scope::tenant`],
+/// A category cache key: the request's site ([`crate::tenant_scope::tenant`],
 /// `None` outside a `host` mode request) and the category id.
 type CacheKey = (Option<Uuid>, String);
 
 /// Service for managing categories and tags with caching.
 pub struct CategoryService {
     pool: PgPool,
-    /// Cache: (blog, category id) -> tags in that category
+    /// Cache: (site, category id) -> tags in that category
     tag_cache: Cache<CacheKey, Vec<Tag>>,
-    /// Cache: (blog, category id) -> category
+    /// Cache: (site, category id) -> category
     category_cache: Cache<CacheKey, Category>,
     /// Counts hits and misses in both caches.
     metrics: Arc<Metrics>,
@@ -128,7 +128,7 @@ impl CategoryService {
         let category = Category::update(&self.pool, id, input).await?;
         if let Some(ref c) = category {
             if crate::tenant_scope::tenant().is_some() {
-                // Every blog holds its own copy of a shared vocabulary.
+                // Every site holds its own copy of a shared vocabulary.
                 self.category_cache.invalidate_all();
             }
             self.category_cache
@@ -336,7 +336,7 @@ impl CategoryService {
     }
 
     /// Set the parents of a tag. `false`, and nothing written, for a tag of
-    /// another blog than a `host` mode request's (hosted tenancy part 2);
+    /// another site than a `host` mode request's (hosted tenancy part 2);
     /// outside one it is always `true`, as before.
     pub async fn set_parents(&self, id: Uuid, parent_ids: &[Uuid]) -> Result<bool> {
         // Get tag to know which category cache to invalidate
@@ -354,14 +354,14 @@ impl CategoryService {
     }
 
     /// Whether a tag found by id may be re-parented by this request: in a
-    /// `host` mode request it must be one the request's blog sees, and on a
-    /// blog's host not a workflow stage, which every blog sees but only the
+    /// `host` mode request it must be one the request's site sees, and on a
+    /// site's host not a workflow stage, which every site sees but only the
     /// network host changes. Outside a request the model's own checks rule.
     fn reparentable_here(tag: Option<&Tag>) -> bool {
         if crate::tenant_scope::tenant().is_none() {
             return true;
         }
-        tag.is_some_and(|t| !(t.category_id == "stages" && crate::tenant_scope::on_blog_host()))
+        tag.is_some_and(|t| !(t.category_id == "stages" && crate::tenant_scope::on_site_host()))
     }
 
     /// Add a parent to a tag.
@@ -402,7 +402,7 @@ impl CategoryService {
     /// clear all their category caches). Call it after the write commits.
     pub fn invalidate_cache(&self, category_id: &str) {
         if crate::tenant_scope::tenant().is_some() {
-            // Each blog holds its own copy of a shared vocabulary's list.
+            // Each site holds its own copy of a shared vocabulary's list.
             self.tag_cache.invalidate_all();
         } else {
             self.tag_cache.invalidate(&Self::tag_cache_key(category_id));
@@ -412,8 +412,8 @@ impl CategoryService {
     }
 
     /// The category and tag list cache key of `category_id`: the vocabulary
-    /// alone outside a `host` request, as before, and the request's blog with
-    /// it inside one, since each blog sees only its own and the network's
+    /// alone outside a `host` request, as before, and the request's site with
+    /// it inside one, since each site sees only its own and the network's
     /// vocabularies, and only its own tags of a shared one (hosted tenancy
     /// part 2).
     fn tag_cache_key(category_id: &str) -> CacheKey {

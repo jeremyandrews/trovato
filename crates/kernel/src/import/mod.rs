@@ -177,7 +177,7 @@ pub(crate) struct Run<'a> {
     /// The site every row this run reads by id or writes belongs to: the
     /// tenant scope's (`tenant_scope::write_tenant`), the default tenant
     /// outside one. A record naming an id another site holds fails
-    /// ([`refuse_other_site`]), so a job for one blog never reads or writes
+    /// ([`refuse_other_site`]), so a job for one site never reads or writes
     /// another's rows.
     pub(crate) tenant: Uuid,
     /// The site's default language, for a record that names none.

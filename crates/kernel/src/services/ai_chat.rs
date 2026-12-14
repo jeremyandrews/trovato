@@ -851,7 +851,7 @@ fn truncate_str(s: &str, max_len: usize) -> &str {
 
 /// Load items by a list of IDs in a single query.
 async fn load_items_by_ids(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Item>> {
-    // The model's batch read, with its blog filter in `host` mode.
+    // The model's batch read, with its site filter in `host` mode.
     Item::find_by_ids(pool, ids)
         .await
         .context("failed to load items for RAG context")

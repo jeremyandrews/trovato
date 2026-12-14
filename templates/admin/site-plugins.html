@@ -1,19 +1,19 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
-{#- A blog's own plugin screen (routes::admin_blog_plugins), on a blog's own
+{#- A site's own plugin screen (routes::admin_site_plugins), on a site's own
     host only. Context: plugins (name, label, description, enabled,
     switchable), actions_form (the form every switch button joins),
     actions_form_id. -#}
 
-{% block page_title %}{{ t(s="Blog plugins") }}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{{ t(s="Turn on or off the optional plugins this blog is offered. Turning one off stops its pages and tiles on this blog; its data stays, and turning it on again brings it back.") }}</p>{% endblock page_intro %}
+{% block page_title %}{{ t(s="Site plugins") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Turn on or off the optional plugins this site is offered. Turning one off stops its pages and tiles on this site; its data stays, and turning it on again brings it back.") }}</p>{% endblock page_intro %}
 
 {% block content %}
 {{ actions_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 {% if plugins %}
-<div class="table-scroll" role="region" aria-labelledby="blog-plugins-caption" tabindex="0">
+<div class="table-scroll" role="region" aria-labelledby="site-plugins-caption" tabindex="0">
     <table class="table">
-        <caption id="blog-plugins-caption">{{ t(s="Plugins offered to this blog") }}</caption>
+        <caption id="site-plugins-caption">{{ t(s="Plugins offered to this site") }}</caption>
         <thead>
             <tr>
                 <th scope="col">{{ t(s="Plugin") }}</th>
@@ -30,7 +30,7 @@
                         {% if plugin.enabled %}{{ list::status(label=t(s="On"), kind="done") }}{% else %}{{ list::status(label=t(s="Off"), kind="attention") }}{% endif %}
                     {% else %}
                         {{ list::status(label=t(s="On, locked"), kind="done") }}
-                        <br><span class="description">{{ t(s="The network requires this plugin on every blog.") }}</span>
+                        <br><span class="description">{{ t(s="The network requires this plugin on every site.") }}</span>
                     {% endif %}
                 </td>
                 <td class="operations">
@@ -48,6 +48,6 @@
     </table>
 </div>
 {% else %}
-{{ list::empty(message=t(s="No plugin is offered to this blog.")) }}
+{{ list::empty(message=t(s="No plugin is offered to this site.")) }}
 {% endif %}
 {% endblock content %}

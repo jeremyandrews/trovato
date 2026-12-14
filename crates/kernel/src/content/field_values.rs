@@ -323,7 +323,7 @@ pub async fn tag_categories(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    // Another blog's tag is no tag here (hosted tenancy part 2).
+    // Another site's tag is no tag here (hosted tenancy part 2).
     let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, category_id FROM category_tag WHERE id = ANY($1){}",
         crate::tenant_scope::sql_filter_tag("")

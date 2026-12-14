@@ -460,8 +460,8 @@ pub struct PluginCapabilities {
     #[serde(default)]
     pub public_functions: Vec<String>,
 
-    /// The plugin's own tables whose rows each belong to one blog (BG54a,
-    /// `docs/design/hosted-tenancy.md`, "Plugin storage per blog"). Optional;
+    /// The plugin's own tables whose rows each belong to one site (BG54a,
+    /// `docs/design/hosted-tenancy.md`, "Plugin storage per site"). Optional;
     /// absent or empty declares none.
     ///
     /// Each must also be in [`Self::db_tables`], be a valid SQL identifier and
@@ -470,12 +470,12 @@ pub struct PluginCapabilities {
     /// the plugin's migrations the kernel gives each one a `tenant_id` (the
     /// network tenant by default, so a single site is unchanged), an index on
     /// it and every unique key led by it
-    /// ([`crate::plugin::blog_tables::make_per_blog`]). On a blog's own host
-    /// the structured `db` calls then read only that blog's rows of it and
-    /// store that blog, and raw SQL naming it is refused there until raw SQL
+    /// ([`crate::plugin::site_tables::make_per_site`]). On a site's own host
+    /// the structured `db` calls then read only that site's rows of it and
+    /// store that site, and raw SQL naming it is refused there until raw SQL
     /// is scoped too (BG54b).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blog_tables: Vec<String>,
+    pub site_tables: Vec<String>,
 }
 
 /// Configuration for plugin-declared SQL migrations.
@@ -805,13 +805,13 @@ impl PluginInfo {
             }
         }
 
-        // Tables declared per blog (BG54a): the plugin's own, declared, and
+        // Tables declared per site (BG54a): the plugin's own, declared, and
         // named so the kernel's DDL on them can name them.
         if let Some(caps) = &self.capabilities {
-            for table in &caps.blog_tables {
+            for table in &caps.site_tables {
                 if !is_valid_sql_identifier(table) {
                     anyhow::bail!(
-                        "plugin '{}' declares '{table}' in blog_tables, which is not a valid \
+                        "plugin '{}' declares '{table}' in site_tables, which is not a valid \
                          table name",
                         self.name
                     );
@@ -822,14 +822,14 @@ impl PluginInfo {
                 // against the kernel's tables as PostgreSQL will read it.
                 if table.as_str() != table.to_ascii_lowercase() {
                     anyhow::bail!(
-                        "plugin '{}' declares '{table}' in blog_tables: a table declared per \
-                         blog is named in lowercase",
+                        "plugin '{}' declares '{table}' in site_tables: a table declared per \
+                         site is named in lowercase",
                         self.name
                     );
                 }
                 if !caps.db_tables.contains(table) {
                     anyhow::bail!(
-                        "plugin '{}' declares '{table}' in blog_tables but not in db_tables",
+                        "plugin '{}' declares '{table}' in site_tables but not in db_tables",
                         self.name
                     );
                 }
@@ -837,8 +837,8 @@ impl PluginInfo {
                     || crate::plugin::db_policy::is_protected_table(table)
                 {
                     anyhow::bail!(
-                        "plugin '{}' declares '{table}' in blog_tables, which is a kernel \
-                         table: only a plugin's own tables are declared per blog",
+                        "plugin '{}' declares '{table}' in site_tables, which is a kernel \
+                         table: only a plugin's own tables are declared per site",
                         self.name
                     );
                 }
@@ -1870,43 +1870,43 @@ host_interfaces = ["http"]
         assert_eq!(caps.http_max_transfer, None);
     }
 
-    fn with_blog_tables(db_tables: &str, blog_tables: &str) -> Result<PluginInfo> {
+    fn with_site_tables(db_tables: &str, site_tables: &str) -> Result<PluginInfo> {
         let toml = format!(
             "name = \"notes\"\ndescription = \"d\"\nversion = \"1.0.0\"\n\n\
              [capabilities]\nhost_interfaces = [\"db\"]\n\
-             db_tables = {db_tables}\nblog_tables = {blog_tables}\n"
+             db_tables = {db_tables}\nsite_tables = {site_tables}\n"
         );
         PluginInfo::parse_str(&toml, Path::new("test.toml"))
     }
 
     #[test]
-    fn blog_tables_parse_and_default_empty() {
-        let info = with_blog_tables(r#"["notes", "tags"]"#, r#"["notes"]"#).unwrap();
+    fn site_tables_parse_and_default_empty() {
+        let info = with_site_tables(r#"["notes", "tags"]"#, r#"["notes"]"#).unwrap();
         let caps = info.capabilities.expect("capabilities present");
-        assert_eq!(caps.blog_tables, vec!["notes"]);
+        assert_eq!(caps.site_tables, vec!["notes"]);
 
         let info = PluginInfo::parse_str(
             "name = \"n\"\ndescription = \"d\"\nversion = \"1.0.0\"\n[capabilities]\n",
             Path::new("test.toml"),
         )
         .unwrap();
-        assert!(info.capabilities.unwrap().blog_tables.is_empty());
+        assert!(info.capabilities.unwrap().site_tables.is_empty());
     }
 
     #[test]
-    fn a_blog_table_must_be_a_declared_plugin_table() {
-        for (db_tables, blog_tables, why) in [
+    fn a_site_table_must_be_a_declared_plugin_table() {
+        for (db_tables, site_tables, why) in [
             (r#"["notes"]"#, r#"["tags"]"#, "not in db_tables"),
             (
                 r#"["notes; drop"]"#,
                 r#"["notes; drop"]"#,
                 "not an identifier",
             ),
-            (r#"["item"]"#, r#"["item"]"#, "a kernel per blog table"),
+            (r#"["item"]"#, r#"["item"]"#, "a kernel per site table"),
             (
                 r#"["group_type"]"#,
                 r#"["group_type"]"#,
-                "a kernel table that names its blog",
+                "a kernel table that names its site",
             ),
             (
                 r#"["audit_log"]"#,
@@ -1922,13 +1922,13 @@ host_interfaces = ["http"]
             (r#"["Notes"]"#, r#"["Notes"]"#, "not lowercase"),
         ] {
             assert!(
-                with_blog_tables(db_tables, blog_tables).is_err(),
-                "{blog_tables} must be refused: {why}"
+                with_site_tables(db_tables, site_tables).is_err(),
+                "{site_tables} must be refused: {why}"
             );
         }
-        // A plugin's own table that holds blog content, trigger stamped
+        // A plugin's own table that holds site content, trigger stamped
         // since hosted tenancy part 10, may be declared.
-        assert!(with_blog_tables(r#"["book_page"]"#, r#"["book_page"]"#).is_ok());
+        assert!(with_site_tables(r#"["book_page"]"#, r#"["book_page"]"#).is_ok());
     }
 
     #[test]

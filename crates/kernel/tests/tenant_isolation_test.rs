@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Blog isolation in `host` resolution mode (hosted tenancy part 2, BG4d).
+//! Site isolation in `host` resolution mode (hosted tenancy part 2, BG4d).
 //!
 //! One table driven suite, meant to grow with every later part: each row is
-//! a request made on blog A's host against something seeded on blog B, and
+//! a request made on site A's host against something seeded on site B, and
 //! the refusal or absence it must meet. A second table proves every write
 //! made on A's host stores A's `tenant_id`.
 //!
@@ -284,11 +284,11 @@ async fn wait_for_route(app: &TestApp, hostname: &str, tenant: Uuid) {
     }
 }
 
-/// A blog made through the production service, with its own domain. Every
+/// A site made through the production service, with its own domain. Every
 /// row any test put on it is removed with it.
-async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
+async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
     let suffix = &Uuid::now_v7().simple().to_string()[16..];
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &format!("{label}-{suffix}"),
@@ -298,7 +298,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -366,7 +366,7 @@ async fn admin_on(app: &TestApp, host: &str) -> (Uuid, String) {
 /// The session cookies of `name` (password [`PASSWORD`]) signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
     // An account belongs to one tenant and signs in on its host only: one
-    // signed in on a blog's host is that blog's.
+    // signed in on a site's host is that site's.
     app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
@@ -489,7 +489,7 @@ async fn create_item(app: &TestApp, title: &str, author: Uuid) -> Uuid {
 }
 
 /// What B owns, every label carrying `marker`.
-struct BlogB {
+struct SiteB {
     marker: String,
     item: Uuid,
     first_revision: Uuid,
@@ -501,8 +501,8 @@ struct BlogB {
     shared_tag: Uuid,
 }
 
-/// Callers take [`ensure_item_type`] first, before any blog is seeded.
-async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
+/// Callers take [`ensure_item_type`] first, before any site is seeded.
+async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     let marker = format!("bg4dmark{}", &Uuid::now_v7().simple().to_string()[20..]);
 
     let item = create_item(app, &format!("{marker} item"), author).await;
@@ -544,7 +544,7 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
     let suffix = &Uuid::now_v7().simple().to_string()[20..];
     let category = format!("bg4d_b_{suffix}");
     let shared_category = format!("bg4d_shared_{suffix}");
-    // The shared vocabulary is every blog's, so its own label carries no
+    // The shared vocabulary is every site's, so its own label carries no
     // marker; B's vocabulary and every tag do.
     for (id, label) in [
         (&category, format!("{marker} {category}")),
@@ -593,7 +593,7 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
     }
 
     // Move all of it onto B. The shared category stays on the default
-    // tenant: it stands for a vocabulary every blog uses, B's tag in it is
+    // tenant: it stands for a vocabulary every site uses, B's tag in it is
     // still B's alone.
     // `item_revision` rows are immutable to a normal session (a trigger
     // refuses every update), so the move runs as a replica session, which
@@ -654,7 +654,7 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
     app.state.categories().invalidate_cache(&category);
     app.state.categories().invalidate_cache(&shared_category);
 
-    BlogB {
+    SiteB {
         marker,
         item,
         first_revision,
@@ -688,7 +688,7 @@ enum Expect {
     NoLeak,
     /// As [`Expect::NoLeak`], but `503` is also the route's answer where
     /// its plugin does not run: the kernel's OAuth endpoints, which answer
-    /// "OAuth not enabled" on a blog without `trovato_oauth2` (part 10) as
+    /// "OAuth not enabled" on a site without `trovato_oauth2` (part 10) as
     /// a single site without it does.
     NoLeakOrNotRunHere,
 }
@@ -762,7 +762,7 @@ const BROKEN_GATHERS: &[&str] = &[
     "oauth_client_admin_list",
 ];
 
-fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
+fn read_rows(app: &TestApp, b: &SiteB) -> Vec<Row> {
     let item = b.item;
     let rev = b.first_revision;
     let comment = b.comment;
@@ -791,7 +791,7 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             "item edit save",
             Method::POST,
             format!("/item/{item}/edit"),
-            json!({ "title": "overwritten from blog A", "fields": {} }),
+            json!({ "title": "overwritten from site A", "fields": {} }),
             Expect::Refused,
         ),
         row(
@@ -858,7 +858,7 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             "comment post on a B item",
             Method::POST,
             format!("/api/v1/item/{item}/comments"),
-            json!({ "body": "posted from blog A" }),
+            json!({ "body": "posted from site A" }),
             Expect::Refused,
         ),
         row(
@@ -877,7 +877,7 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             "comment edit save",
             Method::PUT,
             format!("/api/v1/comment/{comment}"),
-            json!({ "body": "edited from blog A" }),
+            json!({ "body": "edited from site A" }),
             Expect::Refused,
         ),
         row(
@@ -926,7 +926,7 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             "tag edit",
             Method::PUT,
             format!("/api/v1/tag/{tag}"),
-            json!({ "label": "renamed from blog A" }),
+            json!({ "label": "renamed from site A" }),
             Expect::Refused,
         ),
         row(
@@ -1066,7 +1066,7 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             "category edit JSON API",
             Method::PUT,
             format!("/api/v1/category/{}", b.category),
-            json!({ "label": "renamed from blog A" }),
+            json!({ "label": "renamed from site A" }),
             Expect::Refused,
         ),
         row(
@@ -1224,7 +1224,7 @@ fn with_arguments(pattern: &str, value: &str) -> String {
 
 /// Listings that show B's marker on B's own host; the matching rows on A
 /// must not.
-fn positive_controls(b: &BlogB) -> Vec<String> {
+fn positive_controls(b: &SiteB) -> Vec<String> {
     let marker = &b.marker;
     vec![
         "/api/v1/items".to_string(),
@@ -1275,14 +1275,14 @@ fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<Stri
 }
 
 #[test]
-fn a_request_on_blog_a_never_reaches_blog_b() {
+fn a_request_on_site_a_never_reaches_site_b() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, cookies_network) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4d-a", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4d-b", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4d-a", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4d-b", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         // A's own things, whose forms the form rows post to B's paths.
         let own = seed_b(app, tenant_a, admin).await;
@@ -1352,7 +1352,7 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
         }
 
         // The positive control: the form the rows posted, sent to A's own
-        // comment, is taken, so B's 404s are the blog filter and not a
+        // comment, is taken, so B's 404s are the site filter and not a
         // form the handler refused.
         let (status, _) = send(
             app,
@@ -1401,18 +1401,18 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
 }
 
 /// The same writes, made straight through the services and models inside
-/// blog A's request scope, so a refusal cannot come from a form token, a
+/// site A's request scope, so a refusal cannot come from a form token, a
 /// CSRF check or a route guard: only the tenant filter stands between A and
 /// B here.
 #[test]
-fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
+fn a_service_write_scoped_to_site_a_never_touches_site_b() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4d-sa", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4d-sb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4d-sa", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4d-sb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         let user = admin_context();
         let on_a = Scope {
@@ -1448,7 +1448,7 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
                         &app.db,
                         b.comment,
                         UpdateComment {
-                            body: Some("edited from blog A".to_string()),
+                            body: Some("edited from site A".to_string()),
                             ..UpdateComment::default()
                         },
                     )
@@ -1465,7 +1465,7 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
                         .update_tag(
                             b.tag,
                             UpdateTag {
-                                label: Some("renamed from blog A".to_string()),
+                                label: Some("renamed from site A".to_string()),
                                 description: None,
                                 slug: None,
                                 weight: None,
@@ -1495,7 +1495,7 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
                         .update_category(
                             &b.category,
                             UpdateCategory {
-                                label: Some("renamed from blog A".to_string()),
+                                label: Some("renamed from site A".to_string()),
                                 description: None,
                                 hierarchy: None,
                                 weight: None,
@@ -1520,7 +1520,7 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
                             parent_id: None,
                             author_id: admin,
                             subject: None,
-                            body: "commented from blog A".to_string(),
+                            body: "commented from site A".to_string(),
                             body_format: None,
                             status: Some(1),
                         },
@@ -1534,7 +1534,7 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
                         &app.db,
                         b.item,
                         admin,
-                        "drafted from blog A",
+                        "drafted from site A",
                         &json!({}),
                         None,
                         "draft",
@@ -1546,7 +1546,7 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
         })
         .await;
 
-        // Network wide writes a blog host may not make at all. Each refusal
+        // Network wide writes a site host may not make at all. Each refusal
         // must name the network host, so it cannot pass as an unrelated
         // failure (the stage id is one nothing has, so nothing would be
         // published even if the guard were missing).
@@ -1579,11 +1579,11 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
         let mut failures: Vec<String> = attempts
             .into_iter()
             .filter(|(_, succeeded)| *succeeded)
-            .map(|(what, _)| format!("{what}: succeeded from blog A"))
+            .map(|(what, _)| format!("{what}: succeeded from site A"))
             .collect();
         for (what, outcome) in network_only {
             if !outcome.contains("network host") {
-                failures.push(format!("{what} on blog A was not refused: {outcome}"));
+                failures.push(format!("{what} on site A was not refused: {outcome}"));
             }
         }
         let current: Option<Uuid> =
@@ -1602,7 +1602,7 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
         failures.extend(b_is_intact(app, &b).await);
         assert!(
             failures.is_empty(),
-            "{} scoped write(s) reached blog B:\n{}",
+            "{} scoped write(s) reached site B:\n{}",
             failures.len(),
             failures.join("\n")
         );
@@ -1611,7 +1611,7 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
 
 /// What a write from A could have done to B, as failures: everything the
 /// seed made is still there, unchanged, and nothing was added.
-async fn b_is_intact(app: &TestApp, b: &BlogB) -> Vec<String> {
+async fn b_is_intact(app: &TestApp, b: &SiteB) -> Vec<String> {
     let mut failures = Vec::new();
     let count = |sql: &'static str| {
         let db = app.db.clone();
@@ -1729,20 +1729,20 @@ async fn stored_tenant(app: &TestApp, sql: &'static str, id: Uuid) -> Option<Uui
 }
 
 #[test]
-fn every_write_on_blog_a_stores_blog_a() {
+fn every_write_on_site_a_stores_site_a() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4d-w", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4d-w", admin).await;
         let (_, cookies) = admin_on(app, &host_a).await;
         let marker = format!("bg4dw{}", &Uuid::now_v7().simple().to_string()[20..]);
         let mut failures = Vec::new();
         let mut expect_a = |what: &str, got: Option<Uuid>| {
             if got != Some(tenant_a) {
                 failures.push(format!(
-                    "{what}: stored {got:?}, expected blog A {tenant_a}"
+                    "{what}: stored {got:?}, expected site A {tenant_a}"
                 ));
             }
         };
@@ -1923,15 +1923,15 @@ fn every_write_on_blog_a_stores_blog_a() {
         failures.extend(failures2);
         assert!(
             failures.is_empty(),
-            "{} write row(s) did not store blog A:\n{}",
+            "{} write row(s) did not store site A:\n{}",
             failures.len(),
             failures.join("\n")
         );
     });
 }
 
-/// A gather that opts out with `"network_wide": true` lists every blog, and
-/// is served on the configured network host only; on a blog's host it does
+/// A gather that opts out with `"network_wide": true` lists every site, and
+/// is served on the configured network host only; on a site's host it does
 /// not exist. A gather that does not opt out lists only the network's own
 /// rows even on the network host.
 #[test]
@@ -1941,8 +1941,8 @@ fn a_network_wide_gather_answers_on_the_network_host_only() {
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, network_cookies) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, _) = seed_blog(app, "bg4d-n", admin).await;
-        let (_, tenant_b) = seed_blog(app, "bg4d-nb", admin).await;
+        let (host_a, _) = seed_site(app, "bg4d-n", admin).await;
+        let (_, tenant_b) = seed_site(app, "bg4d-nb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         let (_, cookies_a) = admin_on(app, &host_a).await;
 
@@ -1952,7 +1952,7 @@ fn a_network_wide_gather_answers_on_the_network_host_only() {
         );
         let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(json!({
             "query_id": query_id,
-            "label": "Every blog's newest items",
+            "label": "Every site's newest items",
             "description": null,
             "definition": {
                 "base_table": "item",
@@ -1984,7 +1984,7 @@ fn a_network_wide_gather_answers_on_the_network_host_only() {
         ] {
             let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &path, None).await;
             if status != StatusCode::NOT_FOUND || body.contains(&b.marker) {
-                failures.push(format!("{path} on blog A: {status}, expected 404"));
+                failures.push(format!("{path} on site A: {status}, expected 404"));
             }
         }
         let (status, body) = send(
@@ -2018,18 +2018,18 @@ fn a_network_wide_gather_answers_on_the_network_host_only() {
     });
 }
 
-/// What a blog sees but does not own (the workflow stages, the network's
-/// vocabularies) it cannot change, re-parent or expand into another blog's
+/// What a site sees but does not own (the workflow stages, the network's
+/// vocabularies) it cannot change, re-parent or expand into another site's
 /// tree.
 #[test]
-fn a_blog_cannot_change_what_it_only_sees() {
+fn a_site_cannot_change_what_it_only_sees() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4d-oa", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4d-ob", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4d-oa", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4d-ob", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         let on_a = Scope {
             tenant: tenant_a,
@@ -2037,7 +2037,7 @@ fn a_blog_cannot_change_what_it_only_sees() {
         };
         let categories = app.state.categories();
 
-        // Two workflow stages, the network's, which every blog sees.
+        // Two workflow stages, the network's, which every site sees.
         let mut stages = Vec::new();
         for n in 0..2 {
             let stage = categories
@@ -2072,7 +2072,7 @@ fn a_blog_cannot_change_what_it_only_sees() {
                         .update_tag(
                             stages[0],
                             UpdateTag {
-                                label: Some("renamed from blog A".to_string()),
+                                label: Some("renamed from site A".to_string()),
                                 description: None,
                                 slug: None,
                                 weight: None,
@@ -2083,7 +2083,7 @@ fn a_blog_cannot_change_what_it_only_sees() {
                         .update_category(
                             &b.shared_category,
                             UpdateCategory {
-                                label: Some("renamed from blog A".to_string()),
+                                label: Some("renamed from site A".to_string()),
                                 description: None,
                                 hierarchy: None,
                                 weight: None,
@@ -2155,7 +2155,7 @@ fn a_blog_cannot_change_what_it_only_sees() {
     });
 }
 
-/// A parent that does not exist, or is another blog's, is refused and
+/// A parent that does not exist, or is another site's, is refused and
 /// leaves the tag's hierarchy as it was, inside a `host` request and outside
 /// one.
 #[test]
@@ -2165,8 +2165,8 @@ fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4d-pa", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4d-pb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4d-pa", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4d-pb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         let on_a = Scope {
             tenant: tenant_a,
@@ -2256,17 +2256,17 @@ fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
 }
 
 /// A gather over a shared table (redirects) joining tags reaches only the
-/// request's blog's tags; and a network wide definition run directly on a
-/// blog host is refused.
+/// request's site's tags; and a network wide definition run directly on a
+/// site host is refused.
 #[test]
-fn a_gather_from_a_shared_table_joins_only_this_blogs_tags() {
+fn a_gather_from_a_shared_table_joins_only_this_sites_tags() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4d-ga", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4d-gb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4d-ga", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4d-gb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         common::ensure_plugin_tables(app, "trovato_redirects");
         let slug: String = sqlx::query_scalar("SELECT slug FROM category_tag WHERE id = $1")
@@ -2343,7 +2343,7 @@ fn a_gather_from_a_shared_table_joins_only_this_blogs_tags() {
         };
         match tenant_scope::scope(on_a, run(definition.clone())).await {
             Ok(rows) if !rows.contains(&format!("{} tag", b.marker)) => {}
-            other => failures.push(format!("the join on blog A: {other:?}")),
+            other => failures.push(format!("the join on site A: {other:?}")),
         }
 
         let network_wide: trovato_kernel::gather::QueryDefinition =
@@ -2351,7 +2351,7 @@ fn a_gather_from_a_shared_table_joins_only_this_blogs_tags() {
                 .expect("definition");
         if let Ok(rows) = tenant_scope::scope(on_a, run(network_wide)).await {
             failures.push(format!(
-                "a network wide definition answered on blog A: {} byte(s)",
+                "a network wide definition answered on site A: {} byte(s)",
                 rows.len()
             ));
         }
@@ -2376,8 +2376,8 @@ fn a_known_foreign_item_is_answered_from_the_cache() {
         let _turn = cache_turn_write().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4d-ca", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4d-cb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4d-ca", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4d-cb", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         // Let the seed's own generation bumps clear what they will first.
         tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
@@ -2388,7 +2388,7 @@ fn a_known_foreign_item_is_answered_from_the_cache() {
         let items = app.state.items();
         let first = tenant_scope::scope(on_a, items.load(b.item)).await;
         // A direct statement: no generation bump, no cache clear.
-        // Authored by an account of the blog it is on, as the database requires.
+        // Authored by an account of the site it is on, as the database requires.
         let (author_a, author_b) = (
             app.account_on(tenant_a, admin).await,
             app.account_on(tenant_b, admin).await,
@@ -2419,7 +2419,7 @@ fn a_known_foreign_item_is_answered_from_the_cache() {
 }
 
 // ---------------------------------------------------------------------------
-// Part 3 (BG4e): aliases, redirects, files, menu links and tiles per blog.
+// Part 3 (BG4e): aliases, redirects, files, menu links and tiles per site.
 // ---------------------------------------------------------------------------
 
 use trovato_kernel::models::tile::{CreateTile, Tile};
@@ -2438,7 +2438,7 @@ async fn enable_redirects(app: &TestApp) {
     common::ensure_plugin_tables(app, "trovato_redirects");
 }
 
-/// An item made on `tenant`'s blog, titled `title`.
+/// An item made on `tenant`'s site, titled `title`.
 async fn item_on(
     app: &TestApp,
     tenant: Uuid,
@@ -2472,7 +2472,7 @@ async fn item_on(
     .await
 }
 
-/// A text file stored on `tenant`'s blog through the upload service, removed
+/// A text file stored on `tenant`'s site through the upload service, removed
 /// again (row and bytes) when the test ends.
 async fn file_on(
     app: &TestApp,
@@ -2526,7 +2526,7 @@ async fn raw_get(
 }
 
 /// A request's status and `Location` through the redirect middleware on its
-/// own, behind the blog resolution the real stack runs it behind. (The test
+/// own, behind the site resolution the real stack runs it behind. (The test
 /// app's router carries no redirect layer.)
 async fn follow_redirect(app: &TestApp, host: &str, path: &str) -> (StatusCode, Option<String>) {
     use tower::ServiceExt;
@@ -2558,15 +2558,15 @@ async fn follow_redirect(app: &TestApp, host: &str, path: &str) -> (StatusCode, 
 }
 
 #[test]
-fn aliases_and_redirects_resolve_per_blog() {
+fn aliases_and_redirects_resolve_per_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4e-ar-a", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4e-ar-b", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4e-ar-a", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4e-ar-b", admin).await;
         let (_, cookies_a) = admin_on(app, &host_a).await;
         let (_, cookies_b) = admin_on(app, &host_b).await;
         let m = Uuid::now_v7().simple().to_string()[16..].to_string();
@@ -2580,8 +2580,8 @@ fn aliases_and_redirects_resolve_per_blog() {
             .expect("B's item");
         let mut failures = Vec::new();
 
-        // The same alias on both blogs, each to its own item: one unique
-        // key per blog, not per install.
+        // The same alias on both sites, each to its own item: one unique
+        // key per site, not per install.
         let shared = format!("/shared-{m}");
         let only_b = format!("/only-b-{m}");
         for (tenant, item) in [(tenant_a, item_a), (tenant_b, item_b)] {
@@ -2599,7 +2599,7 @@ fn aliases_and_redirects_resolve_per_blog() {
             )
             .await;
             if let Err(e) = made {
-                failures.push(format!("the same alias on two blogs was refused: {e:#}"));
+                failures.push(format!("the same alias on two sites was refused: {e:#}"));
             }
         }
         let only_b_alias = tenant_scope::scope(
@@ -2718,7 +2718,7 @@ fn aliases_and_redirects_resolve_per_blog() {
             failures.push("positive control: the alias admin on A lacks A's own alias".to_string());
         }
 
-        // The same redirect source on both blogs, each to its own target.
+        // The same redirect source on both sites, each to its own target.
         let old = format!("/old-{m}");
         let b_only_old = format!("/b-old-{m}");
         for (tenant, target) in [
@@ -2732,7 +2732,7 @@ fn aliases_and_redirects_resolve_per_blog() {
             .await
             {
                 failures.push(format!(
-                    "the same redirect source on two blogs was refused: {e:#}"
+                    "the same redirect source on two sites was refused: {e:#}"
                 ));
             }
         }
@@ -2758,7 +2758,7 @@ fn aliases_and_redirects_resolve_per_blog() {
             cache.clear();
         }
         // Twice each: the second answer comes from the cache, where a key
-        // without the blog would hand one blog the other's entry.
+        // without the site would hand one site the other's entry.
         for _ in 0..2 {
             for (host, _cookies, want) in [
                 (&host_a, &cookies_a, format!("/target-a-{m}")),
@@ -2814,7 +2814,7 @@ fn aliases_and_redirects_resolve_per_blog() {
                 "A reached B's redirect: found {found}, deleted {deleted}, listed {listed}"
             ));
         }
-        // The same calls on B's own blog do reach it.
+        // The same calls on B's own site do reach it.
         let (found_b, listed_b) = tenant_scope::scope(scope_of(tenant_b), async {
             (
                 Redirect::find_by_id(&app.db, b_redirect)
@@ -2845,14 +2845,14 @@ fn aliases_and_redirects_resolve_per_blog() {
 }
 
 #[test]
-fn files_never_cross_blogs() {
+fn files_never_cross_sites() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4e-f-a", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4e-f-b", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4e-f-a", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4e-f-b", admin).await;
         let (_, cookies_a) = admin_on(app, &host_a).await;
         let (_, cookies_b) = admin_on(app, &host_b).await;
         let m = Uuid::now_v7().simple().to_string()[16..].to_string();
@@ -2861,7 +2861,7 @@ fn files_never_cross_blogs() {
         let file_a = file_on(app, tenant_a, admin, &format!("a-{m}.txt")).await;
         let file_b = file_on(app, tenant_b, admin, &format!("b-{m}.txt")).await;
 
-        // An upload stores the blog it was made on.
+        // An upload stores the site it was made on.
         for (what, file, want) in [
             ("A's upload", &file_a, tenant_a),
             ("B's upload", &file_b, tenant_b),
@@ -3050,14 +3050,14 @@ fn files_never_cross_blogs() {
 }
 
 #[test]
-fn menu_links_and_tiles_render_per_blog() {
+fn menu_links_and_tiles_render_per_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4e-m-a", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4e-m-b", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4e-m-a", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4e-m-b", admin).await;
         let (_, cookies_a) = admin_on(app, &host_a).await;
         let (_, cookies_b) = admin_on(app, &host_b).await;
         let m = Uuid::now_v7().simple().to_string()[16..].to_string();
@@ -3082,8 +3082,8 @@ fn menu_links_and_tiles_render_per_blog() {
             }
         });
 
-        // The same link path on both blogs, in the same menu: one unique
-        // key per blog.
+        // The same link path on both sites, in the same menu: one unique
+        // key per site.
         let shared_path = format!("/about-{m}");
         for (tenant, title) in [
             (tenant_a, format!("ALPHALINK{m}")),
@@ -3108,7 +3108,7 @@ fn menu_links_and_tiles_render_per_blog() {
             .await;
             if let Err(e) = made {
                 failures.push(format!(
-                    "the same menu link path on two blogs was refused: {e:#}"
+                    "the same menu link path on two sites was refused: {e:#}"
                 ));
             }
         }
@@ -3178,7 +3178,7 @@ fn menu_links_and_tiles_render_per_blog() {
                 failures.push(format!("positive control: {what} is not shown"));
             }
             if html.contains(&hides) {
-                failures.push(format!("{what}: the other blog's {hides} is shown"));
+                failures.push(format!("{what}: the other site's {hides} is shown"));
             }
         }
 
@@ -3229,7 +3229,7 @@ fn menu_links_and_tiles_render_per_blog() {
                 "A reached B's rows: link found {link_found}, listed {links_listed}, deleted {link_deleted}; tile found {tile_found}, listed {tiles_listed}, deleted {tile_deleted}"
             ));
         }
-        // The same calls on B's own blog do reach them.
+        // The same calls on B's own site do reach them.
         let (b_link_found, b_links_listed, b_tile_found, b_tiles_listed) =
             tenant_scope::scope(scope_of(tenant_b), async {
                 (
@@ -3269,17 +3269,17 @@ fn menu_links_and_tiles_render_per_blog() {
     });
 }
 
-/// One write per table, made on blog A through the code the routes call:
+/// One write per table, made on site A through the code the routes call:
 /// each stores A's `tenant_id`.
 #[test]
-fn every_part_three_write_on_blog_a_stores_blog_a() {
+fn every_part_three_write_on_site_a_stores_site_a() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4e-w", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4e-w", admin).await;
         let m = Uuid::now_v7().simple().to_string()[16..].to_string();
         let mut failures = Vec::new();
         let item = item_on(app, tenant_a, &format!("w-{m}"), admin, json!({}))
@@ -3392,7 +3392,7 @@ fn every_part_three_write_on_blog_a_stores_blog_a() {
             let stored = stored_tenant(app, sql, id).await;
             if stored != Some(tenant_a) {
                 failures.push(format!(
-                    "{table}: stored {stored:?}, expected blog A {tenant_a}"
+                    "{table}: stored {stored:?}, expected site A {tenant_a}"
                 ));
             }
         }
@@ -3408,7 +3408,7 @@ fn every_part_three_write_on_blog_a_stores_blog_a() {
 /// A page's alias on A that names B's item shows nothing of B's item, and an
 /// import or a file store from outside B never rewrites a row B owns.
 #[test]
-fn a_blog_cannot_reach_another_blogs_rows_by_id() {
+fn a_site_cannot_reach_another_sites_rows_by_id() {
     use trovato_kernel::file::{FileStatus, StoreFile};
     use trovato_kernel::import::import;
 
@@ -3418,8 +3418,8 @@ fn a_blog_cannot_reach_another_blogs_rows_by_id() {
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_a) = seed_blog(app, "bg4e-id-a", admin).await;
-        let (_, tenant_b) = seed_blog(app, "bg4e-id-b", admin).await;
+        let (_, tenant_a) = seed_site(app, "bg4e-id-a", admin).await;
+        let (_, tenant_b) = seed_site(app, "bg4e-id-b", admin).await;
         let m = Uuid::now_v7().simple().to_string()[16..].to_string();
         let mut failures = Vec::new();
 
@@ -3553,12 +3553,12 @@ fn a_blog_cannot_reach_another_blogs_rows_by_id() {
     });
 }
 
-/// What writes from outside any blog (config import, the CLI) or from the
-/// network host (where stages publish) do to a blog's rows: they keep each
-/// row on the blog it is on, and a set exported before redirects named a
-/// blog still imports.
+/// What writes from outside any site (config import, the CLI) or from the
+/// network host (where stages publish) do to a site's rows: they keep each
+/// row on the site it is on, and a set exported before redirects named a
+/// site still imports.
 #[test]
-fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
+fn a_write_from_outside_a_site_keeps_each_row_on_its_site() {
     use trovato_kernel::config_storage::{PluginRow, entity_types, plugin_config};
     use trovato_kernel::file::{FileStatus, StoreFile};
     use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -3569,7 +3569,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_b) = seed_blog(app, "bg4e-out-b", admin).await;
+        let (_, tenant_b) = seed_site(app, "bg4e-out-b", admin).await;
         let m = Uuid::now_v7().simple().to_string()[16..].to_string();
         let network = Scope {
             tenant: DEFAULT_TENANT_ID,
@@ -3578,7 +3578,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
         let mut failures = Vec::new();
 
         // B's item referencing B's file, re-saved by config import outside a
-        // blog and then on the network host: the reference stays, on B.
+        // site and then on the network host: the reference stays, on B.
         let file_b = file_on(app, tenant_b, admin, &format!("out-b-{m}.txt")).await;
         let item_b = item_on(
             app,
@@ -3596,7 +3596,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
             .expect("load B's item")
             .expect("B's item exported");
         for (label, scope) in [
-            ("outside a blog", None),
+            ("outside a site", None),
             ("on the network host", Some(network)),
         ] {
             let saved = match scope {
@@ -3620,7 +3620,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
             }
         }
 
-        // B's alias, exported and imported back outside a blog: saved in
+        // B's alias, exported and imported back outside a site: saved in
         // place, still on B.
         let alias_b = tenant_scope::scope(
             scope_of(tenant_b),
@@ -3654,7 +3654,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
             failures.push(format!("B's alias re-imported onto {alias_tenant:?}"));
         }
 
-        // B's file stored again outside a blog (config import): its new
+        // B's file stored again outside a site (config import): its new
         // metadata is written, and it stays on B.
         let stored = app
             .state
@@ -3679,13 +3679,13 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
                 .expect("B's file row");
         if stored.is_err() || row != (format!("renamed-{m}.txt"), tenant_b) {
             failures.push(format!(
-                "a store of B's file outside a blog: ok {}, row {row:?}",
+                "a store of B's file outside a site: ok {}, row {row:?}",
                 stored.is_ok()
             ));
         }
 
-        // A redirect row exported before redirects named a blog (no
-        // `tenant_id`) takes over the default blog's row with its source and
+        // A redirect row exported before redirects named a site (no
+        // `tenant_id`) takes over the default site's row with its source and
         // language, as a row of a newer export does.
         let source = format!("/out-old-{m}");
         let seeded = Redirect::create(&app.db, &source, "/seeded", 301, "en")
@@ -3736,17 +3736,17 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
         // not for administrators) naming B's file gets exactly what naming a
         // missing file gets: the item saves with no reference. Their own
         // upload on A is attached.
-        let (_, tenant_a) = seed_blog(app, "bg4e-out-a", admin).await;
+        let (_, tenant_a) = seed_site(app, "bg4e-out-a", admin).await;
         let file_b2 = file_on(app, tenant_b, admin, &format!("out-b2-{m}.txt")).await;
         let file_a = file_on(
             app,
             tenant_a,
-            trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
+            trovato_kernel::services::tenant_service::site_account_id(tenant_a, admin),
             &format!("out-a-{m}.txt"),
         )
         .await;
         let editor = UserContext::authenticated(
-            trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
+            trovato_kernel::services::tenant_service::site_account_id(tenant_a, admin),
             vec![
                 "access content".to_string(),
                 "publish content".to_string(),
@@ -3766,7 +3766,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
                     CreateItem {
                         item_type: ITEM_TYPE.to_string(),
                         title: format!("editor-{m}"),
-                        author_id: trovato_kernel::services::tenant_service::blog_account_id(
+                        author_id: trovato_kernel::services::tenant_service::site_account_id(
                             tenant_a, admin,
                         ),
                         status: Some(1),
@@ -3801,8 +3801,8 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
         }
 
         // A reference from A's published item to B's file (as one stored
-        // before references named a blog could be) never lists B's file to
-        // someone else on B: only an item of the file's own blog vouches.
+        // before references named a site could be) never lists B's file to
+        // someone else on B: only an item of the file's own site vouches.
         let vouching = item_on(app, tenant_a, &format!("vouch-{m}"), admin, json!({}))
             .await
             .expect("A's vouching item");
@@ -3812,7 +3812,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
             .bind(tenant_a)
             .execute(&app.db)
             .await
-            .expect("a cross-blog reference");
+            .expect("a cross-site reference");
         let someone = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
         let listed = tenant_scope::scope(scope_of(tenant_b), async {
             let scope = trovato_kernel::file::MediaScope::VisibleTo(
@@ -3880,7 +3880,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
             ));
         }
 
-        // The admin form refuses a source and language the blog already
+        // The admin form refuses a source and language the site already
         // redirects as a form error, and stores nothing.
         let (_, admin_cookies) = admin_on(app, NETWORK_HOST).await;
         let form_page = app
@@ -3934,7 +3934,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
 }
 
 // ---------------------------------------------------------------------------
-// Part 4 (BG4f): caches, plugin storage, jobs and settings revisions per blog.
+// Part 4 (BG4f): caches, plugin storage, jobs and settings revisions per site.
 // ---------------------------------------------------------------------------
 
 /// A signed in user who is no administrator, removed when the test ends.
@@ -3964,17 +3964,17 @@ async fn plain_user(app: &TestApp) -> trovato_kernel::models::User {
         .expect("the plain user exists")
 }
 
-/// What a user's roles were found to grant on blog A is never answered on
-/// blog B: the grant is withdrawn behind the cache's back (no invalidation),
+/// What a user's roles were found to grant on site A is never answered on
+/// site B: the grant is withdrawn behind the cache's back (no invalidation),
 /// so only a fresh load on B can see that it is gone.
 #[test]
-fn a_permission_cached_on_one_blog_is_not_held_on_another() {
+fn a_permission_cached_on_one_site_is_not_held_on_another() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_write().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4f-pa", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4f-pb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4f-pa", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4f-pb", admin).await;
         let user = plain_user(app).await;
         let permission = format!("bg4f test permission {}", Uuid::now_v7().simple());
         common::grant_via_role(app, user.id, &[permission.as_str()]).await;
@@ -4003,19 +4003,19 @@ fn a_permission_cached_on_one_blog_is_not_held_on_another() {
     });
 }
 
-/// Every in process cache warmed on blog B answers B's entry only: the item,
+/// Every in process cache warmed on site B answers B's entry only: the item,
 /// a shared category's tag list and a gather's outbound alias, read again on
 /// A, are A's own. (The navigation's menus are
-/// `menu_links_and_tiles_render_per_blog`'s row.)
+/// `menu_links_and_tiles_render_per_site`'s row.)
 #[test]
-fn an_in_process_cache_warmed_on_one_blog_never_serves_another() {
+fn an_in_process_cache_warmed_on_one_site_never_serves_another() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_write().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4f-ca", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4f-cb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4f-ca", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4f-cb", admin).await;
         let suffix = &Uuid::now_v7().simple().to_string()[20..];
         let mut leaks = Vec::new();
 
@@ -4030,7 +4030,7 @@ fn an_in_process_cache_warmed_on_one_blog_never_serves_another() {
         .await
         .expect("B's item");
 
-        // A network category, so both blogs see it, with a tag on B only.
+        // A network category, so both sites see it, with a tag on B only.
         let category = format!("bg4f_shared_{suffix}");
         app.state
             .categories()
@@ -4158,16 +4158,16 @@ fn an_in_process_cache_warmed_on_one_blog_never_serves_another() {
     });
 }
 
-/// A plugin's cache value and its variable, set while serving blog B, are
-/// not what the same plugin reads while serving blog A, and the network's
+/// A plugin's cache value and its variable, set while serving site B, are
+/// not what the same plugin reads while serving site A, and the network's
 /// own (default tenant) cache key is today's format.
 ///
 /// The cache keys are the ones `cache-api` builds (the SDK has no binding
 /// for it yet, so no plugin can call it); the variables go through a real
 /// plugin's `variables.get` and `variables.set`, its `tap_cron` dispatched
-/// once on each blog.
+/// once on each site.
 #[test]
-fn a_plugin_cache_value_and_variable_set_on_one_blog_are_invisible_on_another() {
+fn a_plugin_cache_value_and_variable_set_on_one_site_are_invisible_on_another() {
     use trovato_kernel::host::{scoped_plugin_cache_key, scoped_plugin_cache_tag};
     use trovato_kernel::models::SiteConfig;
     use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -4175,8 +4175,8 @@ fn a_plugin_cache_value_and_variable_set_on_one_blog_are_invisible_on_another() 
         let host = host_app();
         ensure_item_type(host).await;
         let (admin, _) = admin_on(host, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(host, "bg4f-va", admin).await;
-        let (_host_b, tenant_b) = seed_blog(host, "bg4f-vb", admin).await;
+        let (_host_a, tenant_a) = seed_site(host, "bg4f-va", admin).await;
+        let (_host_b, tenant_b) = seed_site(host, "bg4f-vb", admin).await;
 
         // The cache.
         let key = || scoped_plugin_cache_key("bg4f", "bin", "front");
@@ -4365,17 +4365,17 @@ fn job_app() -> &'static TestApp {
     })
 }
 
-/// A job enqueued while serving blog A stores A's tenant (row and payload),
+/// A job enqueued while serving site A stores A's tenant (row and payload),
 /// and its worker runs on A: it reads A's item, not B's, and what it writes
 /// (its answer variable) is stored on A.
 #[test]
-fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
+fn a_job_enqueued_on_a_site_stores_it_and_runs_on_it() {
     run_test(async {
         let host = host_app();
         ensure_item_type(host).await;
         let (admin, _) = admin_on(host, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(host, "bg4f-ja", admin).await;
-        let (_host_b, tenant_b) = seed_blog(host, "bg4f-jb", admin).await;
+        let (_host_a, tenant_a) = seed_site(host, "bg4f-ja", admin).await;
+        let (_host_b, tenant_b) = seed_site(host, "bg4f-jb", admin).await;
         let suffix = &Uuid::now_v7().simple().to_string()[20..];
         let title_a = format!("bg4f job a {suffix}");
         let item_a = item_on(host, tenant_a, &title_a, admin, json!({}))
@@ -4392,10 +4392,10 @@ fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
         .expect("B's item");
 
         // Enqueued from A: the one insert every job goes through binds
-        // `tenant_scope::job_tenant()` as the row's blog, and inside A's scope
+        // `tenant_scope::job_tenant()` as the row's site, and inside A's scope
         // that is A. (The kernel's own embed job, which used to be the example
         // here, is the semantic plugin's queue job now; the plugin's jobs on a
-        // blog are covered by `semantic_embed_test`.)
+        // site are covered by `semantic_embed_test`.)
         let queued_on =
             tenant_scope::scope(scope_of(tenant_a), async { tenant_scope::job_tenant() }).await;
         assert_eq!(queued_on, Some(tenant_a), "a job enqueued on A stores A");
@@ -4486,15 +4486,15 @@ fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
     });
 }
 
-/// A settings revision of blog B is not listed while serving blog A: not as
+/// A settings revision of site B is not listed while serving site A: not as
 /// another stage's touch of the entity A's stage holds.
 #[test]
-fn a_settings_revision_of_one_blog_is_not_listed_on_another() {
+fn a_settings_revision_of_one_site_is_not_listed_on_another() {
     run_test(async {
         let app = host_app();
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4f-ra", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4f-rb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4f-ra", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4f-rb", admin).await;
         let stage_a = common::create_test_stage(app, "bg4f_ra").await;
         let stage_b = common::create_test_stage(app, "bg4f_rb").await;
         {
@@ -4556,21 +4556,21 @@ fn a_settings_revision_of_one_blog_is_not_listed_on_another() {
         );
         assert!(
             outside.iter().any(|c| c.entity_id == entity),
-            "outside a blog both revisions are listed (the positive control)"
+            "outside a site both revisions are listed (the positive control)"
         );
     });
 }
 
-/// A blog's own host lists, requeues and deletes only that blog's
+/// A site's own host lists, requeues and deletes only that site's
 /// dead-lettered jobs: B's dead job is not listed on A's host and survives
 /// both actions from there, while B's own host lists it.
 #[test]
-fn a_blog_host_sees_and_acts_on_its_own_dead_jobs_only() {
+fn a_site_host_sees_and_acts_on_its_own_dead_jobs_only() {
     run_test(async {
         let app = host_app();
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, _tenant_a) = seed_blog(app, "bg4f-da", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4f-db", admin).await;
+        let (host_a, _tenant_a) = seed_site(app, "bg4f-da", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4f-db", admin).await;
         let queue = format!("bg4f_dead_{}", &Uuid::now_v7().simple().to_string()[20..]);
         let job: i64 = sqlx::query_scalar(
             "INSERT INTO plugin_queue \
@@ -4660,10 +4660,10 @@ fn count_statements() {
     });
 }
 
-/// A blog reading a setting it has not set itself (a plugin variable the
+/// A site reading a setting it has not set itself (a plugin variable the
 /// network set, say) costs the one statement a single site's read costs.
 #[test]
-fn a_blog_reads_an_inherited_setting_in_one_statement() {
+fn a_site_reads_an_inherited_setting_in_one_statement() {
     use std::sync::Arc;
     use trovato_kernel::models::SiteConfig;
     use trovato_kernel::telemetry::RequestProfile;
@@ -4672,7 +4672,7 @@ fn a_blog_reads_an_inherited_setting_in_one_statement() {
     run_test(async {
         let app = host_app();
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4f-sa", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4f-sa", admin).await;
         let key = format!(
             "plugin.bg4f_{}.inherited",
             &Uuid::now_v7().simple().to_string()[20..]
@@ -4742,12 +4742,12 @@ async fn finish_import_job(app: &TestApp, id: Uuid) -> trovato_kernel::import::j
     }
 }
 
-/// An import job for blog A (B458) runs in A's scope: it writes A's rows,
+/// An import job for site A (B458) runs in A's scope: it writes A's rows,
 /// and a record naming B's item, comment, alias, a file path or tile machine
 /// name B holds, or an account fails, with nothing written, B's rows as they
 /// were and no id of B's the record did not name in the message.
 #[test]
-fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
+fn an_import_job_for_one_site_cannot_reach_another_sites_rows() {
     use trovato_kernel::import::job::{self, JobState};
 
     run_test(async {
@@ -4755,8 +4755,8 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_a) = seed_blog(app, "b458-job-a", admin).await;
-        let (_, tenant_b) = seed_blog(app, "b458-job-b", admin).await;
+        let (_, tenant_a) = seed_site(app, "b458-job-a", admin).await;
+        let (_, tenant_b) = seed_site(app, "b458-job-b", admin).await;
         let m = Uuid::now_v7().simple().to_string()[16..].to_string();
         let title_b = format!("B458 B's own {m}");
         let item_b = item_on(app, tenant_b, &title_b, admin, json!({}))
@@ -4824,7 +4824,7 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
         };
         let item = |id: Uuid, title: &str| {
             json!({"type": "item", "id": id, "item_type": ITEM_TYPE, "title": title,
-                   "author_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin), "created": 1_388_534_400, "changed": FUTURE + 1})
+                   "author_id": trovato_kernel::services::tenant_service::site_account_id(tenant_a, admin), "created": 1_388_534_400, "changed": FUTURE + 1})
         };
 
         // A's own new item: stored on A, revision included.
@@ -4856,7 +4856,7 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
                 "a comment on B's item",
                 vec![
                     json!({"type": "comment", "id": Uuid::now_v7(), "item_id": item_b,
-                            "author_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin), "subject": "x", "body": "<p>x</p>",
+                            "author_id": trovato_kernel::services::tenant_service::site_account_id(tenant_a, admin), "subject": "x", "body": "<p>x</p>",
                             "created": 1_388_534_400, "changed": 1_388_534_400}),
                 ],
                 "another site",
@@ -4877,7 +4877,7 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
             (
                 "B's file's path",
                 vec![json!({"type": "file", "id": Uuid::now_v7(),
-                            "owner_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin),
+                            "owner_id": trovato_kernel::services::tenant_service::site_account_id(tenant_a, admin),
                             "path": file_b.uri.trim_start_matches("local://"),
                             "filename": "b458.txt", "mime_type": "text/plain",
                             "created": 1_388_534_400})],
@@ -4896,10 +4896,10 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
                 Some(tile_b),
             ),
             (
-                // Accounts belong to one blog: a job for A names none of B's.
+                // Accounts belong to one site: a job for A names none of B's.
                 "an account of B's",
                 vec![json!({"type": "user",
-                            "id": trovato_kernel::services::tenant_service::blog_account_id(tenant_b, admin),
+                            "id": trovato_kernel::services::tenant_service::site_account_id(tenant_b, admin),
                             "name": format!("b458_{m}"),
                             "mail": format!("b458_{m}@example.com"), "created": 1_388_534_400})],
                 "belongs to the site",
@@ -4959,10 +4959,10 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
 }
 
 // ---------------------------------------------------------------------------
-// Part 5 (BG4g): each blog's own address in its feeds, sitemap and links, and
-// the routes a blog adds while the server runs.
+// Part 5 (BG4g): each site's own address in its feeds, sitemap and links, and
+// the routes a site adds while the server runs.
 
-/// The base URL every absolute link on the blog at `host` must name: the
+/// The base URL every absolute link on the site at `host` must name: the
 /// host under the network `SITE_URL`'s scheme and explicit port, worked out
 /// here rather than with the kernel's own helper.
 fn address_of(app: &TestApp, host: &str) -> String {
@@ -4973,7 +4973,7 @@ fn address_of(app: &TestApp, host: &str) -> String {
     }
 }
 
-/// The network's own base URL, `SITE_URL`, which no blog page may name.
+/// The network's own base URL, `SITE_URL`, which no site page may name.
 fn network_address(app: &TestApp) -> String {
     app.state
         .runtime()
@@ -5025,14 +5025,14 @@ fn delete_gather_later(app: &TestApp, query_id: &str) {
 }
 
 #[test]
-fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
+fn a_sites_feeds_sitemap_and_links_name_its_own_address() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4g-a", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4g-b", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4g-a", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4g-b", admin).await;
         let suffix = short_suffix();
         let item_a = item_on(
             app,
@@ -5055,7 +5055,7 @@ fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
         let (_, cookies_a) = admin_on(app, &host_a).await;
         let (_, cookies_b) = admin_on(app, &host_b).await;
 
-        // A shared gather with a feed, saved while the app runs: every blog
+        // A shared gather with a feed, saved while the app runs: every site
         // serves it, each listing its own items under its own address.
         let query_id = format!("bg4g_shared_{suffix}");
         let rss = format!("/rss/bg4g-shared-{suffix}.xml");
@@ -5129,10 +5129,10 @@ fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
             pages.push(("item page", page));
             for (what, body) in &pages {
                 if body.contains(&other.to_string()) {
-                    failures.push(format!("{what} on {host} lists the other blog's item"));
+                    failures.push(format!("{what} on {host} lists the other site's item"));
                 }
                 if body.contains(other_base.as_str()) {
-                    failures.push(format!("{what} on {host} names the other blog's address"));
+                    failures.push(format!("{what} on {host} names the other site's address"));
                 }
                 if body.contains(&format!("{network}/")) {
                     failures.push(format!("{what} on {host} names the network's SITE_URL"));
@@ -5149,12 +5149,12 @@ fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
 }
 
 #[test]
-fn a_blog_without_a_primary_domain_names_its_first_domain() {
+fn a_site_without_a_primary_domain_names_its_first_domain() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (first, tenant) = seed_blog(app, "bg4g-c", admin).await;
+        let (first, tenant) = seed_site(app, "bg4g-c", admin).await;
         // Sorts before the first domain by name, and was added after it: only
         // "oldest first" picks the first one.
         let second = format!("a-second-{}.{BASE_DOMAIN}", short_suffix());
@@ -5238,13 +5238,13 @@ fn site_app() -> &'static TestApp {
 }
 
 #[test]
-fn a_gather_route_and_feed_added_on_a_blog_serve_there_at_once_and_nowhere_else() {
+fn a_gather_route_and_feed_added_on_a_site_serve_there_at_once_and_nowhere_else() {
     run_test(async {
         let app = site_app();
         ensure_item_type(app).await;
         let (admin, network_cookies) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4g-ra", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4g-rb", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4g-ra", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4g-rb", admin).await;
         let suffix = short_suffix();
         let mark_a = format!("bg4gown{suffix}a");
         let mark_b = format!("bg4gown{suffix}b");
@@ -5386,7 +5386,7 @@ fn a_gather_row_inserted_after_boot_is_routed_by_the_next_reload() {
         let app = site_app();
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4g-ins", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4g-ins", admin).await;
         let suffix = short_suffix();
         let mark = format!("bg4gins{suffix}");
         item_on(app, tenant_a, &mark, admin, json!({}))
@@ -5427,18 +5427,18 @@ fn a_gather_row_inserted_after_boot_is_routed_by_the_next_reload() {
     });
 }
 
-/// A blog's own gather whose routes collide (its route is the path of the
-/// blog's own feed) is left out of that blog's router alone: the blog's
-/// other routes keep serving, another blog's new route serves at once, and
+/// A site's own gather whose routes collide (its route is the path of the
+/// site's own feed) is left out of that site's router alone: the site's
+/// other routes keep serving, another site's new route serves at once, and
 /// the routes still build as they would at a restart.
 #[test]
-fn a_colliding_blog_gather_never_stops_any_other_route() {
+fn a_colliding_site_gather_never_stops_any_other_route() {
     run_test(async {
         let app = site_app();
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4g-ca", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4g-cb", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4g-ca", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4g-cb", admin).await;
         let suffix = short_suffix();
         let mark_a = format!("bg4gcol{suffix}a");
         let mark_b = format!("bg4gcol{suffix}b");
@@ -5506,19 +5506,19 @@ fn a_colliding_blog_gather_never_stops_any_other_route() {
 }
 
 /// A page advertises (`<link rel="alternate">`) the feeds its own host
-/// serves, from the moment they are added: a blog's own feed on that blog
+/// serves, from the moment they are added: a site's own feed on that site
 /// only, never on another, and the set built at a restart is the same. A
 /// live feed's requests are counted under its route template, not as
 /// unmatched.
 #[test]
-fn a_blogs_own_feed_is_advertised_on_that_blog_only() {
+fn a_sites_own_feed_is_advertised_on_that_site_only() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4g-fa", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4g-fb", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4g-fa", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4g-fb", admin).await;
         let suffix = short_suffix();
         let item_a = item_on(
             app,
@@ -5555,7 +5555,7 @@ fn a_blogs_own_feed_is_advertised_on_that_blog_only() {
                     .register_query(listing_gather(&query_id, None, rss)),
             )
             .await
-            .expect("register a blog's feed");
+            .expect("register a site's feed");
         }
 
         let mut failures = Vec::new();
@@ -5583,7 +5583,7 @@ fn a_blogs_own_feed_is_advertised_on_that_blog_only() {
                 ));
             }
             if advertises(other) {
-                failures.push(format!("{host} advertises the other blog's feed {other}"));
+                failures.push(format!("{host} advertises the other site's feed {other}"));
             }
         }
         // What a restart builds from the stored gathers.
@@ -5612,15 +5612,15 @@ fn a_blogs_own_feed_is_advertised_on_that_blog_only() {
     });
 }
 
-/// A blog's own gather that asks for a path a shared gather serves does not
-/// take it over on that blog, whichever query id sorts first.
+/// A site's own gather that asks for a path a shared gather serves does not
+/// take it over on that site, whichever query id sorts first.
 #[test]
-fn a_blogs_gather_never_takes_over_a_shared_route() {
+fn a_sites_gather_never_takes_over_a_shared_route() {
     run_test(async {
         let app = site_app();
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4g-ta", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4g-ta", admin).await;
         let suffix = short_suffix();
         let older = format!("bg4gtake{suffix}older");
         let newer = format!("bg4gtake{suffix}newer");
@@ -5635,7 +5635,7 @@ fn a_blogs_gather_never_takes_over_a_shared_route() {
         let (_, cookies_a) = admin_on(app, &host_a).await;
 
         let route = format!("/bg4g-take-{suffix}");
-        // Shared, newest first, and sorting after the blog's.
+        // Shared, newest first, and sorting after the site's.
         let shared_id = format!("zz_bg4g_take_{suffix}");
         delete_gather_later(app, &shared_id);
         app.state
@@ -5647,7 +5647,7 @@ fn a_blogs_gather_never_takes_over_a_shared_route() {
             ))
             .await
             .expect("register the shared gather");
-        // The blog's own, oldest first, at the same route.
+        // The site's own, oldest first, at the same route.
         let own_id = format!("aa_bg4g_take_{suffix}");
         delete_gather_later(app, &own_id);
         let mut own = listing_gather(
@@ -5670,7 +5670,7 @@ fn a_blogs_gather_never_takes_over_a_shared_route() {
 }
 
 // =============================================================================
-// Hosted tenancy part 6 (BG4h): search per blog
+// Hosted tenancy part 6 (BG4h): search per site
 // =============================================================================
 
 /// The `total` of a JSON search page.
@@ -5683,18 +5683,18 @@ fn json_total(body: &str) -> Option<u64> {
 
 /// A word only B's items hold is never found on A, as a whole word or as a
 /// prefix, by the search page, the JSON search or the search service the AI
-/// chat and the tools call; a word both blogs hold is counted, and paged,
-/// per blog; a similarity search on A never ranks B's items; and no static
+/// chat and the tools call; a word both sites hold is counted, and paged,
+/// per site; a similarity search on A never ranks B's items; and no static
 /// index is served on A, nor started by A's search page.
 #[test]
-fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
+fn search_on_one_site_finds_and_counts_only_that_sites_items() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4h-a", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4h-b", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4h-a", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4h-b", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         let (_, cookies_a) = admin_on(app, &host_a).await;
         let (_, cookies_b) = admin_on(app, &host_b).await;
@@ -5704,7 +5704,7 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
         // A word on two of A's items and three of B's.
         let shared = format!("bg4hboth{}", &Uuid::now_v7().simple().to_string()[20..]);
         // The searches below are counted on A and B; their rows go before
-        // the blogs do (the blogs' deletion would take them too).
+        // the sites do (the sites' deletion would take them too).
         let (state, db, words) = (app.state.clone(), app.db.clone(), marker.clone());
         let shared_word = shared.clone();
         defer_cleanup(move || async move {
@@ -5880,7 +5880,7 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
 
         // Similarity: A's search never ranks B's items. The ranking is the
         // `trovato_semantic` plugin's, through the host call that applies the
-        // blog scope; the store only writes, and exists only where pgvector
+        // site scope; the store only writes, and exists only where pgvector
         // is installed.
         if common::semantic::pgvector_available(&app.db).await {
             let model = format!("bg4h-test-{marker}");
@@ -5913,9 +5913,9 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
                 common::semantic::candidates(&app.db, &[1.0, 0.0, 0.0], &model, 50, false),
             )
             .await;
-            // The network host ranks its own items only, so other blogs'
+            // The network host ranks its own items only, so other sites'
             // embeddings never crowd an ordinary gather's candidates out;
-            // a network wide gather there asks for every blog's.
+            // a network wide gather there asks for every site's.
             let network = Scope {
                 tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
                 network_host: true,
@@ -5927,19 +5927,19 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
             .await;
             if !on_network.is_empty() {
                 failures.push(format!(
-                    "similarity on the network host ranks {} blog items",
+                    "similarity on the network host ranks {} site items",
                     on_network.len()
                 ));
             }
-            let every_blog = tenant_scope::scope(
+            let every_site = tenant_scope::scope(
                 network,
                 common::semantic::candidates(&app.db, &[1.0, 0.0, 0.0], &model, 50, true),
             )
             .await;
-            if every_blog.len() != b_items.len() + 1 {
+            if every_site.len() != b_items.len() + 1 {
                 failures.push(format!(
-                    "network wide similarity found {} of every blog's {}",
-                    every_blog.len(),
+                    "network wide similarity found {} of every site's {}",
+                    every_site.len(),
                     b_items.len() + 1
                 ));
             }
@@ -6009,13 +6009,13 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
 /// assistant conversation started on B is neither found nor readable on A,
 /// even by the person who started it.
 #[test]
-fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
+fn search_statistics_and_assistant_conversations_stay_on_their_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4h-sa", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4h-sb", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4h-sa", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4h-sb", admin).await;
         let marker = format!("bg4hstat{}", &Uuid::now_v7().simple().to_string()[20..]);
         let db = app.db.clone();
         let like = format!("{marker}%");
@@ -6036,7 +6036,7 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             analytics.count(&settings, trovato_kernel::search::analytics::Counter::Unmet);
         })
         .await;
-        // And one on a blog deleted before the flush: left out, never
+        // And one on a site deleted before the flush: left out, never
         // failing the batch that holds B's.
         tenant_scope::scope(scope_of(Uuid::now_v7()), async {
             app.state
@@ -6072,7 +6072,7 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             other => failures.push(format!("B's day counter is stored as {other:?}")),
         }
         let (_admin_a, cookies_a) = admin_on(app, &host_a).await;
-        // An account belongs to one blog: B's conversation is B's administrator's.
+        // An account belongs to one site: B's conversation is B's administrator's.
         let (admin_b, cookies_b) = admin_on(app, &host_b).await;
         for (host, cookies, shown) in [(&host_b, &cookies_b, true), (&host_a, &cookies_a, false)] {
             let (status, body) = send(
@@ -6292,11 +6292,11 @@ fn the_static_index_queue_is_emptied_where_the_index_is_off() {
     });
 }
 
-/// A blog deleted while the analytics flush runs never takes another blog's
+/// A site deleted while the analytics flush runs never takes another site's
 /// counts down with it: the flush either sees it gone or holds it until the
 /// counts are written.
 #[test]
-fn a_blog_deleted_during_a_flush_never_drops_another_blogs_counts() {
+fn a_site_deleted_during_a_flush_never_drops_another_sites_counts() {
     run_test(async {
         let app = host_app();
         let (kept, doomed) = (Uuid::now_v7(), Uuid::now_v7());
@@ -6326,13 +6326,13 @@ fn a_blog_deleted_during_a_flush_never_drops_another_blogs_counts() {
             .await;
         }
 
-        // The delete holds the blog's row while the flush starts.
+        // The delete holds the site's row while the flush starts.
         let mut deleting = app.db.begin().await.expect("begin the delete");
         sqlx::query("DELETE FROM tenant WHERE id = $1")
             .bind(doomed)
             .execute(&mut *deleting)
             .await
-            .expect("delete the blog");
+            .expect("delete the site");
         let state = app.state.clone();
         let flush = tokio::spawn(async move { state.search().analytics().flush().await });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -6353,7 +6353,7 @@ fn a_blog_deleted_during_a_flush_never_drops_another_blogs_counts() {
 }
 
 // ---------------------------------------------------------------------------
-// Part 7 (BG4k): groups per blog.
+// Part 7 (BG4k): groups per site.
 // ---------------------------------------------------------------------------
 
 use trovato_kernel::group::{
@@ -6389,7 +6389,7 @@ fn group_type_named(name: &str, visibility: GroupVisibility) -> GroupType {
 }
 
 /// A fresh group type name, its item type removed when the test ends (after
-/// the blogs seeded later, whose own types and groups go with them), and a
+/// the sites seeded later, whose own types and groups go with them), and a
 /// network type of that name, if one was saved, deleted first.
 fn group_type_name(app: &TestApp, tag: &str) -> String {
     let name = format!("bg4k{tag}{}", &Uuid::now_v7().simple().to_string()[20..]);
@@ -6412,7 +6412,7 @@ fn group_error(e: &anyhow::Error) -> Option<GroupError> {
     e.downcast_ref::<GroupError>().cloned()
 }
 
-/// A group of `type_name` made on `tenant`'s blog by the network admin.
+/// A group of `type_name` made on `tenant`'s site by the network admin.
 async fn group_on(app: &TestApp, tenant: Uuid, type_name: &str, title: &str) -> Uuid {
     tenant_scope::scope(scope_of(tenant), async {
         app.state
@@ -6425,11 +6425,11 @@ async fn group_on(app: &TestApp, tenant: Uuid, type_name: &str, title: &str) -> 
     .await
 }
 
-/// A type a blog defines is unknown on every other blog (listed, read or
-/// used to create a group), while a network type is usable on both; a blog
-/// type never takes a network type's name, nor the network a blog's.
+/// A type a site defines is unknown on every other site (listed, read or
+/// used to create a group), while a network type is usable on both; a site
+/// type never takes a network type's name, nor the network a site's.
 #[test]
-fn a_blogs_own_group_type_is_unknown_on_another_blog() {
+fn a_sites_own_group_type_is_unknown_on_another_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
@@ -6437,11 +6437,11 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
         let own = group_type_name(app, "own");
         let network = group_type_name(app, "net");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4k-ta", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4k-tb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4k-ta", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4k-tb", admin).await;
         let groups = app.state.groups();
 
-        // The network type is saved outside any blog; A's own type on A.
+        // The network type is saved outside any site; A's own type on A.
         groups
             .save_type(&group_type_named(&network, GroupVisibility::Public))
             .await
@@ -6466,7 +6466,7 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
             Some(Some(tenant_a)),
             "A's type is stored as A's"
         );
-        assert_eq!(owner(&network), Some(None), "the network type is no blog's");
+        assert_eq!(owner(&network), Some(None), "the network type is no site's");
 
         let names = |tenant: Uuid| async move {
             tenant_scope::scope(scope_of(tenant), groups.list_types())
@@ -6484,7 +6484,7 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
         let outside = groups.list_types().await.expect("list types");
         assert!(
             !outside.iter().any(|t| t.machine_name == own),
-            "the network's own listing shows a blog's type"
+            "the network's own listing shows a site's type"
         );
         assert!(
             tenant_scope::scope(scope_of(tenant_b), groups.get_type(&own))
@@ -6532,7 +6532,7 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
             .await
             .expect_err("the network taking A's name");
         assert!(
-            matches!(group_error(&taken), Some(GroupError::BlogType(_))),
+            matches!(group_error(&taken), Some(GroupError::SiteType(_))),
             "{taken:#}"
         );
         // A network type is seen on A too, so it may not hold A's groups as
@@ -6570,7 +6570,7 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
             "a refused save or delete changed the stored types"
         );
 
-        // Deleting the name from outside any blog, where no network type of
+        // Deleting the name from outside any site, where no network type of
         // it exists, deletes nothing of A's.
         let reader = plain_user(app).await;
         app.put_account_on_tenant(reader.id, tenant_a).await;
@@ -6585,7 +6585,7 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
             !groups
                 .delete_type(&own)
                 .await
-                .expect("delete outside a blog"),
+                .expect("delete outside a site"),
             "the network deleted A's own type"
         );
         let kept: i64 =
@@ -6596,23 +6596,23 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
                 .expect("count A's memberships");
         assert_eq!(
             kept, 1,
-            "deleting the name outside a blog removed A's memberships"
+            "deleting the name outside a site removed A's memberships"
         );
     });
 }
 
-/// A network wide gather on the network host lists every blog's items, but
-/// never one a blog's own group type governs: the rules it reads are the
+/// A network wide gather on the network host lists every site's items, but
+/// never one a site's own group type governs: the rules it reads are the
 /// network's types, so such a row is left out rather than shown.
 #[test]
-fn a_network_wide_gather_never_lists_a_blogs_own_group_content() {
+fn a_network_wide_gather_never_lists_a_sites_own_group_content() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "nw");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4k-nw", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4k-nw", admin).await;
         let groups = app.state.groups();
         tenant_scope::scope(
             scope_of(tenant_a),
@@ -6690,19 +6690,19 @@ fn a_network_wide_gather_never_lists_a_blogs_own_group_content() {
     });
 }
 
-/// Two blogs each own a type of one machine name with different config: each
-/// blog's groups follow its own type, in the item check, in a listing and in
-/// the cached grants, which never answer one blog from the other's entry.
+/// Two sites each own a type of one machine name with different config: each
+/// site's groups follow its own type, in the item check, in a listing and in
+/// the cached grants, which never answer one site from the other's entry.
 #[test]
-fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
+fn two_sites_owning_a_group_type_of_one_name_each_follow_their_own() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "same");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4k-sa", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4k-sb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4k-sa", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4k-sb", admin).await;
         let groups = app.state.groups();
         // Private on A, public on B.
         for (tenant, visibility) in [
@@ -6714,7 +6714,7 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
                 groups.save_type(&group_type_named(&name, visibility)),
             )
             .await
-            .expect("save the blog's own type");
+            .expect("save the site's own type");
         }
         let group_a = group_on(app, tenant_a, &name, "bg4k same A").await;
         let group_b = group_on(app, tenant_b, &name, "bg4k same B").await;
@@ -6741,7 +6741,7 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
                     let item = Item::find_by_id(&app.db, id)
                         .await
                         .expect("load item")
-                        .expect("the item is on this blog");
+                        .expect("the item is on this site");
                     app.state
                         .items()
                         .check_access(&item, "view", &outsider)
@@ -6751,7 +6751,7 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
                 .await
             }
         };
-        // B's entry first; A's rules must still be A's own. (The blog in the
+        // B's entry first; A's rules must still be A's own. (The site in the
         // cache key is the next row's: these two configs differ, so their
         // entries differ by the type's hash as well.)
         assert!(
@@ -6820,20 +6820,20 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
     });
 }
 
-/// A group write refuses another blog's group, item or type with the answer a
-/// missing one gets, inside a blog's request and outside any; a member from
-/// anywhere joins, and the relationship is the group's blog's; counts and
+/// A group write refuses another site's group, item or type with the answer a
+/// missing one gets, inside a site's request and outside any; a member from
+/// anywhere joins, and the relationship is the group's site's; counts and
 /// lists never cross.
 #[test]
-fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
+fn a_group_never_holds_another_sites_item_and_its_rows_stay_on_its_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "rel");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4k-ra", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4k-rb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4k-ra", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4k-rb", admin).await;
         let groups = app.state.groups();
         groups
             .save_type(&group_type_named(&name, GroupVisibility::Public))
@@ -6848,7 +6848,7 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
             .expect("B's item");
 
         // B's item into A's group: refused as a missing item, on A's host
-        // and from outside any blog (the CLI, a network job).
+        // and from outside any site (the CLI, a network job).
         for scoped in [true, false] {
             let add = |id: Uuid| async move {
                 if scoped {
@@ -6915,8 +6915,8 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
             );
         }
 
-        // A reader who is no member of A's blog joins A's group, from A's
-        // host and from outside any blog: both relationships are A's.
+        // A reader who is no member of A's site joins A's group, from A's
+        // host and from outside any site: both relationships are A's.
         let reader = plain_user(app).await;
         let other = plain_user(app).await;
         app.put_account_on_tenant(reader.id, tenant_a).await;
@@ -6929,7 +6929,7 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
         groups
             .add_member(group_a, other.id, MemberState::Active)
             .await
-            .expect("added from outside any blog");
+            .expect("added from outside any site");
         let refused = tenant_scope::scope(
             scope_of(tenant_b),
             groups.add_member(group_a, other.id, MemberState::Pending),
@@ -7031,11 +7031,11 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
 }
 
 // ---------------------------------------------------------------------------
-// Part 8 (BG4i): blog roles, group roles read on the current blog, membership
-// and disabling a blog.
+// Part 8 (BG4i): site roles, group roles read on the current site, membership
+// and disabling a site.
 // ---------------------------------------------------------------------------
 
-use trovato_kernel::services::blog_roles;
+use trovato_kernel::services::site_roles;
 
 /// An account with [`PASSWORD`] that is no administrator, removed when the
 /// test ends (its memberships and assignments go with it).
@@ -7061,16 +7061,16 @@ async fn account(app: &TestApp, tag: &str) -> trovato_kernel::models::User {
     user
 }
 
-/// The machine name of the blog `tenant`.
+/// The machine name of the site `tenant`.
 async fn machine_name_of(app: &TestApp, tenant: Uuid) -> String {
     sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id = $1")
         .bind(tenant)
         .fetch_one(&app.db)
         .await
-        .expect("the blog's machine name")
+        .expect("the site's machine name")
 }
 
-/// `user` added to the blog `tenant` holding `roles`, through the service
+/// `user` added to the site `tenant` holding `roles`, through the service
 /// the CLI uses, with this server's permission cache cleared after.
 async fn member_of(
     app: &TestApp,
@@ -7079,16 +7079,16 @@ async fn member_of(
     roles: &[&str],
 ) {
     let machine = machine_name_of(app, tenant).await;
-    // An account belongs to one tenant: the member is the blog's.
+    // An account belongs to one tenant: the member is the site's.
     app.put_account_on_tenant(user.id, tenant).await;
-    blog_roles::add_member(&app.db, &machine, &user.name, roles)
+    site_roles::add_member(&app.db, &machine, &user.name, roles)
         .await
         .expect("add the member");
     app.state.permissions().invalidate_all();
 }
 
 /// `user`'s context as the real permission service builds it on `tenant`'s
-/// blog (`None`: outside any blog, as a single site builds it).
+/// site (`None`: outside any site, as a single site builds it).
 async fn context_on(
     app: &TestApp,
     tenant: Option<Uuid>,
@@ -7102,13 +7102,13 @@ async fn context_on(
     .expect("build the user's context")
 }
 
-/// Whether `ctx` may `op` the item `id` of the blog `tenant`.
+/// Whether `ctx` may `op` the item `id` of the site `tenant`.
 async fn may(app: &TestApp, tenant: Uuid, id: Uuid, op: &str, ctx: &UserContext) -> bool {
     tenant_scope::scope(scope_of(tenant), async {
         let item = Item::find_by_id(&app.db, id)
             .await
             .expect("load the item")
-            .expect("the item is on this blog");
+            .expect("the item is on this site");
         app.state
             .items()
             .check_access(&item, op, ctx)
@@ -7118,13 +7118,13 @@ async fn may(app: &TestApp, tenant: Uuid, id: Uuid, op: &str, ctx: &UserContext)
     .await
 }
 
-/// A blog's owner, author and moderator hold their roles on their blog and
+/// A site's owner, author and moderator hold their roles on their site and
 /// nothing on another: an owner of A edits, deletes, moderates and manages
 /// members on A and none of it on B; an author edits their own item on A and
 /// not another author's; a moderator of A moderates A and not B; and outside
-/// any blog (a single site's request) none of it is held.
+/// any site (a single site's request) none of it is held.
 #[test]
-fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
+fn a_site_role_grants_on_its_own_site_and_nowhere_else() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
@@ -7134,17 +7134,17 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
         let author = account(app, "author").await;
         let other_author = account(app, "author2").await;
         let moderator = account(app, "mod").await;
-        // Every account that authors an item is made before the blogs, so
+        // Every account that authors an item is made before the sites, so
         // it is removed after them (cleanups run last first, and an item
         // holds its author).
         let b_author = account(app, "bauthor").await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4i-ra", owner.id).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4i-rb", admin).await;
-        member_of(app, tenant_a, &author, &[blog_roles::AUTHOR]).await;
-        member_of(app, tenant_a, &other_author, &[blog_roles::AUTHOR]).await;
-        member_of(app, tenant_a, &moderator, &[blog_roles::MODERATOR]).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4i-ra", owner.id).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4i-rb", admin).await;
+        member_of(app, tenant_a, &author, &[site_roles::AUTHOR]).await;
+        member_of(app, tenant_a, &other_author, &[site_roles::AUTHOR]).await;
+        member_of(app, tenant_a, &moderator, &[site_roles::MODERATOR]).await;
         // B's author too, so B has members of its own.
-        member_of(app, tenant_b, &b_author, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_b, &b_author, &[site_roles::AUTHOR]).await;
 
         let a_item = item_on(app, tenant_a, "bg4i A item", other_author.id, json!({}))
             .await
@@ -7172,7 +7172,7 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
             ("owner moderates on A", owner_a.can("administer comments")),
             (
                 "owner manages A's members",
-                owner_a.can("administer blog members"),
+                owner_a.can("administer site members"),
             ),
             (
                 "owner bypasses group rules on A",
@@ -7195,18 +7195,18 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
             ("owner of A moderates B", owner_b.can("administer comments")),
             (
                 "owner of A manages B's members",
-                owner_b.can("administer blog members"),
+                owner_b.can("administer site members"),
             ),
             (
                 "owner of A bypasses group rules on B",
                 owner_b.can("bypass group access"),
             ),
             (
-                "owner of A edits any content outside a blog",
+                "owner of A edits any content outside a site",
                 owner_site.can("edit any content"),
             ),
             (
-                "owner of A moderates outside a blog",
+                "owner of A moderates outside a site",
                 owner_site.can("administer comments"),
             ),
         ] {
@@ -7214,7 +7214,7 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
                 failures.push(format!("held: {what}"));
             }
         }
-        if owner_b.roles().iter().any(|r| r == blog_roles::OWNER) {
+        if owner_b.roles().iter().any(|r| r == site_roles::OWNER) {
             failures.push(format!("A's owner role read on B: {:?}", owner_b.roles()));
         }
 
@@ -7238,7 +7238,7 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
             failures.push("A's moderator moderates B".into());
         }
 
-        // Over HTTP, signed in on each blog's own host: A's owner opens A's
+        // Over HTTP, signed in on each site's own host: A's owner opens A's
         // edit form and the comment queue there, and neither on B.
         let on_a = login_as(app, &host_a, &owner.name).await;
         let on_b = login_as(app, &host_b, &owner.name).await;
@@ -7295,34 +7295,34 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
     });
 }
 
-/// A role a blog defines itself grants its permissions on that blog alone,
-/// is invisible to every other blog, and never holds a network only
+/// A role a site defines itself grants its permissions on that site alone,
+/// is invisible to every other site, and never holds a network only
 /// permission: refused when granted, and dropped when read even if a row
-/// says otherwise. A blog role is never assigned network wide, nor on
-/// another blog.
+/// says otherwise. A site role is never assigned network wide, nor on
+/// another site.
 #[test]
-fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
+fn a_sites_own_role_is_its_own_and_never_a_network_role() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        // Made before the blogs, so removed after their items.
+        // Made before the sites, so removed after their items.
         let editor = account(app, "editor").await;
         let writer = account(app, "writer").await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4i-ea", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4i-eb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4i-ea", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4i-eb", admin).await;
         let machine_a = machine_name_of(app, tenant_a).await;
         let machine_b = machine_name_of(app, tenant_b).await;
-        // An author of B's own (an account belongs to one blog, so not the editor).
+        // An author of B's own (an account belongs to one site, so not the editor).
         let author_b = account(app, "authorb").await;
-        member_of(app, tenant_b, &author_b, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_b, &author_b, &[site_roles::AUTHOR]).await;
 
-        let role = blog_roles::add_role(&app.db, &machine_a, "editor", &["edit any content"])
+        let role = site_roles::add_role(&app.db, &machine_a, "editor", &["edit any content"])
             .await
             .expect("A adds its own editor role");
         member_of(app, tenant_a, &editor, &["editor"]).await;
-        member_of(app, tenant_a, &writer, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_a, &writer, &[site_roles::AUTHOR]).await;
         let a_item = item_on(app, tenant_a, "bg4i editor A", writer.id, json!({}))
             .await
             .expect("A's item");
@@ -7349,13 +7349,13 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
             failures.push(format!("A's editor role read on B: {:?}", on_b.roles()));
         }
         // Invisible to B: not listed there, and not assignable there.
-        let b_roles = blog_roles::list_roles(&app.db, tenant_b)
+        let b_roles = site_roles::list_roles(&app.db, tenant_b)
             .await
             .expect("B's roles");
         if b_roles.iter().any(|r| r == "editor") {
             failures.push(format!("B lists A's role: {b_roles:?}"));
         }
-        if blog_roles::add_member(&app.db, &machine_b, &editor.name, &["editor"])
+        if site_roles::add_member(&app.db, &machine_b, &editor.name, &["editor"])
             .await
             .is_ok()
         {
@@ -7368,7 +7368,7 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
         if network.iter().any(|r| r.id == role) {
             failures.push("A's role is listed among the network's".into());
         }
-        // Never assigned network wide, nor on another blog, whatever writes the row.
+        // Never assigned network wide, nor on another site, whatever writes the row.
         if trovato_kernel::models::Role::assign_to_user(&app.db, writer.id, role)
             .await
             .is_ok()
@@ -7398,11 +7398,11 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
             "administer access rules",
             "use stages",
         ] {
-            if blog_roles::add_role(&app.db, &machine_a, "editor", &[permission])
+            if site_roles::add_role(&app.db, &machine_a, "editor", &[permission])
                 .await
                 .is_ok()
             {
-                failures.push(format!("a blog role was granted {permission}"));
+                failures.push(format!("a site role was granted {permission}"));
             }
         }
         // ... and dropped when read, even when a row grants one.
@@ -7418,7 +7418,7 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
         let on_a = context_on(app, Some(tenant_a), &editor).await;
         for permission in ["administer site", "use full_html", "administer users"] {
             if on_a.has_permission(permission) {
-                failures.push(format!("a blog role holds {permission} on its blog"));
+                failures.push(format!("a site role holds {permission} on its site"));
             }
         }
         assert!(!on_a.is_admin());
@@ -7427,16 +7427,16 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
     });
 }
 
-/// A blog assigns its own roles and nothing else, and nothing that writes
-/// network roles can reach one of a blog's: a network role is never
-/// assigned on a blog (by the service or by a raw row), a member holds at
-/// least one role, a blog role never takes over a network role holding its
-/// storage name, a config import naming a blog role's id is refused before
+/// A site assigns its own roles and nothing else, and nothing that writes
+/// network roles can reach one of a site's: a network role is never
+/// assigned on a site (by the service or by a raw row), a member holds at
+/// least one role, a site role never takes over a network role holding its
+/// storage name, a config import naming a site role's id is refused before
 /// it moves anything, `use ai` (which a text format named `ai` would share)
-/// is never a blog permission, and the uncached permission loader reads the
-/// same blog assignments as the cached one.
+/// is never a site permission, and the uncached permission loader reads the
+/// same site assignments as the cached one.
 #[test]
-fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
+fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
     run_test(async {
         use trovato_kernel::config_storage::ConfigEntity;
         use trovato_kernel::models::Role;
@@ -7445,9 +7445,9 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let writer = account(app, "nwriter").await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4i-na", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4i-na", admin).await;
         let machine_a = machine_name_of(app, tenant_a).await;
-        member_of(app, tenant_a, &writer, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_a, &writer, &[site_roles::AUTHOR]).await;
 
         // Two network roles: one named like a network role, one holding the
         // storage name A's `editor` would take.
@@ -7472,8 +7472,8 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
         }
 
         let mut failures = Vec::new();
-        // A network role is never assigned on a blog.
-        if blog_roles::add_member(&app.db, &machine_a, &writer.name, &[&network.name])
+        // A network role is never assigned on a site.
+        if site_roles::add_member(&app.db, &machine_a, &writer.name, &[&network.name])
             .await
             .is_ok()
         {
@@ -7491,15 +7491,15 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
         {
             failures.push("a raw row assigned a network role on A".into());
         }
-        if blog_roles::add_member(&app.db, &machine_a, &writer.name, &[])
+        if site_roles::add_member(&app.db, &machine_a, &writer.name, &[])
             .await
             .is_ok()
         {
             failures.push("a member was added holding no role".into());
         }
 
-        // A blog role never takes over the network role holding its name.
-        if blog_roles::add_role(&app.db, &machine_a, "editor", &["edit any content"])
+        // A site role never takes over the network role holding its name.
+        if site_roles::add_role(&app.db, &machine_a, "editor", &["edit any content"])
             .await
             .is_ok()
         {
@@ -7521,19 +7521,19 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
             failures.push("the network role became A's".into());
         }
 
-        // `use ai` is never a blog permission.
-        if blog_roles::add_role(&app.db, &machine_a, blog_roles::AUTHOR, &["use ai"])
+        // `use ai` is never a site permission.
+        if site_roles::add_role(&app.db, &machine_a, site_roles::AUTHOR, &["use ai"])
             .await
             .is_ok()
         {
-            failures.push("a blog role was granted use ai".into());
+            failures.push("a site role was granted use ai".into());
         }
 
-        // A config import naming a blog role's id moves nothing onto it.
+        // A config import naming a site role's id moves nothing onto it.
         let author_id: Uuid =
             sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
                 .bind(tenant_a)
-                .bind(blog_roles::AUTHOR)
+                .bind(site_roles::AUTHOR)
                 .fetch_one(&app.db)
                 .await
                 .expect("A's author role");
@@ -7608,7 +7608,7 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
 /// B, read on A, a member of the same group); A's owner bypasses group rules
 /// on A and not on B.
 #[test]
-fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
+fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
@@ -7616,22 +7616,22 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
         let name = group_type_name(app, "role");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let owner = account(app, "gowner").await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4i-ga", owner.id).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4i-gb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4i-ga", owner.id).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4i-gb", admin).await;
         let a_author = account(app, "gaauthor").await;
         let b_author = account(app, "gbauthor").await;
-        member_of(app, tenant_a, &a_author, &[blog_roles::AUTHOR]).await;
-        member_of(app, tenant_b, &b_author, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_a, &a_author, &[site_roles::AUTHOR]).await;
+        member_of(app, tenant_b, &b_author, &[site_roles::AUTHOR]).await;
 
-        // A private type on each blog; A's lets the members who are the
-        // blog's authors see.
+        // A private type on each site; A's lets the members who are the
+        // site's authors see.
         let groups = app.state.groups();
         let mut a_type = group_type_named(&name, GroupVisibility::Private);
         a_type.roles = vec![GroupRole {
             name: "reader".into(),
             label: "reader".into(),
             scope: RoleScope::Insider,
-            site_roles: vec![blog_roles::AUTHOR.to_string()],
+            site_roles: vec![site_roles::AUTHOR.to_string()],
             admin: false,
             permissions: vec!["view group".into(), "view content".into()],
         }];
@@ -7692,8 +7692,8 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
 
 /// Membership reveals nothing about the network's accounts: adding an
 /// unknown name and a known non member's name give the same answer from
-/// the same statements, a blog's member list holds its own members only, and
-/// a blog role never lists or searches the network's accounts, even when a
+/// the same statements, a site's member list holds its own members only, and
+/// a site role never lists or searches the network's accounts, even when a
 /// row grants it the permission that would.
 #[test]
 fn membership_never_reveals_the_networks_accounts() {
@@ -7702,11 +7702,11 @@ fn membership_never_reveals_the_networks_accounts() {
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let owner = account(app, "mowner").await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4i-ma", owner.id).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4i-mb", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4i-ma", owner.id).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4i-mb", admin).await;
         let machine_a = machine_name_of(app, tenant_a).await;
         let b_member = account(app, "bmember").await;
-        member_of(app, tenant_b, &b_member, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_b, &b_member, &[site_roles::AUTHOR]).await;
         let stranger = account(app, "stranger").await;
 
         let mut failures = Vec::new();
@@ -7718,15 +7718,15 @@ fn membership_never_reveals_the_networks_accounts() {
             let someone = account(app, &format!("known{round}")).await;
             let start = std::time::Instant::now();
             let a =
-                blog_roles::add_member(&app.db, &machine_a, &someone.name, &[blog_roles::AUTHOR])
+                site_roles::add_member(&app.db, &machine_a, &someone.name, &[site_roles::AUTHOR])
                     .await;
             known.push(start.elapsed());
             let start = std::time::Instant::now();
-            let b = blog_roles::add_member(
+            let b = site_roles::add_member(
                 &app.db,
                 &machine_a,
                 &format!("bg4i_nobody_{}", Uuid::now_v7().simple()),
-                &[blog_roles::AUTHOR],
+                &[site_roles::AUTHOR],
             )
             .await;
             unknown.push(start.elapsed());
@@ -7745,7 +7745,7 @@ fn membership_never_reveals_the_networks_accounts() {
         }
 
         // A's members are A's: never B's member, never a stranger.
-        let members = blog_roles::list_members(&app.db, tenant_a)
+        let members = site_roles::list_members(&app.db, tenant_a)
             .await
             .expect("A's members");
         for (who, user) in [("B's member", &b_member), ("a stranger", &stranger)] {
@@ -7758,14 +7758,14 @@ fn membership_never_reveals_the_networks_accounts() {
         }
         if !members
             .iter()
-            .any(|m| m.user_id == owner.id && m.roles == vec![blog_roles::OWNER.to_string()])
+            .any(|m| m.user_id == owner.id && m.roles == vec![site_roles::OWNER.to_string()])
         {
             failures.push(format!("A's owner is not listed as its owner: {members:?}"));
         }
 
-        // Deleting an account takes its roles on every blog with it.
+        // Deleting an account takes its roles on every site with it.
         let leaving = account(app, "leaving").await;
-        blog_roles::add_member(&app.db, &machine_a, &leaving.name, &[blog_roles::AUTHOR])
+        site_roles::add_member(&app.db, &machine_a, &leaving.name, &[site_roles::AUTHOR])
             .await
             .expect("add the leaving member");
         sqlx::query("DELETE FROM users WHERE id = $1")
@@ -7780,7 +7780,7 @@ fn membership_never_reveals_the_networks_accounts() {
                 .await
                 .expect("count the deleted account's roles");
         if left != 0 {
-            failures.push(format!("a deleted account kept {left} blog roles"));
+            failures.push(format!("a deleted account kept {left} site roles"));
         }
 
         // The network's account list stays the network's, on A's host,
@@ -7821,7 +7821,7 @@ fn membership_never_reveals_the_networks_accounts() {
 }
 
 /// Wait until this server's domain directory holds `tenant` as `disabled`
-/// (or not), which the generation bump of `blog_roles::set_enabled` brings
+/// (or not), which the generation bump of `site_roles::set_enabled` brings
 /// within a poll.
 async fn wait_for_disabled(app: &TestApp, tenant: Uuid, disabled: bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -7834,13 +7834,13 @@ async fn wait_for_disabled(app: &TestApp, tenant: Uuid, disabled: bool) {
     }
 }
 
-/// A disabled blog answers 503 "not available" (never 410) to anonymous
+/// A disabled site answers 503 "not available" (never 410) to anonymous
 /// visitors on every path and to signed in non members, while its own
 /// owner signs in and reads its content, until their account is blocked;
-/// other blogs and the network host
+/// other sites and the network host
 /// are untouched; enabling it again restores everything, with no restart.
 #[test]
-fn a_disabled_blog_answers_503_to_all_but_its_members() {
+fn a_disabled_site_answers_503_to_all_but_its_members() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
@@ -7848,8 +7848,8 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let owner = account(app, "downer").await;
         let stranger = account(app, "dstranger").await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4i-da", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4i-db", owner.id).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4i-da", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4i-db", owner.id).await;
         let machine_b = machine_name_of(app, tenant_b).await;
         let item_b = item_on(app, tenant_b, "bg4i disabled B", owner.id, json!({}))
             .await
@@ -7860,11 +7860,11 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
         let stranger_cookies = login_as(app, &host_b, &stranger.name).await;
         let reenable = (app.db.clone(), machine_b.clone());
         defer_cleanup(move || async move {
-            let _ = blog_roles::set_enabled(&reenable.0, &reenable.1, true).await;
+            let _ = site_roles::set_enabled(&reenable.0, &reenable.1, true).await;
         });
 
         assert!(
-            blog_roles::set_enabled(&app.db, &machine_b, false)
+            site_roles::set_enabled(&app.db, &machine_b, false)
                 .await
                 .expect("disable B")
         );
@@ -7968,7 +7968,7 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
 
         // Enabled again: everything is back for everyone.
         assert!(
-            blog_roles::set_enabled(&app.db, &machine_b, true)
+            site_roles::set_enabled(&app.db, &machine_b, true)
                 .await
                 .expect("enable B")
         );
@@ -7996,7 +7996,7 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
 }
 
 // =============================================================================
-// Part 9 (BG4l): a blog's own item types, gathers and text formats
+// Part 9 (BG4l): a site's own item types, gathers and text formats
 // =============================================================================
 
 use trovato_kernel::content::CreateContentTypeError;
@@ -8049,13 +8049,13 @@ async fn own_type(app: &TestApp, tenant: Uuid, name: &str, field: &str) {
         scope_of(tenant),
         app.state
             .content_types()
-            .create(name, "BG4l blog type", None, field_json(field)),
+            .create(name, "BG4l site type", None, field_json(field)),
     )
     .await
-    .expect("create the blog's own type");
+    .expect("create the site's own type");
 }
 
-/// An item of `item_type` on `tenant`'s blog.
+/// An item of `item_type` on `tenant`'s site.
 async fn typed_item_on(
     app: &TestApp,
     tenant: Uuid,
@@ -8096,17 +8096,17 @@ async fn has_type(app: &TestApp, tenant: Option<Uuid>, name: &str) -> bool {
     }
 }
 
-/// A type one blog creates is unknown on another blog and outside any: the
+/// A type one site creates is unknown on another site and outside any: the
 /// registry, the listing, the item write and the admin screens all answer as
-/// for a missing type; the owning blog's own role administers it.
+/// for a missing type; the owning site's own role administers it.
 #[test]
-fn a_blogs_own_item_type_is_unknown_on_another_blog() {
+fn a_sites_own_item_type_is_unknown_on_another_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4l-ua", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4l-ub", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4l-ua", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4l-ub", admin).await;
         let name = bg4l_name("only_a");
         own_type(app, tenant_a, &name, "a_field").await;
 
@@ -8160,8 +8160,8 @@ fn a_blogs_own_item_type_is_unknown_on_another_blog() {
         // The admin screens: A's owner administers A's type; nobody sees it on B.
         let owner = account(app, "tyowner").await;
         let author = account(app, "tyauthor").await;
-        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
-        member_of(app, tenant_a, &author, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_a, &owner, &[site_roles::OWNER]).await;
+        member_of(app, tenant_a, &author, &[site_roles::AUTHOR]).await;
         let owner_a = login_as(app, &host_a, &owner.name).await;
         let author_a = login_as(app, &host_a, &author.name).await;
         let fields = format!("/admin/structure/types/{name}/fields");
@@ -8199,17 +8199,17 @@ fn a_blogs_own_item_type_is_unknown_on_another_blog() {
     });
 }
 
-/// Two blogs each own a type of one machine name with different fields; a
-/// blog's field edit stays on its blog; a blog type never takes a network
-/// name and a network type never takes a blog's.
+/// Two sites each own a type of one machine name with different fields; a
+/// site's field edit stays on its site; a site type never takes a network
+/// name and a network type never takes a site's.
 #[test]
-fn two_blogs_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_network() {
+fn two_sites_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_network() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4l-sa", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4l-sb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4l-sa", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4l-sb", admin).await;
         let name = bg4l_name("same");
         own_type(app, tenant_a, &name, "a_field").await;
         own_type(app, tenant_b, &name, "b_field").await;
@@ -8220,7 +8220,7 @@ fn two_blogs_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_netwo
                     app.state
                         .content_types()
                         .get(&name)
-                        .expect("the blog's type")
+                        .expect("the site's type")
                         .fields
                         .iter()
                         .map(|f| f.field_name.clone())
@@ -8251,7 +8251,7 @@ fn two_blogs_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_netwo
         assert_eq!(fields_on(tenant_a).await.len(), 2);
         assert_eq!(fields_on(tenant_b).await, vec!["b_field".to_string()]);
 
-        // A blog's type never takes a network name.
+        // A site's type never takes a network name.
         let created = tenant_scope::scope(
             scope_of(tenant_a),
             app.state
@@ -8261,39 +8261,39 @@ fn two_blogs_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_netwo
         .await;
         assert!(
             matches!(created, Err(CreateContentTypeError::AlreadyExists { .. })),
-            "a blog type shadowed the network's page: {created:?}"
+            "a site type shadowed the network's page: {created:?}"
         );
-        let raw = sqlx::query("INSERT INTO blog_item_type (tenant_id, type, label, plugin) VALUES ($1, 'page', 'x', 'core')")
+        let raw = sqlx::query("INSERT INTO site_item_type (tenant_id, type, label, plugin) VALUES ($1, 'page', 'x', 'core')")
             .bind(tenant_a)
             .execute(&app.db)
             .await;
-        assert!(raw.is_err(), "the database stored a blog type named page");
-        // A network type never takes a name a blog owns.
+        assert!(raw.is_err(), "the database stored a site type named page");
+        // A network type never takes a name a site owns.
         let taken =
             sqlx::query("INSERT INTO item_type (type, label, plugin) VALUES ($1, 'x', 'core')")
                 .bind(&name)
                 .execute(&app.db)
                 .await;
-        assert!(taken.is_err(), "the network took a blog's name");
+        assert!(taken.is_err(), "the network took a site's name");
         let created = app
             .state
             .content_types()
             .create(&name, "Network", None, json!({}))
             .await;
-        assert!(created.is_err(), "the network created a type a blog owns");
+        assert!(created.is_err(), "the network created a type a site owns");
     });
 }
 
-/// A network type works on every blog and no blog edits or deletes it, by
-/// the registry or by a blog role at the admin screens.
+/// A network type works on every site and no site edits or deletes it, by
+/// the registry or by a site role at the admin screens.
 #[test]
-fn a_network_item_type_serves_every_blog_and_no_blog_edits_it() {
+fn a_network_item_type_serves_every_site_and_no_site_edits_it() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4l-na", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4l-nb", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4l-na", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4l-nb", admin).await;
         let name = bg4l_name("net");
         network_type(app, &name, "net_field").await;
         assert!(has_type(app, Some(tenant_a), &name).await);
@@ -8307,26 +8307,26 @@ fn a_network_item_type_serves_every_blog_and_no_blog_edits_it() {
             registry.update(&name, "Renamed", None, json!({})),
         )
         .await;
-        assert!(blocked.is_err(), "a blog updated a network type");
+        assert!(blocked.is_err(), "a site updated a network type");
         let blocked = tenant_scope::scope(
             scope_of(tenant_a),
             registry.add_field(&name, "sneaky", "Sneaky", "text"),
         )
         .await;
-        assert!(blocked.is_err(), "a blog added a field to a network type");
+        assert!(blocked.is_err(), "a site added a field to a network type");
         let deleted = tenant_scope::scope(
             scope_of(tenant_a),
             trovato_kernel::models::ItemType::delete(&app.db, &name),
         )
         .await
         .expect("delete runs");
-        assert!(!deleted, "a blog deleted a network type");
+        assert!(!deleted, "a site deleted a network type");
         let still = registry.get(&name).expect("the network type");
         assert_eq!(still.label, "BG4l network type");
         assert_eq!(still.fields.len(), 1);
 
         let owner = account(app, "netowner").await;
-        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        member_of(app, tenant_a, &owner, &[site_roles::OWNER]).await;
         let cookies = login_as(app, &host_a, &owner.name).await;
         for path in [
             format!("/admin/structure/types/{name}/fields"),
@@ -8347,16 +8347,16 @@ fn a_network_item_type_serves_every_blog_and_no_blog_edits_it() {
     });
 }
 
-/// A blog's text format is its own and never unfiltered; its roles may hold
-/// the format's permission, other blogs' roles may not.
+/// A site's text format is its own and never unfiltered; its roles may hold
+/// the format's permission, other sites' roles may not.
 #[test]
-fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
+fn a_sites_own_text_format_is_its_own_and_never_unfiltered() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4l-fa", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4l-fb", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4l-fa", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4l-fb", admin).await;
         let name = bg4l_name("fmt");
         let format = TextFormat {
             format: name.clone(),
@@ -8416,7 +8416,7 @@ fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
             "{problems:?}"
         );
         let raw = sqlx::query(
-            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+            "INSERT INTO site_text_format (tenant_id, format, name, filter, created, changed) \
              VALUES ($1, $2, 'raw', 'none', 1, 1)",
         )
         .bind(tenant_a)
@@ -8425,10 +8425,10 @@ fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
         .await;
         assert!(
             raw.is_err(),
-            "the database stored an unfiltered blog format"
+            "the database stored an unfiltered site format"
         );
         let raw = sqlx::query(
-            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+            "INSERT INTO site_text_format (tenant_id, format, name, filter, created, changed) \
              VALUES ($1, 'full_html', 'raw', 'html', 1, 1)",
         )
         .bind(tenant_a)
@@ -8436,32 +8436,32 @@ fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
         .await;
         assert!(
             raw.is_err(),
-            "the database stored a blog format named full_html"
+            "the database stored a site format named full_html"
         );
 
-        // The format's permission is the blog's roles' to hold, on that blog only.
+        // The format's permission is the site's roles' to hold, on that site only.
         let machine_a = machine_name_of(app, tenant_a).await;
         let machine_b = machine_name_of(app, tenant_b).await;
         let permission = format!("use {name}");
-        blog_roles::add_role(&app.db, &machine_a, "editors", &[permission.as_str()])
+        site_roles::add_role(&app.db, &machine_a, "editors", &[permission.as_str()])
             .await
             .expect("A's role holds A's format permission");
         assert!(
-            blog_roles::add_role(&app.db, &machine_b, "editors", &[permission.as_str()])
+            site_roles::add_role(&app.db, &machine_b, "editors", &[permission.as_str()])
                 .await
                 .is_err(),
             "B's role held A's format permission"
         );
         assert!(
-            blog_roles::add_role(&app.db, &machine_a, "bad", &["use full_html"])
+            site_roles::add_role(&app.db, &machine_a, "bad", &["use full_html"])
                 .await
                 .is_err(),
-            "a blog role held use full_html"
+            "a site role held use full_html"
         );
 
-        // A blog role never edits a network format; the owner edits its own.
+        // A site role never edits a network format; the owner edits its own.
         let owner = account(app, "fmtowner").await;
-        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        member_of(app, tenant_a, &owner, &[site_roles::OWNER]).await;
         let cookies = login_as(app, &host_a, &owner.name).await;
         assert_eq!(
             raw_get(app, &host_a, &cookies, "/admin/config/formats")
@@ -8496,7 +8496,7 @@ fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
         assert!(network.iter().all(|f| f.format != name));
         assert!(network.iter().any(|f| f.format == "filtered_html"));
 
-        // Deleting the format removes the blog's grant only.
+        // Deleting the format removes the site's grant only.
         tenant_scope::scope(scope_of(tenant_a), text_format::delete(&app.db, &name))
             .await
             .expect("delete");
@@ -8505,14 +8505,14 @@ fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
     });
 }
 
-/// Deleting a blog deletes its own types and formats; the network's stay.
+/// Deleting a site deletes its own types and formats; the network's stay.
 #[test]
-fn deleting_a_blog_removes_its_own_definitions() {
+fn deleting_a_site_removes_its_own_definitions() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host, tenant) = seed_blog(app, "bg4l-del", admin).await;
+        let (_host, tenant) = seed_site(app, "bg4l-del", admin).await;
         let type_name = bg4l_name("gone");
         own_type(app, tenant, &type_name, "f").await;
         let format = TextFormat {
@@ -8527,13 +8527,13 @@ fn deleting_a_blog_removes_its_own_definitions() {
         };
         tenant_scope::scope(scope_of(tenant), text_format::save(&app.db, &format))
             .await
-            .expect("save the blog's format");
+            .expect("save the site's format");
         sqlx::query("DELETE FROM tenant WHERE id = $1")
             .bind(tenant)
             .execute(&app.db)
             .await
-            .expect("delete the blog");
-        for table in ["blog_item_type", "blog_text_format"] {
+            .expect("delete the site");
+        for table in ["site_item_type", "site_text_format"] {
             let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT count(*) FROM {table} WHERE tenant_id = $1"
             )))
@@ -8541,7 +8541,7 @@ fn deleting_a_blog_removes_its_own_definitions() {
             .fetch_one(&app.db)
             .await
             .expect("count");
-            assert_eq!(left, 0, "{table} kept the deleted blog's rows");
+            assert_eq!(left, 0, "{table} kept the deleted site's rows");
         }
         let network_kept: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM item_type WHERE type IN ('page') AND type <> $1",
@@ -8561,15 +8561,15 @@ fn deleting_a_blog_removes_its_own_definitions() {
     });
 }
 
-/// A single site's definitions are the network's alone: nothing a blog owns
-/// shows outside a blog scope, and the stored network rows are unchanged.
+/// A single site's definitions are the network's alone: nothing a site owns
+/// shows outside a site scope, and the stored network rows are unchanged.
 #[test]
 fn a_single_site_sees_only_the_networks_definitions() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host, tenant) = seed_blog(app, "bg4l-single", admin).await;
+        let (_host, tenant) = seed_site(app, "bg4l-single", admin).await;
         let name = bg4l_name("single");
         own_type(app, tenant, &name, "f").await;
         let unscoped: Vec<String> = app
@@ -8586,12 +8586,12 @@ fn a_single_site_sees_only_the_networks_definitions() {
         assert!(stored.iter().all(|t| t.type_name != name));
         let stored_formats = text_format::list(&app.db).await.expect("list");
         assert!(stored_formats.iter().any(|f| f.format == "filtered_html"));
-        // The seeded owner role holds the blog definition permissions; a
-        // network role cannot be given them as a blog permission elsewhere.
+        // The seeded owner role holds the site definition permissions; a
+        // network role cannot be given them as a site permission elsewhere.
         for permission in [
-            "administer blog item types",
-            "administer blog gathers",
-            "administer blog text formats",
+            "administer site item types",
+            "administer site gathers",
+            "administer site text formats",
         ] {
             let held: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM role_permissions rp JOIN roles r ON r.id = rp.role_id \
@@ -8607,16 +8607,16 @@ fn a_single_site_sees_only_the_networks_definitions() {
     });
 }
 
-/// A blog role never edits a shared gather, and its save of a gather named
+/// A site role never edits a shared gather, and its save of a gather named
 /// like a shared one leaves the shared one as it was.
 #[test]
-fn a_blog_role_never_edits_a_shared_gather() {
+fn a_site_role_never_edits_a_shared_gather() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4l-ga", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4l-ga", admin).await;
         let id = bg4l_name("gshared");
         delete_gather_later(app, &id);
         let shared = listing_gather(&id, None, &format!("/bg4l-{}/feed", short_suffix()));
@@ -8627,14 +8627,14 @@ fn a_blog_role_never_edits_a_shared_gather() {
             .expect("shared gather");
 
         let mut mine = shared.clone();
-        mine.label = "Taken over by a blog".to_string();
+        mine.label = "Taken over by a site".to_string();
         let saved =
             tenant_scope::scope(scope_of(tenant_a), app.state.gather().register_query(mine)).await;
-        assert!(saved.is_err(), "a blog overwrote a shared gather");
+        assert!(saved.is_err(), "a site overwrote a shared gather");
         let deleted = tenant_scope::scope(scope_of(tenant_a), app.state.gather().delete_query(&id))
             .await
             .expect("delete runs");
-        assert!(!deleted, "a blog deleted a shared gather");
+        assert!(!deleted, "a site deleted a shared gather");
         let stored: String =
             sqlx::query_scalar("SELECT label FROM gather_query WHERE query_id = $1")
                 .bind(&id)
@@ -8644,7 +8644,7 @@ fn a_blog_role_never_edits_a_shared_gather() {
         assert_eq!(stored, shared.label);
 
         let owner = account(app, "gowner").await;
-        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        member_of(app, tenant_a, &owner, &[site_roles::OWNER]).await;
         let cookies = login_as(app, &host_a, &owner.name).await;
         assert_eq!(
             raw_get(app, &host_a, &cookies, "/admin/gather").await.0,
@@ -8659,15 +8659,15 @@ fn a_blog_role_never_edits_a_shared_gather() {
     });
 }
 
-/// A format named like a network permission never makes that permission a blog
-/// role's to hold, and a blog's search field configuration is never offered.
+/// A format named like a network permission never makes that permission a site
+/// role's to hold, and a site's search field configuration is never offered.
 #[test]
-fn a_blog_format_named_like_a_network_permission_grants_nothing() {
+fn a_site_format_named_like_a_network_permission_grants_nothing() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4l-pa", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4l-pa", admin).await;
         let format = TextFormat {
             format: "ai".to_string(),
             name: "Named like a permission".to_string(),
@@ -8684,11 +8684,11 @@ fn a_blog_format_named_like_a_network_permission_grants_nothing() {
         .await;
         assert!(
             problems.iter().any(|(field, _)| *field == "format"),
-            "a blog format named `ai` was accepted: {problems:?}"
+            "a site format named `ai` was accepted: {problems:?}"
         );
         // Even stored by hand, the permission stays the network's.
         sqlx::query(
-            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+            "INSERT INTO site_text_format (tenant_id, format, name, filter, created, changed) \
              VALUES ($1, 'ai', 'x', 'escape', 1, 1)",
         )
         .bind(tenant_a)
@@ -8698,23 +8698,23 @@ fn a_blog_format_named_like_a_network_permission_grants_nothing() {
         text_format::changed(&app.db).await;
         let machine = machine_name_of(app, tenant_a).await;
         assert!(
-            blog_roles::add_role(&app.db, &machine, "sneaky", &["use ai"])
+            site_roles::add_role(&app.db, &machine, "sneaky", &["use ai"])
                 .await
                 .is_err(),
-            "a blog role held the network only `use ai`"
+            "a site role held the network only `use ai`"
         );
-        sqlx::query("DELETE FROM blog_text_format WHERE tenant_id = $1")
+        sqlx::query("DELETE FROM site_text_format WHERE tenant_id = $1")
             .bind(tenant_a)
             .execute(&app.db)
             .await
             .expect("remove the hand stored format");
         text_format::changed(&app.db).await;
 
-        // Search field configuration is keyed by type name alone: not a blog's.
+        // Search field configuration is keyed by type name alone: not a site's.
         let name = bg4l_name("srch");
         own_type(app, tenant_a, &name, "f").await;
         let owner = account(app, "srchowner").await;
-        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        member_of(app, tenant_a, &owner, &[site_roles::OWNER]).await;
         let cookies = login_as(app, &host_a, &owner.name).await;
         assert_eq!(
             raw_get(
@@ -8730,16 +8730,16 @@ fn a_blog_format_named_like_a_network_permission_grants_nothing() {
     });
 }
 
-/// Search switches and a field weight saved on one blog reindex and queue that
-/// blog's items of the type only: another blog may own a type of the same name.
+/// Search switches and a field weight saved on one site reindex and queue that
+/// site's items of the type only: another site may own a type of the same name.
 #[test]
-fn a_reindex_of_a_blog_type_leaves_another_blogs_same_name_items_alone() {
+fn a_reindex_of_a_site_type_leaves_another_sites_same_name_items_alone() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4l-ra", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4l-rb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4l-ra", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4l-rb", admin).await;
         let name = bg4l_name("rix");
         own_type(app, tenant_a, &name, "f").await;
         own_type(app, tenant_b, &name, "f").await;
@@ -8785,10 +8785,10 @@ fn a_reindex_of_a_blog_type_leaves_another_blogs_same_name_items_alone() {
         assert_eq!(queued(item_a).await, 1, "A's item was not queued");
         assert_eq!(queued(item_b).await, 0, "B's item was queued from A");
 
-        // A format a blog owns is known to a process that only loads it.
+        // A format a site owns is known to a process that only loads it.
         let format = "bg4l_cli";
         sqlx::query(
-            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+            "INSERT INTO site_text_format (tenant_id, format, name, filter, created, changed) \
              VALUES ($1, $2, 'x', 'escape', 1, 1)",
         )
         .bind(tenant_a)
@@ -8796,34 +8796,34 @@ fn a_reindex_of_a_blog_type_leaves_another_blogs_same_name_items_alone() {
         .execute(&app.db)
         .await
         .expect("store the format");
-        text_format::replace_blog_owned(Default::default());
-        assert!(!text_format::blog_owns(tenant_a, format));
+        text_format::replace_site_owned(Default::default());
+        assert!(!text_format::site_owns(tenant_a, format));
         text_format::reload(&app.db)
             .await
             .expect("load the formats");
-        assert!(text_format::blog_owns(tenant_a, format));
-        sqlx::query("DELETE FROM blog_text_format WHERE tenant_id = $1")
+        assert!(text_format::site_owns(tenant_a, format));
+        sqlx::query("DELETE FROM site_text_format WHERE tenant_id = $1")
             .bind(tenant_a)
             .execute(&app.db)
             .await
             .expect("remove the format");
         text_format::changed(&app.db).await;
 
-        // The database refuses a rename onto a blog's name and a rename of a
+        // The database refuses a rename onto a site's name and a rename of a
         // type that items use.
         let renamed = sqlx::query("UPDATE item_type SET type = $1 WHERE type = 'page'")
             .bind(&name)
             .execute(&app.db)
             .await;
-        assert!(renamed.is_err(), "a network type took a blog's name");
+        assert!(renamed.is_err(), "a network type took a site's name");
         let stranded =
-            sqlx::query("UPDATE blog_item_type SET type = $2 WHERE tenant_id = $1 AND type = $3")
+            sqlx::query("UPDATE site_item_type SET type = $2 WHERE tenant_id = $1 AND type = $3")
                 .bind(tenant_a)
                 .bind(bg4l_name("moved"))
                 .bind(&name)
                 .execute(&app.db)
                 .await;
-        assert!(stranded.is_err(), "a used blog type was renamed");
+        assert!(stranded.is_err(), "a used site type was renamed");
     });
 }
 
@@ -8833,7 +8833,7 @@ async fn front_page_on(app: &TestApp, host: &str) -> (StatusCode, String) {
 }
 
 #[test]
-fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_blog() {
+fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_site() {
     use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
     use trovato_kernel::services::tenant_service::add_domain;
     run_test(async {
@@ -8844,7 +8844,7 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
         common::hold_across_processes(&app.db, "tenant_isolation_test:base_domain_apex").await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg44-a", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg44-a", admin).await;
         let machine_a = machine_name_of(app, tenant_a).await;
         let title_a = format!("bg44 promoted on A {}", short_suffix());
         let item_a = item_on(app, tenant_a, &title_a, admin, json!({}))
@@ -8885,7 +8885,7 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
             Some(NETWORK_HOST),
         )
         .await
-        .expect("the default blog takes the apex");
+        .expect("the default site takes the apex");
         wait_for_route(app, BASE_DOMAIN, DEFAULT_TENANT_ID).await;
 
         let mut failures = Vec::new();
@@ -8913,7 +8913,7 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
             ));
         }
         if pages[1].1.contains(&title_a) {
-            failures.push("the apex listed blog A's item".into());
+            failures.push("the apex listed site A's item".into());
         }
         let (status, body) = front_page_on(app, &host_a).await;
         if status != StatusCode::OK || !body.contains(&title_a) {
@@ -8938,9 +8938,9 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
         .await
         .expect("A takes a custom domain");
 
-        // Each refused with nothing written; the error names the blog that
+        // Each refused with nothing written; the error names the site that
         // holds a name already taken.
-        for (blog, hostname, says) in [
+        for (site, hostname, says) in [
             (machine_a.as_str(), BASE_DOMAIN, "cannot be"),
             ("default", NETWORK_HOST, "cannot be"),
             (machine_a.as_str(), NETWORK_HOST, "cannot be"),
@@ -8949,16 +8949,16 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
         ] {
             match add_domain(
                 &app.db,
-                blog,
+                site,
                 hostname,
                 Some(BASE_DOMAIN),
                 Some(NETWORK_HOST),
             )
             .await
             {
-                Ok(_) => failures.push(format!("{blog} took {hostname}")),
+                Ok(_) => failures.push(format!("{site} took {hostname}")),
                 Err(e) if !format!("{e:#}").contains(says) => {
-                    failures.push(format!("{blog} taking {hostname} was refused with: {e:#}"));
+                    failures.push(format!("{site} taking {hostname} was refused with: {e:#}"));
                 }
                 Err(_) => {}
             }
@@ -8980,13 +8980,13 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
 }
 
 // ---------------------------------------------------------------------------
-// Hosted tenancy part 10 (BG4m): plugins per blog.
+// Hosted tenancy part 10 (BG4m): plugins per site.
 // ---------------------------------------------------------------------------
 
-use trovato_kernel::plugin::blog_plugins::{self, BlogPolicy, MemberRefusal};
+use trovato_kernel::plugin::site_plugins::{self, MemberRefusal, SitePolicy};
 
 /// A catalogue plugin that serves routes (`test_plugin_api`, renamed so no
-/// other suite shares its name, its policy or its per blog rows).
+/// other suite shares its name, its policy or its per site rows).
 const ROUTES_PLUGIN: &str = "bg4m_routes";
 /// A catalogue plugin that alters forms (`test_form_taps`, renamed).
 const FORMS_PLUGIN: &str = "bg4m_forms";
@@ -9001,7 +9001,7 @@ static PLUGINS_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 /// resolution), built with [`plugins_app`].
 static SINGLE_SITE_PLUGINS_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// Taken by every test of plugins per blog: they share the two fixture
+/// Taken by every test of plugins per site: they share the two fixture
 /// plugins' catalogue rows, which each test sets and removes.
 static PLUGIN_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -9123,12 +9123,12 @@ fn single_site_plugins_app() -> &'static TestApp {
 
 /// Put both fixture plugins in the catalogue under `policy` for the length
 /// of the calling test, and remove every row of theirs afterwards.
-async fn catalogue(app: &TestApp, policy: BlogPolicy) {
+async fn catalogue(app: &TestApp, policy: SitePolicy) {
     let db = app.db.clone();
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM plugin_tenant WHERE plugin = ANY($1)",
-            "DELETE FROM plugin_blog_policy WHERE plugin = ANY($1)",
+            "DELETE FROM plugin_site_policy WHERE plugin = ANY($1)",
             "DELETE FROM plugin_status WHERE name = ANY($1)",
         ] {
             let _ = sqlx::query(sql)
@@ -9136,36 +9136,36 @@ async fn catalogue(app: &TestApp, policy: BlogPolicy) {
                 .execute(&db)
                 .await;
         }
-        let _ = blog_plugins::reload(&db).await;
+        let _ = site_plugins::reload(&db).await;
         // Another copy of this binary on the database (the flake gate's
         // second lane) holds a snapshot too: tell it the rows went.
         trovato_kernel::cache::generation::bump(
-            trovato_kernel::cache::generation::CacheKind::BlogPlugins,
+            trovato_kernel::cache::generation::CacheKind::SitePlugins,
         );
     });
     for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
         trovato_kernel::plugin::status::install_plugin(&app.db, plugin, "1.0.0")
             .await
             .expect("put the fixture in the catalogue");
-        blog_plugins::set_policy(&app.db, plugin, policy)
+        site_plugins::set_policy(&app.db, plugin, policy)
             .await
             .expect("set the fixture's policy");
     }
     // A policy equal to what a missing row means (required) changes nothing
     // and reloads nothing, so this process's snapshot could still hold what
     // another copy's test stored before its cleanup: read the rows now.
-    blog_plugins::reload(&app.db)
+    site_plugins::reload(&app.db)
         .await
-        .expect("reload the per blog plugin snapshot");
+        .expect("reload the per site plugin snapshot");
 }
 
-/// The machine name of the blog `tenant`.
+/// The machine name of the site `tenant`.
 async fn machine_of(app: &TestApp, tenant: Uuid) -> String {
     sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id = $1")
         .bind(tenant)
         .fetch_one(&app.db)
         .await
-        .expect("the blog's machine name")
+        .expect("the site's machine name")
 }
 
 /// An anonymous GET of `path` on `host`: status and body.
@@ -9196,9 +9196,9 @@ fn without_request_id(body: &str) -> String {
     }
 }
 
-/// What a blog serves of the two fixture plugins: whether the plugin's route
+/// What a site serves of the two fixture plugins: whether the plugin's route
 /// answers, and whether its form alteration shows on the sign in form. On a
-/// blog that does not run them the route must answer exactly what a path
+/// site that does not run them the route must answer exactly what a path
 /// nothing serves answers.
 async fn plugins_on(app: &TestApp, host: &str) -> (bool, bool) {
     let (status, body) = get_on(app, host, PLUGIN_ROUTE).await;
@@ -9209,7 +9209,7 @@ async fn plugins_on(app: &TestApp, host: &str) -> (bool, bool) {
         assert_eq!(
             (status, without_request_id(&body)),
             (absent.0, without_request_id(&absent.1)),
-            "a plugin the blog does not run answered other than an absent route on {host}"
+            "a plugin the site does not run answered other than an absent route on {host}"
         );
         false
     };
@@ -9229,25 +9229,25 @@ fn contributions_here(app: &TestApp) -> (bool, bool, bool) {
     )
 }
 
-/// A `blog_choice` plugin runs on the blog that enabled it and nowhere else:
+/// A `site_choice` plugin runs on the site that enabled it and nowhere else:
 /// on B (not enabled) its route answers as an absent one, the sign in form
 /// carries none of its elements, no tap of it is dispatched and no gather it
 /// seeded answers. Enabling it on B works at once, with no restart;
 /// disabling it on A stops it there at once and leaves what it stored on A.
 #[test]
-fn a_plugin_runs_only_on_the_blogs_that_enable_it() {
+fn a_plugin_runs_only_on_the_sites_that_enable_it() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4m-a", owner.id).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4m-b", owner.id).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4m-a", owner.id).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4m-b", owner.id).await;
         let (machine_a, machine_b) = (
             machine_of(app, tenant_a).await,
             machine_of(app, tenant_b).await,
         );
-        catalogue(app, BlogPolicy::BlogChoice).await;
+        catalogue(app, SitePolicy::SiteChoice).await;
 
         // A gather the routes plugin seeded.
         let query_id = format!("bg4m_gather_{}", &Uuid::now_v7().simple().to_string()[20..]);
@@ -9282,17 +9282,17 @@ fn a_plugin_runs_only_on_the_blogs_that_enable_it() {
             })
         };
 
-        // Nothing enabled yet: a blog choice plugin is off on both blogs.
+        // Nothing enabled yet: a site choice plugin is off on both sites.
         assert_eq!(plugins_on(app, &host_a).await, (false, false), "off on A");
         assert!(
             !gather_on(tenant_a).await,
             "the plugin's gather answered on A"
         );
 
-        blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, true)
+        site_plugins::set_for_site(&app.db, &machine_a, ROUTES_PLUGIN, true)
             .await
             .expect("enable the routes plugin on A");
-        blog_plugins::set_for_blog(&app.db, &machine_a, FORMS_PLUGIN, true)
+        site_plugins::set_for_site(&app.db, &machine_a, FORMS_PLUGIN, true)
             .await
             .expect("enable the forms plugin on A");
 
@@ -9338,10 +9338,10 @@ fn a_plugin_runs_only_on_the_blogs_that_enable_it() {
         .expect("store the plugin's variable on A");
 
         // Enabled on B without a restart.
-        blog_plugins::set_for_blog(&app.db, &machine_b, ROUTES_PLUGIN, true)
+        site_plugins::set_for_site(&app.db, &machine_b, ROUTES_PLUGIN, true)
             .await
             .expect("enable the routes plugin on B");
-        blog_plugins::set_for_blog(&app.db, &machine_b, FORMS_PLUGIN, true)
+        site_plugins::set_for_site(&app.db, &machine_b, FORMS_PLUGIN, true)
             .await
             .expect("enable the forms plugin on B");
         assert_eq!(
@@ -9353,11 +9353,11 @@ fn a_plugin_runs_only_on_the_blogs_that_enable_it() {
         // Disabled on A without a restart: it stops there, B keeps it, and
         // A's data stays.
         assert!(
-            blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, false)
+            site_plugins::set_for_site(&app.db, &machine_a, ROUTES_PLUGIN, false)
                 .await
                 .expect("disable the routes plugin on A")
         );
-        blog_plugins::set_for_blog(&app.db, &machine_a, FORMS_PLUGIN, false)
+        site_plugins::set_for_site(&app.db, &machine_a, FORMS_PLUGIN, false)
             .await
             .expect("disable the forms plugin on A");
         assert_eq!(
@@ -9387,18 +9387,18 @@ fn a_plugin_runs_only_on_the_blogs_that_enable_it() {
     });
 }
 
-/// A required plugin runs on every blog, and neither the operator's per blog
-/// switch nor a blog's own owner can disable it on one.
+/// A required plugin runs on every site, and neither the operator's per site
+/// switch nor a site's own owner can disable it on one.
 #[test]
-fn a_required_plugin_cannot_be_disabled_by_a_blog() {
+fn a_required_plugin_cannot_be_disabled_by_a_site() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4m-ra", owner.id).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4m-ra", owner.id).await;
         let machine_a = machine_of(app, tenant_a).await;
-        catalogue(app, BlogPolicy::Required).await;
+        catalogue(app, SitePolicy::Required).await;
         let installed = app.state.network_enabled_plugins();
 
         let context = tenant_scope::scope(
@@ -9407,20 +9407,20 @@ fn a_required_plugin_cannot_be_disabled_by_a_blog() {
         )
         .await;
         assert!(
-            context.can(blog_plugins::ADMINISTER_BLOG_PLUGINS),
+            context.can(site_plugins::ADMINISTER_SITE_PLUGINS),
             "the owner holds it"
         );
         let by_owner = tenant_scope::scope(
             scope_of(tenant_a),
-            blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, false),
+            site_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, false),
         )
         .await;
         assert_eq!(by_owner, Err(MemberRefusal::Required));
         assert!(
-            blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, false)
+            site_plugins::set_for_site(&app.db, &machine_a, ROUTES_PLUGIN, false)
                 .await
                 .is_err(),
-            "a required plugin was switched per blog"
+            "a required plugin was switched per site"
         );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM plugin_tenant WHERE plugin = $1")
             .bind(ROUTES_PLUGIN)
@@ -9429,7 +9429,7 @@ fn a_required_plugin_cannot_be_disabled_by_a_blog() {
             .expect("count rows");
         assert_eq!(rows, 0, "a refusal stored a row");
         assert_eq!(plugins_on(app, &host_a).await, (true, true), "still on A");
-        let offered = blog_plugins::offered_to(tenant_a, &installed);
+        let offered = site_plugins::offered_to(tenant_a, &installed);
         assert!(
             offered
                 .iter()
@@ -9439,25 +9439,25 @@ fn a_required_plugin_cannot_be_disabled_by_a_blog() {
     });
 }
 
-/// A network only plugin never runs on a blog's own host and is never
-/// offered to or enabled by a blog; the network host runs it.
+/// A network only plugin never runs on a site's own host and is never
+/// offered to or enabled by a site; the network host runs it.
 #[test]
-fn a_network_only_plugin_is_never_offered_to_or_enabled_by_a_blog() {
+fn a_network_only_plugin_is_never_offered_to_or_enabled_by_a_site() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4m-na", owner.id).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4m-na", owner.id).await;
         let machine_a = machine_of(app, tenant_a).await;
-        catalogue(app, BlogPolicy::NetworkOnly).await;
+        catalogue(app, SitePolicy::NetworkOnly).await;
         let installed = app.state.network_enabled_plugins();
 
         assert!(
-            blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, true)
+            site_plugins::set_for_site(&app.db, &machine_a, ROUTES_PLUGIN, true)
                 .await
                 .is_err(),
-            "the operator enabled a network only plugin on a blog"
+            "the operator enabled a network only plugin on a site"
         );
         let context = tenant_scope::scope(
             scope_of(tenant_a),
@@ -9466,12 +9466,12 @@ fn a_network_only_plugin_is_never_offered_to_or_enabled_by_a_blog() {
         .await;
         let by_owner = tenant_scope::scope(
             scope_of(tenant_a),
-            blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, true),
+            site_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, true),
         )
         .await;
         assert_eq!(by_owner, Err(MemberRefusal::NotOffered));
         assert!(
-            !blog_plugins::offered_to(tenant_a, &installed)
+            !site_plugins::offered_to(tenant_a, &installed)
                 .iter()
                 .any(|o| o.plugin == ROUTES_PLUGIN || o.plugin == FORMS_PLUGIN),
             "a network only plugin was offered"
@@ -9486,22 +9486,22 @@ fn a_network_only_plugin_is_never_offered_to_or_enabled_by_a_blog() {
     });
 }
 
-/// An operator assigned plugin runs only on the blogs the operator enabled it
-/// for; no blog's own roles list, enable or disable it, not even on a blog it
-/// runs on; a blog it is not assigned to answers as if it were absent.
+/// An operator assigned plugin runs only on the sites the operator enabled it
+/// for; no site's own roles list, enable or disable it, not even on a site it
+/// runs on; a site it is not assigned to answers as if it were absent.
 #[test]
 fn an_operator_assigned_plugin_runs_only_where_the_operator_put_it() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
-        // Each blog's owner is an account of that blog.
+        // Each site's owner is an account of that site.
         let owner = plain_user(app).await;
         let owner_b = plain_user(app).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4m-oa", owner.id).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4m-ob", owner_b.id).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4m-oa", owner.id).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4m-ob", owner_b.id).await;
         let machine_a = machine_of(app, tenant_a).await;
-        catalogue(app, BlogPolicy::OperatorAssigned).await;
+        catalogue(app, SitePolicy::OperatorAssigned).await;
         let installed = app.state.network_enabled_plugins();
         let member = |tenant: Uuid, enabled: bool| {
             let installed = installed.clone();
@@ -9513,16 +9513,16 @@ fn an_operator_assigned_plugin_runs_only_where_the_operator_put_it() {
             tenant_scope::scope(scope_of(tenant), async move {
                 let context =
                     trovato_kernel::routes::helpers::user_context_for(&app.state, &owner).await;
-                blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
+                site_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
                     .await
             })
         };
 
         assert_eq!(member(tenant_a, true).await, Err(MemberRefusal::NotOffered));
-        assert!(!plugins_on(app, &host_a).await.0, "a blog role assigned it");
+        assert!(!plugins_on(app, &host_a).await.0, "a site role assigned it");
 
         for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
-            blog_plugins::set_for_blog(&app.db, &machine_a, plugin, true)
+            site_plugins::set_for_site(&app.db, &machine_a, plugin, true)
                 .await
                 .expect("the operator assigns it to A");
         }
@@ -9539,10 +9539,10 @@ fn an_operator_assigned_plugin_runs_only_where_the_operator_put_it() {
         assert_eq!(member(tenant_b, true).await, Err(MemberRefusal::NotOffered));
         for tenant in [tenant_a, tenant_b] {
             assert!(
-                !blog_plugins::offered_to(tenant, &installed)
+                !site_plugins::offered_to(tenant, &installed)
                     .iter()
                     .any(|o| o.plugin == ROUTES_PLUGIN),
-                "an operator assigned plugin was listed to a blog"
+                "an operator assigned plugin was listed to a site"
             );
         }
         assert_eq!(
@@ -9572,52 +9572,52 @@ async fn user_with_password(app: &TestApp) -> trovato_kernel::models::User {
     user
 }
 
-/// A blog's own role switches only what it is offered, and never reaches
+/// A site's own role switches only what it is offered, and never reaches
 /// plugin code: the network's plugin screens and the switch that enables a
-/// plugin network wide refuse a blog's owner on the blog's own host, and
+/// plugin network wide refuse a site's owner on the site's own host, and
 /// nothing changes. A role without the permission switches nothing.
 #[test]
-fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
+fn a_site_role_cannot_install_upgrade_or_remove_plugin_code() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = user_with_password(app).await;
         let author = plain_user(app).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4m-ca", owner.id).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4m-ca", owner.id).await;
         let machine_a = machine_of(app, tenant_a).await;
-        trovato_kernel::services::blog_roles::add_member(
+        trovato_kernel::services::site_roles::add_member(
             &app.db,
             &machine_a,
             &author.name,
-            &[trovato_kernel::services::blog_roles::AUTHOR],
+            &[trovato_kernel::services::site_roles::AUTHOR],
         )
         .await
         .expect("add the author");
-        catalogue(app, BlogPolicy::BlogChoice).await;
+        catalogue(app, SitePolicy::SiteChoice).await;
         let installed = app.state.network_enabled_plugins();
         let switch = |user: trovato_kernel::models::User, enabled: bool| {
             let installed = installed.clone();
             tenant_scope::scope(scope_of(tenant_a), async move {
                 let context =
                     trovato_kernel::routes::helpers::user_context_for(&app.state, &user).await;
-                blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
+                site_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
                     .await
             })
         };
 
-        // The author holds no `administer blog plugins`.
+        // The author holds no `administer site plugins`.
         assert_eq!(
             switch(author.clone(), true).await,
             Err(MemberRefusal::Denied)
         );
-        // Off the blog's host there is no blog to switch it on.
+        // Off the site's host there is no site to switch it on.
         let context = trovato_kernel::routes::helpers::user_context_for(&app.state, &owner).await;
         assert_eq!(
-            blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, true).await,
-            Err(MemberRefusal::NotOnABlog)
+            site_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, true).await,
+            Err(MemberRefusal::NotOnASite)
         );
-        // The owner may: the switch is the blog's.
+        // The owner may: the switch is the site's.
         assert_eq!(switch(owner.clone(), true).await, Ok(true));
         assert!(plugins_on(app, &host_a).await.0, "the owner enabled it");
         assert_eq!(switch(owner.clone(), false).await, Ok(true));
@@ -9655,25 +9655,25 @@ fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
         assert_eq!(
             listing,
             StatusCode::FORBIDDEN,
-            "a blog owner listed the catalogue"
+            "a site owner listed the catalogue"
         );
         assert_eq!(
             toggled,
             StatusCode::FORBIDDEN,
-            "a blog owner's network plugin switch"
+            "a site owner's network plugin switch"
         );
-        assert_eq!(before, after, "a blog owner changed the catalogue");
+        assert_eq!(before, after, "a site owner changed the catalogue");
     });
 }
 
 /// Outside a `host` mode request (the CLI, a network wide job) every plugin
-/// enabled network wide runs, whatever its policy and with no per blog row:
+/// enabled network wide runs, whatever its policy and with no per site row:
 /// plugin behaviour there is unchanged. On the network host a `required` or
-/// `network_only` plugin runs with no row too, and a `blog_choice` or
-/// `operator_assigned` one only once enabled for the network's own blog
-/// (BG52b), as on any blog.
+/// `network_only` plugin runs with no row too, and a `site_choice` or
+/// `operator_assigned` one only once enabled for the network's own site
+/// (BG52b), as on any site.
 #[test]
-fn plugins_off_a_blog_host_behave_as_before() {
+fn plugins_off_a_site_host_behave_as_before() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
@@ -9682,41 +9682,41 @@ fn plugins_off_a_blog_host_behave_as_before() {
             tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
             network_host: true,
         };
-        for policy in BlogPolicy::ALL {
+        for policy in SitePolicy::ALL {
             catalogue(app, policy).await;
             // No row from an earlier policy's turn.
             sqlx::query("DELETE FROM plugin_tenant WHERE plugin = ANY($1)")
                 .bind([ROUTES_PLUGIN, FORMS_PLUGIN])
                 .execute(&app.db)
                 .await
-                .expect("drop the per blog rows");
-            blog_plugins::reload(&app.db)
+                .expect("drop the per site rows");
+            site_plugins::reload(&app.db)
                 .await
-                .expect("reload the plugins per blog");
+                .expect("reload the plugins per site");
             assert_eq!(
                 contributions_here(app),
                 (true, true, true),
                 "no scope, {policy}"
             );
             let on_network = tenant_scope::scope(network, async { contributions_here(app) }).await;
-            let offered_per_blog = matches!(
+            let offered_per_site = matches!(
                 policy,
-                BlogPolicy::BlogChoice | BlogPolicy::OperatorAssigned
+                SitePolicy::SiteChoice | SitePolicy::OperatorAssigned
             );
             assert_eq!(
                 on_network,
-                if offered_per_blog {
+                if offered_per_site {
                     (false, false, false)
                 } else {
                     (true, true, true)
                 },
                 "the network host with no row, {policy}"
             );
-            if offered_per_blog {
+            if offered_per_site {
                 for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
-                    blog_plugins::set_for_blog(&app.db, "default", plugin, true)
+                    site_plugins::set_for_site(&app.db, "default", plugin, true)
                         .await
-                        .expect("enable the fixture for the network's own blog");
+                        .expect("enable the fixture for the network's own site");
                 }
                 let on_network =
                     tenant_scope::scope(network, async { contributions_here(app) }).await;
@@ -9727,7 +9727,7 @@ fn plugins_off_a_blog_host_behave_as_before() {
                 );
             }
             assert!(
-                blog_plugins::active_here(ROUTES_PLUGIN),
+                site_plugins::active_here(ROUTES_PLUGIN),
                 "no scope, {policy}"
             );
         }
@@ -9736,18 +9736,18 @@ fn plugins_off_a_blog_host_behave_as_before() {
     });
 }
 
-/// A plugin's blog content row is stored on its item's blog, whatever writes
-/// it and without naming a blog: a translation written by plain SQL for B's
+/// A plugin's site content row is stored on its item's site, whatever writes
+/// it and without naming a site: a translation written by plain SQL for B's
 /// item is B's, and one for A's item is A's.
 #[test]
-fn a_plugin_blog_content_row_is_stored_on_its_items_blog() {
+fn a_plugin_site_content_row_is_stored_on_its_items_site() {
     run_test(async {
         let app = host_app();
         ensure_item_type(app).await;
         common::ensure_plugin_tables(app, "trovato_content_translation");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4m-ta", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4m-tb", admin).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4m-ta", admin).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4m-tb", admin).await;
         let item_a = item_on(app, tenant_a, "bg4m translated a", admin, json!({}))
             .await
             .expect("A's item");
@@ -9786,7 +9786,7 @@ fn a_plugin_blog_content_row_is_stored_on_its_items_blog() {
 }
 
 /// A single site (default tenant resolution) runs every plugin enabled on it
-/// whatever the stored policies say, with no per blog row: its route
+/// whatever the stored policies say, with no per site row: its route
 /// answers and its form alteration shows under every policy, as before.
 #[test]
 fn a_single_site_runs_every_plugin_whatever_its_policy() {
@@ -9795,10 +9795,10 @@ fn a_single_site_runs_every_plugin_whatever_its_policy() {
         let single_site = single_site_plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
-        for policy in BlogPolicy::ALL {
+        for policy in SitePolicy::ALL {
             catalogue(app, policy).await;
             assert_eq!(
-                blog_plugins::policy_of(ROUTES_PLUGIN),
+                site_plugins::policy_of(ROUTES_PLUGIN),
                 policy,
                 "the snapshot holds the policy"
             );
@@ -9818,21 +9818,21 @@ fn a_single_site_runs_every_plugin_whatever_its_policy() {
     });
 }
 
-/// A row a blog's owner stored while the plugin was `blog_choice` does not
-/// keep the plugin running on the blog once the operator makes it
+/// A row a site's owner stored while the plugin was `site_choice` does not
+/// keep the plugin running on the site once the operator makes it
 /// `operator_assigned`; the operator's own row then does. A change that
 /// stores something queues a purge of every cached page, and one that
 /// stores nothing new queues none.
 #[test]
-fn a_blogs_own_enabling_does_not_assign_an_operator_assigned_plugin() {
+fn a_sites_own_enabling_does_not_assign_an_operator_assigned_plugin() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4m-sa", owner.id).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4m-sa", owner.id).await;
         let machine_a = machine_of(app, tenant_a).await;
-        catalogue(app, BlogPolicy::BlogChoice).await;
+        catalogue(app, SitePolicy::SiteChoice).await;
         let installed = app.state.network_enabled_plugins();
         let member = |enabled: bool| {
             let installed = installed.clone();
@@ -9840,7 +9840,7 @@ fn a_blogs_own_enabling_does_not_assign_an_operator_assigned_plugin() {
             tenant_scope::scope(scope_of(tenant_a), async move {
                 let context =
                     trovato_kernel::routes::helpers::user_context_for(&app.state, &owner).await;
-                blog_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
+                site_plugins::set_by_member(&app.db, &context, &installed, ROUTES_PLUGIN, enabled)
                     .await
             })
         };
@@ -9865,7 +9865,7 @@ fn a_blogs_own_enabling_does_not_assign_an_operator_assigned_plugin() {
             "on A by the owner's choice"
         );
 
-        blog_plugins::set_policy(&app.db, ROUTES_PLUGIN, BlogPolicy::OperatorAssigned)
+        site_plugins::set_policy(&app.db, ROUTES_PLUGIN, SitePolicy::OperatorAssigned)
             .await
             .expect("the operator assigns it from now on");
         assert!(
@@ -9873,7 +9873,7 @@ fn a_blogs_own_enabling_does_not_assign_an_operator_assigned_plugin() {
             "the owner's own row assigned an operator assigned plugin"
         );
         assert!(
-            blog_plugins::set_for_blog(&app.db, &machine_a, ROUTES_PLUGIN, true)
+            site_plugins::set_for_site(&app.db, &machine_a, ROUTES_PLUGIN, true)
                 .await
                 .expect("the operator assigns it to A"),
             "the operator's row is a change"
@@ -9882,19 +9882,19 @@ fn a_blogs_own_enabling_does_not_assign_an_operator_assigned_plugin() {
     });
 }
 
-/// A blog's switch decided on a policy the operator is replacing does not
+/// A site's switch decided on a policy the operator is replacing does not
 /// land after the replacement: while the operator's policy change is
 /// uncommitted the owner's switch waits, then decides on the new policy and
 /// stores nothing.
 #[test]
-fn a_blog_switch_waits_for_the_operators_policy_change() {
+fn a_site_switch_waits_for_the_operators_policy_change() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
         common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4m-wa", owner.id).await;
-        catalogue(app, BlogPolicy::BlogChoice).await;
+        let (_host_a, tenant_a) = seed_site(app, "bg4m-wa", owner.id).await;
+        catalogue(app, SitePolicy::SiteChoice).await;
         let installed = app.state.network_enabled_plugins();
         let context = tenant_scope::scope(
             scope_of(tenant_a),
@@ -9904,7 +9904,7 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
 
         // The operator's change, held uncommitted.
         let mut operator = app.db.begin().await.expect("begin the operator's change");
-        sqlx::query("UPDATE plugin_blog_policy SET policy = 'operator_assigned' WHERE plugin = $1")
+        sqlx::query("UPDATE plugin_site_policy SET policy = 'operator_assigned' WHERE plugin = $1")
             .bind(ROUTES_PLUGIN)
             .execute(&mut *operator)
             .await
@@ -9914,7 +9914,7 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
             let installed = installed.clone();
             let context = context.clone();
             tenant_scope::scope(scope_of(tenant_a), async move {
-                blog_plugins::set_by_member(&db, &context, &installed, ROUTES_PLUGIN, true).await
+                site_plugins::set_by_member(&db, &context, &installed, ROUTES_PLUGIN, true).await
             })
         });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -9923,7 +9923,7 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
             .await
             .expect("commit the operator's change");
         let decided = switch.await.expect("the switch task");
-        let _ = blog_plugins::reload(&app.db).await;
+        let _ = site_plugins::reload(&app.db).await;
 
         assert_eq!(
             decided,
@@ -9947,14 +9947,14 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
 // the loaded plugins register has a row in this file, or is on the network
 // wide list below with the reason it needs none.
 
-/// Routes that serve the network and never a blog's data, so a blog host
-/// has nothing of another blog to leak through them. Each says why.
+/// Routes that serve the network and never a site's data, so a site host
+/// has nothing of another site to leak through them. Each says why.
 const NETWORK_WIDE_ROUTES: &[(&str, &str)] = &[
     // WebAuthn related origin requests (B391): the relying party settings of
     // the one install (`SITE_URL`, `WEBAUTHN_RELATED_ORIGINS`), no content.
     (
         "/.well-known/webauthn",
-        "the install's relying party origins, no blog data",
+        "the install's relying party origins, no site data",
     ),
     // Liveness and readiness probes: exempt from host resolution, they read
     // no content.
@@ -9976,7 +9976,7 @@ const NETWORK_WIDE_ROUTES: &[(&str, &str)] = &[
     ("/install/complete", "the network's installer"),
     // The network's operational endpoints: process metrics, the cron
     // trigger (secret keyed) and the mail provider's webhook (signature
-    // keyed), whose answer carries nothing of any blog's mail.
+    // keyed), whose answer carries nothing of any site's mail.
     ("/metrics", "process metrics of the network's server"),
     (
         "/cron/{key}",
@@ -10557,20 +10557,20 @@ fn match_route(pattern: &str, path: &str) -> Option<usize> {
 /// network administrator on A, any other by A's own owner, with an empty
 /// JSON body: either way B must not show, and nothing may answer `5xx`.
 const ROUTE_ROWS: &[(&str, &str)] = &[
-    // The network administrator's blog screens: on a blog's host they are
-    // the site's not found page, for everyone (`network_blogs_admin_test`).
-    ("GET", "/admin/network/blogs"),
-    ("GET", "/admin/network/blogs/{blog}"),
+    // The network administrator's site screens: on a site's host they are
+    // the site's not found page, for everyone (`network_sites_admin_test`).
+    ("GET", "/admin/network/sites"),
+    ("GET", "/admin/network/sites/{site}"),
     ("GET", "/admin/network/overview"),
     ("GET", "/admin/network/plugins"),
-    ("POST", "/admin/network/blogs/{blog}/domains"),
-    ("POST", "/admin/network/blogs/{blog}/domains/primary"),
-    ("POST", "/admin/network/blogs/{blog}/domains/remove"),
-    ("POST", "/admin/network/blogs/{blog}/members"),
-    ("POST", "/admin/network/blogs/{blog}/members/remove"),
-    ("POST", "/admin/network/blogs/{blog}/status"),
-    ("POST", "/admin/network/blogs/{blog}/plugins/assign"),
-    ("POST", "/admin/network/blogs/{blog}/plugins/unassign"),
+    ("POST", "/admin/network/sites/{site}/domains"),
+    ("POST", "/admin/network/sites/{site}/domains/primary"),
+    ("POST", "/admin/network/sites/{site}/domains/remove"),
+    ("POST", "/admin/network/sites/{site}/members"),
+    ("POST", "/admin/network/sites/{site}/members/remove"),
+    ("POST", "/admin/network/sites/{site}/status"),
+    ("POST", "/admin/network/sites/{site}/plugins/assign"),
+    ("POST", "/admin/network/sites/{site}/plugins/unassign"),
     ("GET", "/_theme/bg4j-missing"),
     ("GET", "/admin"),
     ("GET", "/admin/appearance"),
@@ -10889,7 +10889,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/content/{item}/translate/it"),
     ("POST", "/admin/gather/create"),
     ("POST", "/admin/gather/{none}/delete"),
-    ("POST", "/admin/network/blogs"),
+    ("POST", "/admin/network/sites"),
     ("POST", "/admin/network/plugins"),
     ("POST", "/admin/people/add"),
     ("POST", "/admin/people/permissions"),
@@ -10970,7 +10970,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/user/{none}/cancel"),
     // Routes of plugins the tests build but this app does not enable
     // (listed from `every_plugin_route_source`): here they answer as any
-    // unserved path does, and the row stands for when a blog enables them.
+    // unserved path does, and the row stands for when a site enables them.
     ("GET", "/admin/config/content/doc-ingest"),
     ("POST", "/admin/config/content/doc-ingest"),
     ("POST", "/admin/config/content/doc-ingest/{none}/convert"),
@@ -11008,7 +11008,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
 ];
 
 /// Rows that end or change the session, sent last by A's owner
-/// (`blog_owner_rows`), in this order.
+/// (`site_owner_rows`), in this order.
 const SESSION_ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/user/login"),
     ("POST", "/user/delete/confirm"),
@@ -11017,7 +11017,7 @@ const SESSION_ROUTE_ROWS: &[(&str, &str)] = &[
 ];
 
 /// A route row's template with B's ids (or the placeholders) in it.
-fn route_path(b: &BlogB, template: &str) -> String {
+fn route_path(b: &SiteB, template: &str) -> String {
     template
         .replace("{item}", &b.item.to_string())
         .replace("{rev}", &b.first_revision.to_string())
@@ -11025,20 +11025,20 @@ fn route_path(b: &BlogB, template: &str) -> String {
         .replace("{tag}", &b.tag.to_string())
         .replace("{category}", &b.category)
         .replace("{type}", ITEM_TYPE)
-        .replace("{blog}", "bg4j-placeholder-blog")
+        .replace("{site}", "bg4j-placeholder-site")
         .replace("{none}", "0195c0de-0000-7000-8000-00000000b4a1")
 }
 
 /// One route row: a read with no body; a write to a JSON API with an
 /// empty JSON body, any other write as its form posts it, with the
 /// session's token and no other field.
-fn route_row(b: &BlogB, method: &str, template: &str) -> Row {
+fn route_row(b: &SiteB, method: &str, template: &str) -> Row {
     let path = route_path(b, template);
     let method = Method::from_bytes(method.as_bytes()).expect("a method");
     let description = format!("route row {method} {template}");
     let reads = method == Method::GET;
     if template.starts_with("/admin/network/") {
-        // Not found on a blog's host, for everyone (`network_blogs_admin_test`).
+        // Not found on a site's host, for everyone (`network_sites_admin_test`).
         if reads {
             row(&description, method, path, Expect::NotFound)
         } else {
@@ -11067,7 +11067,7 @@ fn route_row(b: &BlogB, method: &str, template: &str) -> Row {
 }
 
 /// The [`ROUTE_ROWS`] whose method is `GET` (`reads`) or is not.
-fn route_rows(b: &BlogB, reads: bool) -> Vec<Row> {
+fn route_rows(b: &SiteB, reads: bool) -> Vec<Row> {
     ROUTE_ROWS
         .iter()
         .filter(|(method, _)| (*method == "GET") == reads)
@@ -11126,11 +11126,11 @@ const B_FORMS: &[(&str, &str, &str, &str)] = &[
 
 /// The [`B_FORMS`], asked by the network administrator on A with the form
 /// A renders for its own thing (`own`): a holder of every permission, with
-/// a valid token and build id, so only the blog filter stands between the
+/// a valid token and build id, so only the site filter stands between the
 /// handler and B. Each must find nothing (`404`) and leave B as it was
 /// (`b_is_intact`); the same form posted to A's own comment is taken. The other form posts naming B's ids look the thing up
 /// before their form is checked, and answer `404` with a token alone.
-fn b_form_rows(b: &BlogB, own: &BlogB) -> Vec<Row> {
+fn b_form_rows(b: &SiteB, own: &SiteB) -> Vec<Row> {
     let mut rows: Vec<Row> = B_FORMS
         .iter()
         .map(|(target, page, form_id, fields)| Row {
@@ -11169,9 +11169,9 @@ fn b_form_rows(b: &BlogB, own: &BlogB) -> Vec<Row> {
     rows
 }
 
-/// A blog B of placeholder ids: enough to build the rows' paths.
-fn placeholder_b() -> BlogB {
-    BlogB {
+/// A site B of placeholder ids: enough to build the rows' paths.
+fn placeholder_b() -> SiteB {
+    SiteB {
         marker: "bg4jplaceholder".to_string(),
         item: Uuid::nil(),
         first_revision: Uuid::nil(),
@@ -11197,7 +11197,7 @@ fn every_route_has_an_isolation_row_or_is_network_wide() {
         let b = placeholder_b();
         let rows: Vec<(String, String)> = read_rows(app, &b)
             .into_iter()
-            .chain(blog_owner_rows(&b))
+            .chain(site_owner_rows(&b))
             .map(|row| (row.method.to_string(), row.path))
             .collect();
         // Each row covers the one route the router would pick for it: of
@@ -11241,12 +11241,12 @@ fn every_route_has_an_isolation_row_or_is_network_wide() {
     });
 }
 
-/// Writes and pages a blog's own owner may try on blog A against B's ids,
-/// judged with the owner's session: a blog role must never reach B, and
+/// Writes and pages a site's own owner may try on site A against B's ids,
+/// judged with the owner's session: a site role must never reach B, and
 /// never a network action.
-fn blog_owner_rows(b: &BlogB) -> Vec<Row> {
+fn site_owner_rows(b: &SiteB) -> Vec<Row> {
     let mut rows = route_rows(b, false);
-    // A blog role is refused every network page and every write on B: only
+    // A site role is refused every network page and every write on B: only
     // the account's own preferences and pages answer it.
     for row in &mut rows {
         let own = row.path.starts_with("/admin/preferences");
@@ -11264,13 +11264,13 @@ fn blog_owner_rows(b: &BlogB) -> Vec<Row> {
 }
 
 // ---------------------------------------------------------------------------
-// Host mode at scale (hosted tenancy part 11, BG4j): 1,000 blogs cost no
-// statement per request, and a write on one blog leaves the others' cached
+// Host mode at scale (hosted tenancy part 11, BG4j): 1,000 sites cost no
+// statement per request, and a write on one site leaves the others' cached
 // entries in use. The figures it prints are the design doc's measured ones.
 
 const SCALE_NETWORK_HOST: &str = "network.bg4j-scale.invalid";
 const SCALE_BASE_DOMAIN: &str = "bg4j-scale.invalid";
-const SCALE_BLOGS: usize = 1_000;
+const SCALE_SITES: usize = 1_000;
 
 static SCALE_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 static SCALE_DEFAULT_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -11410,7 +11410,7 @@ fn statements_missing_from(these: &[String], those: &[String]) -> Vec<String> {
 
 /// The item type of the measured posts, one per measuring process. Not the
 /// fixture type the other tests share: the group tests hold network group
-/// types over that one, which make every item page of it on every blog read
+/// types over that one, which make every item page of it on every site read
 /// its group facts while they last, and the last test of a process to use it
 /// removes it, which a process measuring alone would do under the others.
 static SCALE_ITEM_TYPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -11437,7 +11437,7 @@ async fn ensure_scale_item_type(apps: &[&TestApp]) {
     });
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-         VALUES ($1, 'BG4j scale post', 'Thousand blogs fixture type', true, 'Title', 'core', \
+         VALUES ($1, 'BG4j scale post', 'Thousand sites fixture type', true, 'Title', 'core', \
          '{}'::jsonb) ON CONFLICT (type) DO NOTHING",
     )
     .bind(name)
@@ -11450,7 +11450,7 @@ async fn ensure_scale_item_type(apps: &[&TestApp]) {
             .replace(
                 name,
                 "BG4j scale post",
-                Some("Thousand blogs fixture type"),
+                Some("Thousand sites fixture type"),
                 json!({ "fields": [] }),
             )
             .await
@@ -11458,13 +11458,13 @@ async fn ensure_scale_item_type(apps: &[&TestApp]) {
     }
 }
 
-/// A published post of [`scale_item_type`] by `author` on `blog`, or on the
+/// A published post of [`scale_item_type`] by `author` on `site`, or on the
 /// single site (promoted, as [`create_item`] makes them) with `None`.
-async fn scale_post(app: &TestApp, blog: Option<Uuid>, title: &str, author: Uuid) -> Uuid {
-    // An account belongs to one blog, so a blog's post names the author's
-    // account there (removed with the blog).
-    let author = match blog {
-        Some(blog) => app.account_on(blog, author).await,
+async fn scale_post(app: &TestApp, site: Option<Uuid>, title: &str, author: Uuid) -> Uuid {
+    // An account belongs to one site, so a site's post names the author's
+    // account there (removed with the site).
+    let author = match site {
+        Some(site) => app.account_on(site, author).await,
         None => author,
     };
     let context = admin_context();
@@ -11474,7 +11474,7 @@ async fn scale_post(app: &TestApp, blog: Option<Uuid>, title: &str, author: Uuid
             title: title.to_string(),
             author_id: author,
             status: Some(1),
-            promote: Some(i16::from(blog.is_none())),
+            promote: Some(i16::from(site.is_none())),
             sticky: Some(0),
             fields: Some(json!({})),
             stage_id: Some(LIVE_STAGE_ID),
@@ -11483,8 +11483,8 @@ async fn scale_post(app: &TestApp, blog: Option<Uuid>, title: &str, author: Uuid
         },
         &context,
     );
-    match blog {
-        Some(blog) => tenant_scope::scope(scope_of(blog), create).await,
+    match site {
+        Some(site) => tenant_scope::scope(scope_of(site), create).await,
         None => create.await,
     }
     .expect("a scale post")
@@ -11504,7 +11504,7 @@ fn resident_kib() -> u64 {
 }
 
 /// Two reads of each post in `items` (on `hosts`, a fixed stride apart)
-/// with a write before every tenth read, each in the post's own blog
+/// with a write before every tenth read, each in the post's own site
 /// (`scopes`): the writes made and the item cache's hits and misses.
 async fn mixed_load(
     app: &TestApp,
@@ -11538,7 +11538,7 @@ async fn mixed_load(
                 &context,
             );
             match scopes[n] {
-                Some(blog) => tenant_scope::scope(scope_of(blog), write).await,
+                Some(site) => tenant_scope::scope(scope_of(site), write).await,
                 None => write.await,
             }
             .expect("a write");
@@ -11552,21 +11552,21 @@ async fn mixed_load(
     (writes, hits() - hits_before, misses() - misses_before)
 }
 
-/// A blog's request on a network of 1,000 blogs runs the statements a single
-/// site's runs: none added by host mode, none added per blog.
+/// A site's request on a network of 1,000 sites runs the statements a single
+/// site's runs: none added by host mode, none added per site.
 #[test]
-fn a_thousand_blogs_cost_no_statement_per_request() {
+fn a_thousand_sites_cost_no_statement_per_request() {
     count_statements();
     run_test(scale_measurement(
-        "a_thousand_blogs_cost_no_statement_per_request",
-        SCALE_BLOGS,
+        "a_thousand_sites_cost_no_statement_per_request",
+        SCALE_SITES,
         false,
         |_| {},
     ));
 }
 
-/// The thousand blogs measurement counts its own requests' statements, not
-/// what the tests beside it do. It runs here on ten blogs (what it proves does
+/// The thousand sites measurement counts its own requests' statements, not
+/// what the tests beside it do. It runs here on ten sites (what it proves does
 /// not depend on how many), and two neighbours run for as long as it does:
 ///
 /// - one does what every item update, URL alias and menu write of the other
@@ -11575,7 +11575,7 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
 ///   takes, so a clear that reached the measurement lands in every sample;
 /// - one holds a public network group type over the fixture item type, as
 ///   the group tests of this file do for seconds at a time, which makes every
-///   item page of that type on every blog read its group facts.
+///   item page of that type on every site read its group facts.
 ///
 /// Every sample of every warm page the measurement takes must have read its
 /// menus from the cache, and every sample of a page showing only its own
@@ -11585,7 +11585,7 @@ fn a_thousand_blogs_cost_no_statement_per_request() {
 /// posts reading group facts while those posts were of the fixture item type
 /// the group tests use (B575j).
 #[test]
-fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
+fn a_neighbours_cache_clears_never_reach_the_thousand_sites_measurement() {
     const NAME: &str = NEIGHBOUR_TEST;
     count_statements();
     run_test(async {
@@ -11625,7 +11625,7 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
                 clears
             })
         });
-        // What it proves holds on any number of blogs; ten keep it from
+        // What it proves holds on any number of sites; ten keep it from
         // loading the database the tests beside it time their writes on.
         scale_measurement(NAME, 10, false, |pages| {
             for (page, sample, statements) in pages.every_sample() {
@@ -11662,15 +11662,15 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
 }
 
 /// The design doc's measured figures (hosted tenancy part 11): the item
-/// cache's hit rate with writes spread over 1,000 blogs, against a single
-/// site under the same load, and the memory each blog costs. A benchmark,
+/// cache's hit rate with writes spread over 1,000 sites, against a single
+/// site under the same load, and the memory each site costs. A benchmark,
 /// run by hand as `scripts/bench.sh` is (it takes minutes and prints what it
 /// measured); it asserts what the test above does.
 #[test]
 #[ignore = "a benchmark: cargo test --test tenant_isolation_test -- --ignored --nocapture"]
-fn measure_a_thousand_blogs() {
+fn measure_a_thousand_sites() {
     count_statements();
-    run_test(scale_measurement(BENCHMARK_TEST, SCALE_BLOGS, true, |_| {}));
+    run_test(scale_measurement(BENCHMARK_TEST, SCALE_SITES, true, |_| {}));
 }
 
 /// [`ScaleStatements::WARM_PAGES`]'s name for the single site's front page.
@@ -11687,9 +11687,9 @@ impl ScaleStatements {
     const WARM_PAGES: [&'static str; 5] = [
         "single site item page",
         SINGLE_SITE_FRONT_PAGE,
-        "first blog's item page",
-        "first blog's front page",
-        "last blog's item page",
+        "first site's item page",
+        "first site's front page",
+        "last site's item page",
     ];
 
     /// Every sample of every warm page measured, with the page's name and the
@@ -11717,10 +11717,10 @@ const MEASURED: &str = "scale measurement passed:";
 const MEASURE_ALONE_ENV: &str = "TROVATO_TEST_MEASURE_ALONE";
 
 /// The test that measures beside a neighbour clearing caches.
-const NEIGHBOUR_TEST: &str = "a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement";
+const NEIGHBOUR_TEST: &str = "a_neighbours_cache_clears_never_reach_the_thousand_sites_measurement";
 
-/// The benchmark that measures as the thousand blogs test does.
-const BENCHMARK_TEST: &str = "measure_a_thousand_blogs";
+/// The benchmark that measures as the thousand sites test does.
+const BENCHMARK_TEST: &str = "measure_a_thousand_sites";
 
 /// The Redis database the measurement for the test `name` uses: not the one
 /// the other tests share (their writes bump its cache generations), not the
@@ -11747,7 +11747,7 @@ fn scale_redis_db() -> u32 {
 #[test]
 fn every_scale_measurement_has_a_redis_database_of_its_own() {
     let measurements = [
-        "a_thousand_blogs_cost_no_statement_per_request",
+        "a_thousand_sites_cost_no_statement_per_request",
         NEIGHBOUR_TEST,
         BENCHMARK_TEST,
     ];
@@ -11807,8 +11807,8 @@ fn measuring_alone(name: &str) -> bool {
     std::env::var(MEASURE_ALONE_ENV).is_ok_and(|alone| alone == name)
 }
 
-/// The thousand blogs measurement for the test `name`, on a network of
-/// `network` blogs: [`scale_run`], then `check` on the statements it
+/// The thousand sites measurement for the test `name`, on a network of
+/// `network` sites: [`scale_run`], then `check` on the statements it
 /// compared, in a process of its own.
 ///
 /// The measurement compares warm requests, so nothing but its own requests
@@ -11817,9 +11817,9 @@ fn measuring_alone(name: &str) -> bool {
 /// every item update, URL alias and menu write of theirs empties it at once;
 /// their writes bump the cache generations in the Redis they share, which the
 /// measured apps' watchers act on; and a network group type the group tests
-/// hold over the fixture item type makes every blog's item page of that type
-/// read its group facts. Any of them lasting through the last blog's samples
-/// made that blog's page one statement longer on most of them. So the test
+/// hold over the fixture item type makes every site's item page of that type
+/// read its group facts. Any of them lasting through the last site's samples
+/// made that site's page one statement longer on most of them. So the test
 /// starts this binary again for itself alone (`--exact`, one thread), with its
 /// apps on a Redis database of their own and its posts of an item type of
 /// their own ([`scale_item_type`]), and fails with that process's output when
@@ -11896,7 +11896,7 @@ async fn scale_measurement(name: &str, network: usize, full: bool, check: fn(&Sc
     );
 }
 
-/// The statement comparison on a network of `network` blogs, and with `full`
+/// The statement comparison on a network of `network` sites, and with `full`
 /// the measurements.
 async fn scale_run(full: bool, network: usize) -> ScaleStatements {
     {
@@ -11932,16 +11932,16 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
         let (single_front, single_front_samples) =
             warm_statements(single, single_host, "/", 20).await;
 
-        // One blog first, then 999 more: the count must not move with the
-        // number of blogs.
+        // One site first, then 999 more: the count must not move with the
+        // number of sites.
         let suffix = &Uuid::now_v7().simple().to_string()[20..];
-        let mut blogs: Vec<(Uuid, String)> = Vec::with_capacity(network);
+        let mut sites: Vec<(Uuid, String)> = Vec::with_capacity(network);
         for n in 0..network {
-            blogs.push((Uuid::now_v7(), format!("bg4j-scale-{n}-{suffix}")));
+            sites.push((Uuid::now_v7(), format!("bg4j-scale-{n}-{suffix}")));
         }
         {
             let db = host.db.clone();
-            let ids: Vec<Uuid> = blogs.iter().map(|(id, _)| *id).collect();
+            let ids: Vec<Uuid> = sites.iter().map(|(id, _)| *id).collect();
             defer_cleanup(move || async move {
                 for sql in [
                     // The audit trail the posts wrote, while the posts
@@ -11961,17 +11961,17 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
                 );
             });
         }
-        // The blogs and their domains, in two statements: what create_blog
+        // The sites and their domains, in two statements: what create_site
         // writes for routing, without 1,000 seeds of the roles an anonymous
-        // read never looks at. The blog's own `anonymous user` role, which it
+        // read never looks at. The site's own `anonymous user` role, which it
         // does read, is seeded by the insert into `tenant` itself.
-        let ids: Vec<Uuid> = blogs.iter().map(|(id, _)| *id).collect();
-        let names: Vec<String> = blogs.iter().map(|(_, name)| name.clone()).collect();
+        let ids: Vec<Uuid> = sites.iter().map(|(id, _)| *id).collect();
+        let names: Vec<String> = sites.iter().map(|(_, name)| name.clone()).collect();
         let hosts: Vec<String> = names
             .iter()
             .map(|name| format!("{name}.{SCALE_BASE_DOMAIN}"))
             .collect();
-        // Measured once the driver's own lists of the blogs exist, so the
+        // Measured once the driver's own lists of the sites exist, so the
         // growth below is the server's, not this test's.
         let memory_before = resident_kib();
         sqlx::query(
@@ -11982,7 +11982,7 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
         .bind(&names)
         .execute(&host.db)
         .await
-        .expect("seed the blogs");
+        .expect("seed the sites");
         sqlx::query(
             "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
              SELECT gen_random_uuid(), id, hostname, TRUE, 0 \
@@ -11999,7 +11999,7 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
         wait_for_route(host, &hosts[network - 1], ids[network - 1]).await;
         let memory_routed = resident_kib();
 
-        // A post on every blog when measuring, else on the first and last.
+        // A post on every site when measuring, else on the first and last.
         let mut items = vec![Uuid::nil(); network];
         for (n, id) in ids.iter().enumerate() {
             if full || n == 0 || n == network - 1 {
@@ -12008,24 +12008,24 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
             }
         }
 
-        let (blog_item_page, blog_item_samples) =
+        let (site_item_page, site_item_samples) =
             warm_statements(host, &hosts[0], &format!("/item/{}", items[0]), 20).await;
-        let (blog_front, blog_front_samples) = warm_statements(host, &hosts[0], "/", 20).await;
+        let (site_front, site_front_samples) = warm_statements(host, &hosts[0], "/", 20).await;
         let last = network - 1;
         let (last_item_page, last_item_samples) =
             warm_statements(host, &hosts[last], &format!("/item/{}", items[last]), 20).await;
 
         println!(
             "BG4j scale: statements per warm anonymous request: item page {} single site, \
-             {} on the first of {network} blogs, {} on the last; front page {} single \
-             site, {} on a blog",
+             {} on the first of {network} sites, {} on the last; front page {} single \
+             site, {} on a site",
             single_item_page.len(),
-            blog_item_page.len(),
+            site_item_page.len(),
             last_item_page.len(),
             single_front.len(),
-            blog_front.len()
+            site_front.len()
         );
-        // The same statements, but for the blog's own filter in each: one
+        // The same statements, but for the site's own filter in each: one
         // for one, each reading the table the single site's reads.
         let table = |sql: &str| {
             sql.split(" from ")
@@ -12034,36 +12034,36 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
                 .unwrap_or(sql)
                 .to_string()
         };
-        let same = blog_item_page.len() == single_item_page.len()
-            && blog_item_page
+        let same = site_item_page.len() == single_item_page.len()
+            && site_item_page
                 .iter()
                 .zip(&single_item_page)
-                .all(|(blog, single)| blog.contains(&format!(" from {} ", table(single))));
+                .all(|(site, single)| site.contains(&format!(" from {} ", table(single))));
         assert!(
             same,
-            "a blog's item page runs the statements a single site's runs: \
-             {blog_item_page:#?} against {single_item_page:#?}"
+            "a site's item page runs the statements a single site's runs: \
+             {site_item_page:#?} against {single_item_page:#?}"
         );
         assert_eq!(
             last_item_page.len(),
-            blog_item_page.len(),
-            "the statements do not grow with the number of blogs: the last blog's \
-             {last_item_page:#?} against the first blog's {blog_item_page:#?}; \
+            site_item_page.len(),
+            "the statements do not grow with the number of sites: the last site's \
+             {last_item_page:#?} against the first site's {site_item_page:#?}; \
              only on the last: {:#?}; only on the first: {:#?}",
-            statements_missing_from(&last_item_page, &blog_item_page),
-            statements_missing_from(&blog_item_page, &last_item_page),
+            statements_missing_from(&last_item_page, &site_item_page),
+            statements_missing_from(&site_item_page, &last_item_page),
         );
         assert!(
-            blog_front.len() <= single_front.len(),
-            "a blog's front page runs no more statements than a single site's: \
-             {blog_front:#?} against {single_front:#?}"
+            site_front.len() <= single_front.len(),
+            "a site's front page runs no more statements than a single site's: \
+             {site_front:#?} against {single_front:#?}"
         );
         let measured = ScaleStatements {
             samples: [
                 single_item_samples,
                 single_front_samples,
-                blog_item_samples,
-                blog_front_samples,
+                site_item_samples,
+                site_front_samples,
                 last_item_samples,
             ],
         };
@@ -12071,9 +12071,9 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
             return measured;
         }
 
-        // Every blog read once (its working set warmed), then a mixed load:
-        // one write in ten, spread over the blogs, each write on its own
-        // blog, and reads of every blog in turn.
+        // Every site read once (its working set warmed), then a mixed load:
+        // one write in ten, spread over the sites, each write on its own
+        // site, and reads of every site in turn.
         for (n, host_name) in hosts.iter().enumerate() {
             assert_eq!(
                 anonymous_get(host, host_name, &format!("/item/{}", items[n])).await,
@@ -12083,7 +12083,7 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
         let memory_warm = resident_kib();
         let hits = |app: &TestApp| metric(app, "cache_hits_total{cache=\"item\"}");
         let misses = |app: &TestApp| metric(app, "cache_misses_total{cache=\"item\"}");
-        // Reads alone: every blog's post again, in the stride's order.
+        // Reads alone: every site's post again, in the stride's order.
         let (hits_before, misses_before) = (hits(host), misses(host));
         for step in 0..network {
             let n = (step * 389) % network;
@@ -12094,9 +12094,9 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
         }
         let (hits_reads, misses_reads) = (hits(host) - hits_before, misses(host) - misses_before);
         let read_hit_rate = hits_reads / (hits_reads + misses_reads).max(1.0);
-        let blog_scopes: Vec<Option<Uuid>> = ids.iter().copied().map(Some).collect();
+        let site_scopes: Vec<Option<Uuid>> = ids.iter().copied().map(Some).collect();
         let (writes, hits_mixed, misses_mixed) =
-            mixed_load(host, &hosts, &items, &blog_scopes).await;
+            mixed_load(host, &hosts, &items, &site_scopes).await;
         let hit_rate = hits_mixed / (hits_mixed + misses_mixed).max(1.0);
 
         // The same load on a single site of as many posts, for comparison.
@@ -12135,7 +12135,7 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
         let single_hit_rate = single_hits / (single_hits + single_misses).max(1.0);
 
         println!(
-            "BG4j scale: item cache hit rate over {network} reads alone, one a blog: \
+            "BG4j scale: item cache hit rate over {network} reads alone, one a site: \
              {:.1}% ({hits_reads} hits, {misses_reads} misses)",
             read_hit_rate * 100.0
         );
@@ -12146,14 +12146,14 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
         );
         println!(
             "BG4j scale: item cache hit rate over {} reads with {writes} writes spread over \
-             {network} blogs: {:.1}% ({hits_mixed} hits, {misses_mixed} misses)",
+             {network} sites: {:.1}% ({hits_mixed} hits, {misses_mixed} misses)",
             2 * network,
             hit_rate * 100.0
         );
         println!(
             "BG4j scale: resident memory {memory_before} KiB before, {memory_routed} KiB with \
-             {network} blogs routed (+{:.1} KiB a blog), {memory_warm} KiB with each blog's \
-             post read once (+{:.1} KiB a blog)",
+             {network} sites routed (+{:.1} KiB a site), {memory_warm} KiB with each site's \
+             post read once (+{:.1} KiB a site)",
             memory_routed.saturating_sub(memory_before) as f64 / network as f64,
             memory_warm.saturating_sub(memory_before) as f64 / network as f64,
         );
@@ -12161,23 +12161,23 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
     }
 }
 
-/// The writes of [`blog_owner_rows`], made by blog A's own owner on A's
-/// host: a blog role never reaches B, and never a network page or action.
+/// The writes of [`site_owner_rows`], made by site A's own owner on A's
+/// host: a site role never reaches B, and never a network page or action.
 #[test]
-fn a_blog_owner_on_blog_a_reaches_neither_blog_b_nor_the_network() {
+fn a_site_owner_on_site_a_reaches_neither_site_b_nor_the_network() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let owner = account(app, "bg4j_owner").await;
-        let (host_a, _tenant_a) = seed_blog(app, "bg4j-oa", owner.id).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4j-ob", admin).await;
+        let (host_a, _tenant_a) = seed_site(app, "bg4j-oa", owner.id).await;
+        let (_host_b, tenant_b) = seed_site(app, "bg4j-ob", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         let cookies = login_as(app, &host_a, &owner.name).await;
 
         let mut failures = Vec::new();
-        for row in blog_owner_rows(&b) {
+        for row in site_owner_rows(&b) {
             let (status, body) = send(
                 app,
                 &host_a,
@@ -12201,16 +12201,16 @@ fn a_blog_owner_on_blog_a_reaches_neither_blog_b_nor_the_network() {
     });
 }
 
-/// A blog's pages carry its own name and slogan, never another blog's, and
-/// the network's where the blog has set none.
+/// A site's pages carry its own name and slogan, never another site's, and
+/// the network's where the site has set none.
 #[test]
-fn a_blogs_pages_show_its_own_name() {
+fn a_sites_pages_show_its_own_name() {
     run_test(async {
         let app = host_app();
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (host_a, tenant_a) = seed_blog(app, "bg4j-na", admin).await;
-        let (host_b, tenant_b) = seed_blog(app, "bg4j-nb", admin).await;
-        let (host_c, _tenant_c) = seed_blog(app, "bg4j-nc", admin).await;
+        let (host_a, tenant_a) = seed_site(app, "bg4j-na", admin).await;
+        let (host_b, tenant_b) = seed_site(app, "bg4j-nb", admin).await;
+        let (host_c, _tenant_c) = seed_site(app, "bg4j-nc", admin).await;
         let mark = &Uuid::now_v7().simple().to_string()[20..];
         let (name_a, name_b) = (format!("Alpha log {mark}"), format!("Beta notes {mark}"));
         let slogan_a = format!("Alpha slogan {mark}");
@@ -12252,20 +12252,20 @@ fn a_blogs_pages_show_its_own_name() {
         );
         assert!(
             c.contains(&network_name) && !c.contains(&name_a) && !c.contains(&name_b),
-            "a blog with no name of its own shows the network's"
+            "a site with no name of its own shows the network's"
         );
     });
 }
 
-// ---- BG43a: a config directory loaded into one blog ----
+// ---- BG43a: a config directory loaded into one site ----
 
 use trovato_kernel::config_storage::{
     ConfigEntity, ConfigStorage, DirectConfigStorage, yaml as config_yaml,
 };
 
-/// Every per blog table a config import writes, and one row per stored row
-/// of `tenant`: what "this blog is byte for byte as it was" is checked by.
-const BLOG_TABLE_CHECKSUMS: &[&str] = &[
+/// Every per site table a config import writes, and one row per stored row
+/// of `tenant`: what "this site is byte for byte as it was" is checked by.
+const SITE_TABLE_CHECKSUMS: &[&str] = &[
     "SELECT 'item', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM item t WHERE tenant_id = $1",
     "SELECT 'item_revision', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM item_revision t WHERE tenant_id = $1",
     "SELECT 'category', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM category t WHERE tenant_id = $1",
@@ -12275,16 +12275,16 @@ const BLOG_TABLE_CHECKSUMS: &[&str] = &[
     "SELECT 'tile', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM tile t WHERE tenant_id = $1",
     "SELECT 'file_managed', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM file_managed t WHERE tenant_id = $1",
     "SELECT 'gather_query', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.query_id), '')) FROM gather_query t WHERE tenant_id = $1",
-    "SELECT 'blog_item_type', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.type), '')) FROM blog_item_type t WHERE tenant_id = $1",
-    "SELECT 'blog_text_format', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.format), '')) FROM blog_text_format t WHERE tenant_id = $1",
+    "SELECT 'site_item_type', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.type), '')) FROM site_item_type t WHERE tenant_id = $1",
+    "SELECT 'site_text_format', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.format), '')) FROM site_text_format t WHERE tenant_id = $1",
     "SELECT 'site_config', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.key), '')) FROM site_config t WHERE tenant_id = $1",
 ];
 
-/// The row count and checksum of every table in [`BLOG_TABLE_CHECKSUMS`] for
+/// The row count and checksum of every table in [`SITE_TABLE_CHECKSUMS`] for
 /// `tenant`.
-async fn blog_checksums(app: &TestApp, tenant: Uuid) -> Vec<(String, i64, String)> {
+async fn site_checksums(app: &TestApp, tenant: Uuid) -> Vec<(String, i64, String)> {
     let mut sums = Vec::new();
-    for sql in BLOG_TABLE_CHECKSUMS {
+    for sql in SITE_TABLE_CHECKSUMS {
         sums.push(
             sqlx::query_as(*sql)
                 .bind(tenant)
@@ -12297,7 +12297,7 @@ async fn blog_checksums(app: &TestApp, tenant: Uuid) -> Vec<(String, i64, String
 }
 
 /// One row a config set holds: where it is stored, every row holding its
-/// key with that row's blog (`NULL` for the network's), and how to remove
+/// key with that row's site (`NULL` for the network's), and how to remove
 /// it wherever it landed.
 struct ConfigRow {
     file: String,
@@ -12309,7 +12309,7 @@ struct ConfigRow {
 
 /// A site's config directory, every name and id unique to this run: an item
 /// type with a field, a gather, a text format, a menu link, an alias, a
-/// tile, a category with a tag, a variable a blog may hold, and an item of
+/// tile, a category with a tag, a variable a site may hold, and an item of
 /// the set's own type. Each row is removed when the test ends, wherever an
 /// import put it.
 fn site_config(app: &TestApp) -> Vec<ConfigRow> {
@@ -12335,10 +12335,10 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
                 "settings": {"fields": [{"field_name": "field_note",
                     "field_type": {"Text": {"max_length": null}}, "label": "Note"}]}}),
             key: type_name.clone(),
-            stored: "SELECT tenant_id FROM blog_item_type WHERE type = $1 \
+            stored: "SELECT tenant_id FROM site_item_type WHERE type = $1 \
                      UNION ALL SELECT NULL FROM item_type WHERE type = $1",
             remove: &[
-                "DELETE FROM blog_item_type WHERE type = $1",
+                "DELETE FROM site_item_type WHERE type = $1",
                 "DELETE FROM item_type WHERE type = $1",
             ],
         },
@@ -12348,10 +12348,10 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
                 "filter": "html", "allowed_tags": ["p"], "allowed_attributes": {},
                 "convert_newlines": false, "convert_urls": false}),
             key: format.clone(),
-            stored: "SELECT tenant_id FROM blog_text_format WHERE format = $1 \
+            stored: "SELECT tenant_id FROM site_text_format WHERE format = $1 \
                      UNION ALL SELECT NULL FROM text_format WHERE format = $1",
             remove: &[
-                "DELETE FROM blog_text_format WHERE format = $1",
+                "DELETE FROM site_text_format WHERE format = $1",
                 "DELETE FROM text_format WHERE format = $1",
             ],
         },
@@ -12457,16 +12457,16 @@ fn config_storage(app: &TestApp) -> DirectConfigStorage {
     DirectConfigStorage::new(app.db.clone())
 }
 
-/// `trovato config import <dir> --blog <machine name of tenant>`.
+/// `trovato config import <dir> --site <machine name of tenant>`.
 async fn import_into(
     app: &TestApp,
     tenant: Uuid,
     dir: &std::path::Path,
     dry_run: bool,
 ) -> anyhow::Result<config_yaml::ConfigOpResult> {
-    let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant).await)
+    let scope = tenant_scope::of_site(&app.db, &machine_name_of(app, tenant).await)
         .await
-        .expect("the blog's scope");
+        .expect("the site's scope");
     let storage = config_storage(app);
     tenant_scope::scope(
         scope,
@@ -12475,7 +12475,7 @@ async fn import_into(
     .await
 }
 
-/// The blogs holding `row`'s key: `Some(blog)`, or `None` for the network.
+/// The sites holding `row`'s key: `Some(site)`, or `None` for the network.
 async fn holders_of(app: &TestApp, row: &ConfigRow) -> Vec<Option<Uuid>> {
     sqlx::query_scalar(row.stored)
         .bind(&row.key)
@@ -12484,23 +12484,23 @@ async fn holders_of(app: &TestApp, row: &ConfigRow) -> Vec<Option<Uuid>> {
         .expect("holders")
 }
 
-/// A config directory imported into blog A lands every row on A, and leaves
-/// blog B and the network as they were.
+/// A config directory imported into site A lands every row on A, and leaves
+/// site B and the network as they were.
 #[test]
-fn a_config_directory_imported_into_a_blog_lands_every_row_on_it() {
+fn a_config_directory_imported_into_a_site_lands_every_row_on_it() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_a) = seed_blog(app, "bg43a-a", admin).await;
-        let (_, tenant_b) = seed_blog(app, "bg43a-b", admin).await;
+        let (_, tenant_a) = seed_site(app, "bg43a-a", admin).await;
+        let (_, tenant_b) = seed_site(app, "bg43a-b", admin).await;
         item_on(app, tenant_b, "BG43a B's own", admin, json!({}))
             .await
             .expect("B's item");
         let rows = site_config(app);
         let dir = config_dir(&rows);
-        let b_before = blog_checksums(app, tenant_b).await;
+        let b_before = site_checksums(app, tenant_b).await;
 
         let result = import_into(app, tenant_a, dir.path(), false)
             .await
@@ -12516,8 +12516,8 @@ fn a_config_directory_imported_into_a_blog_lands_every_row_on_it() {
                 ));
             }
         }
-        if blog_checksums(app, tenant_b).await != b_before {
-            failures.push("blog B changed".to_string());
+        if site_checksums(app, tenant_b).await != b_before {
+            failures.push("site B changed".to_string());
         }
         if result.skipped != 0 || result.total() != rows.len() {
             failures.push(format!("summary: {result:?}"));
@@ -12526,18 +12526,18 @@ fn a_config_directory_imported_into_a_blog_lands_every_row_on_it() {
     });
 }
 
-/// An export of blog A holds A's own rows and nothing of B's or the
+/// An export of site A holds A's own rows and nothing of B's or the
 /// network's (not even a network gather A inherits), and importing it into A
 /// again changes nothing.
 #[test]
-fn a_blogs_config_export_holds_only_its_rows_and_reimports_unchanged() {
+fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_a) = seed_blog(app, "bg43a-xa", admin).await;
-        let (_, tenant_b) = seed_blog(app, "bg43a-xb", admin).await;
+        let (_, tenant_a) = seed_site(app, "bg43a-xa", admin).await;
+        let (_, tenant_b) = seed_site(app, "bg43a-xb", admin).await;
         let (rows_a, rows_b) = (site_config(app), site_config(app));
         import_into(app, tenant_a, config_dir(&rows_a).path(), false)
             .await
@@ -12558,7 +12558,7 @@ fn a_blogs_config_export_holds_only_its_rows_and_reimports_unchanged() {
             .expect("a network gather");
 
         let out = tempfile::tempdir().expect("export dir");
-        let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant_a).await)
+        let scope = tenant_scope::of_site(&app.db, &machine_name_of(app, tenant_a).await)
             .await
             .expect("A's scope");
         tenant_scope::scope(
@@ -12591,30 +12591,30 @@ fn a_blogs_config_export_holds_only_its_rows_and_reimports_unchanged() {
             }
         }
 
-        let a_before = blog_checksums(app, tenant_a).await;
+        let a_before = site_checksums(app, tenant_a).await;
         let again = import_into(app, tenant_a, out.path(), false)
             .await
             .expect("re-import into A");
         if again.total() != 0 || again.unchanged != rows_a.len() {
             failures.push(format!("re-import changed something: {again:?}"));
         }
-        if blog_checksums(app, tenant_a).await != a_before {
+        if site_checksums(app, tenant_a).await != a_before {
             failures.push("re-import changed A's rows".to_string());
         }
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
 
-/// Under `--blog`, a file of a network only type, a variable no blog may
-/// hold, and a network row the blog inherits as the file says it, are each
+/// Under `--site`, a file of a network only type, a variable no site may
+/// hold, and a network row the site inherits as the file says it, are each
 /// skipped with a warning naming the file, and nothing is written anywhere.
 #[test]
-fn a_blog_import_skips_what_only_the_network_holds() {
+fn a_site_import_skips_what_only_the_network_holds() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_a) = seed_blog(app, "bg43a-skip", admin).await;
+        let (_, tenant_a) = seed_site(app, "bg43a-skip", admin).await;
         let m = short_suffix();
         let bad_role = Uuid::now_v7();
         let (role, plugin, variable) = (
@@ -12627,11 +12627,11 @@ fn a_blog_import_skips_what_only_the_network_holds() {
             .expect("read formats")
             .expect("the network's plain_text");
         let cases = [
-            // As the network holds it: every blog inherits it already.
+            // As the network holds it: every site inherits it already.
             (
                 "text_format.plain_text.yml".to_string(),
                 serde_json::to_value(&plain).expect("format json"),
-                "SELECT count(*) FROM blog_text_format WHERE format = $1",
+                "SELECT count(*) FROM site_text_format WHERE format = $1",
                 "plain_text".to_string(),
             ),
             (
@@ -12660,7 +12660,7 @@ fn a_blog_import_skips_what_only_the_network_holds() {
                 variable.clone(),
             ),
         ];
-        let a_before = blog_checksums(app, tenant_a).await;
+        let a_before = site_checksums(app, tenant_a).await;
         let mut failures = Vec::new();
         for (file, content, stored, key) in cases {
             let dir = tempfile::tempdir().expect("config dir");
@@ -12685,24 +12685,24 @@ fn a_blog_import_skips_what_only_the_network_holds() {
                 failures.push(format!("{file}: written ({count} rows)"));
             }
         }
-        if blog_checksums(app, tenant_a).await != a_before {
-            failures.push("blog A changed".to_string());
+        if site_checksums(app, tenant_a).await != a_before {
+            failures.push("site A changed".to_string());
         }
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
 
-/// Under `--blog`, a file whose id or key another blog or the network holds
+/// Under `--site`, a file whose id or key another site or the network holds
 /// is refused: the import fails naming it, and nothing at all is written.
 #[test]
-fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
+fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_a) = seed_blog(app, "bg43a-ra", admin).await;
-        let (_, tenant_b) = seed_blog(app, "bg43a-rb", admin).await;
+        let (_, tenant_a) = seed_site(app, "bg43a-ra", admin).await;
+        let (_, tenant_b) = seed_site(app, "bg43a-rb", admin).await;
         let rows_b = site_config(app);
         import_into(app, tenant_b, config_dir(&rows_b).path(), false)
             .await
@@ -12719,7 +12719,7 @@ fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
             .register_query(shared.clone())
             .await
             .expect("a network gather");
-        const HELD: &str = "is stored on another blog or the network";
+        const HELD: &str = "is stored on another site or the network";
         let mut taken: Vec<(String, serde_json::Value, &str)> = rows_b
             .iter()
             .filter(|r| !r.file.starts_with("item_type.") && !r.file.starts_with("text_format."))
@@ -12770,8 +12770,8 @@ fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
             HELD,
         ));
 
-        let a_before = blog_checksums(app, tenant_a).await;
-        let b_before = blog_checksums(app, tenant_b).await;
+        let a_before = site_checksums(app, tenant_a).await;
+        let b_before = site_checksums(app, tenant_b).await;
         let mut failures = Vec::new();
         for (file, content, refusal) in taken {
             let dir = tempfile::tempdir().expect("config dir");
@@ -12784,11 +12784,11 @@ fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
                 Err(_) => {}
             }
         }
-        if blog_checksums(app, tenant_a).await != a_before {
-            failures.push("blog A changed".to_string());
+        if site_checksums(app, tenant_a).await != a_before {
+            failures.push("site A changed".to_string());
         }
-        if blog_checksums(app, tenant_b).await != b_before {
-            failures.push("blog B changed".to_string());
+        if site_checksums(app, tenant_b).await != b_before {
+            failures.push("site B changed".to_string());
         }
         let label: String =
             sqlx::query_scalar("SELECT label FROM gather_query WHERE query_id = $1")
@@ -12803,10 +12803,10 @@ fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
     });
 }
 
-/// `trovato config --blog` naming no blog, or the network's own site, is
+/// `trovato config --site` naming no site, or the network's own site, is
 /// refused naming it: the command resolves it before anything is written.
 #[test]
-fn a_blog_machine_name_that_names_no_blog_is_refused() {
+fn a_site_machine_name_that_names_no_site_is_refused() {
     run_test(async {
         let app = host_app();
         let network: String = sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id = $1")
@@ -12815,28 +12815,28 @@ fn a_blog_machine_name_that_names_no_blog_is_refused() {
             .await
             .expect("the network's machine name");
         for name in [format!("bg43a-none-{}", short_suffix()), network] {
-            let err = trovato_kernel::config_storage::blog::scope(&app.db, &name)
+            let err = trovato_kernel::config_storage::site::scope(&app.db, &name)
                 .await
-                .expect_err("not a blog");
+                .expect_err("not a site");
             assert!(format!("{err:#}").contains(&name), "{err:#}");
         }
     });
 }
 
-/// Under a blog's scope the config storage never updates a row another blog
+/// Under a site's scope the config storage never updates a row another site
 /// or the network holds, even when no import checked first (two imports at
 /// once): a tile and a gather of B's, a network gather, and a plugin row
 /// whose file is named for a new id but whose body names B's row.
 #[test]
-fn a_blog_write_never_updates_a_row_held_elsewhere() {
+fn a_site_write_never_updates_a_row_held_elsewhere() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_a) = seed_blog(app, "bg43a-wa", admin).await;
-        let (_, tenant_b) = seed_blog(app, "bg43a-wb", admin).await;
+        let (_, tenant_a) = seed_site(app, "bg43a-wa", admin).await;
+        let (_, tenant_b) = seed_site(app, "bg43a-wb", admin).await;
         let rows_b = site_config(app);
         import_into(app, tenant_b, config_dir(&rows_b).path(), false)
             .await
@@ -12886,8 +12886,8 @@ fn a_blog_write_never_updates_a_row_held_elsewhere() {
             })),
         ];
 
-        let a_before = blog_checksums(app, tenant_a).await;
-        let b_before = blog_checksums(app, tenant_b).await;
+        let a_before = site_checksums(app, tenant_a).await;
+        let b_before = site_checksums(app, tenant_b).await;
         let storage = config_storage(app);
         let mut failures = Vec::new();
         for entity in &entities {
@@ -12915,7 +12915,7 @@ fn a_blog_write_never_updates_a_row_held_elsewhere() {
             .to_string(),
         )
         .expect("redirect file");
-        let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant_a).await)
+        let scope = tenant_scope::of_site(&app.db, &machine_name_of(app, tenant_a).await)
             .await
             .expect("A's scope");
         let imported = tenant_scope::scope(
@@ -12938,11 +12938,11 @@ fn a_blog_write_never_updates_a_row_held_elsewhere() {
             failures.push(format!("B's redirect became {stored:?}"));
         }
 
-        if blog_checksums(app, tenant_a).await != a_before {
-            failures.push("blog A changed".to_string());
+        if site_checksums(app, tenant_a).await != a_before {
+            failures.push("site A changed".to_string());
         }
-        if blog_checksums(app, tenant_b).await != b_before {
-            failures.push("blog B changed".to_string());
+        if site_checksums(app, tenant_b).await != b_before {
+            failures.push("site B changed".to_string());
         }
         let label: String =
             sqlx::query_scalar("SELECT label FROM gather_query WHERE query_id = $1")
@@ -12957,15 +12957,15 @@ fn a_blog_write_never_updates_a_row_held_elsewhere() {
     });
 }
 
-/// Two files of one name on a blog export to two paths and import back
+/// Two files of one name on a site export to two paths and import back
 /// unchanged.
 #[test]
-fn a_blogs_files_of_one_name_reimport_unchanged() {
+fn a_sites_files_of_one_name_reimport_unchanged() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_a) = seed_blog(app, "bg43a-files", admin).await;
+        let (_, tenant_a) = seed_site(app, "bg43a-files", admin).await;
         for _ in 0..2 {
             let file = file_on(app, tenant_a, admin, "bg43a-same.txt").await;
             sqlx::query("UPDATE file_managed SET status = 1 WHERE id = $1")
@@ -12975,7 +12975,7 @@ fn a_blogs_files_of_one_name_reimport_unchanged() {
                 .expect("make the file permanent");
         }
         let storage = config_storage(app).with_files(app.state.files().clone());
-        let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant_a).await)
+        let scope = tenant_scope::of_site(&app.db, &machine_name_of(app, tenant_a).await)
             .await
             .expect("A's scope");
         let out = tempfile::tempdir().expect("export dir");
@@ -12998,31 +12998,31 @@ fn a_blogs_files_of_one_name_reimport_unchanged() {
     });
 }
 
-/// `trovato import --blog A --in-process` writes A's rows only.
+/// `trovato import --site A --in-process` writes A's rows only.
 #[test]
-fn an_in_process_content_import_for_a_blog_writes_only_its_rows() {
+fn an_in_process_content_import_for_a_site_writes_only_its_rows() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_, tenant_a) = seed_blog(app, "bg43a-ca", admin).await;
-        let (_, tenant_b) = seed_blog(app, "bg43a-cb", admin).await;
+        let (_, tenant_a) = seed_site(app, "bg43a-ca", admin).await;
+        let (_, tenant_b) = seed_site(app, "bg43a-cb", admin).await;
         item_on(app, tenant_b, "BG43a B's own", admin, json!({}))
             .await
             .expect("B's item");
-        let b_before = blog_checksums(app, tenant_b).await;
+        let b_before = site_checksums(app, tenant_b).await;
         let (item, tile) = (Uuid::now_v7(), Uuid::now_v7());
         let records = format!(
             "{}\n{}\n",
             json!({"type": "item", "id": item, "item_type": ITEM_TYPE, "title": "BG43a content",
-                   "author_id": trovato_kernel::services::tenant_service::blog_account_id(tenant_a, admin), "created": 1_388_534_400, "changed": 1_388_534_400}),
+                   "author_id": trovato_kernel::services::tenant_service::site_account_id(tenant_a, admin), "created": 1_388_534_400, "changed": 1_388_534_400}),
             json!({"type": "tile", "id": tile, "machine_name": format!("bg43a_c_{}", short_suffix()),
                    "label": "BG43a tile", "region": "sidebar_first",
                    "config": {"body": "<p>A</p>", "format": "filtered_html"},
                    "created": 1_388_534_400, "changed": 1_388_534_400}),
         );
-        let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant_a).await)
+        let scope = tenant_scope::of_site(&app.db, &machine_name_of(app, tenant_a).await)
             .await
             .expect("A's scope");
         let report = tenant_scope::scope(
@@ -13042,26 +13042,26 @@ fn an_in_process_content_import_for_a_blog_writes_only_its_rows() {
                 failures.push(format!("{sql}: {stored:?}, report {report:?}"));
             }
         }
-        if blog_checksums(app, tenant_b).await != b_before {
-            failures.push("blog B changed".to_string());
+        if site_checksums(app, tenant_b).await != b_before {
+            failures.push("site B changed".to_string());
         }
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
 
-/// BG62: a write on one blog leaves another blog's cached item in place, and
-/// the writing blog's own entry is fresh. The rows change under the cache
+/// BG62: a write on one site leaves another site's cached item in place, and
+/// the writing site's own entry is fresh. The rows change under the cache
 /// with no service call, as a write from another server would, so only the
 /// bump decides what is dropped. Before, the bump was for the whole kind and
-/// blog B's entry went with blog A's.
+/// site B's entry went with site A's.
 #[test]
-fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
+fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
     run_test(async {
         let _turn = cache_turn_write().await;
         let app = host_app();
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (blog_a, blog_b) = (Uuid::now_v7(), Uuid::now_v7());
+        let (site_a, site_b) = (Uuid::now_v7(), Uuid::now_v7());
         // Registered before anything is created, so a failed setup leaves nothing.
         {
             let db = app.db.clone();
@@ -13075,14 +13075,14 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
                     "DELETE FROM tenant WHERE id = ANY($1)",
                 ] {
                     let _ = sqlx::query(sql)
-                        .bind(vec![blog_a, blog_b])
+                        .bind(vec![site_a, site_b])
                         .execute(&db)
                         .await;
                 }
             });
         }
 
-        for tenant in [blog_a, blog_b] {
+        for tenant in [site_a, site_b] {
             let name = format!("bg62cache{}", &tenant.simple().to_string()[16..]);
             sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
                 .bind(tenant)
@@ -13091,10 +13091,10 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
                 .await
                 .expect("a bare tenant");
         }
-        let item_a = create_item(app, "bg62 blog a item", admin).await;
-        let item_b = create_item(app, "bg62 blog b item", admin).await;
-        for (item, tenant) in [(item_a, blog_a), (item_b, blog_b)] {
-            // Content names an author of its own blog, as the database requires.
+        let item_a = create_item(app, "bg62 site a item", admin).await;
+        let item_b = create_item(app, "bg62 site b item", admin).await;
+        for (item, tenant) in [(item_a, site_a), (item_b, site_b)] {
+            // Content names an author of its own site, as the database requires.
             let author = app.account_on(tenant, admin).await;
             sqlx::query("UPDATE item SET tenant_id = $1, author_id = $3 WHERE id = $2")
                 .bind(tenant)
@@ -13102,13 +13102,13 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
                 .bind(author)
                 .execute(&app.db)
                 .await
-                .expect("move the item onto its blog");
+                .expect("move the item onto its site");
         }
-        // Both blogs' items cached, as their own blogs' requests do.
+        // Both sites' items cached, as their own sites' requests do.
         let items = app.state.items();
         items.clear_local();
         common::settle_cache_generations().await;
-        for (item, tenant) in [(item_a, blog_a), (item_b, blog_b)] {
+        for (item, tenant) in [(item_a, site_a), (item_b, site_b)] {
             tenant_scope::scope(scope_of(tenant), async {
                 assert!(items.load(item).await.unwrap().is_some());
             })
@@ -13124,14 +13124,14 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
                 .unwrap();
         }
 
-        // A write on blog A: its bump drops blog A's entries on this server's
+        // A write on site A: its bump drops site A's entries on this server's
         // poller and every other server's, and no one else's.
         // Only the bump, as another server's write sends it: the entry on this
-        // server goes only if the poller applies the blog's clear, and blog B's
+        // server goes only if the poller applies the site's clear, and site B's
         // only if it does not clear the whole kind.
         trovato_kernel::cache::generation::bump_tenant(
             trovato_kernel::cache::generation::CacheKind::Items,
-            blog_a,
+            site_a,
         );
         common::settle_cache_generations().await;
 
@@ -13141,10 +13141,10 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
             })
             .await
         };
-        assert_eq!(title(item_a, blog_a).await, "bg62 changed", "A is fresh");
+        assert_eq!(title(item_a, site_a).await, "bg62 changed", "A is fresh");
         assert_eq!(
-            title(item_b, blog_b).await,
-            "bg62 blog b item",
+            title(item_b, site_b).await,
+            "bg62 site b item",
             "B is still served from its cache"
         );
     });

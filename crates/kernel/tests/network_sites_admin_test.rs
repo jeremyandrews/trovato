@@ -1,12 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! The network administrator's blog screens (hosted tenancy part 11, BG4j):
-//! `/admin/network/blogs` and `/admin/network/plugins`.
+//! The network administrator's site screens (hosted tenancy part 11, BG4j):
+//! `/admin/network/sites` and `/admin/network/plugins`.
 //!
 //! Every change is made through the screens' own forms, as a browser posts
-//! them, and every effect is observed on a request to the blog's host or in
-//! the services' in-memory state, with no restart: a blog created, a domain
+//! them, and every effect is observed on a request to the site's host or in
+//! the services' in-memory state, with no restart: a site created, a domain
 //! added, made primary and removed, members added by username and by email,
-//! the blog disabled and enabled, a plugin assigned to one blog only. The
+//! the site disabled and enabled, a plugin assigned to one site only. The
 //! member form answers the same for an account that exists and one that does
 //! not. The screens exist only on the network host in `host` mode, for the
 //! network administrator.
@@ -21,8 +21,8 @@ use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, extract_cookies, form_fields, run_test};
 use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::plugin::blog_plugins::{self, BlogPolicy, MemberRefusal};
-use trovato_kernel::services::{blog_roles, tenant_service};
+use trovato_kernel::plugin::site_plugins::{self, MemberRefusal, SitePolicy};
+use trovato_kernel::services::{site_roles, tenant_service};
 use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
 
@@ -31,7 +31,7 @@ const BASE_DOMAIN: &str = "bg4j-admin-test.invalid";
 const PASSWORD: &str = "test-password-123";
 
 /// A catalogue plugin this file alone names: a `plugin_status` row and an
-/// in-memory enabling on this file's app, no code. The policy and per blog
+/// in-memory enabling on this file's app, no code. The policy and per site
 /// rows the plugin screens store need nothing more.
 const PROBE_PLUGIN: &str = "bg4j_admin_probe";
 
@@ -96,7 +96,7 @@ async fn account(app: &TestApp, tag: &str, admin: bool) -> trovato_kernel::model
 /// The session cookies of `name` signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
     // An account belongs to one tenant and signs in on its host only: one
-    // signed in on a blog's host is that blog's.
+    // signed in on a site's host is that site's.
     app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
@@ -200,9 +200,9 @@ async fn submit(
     post(app, NETWORK_HOST, cookies, action, body).await
 }
 
-/// Remove the blog `machine_name` and every row it holds when the test ends,
+/// Remove the site `machine_name` and every row it holds when the test ends,
 /// whether the test made it through a screen or a service.
-fn own_blog(app: &TestApp, machine_name: &str) {
+fn own_site(app: &TestApp, machine_name: &str) {
     let (db, machine) = (app.db.clone(), machine_name.to_string());
     defer_cleanup(move || async move {
         let tenant: Option<Uuid> =
@@ -228,15 +228,15 @@ fn own_blog(app: &TestApp, machine_name: &str) {
         trovato_kernel::cache::generation::bump(
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
-        let _ = blog_plugins::reload(&db).await;
+        let _ = site_plugins::reload(&db).await;
     });
 }
 
-/// A blog made through the production service, owned by `owner`.
-async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
+/// A site made through the production service, owned by `owner`.
+async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
     let machine = format!("{label}-{}", suffix());
-    own_blog(app, &machine);
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    own_site(app, &machine);
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine,
@@ -246,7 +246,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     (machine, created.tenant.id)
 }
 
@@ -278,7 +278,7 @@ async fn tenant_of(app: &TestApp, machine: &str) -> Uuid {
         .bind(machine)
         .fetch_one(&app.db)
         .await
-        .expect("the blog exists")
+        .expect("the site exists")
 }
 
 /// The status messages on `html`, as their text.
@@ -294,10 +294,10 @@ fn enc(value: &str) -> String {
     urlencoding::encode(value).into_owned()
 }
 
-/// A blog is created, given a domain, a new primary domain, a domain fewer,
+/// A site is created, given a domain, a new primary domain, a domain fewer,
 /// two members and a pause, all through the screens and each served at once.
 #[test]
-fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
+fn a_site_made_and_changed_on_the_screen_is_served_at_once() {
     run_test(async {
         let app = host_app();
         let admin = account(app, "admin", true).await;
@@ -306,16 +306,16 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         let by_mail = account(app, "bymail", false).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
         let machine = format!("bg4j-a-{}", suffix());
-        own_blog(app, &machine);
-        let blog_page = format!("/admin/network/blogs/{machine}");
+        own_site(app, &machine);
+        let site_page = format!("/admin/network/sites/{machine}");
 
         // Create.
         let (status, location) = submit(
             app,
             &cookies,
-            "/admin/network/blogs",
-            "network_blog_create_form",
-            "/admin/network/blogs",
+            "/admin/network/sites",
+            "network_site_create_form",
+            "/admin/network/sites",
             &format!(
                 "machine_name={}&name=BG4j+A&owner={}&domain=",
                 enc(&machine),
@@ -324,20 +324,20 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         )
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(location.as_deref(), Some(blog_page.as_str()));
+        assert_eq!(location.as_deref(), Some(site_page.as_str()));
         let tenant = tenant_of(app, &machine).await;
         let address = format!("{machine}.{BASE_DOMAIN}");
-        // The accounts added below are the blog's own: only those are found.
+        // The accounts added below are the site's own: only those are found.
         app.put_account_on_tenant(by_name.id, tenant).await;
         app.put_account_on_tenant(by_mail.id, tenant).await;
         wait_for_route(app, &address, Some(tenant)).await;
         assert_eq!(get(app, &address, "", "/").await.0, StatusCode::OK);
-        let (status, list) = get(app, NETWORK_HOST, &cookies, "/admin/network/blogs").await;
+        let (status, list) = get(app, NETWORK_HOST, &cookies, "/admin/network/sites").await;
         assert_eq!(status, StatusCode::OK);
         assert!(list.contains(&address), "the list names its primary domain");
-        let members = blog_roles::list_members(&app.db, tenant).await.unwrap();
+        let members = site_roles::list_members(&app.db, tenant).await.unwrap();
         assert_eq!(members.len(), 1);
-        // The form made a new account of the blog, named as typed.
+        // The form made a new account of the site, named as typed.
         assert_eq!(members[0].name, owner.name);
         assert_ne!(members[0].user_id, owner.id);
         assert_eq!(members[0].roles, vec!["owner".to_string()]);
@@ -347,9 +347,9 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         let (status, _) = submit(
             app,
             &cookies,
-            &blog_page,
-            "network_blog_domain_form",
-            &format!("{blog_page}/domains"),
+            &site_page,
+            "network_site_domain_form",
+            &format!("{site_page}/domains"),
             &format!("hostname={}", enc(&custom)),
         )
         .await;
@@ -359,15 +359,15 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
 
         // A reserved domain is refused beside the field, the value kept.
         let reserved = format!("other.{BASE_DOMAIN}");
-        let (_, html) = get(app, NETWORK_HOST, &cookies, &blog_page).await;
+        let (_, html) = get(app, NETWORK_HOST, &cookies, &site_page).await;
         let body = format!(
             "{}&hostname={}",
-            form_fields(&html, "network_blog_domain_form"),
+            form_fields(&html, "network_site_domain_form"),
             enc(&reserved)
         );
         let response = app
             .request_with_cookies(
-                Request::post(format!("{blog_page}/domains"))
+                Request::post(format!("{site_page}/domains"))
                     .header(header::HOST, NETWORK_HOST)
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(body))
@@ -389,9 +389,9 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         let (status, _) = submit(
             app,
             &cookies,
-            &blog_page,
-            "network_blog_actions_form",
-            &format!("{blog_page}/domains/primary"),
+            &site_page,
+            "network_site_actions_form",
+            &format!("{site_page}/domains/primary"),
             &format!("hostname={}", enc(&custom)),
         )
         .await;
@@ -409,9 +409,9 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         let (status, _) = submit(
             app,
             &cookies,
-            &blog_page,
-            "network_blog_actions_form",
-            &format!("{blog_page}/domains/remove"),
+            &site_page,
+            "network_site_actions_form",
+            &format!("{site_page}/domains/remove"),
             &format!("hostname={}", enc(&address)),
         )
         .await;
@@ -425,15 +425,15 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
             let (status, _) = submit(
                 app,
                 &cookies,
-                &blog_page,
-                "network_blog_member_form",
-                &format!("{blog_page}/members"),
+                &site_page,
+                "network_site_member_form",
+                &format!("{site_page}/members"),
                 &format!("account={}&roles%5B%5D={role}", enc(who)),
             )
             .await;
             assert_eq!(status, StatusCode::SEE_OTHER, "{who}");
         }
-        let members = blog_roles::list_members(&app.db, tenant).await.unwrap();
+        let members = site_roles::list_members(&app.db, tenant).await.unwrap();
         let roles_of = |id: Uuid| {
             members
                 .iter()
@@ -442,7 +442,7 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         };
         assert_eq!(roles_of(by_name.id), Some(vec!["author".to_string()]));
         assert_eq!(roles_of(by_mail.id), Some(vec!["moderator".to_string()]));
-        // The role grants on the blog: its permission is read there.
+        // The role grants on the site: its permission is read there.
         let context = tenant_scope::scope(
             Scope {
                 tenant,
@@ -458,23 +458,23 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         let (status, _) = submit(
             app,
             &cookies,
-            &blog_page,
-            "network_blog_actions_form",
-            &format!("{blog_page}/members/remove"),
+            &site_page,
+            "network_site_actions_form",
+            &format!("{site_page}/members/remove"),
             &format!("user_id={}", by_mail.id),
         )
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        let members = blog_roles::list_members(&app.db, tenant).await.unwrap();
+        let members = site_roles::list_members(&app.db, tenant).await.unwrap();
         assert!(members.iter().all(|m| m.user_id != by_mail.id));
 
         // Disable, then enable.
         let (status, _) = submit(
             app,
             &cookies,
-            &blog_page,
-            "network_blog_actions_form",
-            &format!("{blog_page}/status"),
+            &site_page,
+            "network_site_actions_form",
+            &format!("{site_page}/status"),
             "enabled=0",
         )
         .await;
@@ -487,9 +487,9 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
         let (status, _) = submit(
             app,
             &cookies,
-            &blog_page,
-            "network_blog_actions_form",
-            &format!("{blog_page}/status"),
+            &site_page,
+            "network_site_actions_form",
+            &format!("{site_page}/status"),
             "enabled=1",
         )
         .await;
@@ -501,22 +501,22 @@ fn a_blog_made_and_changed_on_the_screen_is_served_at_once() {
 
 /// The create form shows a bad machine name and a missing owner username
 /// beside their fields, keeps the values, and creates nothing. (The owner is
-/// a new account of the blog, so no username is "unknown" any more.)
+/// a new account of the site, so no username is "unknown" any more.)
 #[test]
-fn a_refused_blog_is_shown_again_with_its_errors() {
+fn a_refused_site_is_shown_again_with_its_errors() {
     run_test(async {
         let app = host_app();
         let admin = account(app, "admin", true).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
-        let (_, html) = get(app, NETWORK_HOST, &cookies, "/admin/network/blogs").await;
+        let (_, html) = get(app, NETWORK_HOST, &cookies, "/admin/network/sites").await;
         let nobody = format!("bg4j_nobody_{}@example.test", suffix());
         let body = format!(
             "{}&machine_name=Bad+Name&name=X&owner=&owner_mail={nobody}&domain=",
-            form_fields(&html, "network_blog_create_form")
+            form_fields(&html, "network_site_create_form")
         );
         let response = app
             .request_with_cookies(
-                Request::post("/admin/network/blogs")
+                Request::post("/admin/network/sites")
                     .header(header::HOST, NETWORK_HOST)
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(body))
@@ -539,18 +539,18 @@ fn a_refused_blog_is_shown_again_with_its_errors() {
             .unwrap();
         assert_eq!(made, 0);
 
-        // The anonymous account has a row but is nobody: it owns no blog,
+        // The anonymous account has a row but is nobody: it owns no site,
         // on the screen or through the service the CLI calls.
         let machine = format!("bg4j-anon-{}", suffix());
-        own_blog(app, &machine);
-        let (_, html) = get(app, NETWORK_HOST, &cookies, "/admin/network/blogs").await;
+        own_site(app, &machine);
+        let (_, html) = get(app, NETWORK_HOST, &cookies, "/admin/network/sites").await;
         let body = format!(
             "{}&machine_name={machine}&name=X&owner=anonymous&domain=",
-            form_fields(&html, "network_blog_create_form")
+            form_fields(&html, "network_site_create_form")
         );
         let response = app
             .request_with_cookies(
-                Request::post("/admin/network/blogs")
+                Request::post("/admin/network/sites")
                     .header(header::HOST, NETWORK_HOST)
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(body))
@@ -561,7 +561,7 @@ fn a_refused_blog_is_shown_again_with_its_errors() {
         assert_eq!(response.status(), StatusCode::OK);
         let html = text_of(response).await;
         assert!(html.contains("owner-error"), "{html}");
-        let refused = tenant_service::create_blog(
+        let refused = tenant_service::create_site(
             &app.db,
             "X",
             &machine,
@@ -571,7 +571,7 @@ fn a_refused_blog_is_shown_again_with_its_errors() {
             None,
         )
         .await
-        .expect_err("the anonymous account owns no blog");
+        .expect_err("the anonymous account owns no site");
         assert_eq!(
             refused.downcast_ref::<tenant_service::Refusal>(),
             Some(&tenant_service::Refusal::NoSuchUser(Uuid::nil()))
@@ -595,10 +595,10 @@ fn the_member_form_never_tells_whether_an_account_exists() {
         let owner = account(app, "owner", false).await;
         let known = account(app, "known", false).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
-        let (machine, tenant) = seed_blog(app, "bg4j-m", owner.id).await;
-        // The known account is one of the blog's own: only those are found.
+        let (machine, tenant) = seed_site(app, "bg4j-m", owner.id).await;
+        // The known account is one of the site's own: only those are found.
         app.put_account_on_tenant(known.id, tenant).await;
-        let blog_page = format!("/admin/network/blogs/{machine}");
+        let site_page = format!("/admin/network/sites/{machine}");
         let unknown = format!("bg4j_nobody_{}", suffix());
 
         let mut answers = Vec::new();
@@ -606,29 +606,29 @@ fn the_member_form_never_tells_whether_an_account_exists() {
             let (status, location) = submit(
                 app,
                 &cookies,
-                &blog_page,
-                "network_blog_member_form",
-                &format!("{blog_page}/members"),
+                &site_page,
+                "network_site_member_form",
+                &format!("{site_page}/members"),
                 &format!("account={}&roles%5B%5D=author", enc(who)),
             )
             .await;
-            let (_, page) = get(app, NETWORK_HOST, &cookies, &blog_page).await;
+            let (_, page) = get(app, NETWORK_HOST, &cookies, &site_page).await;
             answers.push((status, location, status_messages(&page)));
         }
         assert_eq!(answers[0].0, StatusCode::SEE_OTHER);
         assert!(!answers[0].2.is_empty(), "a message is shown");
         assert_eq!(answers[0], answers[1]);
 
-        let members = blog_roles::list_members(&app.db, tenant).await.unwrap();
+        let members = site_roles::list_members(&app.db, tenant).await.unwrap();
         assert!(members.iter().any(|m| m.user_id == known.id));
         assert_eq!(members.len(), 2, "the owner and the known account only");
     });
 }
 
-/// A plugin made operator assigned and assigned to blog A on the screens
-/// runs on A only, and blog B's owner neither sees nor enables it.
+/// A plugin made operator assigned and assigned to site A on the screens
+/// runs on A only, and site B's owner neither sees nor enables it.
 #[test]
-fn a_plugin_assigned_on_the_screen_runs_on_that_blog_only() {
+fn a_plugin_assigned_on_the_screen_runs_on_that_site_only() {
     run_test(async {
         let app = host_app();
         common::hold_until_cleanup(PROBE_TURN.lock().await);
@@ -636,13 +636,13 @@ fn a_plugin_assigned_on_the_screen_runs_on_that_blog_only() {
         defer_cleanup(move || async move {
             for sql in [
                 "DELETE FROM plugin_tenant WHERE plugin = $1",
-                "DELETE FROM plugin_blog_policy WHERE plugin = $1",
+                "DELETE FROM plugin_site_policy WHERE plugin = $1",
                 "DELETE FROM plugin_status WHERE name = $1",
             ] {
                 let _ = sqlx::query(sql).bind(PROBE_PLUGIN).execute(&db).await;
             }
             host_app().state.set_plugin_enabled(PROBE_PLUGIN, false);
-            let _ = blog_plugins::reload(&db).await;
+            let _ = site_plugins::reload(&db).await;
         });
         trovato_kernel::plugin::status::install_plugin(&app.db, PROBE_PLUGIN, "1.0.0")
             .await
@@ -653,8 +653,8 @@ fn a_plugin_assigned_on_the_screen_runs_on_that_blog_only() {
         let owner_a = account(app, "ownera", false).await;
         let owner_b = account(app, "ownerb", false).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
-        let (machine_a, a) = seed_blog(app, "bg4j-pa", owner_a.id).await;
-        let (_, b) = seed_blog(app, "bg4j-pb", owner_b.id).await;
+        let (machine_a, a) = seed_site(app, "bg4j-pa", owner_a.id).await;
+        let (_, b) = seed_site(app, "bg4j-pb", owner_b.id).await;
 
         let (status, location) = submit(
             app,
@@ -668,12 +668,12 @@ fn a_plugin_assigned_on_the_screen_runs_on_that_blog_only() {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location.as_deref(), Some("/admin/network/plugins"));
         assert_eq!(
-            blog_plugins::policy_of(PROBE_PLUGIN),
-            BlogPolicy::OperatorAssigned
+            site_plugins::policy_of(PROBE_PLUGIN),
+            SitePolicy::OperatorAssigned
         );
 
-        let blog_page = format!("/admin/network/blogs/{machine_a}");
-        let (_, page) = get(app, NETWORK_HOST, &cookies, &blog_page).await;
+        let site_page = format!("/admin/network/sites/{machine_a}");
+        let (_, page) = get(app, NETWORK_HOST, &cookies, &site_page).await;
         assert!(
             page.contains(&format!("act-assign-{PROBE_PLUGIN}")),
             "offered to assign"
@@ -681,23 +681,23 @@ fn a_plugin_assigned_on_the_screen_runs_on_that_blog_only() {
         let (status, _) = submit(
             app,
             &cookies,
-            &blog_page,
-            "network_blog_actions_form",
-            &format!("{blog_page}/plugins/assign"),
+            &site_page,
+            "network_site_actions_form",
+            &format!("{site_page}/plugins/assign"),
             &format!("plugin={PROBE_PLUGIN}"),
         )
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert!(blog_plugins::active_on(a, PROBE_PLUGIN), "runs on A");
-        assert!(!blog_plugins::active_on(b, PROBE_PLUGIN), "not on B");
-        assert_eq!(blog_plugins::blogs_running(PROBE_PLUGIN), vec![a]);
+        assert!(site_plugins::active_on(a, PROBE_PLUGIN), "runs on A");
+        assert!(!site_plugins::active_on(b, PROBE_PLUGIN), "not on B");
+        assert_eq!(site_plugins::sites_running(PROBE_PLUGIN), vec![a]);
         let (_, plugins) = get(app, NETWORK_HOST, &cookies, "/admin/network/plugins").await;
-        assert!(plugins.contains(&machine_a), "the page lists the blog");
+        assert!(plugins.contains(&machine_a), "the page lists the site");
 
-        // Blog B's owner is not offered it and cannot enable it.
+        // Site B's owner is not offered it and cannot enable it.
         let installed = app.state.network_enabled_plugins();
         assert!(
-            blog_plugins::offered_to(b, &installed)
+            site_plugins::offered_to(b, &installed)
                 .iter()
                 .all(|o| o.plugin != PROBE_PLUGIN)
         );
@@ -712,16 +712,16 @@ fn a_plugin_assigned_on_the_screen_runs_on_that_blog_only() {
                 .user_context(&owner_b)
                 .await
                 .expect("B's owner's context");
-            blog_plugins::set_by_member(&app.db, &context, &installed, PROBE_PLUGIN, true).await
+            site_plugins::set_by_member(&app.db, &context, &installed, PROBE_PLUGIN, true).await
         })
         .await;
         assert_eq!(refused, Err(MemberRefusal::NotOffered));
-        assert!(!blog_plugins::active_on(b, PROBE_PLUGIN));
+        assert!(!site_plugins::active_on(b, PROBE_PLUGIN));
     });
 }
 
 /// Nobody but the network administrator on the network host reaches the
-/// screens: anonymous and a blog's owner are refused, a blog's host answers
+/// screens: anonymous and a site's owner are refused, a site's host answers
 /// not found, and a single site has no such page.
 #[test]
 fn only_the_network_administrator_on_the_network_host_reaches_the_screens() {
@@ -729,33 +729,33 @@ fn only_the_network_administrator_on_the_network_host_reaches_the_screens() {
         let app = host_app();
         let admin = account(app, "admin", true).await;
         let owner = account(app, "owner", false).await;
-        let (machine, _) = seed_blog(app, "bg4j-r", owner.id).await;
-        let blog_host = format!("{machine}.{BASE_DOMAIN}");
+        let (machine, _) = seed_site(app, "bg4j-r", owner.id).await;
+        let site_host = format!("{machine}.{BASE_DOMAIN}");
         let tenant = tenant_of(app, &machine).await;
-        wait_for_route(app, &blog_host, Some(tenant)).await;
+        wait_for_route(app, &site_host, Some(tenant)).await;
         let paths = [
-            "/admin/network/blogs".to_string(),
-            format!("/admin/network/blogs/{machine}"),
+            "/admin/network/sites".to_string(),
+            format!("/admin/network/sites/{machine}"),
             "/admin/network/plugins".to_string(),
         ];
 
         let admin_cookies = login_as(app, NETWORK_HOST, &admin.name).await;
-        // An account belongs to one tenant: a blog's owner does not sign in
-        // on the network host, nor the network administrator on a blog's.
+        // An account belongs to one tenant: a site's owner does not sign in
+        // on the network host, nor the network administrator on a site's.
         assert_eq!(
             login_status(app, NETWORK_HOST, &owner.name).await,
             StatusCode::UNAUTHORIZED,
-            "a blog's owner on the network host"
+            "a site's owner on the network host"
         );
         assert_eq!(
-            login_status(app, &blog_host, &admin.name).await,
+            login_status(app, &site_host, &admin.name).await,
             StatusCode::UNAUTHORIZED,
-            "the network administrator on a blog's host"
+            "the network administrator on a site's host"
         );
-        // An administrator of the blog's own signs in there.
-        let blog_admin = account(app, "badmin", true).await;
-        let admin_on_blog = login_as(app, &blog_host, &blog_admin.name).await;
-        let owner_on_blog = login_as(app, &blog_host, &owner.name).await;
+        // An administrator of the site's own signs in there.
+        let site_admin = account(app, "badmin", true).await;
+        let admin_on_site = login_as(app, &site_host, &site_admin.name).await;
+        let owner_on_site = login_as(app, &site_host, &owner.name).await;
         for path in &paths {
             assert_eq!(
                 get(app, NETWORK_HOST, &admin_cookies, path).await.0,
@@ -768,21 +768,21 @@ fn only_the_network_administrator_on_the_network_host_reaches_the_screens() {
                 "{path}: anonymous got {anonymous}"
             );
             assert_eq!(
-                get(app, &blog_host, &admin_on_blog, path).await.0,
+                get(app, &site_host, &admin_on_site, path).await.0,
                 StatusCode::NOT_FOUND,
-                "{path}: on a blog's host"
+                "{path}: on a site's host"
             );
             assert_eq!(
-                get(app, &blog_host, &owner_on_blog, path).await.0,
+                get(app, &site_host, &owner_on_site, path).await.0,
                 StatusCode::NOT_FOUND,
-                "{path}: the owner on their blog's host"
+                "{path}: the owner on their site's host"
             );
         }
         let (status, _) = post(
             app,
-            &blog_host,
-            &admin_on_blog,
-            &format!("/admin/network/blogs/{machine}/status"),
+            &site_host,
+            &admin_on_site,
+            &format!("/admin/network/sites/{machine}/status"),
             "enabled=0".to_string(),
         )
         .await;
@@ -790,9 +790,9 @@ fn only_the_network_administrator_on_the_network_host_reaches_the_screens() {
 
         // The dashboard links to them on the network host only.
         let (_, dashboard) = get(app, NETWORK_HOST, &admin_cookies, "/admin").await;
-        assert!(dashboard.contains("href=\"/admin/network/blogs\""));
-        let (_, dashboard) = get(app, &blog_host, &admin_on_blog, "/admin").await;
-        assert!(!dashboard.contains("/admin/network/blogs"));
+        assert!(dashboard.contains("href=\"/admin/network/sites\""));
+        let (_, dashboard) = get(app, &site_host, &admin_on_site, "/admin").await;
+        assert!(!dashboard.contains("/admin/network/sites"));
 
         // A single site has no such screen.
         let single = common::shared_app().await;
@@ -823,7 +823,7 @@ fn only_the_network_administrator_on_the_network_host_reaches_the_screens() {
                 &cookies,
             )
             .await;
-        assert!(!text_of(response).await.contains("/admin/network/blogs"));
+        assert!(!text_of(response).await.contains("/admin/network/sites"));
     });
 }
 
@@ -836,12 +836,12 @@ fn a_post_without_the_token_is_refused() {
         let owner = account(app, "owner", false).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
         let machine = format!("bg4j-c-{}", suffix());
-        own_blog(app, &machine);
+        own_site(app, &machine);
         let (status, _) = post(
             app,
             NETWORK_HOST,
             &cookies,
-            "/admin/network/blogs",
+            "/admin/network/sites",
             format!(
                 "machine_name={machine}&name=C&owner={}&domain=",
                 enc(&owner.name)
@@ -859,12 +859,12 @@ fn a_post_without_the_token_is_refused() {
             .unwrap();
         assert_eq!(made, 0);
 
-        let (other, tenant) = seed_blog(app, "bg4j-cs", owner.id).await;
+        let (other, tenant) = seed_site(app, "bg4j-cs", owner.id).await;
         let (status, _) = post(
             app,
             NETWORK_HOST,
             &cookies,
-            &format!("/admin/network/blogs/{other}/status"),
+            &format!("/admin/network/sites/{other}/status"),
             "enabled=0".to_string(),
         )
         .await;
@@ -888,7 +888,7 @@ const PROBE_PLUGIN_2: &str = "bg4j_admin_probe_two";
 
 /// The stored policy of `plugin`, from the database.
 async fn stored_policy(app: &TestApp, plugin: &str) -> Option<String> {
-    sqlx::query_scalar("SELECT policy FROM plugin_blog_policy WHERE plugin = $1")
+    sqlx::query_scalar("SELECT policy FROM plugin_site_policy WHERE plugin = $1")
         .bind(plugin)
         .fetch_optional(&app.db)
         .await
@@ -909,14 +909,14 @@ fn a_policy_form_opened_before_another_save_never_undoes_it() {
             for plugin in [PROBE_PLUGIN, PROBE_PLUGIN_2] {
                 for sql in [
                     "DELETE FROM plugin_tenant WHERE plugin = $1",
-                    "DELETE FROM plugin_blog_policy WHERE plugin = $1",
+                    "DELETE FROM plugin_site_policy WHERE plugin = $1",
                     "DELETE FROM plugin_status WHERE name = $1",
                 ] {
                     let _ = sqlx::query(sql).bind(plugin).execute(&db).await;
                 }
                 host_app().state.set_plugin_enabled(plugin, false);
             }
-            let _ = blog_plugins::reload(&db).await;
+            let _ = site_plugins::reload(&db).await;
         });
         for plugin in [PROBE_PLUGIN, PROBE_PLUGIN_2] {
             trovato_kernel::plugin::status::install_plugin(&app.db, plugin, "1.0.0")
@@ -986,7 +986,7 @@ fn a_policy_form_opened_before_another_save_never_undoes_it() {
         // A form opened now, then the first plugin changed elsewhere: the
         // form's save of both plugins stores neither.
         let third = open().await;
-        blog_plugins::set_policy(&app.db, PROBE_PLUGIN, blog_plugins::BlogPolicy::BlogChoice)
+        site_plugins::set_policy(&app.db, PROBE_PLUGIN, site_plugins::SitePolicy::SiteChoice)
             .await
             .expect("another administrator's change");
         let response = app
@@ -1011,7 +1011,7 @@ fn a_policy_form_opened_before_another_save_never_undoes_it() {
         );
         assert_eq!(
             stored_policy(app, PROBE_PLUGIN).await.as_deref(),
-            Some("blog_choice"),
+            Some("site_choice"),
             "the other administrator's change stands"
         );
         assert_eq!(
@@ -1023,7 +1023,7 @@ fn a_policy_form_opened_before_another_save_never_undoes_it() {
 }
 
 /// The status action takes only its two buttons' values: a token-valid post
-/// with no value, or another, leaves the blog enabled.
+/// with no value, or another, leaves the site enabled.
 #[test]
 fn a_status_post_without_a_choice_changes_nothing() {
     run_test(async {
@@ -1031,15 +1031,15 @@ fn a_status_post_without_a_choice_changes_nothing() {
         let admin = account(app, "admin", true).await;
         let owner = account(app, "owner", false).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
-        let (machine, tenant) = seed_blog(app, "bg4j-st", owner.id).await;
-        let page = format!("/admin/network/blogs/{machine}");
+        let (machine, tenant) = seed_site(app, "bg4j-st", owner.id).await;
+        let page = format!("/admin/network/sites/{machine}");
         let action = format!("{page}/status");
         for fields in ["", "enabled=yes"] {
             let (status, location) = submit(
                 app,
                 &cookies,
                 &page,
-                "network_blog_actions_form",
+                "network_site_actions_form",
                 &action,
                 fields,
             )
@@ -1051,15 +1051,15 @@ fn a_status_post_without_a_choice_changes_nothing() {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-            assert!(enabled, "{fields:?} left the blog enabled");
+            assert!(enabled, "{fields:?} left the site enabled");
         }
     });
 }
 
-/// A blog no name matches is the not found page; a lookup the database
-/// fails is a server error, never reported as a missing blog.
+/// A site no name matches is the not found page; a lookup the database
+/// fails is a server error, never reported as a missing site.
 #[test]
-fn a_failed_blog_lookup_is_a_server_error_not_a_missing_blog() {
+fn a_failed_site_lookup_is_a_server_error_not_a_missing_site() {
     run_test(async {
         let app = host_app();
         let admin = account(app, "admin", true).await;
@@ -1068,17 +1068,17 @@ fn a_failed_blog_lookup_is_a_server_error_not_a_missing_blog() {
             app,
             NETWORK_HOST,
             &cookies,
-            &format!("/admin/network/blogs/bg4j-none-{}", suffix()),
+            &format!("/admin/network/sites/bg4j-none-{}", suffix()),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // PostgreSQL refuses a NUL byte in text: the lookup itself fails.
-        let (status, _) = get(app, NETWORK_HOST, &cookies, "/admin/network/blogs/a%00b").await;
+        let (status, _) = get(app, NETWORK_HOST, &cookies, "/admin/network/sites/a%00b").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     });
 }
 
-/// Removing a domain and making it primary take one lock on the blog: a
+/// Removing a domain and making it primary take one lock on the site: a
 /// removal waiting on a promotion of the same domain is refused once the
 /// promotion commits, and a promotion waiting on the removal of its domain
 /// is refused with the old primary still primary, never reported as done.
@@ -1087,7 +1087,7 @@ fn removing_and_promoting_a_domain_never_interleave() {
     run_test(async {
         let app = host_app();
         let owner = account(app, "owner", false).await;
-        let (machine, tenant) = seed_blog(app, "bg4j-lk", owner.id).await;
+        let (machine, tenant) = seed_site(app, "bg4j-lk", owner.id).await;
         let primary = format!("{machine}.{BASE_DOMAIN}");
         let extra = format!("extra-{machine}.example.org");
         let other = format!("other-{machine}.example.org");
@@ -1127,7 +1127,7 @@ fn removing_and_promoting_a_domain_never_interleave() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(
             !removal.is_finished(),
-            "the removal waits for the blog's lock"
+            "the removal waits for the site's lock"
         );
         sqlx::query("UPDATE tenant_domain SET is_primary = FALSE WHERE tenant_id = $1")
             .bind(tenant)
@@ -1165,7 +1165,7 @@ fn removing_and_promoting_a_domain_never_interleave() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(
             !promotion.is_finished(),
-            "the promotion waits for the blog's lock"
+            "the promotion waits for the site's lock"
         );
         sqlx::query("DELETE FROM tenant_domain WHERE hostname = $1")
             .bind(&other)
@@ -1177,14 +1177,14 @@ fn removing_and_promoting_a_domain_never_interleave() {
         assert!(
             matches!(
                 refused.downcast_ref::<tenant_service::Refusal>(),
-                Some(tenant_service::Refusal::NotADomainOfBlog { .. })
+                Some(tenant_service::Refusal::NotADomainOfSite { .. })
             ),
             "{refused:#}"
         );
         assert_eq!(
             primary_of().await,
             vec![extra],
-            "the blog keeps its primary"
+            "the site keeps its primary"
         );
         assert!(!primary.is_empty());
     });
@@ -1202,7 +1202,7 @@ fn a_name_taken_during_a_create_is_refused_as_taken() {
         // Another create of the same machine name, not yet committed: the
         // check sees nothing, the insert waits, then loses.
         let machine = format!("bg4j-race-{}", suffix());
-        own_blog(app, &machine);
+        own_site(app, &machine);
         let mut other = app.db.begin().await.unwrap();
         sqlx::query(
             "INSERT INTO tenant (id, name, machine_name, status, created) \
@@ -1215,7 +1215,7 @@ fn a_name_taken_during_a_create_is_refused_as_taken() {
         let create = tokio::spawn({
             let (db, machine, owner) = (app.db.clone(), machine.clone(), owner.id);
             async move {
-                tenant_service::create_blog(
+                tenant_service::create_site(
                     &db,
                     "Race",
                     &machine,
@@ -1235,9 +1235,9 @@ fn a_name_taken_during_a_create_is_refused_as_taken() {
             Some(&tenant_service::Refusal::MachineNameTaken(machine.clone()))
         );
 
-        // The same for a domain another blog takes while it is added.
-        let (blog_a, _) = seed_blog(app, "bg4j-ra", owner.id).await;
-        let (blog_b, tenant_b) = seed_blog(app, "bg4j-rb", owner.id).await;
+        // The same for a domain another site takes while it is added.
+        let (site_a, _) = seed_site(app, "bg4j-ra", owner.id).await;
+        let (site_b, tenant_b) = seed_site(app, "bg4j-rb", owner.id).await;
         let hostname = format!("race-{}.example.org", suffix());
         let mut other = app.db.begin().await.unwrap();
         sqlx::query(
@@ -1250,11 +1250,11 @@ fn a_name_taken_during_a_create_is_refused_as_taken() {
         .await
         .unwrap();
         let add = tokio::spawn({
-            let (db, blog_a, hostname) = (app.db.clone(), blog_a.clone(), hostname.clone());
+            let (db, site_a, hostname) = (app.db.clone(), site_a.clone(), hostname.clone());
             async move {
                 tenant_service::add_domain(
                     &db,
-                    &blog_a,
+                    &site_a,
                     &hostname,
                     Some(BASE_DOMAIN),
                     Some(NETWORK_HOST),
@@ -1269,7 +1269,7 @@ fn a_name_taken_during_a_create_is_refused_as_taken() {
             refused.downcast_ref::<tenant_service::Refusal>(),
             Some(&tenant_service::Refusal::HostnameTaken {
                 hostname,
-                holder: blog_b,
+                holder: site_b,
             })
         );
     });

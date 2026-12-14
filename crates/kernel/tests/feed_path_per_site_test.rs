@@ -1,17 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! BG55: feed paths are unique per blog, not per install.
+//! BG55: feed paths are unique per site, not per install.
 //!
-//! In `host` mode the live routes serve each blog its own gathers beside the
-//! shared ones (`routes::live`), so two blogs' feeds on one path never meet.
+//! In `host` mode the live routes serve each site its own gathers beside the
+//! shared ones (`routes::live`), so two sites' feeds on one path never meet.
 //! The checks run before a gather is saved, through the admin form and
 //! `trovato config import`, compare by the same audiences:
 //!
-//! - two blogs may each declare one feed path (and so one derived Atom path),
+//! - two sites may each declare one feed path (and so one derived Atom path),
 //!   and each serves its own feed there; the network host serves neither;
-//! - a second gather on one blog declaring that path is refused, naming the
-//!   first "on this blog";
-//! - a shared gather is served on every blog, so its path is refused when any
-//!   blog's own gather holds it (naming that blog), and a blog's own gather is
+//! - a second gather on one site declaring that path is refused, naming the
+//!   first "on this site";
+//! - a shared gather is served on every site, so its path is refused when any
+//!   site's own gather holds it (naming that site), and a site's own gather is
 //!   refused on a shared gather's path;
 //! - outside `host` mode every gather is compared with every other, as before.
 //!
@@ -84,7 +84,7 @@ fn admin_context() -> UserContext {
 static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
 
 /// The fixture item type, for the length of the calling test. Called before
-/// any blog is seeded, so its cleanup runs after theirs.
+/// any site is seeded, so its cleanup runs after theirs.
 async fn ensure_item_type(app: &TestApp) {
     let mut users = TYPE_USERS.lock().await;
     *users += 1;
@@ -128,17 +128,17 @@ async fn ensure_item_type(app: &TestApp) {
     drop(users);
 }
 
-/// A blog made through the production service, with its own domain when
+/// A site made through the production service, with its own domain when
 /// `host_mode`; every row a test put on it is removed with it. Returns its
 /// host (empty outside `host` mode), id and machine name.
-async fn seed_blog(
+async fn seed_site(
     app: &TestApp,
     label: &str,
     owner: Uuid,
     host_mode: bool,
 ) -> (String, Uuid, String) {
     let machine_name = format!("{label}-{}", suffix());
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine_name,
@@ -148,7 +148,7 @@ async fn seed_blog(
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -337,9 +337,9 @@ fn delete_gather_later(app: &TestApp, query_id: &str) {
     });
 }
 
-/// A published item titled `title` on `tenant`'s blog.
+/// A published item titled `title` on `tenant`'s site.
 async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid) {
-    // Content names an author of its own blog.
+    // Content names an author of its own site.
     let author = app.account_on(tenant, author).await;
     tenant_scope::scope(scope_of(tenant), async {
         app.state
@@ -380,11 +380,11 @@ fn config_dir(queries: &[&GatherQuery]) -> tempfile::TempDir {
     dir
 }
 
-/// `trovato config import <dir> [--blog <machine_name>] [--dry-run]`, with
+/// `trovato config import <dir> [--site <machine_name>] [--dry-run]`, with
 /// the storage told the install's mode as the command line tells it.
 async fn import(
     app: &TestApp,
-    blog: Option<&str>,
+    site: Option<&str>,
     dir: &std::path::Path,
     dry_run: bool,
 ) -> anyhow::Result<config_yaml::ConfigOpResult> {
@@ -393,11 +393,11 @@ async fn import(
         TenantResolution::Host
     );
     let storage = DirectConfigStorage::new(app.db.clone()).with_host_mode(host_mode);
-    match blog {
-        Some(blog) => {
-            let scope = tenant_scope::of_blog(&app.db, blog)
+    match site {
+        Some(site) => {
+            let scope = tenant_scope::of_site(&app.db, site)
                 .await
-                .expect("the blog's scope");
+                .expect("the site's scope");
             tenant_scope::scope(
                 scope,
                 config_yaml::import_config(&storage, &app.db, dir, dry_run),
@@ -431,18 +431,18 @@ async fn stored(app: &TestApp, query_id: &str) -> bool {
         > 0
 }
 
-/// `config import --blog one` and `--blog two` of two gathers on one feed
-/// path both import, dry run and real; each blog serves its own feed, RSS and
-/// Atom, and the network host neither. A second gather on blog one on that
+/// `config import --site one` and `--site two` of two gathers on one feed
+/// path both import, dry run and real; each site serves its own feed, RSS and
+/// Atom, and the network host neither. A second gather on site one on that
 /// path, or on its Atom path, is refused naming the first.
 #[test]
-fn two_blogs_import_one_feed_path_and_each_serves_its_own() {
+fn two_sites_import_one_feed_path_and_each_serves_its_own() {
     run_test(async {
         let app = host_app();
         ensure_item_type(app).await;
         let (admin, admin_name) = network_admin(app).await;
-        let (host_one, one, name_one) = seed_blog(app, "bg55-io", admin, true).await;
-        let (host_two, two, name_two) = seed_blog(app, "bg55-it", admin, true).await;
+        let (host_one, one, name_one) = seed_site(app, "bg55-io", admin, true).await;
+        let (host_two, two, name_two) = seed_site(app, "bg55-it", admin, true).await;
         let s = suffix();
         let rss = format!("/bg55{s}/rss.xml");
         let atom = format!("/bg55{s}/rss.atom");
@@ -458,17 +458,17 @@ fn two_blogs_import_one_feed_path_and_each_serves_its_own() {
         let dir_one = config_dir(&[&first]);
         import(app, Some(&name_one), dir_one.path(), true)
             .await
-            .expect("dry run into blog one");
+            .expect("dry run into site one");
         import(app, Some(&name_one), dir_one.path(), false)
             .await
-            .expect("import into blog one");
+            .expect("import into site one");
         let dir_two = config_dir(&[&second]);
         import(app, Some(&name_two), dir_two.path(), true)
             .await
-            .expect("dry run into blog two, same feed path");
+            .expect("dry run into site two, same feed path");
         import(app, Some(&name_two), dir_two.path(), false)
             .await
-            .expect("import into blog two, same feed path");
+            .expect("import into site two, same feed path");
         app.state.gather().reload_from_db().await.expect("reload");
 
         let cookies_one = login_as(app, Some(&host_one), &admin_name).await;
@@ -500,7 +500,7 @@ fn two_blogs_import_one_feed_path_and_each_serves_its_own() {
             }
         }
 
-        // One blog, one path: the RSS path and the Atom path it derives.
+        // One site, one path: the RSS path and the Atom path it derives.
         for (n, path, clashing) in [
             (0, rss.clone(), rss.clone()),
             (1, format!("/bg55{s}/rss"), atom.clone()),
@@ -513,11 +513,11 @@ fn two_blogs_import_one_feed_path_and_each_serves_its_own() {
                 if !errors.iter().any(|e| {
                     e.contains(&first.query_id)
                         && e.contains(&clashing)
-                        && e.contains("on this blog")
+                        && e.contains("on this site")
                 }) {
                     failures.push(format!(
-                        "{path} into blog one (dry run {dry_run}) names {} {clashing} on this \
-                         blog: {errors:?}",
+                        "{path} into site one (dry run {dry_run}) names {} {clashing} on this \
+                         site: {errors:?}",
                         first.query_id
                     ));
                 }
@@ -525,17 +525,17 @@ fn two_blogs_import_one_feed_path_and_each_serves_its_own() {
             if stored(app, &third.query_id).await {
                 failures.push(format!("{path}: the refused gather was stored"));
             }
-            // The same path on blog two's own Atom derivation is blog two's.
+            // The same path on site two's own Atom derivation is site two's.
             if n == 1 {
                 let fourth = listing(&format!("bg55_imp_four_{s}"), "Four", &path);
                 delete_gather_later(app, &fourth.query_id);
                 let dir = config_dir(&[&fourth]);
                 let errors = refusals(import(app, Some(&name_two), dir.path(), false).await);
                 if !errors.iter().any(|e| e.contains(&second.query_id)) {
-                    failures.push(format!("{path} into blog two names its own: {errors:?}"));
+                    failures.push(format!("{path} into site two names its own: {errors:?}"));
                 }
                 if errors.iter().any(|e| e.contains(&first.query_id)) {
-                    failures.push(format!("{path} into blog two names blog one's: {errors:?}"));
+                    failures.push(format!("{path} into site two names site one's: {errors:?}"));
                 }
             }
         }
@@ -543,18 +543,18 @@ fn two_blogs_import_one_feed_path_and_each_serves_its_own() {
     });
 }
 
-/// The same pair saved through the admin gather form on each blog's host:
-/// both saved, and each blog serves its own; a second gather on blog one on
-/// that path, or its Atom path, is refused naming the first "on this blog";
-/// blog two may take the path blog one derives its Atom path from.
+/// The same pair saved through the admin gather form on each site's host:
+/// both saved, and each site serves its own; a second gather on site one on
+/// that path, or its Atom path, is refused naming the first "on this site";
+/// site two may take the path site one derives its Atom path from.
 #[test]
-fn two_blogs_save_one_feed_path_through_the_form() {
+fn two_sites_save_one_feed_path_through_the_form() {
     run_test(async {
         let app = host_app();
         ensure_item_type(app).await;
         let (admin, admin_name) = network_admin(app).await;
-        let (host_one, one, _) = seed_blog(app, "bg55-fo", admin, true).await;
-        let (host_two, two, _) = seed_blog(app, "bg55-ft", admin, true).await;
+        let (host_one, one, _) = seed_site(app, "bg55-fo", admin, true).await;
+        let (host_two, two, _) = seed_site(app, "bg55-ft", admin, true).await;
         let s = suffix();
         let rss = format!("/bg55{s}/rss.xml");
         let atom = format!("/bg55{s}/rss.atom");
@@ -569,24 +569,24 @@ fn two_blogs_save_one_feed_path_through_the_form() {
         delete_gather_later(app, &first.query_id);
         delete_gather_later(app, &second.query_id);
         let (status, page) = post_editor(app, Some(&host_one), &cookies_one, &first, true).await;
-        assert_eq!(status, StatusCode::SEE_OTHER, "blog one's gather: {page}");
+        assert_eq!(status, StatusCode::SEE_OTHER, "site one's gather: {page}");
         let (status, page) = post_editor(app, Some(&host_two), &cookies_two, &second, true).await;
         assert_eq!(
             status,
             StatusCode::SEE_OTHER,
-            "blog two's gather on the same path: {page}"
+            "site two's gather on the same path: {page}"
         );
-        // Saved again, as an edit: still its own blog's alone.
+        // Saved again, as an edit: still its own site's alone.
         let (status, page) = post_editor(app, Some(&host_two), &cookies_two, &second, false).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "saved again: {page}");
 
         let mut failures = Vec::new();
-        for (who, id, blog) in [
+        for (who, id, site) in [
             ("one", &first.query_id, one),
             ("two", &second.query_id, two),
         ] {
-            if app.state.gather().owner_of(id) != Some(blog) {
-                failures.push(format!("blog {who}'s gather is not its own"));
+            if app.state.gather().owner_of(id) != Some(site) {
+                failures.push(format!("site {who}'s gather is not its own"));
             }
         }
         for path in [&rss, &atom] {
@@ -616,14 +616,14 @@ fn two_blogs_save_one_feed_path_through_the_form() {
             if status == StatusCode::SEE_OTHER
                 || !names(&page, &first.query_id)
                 || !names(&page, &clashing)
-                || !page.contains("on this blog")
+                || !page.contains("on this site")
             {
                 failures.push(format!(
-                    "{path} on blog one: {status}, names {}: {}, {clashing}: {}, on this blog: {}",
+                    "{path} on site one: {status}, names {}: {}, {clashing}: {}, on this site: {}",
                     first.query_id,
                     names(&page, &first.query_id),
                     names(&page, &clashing),
-                    page.contains("on this blog")
+                    page.contains("on this site")
                 ));
             }
             if stored(app, &third.query_id).await {
@@ -634,18 +634,18 @@ fn two_blogs_save_one_feed_path_through_the_form() {
     });
 }
 
-/// A shared gather is served on every blog: one declaring a path blog one's
-/// own gather holds is refused naming blog one, through the form on the
-/// network host and through a network import; a blog's own gather declaring
+/// A shared gather is served on every site: one declaring a path site one's
+/// own gather holds is refused naming site one, through the form on the
+/// network host and through a network import; a site's own gather declaring
 /// a shared gather's path is refused, through its host's form and
-/// `config import --blog`.
+/// `config import --site`.
 #[test]
-fn a_shared_gather_and_a_blogs_own_gather_never_share_a_feed_path() {
+fn a_shared_gather_and_a_sites_own_gather_never_share_a_feed_path() {
     run_test(async {
         let app = host_app();
         ensure_item_type(app).await;
         let (admin, admin_name) = network_admin(app).await;
-        let (host_one, one, name_one) = seed_blog(app, "bg55-so", admin, true).await;
+        let (host_one, one, name_one) = seed_site(app, "bg55-so", admin, true).await;
         let s = suffix();
         let own_rss = format!("/bg55{s}/own.xml");
         let shared_rss = format!("/bg55{s}/shared.xml");
@@ -659,7 +659,7 @@ fn a_shared_gather_and_a_blogs_own_gather_never_share_a_feed_path() {
             app.state.gather().register_query(own.clone()),
         )
         .await
-        .expect("blog one's own gather");
+        .expect("site one's own gather");
         let shared = listing(&format!("bg55_shared_{s}"), "Shared", &shared_rss);
         delete_gather_later(app, &shared.query_id);
         app.state
@@ -671,7 +671,7 @@ fn a_shared_gather_and_a_blogs_own_gather_never_share_a_feed_path() {
         assert_eq!(app.state.gather().owner_of(&shared.query_id), None);
 
         let mut failures = Vec::new();
-        // A new shared gather on blog one's path (and on its Atom path).
+        // A new shared gather on site one's path (and on its Atom path).
         for (n, path) in [own_rss.clone(), format!("/bg55{s}/own")]
             .into_iter()
             .enumerate()
@@ -685,7 +685,7 @@ fn a_shared_gather_and_a_blogs_own_gather_never_share_a_feed_path() {
                 || !names(&page, &name_one)
             {
                 failures.push(format!(
-                    "shared {path} on the network host: {status}, names {}: {}, blog {name_one}: {}",
+                    "shared {path} on the network host: {status}, names {}: {}, site {name_one}: {}",
                     own.query_id,
                     names(&page, &own.query_id),
                     names(&page, &name_one)
@@ -700,7 +700,7 @@ fn a_shared_gather_and_a_blogs_own_gather_never_share_a_feed_path() {
                 {
                     failures.push(format!(
                         "shared {path} by a network import (dry run {dry_run}) names {} on \
-                         blog {name_one}: {errors:?}",
+                         site {name_one}: {errors:?}",
                         own.query_id
                     ));
                 }
@@ -710,17 +710,17 @@ fn a_shared_gather_and_a_blogs_own_gather_never_share_a_feed_path() {
             }
         }
 
-        // A new gather of blog one's own on the shared gather's path.
+        // A new gather of site one's own on the shared gather's path.
         let new_own = listing(&format!("bg55_new_own_{s}"), "New own", &shared_rss);
         delete_gather_later(app, &new_own.query_id);
         let (status, page) = post_editor(app, Some(&host_one), &cookies_one, &new_own, true).await;
         if status == StatusCode::SEE_OTHER || !names(&page, &shared.query_id) {
-            failures.push(format!("own {shared_rss} on blog one's host: {status}"));
+            failures.push(format!("own {shared_rss} on site one's host: {status}"));
         }
         let dir = config_dir(&[&new_own]);
         let errors = refusals(import(app, Some(&name_one), dir.path(), false).await);
         if !errors.iter().any(|e| e.contains(&shared.query_id)) {
-            failures.push(format!("own {shared_rss} by import --blog: {errors:?}"));
+            failures.push(format!("own {shared_rss} by import --site: {errors:?}"));
         }
         if stored(app, &new_own.query_id).await {
             failures.push("the refused own gather was stored".to_string());
@@ -730,16 +730,16 @@ fn a_shared_gather_and_a_blogs_own_gather_never_share_a_feed_path() {
 }
 
 /// Outside `host` mode every gather is compared with every other: a gather
-/// one blog owns, edited onto the feed path another blog's gather holds, is
+/// one site owns, edited onto the feed path another site's gather holds, is
 /// refused.
 #[test]
-fn outside_host_mode_two_blogs_gathers_still_collide() {
+fn outside_host_mode_two_sites_gathers_still_collide() {
     run_test(async {
         let app = common::shared_app().await;
         ensure_item_type(app).await;
         let (admin, admin_name) = network_admin(app).await;
-        let (_, one, _) = seed_blog(app, "bg55-ss", admin, false).await;
-        let (_, two, _) = seed_blog(app, "bg55-st", admin, false).await;
+        let (_, one, _) = seed_site(app, "bg55-ss", admin, false).await;
+        let (_, two, _) = seed_site(app, "bg55-st", admin, false).await;
         let s = suffix();
         let rss = format!("/bg55{s}/single.xml");
         let first = listing(&format!("bg55_single_one_{s}"), "One", &rss);
@@ -756,7 +756,7 @@ fn outside_host_mode_two_blogs_gathers_still_collide() {
                 app.state.gather().register_query(query.clone()),
             )
             .await
-            .expect("a blog's own gather");
+            .expect("a site's own gather");
         }
         let cookies = login_as(app, None, &admin_name).await;
         let mut moved = second.clone();
@@ -778,17 +778,17 @@ fn outside_host_mode_two_blogs_gathers_still_collide() {
     });
 }
 
-/// A save on one blog's host is compared by that blog's audience whatever
-/// id it names: a create naming another blog's gather, or a shared one,
-/// never reports the other blogs' gathers, and changes nothing.
+/// A save on one site's host is compared by that site's audience whatever
+/// id it names: a create naming another site's gather, or a shared one,
+/// never reports the other sites' gathers, and changes nothing.
 #[test]
-fn a_blogs_form_never_names_another_blogs_gathers() {
+fn a_sites_form_never_names_another_sites_gathers() {
     run_test(async {
         let app = host_app();
         ensure_item_type(app).await;
         let (admin, admin_name) = network_admin(app).await;
-        let (_, one, _) = seed_blog(app, "bg55-xo", admin, true).await;
-        let (host_two, _, _) = seed_blog(app, "bg55-xt", admin, true).await;
+        let (_, one, _) = seed_site(app, "bg55-xo", admin, true).await;
+        let (host_two, _, _) = seed_site(app, "bg55-xt", admin, true).await;
         let s = suffix();
         let first_rss = format!("/bg55{s}/first.xml");
         let taken = format!("/bg55{s}/taken.xml");
@@ -808,7 +808,7 @@ fn a_blogs_form_never_names_another_blogs_gathers() {
                 app.state.gather().register_query(query.clone()),
             )
             .await
-            .expect("blog one's own gather");
+            .expect("site one's own gather");
         }
         app.state
             .gather()
@@ -819,8 +819,8 @@ fn a_blogs_form_never_names_another_blogs_gathers() {
 
         let mut failures = Vec::new();
         for named in [&first, &shared] {
-            // The id of a gather blog two does not own, with a feed path
-            // only blog one's own hidden gather holds.
+            // The id of a gather site two does not own, with a feed path
+            // only site one's own hidden gather holds.
             let mut probe = named.clone();
             probe.display.feed.as_mut().unwrap().path = taken.clone();
             let (status, page) =
@@ -829,7 +829,7 @@ fn a_blogs_form_never_names_another_blogs_gathers() {
             // shows unless a refusal names it.
             if names(&page, &hidden.query_id) {
                 failures.push(format!(
-                    "creating {} on blog two ({status}) reports blog one's gather: {}",
+                    "creating {} on site two ({status}) reports site one's gather: {}",
                     named.query_id,
                     names(&page, &hidden.query_id)
                 ));
@@ -845,7 +845,7 @@ fn a_blogs_form_never_names_another_blogs_gathers() {
             if path.as_deref() != named.display.feed.as_ref().map(|f| f.path.as_str())
                 || stored != app.state.gather().owner_of(&named.query_id)
             {
-                failures.push(format!("{} was changed from blog two", named.query_id));
+                failures.push(format!("{} was changed from site two", named.query_id));
             }
         }
         assert_eq!(app.state.gather().owner_of(&first.query_id), Some(one));
@@ -854,21 +854,21 @@ fn a_blogs_form_never_names_another_blogs_gathers() {
     });
 }
 
-/// `config import` compares by the install's mode, not by whether a blog is
-/// named: on a single site a `--blog` import still meets every gather, and
-/// in `host` mode a network import updating a blog's own gather meets only
-/// that blog's audience, since the gather keeps its owner.
+/// `config import` compares by the install's mode, not by whether a site is
+/// named: on a single site a `--site` import still meets every gather, and
+/// in `host` mode a network import updating a site's own gather meets only
+/// that site's audience, since the gather keeps its owner.
 #[test]
 fn import_compares_by_the_installs_mode() {
     run_test(async {
         let s = suffix();
 
-        // A single site: blog two's import onto blog one's path is refused.
+        // A single site: site two's import onto site one's path is refused.
         let single = common::shared_app().await;
         ensure_item_type(single).await;
         let (admin, _) = network_admin(single).await;
-        let (_, one, _) = seed_blog(single, "bg55-ms", admin, false).await;
-        let (_, _, name_two) = seed_blog(single, "bg55-mt", admin, false).await;
+        let (_, one, _) = seed_site(single, "bg55-ms", admin, false).await;
+        let (_, _, name_two) = seed_site(single, "bg55-mt", admin, false).await;
         let rss = format!("/bg55{s}/single.xml");
         let held = listing(&format!("bg55_m_held_{s}"), "Held", &rss);
         delete_gather_later(single, &held.query_id);
@@ -877,24 +877,24 @@ fn import_compares_by_the_installs_mode() {
             single.state.gather().register_query(held.clone()),
         )
         .await
-        .expect("blog one's own gather");
+        .expect("site one's own gather");
         let incoming = listing(&format!("bg55_m_incoming_{s}"), "Incoming", &rss);
         delete_gather_later(single, &incoming.query_id);
         let dir = config_dir(&[&incoming]);
         let errors = refusals(import(single, Some(&name_two), dir.path(), false).await);
         assert!(
             errors.iter().any(|e| e.contains(&held.query_id)),
-            "a single site's --blog import meets every gather: {errors:?}"
+            "a single site's --site import meets every gather: {errors:?}"
         );
         assert!(!stored(single, &incoming.query_id).await);
 
-        // Host mode: a network import moves blog one's own gather onto the
-        // path blog two's own gather holds; blog one keeps it.
+        // Host mode: a network import moves site one's own gather onto the
+        // path site two's own gather holds; site one keeps it.
         let app = host_app();
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
-        let (_, one, _) = seed_blog(app, "bg55-mo", admin, true).await;
-        let (_, two, _) = seed_blog(app, "bg55-mw", admin, true).await;
+        let (_, one, _) = seed_site(app, "bg55-mo", admin, true).await;
+        let (_, two, _) = seed_site(app, "bg55-mw", admin, true).await;
         let rss = format!("/bg55{s}/hosted.xml");
         let mine = listing(
             &format!("bg55_m_mine_{s}"),
@@ -909,23 +909,23 @@ fn import_compares_by_the_installs_mode() {
                 app.state.gather().register_query(query.clone()),
             )
             .await
-            .expect("a blog's own gather");
+            .expect("a site's own gather");
         }
         let mut moved = mine.clone();
         moved.display.feed.as_mut().unwrap().path = rss.clone();
         let dir = config_dir(&[&moved]);
         import(app, None, dir.path(), true)
             .await
-            .expect("dry run: blog one's gather beside blog two's own path");
+            .expect("dry run: site one's gather beside site two's own path");
         import(app, None, dir.path(), false)
             .await
-            .expect("blog one's gather beside blog two's own path");
+            .expect("site one's gather beside site two's own path");
         let owner: Option<Uuid> =
             sqlx::query_scalar("SELECT tenant_id FROM gather_query WHERE query_id = $1")
                 .bind(&mine.query_id)
                 .fetch_one(&app.db)
                 .await
-                .expect("blog one's gather");
+                .expect("site one's gather");
         assert_eq!(owner, Some(one), "the import keeps the gather's owner");
     });
 }

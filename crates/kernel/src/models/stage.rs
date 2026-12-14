@@ -257,9 +257,9 @@ impl Stage {
     /// try to create it again, colliding on `machine_name`), and make export not
     /// round-trip.
     pub async fn create_with_id(pool: &PgPool, id: Uuid, input: CreateStage) -> Result<Self> {
-        // Stages are the network's workflow, shared by every blog: written on
+        // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_blog_host() {
+        if crate::tenant_scope::on_site_host() {
             anyhow::bail!("stages are changed on the network host only");
         }
         // Validate machine_name format
@@ -379,9 +379,9 @@ impl Stage {
 
     /// Update a stage's label.
     pub async fn update_label(pool: &PgPool, id: Uuid, label: &str) -> Result<bool> {
-        // Stages are the network's workflow, shared by every blog: written on
+        // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_blog_host() {
+        if crate::tenant_scope::on_site_host() {
             anyhow::bail!("stages are changed on the network host only");
         }
         let now = chrono::Utc::now().timestamp();
@@ -404,9 +404,9 @@ impl Stage {
     ///
     /// Validates that `visibility` is one of "internal", "public", or "accessible".
     pub async fn update_visibility(pool: &PgPool, id: Uuid, visibility: &str) -> Result<bool> {
-        // Stages are the network's workflow, shared by every blog: written on
+        // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_blog_host() {
+        if crate::tenant_scope::on_site_host() {
             anyhow::bail!("stages are changed on the network host only");
         }
         // Validate visibility before writing to DB
@@ -458,9 +458,9 @@ impl Stage {
     /// Returns an error when a rule above is broken or the write fails. Returns
     /// `Ok(None)` when no such stage exists.
     pub async fn update(pool: &PgPool, id: Uuid, input: UpdateStage) -> Result<Option<Self>> {
-        // Stages are the network's workflow, shared by every blog: written on
+        // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_blog_host() {
+        if crate::tenant_scope::on_site_host() {
             anyhow::bail!("stages are changed on the network host only");
         }
         let Some(existing) = Self::find_by_id(pool, id).await? else {
@@ -583,9 +583,9 @@ impl Stage {
     /// Also checks for content referencing this stage (items, aliases, menu links,
     /// tiles) and refuses deletion with a descriptive error if any exist.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        // Stages are the network's workflow, shared by every blog: written on
+        // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
-        if crate::tenant_scope::on_blog_host() {
+        if crate::tenant_scope::on_site_host() {
             anyhow::bail!("stages are changed on the network host only");
         }
         if id == LIVE_STAGE_ID {

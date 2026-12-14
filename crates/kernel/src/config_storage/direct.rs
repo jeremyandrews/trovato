@@ -39,7 +39,7 @@ pub struct DirectConfigStorage {
     /// The field kinds the loaded plugins declare, set once at startup
     /// (B314). Shared by every clone.
     field_kinds: Arc<std::sync::OnceLock<crate::content::field_kinds::FieldKinds>>,
-    /// Whether the install resolves blogs by host ([`ConfigStorage::host_mode`]).
+    /// Whether the install resolves sites by host ([`ConfigStorage::host_mode`]).
     host_mode: bool,
 }
 
@@ -55,9 +55,9 @@ impl DirectConfigStorage {
         }
     }
 
-    /// The same storage, for an install that resolves blogs by host (`host`
-    /// mode) when `host_mode`: config import then compares a blog's own
-    /// gathers' feed paths per blog, as the live routes serve them.
+    /// The same storage, for an install that resolves sites by host (`host`
+    /// mode) when `host_mode`: config import then compares a site's own
+    /// gathers' feed paths per site, as the live routes serve them.
     pub fn with_host_mode(mut self, host_mode: bool) -> Self {
         self.host_mode = host_mode;
         self
@@ -76,11 +76,11 @@ impl DirectConfigStorage {
         self
     }
 
-    /// The blog a gather this storage writes for the first time belongs to:
-    /// the `--blog` blog, `None` (shared) otherwise. A stored gather keeps
+    /// The site a gather this storage writes for the first time belongs to:
+    /// the `--site` site, `None` (shared) otherwise. A stored gather keeps
     /// its owner. Config import checks feed paths by the same owner.
     pub fn new_gather_owner() -> Option<Uuid> {
-        crate::tenant_scope::blog_host_tenant()
+        crate::tenant_scope::site_host_tenant()
     }
 
     /// Whether `entity_type` is a table a plugin on disk declares.
@@ -162,8 +162,8 @@ impl DirectConfigStorage {
                 data,
                 status: FileStatus::Permanent,
                 alt_text: file.alt_text.as_deref(),
-                // Under `--blog`, the blog's, its bytes under its prefix.
-                tenant_id: crate::tenant_scope::blog_host_tenant(),
+                // Under `--site`, the site's, its bytes under its prefix.
+                tenant_id: crate::tenant_scope::site_host_tenant(),
                 metadata: MetadataChoice::SiteDefault,
             })
             .await?;
@@ -618,8 +618,8 @@ impl DirectConfigStorage {
     // ---- Variable helpers ----
 
     // Every query here names its tenant: the network's (the default
-    // tenant), or the blog's own settings under `--blog` (BG43a), never the
-    // network's value a blog inherits. A bare `WHERE key = $1` would match
+    // tenant), or the site's own settings under `--site` (BG43a), never the
+    // network's value a site inherits. A bare `WHERE key = $1` would match
     // every tenant's row for that key.
     async fn load_variable(&self, key: &str) -> Result<Option<ConfigEntity>> {
         let value = sqlx::query_scalar::<_, serde_json::Value>(
@@ -638,8 +638,8 @@ impl DirectConfigStorage {
     }
 
     async fn save_variable(&self, key: &str, value: &serde_json::Value) -> Result<()> {
-        if let Some(blog) = crate::tenant_scope::blog_host_tenant() {
-            return crate::models::SiteConfig::set_for_tenant(&self.pool, key, value.clone(), blog)
+        if let Some(site) = crate::tenant_scope::site_host_tenant() {
+            return crate::models::SiteConfig::set_for_tenant(&self.pool, key, value.clone(), site)
                 .await;
         }
         if key == "ai_switch" {
@@ -792,9 +792,9 @@ impl DirectConfigStorage {
         let display_json =
             serde_json::to_value(&query.display).context("failed to serialize display")?;
 
-        // Under `--blog`, a row another blog or the network holds is never
+        // Under `--site`, a row another site or the network holds is never
         // updated here or below (the import checks first; this holds against
-        // a concurrent import too). Outside a blog each upsert is as it was.
+        // a concurrent import too). Outside a site each upsert is as it was.
         let saved = sqlx::query(
             r#"
             INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
@@ -817,7 +817,7 @@ impl DirectConfigStorage {
         .bind(&query.plugin)
         .bind(now)
         .bind(now)
-        // A blog's own gather under `--blog`; shared (`NULL`) otherwise.
+        // A site's own gather under `--site`; shared (`NULL`) otherwise.
         .bind(Self::new_gather_owner())
         .bind(Self::new_gather_owner().is_some())
         .execute(&self.pool)
@@ -902,8 +902,8 @@ impl DirectConfigStorage {
     /// stage (one a plugin migration seeded under a random id, say) takes the
     /// file's id and timestamp, so an exported alias reads back the same from
     /// another install. An alias already stored under this id stays on its
-    /// own blog (an export lists every blog's aliases); a new one goes to the
-    /// writing blog.
+    /// own site (an export lists every site's aliases); a new one goes to the
+    /// writing site.
     async fn save_url_alias(&self, alias: &UrlAlias) -> Result<()> {
         sqlx::query(
             r#"
@@ -1280,7 +1280,7 @@ impl DirectConfigStorage {
                 .as_stored(),
         )
         .bind(crate::tenant_scope::write_tenant())
-        .bind(crate::tenant_scope::blog_host_tenant().is_some())
+        .bind(crate::tenant_scope::site_host_tenant().is_some())
         .execute(&mut *tx)
         .await
         .context("failed to save item")?;
@@ -1403,18 +1403,18 @@ impl DirectConfigStorage {
     /// arrives under the id its file names.
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        // A blog's own role is the blog's, never a config entity: an import
+        // A site's own role is the site's, never a config entity: an import
         // naming its id is refused before anything is written, or the rekey
-        // below would move a network role's grants onto the blog's role.
-        let blog: Option<Option<Uuid>> =
+        // below would move a network role's grants onto the site's role.
+        let site: Option<Option<Uuid>> =
             sqlx::query_scalar("SELECT tenant_id FROM roles WHERE id = $1 FOR UPDATE")
                 .bind(role.id)
                 .fetch_optional(&mut *tx)
                 .await
                 .context("failed to look up the role by id")?;
-        if let Some(Some(_)) = blog {
+        if let Some(Some(_)) = site {
             anyhow::bail!(
-                "role {} is a blog's own role and is not imported as a network role",
+                "role {} is a site's own role and is not imported as a network role",
                 role.id
             );
         }
@@ -1473,7 +1473,7 @@ impl DirectConfigStorage {
 
     async fn delete_role(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
-        // A blog's own role is the blog's, never a config entity.
+        // A site's own role is the site's, never a config entity.
         let r = sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id IS NULL")
             .bind(uuid)
             .execute(&self.pool)
@@ -1665,7 +1665,7 @@ impl DirectConfigStorage {
         .bind(tile.created)
         .bind(tile.changed)
         .bind(crate::tenant_scope::write_tenant())
-        .bind(crate::tenant_scope::blog_host_tenant().is_some())
+        .bind(crate::tenant_scope::site_host_tenant().is_some())
         .execute(&self.pool)
         .await
         .context("failed to save tile")?;
@@ -1738,7 +1738,7 @@ impl DirectConfigStorage {
         .bind(link.created)
         .bind(link.changed)
         .bind(crate::tenant_scope::write_tenant())
-        .bind(crate::tenant_scope::blog_host_tenant().is_some())
+        .bind(crate::tenant_scope::site_host_tenant().is_some())
         .execute(&self.pool)
         .await
         .context("failed to save menu link")?;
@@ -1972,11 +1972,11 @@ impl ConfigStorage for DirectConfigStorage {
     }
 }
 
-/// An upsert that wrote nothing: its id is held by another blog or the
-/// network, which a write under `--blog` never updates.
+/// An upsert that wrote nothing: its id is held by another site or the
+/// network, which a write under `--site` never updates.
 fn held_elsewhere(saved: sqlx::postgres::PgQueryResult, what: &str, id: &str) -> Result<()> {
     if saved.rows_affected() == 0 {
-        anyhow::bail!("{what} '{id}' is stored on another blog or the network");
+        anyhow::bail!("{what} '{id}' is stored on another site or the network");
     }
     Ok(())
 }

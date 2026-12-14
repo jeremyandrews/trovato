@@ -1521,7 +1521,7 @@ fn item_links_show_the_version_they_name() {
 }
 
 /// A staged alias is compared with the Live alias of its own path,
-/// language and blog, not another language's, and not only the aliases a
+/// language and site, not another language's, and not only the aliases a
 /// deletion takes.
 #[test]
 fn an_alias_compares_with_the_live_alias_of_its_path_and_language() {

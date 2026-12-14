@@ -7,12 +7,12 @@ import AxeBuilder from '@axe-core/playwright';
 import { createHash } from 'node:crypto';
 
 const port = process.env.DEMO_PORT || '3000';
-const url = (blog, path = '/') => `http://${blog}.demo.test:${port}${path}`;
+const url = (site, path = '/') => `http://${blog}.demo.test:${port}${path}`;
 
 // The demo's ids: the first 16 bytes of SHA-256 over the row's key
 // (crates/kernel/src/generate/demo.rs).
-function item(blog, title) {
-  const h = createHash('sha256').update(`demo:themes:item:${blog}:${title}`).digest('hex');
+function item(site, title) {
+  const h = createHash('sha256').update(`demo:themes:item:${site}:${title}`).digest('hex');
   return `/item/${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
@@ -135,10 +135,10 @@ test('screenshots', async ({ page }) => {
   test.skip(!process.env.SCREENSHOTS, 'set SCREENSHOTS to write the review images');
   const dir = new URL('../screenshots/bg27fa/', import.meta.url).pathname;
   await page.setViewportSize({ width: 1440, height: 900 });
-  for (const blog of ['sailing', 'family', 'kernel', 'photos', 'magazine']) {
-    const response = await page.goto(url(blog));
-    expect(response?.ok(), `${blog} answered ${response?.status()}`).toBe(true);
-    await page.screenshot({ path: `${dir}${blog}-front-1440.png`, fullPage: true });
+  for (const site of ['sailing', 'family', 'kernel', 'photos', 'magazine']) {
+    const response = await page.goto(url(site));
+    expect(response?.ok(), `${site} answered ${response?.status()}`).toBe(true);
+    await page.screenshot({ path: `${dir}${site}-front-1440.png`, fullPage: true });
   }
   for (const [file, address, width] of [
     ['family-thread-390', family, 390],

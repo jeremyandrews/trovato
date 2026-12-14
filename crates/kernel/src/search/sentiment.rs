@@ -45,7 +45,7 @@ struct Job {
     question: String,
     previous_answer: String,
     /// The scope of the request that asked (hosted tenancy part 6): the
-    /// classification is counted on that blog, and reads its site name.
+    /// classification is counted on that site, and reads its site name.
     scope: Option<crate::tenant_scope::Scope>,
 }
 

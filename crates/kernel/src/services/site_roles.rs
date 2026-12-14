@@ -1,29 +1,29 @@
-//! Blog roles, membership and disabling a blog (hosted tenancy part 8).
+//! Site roles, membership and disabling a site (hosted tenancy part 8).
 //!
-//! A blog role is an ordinary Trovato role (`roles`, `role_permissions`)
-//! that belongs to one blog (`roles.tenant_id`), assigned to that blog's
-//! members on that blog only (`user_tenant_role`). A user's effective roles
+//! A site role is an ordinary Trovato role (`roles`, `role_permissions`)
+//! that belongs to one site (`roles.tenant_id`), assigned to that site's
+//! members on that site only (`user_tenant_role`). A user's effective roles
 //! on a request are their network wide roles plus what they are assigned on
-//! the request's blog ([`crate::permissions::PermissionService`] reads
+//! the request's site ([`crate::permissions::PermissionService`] reads
 //! both), so every permission check, group role mapping and `bypass group
 //! access` read them with no change of their own. See
 //! `docs/design/hosted-tenancy.md`, "Roles".
 //!
-//! Every blog starts with [`OWNER`], [`AUTHOR`] and [`MODERATOR`] (seeded by
-//! [`crate::services::tenant_service::create_blog`]) and may add its own
+//! Every site starts with [`OWNER`], [`AUTHOR`] and [`MODERATOR`] (seeded by
+//! [`crate::services::tenant_service::create_site`]) and may add its own
 //! with [`add_role`]. It also starts with its own [`ANONYMOUS`] and
-//! [`AUTHENTICATED`] roles, which nobody is assigned: on the blog's own host
+//! [`AUTHENTICATED`] roles, which nobody is assigned: on the site's own host
 //! a visitor who is not signed in holds the first and every signed in
 //! account the second, in place of the network's roles of those names
-//! (BG52b). The database seeds them whenever a blog is inserted (the
-//! `blog_implicit_roles` migration's trigger), holding what the network's
-//! roles grant that a blog role may hold, so a new blog lets everyone do
+//! (BG52b). The database seeds them whenever a site is inserted (the
+//! `site_implicit_roles` migration's trigger), holding what the network's
+//! roles grant that a site role may hold, so a new site lets everyone do
 //! what they could before until a grant is taken away with
-//! [`remove_permissions`]. No blog role holds a network only permission
+//! [`remove_permissions`]. No site role holds a network only permission
 //! ([`crate::models::role::is_network_only`]): refused here when granted,
 //! and dropped again when read.
 //!
-//! These functions take a pool, not the server's state, so `trovato blog`
+//! These functions take a pool, not the server's state, so `trovato site`
 //! calls the same ones the admin screens will. Each bumps the generations it
 //! affects; a caller holding a [`crate::permissions::PermissionService`]
 //! clears its own copy at once with `invalidate_all`.
@@ -39,15 +39,15 @@ use crate::models::role::well_known::{
 };
 use crate::models::tenant::{DEFAULT_TENANT_ID, Tenant};
 
-/// The blog role every blog's creator holds: everything on the blog's
+/// The site role every site's creator holds: everything on the site's
 /// content, its members and its groups.
 pub const OWNER: &str = "owner";
-/// The blog role that writes: their own content and comments on it.
+/// The site role that writes: their own content and comments on it.
 pub const AUTHOR: &str = "author";
-/// The blog role that moderates comments.
+/// The site role that moderates comments.
 pub const MODERATOR: &str = "moderator";
 
-/// What [`OWNER`] holds on its blog.
+/// What [`OWNER`] holds on its site.
 pub const OWNER_PERMISSIONS: &[&str] = &[
     "access content",
     "search content",
@@ -81,17 +81,17 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "administer redirects",
     "administer groups",
     "bypass group access",
-    "view own blog mail",
-    "administer blog members",
-    "administer blog item types",
-    "administer blog gathers",
-    "administer blog text formats",
-    "administer blog plugins",
+    "view own site mail",
+    "administer site members",
+    "administer site item types",
+    "administer site gathers",
+    "administer site text formats",
+    "administer site plugins",
     "use filtered_html",
     "use page builder",
 ];
 
-/// What [`AUTHOR`] holds on its blog.
+/// What [`AUTHOR`] holds on its site.
 pub const AUTHOR_PERMISSIONS: &[&str] = &[
     "access content",
     "search content",
@@ -109,7 +109,7 @@ pub const AUTHOR_PERMISSIONS: &[&str] = &[
     "use page builder",
 ];
 
-/// What [`MODERATOR`] holds on its blog.
+/// What [`MODERATOR`] holds on its site.
 pub const MODERATOR_PERMISSIONS: &[&str] = &[
     "access content",
     "administer comments",
@@ -117,43 +117,43 @@ pub const MODERATOR_PERMISSIONS: &[&str] = &[
     "skip comment approval",
 ];
 
-/// The blog role a visitor who is not signed in holds on the blog's own
+/// The site role a visitor who is not signed in holds on the site's own
 /// host, in place of the network's `anonymous user` there.
 pub const ANONYMOUS: &str = ANONYMOUS_ROLE_NAME;
-/// The blog role every signed in account holds on the blog's own host, in
+/// The site role every signed in account holds on the site's own host, in
 /// place of the network's `authenticated user` there.
 pub const AUTHENTICATED: &str = AUTHENTICATED_ROLE_NAME;
 
-/// A blog's two implicit roles, each with the network role it is seeded
-/// from (by the database, when the blog is inserted): held by everyone the
-/// network role is held by, on the blog's own host, and assigned to nobody.
+/// A site's two implicit roles, each with the network role it is seeded
+/// from (by the database, when the site is inserted): held by everyone the
+/// network role is held by, on the site's own host, and assigned to nobody.
 pub const IMPLICIT_ROLES: [(&str, Uuid); 2] = [
     (ANONYMOUS, ANONYMOUS_ROLE_ID),
     (AUTHENTICATED, AUTHENTICATED_ROLE_ID),
 ];
 
-/// Whether `name` is one of a blog's [`IMPLICIT_ROLES`], which nobody is
+/// Whether `name` is one of a site's [`IMPLICIT_ROLES`], which nobody is
 /// assigned.
 pub fn is_implicit(name: &str) -> bool {
     IMPLICIT_ROLES.iter().any(|(implicit, _)| *implicit == name)
 }
 
-/// The roles every blog is created with, and what each holds.
+/// The roles every site is created with, and what each holds.
 pub const SEEDED_ROLES: &[(&str, &[&str])] = &[
     (OWNER, OWNER_PERMISSIONS),
     (AUTHOR, AUTHOR_PERMISSIONS),
     (MODERATOR, MODERATOR_PERMISSIONS),
 ];
 
-/// A blog role's storage key in `roles.name`, which is unique network wide
+/// A site role's storage key in `roles.name`, which is unique network wide
 /// (every plugin migration's `ON CONFLICT (name)` names that key): the role's
-/// name on its blog, then `@` and the blog's id. The name the role is known
-/// by, on its blog and to group types, is `roles.local_name`.
+/// name on its site, then `@` and the site's id. The name the role is known
+/// by, on its site and to group types, is `roles.local_name`.
 fn storage_name(tenant: Uuid, name: &str) -> String {
     format!("{name}@{tenant}")
 }
 
-/// A role name a blog may use: what a role name is anywhere (not empty, no
+/// A role name a site may use: what a role name is anywhere (not empty, no
 /// longer than the column), and no `@`, which the storage key reserves.
 fn validate_role_name(name: &str) -> Result<()> {
     let trimmed = name.trim();
@@ -161,29 +161,29 @@ fn validate_role_name(name: &str) -> Result<()> {
         bail!("a role name may not be empty or start or end with a space");
     }
     if name.len() > 200 || name.contains('@') {
-        bail!("a blog role name is at most 200 bytes and has no `@`");
+        bail!("a site role name is at most 200 bytes and has no `@`");
     }
     Ok(())
 }
 
 /// Refuse every network only permission in `permissions`.
 fn refuse_network_only(tenant: Uuid, permissions: &[&str]) -> Result<()> {
-    // `use <format>` for a format the blog owns is its own, not the network's.
+    // `use <format>` for a format the site owns is its own, not the network's.
     if let Some(p) = permissions
         .iter()
-        .find(|p| is_network_only(p) && !crate::models::role::is_blog_format_permission(tenant, p))
+        .find(|p| is_network_only(p) && !crate::models::role::is_site_format_permission(tenant, p))
     {
-        bail!("{p:?} is a network permission and no blog role may hold it");
+        bail!("{p:?} is a network permission and no site role may hold it");
     }
     Ok(())
 }
 
-/// The blog `machine_name` names. Never the default tenant: that is the
+/// The site `machine_name` names. Never the default tenant: that is the
 /// network itself, whose roles are the network's (`trovato user role-add`).
-pub async fn find_blog(pool: &PgPool, machine_name: &str) -> Result<Tenant> {
+pub async fn find_site(pool: &PgPool, machine_name: &str) -> Result<Tenant> {
     let tenant = Tenant::find_by_machine_name(pool, machine_name)
         .await?
-        .with_context(|| format!("no such blog: {machine_name}"))?;
+        .with_context(|| format!("no such site: {machine_name}"))?;
     if tenant.id == DEFAULT_TENANT_ID {
         bail!("the default tenant is the network itself; its roles are the network's");
     }
@@ -191,7 +191,7 @@ pub async fn find_blog(pool: &PgPool, machine_name: &str) -> Result<Tenant> {
 }
 
 /// Create `name` on `tenant` holding `permissions`, on `conn`. Returns the
-/// role's id. Used by blog creation (in its transaction) and [`add_role`].
+/// role's id. Used by site creation (in its transaction) and [`add_role`].
 pub async fn create_role_in(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
@@ -200,9 +200,9 @@ pub async fn create_role_in(
 ) -> Result<Uuid> {
     validate_role_name(name)?;
     refuse_network_only(tenant, permissions)?;
-    // An existing row of the storage name is this blog's role only when it
-    // belongs to this blog: a network role that happens to hold the name is
-    // never updated, so it can never be given the blog role's permissions.
+    // An existing row of the storage name is this site's role only when it
+    // belongs to this site: a network role that happens to hold the name is
+    // never updated, so it can never be given the site role's permissions.
     let id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO roles (id, name, tenant_id, local_name) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
@@ -214,7 +214,7 @@ pub async fn create_role_in(
     .bind(name)
     .fetch_optional(&mut *conn)
     .await
-    .context("failed to create the blog role")?;
+    .context("failed to create the site role")?;
     let id = id.with_context(|| {
         format!("the role name {name:?} is taken by a network role on this install")
     })?;
@@ -224,10 +224,10 @@ pub async fn create_role_in(
     Ok(id)
 }
 
-/// Seed [`SEEDED_ROLES`] on a new blog and make `owner` a member holding
-/// [`OWNER`], on the blog creation's own transaction. The blog's
-/// [`IMPLICIT_ROLES`] are already there: inserting the blog seeded them.
-pub async fn seed_blog_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uuid) -> Result<()> {
+/// Seed [`SEEDED_ROLES`] on a new site and make `owner` a member holding
+/// [`OWNER`], on the site creation's own transaction. The site's
+/// [`IMPLICIT_ROLES`] are already there: inserting the site seeded them.
+pub async fn seed_site_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uuid) -> Result<()> {
     let mut owner_role = None;
     for (name, permissions) in SEEDED_ROLES {
         let id = create_role_in(conn, tenant, name, permissions).await?;
@@ -249,18 +249,18 @@ pub async fn seed_blog_in(conn: &mut sqlx::PgConnection, tenant: Uuid, owner: Uu
     Ok(())
 }
 
-/// Add a role of the blog's own, or add permissions to one it has: `name`
-/// on the blog `machine_name`, holding `permissions` as well as what it
+/// Add a role of the site's own, or add permissions to one it has: `name`
+/// on the site `machine_name`, holding `permissions` as well as what it
 /// already holds. A network only permission is refused, and nothing is
-/// written. The role is the blog's alone: it grants nothing on any other
-/// blog, and no other blog sees it.
+/// written. The role is the site's alone: it grants nothing on any other
+/// site, and no other site sees it.
 pub async fn add_role(
     pool: &PgPool,
     machine_name: &str,
     name: &str,
     permissions: &[&str],
 ) -> Result<Uuid> {
-    let tenant = find_blog(pool, machine_name).await?;
+    let tenant = find_site(pool, machine_name).await?;
     let mut tx = pool.begin().await?;
     let id = create_role_in(&mut tx, tenant.id, name, permissions).await?;
     tx.commit().await?;
@@ -268,10 +268,10 @@ pub async fn add_role(
     Ok(id)
 }
 
-/// Take `permissions` from the blog `machine_name`'s own role `name`. Returns
-/// how many it held. Only the blog's own role is touched: a network role of
-/// the name is never changed here. Taking `access content` from the blog's
-/// [`ANONYMOUS`] role closes the blog's published items to visitors who are
+/// Take `permissions` from the site `machine_name`'s own role `name`. Returns
+/// how many it held. Only the site's own role is touched: a network role of
+/// the name is never changed here. Taking `access content` from the site's
+/// [`ANONYMOUS`] role closes the site's published items to visitors who are
 /// not signed in; taking it from [`AUTHENTICATED`] as well closes them to
 /// every account that holds no role granting it there. Pages the edge cache
 /// keeps are purged, so none it served before still answers after.
@@ -281,10 +281,10 @@ pub async fn remove_permissions(
     name: &str,
     permissions: &[&str],
 ) -> Result<u64> {
-    let tenant = find_blog(pool, machine_name).await?;
-    let role = role_on_blog(pool, tenant.id, name)
+    let tenant = find_site(pool, machine_name).await?;
+    let role = role_on_site(pool, tenant.id, name)
         .await?
-        .with_context(|| format!("no role {name:?} on blog {machine_name}"))?;
+        .with_context(|| format!("no role {name:?} on site {machine_name}"))?;
     let removed =
         sqlx::query("DELETE FROM role_permissions WHERE role_id = $1 AND permission = ANY($2)")
             .bind(role)
@@ -299,10 +299,10 @@ pub async fn remove_permissions(
     Ok(removed)
 }
 
-/// The id of the blog's own role named `name`, `None` when it has none. A
-/// network role is never assigned on a blog: it is the network's, assigned
+/// The id of the site's own role named `name`, `None` when it has none. A
+/// network role is never assigned on a site: it is the network's, assigned
 /// network wide.
-async fn role_on_blog(pool: &PgPool, tenant: Uuid, name: &str) -> Result<Option<Uuid>> {
+async fn role_on_site(pool: &PgPool, tenant: Uuid, name: &str) -> Result<Option<Uuid>> {
     sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
         .bind(tenant)
         .bind(name)
@@ -312,15 +312,15 @@ async fn role_on_blog(pool: &PgPool, tenant: Uuid, name: &str) -> Result<Option<
 }
 
 /// Add the account named `username_or_email` (its exact username or email
-/// address, either case) to the blog `machine_name` as a member holding
-/// `roles` there: one or more of the blog's own roles.
+/// address, either case) to the site `machine_name` as a member holding
+/// `roles` there: one or more of the site's own roles.
 ///
 /// The answer says nothing about whether such an account exists: an unknown
 /// name and a known one both return `Ok(())`, and both run the same three
 /// statements (the account is resolved once, and each write is conditional
 /// on it, writing nothing for an unknown name), so neither the answer nor
 /// its timing tells one from the other. An empty role list, an unknown role
-/// or an unknown blog is an error, before any account is looked at. The
+/// or an unknown site is an error, before any account is looked at. The
 /// anonymous account is never a member.
 pub async fn add_member(
     pool: &PgPool,
@@ -329,18 +329,18 @@ pub async fn add_member(
     roles: &[&str],
 ) -> Result<()> {
     if roles.is_empty() {
-        bail!("a member holds at least one of the blog's roles");
+        bail!("a member holds at least one of the site's roles");
     }
     if let Some(role) = roles.iter().find(|r| is_implicit(r)) {
-        bail!("{role:?} is held by everyone it names on the blog and is assigned to nobody");
+        bail!("{role:?} is held by everyone it names on the site and is assigned to nobody");
     }
-    let tenant = find_blog(pool, machine_name).await?;
+    let tenant = find_site(pool, machine_name).await?;
     let mut role_ids = Vec::with_capacity(roles.len());
     for role in roles {
         role_ids.push(
-            role_on_blog(pool, tenant.id, role)
+            role_on_site(pool, tenant.id, role)
                 .await?
-                .with_context(|| format!("no role {role:?} on blog {machine_name}"))?,
+                .with_context(|| format!("no role {role:?} on site {machine_name}"))?,
         );
     }
     let mut tx = pool.begin().await?;
@@ -380,17 +380,17 @@ pub async fn add_member(
     .context("failed to assign the member's roles")?;
     tx.commit().await?;
     bump_tenant(CacheKind::Permissions, tenant.id);
-    // The domain directory holds the members of disabled blogs only.
+    // The domain directory holds the members of disabled sites only.
     if !tenant.status {
         bump(CacheKind::TenantDomains);
     }
     Ok(())
 }
 
-/// Remove `user_id` from the blog `machine_name`: their membership and every
+/// Remove `user_id` from the site `machine_name`: their membership and every
 /// role they hold there. Whether they were a member is the answer.
 pub async fn remove_member(pool: &PgPool, machine_name: &str, user_id: Uuid) -> Result<bool> {
-    let tenant = find_blog(pool, machine_name).await?;
+    let tenant = find_site(pool, machine_name).await?;
     let removed = sqlx::query("DELETE FROM user_tenant WHERE user_id = $1 AND tenant_id = $2")
         .bind(user_id)
         .bind(tenant.id)
@@ -406,21 +406,21 @@ pub async fn remove_member(pool: &PgPool, machine_name: &str, user_id: Uuid) -> 
     Ok(removed)
 }
 
-/// One member of a blog, as [`list_members`] shows them.
+/// One member of a site, as [`list_members`] shows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     /// The account.
     pub user_id: Uuid,
     /// Its username.
     pub name: String,
-    /// Its email address: a member's own, shown to the blog it joined.
+    /// Its email address: a member's own, shown to the site it joined.
     pub mail: String,
-    /// The names of the roles it holds on the blog.
+    /// The names of the roles it holds on the site.
     pub roles: Vec<String>,
 }
 
-/// The active members of the blog `tenant` and their roles there, by name:
-/// read from the blog's `user_tenant` rows only, never from the network's
+/// The active members of the site `tenant` and their roles there, by name:
+/// read from the site's `user_tenant` rows only, never from the network's
 /// account list.
 pub async fn list_members(pool: &PgPool, tenant: Uuid) -> Result<Vec<Member>> {
     let rows = sqlx::query_as::<_, (Uuid, String, String, Option<Vec<String>>)>(
@@ -437,7 +437,7 @@ pub async fn list_members(pool: &PgPool, tenant: Uuid) -> Result<Vec<Member>> {
     .bind(tenant)
     .fetch_all(pool)
     .await
-    .context("failed to list the blog's members")?;
+    .context("failed to list the site's members")?;
     Ok(rows
         .into_iter()
         .map(|(user_id, name, mail, roles)| Member {
@@ -449,7 +449,7 @@ pub async fn list_members(pool: &PgPool, tenant: Uuid) -> Result<Vec<Member>> {
         .collect())
 }
 
-/// The names of the blog `tenant`'s own roles, by name. Another blog's are
+/// The names of the site `tenant`'s own roles, by name. Another site's are
 /// never listed.
 pub async fn list_roles(pool: &PgPool, tenant: Uuid) -> Result<Vec<String>> {
     sqlx::query_scalar(
@@ -459,28 +459,61 @@ pub async fn list_roles(pool: &PgPool, tenant: Uuid) -> Result<Vec<String>> {
     .bind(tenant)
     .fetch_all(pool)
     .await
-    .context("failed to list the blog's roles")
+    .context("failed to list the site's roles")
 }
 
-/// Disable (`enabled = false`) or enable the blog `machine_name`.
+/// Disable (`enabled = false`) or enable the site `machine_name`.
 ///
-/// A disabled blog answers `503` "not available" to everyone but its own
-/// members (`crate::middleware::tenant::refuse_on_disabled_blog`). The change
-/// bumps the domain map's generation, which carries which blogs are
+/// A disabled site answers `503` "not available" to everyone but its own
+/// members (`crate::middleware::tenant::refuse_on_disabled_site`). The change
+/// bumps the domain map's generation, which carries which sites are
 /// disabled and who their members are, so every server applies it at once,
-/// with no restart. Returns whether the blog's state changed.
+/// with no restart. Returns whether the site's state changed.
 pub async fn set_enabled(pool: &PgPool, machine_name: &str, enabled: bool) -> Result<bool> {
-    let tenant = find_blog(pool, machine_name).await?;
+    let tenant = find_site(pool, machine_name).await?;
     let changed = sqlx::query("UPDATE tenant SET status = $2 WHERE id = $1 AND status <> $2")
         .bind(tenant.id)
         .bind(enabled)
         .execute(pool)
         .await
-        .context("failed to change the blog's state")?
+        .context("failed to change the site's state")?
         .rows_affected()
         > 0;
     bump(CacheKind::TenantDomains);
     Ok(changed)
+}
+
+/// The migration that renamed every permission naming a site a blog (BG69).
+#[cfg(test)]
+pub(crate) const SITE_RENAME_MIGRATION: &str =
+    include_str!("../../migrations/20261231003100_incompatible_site_replaces_blog.sql");
+
+/// `sql` (an applied migration's text) with every permission name the BG69
+/// migration renames written as that migration leaves it, so a test can
+/// compare what an older migration granted with what the code grants today.
+///
+/// # Panics
+///
+/// If the BG69 migration renames no permission.
+#[cfg(test)]
+pub(crate) fn with_site_permission_names(sql: &str) -> String {
+    let mut out = sql.to_string();
+    let mut renamed = 0;
+    for line in SITE_RENAME_MIGRATION.lines() {
+        let Some(rest) = line.strip_prefix("UPDATE role_permissions SET permission = '") else {
+            continue;
+        };
+        let Some((new, rest)) = rest.split_once("' WHERE permission = '") else {
+            continue;
+        };
+        let Some(old) = rest.strip_suffix("';") else {
+            continue;
+        };
+        out = out.replace(&format!("'{old}'"), &format!("'{new}'"));
+        renamed += 1;
+    }
+    assert!(renamed > 0, "the BG69 migration renames no permission");
+    out
 }
 
 #[cfg(test)]
@@ -519,17 +552,19 @@ mod tests {
         );
     }
 
-    /// Blogs that existed before blog roles get them from the migration,
+    /// Sites that existed before site roles get them from the migration,
     /// which lists the seeded roles in SQL: the two lists must agree, or an
-    /// existing blog's owner holds something other than a new blog's owner.
+    /// existing site's owner holds something other than a new site's owner.
     #[test]
-    fn the_migration_seeds_existing_blogs_with_the_same_roles() {
+    fn the_migration_seeds_existing_sites_with_the_same_roles() {
         const PART_NINE: [&str; 3] = [
-            "administer blog item types",
-            "administer blog gathers",
-            "administer blog text formats",
+            "administer site item types",
+            "administer site gathers",
+            "administer site text formats",
         ];
-        let migration = include_str!("../../migrations/20261231000500_blog_roles.sql");
+        let migration = with_site_permission_names(include_str!(
+            "../../migrations/20261231000500_blog_roles.sql"
+        ));
         let seeded: std::collections::BTreeSet<(String, String)> = migration
             .lines()
             .filter_map(|line| {
@@ -544,17 +579,19 @@ mod tests {
             .flat_map(|(role, permissions)| {
                 permissions
                     .iter()
-                    // Granted to existing blogs' owners by the part 9
+                    // Granted to existing sites' owners by the part 9
                     // migration, checked below.
                     .filter(|p| !PART_NINE.contains(p))
-                    // Granted to existing blogs' owners by the part 10
-                    // migration, checked in `plugin::blog_plugins`.
-                    .filter(|p| **p != crate::plugin::blog_plugins::ADMINISTER_BLOG_PLUGINS)
+                    // Granted to existing sites' owners by the part 10
+                    // migration, checked in `plugin::site_plugins`.
+                    .filter(|p| **p != crate::plugin::site_plugins::ADMINISTER_SITE_PLUGINS)
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
         assert_eq!(seeded, expected);
-        let part_nine = include_str!("../../migrations/20261231001000_blog_item_type.sql");
+        let part_nine = with_site_permission_names(include_str!(
+            "../../migrations/20261231001000_blog_item_type.sql"
+        ));
         for p in PART_NINE {
             assert!(part_nine.contains(&format!("('{p}')")), "{p}");
             assert!(OWNER_PERMISSIONS.contains(&p));
@@ -566,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blog_role_name_has_no_at_sign() {
+    fn a_site_role_name_has_no_at_sign() {
         assert!(validate_role_name("editor").is_ok());
         assert!(validate_role_name("editor@x").is_err());
         assert!(validate_role_name("").is_err());

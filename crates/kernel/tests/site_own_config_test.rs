@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! A hosted blog's own name, slogan, front page and plugin settings (BG52a,
-//! `docs/design/hosted-tenancy.md`, "What a blog's config holds").
+//! A hosted site's own name, slogan, front page and plugin settings (BG52a,
+//! `docs/design/hosted-tenancy.md`, "What a site's config holds").
 //!
-//! `trovato config import --blog` stores `site_name`, `site_slogan`,
+//! `trovato config import --site` stores `site_name`, `site_slogan`,
 //! `site_front_page` and the `plugin.<plugin>.<key>` variables of a plugin
-//! the blog runs on the blog, and skips every other setting; the blog's pages
+//! the site runs on the site, and skips every other setting; the site's pages
 //! show its name and slogan, its `/` serves its own front page (or its own
 //! promoted items, never the network's front page), its plugins read their
 //! own settings, and mail sent from it names it.
@@ -146,7 +146,7 @@ fn scope_of(tenant: Uuid) -> Scope {
 static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
 
 /// The fixture item type, for the length of the calling test. Called before
-/// any blog is seeded, so its cleanup runs after theirs.
+/// any site is seeded, so its cleanup runs after theirs.
 async fn ensure_item_type(app: &TestApp) {
     let mut users = TYPE_USERS.lock().await;
     *users += 1;
@@ -190,12 +190,12 @@ async fn ensure_item_type(app: &TestApp) {
     drop(users);
 }
 
-/// A blog made through the production service, with its own domain; every
+/// A site made through the production service, with its own domain; every
 /// row a test put on it is removed with it. Returns its host, id and
 /// machine name.
-async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, String) {
+async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, String) {
     let machine_name = format!("{label}-{}", suffix());
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine_name,
@@ -205,7 +205,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, St
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -263,7 +263,7 @@ async fn network_admin(app: &TestApp) -> (Uuid, String) {
 /// The session cookies of `name` signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
     // An account belongs to one tenant and signs in on its host only: one
-    // signed in on a blog's host is that blog's.
+    // signed in on a site's host is that site's.
     app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
     let ip = common::test_ip_for(name);
@@ -307,9 +307,9 @@ async fn page(
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// A published item on `tenant`'s blog.
+/// A published item on `tenant`'s site.
 async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid, promote: bool) -> Uuid {
-    // Content names an author of its own blog.
+    // Content names an author of its own site.
     let author = app.account_on(tenant, author).await;
     tenant_scope::scope(scope_of(tenant), async {
         app.state
@@ -352,15 +352,15 @@ fn variable_file(key: &str, value: serde_json::Value) -> (String, serde_json::Va
     )
 }
 
-/// `trovato config import <dir> --blog <machine_name>`.
+/// `trovato config import <dir> --site <machine_name>`.
 async fn import_into(
     app: &TestApp,
     machine_name: &str,
     dir: &std::path::Path,
 ) -> config_yaml::ConfigOpResult {
-    let scope = tenant_scope::of_blog(&app.db, machine_name)
+    let scope = tenant_scope::of_site(&app.db, machine_name)
         .await
-        .expect("the blog's scope");
+        .expect("the site's scope");
     let storage = DirectConfigStorage::new(app.db.clone());
     tenant_scope::scope(
         scope,
@@ -370,11 +370,11 @@ async fn import_into(
     .unwrap_or_else(|e| panic!("import into {machine_name}: {e:#}"))
 }
 
-/// `trovato config export <dir> --blog <machine_name>`.
+/// `trovato config export <dir> --site <machine_name>`.
 async fn export_from(app: &TestApp, machine_name: &str, dir: &std::path::Path) {
-    let scope = tenant_scope::of_blog(&app.db, machine_name)
+    let scope = tenant_scope::of_site(&app.db, machine_name)
         .await
-        .expect("the blog's scope");
+        .expect("the site's scope");
     let storage = DirectConfigStorage::new(app.db.clone());
     tenant_scope::scope(
         scope,
@@ -404,7 +404,7 @@ fn remove_keys_later(app: &TestApp, keys: Vec<String>) {
 }
 
 /// A plugin enabled on the network for the length of the test, which every
-/// blog runs (no blog policy: required).
+/// site runs (no site policy: required).
 async fn enabled_plugin(app: &TestApp, name: &str) {
     trovato_kernel::plugin::status::install_plugin(&app.db, name, "1.0.0")
         .await
@@ -418,20 +418,20 @@ async fn enabled_plugin(app: &TestApp, name: &str) {
     });
 }
 
-/// `config import --blog one` of a directory holding a name, a slogan, a
-/// front page, a variable of a plugin blog one runs, one of a plugin it does
-/// not run, and `site_mail`: the first four are stored on blog one, the last
+/// `config import --site one` of a directory holding a name, a slogan, a
+/// front page, a variable of a plugin site one runs, one of a plugin it does
+/// not run, and `site_mail`: the first four are stored on site one, the last
 /// two are skipped with warnings naming them, nothing reaches the network or
-/// blog two; a second import changes nothing, and so does importing blog
+/// site two; a second import changes nothing, and so does importing site
 /// one's export, which holds the four.
 #[test]
-fn a_blog_import_stores_its_name_slogan_front_page_and_plugin_settings() {
+fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
     run_test(async {
         let app = app();
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
-        let (_, one, one_name) = seed_blog(app, "bg52a-imp1", admin).await;
-        let (_, two, _) = seed_blog(app, "bg52a-imp2", admin).await;
+        let (_, one, one_name) = seed_site(app, "bg52a-imp1", admin).await;
+        let (_, two, _) = seed_site(app, "bg52a-imp2", admin).await;
         let m = suffix();
         let runs = format!("bg52a_runs_{m}");
         let absent = format!("bg52a_absent_{m}");
@@ -466,12 +466,12 @@ fn a_blog_import_stores_its_name_slogan_front_page_and_plugin_settings() {
         for (key, value) in &stored {
             let own = own_value(app, one, key).await;
             if own.as_ref() != Some(value) {
-                failures.push(format!("{key}: blog one holds {own:?}, expected {value}"));
+                failures.push(format!("{key}: site one holds {own:?}, expected {value}"));
             }
         }
         for (key, _) in &skipped {
             if own_value(app, one, key).await.is_some() {
-                failures.push(format!("{key}: stored on blog one"));
+                failures.push(format!("{key}: stored on site one"));
             }
         }
         if !result
@@ -491,7 +491,7 @@ fn a_blog_import_stores_its_name_slogan_front_page_and_plugin_settings() {
                 result.warnings
             ));
         }
-        // Nothing of the file reached the network or blog two.
+        // Nothing of the file reached the network or site two.
         let values: Vec<serde_json::Value> = stored
             .iter()
             .chain(skipped.iter())
@@ -509,7 +509,7 @@ fn a_blog_import_stores_its_name_slogan_front_page_and_plugin_settings() {
         .expect("rows elsewhere");
         if !elsewhere.is_empty() {
             failures.push(format!(
-                "written outside blog one (network {DEFAULT_TENANT_ID}, two {two}): {elsewhere:?}"
+                "written outside site one (network {DEFAULT_TENANT_ID}, two {two}): {elsewhere:?}"
             ));
         }
 
@@ -542,18 +542,18 @@ fn a_blog_import_stores_its_name_slogan_front_page_and_plugin_settings() {
     });
 }
 
-/// A plugin enabled on the network but offered per blog
-/// (`blog_choice`), enabled on blog one only: its variable imports into
-/// blog one and is exported from it, and is skipped on blog two naming the
-/// plugin, in an import and in an export of a row blog two holds.
+/// A plugin enabled on the network but offered per site
+/// (`site_choice`), enabled on site one only: its variable imports into
+/// site one and is exported from it, and is skipped on site two naming the
+/// plugin, in an import and in an export of a row site two holds.
 #[test]
-fn a_plugin_variable_follows_the_blogs_own_plugin_choice() {
-    use trovato_kernel::plugin::blog_plugins::{self, BlogPolicy};
+fn a_plugin_variable_follows_the_sites_own_plugin_choice() {
+    use trovato_kernel::plugin::site_plugins::{self, SitePolicy};
     run_test(async {
         let app = app();
         let (admin, _) = network_admin(app).await;
-        let (_, one, one_name) = seed_blog(app, "bg52a-choice1", admin).await;
-        let (_, two, two_name) = seed_blog(app, "bg52a-choice2", admin).await;
+        let (_, one, one_name) = seed_site(app, "bg52a-choice1", admin).await;
+        let (_, two, two_name) = seed_site(app, "bg52a-choice2", admin).await;
         let plugin = format!("bg52a_choice_{}", suffix());
         enabled_plugin(app, &plugin).await;
         {
@@ -561,19 +561,19 @@ fn a_plugin_variable_follows_the_blogs_own_plugin_choice() {
             defer_cleanup(move || async move {
                 for sql in [
                     "DELETE FROM plugin_tenant WHERE plugin = $1",
-                    "DELETE FROM plugin_blog_policy WHERE plugin = $1",
+                    "DELETE FROM plugin_site_policy WHERE plugin = $1",
                 ] {
                     let _ = sqlx::query(sql).bind(&plugin).execute(&db).await;
                 }
-                let _ = blog_plugins::reload(&db).await;
+                let _ = site_plugins::reload(&db).await;
             });
         }
-        blog_plugins::set_policy(&app.db, &plugin, BlogPolicy::BlogChoice)
+        site_plugins::set_policy(&app.db, &plugin, SitePolicy::SiteChoice)
             .await
-            .expect("offer the plugin per blog");
-        blog_plugins::set_for_blog(&app.db, &one_name, &plugin, true)
+            .expect("offer the plugin per site");
+        site_plugins::set_for_site(&app.db, &one_name, &plugin, true)
             .await
-            .expect("enable the plugin on blog one");
+            .expect("enable the plugin on site one");
         let key = format!("plugin.{plugin}.x");
         remove_keys_later(app, vec![key.clone()]);
         let dir = config_dir(&[variable_file(&key, json!("chosen"))]);
@@ -582,7 +582,7 @@ fn a_plugin_variable_follows_the_blogs_own_plugin_choice() {
         let on_one = import_into(app, &one_name, dir.path()).await;
         if on_one.total() != 1 || own_value(app, one, &key).await != Some(json!("chosen")) {
             failures.push(format!(
-                "blog one did not take its plugin's variable: {on_one:?}"
+                "site one did not take its plugin's variable: {on_one:?}"
             ));
         }
         let on_two = import_into(app, &two_name, dir.path()).await;
@@ -592,40 +592,40 @@ fn a_plugin_variable_follows_the_blogs_own_plugin_choice() {
             || own_value(app, two, &key).await.is_some()
         {
             failures.push(format!(
-                "blog two took a plugin it does not run: {on_two:?}"
+                "site two took a plugin it does not run: {on_two:?}"
             ));
         }
 
         let out = tempfile::tempdir().expect("export dir");
         export_from(app, &one_name, out.path()).await;
         if !out.path().join(format!("variable.{key}.yml")).exists() {
-            failures.push("blog one's plugin variable not exported".to_string());
+            failures.push("site one's plugin variable not exported".to_string());
         }
-        // A row blog two holds for a plugin it does not run (left from
+        // A row site two holds for a plugin it does not run (left from
         // before the plugin was switched off there) is not exported.
         SiteConfig::set_for_tenant(&app.db, &key, json!("left over"), two)
             .await
-            .expect("blog two's row");
+            .expect("site two's row");
         let out = tempfile::tempdir().expect("export dir");
         export_from(app, &two_name, out.path()).await;
         if out.path().join(format!("variable.{key}.yml")).exists() {
-            failures.push("blog two exported a plugin it does not run".to_string());
+            failures.push("site two exported a plugin it does not run".to_string());
         }
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
 
-/// Blog one's pages (its front page, an item, the 404 page, the sign in
-/// page) show the name and slogan imported into it; blog two's and the
-/// network host's show the network's name, never blog one's.
+/// Site one's pages (its front page, an item, the 404 page, the sign in
+/// page) show the name and slogan imported into it; site two's and the
+/// network host's show the network's name, never site one's.
 #[test]
-fn a_blogs_pages_show_its_own_name_and_slogan() {
+fn a_sites_pages_show_its_own_name_and_slogan() {
     run_test(async {
         let app = app();
         ensure_item_type(app).await;
         let (admin, admin_name) = network_admin(app).await;
-        let (host_one, one, one_name) = seed_blog(app, "bg52a-name1", admin).await;
-        let (host_two, two, _) = seed_blog(app, "bg52a-name2", admin).await;
+        let (host_one, one, one_name) = seed_site(app, "bg52a-name1", admin).await;
+        let (host_two, two, _) = seed_site(app, "bg52a-name2", admin).await;
         let m = suffix();
         let (name, slogan) = (format!("BG52a Named {m}"), format!("Slogan named {m}"));
         let front = item_on(app, one, &format!("BG52a named front {m}"), admin, false).await;
@@ -668,11 +668,11 @@ fn a_blogs_pages_show_its_own_name_and_slogan() {
         ] {
             let (got, body) = page(app, &host_one, &path, cookies).await;
             if got != status {
-                failures.push(format!("blog one {what} {path}: {got}"));
+                failures.push(format!("site one {what} {path}: {got}"));
             }
             for shown in [&name, &slogan] {
                 if !body.contains(shown.as_str()) {
-                    failures.push(format!("blog one {what} {path} does not show {shown:?}"));
+                    failures.push(format!("site one {what} {path} does not show {shown:?}"));
                 }
             }
         }
@@ -680,7 +680,7 @@ fn a_blogs_pages_show_its_own_name_and_slogan() {
         for (host, label, cookies, item_path) in [
             (
                 host_two.as_str(),
-                "blog two",
+                "site two",
                 two_cookies.as_str(),
                 format!("/item/{two_item}"),
             ),
@@ -699,7 +699,7 @@ fn a_blogs_pages_show_its_own_name_and_slogan() {
             ] {
                 let (_, body) = page(app, host, &path, cookies).await;
                 if body.contains(&name) || body.contains(&slogan) {
-                    failures.push(format!("{label} {path} shows blog one's name or slogan"));
+                    failures.push(format!("{label} {path} shows site one's name or slogan"));
                 }
                 if !body.contains(&network_name) {
                     failures.push(format!(
@@ -712,18 +712,18 @@ fn a_blogs_pages_show_its_own_name_and_slogan() {
     });
 }
 
-/// Blog one's `/` serves the front page imported into it, and a write to it
-/// takes effect on the next request; blog two, with none configured, serves
-/// its own promoted items, never blog one's front page nor the network's;
-/// the network host never serves blog one's.
+/// Site one's `/` serves the front page imported into it, and a write to it
+/// takes effect on the next request; site two, with none configured, serves
+/// its own promoted items, never site one's front page nor the network's;
+/// the network host never serves site one's.
 #[test]
-fn each_blog_serves_its_own_front_page() {
+fn each_site_serves_its_own_front_page() {
     run_test(async {
         let app = app();
         ensure_item_type(app).await;
         let (admin, admin_name) = network_admin(app).await;
-        let (host_one, one, one_name) = seed_blog(app, "bg52a-front1", admin).await;
-        let (host_two, two, _) = seed_blog(app, "bg52a-front2", admin).await;
+        let (host_one, one, one_name) = seed_site(app, "bg52a-front1", admin).await;
+        let (host_two, two, _) = seed_site(app, "bg52a-front2", admin).await;
         let m = suffix();
         let first = format!("BG52a first front {m}");
         let second = format!("BG52a second front {m}");
@@ -750,23 +750,23 @@ fn each_blog_serves_its_own_front_page() {
 
         let (status, body) = page(app, &host_one, "/", Some(&one_cookies)).await;
         if status != StatusCode::OK || !body.contains(&first) {
-            failures.push(format!("blog one's / is not its front page: {status}"));
+            failures.push(format!("site one's / is not its front page: {status}"));
         }
         let (status, body) = page(app, &host_two, "/", Some(&two_cookies)).await;
         if status != StatusCode::OK || !body.contains(&promoted_two) {
             failures.push(format!(
-                "blog two's / does not list its own promoted item: {status}"
+                "site two's / does not list its own promoted item: {status}"
             ));
         }
         if body.contains(&first) {
-            failures.push("blog two's / serves blog one's front page".to_string());
+            failures.push("site two's / serves site one's front page".to_string());
         }
         let (_, body) = page(app, NETWORK_HOST, "/", Some(&network_cookies)).await;
         if body.contains(&first) || body.contains(&promoted_two) {
-            failures.push("the network host's / serves a blog's front page".to_string());
+            failures.push("the network host's / serves a site's front page".to_string());
         }
 
-        // A write to blog one's front page takes effect on the next request
+        // A write to site one's front page takes effect on the next request
         // once the write's cache generation bump has landed.
         SiteConfig::set_for_tenant(
             &app.db,
@@ -775,27 +775,27 @@ fn each_blog_serves_its_own_front_page() {
             one,
         )
         .await
-        .expect("set blog one's front page");
+        .expect("set site one's front page");
         common::settle_cache_generations().await;
         let (status, body) = page(app, &host_one, "/", Some(&one_cookies)).await;
         if status != StatusCode::OK || !body.contains(&second) || body.contains(&first) {
-            failures.push(format!("blog one's / did not follow the write: {status}"));
+            failures.push(format!("site one's / did not follow the write: {status}"));
         }
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
 
-/// A plugin variable imported into blog one is what the plugin reads there
-/// through the `variables` host interface; on blog two, which holds none,
+/// A plugin variable imported into site one is what the plugin reads there
+/// through the `variables` host interface; on site two, which holds none,
 /// it reads the network's.
 #[test]
-fn a_plugin_reads_its_blogs_own_settings() {
+fn a_plugin_reads_its_sites_own_settings() {
     run_test(async {
         let app = app();
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
-        let (_, one, one_name) = seed_blog(app, "bg52a-var1", admin).await;
-        let (_, two, _) = seed_blog(app, "bg52a-var2", admin).await;
+        let (_, one, one_name) = seed_site(app, "bg52a-var1", admin).await;
+        let (_, two, _) = seed_site(app, "bg52a-var2", admin).await;
         enabled_plugin(app, JOB_PLUGIN).await;
         let step_key = format!("plugin.{JOB_PLUGIN}.step");
         let answer_key = format!("plugin.{JOB_PLUGIN}.cron_result");
@@ -814,7 +814,7 @@ fn a_plugin_reads_its_blogs_own_settings() {
             config_dir(&[variable_file(&step_key, step(&one_nonce))]).path(),
         )
         .await;
-        assert_eq!(result.total(), 1, "blog one's step imported: {result:?}");
+        assert_eq!(result.total(), 1, "site one's step imported: {result:?}");
 
         let answer_on = |tenant: Uuid| {
             let db = app.db.clone();
@@ -838,31 +838,31 @@ fn a_plugin_reads_its_blogs_own_settings() {
             .await;
             assert!(ran.is_some(), "tap_cron was dispatched on {tenant}");
         }
-        let one_answer = answer_on(one).await.expect("blog one answered");
-        let two_answer = answer_on(two).await.expect("blog two answered");
+        let one_answer = answer_on(one).await.expect("site one answered");
+        let two_answer = answer_on(two).await.expect("site two answered");
         assert_eq!(
             one_answer["nonce"],
             json!(one_nonce),
-            "blog one read its own step"
+            "site one read its own step"
         );
         assert_eq!(
             two_answer["nonce"],
             json!(network_nonce),
-            "blog two read the network's step"
+            "site two read the network's step"
         );
     });
 }
 
-/// Mail queued from a request on blog one (a password reset) names blog one
+/// Mail queued from a request on site one (a password reset) names site one
 /// in its sender name and subject.
 #[test]
-fn mail_from_a_blog_request_names_the_blog() {
+fn mail_from_a_site_request_names_the_site() {
     run_test(async {
         let fixture = fixture();
         let app = &fixture.app;
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
-        let (host_one, _, one_name) = seed_blog(app, "bg52a-mail1", admin).await;
+        let (host_one, _, one_name) = seed_site(app, "bg52a-mail1", admin).await;
         let m = suffix();
         let name = format!("BG52a Mail {m}");
         import_into(
@@ -874,7 +874,7 @@ fn mail_from_a_blog_request_names_the_blog() {
         let reader = format!("bg52a_reader_{m}");
         let email = format!("{reader}@bg52a.example.test");
         app.create_test_user(&reader, PASSWORD, &email).await;
-        // The reader is an account of blog one: the reset finds it there only.
+        // The reader is an account of site one: the reset finds it there only.
         app.put_account_on_host(&reader, &host_one).await;
         {
             let db = app.db.clone();
@@ -931,14 +931,14 @@ fn mail_from_a_blog_request_names_the_blog() {
             .lines()
             .find(|l| l.to_ascii_lowercase().starts_with("from:"))
             .unwrap_or_default();
-        assert!(from.contains(&name), "the sender names blog one: {from:?}");
+        assert!(from.contains(&name), "the sender names site one: {from:?}");
         let subject = data
             .lines()
             .find(|l| l.to_ascii_lowercase().starts_with("subject:"))
             .unwrap_or_default();
         assert!(
             subject.contains(&name),
-            "the subject names blog one: {subject:?}"
+            "the subject names site one: {subject:?}"
         );
     });
 }

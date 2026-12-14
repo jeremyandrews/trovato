@@ -519,7 +519,7 @@ pub struct FeedPathCollision<'a> {
 
 impl FeedPathCollision<'_> {
     /// The refusal, with `place` written after the other gather's name
-    /// (`" on this blog"`, `" on blog 'x'"`, or empty for a shared gather,
+    /// (`" on this site"`, `" on site 'x'"`, or empty for a shared gather,
     /// whose message reads as it always has).
     pub fn message(&self, place: &str) -> String {
         let (path, other) = (&self.path, &self.other.query_id);
@@ -1025,7 +1025,7 @@ async fn serve_feed(
         return (StatusCode::NOT_FOUND, "Feed not found").into_response();
     }
 
-    // The blog's own address (hosted tenancy part 5), `SITE_URL` on a single
+    // The site's own address (hosted tenancy part 5), `SITE_URL` on a single
     // site; never the request's `Host`.
     let site_url = state.base_url().into_owned();
     let rows: Vec<&serde_json::Value> = result.items.iter().take(config.items as usize).collect();
@@ -2107,7 +2107,7 @@ mod tests {
     }
 
     /// BG55: a message says where the other gather lives, when it is a
-    /// blog's own; a shared one reads as before.
+    /// site's own; a shared one reads as before.
     #[test]
     fn a_collision_message_says_where_the_other_gather_lives() {
         let own = query("own", "Own", Some(feed("/own/feed")));
@@ -2122,16 +2122,16 @@ mod tests {
             "Feed path /own/feed is already the feed path of gather 'own'. Rename one of the two."
         );
         assert_eq!(
-            same[0].message(" on this blog"),
-            "Feed path /own/feed is already the feed path of gather 'own' on this blog. Rename \
+            same[0].message(" on this site"),
+            "Feed path /own/feed is already the feed path of gather 'own' on this site. Rename \
              one of the two."
         );
         let atom = feed_path_collisions("mine", &display(feed("/own/feed.xml")), [&own]);
         assert_eq!(atom.len(), 1, "{atom:?}");
         assert!(
             atom[0]
-                .message(" on blog 'one'")
-                .contains("gather 'own' on blog 'one' already gives"),
+                .message(" on site 'one'")
+                .contains("gather 'own' on site 'one' already gives"),
             "{atom:?}"
         );
         let crossed = FeedPathCollision {
@@ -2146,8 +2146,8 @@ mod tests {
             "Feed path /x collides with gather 'own''s feed path /own/feed. Rename one of the two."
         );
         assert_eq!(
-            crossed.message(" on blog 'one'"),
-            "Feed path /x collides with the feed path /own/feed of gather 'own' on blog 'one'. \
+            crossed.message(" on site 'one'"),
+            "Feed path /x collides with the feed path /own/feed of gather 'own' on site 'one'. \
              Rename one of the two."
         );
         let feedless = QueryDisplay::default();

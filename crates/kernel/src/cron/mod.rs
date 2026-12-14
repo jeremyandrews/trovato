@@ -210,7 +210,7 @@ struct ClaimedJob {
     attempts: i32,
     /// Attempt bound after which the job is dead-lettered.
     max_attempts: i32,
-    /// The blog the job was enqueued from, `None` for a network wide job: the
+    /// The site the job was enqueued from, `None` for a network wide job: the
     /// job runs on it ([`crate::tenant_scope::for_job`]).
     tenant_id: Option<uuid::Uuid>,
 }
@@ -344,7 +344,7 @@ pub const QUEUE_DRAIN_LEFT_TO_RUNNER: &str = "queue drain: left to the resident 
 
 /// Whether the static (Pagefind) search index is off under `resolution`: in
 /// `host` tenancy mode it is (hosted tenancy part 6), since the one bundle
-/// would hold every blog's items and be served on every blog's host.
+/// would hold every site's items and be served on every site's host.
 pub fn static_index_off(resolution: crate::middleware::TenantResolution) -> bool {
     resolution == crate::middleware::TenantResolution::Host
 }
@@ -704,8 +704,8 @@ async fn run_queue_job_inner(
         .limits()
         .background_tap_epoch_deadline_secs;
     let started = std::time::Instant::now();
-    // On the blog the job was enqueued from, so every host call the worker
-    // makes reads and writes that blog's rows (hosted tenancy part 4).
+    // On the site the job was enqueued from, so every host call the worker
+    // makes reads and writes that site's rows (hosted tenancy part 4).
     let outcome = crate::tenant_scope::for_job(
         job.tenant_id,
         dispatcher.dispatch_to_plugin_outcome("tap_queue_worker", &input_json, &plugin_name, state),
@@ -991,7 +991,7 @@ async fn run_batch_job(
     }
 }
 
-/// Redis key holding the blogs `tap_cron` visits first in the next tick: those
+/// Redis key holding the sites `tap_cron` visits first in the next tick: those
 /// the last tick had no time for, then those it cut off.
 const TAP_CRON_RESUME_KEY: &str = "cron:tap_cron_resume";
 
@@ -1031,9 +1031,9 @@ RETURNING q.id, q.payload, q.attempts, q.max_attempts, q.tenant_id
 "#;
 
 /// The plugin queue claim of a `host` mode install: the same claim taken in
-/// turns across blogs (`$1` resource `queue:{plugin}:{queue}`, `$2` blogs to
-/// visit, `$3` rows per blog, `$4` rows in all, `$5` plugin, `$6` queue, `$7`
-/// now, `$8` lease end). Within a blog the order is today's: priority, then age.
+/// turns across sites (`$1` resource `queue:{plugin}:{queue}`, `$2` sites to
+/// visit, `$3` rows per site, `$4` rows in all, `$5` plugin, `$6` queue, `$7`
+/// now, `$8` lease end). Within a site the order is today's: priority, then age.
 /// `MATERIALIZED` and `LIMIT $4` keep the B371 guard. Public so a test and the
 /// benchmark run exactly this statement.
 pub const QUEUE_CLAIM_FAIR_SQL: &str = crate::fair_claim!(
@@ -1050,10 +1050,10 @@ pub const QUEUE_CLAIM_FAIR_SQL: &str = crate::fair_claim!(
              RETURNING q.id, q.payload, q.attempts, q.max_attempts, q.tenant_id"
 );
 
-/// Claim up to `limit` rows of one plugin queue in turns across blogs (the
-/// `host` mode claim): at most [`crate::background_fair::blog_cap`] rows of one
-/// blog while another blog has ready rows, and the whole claim when none has.
-/// A second claim fills what the blogs visited could not.
+/// Claim up to `limit` rows of one plugin queue in turns across sites (the
+/// `host` mode claim): at most [`crate::background_fair::site_cap`] rows of one
+/// site while another site has ready rows, and the whole claim when none has.
+/// A second claim fills what the sites visited could not.
 pub async fn claim_queue_fair(
     conn: &mut sqlx::PgConnection,
     plugin_name: &str,
@@ -1087,8 +1087,8 @@ pub async fn claim_queue_fair(
             }
             Err(e) => return Err(e).context("failed to claim plugin queue items"),
         }
-        // The blogs visited had fewer rows than their share: one more claim
-        // for what is left, from the blogs next in turn.
+        // The sites visited had fewer rows than their share: one more claim
+        // for what is left, from the sites next in turn.
         match crate::background_fair::plan_refill(limit, rows.len()) {
             Some((rest, fill)) if !refilled => {
                 refilled = true;
@@ -1121,8 +1121,8 @@ pub struct CronService {
     pagefind_enabled: bool,
     /// `true` in `host` tenancy mode, where the static (Pagefind) index is not
     /// built (hosted tenancy part 6): it is one bundle for the whole install,
-    /// served to every host, and would hold every blog's items. Search on a
-    /// blog is served by the server, filtered to the blog.
+    /// served to every host, and would hold every site's items. Search on a
+    /// site is served by the server, filtered to the site.
     static_index_off: bool,
     /// The item-access seam the Pagefind export is filtered through, and the
     /// item service the background dispatch services carry for `item-api`.
@@ -1174,10 +1174,10 @@ pub struct CronService {
     /// rather than the constant so a test can drive it to a value it can wait
     /// out.
     task_timeout: Duration,
-    /// What one blog's `tap_cron` handlers may take in a tick, on a `host`
-    /// install ([`tap_turns::BLOG_BUDGET`]).
-    tap_cron_blog_budget: Duration,
-    /// How long a tick spends starting blogs ([`tap_turns::TICK_BUDGET`]).
+    /// What one site's `tap_cron` handlers may take in a tick, on a `host`
+    /// install ([`tap_turns::SITE_BUDGET`]).
+    tap_cron_site_budget: Duration,
+    /// How long a tick spends starting sites ([`tap_turns::TICK_BUDGET`]).
     tap_cron_tick_budget: Duration,
     /// Search, whose analytics tables cron prunes once a day. `None` in a
     /// harness that builds a `CronService` on its own.
@@ -1225,7 +1225,7 @@ impl CronService {
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
             task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
-            tap_cron_blog_budget: tap_turns::BLOG_BUDGET,
+            tap_cron_site_budget: tap_turns::SITE_BUDGET,
             tap_cron_tick_budget: tap_turns::TICK_BUDGET,
             search: None,
             scheduler_interval_override: None,
@@ -1261,7 +1261,7 @@ impl CronService {
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
             task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
-            tap_cron_blog_budget: tap_turns::BLOG_BUDGET,
+            tap_cron_site_budget: tap_turns::SITE_BUDGET,
             tap_cron_tick_budget: tap_turns::TICK_BUDGET,
             search: None,
             scheduler_interval_override: None,
@@ -1465,17 +1465,17 @@ impl CronService {
         if self.static_index_off {
             warn!(
                 "the static search index (Pagefind) is off in host tenancy mode: it is one \
-                 bundle for every blog and would show each blog's items on the others; \
-                 search is answered by the server, per blog"
+                 bundle for every site and would show each site's items on the others; \
+                 search is answered by the server, per site"
             );
         }
         self.scheduler_interval_override = runtime.cron_interval_override;
-        // Background claims take turns across blogs on a `host` install only.
+        // Background claims take turns across sites on a `host` install only.
         crate::background_fair::set_hosted(
             runtime.tenant_resolution == crate::middleware::TenantResolution::Host,
         );
-        if let Some(cap) = runtime.queue_blog_cap {
-            crate::background_fair::set_blog_cap(cap);
+        if let Some(cap) = runtime.queue_site_cap {
+            crate::background_fair::set_site_cap(cap);
         }
     }
 
@@ -1961,7 +1961,7 @@ impl CronService {
                     drop(state);
                     if tokio::time::timeout(
                         Duration::from_secs(LOCK_TTL_SECS / 2),
-                        self.run_tap_cron_per_blog(dispatcher, &input_json, &mut tasks_run),
+                        self.run_tap_cron_per_site(dispatcher, &input_json, &mut tasks_run),
                     )
                     .await
                     .is_err()
@@ -2317,34 +2317,34 @@ impl CronService {
         Ok(())
     }
 
-    /// Dispatch `tap_cron` on a `host` mode install: once per blog, on the blog's
-    /// own scope, so only the plugins the blog runs, each blog inside its own
-    /// time budget ([`tap_turns`]). Blogs skipped or cut off in one tick go
+    /// Dispatch `tap_cron` on a `host` mode install: once per site, on the site's
+    /// own scope, so only the plugins the site runs, each site inside its own
+    /// time budget ([`tap_turns`]). Sites skipped or cut off in one tick go
     /// first in the next, kept in Redis so every server agrees.
-    async fn run_tap_cron_per_blog(
+    async fn run_tap_cron_per_site(
         &self,
         dispatcher: &Arc<TapDispatcher>,
         input_json: &str,
         tasks_run: &mut Vec<String>,
     ) {
-        let blogs: Vec<uuid::Uuid> =
+        let sites: Vec<uuid::Uuid> =
             match sqlx::query_scalar("SELECT id FROM tenant WHERE status ORDER BY id")
                 .fetch_all(&self.pool)
                 .await
             {
-                Ok(blogs) => blogs,
+                Ok(sites) => sites,
                 Err(e) => {
-                    warn!(error = %e, "could not list the blogs for tap_cron");
+                    warn!(error = %e, "could not list the sites for tap_cron");
                     return;
                 }
             };
         let resume = self.tap_cron_resume().await;
         let ran = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let outcome = tap_turns::run_tick(
-            tap_turns::order(&blogs, &resume),
-            self.tap_cron_blog_budget,
+            tap_turns::order(&sites, &resume),
+            self.tap_cron_site_budget,
             self.tap_cron_tick_budget,
-            |blog| {
+            |site| {
                 let dispatcher = dispatcher.clone();
                 let ran = ran.clone();
                 let state = RequestState::new(
@@ -2353,8 +2353,8 @@ impl CronService {
                 );
                 async move {
                     let scope = crate::tenant_scope::Scope {
-                        tenant: blog,
-                        network_host: blog == crate::models::tenant::DEFAULT_TENANT_ID,
+                        tenant: site,
+                        network_host: site == crate::models::tenant::DEFAULT_TENANT_ID,
                     };
                     let results = crate::tenant_scope::scope(
                         scope,
@@ -2365,7 +2365,7 @@ impl CronService {
                         ran.extend(
                             results
                                 .iter()
-                                .map(|r| format!("tap_cron:{}@{blog}", r.plugin_name)),
+                                .map(|r| format!("tap_cron:{}@{site}", r.plugin_name)),
                         );
                     }
                 }
@@ -2375,21 +2375,21 @@ impl CronService {
         if let Ok(mut ran) = ran.lock() {
             tasks_run.append(&mut ran);
         }
-        for blog in &outcome.timed_out {
-            warn!(blog = %blog, budget_secs = self.tap_cron_blog_budget.as_secs(),
-                "tap_cron outran the blog's budget and was cut off");
-            tasks_run.push(format!("tap_cron:BLOG_TIMEOUT:{blog}"));
+        for site in &outcome.timed_out {
+            warn!(site = %site, budget_secs = self.tap_cron_site_budget.as_secs(),
+                "tap_cron outran the site's budget and was cut off");
+            tasks_run.push(format!("tap_cron:SITE_TIMEOUT:{site}"));
         }
         if !outcome.skipped.is_empty() {
             warn!(
                 skipped = outcome.skipped.len(),
-                "tap_cron had no time for every blog; they go first next tick"
+                "tap_cron had no time for every site; they go first next tick"
             );
         }
         self.save_tap_cron_resume(&outcome.resume()).await;
     }
 
-    /// The blogs that go first in this tick, as the last tick left them.
+    /// The sites that go first in this tick, as the last tick left them.
     async fn tap_cron_resume(&self) -> Vec<uuid::Uuid> {
         let Ok(mut conn) = self.redis.bounded_connection().await else {
             return Vec::new();
@@ -2399,7 +2399,7 @@ impl CronService {
             .unwrap_or_default()
     }
 
-    /// Keep the blogs that go first next tick.
+    /// Keep the sites that go first next tick.
     async fn save_tap_cron_resume(&self, resume: &[uuid::Uuid]) {
         let Ok(mut conn) = self.redis.bounded_connection().await else {
             return;
@@ -2413,7 +2413,7 @@ impl CronService {
             conn.set(TAP_CRON_RESUME_KEY, raw).await
         };
         if let Err(e) = result {
-            warn!(error = %e, "could not keep which blogs tap_cron resumes with");
+            warn!(error = %e, "could not keep which sites tap_cron resumes with");
         }
     }
 
@@ -2727,7 +2727,7 @@ impl CronService {
                     let pool = self.pool.clone();
                     let executor = executor.clone();
                     tokio::spawn(async move {
-                        // On the blog the batch was submitted from.
+                        // On the site the batch was submitted from.
                         crate::tenant_scope::for_job(
                             job.tenant_id,
                             run_batch_job(pool, executor, job),

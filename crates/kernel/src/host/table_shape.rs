@@ -1,6 +1,6 @@
 //! What the structured `db` host functions need to know of a table beyond
 //! its name (BG54a, `docs/design/hosted-tenancy.md`, "Plugin storage per
-//! blog"): each column's type, whether it has a `tenant_id` and whether that
+//! site"): each column's type, whether it has a `tenant_id` and whether that
 //! may be `NULL`, and its unique keys.
 //!
 //! Read from the catalog once per table and kept for the life of the process,

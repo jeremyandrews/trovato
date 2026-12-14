@@ -153,7 +153,7 @@ fn strip_port(host: &str) -> &str {
 }
 
 /// Reserved hosts a custom domain may never be: the base domain itself, any
-/// subdomain of it (those are created only through blog creation, never
+/// subdomain of it (those are created only through site creation, never
 /// registered as a second "custom" domain), the configured network host, and
 /// a short list of names a browser or RFC 6761 already treats specially.
 ///
@@ -178,7 +178,7 @@ pub fn is_reserved_domain(
     RESERVED.contains(&hostname) || hostname.ends_with(".localhost") || hostname.ends_with(".local")
 }
 
-/// Labels a blog's machine name may not take, because `{label}.{BASE_DOMAIN}`
+/// Labels a site's machine name may not take, because `{label}.{BASE_DOMAIN}`
 /// is a name a visitor reads as the network's own (`docs/design/
 /// hosted-tenancy.md`, "`tenant_domain` table and domain management").
 pub const RESERVED_LABELS: &[&str] = &["www", "admin"];

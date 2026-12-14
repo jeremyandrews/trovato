@@ -9,8 +9,8 @@
 //! a URL.
 //!
 //! In `host` tenant mode the check is per instance: the network's `SITE_URL`
-//! and the network's mail transport, because account mail on every blog uses
-//! them. Per blog addresses come from the domain directory, which only holds
+//! and the network's mail transport, because account mail on every site uses
+//! them. Per site addresses come from the domain directory, which only holds
 //! names requests already arrive on, so they are not checked separately.
 
 use std::future::Future;

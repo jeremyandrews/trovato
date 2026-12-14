@@ -1,16 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The network screens in the admin navigation, and the plugin screen of a
-//! blog (BG68).
+//! site (BG68).
 //!
 //! On the network host in `host` mode a network administrator finds a
-//! Network group (blogs, plugins per blog) in the sidebar, on the dashboard
-//! and in admin search; nobody else does, and nobody does on a blog's own
-//! host or on a single site, not even a site administrator. A blog's owner
-//! (`administer blog plugins`) finds `/admin/config/plugins` under
-//! Configuration on the blog, lists the plugins the blog is offered and
+//! Network group (sites, plugins per site) in the sidebar, on the dashboard
+//! and in admin search; nobody else does, and nobody does on a site's own
+//! host or on a single site, not even a site administrator. A site's owner
+//! (`administer site plugins`) finds `/admin/config/plugins` under
+//! Configuration on the site, lists the plugins the site is offered and
 //! switches the optional ones on and off; the page does not exist on the
 //! network host or on a single site, and a crafted post cannot switch what
-//! the blog is not offered.
+//! the site is not offered.
 //!
 //! Requires Postgres + Redis. Builds its own `host` mode app, once for every
 //! test in this file, and a single site app.
@@ -22,18 +22,18 @@ use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, extract_cookies, form_fields, run_test};
 use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::plugin::blog_plugins::{self, BlogPolicy};
-use trovato_kernel::services::blog_roles;
+use trovato_kernel::plugin::site_plugins::{self, SitePolicy};
+use trovato_kernel::services::site_roles;
 use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network.bg68-screen-test.invalid";
 const BASE_DOMAIN: &str = "bg68-screen-test.invalid";
 const PASSWORD: &str = "test-password-123";
 
-/// The page of a blog's plugins.
+/// The page of a site's plugins.
 const PAGE: &str = "/admin/config/plugins";
 /// The form every switch button of the page belongs to.
-const FORM: &str = "blog_plugins_form";
+const FORM: &str = "site_plugins_form";
 
 /// The catalogue plugins this file alone names, one for each way of being
 /// offered: a `plugin_status` row and an in-memory enabling, no code.
@@ -42,12 +42,12 @@ const CHOICE_B: &str = "bg68_choice_beta";
 const REQUIRED: &str = "bg68_required_core";
 const NETWORK_ONLY: &str = "bg68_network_only";
 const ASSIGNED: &str = "bg68_operator_assigned";
-const CATALOGUE: [(&str, BlogPolicy); 5] = [
-    (CHOICE_A, BlogPolicy::BlogChoice),
-    (CHOICE_B, BlogPolicy::BlogChoice),
-    (REQUIRED, BlogPolicy::Required),
-    (NETWORK_ONLY, BlogPolicy::NetworkOnly),
-    (ASSIGNED, BlogPolicy::OperatorAssigned),
+const CATALOGUE: [(&str, SitePolicy); 5] = [
+    (CHOICE_A, SitePolicy::SiteChoice),
+    (CHOICE_B, SitePolicy::SiteChoice),
+    (REQUIRED, SitePolicy::Required),
+    (NETWORK_ONLY, SitePolicy::NetworkOnly),
+    (ASSIGNED, SitePolicy::OperatorAssigned),
 ];
 
 /// Taken by every test that owns the catalogue rows above.
@@ -253,8 +253,8 @@ fn errors_of(html: &str) -> Vec<String> {
         .collect()
 }
 
-/// Remove the blog `machine_name` and every row it holds when the test ends.
-fn own_blog(app: &TestApp, machine_name: &str) {
+/// Remove the site `machine_name` and every row it holds when the test ends.
+fn own_site(app: &TestApp, machine_name: &str) {
     let (db, machine) = (app.db.clone(), machine_name.to_string());
     defer_cleanup(move || async move {
         let tenant: Option<Uuid> =
@@ -280,16 +280,16 @@ fn own_blog(app: &TestApp, machine_name: &str) {
         trovato_kernel::cache::generation::bump(
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
-        let _ = blog_plugins::reload(&db).await;
+        let _ = site_plugins::reload(&db).await;
     });
 }
 
-/// A blog made through the production service, owned by `owner`: its
+/// A site made through the production service, owned by `owner`: its
 /// machine name, its id and its host.
-async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, String) {
+async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, String) {
     let machine = format!("{label}-{}", suffix());
-    own_blog(app, &machine);
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    own_site(app, &machine);
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine,
@@ -299,7 +299,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, St
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let host = format!("{machine}.{BASE_DOMAIN}");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while app.state.tenant_domains().lookup(&host).map(|t| t.id) != Some(created.tenant.id) {
@@ -318,40 +318,40 @@ async fn catalogue(app: &'static TestApp) {
         for (plugin, _) in CATALOGUE {
             for sql in [
                 "DELETE FROM plugin_tenant WHERE plugin = $1",
-                "DELETE FROM plugin_blog_policy WHERE plugin = $1",
+                "DELETE FROM plugin_site_policy WHERE plugin = $1",
                 "DELETE FROM plugin_status WHERE name = $1",
             ] {
                 let _ = sqlx::query(sql).bind(plugin).execute(&db).await;
             }
             host_app().state.set_plugin_enabled(plugin, false);
         }
-        let _ = blog_plugins::reload(&db).await;
+        let _ = site_plugins::reload(&db).await;
     });
     for (plugin, policy) in CATALOGUE {
         trovato_kernel::plugin::status::install_plugin(&app.db, plugin, "1.0.0")
             .await
             .expect("put the probe in the catalogue");
         app.state.set_plugin_enabled(plugin, true);
-        blog_plugins::set_policy(&app.db, plugin, policy)
+        site_plugins::set_policy(&app.db, plugin, policy)
             .await
             .expect("set the probe's policy");
     }
 }
 
-/// A blog with its owner signed in on its host: the catalogue is in place.
-struct Blog {
+/// A site with its owner signed in on its host: the catalogue is in place.
+struct Site {
     machine: String,
     id: Uuid,
     host: String,
     cookies: String,
 }
 
-async fn blog_with_owner(app: &'static TestApp, label: &str) -> Blog {
+async fn site_with_owner(app: &'static TestApp, label: &str) -> Site {
     catalogue(app).await;
     let owner = account(app, "owner", false).await;
-    let (machine, id, host) = seed_blog(app, label, owner.id).await;
+    let (machine, id, host) = seed_site(app, label, owner.id).await;
     let cookies = login_as(app, &host, &owner.name).await;
-    Blog {
+    Site {
         machine,
         id,
         host,
@@ -366,10 +366,10 @@ async fn blog_with_owner(app: &'static TestApp, label: &str) -> Blog {
 fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
     run_test(async {
         let app = host_app();
-        // A blog and the catalogue, so every count has something to count.
+        // A site and the catalogue, so every count has something to count.
         catalogue(app).await;
         let owner = account(app, "owner", false).await;
-        let _blog = seed_blog(app, "counted", owner.id).await;
+        let _site = seed_site(app, "counted", owner.id).await;
         let admin = account(app, "admin", true).await;
         let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
         // One account that may open the admin but not administer the site.
@@ -382,7 +382,7 @@ fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
         let links = sidebar_links(&dashboard);
         for wanted in [
             "/admin/network/overview",
-            "/admin/network/blogs",
+            "/admin/network/sites",
             "/admin/network/plugins",
         ] {
             assert!(
@@ -401,11 +401,11 @@ fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
             .find(|section| section.contains("href=\"/admin/network/overview\""))
             .and_then(|section| section.split("</section>").next())
             .expect("the Network card");
-        for count in ["blog", "disabled", "domain", "plugin"] {
+        for count in ["site", "disabled", "domain", "plugin"] {
             assert!(card.contains(count), "the card counts {count}s: {card}");
         }
-        // Whole status lines, so "0 blogs disabled" (right) is not mistaken for "0 blogs".
-        for zero in [">0 blogs<", ">0 domains<", ">0 plugins offered to blogs<"] {
+        // Whole status lines, so "0 sites disabled" (right) is not mistaken for "0 sites".
+        for zero in [">0 sites<", ">0 domains<", ">0 plugins offered to sites<"] {
             assert!(
                 !card.contains(zero),
                 "the card counts what exists, not {zero}: {card}"
@@ -415,19 +415,19 @@ fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
         assert_eq!(status, StatusCode::OK);
         let landing = without_sidebar(&landing);
         assert!(
-            landing.contains("/admin/network/blogs") && landing.contains("/admin/network/plugins")
+            landing.contains("/admin/network/sites") && landing.contains("/admin/network/plugins")
         );
-        let (_, found) = get(app, NETWORK_HOST, &cookies, "/admin/search?q=blogs").await;
+        let (_, found) = get(app, NETWORK_HOST, &cookies, "/admin/search?q=sites").await;
         let found = without_sidebar(&found);
         assert!(
-            found.contains("href=\"/admin/network/blogs\""),
-            "search finds Blogs"
+            found.contains("href=\"/admin/network/sites\""),
+            "search finds Sites"
         );
         let (_, found) = get(
             app,
             NETWORK_HOST,
             &cookies,
-            "/admin/search?q=plugins+per+blog",
+            "/admin/search?q=plugins+per+site",
         )
         .await;
         let found = without_sidebar(&found);
@@ -456,30 +456,30 @@ fn the_network_administrator_finds_the_network_screens_in_the_navigation() {
             .0,
             StatusCode::NOT_FOUND
         );
-        let (_, found) = get(app, NETWORK_HOST, &helper_cookies, "/admin/search?q=blogs").await;
+        let (_, found) = get(app, NETWORK_HOST, &helper_cookies, "/admin/search?q=sites").await;
         assert!(!found.contains("/admin/network/"));
     });
 }
 
-/// (b) and (h) On a blog's host and on a single site nothing names the
+/// (b) and (h) On a site's host and on a single site nothing names the
 /// network screens, not even for a site administrator, and "who can" lists
 /// each page where it exists.
 #[test]
-fn nobody_sees_the_network_screens_on_a_blog_or_a_single_site() {
+fn nobody_sees_the_network_screens_on_a_site_or_a_single_site() {
     run_test(async {
         let app = host_app();
-        let blog = blog_with_owner(app, "bg68-b").await;
+        let site = site_with_owner(app, "bg68-b").await;
         let admin = account(app, "admin", true).await;
-        // The administrator who signs in on the blog is a blog account of its
+        // The administrator who signs in on the site is a site account of its
         // own: the network administrator stays on the network.
-        let blog_admin = account(app, "badmin", true).await;
-        let on_blog = login_as(app, &blog.host, &blog_admin.name).await;
+        let site_admin = account(app, "badmin", true).await;
+        let on_site = login_as(app, &site.host, &site_admin.name).await;
         let single = single_app();
         let single_admin = account(single, "single", true).await;
         let single_cookies = login_as(single, "localhost", &single_admin.name).await;
 
         for (app, host, cookies) in [
-            (app, blog.host.as_str(), on_blog.as_str()),
+            (app, site.host.as_str(), on_site.as_str()),
             (single, "localhost", single_cookies.as_str()),
         ] {
             let (status, dashboard) = get(app, host, cookies, "/admin").await;
@@ -492,7 +492,7 @@ fn nobody_sees_the_network_screens_on_a_blog_or_a_single_site() {
             assert!(!config.contains("/admin/network"), "{host}: the sidebar");
             for path in [
                 "/admin/network/overview",
-                "/admin/network/blogs",
+                "/admin/network/sites",
                 "/admin/network/plugins",
             ] {
                 assert_eq!(
@@ -501,7 +501,7 @@ fn nobody_sees_the_network_screens_on_a_blog_or_a_single_site() {
                     "{host} {path}"
                 );
             }
-            let (_, found) = get(app, host, cookies, "/admin/search?q=blogs").await;
+            let (_, found) = get(app, host, cookies, "/admin/search?q=sites").await;
             assert!(!found.contains("/admin/network/"), "{host}: search");
             let (_, who) = get(app, host, cookies, "/admin/people/who-can").await;
             assert!(
@@ -512,30 +512,30 @@ fn nobody_sees_the_network_screens_on_a_blog_or_a_single_site() {
                 app,
                 host,
                 cookies,
-                "/admin/people/who-can?path=/admin/network/blogs",
+                "/admin/people/who-can?path=/admin/network/sites",
             )
             .await;
             assert!(
-                !who.contains("Who can open Blogs"),
+                !who.contains("Who can open Sites"),
                 "{host}: who can knows no such page"
             );
         }
 
-        // "Who can" lists the blog's plugin page on a blog, and only there.
-        let (_, who) = get(app, &blog.host, &on_blog, "/admin/people/who-can").await;
+        // "Who can" lists the site's plugin page on a site, and only there.
+        let (_, who) = get(app, &site.host, &on_site, "/admin/people/who-can").await;
         assert!(
             who.contains(PAGE),
-            "who can lists the plugin page on a blog"
+            "who can lists the plugin page on a site"
         );
         let (_, who) = get(
             app,
-            &blog.host,
-            &on_blog,
+            &site.host,
+            &on_site,
             &format!("/admin/people/who-can?path={PAGE}"),
         )
         .await;
         assert!(
-            who.contains("Who can open Blog plugins") && who.contains("administer blog plugins")
+            who.contains("Who can open Site plugins") && who.contains("administer site plugins")
         );
         let (_, who) = get(
             single,
@@ -551,31 +551,31 @@ fn nobody_sees_the_network_screens_on_a_blog_or_a_single_site() {
         // On the network host it lists the network pages.
         let network_admin = login_as(app, NETWORK_HOST, &admin.name).await;
         let (_, who) = get(app, NETWORK_HOST, &network_admin, "/admin/people/who-can").await;
-        assert!(who.contains("/admin/network/blogs") && !who.contains(PAGE));
+        assert!(who.contains("/admin/network/sites") && !who.contains(PAGE));
     });
 }
 
-/// (c) A blog's owner finds the plugin page in the navigation, is offered the
+/// (c) A site's owner finds the plugin page in the navigation, is offered the
 /// choice and required plugins only, and switches a choice plugin on and off
 /// with the change in effect on the next request.
 #[test]
-fn a_blog_owner_switches_an_optional_plugin_on_and_off() {
+fn a_site_owner_switches_an_optional_plugin_on_and_off() {
     run_test(async {
         let app = host_app();
-        let blog = blog_with_owner(app, "bg68-c").await;
+        let site = site_with_owner(app, "bg68-c").await;
 
-        let (_, dashboard) = get(app, &blog.host, &blog.cookies, "/admin").await;
+        let (_, dashboard) = get(app, &site.host, &site.cookies, "/admin").await;
         assert!(
             sidebar_links(&dashboard).iter().any(|l| l == PAGE),
             "the sidebar links the page"
         );
-        let (_, config) = get(app, &blog.host, &blog.cookies, "/admin/config/overview").await;
+        let (_, config) = get(app, &site.host, &site.cookies, "/admin/config/overview").await;
         assert!(
             config.contains(&format!("href=\"{PAGE}\"")),
             "Configuration lists the page"
         );
 
-        let (status, page) = get(app, &blog.host, &blog.cookies, PAGE).await;
+        let (status, page) = get(app, &site.host, &site.cookies, PAGE).await;
         assert_eq!(status, StatusCode::OK);
         for shown in [CHOICE_A, CHOICE_B, REQUIRED] {
             assert!(
@@ -584,7 +584,7 @@ fn a_blog_owner_switches_an_optional_plugin_on_and_off() {
             );
         }
         for hidden in [NETWORK_ONLY, ASSIGNED] {
-            assert!(!page.contains(hidden), "{hidden} is not named to a blog");
+            assert!(!page.contains(hidden), "{hidden} is not named to a site");
         }
         assert!(
             page.contains(&format!("id=\"act-on-{CHOICE_A}\"")),
@@ -595,35 +595,35 @@ fn a_blog_owner_switches_an_optional_plugin_on_and_off() {
             !page.contains(&format!("id=\"act-off-{REQUIRED}\"")),
             "required is locked"
         );
-        assert!(!blog_plugins::active_on(blog.id, CHOICE_A));
+        assert!(!site_plugins::active_on(site.id, CHOICE_A));
 
         // On.
         let (status, location) = press(
             app,
-            &blog.host,
-            &blog.cookies,
+            &site.host,
+            &site.cookies,
             &format!("{PAGE}/on"),
             &format!("plugin={CHOICE_A}"),
         )
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location.as_deref(), Some(PAGE));
-        assert!(blog_plugins::active_on(blog.id, CHOICE_A), "on at once");
+        assert!(site_plugins::active_on(site.id, CHOICE_A), "on at once");
         assert!(
-            !blog_plugins::active_on(blog.id, CHOICE_B),
+            !site_plugins::active_on(site.id, CHOICE_B),
             "the other is untouched"
         );
-        let (_, page) = get(app, &blog.host, &blog.cookies, PAGE).await;
+        let (_, page) = get(app, &site.host, &site.cookies, PAGE).await;
         assert!(
             page.contains(&format!("id=\"act-off-{CHOICE_A}\"")),
             "the next request shows it on"
         );
 
-        // Off asks first, and says what the blog loses.
+        // Off asks first, and says what the site loses.
         let (status, location) = press(
             app,
-            &blog.host,
-            &blog.cookies,
+            &site.host,
+            &site.cookies,
             &format!("{PAGE}/off?confirm"),
             &format!("plugin={CHOICE_A}"),
         )
@@ -631,49 +631,49 @@ fn a_blog_owner_switches_an_optional_plugin_on_and_off() {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location.as_deref(), Some("/admin/confirm"));
         assert!(
-            blog_plugins::active_on(blog.id, CHOICE_A),
+            site_plugins::active_on(site.id, CHOICE_A),
             "nothing changed before the answer"
         );
-        let (status, ask) = get(app, &blog.host, &blog.cookies, "/admin/confirm").await;
+        let (status, ask) = get(app, &site.host, &site.cookies, "/admin/confirm").await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             ask.contains("stop working") && ask.contains("data stays"),
             "{ask}"
         );
         let body = format!("{}&plugin={CHOICE_A}", form_fields(&ask, FORM));
-        let (status, _) = post(app, &blog.host, &blog.cookies, &format!("{PAGE}/off"), body).await;
+        let (status, _) = post(app, &site.host, &site.cookies, &format!("{PAGE}/off"), body).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert!(!blog_plugins::active_on(blog.id, CHOICE_A), "off at once");
-        let (_, page) = get(app, &blog.host, &blog.cookies, PAGE).await;
+        assert!(!site_plugins::active_on(site.id, CHOICE_A), "off at once");
+        let (_, page) = get(app, &site.host, &site.cookies, PAGE).await;
         assert!(page.contains(&format!("id=\"act-on-{CHOICE_A}\"")));
     });
 }
 
-/// (d) A member of the blog without `administer blog plugins` is refused the
+/// (d) A member of the site without `administer site plugins` is refused the
 /// page and the posts.
 #[test]
 fn a_member_without_the_permission_is_refused() {
     run_test(async {
         let app = host_app();
-        let blog = blog_with_owner(app, "bg68-d").await;
+        let site = site_with_owner(app, "bg68-d").await;
         let author = account(app, "author", false).await;
-        blog_roles::add_member(&app.db, &blog.machine, &author.name, &[blog_roles::AUTHOR])
+        site_roles::add_member(&app.db, &site.machine, &author.name, &[site_roles::AUTHOR])
             .await
             .expect("add the author");
-        let cookies = login_as(app, &blog.host, &author.name).await;
-        let (status, _) = get(app, &blog.host, &cookies, PAGE).await;
+        let cookies = login_as(app, &site.host, &author.name).await;
+        let (status, _) = get(app, &site.host, &cookies, PAGE).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = post(
             app,
-            &blog.host,
+            &site.host,
             &cookies,
             &format!("{PAGE}/on"),
             format!("plugin={CHOICE_A}"),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!blog_plugins::active_on(blog.id, CHOICE_A));
-        let (_, dashboard) = get(app, &blog.host, &cookies, "/admin").await;
+        assert!(!site_plugins::active_on(site.id, CHOICE_A));
+        let (_, dashboard) = get(app, &site.host, &cookies, "/admin").await;
         assert!(!dashboard.contains(PAGE), "the page is not offered either");
     });
 }
@@ -682,10 +682,10 @@ fn a_member_without_the_permission_is_refused() {
 /// operator assigned or unknown plugin cannot be switched by a crafted post:
 /// the last three are refused with the same words.
 #[test]
-fn a_crafted_post_cannot_switch_what_the_blog_is_not_offered() {
+fn a_crafted_post_cannot_switch_what_the_site_is_not_offered() {
     run_test(async {
         let app = host_app();
-        let blog = blog_with_owner(app, "bg68-e").await;
+        let site = site_with_owner(app, "bg68-e").await;
 
         let mut answers = Vec::new();
         for (plugin, action) in [
@@ -696,14 +696,14 @@ fn a_crafted_post_cannot_switch_what_the_blog_is_not_offered() {
         ] {
             let (status, _) = press(
                 app,
-                &blog.host,
-                &blog.cookies,
+                &site.host,
+                &site.cookies,
                 &format!("{PAGE}/{action}"),
                 &format!("plugin={plugin}"),
             )
             .await;
             assert_eq!(status, StatusCode::SEE_OTHER, "{plugin}");
-            let (_, page) = get(app, &blog.host, &blog.cookies, PAGE).await;
+            let (_, page) = get(app, &site.host, &site.cookies, PAGE).await;
             let errors = errors_of(&page);
             assert_eq!(errors.len(), 1, "{plugin}: {errors:?}");
             assert!(
@@ -715,10 +715,10 @@ fn a_crafted_post_cannot_switch_what_the_blog_is_not_offered() {
         assert_ne!(answers[0], answers[1], "required says it is required");
         assert_eq!(answers[1], answers[2]);
         assert_eq!(answers[2], answers[3]);
-        assert!(!blog_plugins::active_on(blog.id, NETWORK_ONLY));
-        assert!(!blog_plugins::active_on(blog.id, ASSIGNED));
+        assert!(!site_plugins::active_on(site.id, NETWORK_ONLY));
+        assert!(!site_plugins::active_on(site.id, ASSIGNED));
         assert!(
-            blog_plugins::offered_to(blog.id, &app.state.network_enabled_plugins())
+            site_plugins::offered_to(site.id, &app.state.network_enabled_plugins())
                 .iter()
                 .any(|o| o.plugin == REQUIRED && o.enabled)
         );
@@ -731,18 +731,18 @@ fn a_crafted_post_cannot_switch_what_the_blog_is_not_offered() {
 fn a_policy_changed_between_the_page_and_the_save_refuses_the_row() {
     run_test(async {
         let app = host_app();
-        let blog = blog_with_owner(app, "bg68-f").await;
+        let site = site_with_owner(app, "bg68-f").await;
 
-        let (_, page) = get(app, &blog.host, &blog.cookies, PAGE).await;
+        let (_, page) = get(app, &site.host, &site.cookies, PAGE).await;
         let body = format!("{}&plugin={CHOICE_A}", form_fields(&page, FORM));
         // The operator withdraws the plugin after the page was drawn.
-        blog_plugins::set_policy(&app.db, CHOICE_A, BlogPolicy::OperatorAssigned)
+        site_plugins::set_policy(&app.db, CHOICE_A, SitePolicy::OperatorAssigned)
             .await
             .expect("change the policy");
-        let (status, _) = post(app, &blog.host, &blog.cookies, &format!("{PAGE}/on"), body).await;
+        let (status, _) = post(app, &site.host, &site.cookies, &format!("{PAGE}/on"), body).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert!(!blog_plugins::active_on(blog.id, CHOICE_A));
-        let (_, page) = get(app, &blog.host, &blog.cookies, PAGE).await;
+        assert!(!site_plugins::active_on(site.id, CHOICE_A));
+        let (_, page) = get(app, &site.host, &site.cookies, PAGE).await;
         assert_eq!(errors_of(&page).len(), 1, "the refusal is said");
         assert!(!page.contains(CHOICE_A), "the plugin is no longer offered");
         // The other row was never in doubt.

@@ -13,8 +13,9 @@
 //! 3. the kernel migrations after the one that did the rename;
 //! 4. the plugin manifest keys, in the parser and in every manifest;
 //! 5. `docs/`;
-//! 6. the kernel's, SDK's and in-tree plugins' Rust sources, the WIT
-//!    contract, and every file name under the directories above, so no
+//! 6. the kernel's, SDK's and in-tree plugins' shipped sources (a Rust file
+//!    up to its unit tests), the WIT contract, templates, scripts, deploy
+//!    and CI, and every file name under them, test files' included, so no
 //!    identifier, message or path says it either.
 //!
 //! "Blog" stays where it means the blog content type and its posts, the
@@ -55,7 +56,7 @@ const KEPT: &[(&str, &str)] = &[
         "a blog post is an item of the blog content type",
     ),
     (
-        r"blog[_\-]listing",
+        r"blog[ _\-]listing",
         "the blog content type's listing gather and its template",
     ),
     (
@@ -63,20 +64,24 @@ const KEPT: &[(&str, &str)] = &[
         "the blog content type's lens, element and fixture templates",
     ),
     (
-        r"blog-teaser",
-        "the CSS class of the blog content type's teaser",
+        r"blog[ _\-]teaser",
+        "the blog content type's teaser and its CSS class",
     ),
     (
         r#"["'`]blog["'`]"#,
         "the blog content type's machine name, quoted",
     ),
     (
-        r#"/blog([/"'`\s)?#.,;:\]>|]|$)"#,
+        r#"/blog([/"'`\s)?#.,;:\]>|\\*]|$)"#,
         "the blog content type's URL path (/blog, /blog/feed, /item/add/blog)",
     ),
     (
         r"(create|edit|delete|view)( own| any)? blog content",
         "the permissions derived from the blog content type",
+    ),
+    (
+        r"blog[ _](content[ _])?types?",
+        "the blog content type itself",
     ),
     (r"blog(ger|gers|ging)", "third party words about blogging"),
     (r"https?://[^\s)>\]]*", "third party URLs"),
@@ -88,7 +93,10 @@ const KEPT: &[(&str, &str)] = &[
 
 /// Files about the blog content type itself, read whole. Path relative to the
 /// repository root, then why.
-const KEPT_FILES: &[(&str, &str)] = &[];
+const KEPT_FILES: &[(&str, &str)] = &[(
+    "plugins/trovato_series/src/lib.rs",
+    "series navigation for items of the blog content type",
+)];
 
 /// The repository root.
 fn root() -> PathBuf {
@@ -171,9 +179,22 @@ fn scan(files: &[String]) -> Vec<String> {
         let Ok(text) = fs::read_to_string(root().join(rel)) else {
             continue;
         };
-        out.extend(offences(&kept, rel, &text));
+        out.extend(offences(&kept, rel, shipped_part(rel, &text)));
     }
     out
+}
+
+/// The part of a file that ships: a Rust file up to its first
+/// `#[cfg(test)]`, whose unit tests use the blog content type as a fixture;
+/// any other file whole.
+fn shipped_part<'a>(rel: &str, text: &'a str) -> &'a str {
+    if !rel.ends_with(".rs") {
+        return text;
+    }
+    match text.find("\n#[cfg(test)]") {
+        Some(at) => &text[..at],
+        None => text,
+    }
 }
 
 fn fail_on(what: &str, found: &[String]) {
@@ -232,7 +253,7 @@ fn help_of(path: &[String]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// 1. The CLI's help, every subcommand's included.
+/// Part 1: The CLI's help, every subcommand's included.
 #[test]
 fn the_cli_help_never_says_blog() {
     let kept = kept();
@@ -254,7 +275,7 @@ fn the_cli_help_never_says_blog() {
     fail_on("the CLI help", &found);
 }
 
-/// 2. The admin templates and the translation template.
+/// Part 2: The admin templates and the translation template.
 #[test]
 fn the_admin_screens_and_translations_never_say_blog() {
     let mut files = files_under("templates/admin", &[".html"]);
@@ -262,7 +283,7 @@ fn the_admin_screens_and_translations_never_say_blog() {
     fail_on("the admin templates and translations", &scan(&files));
 }
 
-/// 3. Kernel migrations after the rename: no permission, table or value
+/// Part 3: Kernel migrations after the rename: no permission, table or value
 /// names a site a blog again.
 #[test]
 fn later_migrations_never_say_blog() {
@@ -277,7 +298,7 @@ fn later_migrations_never_say_blog() {
     fail_on("the migrations after the rename", &scan(&later));
 }
 
-/// 4. Manifest keys: the capability fields the parser reads, and every key
+/// Part 4: Manifest keys: the capability fields the parser reads, and every key
 /// of every in-tree plugin manifest.
 #[test]
 fn manifest_keys_never_say_blog() {
@@ -312,7 +333,7 @@ fn manifest_keys_never_say_blog() {
     fail_on("the plugin manifest keys", &found);
 }
 
-/// 5. The documentation.
+/// Part 5: The documentation.
 #[test]
 fn the_docs_never_call_a_site_a_blog() {
     let files = files_under("docs", &[".md", ".yml", ".yaml", ".txt", ".toml"]);
@@ -333,7 +354,7 @@ fn the_docs_never_call_a_site_a_blog() {
     fail_on("the docs", &scan(&all));
 }
 
-/// 6. Sources and file names: the kernel, the SDK, the WIT contract, the
+/// Part 6: Sources and file names: the kernel, the SDK, the WIT contract, the
 /// in-tree plugins (but the blog content type's own), templates, static
 /// files, scripts and deploy.
 #[test]
@@ -368,7 +389,10 @@ fn sources_and_file_names_never_say_blog() {
                 .next()
                 .and_then(|n| n.split('_').next())
                 .is_some_and(|v| v <= RENAME_MIGRATION);
+        // An applied plugin migration is checksummed like a kernel one.
+        let plugin_migration = f.starts_with("plugins/") && f.contains("/migrations/");
         !applied
+            && !plugin_migration
             && f != THIS_FILE
             && !f.starts_with("plugins/trovato_blog/")
             && !f.starts_with("crates/kernel/tests/fixtures/")
@@ -379,6 +403,13 @@ fn sources_and_file_names_never_say_blog() {
         .filter(|f| says_blog(&kept, f))
         .map(|f| format!("{f}: the file name"))
         .collect();
+    // Integration tests and their support crates are checked by file name
+    // only: they use the blog content type as their fixture throughout.
+    files.retain(|f| {
+        !f.starts_with("crates/kernel/tests/")
+            && !f.starts_with("crates/kernel-test-common/")
+            && !f.starts_with("crates/test-utils/")
+    });
     found.extend(scan(&files));
     fail_on("the sources", &found);
 }

@@ -64,13 +64,13 @@ async fn list_dlq(
     require_permission_json(&state, &session, PERMISSION).await?;
     let window = paging.window(50, 500);
 
-    // On a blog's own host, that blog's jobs only (hosted tenancy part 4).
-    let blog = crate::tenant_scope::blog_host_tenant();
+    // On a site's own host, that site's jobs only (hosted tenancy part 4).
+    let site = crate::tenant_scope::site_host_tenant();
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM plugin_queue \
          WHERE status = 'dead' AND ($1::uuid IS NULL OR tenant_id = $1)",
     )
-    .bind(blog)
+    .bind(site)
     .fetch_one(state.db())
     .await
     .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "count dead-letter queue"))?;
@@ -87,7 +87,7 @@ async fn list_dlq(
     )
     .bind(window.per_page)
     .bind(window.offset)
-    .bind(blog)
+    .bind(site)
     .fetch_all(state.db())
     .await
     .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "list dead-letter queue"))?;
@@ -138,7 +138,7 @@ async fn requeue_dlq(
         "#,
     )
     .bind(id)
-    .bind(crate::tenant_scope::blog_host_tenant())
+    .bind(crate::tenant_scope::site_host_tenant())
     .execute(state.db())
     .await
     .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "requeue dead-letter job"))?
@@ -168,7 +168,7 @@ async fn delete_dlq(
          WHERE id = $1 AND status = 'dead' AND ($2::uuid IS NULL OR tenant_id = $2)",
     )
     .bind(id)
-    .bind(crate::tenant_scope::blog_host_tenant())
+    .bind(crate::tenant_scope::site_host_tenant())
     .execute(state.db())
     .await
     .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "delete dead-letter job"))?

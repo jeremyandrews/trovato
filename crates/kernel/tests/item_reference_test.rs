@@ -6,11 +6,11 @@
 //! These tests write through every path that writes items (`ItemService`
 //! creates, updates and stage saves, stage publish and discard, `trovato
 //! import`, config import of items, a plugin's `save-item`) and read the rows
-//! back with SQL. `trovato references rebuild` runs as the binary, on a blog
+//! back with SQL. `trovato references rebuild` runs as the binary, on a site
 //! of the test's own. The plans are read on a scratch database of their own.
 //!
 //! Every type here is named `bg15b_…`; each test removes its items, types,
-//! stages and blogs when it ends, and the rows go with the items.
+//! stages and sites when it ends, and the rows go with the items.
 
 mod common;
 
@@ -51,7 +51,7 @@ fn source_fields(target_type: &str) -> Value {
     ])
 }
 
-/// Delete every item of `item_type` (on every blog), with what points at
+/// Delete every item of `item_type` (on every site), with what points at
 /// them. The rows of `item_reference` go with the items.
 async fn delete_items_of(pool: &sqlx::PgPool, item_type: &str) {
     for sql in [
@@ -188,13 +188,13 @@ async fn tenants_of(app: &TestApp, source: Uuid) -> Vec<Uuid> {
         .unwrap()
 }
 
-/// A blog of its own, removed when the test ends (after the items on it,
+/// A site of its own, removed when the test ends (after the items on it,
 /// whose cleanup is registered later and so runs first).
-async fn blog(app: &TestApp, label: &str) -> (Uuid, String) {
+async fn site(app: &TestApp, label: &str) -> (Uuid, String) {
     let machine = format!("bg15b-{label}-{}", &suffix()[8..]);
     let tenant = trovato_kernel::models::tenant::Tenant::create(&app.db, &machine, &machine)
         .await
-        .expect("create a blog")
+        .expect("create a site")
         .id;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
@@ -213,7 +213,7 @@ async fn blog(app: &TestApp, label: &str) -> (Uuid, String) {
 }
 
 /// `future` run as a request on `tenant`'s own host.
-async fn on_blog<F: std::future::Future>(tenant: Uuid, future: F) -> F::Output {
+async fn on_site<F: std::future::Future>(tenant: Uuid, future: F) -> F::Output {
     tenant_scope::scope(
         Scope {
             tenant,
@@ -262,7 +262,7 @@ fn two_rows(a: Uuid, b: Uuid, source: Uuid) -> Vec<Row> {
 // Every writer
 // =============================================================================
 
-/// `ItemService` create: two references, two Live rows, on the item's blog.
+/// `ItemService` create: two references, two Live rows, on the item's site.
 #[test]
 fn an_item_service_create_writes_a_row_per_reference() {
     run_test(async {
@@ -271,12 +271,12 @@ fn an_item_service_create_writes_a_row_per_reference() {
         let (a, b) = targets(app, &target).await;
         let item = create(app, &source, two_references(a, b)).await;
         assert_eq!(rows_of(app, &[item.id]).await, two_rows(a, b, item.id));
-        let blog: Uuid = sqlx::query_scalar("SELECT tenant_id FROM item WHERE id = $1")
+        let site: Uuid = sqlx::query_scalar("SELECT tenant_id FROM item WHERE id = $1")
             .bind(item.id)
             .fetch_one(&app.db)
             .await
             .unwrap();
-        assert_eq!(tenants_of(app, item.id).await, vec![blog]);
+        assert_eq!(tenants_of(app, item.id).await, vec![site]);
     });
 }
 
@@ -596,25 +596,25 @@ fn a_self_reference_writes_no_row() {
     });
 }
 
-/// A reference to an item of another blog writes no row, written or
+/// A reference to an item of another site writes no row, written or
 /// rebuilt.
 #[test]
-fn a_reference_to_another_blogs_item_writes_no_row() {
+fn a_reference_to_another_sites_item_writes_no_row() {
     run_test(async {
         let app = shared_app().await;
-        let (mine, machine) = blog(app, "mine").await;
-        let (theirs, _) = blog(app, "theirs").await;
+        let (mine, machine) = site(app, "mine").await;
+        let (theirs, _) = site(app, "theirs").await;
         let (target, source) = types(app, "foreign").await;
-        let (foreign, _) = on_blog(theirs, targets(app, &target)).await;
-        let (own, _) = on_blog(mine, targets(app, &target)).await;
-        let item = on_blog(mine, create(app, &source, two_references(foreign, own))).await;
+        let (foreign, _) = on_site(theirs, targets(app, &target)).await;
+        let (own, _) = on_site(mine, targets(app, &target)).await;
+        let item = on_site(mine, create(app, &source, two_references(foreign, own))).await;
         let only_own = vec![row(own, item.id, "field_refs", LIVE, true)];
         assert_eq!(
             rows_of(app, &[item.id]).await,
             only_own,
-            "no row names another blog's item"
+            "no row names another site's item"
         );
-        rebuild_blog(&machine).await;
+        rebuild_site(&machine).await;
         assert_eq!(
             rows_of(app, &[item.id]).await,
             only_own,
@@ -623,19 +623,19 @@ fn a_reference_to_another_blogs_item_writes_no_row() {
     });
 }
 
-/// A network wide write of a blog's item (a job or command, outside any
-/// blog's scope) judges it by the blog's own type: a type only that blog
+/// A network wide write of a site's item (a job or command, outside any
+/// site's scope) judges it by the site's own type: a type only that site
 /// has, whose field names items.
 #[test]
-fn a_network_wide_write_of_a_blogs_item_uses_the_blogs_type() {
+fn a_network_wide_write_of_a_sites_item_uses_the_sites_type() {
     run_test(async {
         let app = shared_app().await;
-        let (tenant, _) = blog(app, "owntype").await;
+        let (tenant, _) = site(app, "owntype").await;
         let target = content_type(app, "owntype_t", json!([])).await;
         let source = format!("bg15b_own_{}", &suffix()[8..]);
         forget_items_of(app, &source);
         sqlx::query(
-            "INSERT INTO blog_item_type (tenant_id, type, label, settings) \
+            "INSERT INTO site_item_type (tenant_id, type, label, settings) \
              VALUES ($1, $2, $2, $3)",
         )
         .bind(tenant)
@@ -643,10 +643,10 @@ fn a_network_wide_write_of_a_blogs_item_uses_the_blogs_type() {
         .bind(json!({ "fields": source_fields(&target) }))
         .execute(&app.db)
         .await
-        .expect("the blog's own type");
-        let (a, b) = on_blog(tenant, targets(app, &target)).await;
+        .expect("the site's own type");
+        let (a, b) = on_site(tenant, targets(app, &target)).await;
         let id = Uuid::now_v7();
-        on_blog(
+        on_site(
             tenant,
             app.config_storage().save(&config_item(
                 id,
@@ -655,7 +655,7 @@ fn a_network_wide_write_of_a_blogs_item_uses_the_blogs_type() {
             )),
         )
         .await
-        .expect("the blog's save");
+        .expect("the site's save");
         assert_eq!(
             rows_of(app, &[id]).await,
             vec![row(a, id, "field_ref", LIVE, true)]
@@ -675,7 +675,7 @@ fn a_network_wide_write_of_a_blogs_item_uses_the_blogs_type() {
         assert_eq!(
             rows_of(app, &[id]).await,
             vec![row(b, id, "field_refs", LIVE, true)],
-            "the network wide write rewrote the rows by the blog's type"
+            "the network wide write rewrote the rows by the site's type"
         );
     });
 }
@@ -841,9 +841,9 @@ fn a_discard_deletes_the_stages_rows() {
 // The rebuild
 // =============================================================================
 
-/// Run `trovato references rebuild --blog <machine>` against the suite's
+/// Run `trovato references rebuild --site <machine>` against the suite's
 /// database, with a clean environment, and return what it printed.
-async fn rebuild_blog(machine: &str) -> String {
+async fn rebuild_site(machine: &str) -> String {
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -854,7 +854,7 @@ async fn rebuild_blog(machine: &str) -> String {
         .env("TEMPLATES_DIR", common::project_root().join("templates"))
         .env("STATIC_DIR", common::project_root().join("static"))
         .env("COOKIE_SECURE", "never")
-        .args(["references", "rebuild", "--blog", machine])
+        .args(["references", "rebuild", "--site", machine])
         .kill_on_drop(true)
         .output()
         .await
@@ -869,17 +869,17 @@ async fn rebuild_blog(machine: &str) -> String {
     stdout
 }
 
-/// `trovato references rebuild` on a blog whose rows were deleted writes
+/// `trovato references rebuild` on a site whose rows were deleted writes
 /// exactly the rows the writes wrote, a stage revision's included, and a
 /// second run changes nothing.
 #[test]
 fn the_rebuild_yields_exactly_the_incremental_rows() {
     run_test(async {
         let app = shared_app().await;
-        let (tenant, machine) = blog(app, "rebuild").await;
+        let (tenant, machine) = site(app, "rebuild").await;
         let (target, source) = types(app, "rebuild").await;
         let s = stage(app, "bg15br").await;
-        let (ids, before) = on_blog(tenant, async {
+        let (ids, before) = on_site(tenant, async {
             let (a, b) = targets(app, &target).await;
             let one = create(app, &source, two_references(a, b)).await;
             let two = create(
@@ -921,7 +921,7 @@ fn the_rebuild_yields_exactly_the_incremental_rows() {
             .unwrap();
         assert_eq!(rows_of(app, &ids).await, vec![]);
 
-        let printed = rebuild_blog(&machine).await;
+        let printed = rebuild_site(&machine).await;
         assert_eq!(
             rows_of(app, &ids).await,
             before,
@@ -933,7 +933,7 @@ fn the_rebuild_yields_exactly_the_incremental_rows() {
             "the rebuild prints its count: {printed}"
         );
 
-        rebuild_blog(&machine).await;
+        rebuild_site(&machine).await;
         assert_eq!(
             rows_of(app, &ids).await,
             before,

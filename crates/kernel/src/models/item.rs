@@ -223,7 +223,7 @@ fn filter_conditions(
         conditions.push_str(&format!(" AND stage_id = ANY(${param_idx})"));
         param_idx += 1;
     }
-    // The blog first: group rules only narrow what it admits (hosted
+    // The site first: group rules only narrow what it admits (hosted
     // tenancy part 7).
     conditions.push_str(&crate::tenant_scope::sql_filter("tenant_id"));
     if let Some(g) = group {
@@ -271,15 +271,15 @@ impl Item {
 
     /// Find an item by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        // Another blog's item does not exist in this request's blog.
+        // Another site's item does not exist in this request's site.
         Ok(Self::find_by_id_with_tenant(pool, id)
             .await?
             .and_then(|(item, tenant)| crate::tenant_scope::admits(tenant).then_some(item)))
     }
 
-    /// The item `id` with the blog it belongs to, whatever blog the current
-    /// request is on: for a cache shared by every blog, which checks the
-    /// blog itself on every read (hosted tenancy part 2).
+    /// The item `id` with the site it belongs to, whatever site the current
+    /// request is on: for a cache shared by every site, which checks the
+    /// site itself on every read (hosted tenancy part 2).
     pub async fn find_by_id_with_tenant(pool: &PgPool, id: Uuid) -> Result<Option<(Self, Uuid)>> {
         use sqlx::{FromRow, Row};
         let row = sqlx::query(
@@ -296,8 +296,8 @@ impl Item {
         .transpose()
     }
 
-    /// Every item whose id is in `ids`, each with the blog it belongs to,
-    /// whatever blog the current request is on, in one query: the batch form
+    /// Every item whose id is in `ids`, each with the site it belongs to,
+    /// whatever site the current request is on, in one query: the batch form
     /// of [`Self::find_by_id_with_tenant`], for the item cache. Missing ids
     /// are simply absent from the result.
     pub async fn find_by_ids_with_tenant(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<(Self, Uuid)>> {
@@ -496,7 +496,7 @@ impl Item {
         // New items are their own group (item_group_id = item_id)
         .bind(item_id)
         .bind(LIVE_STAGE_ID)
-        // The request's blog, or the default tenant outside a `host` request.
+        // The request's site, or the default tenant outside a `host` request.
         .bind(crate::tenant_scope::write_tenant())
         // `None` takes the author's own default, `users.data_retention_days`.
         .bind(retention_days)
@@ -573,7 +573,7 @@ impl Item {
     /// The item row `id`, locked `FOR UPDATE` in the caller's transaction:
     /// every write of the item that builds on what is stored reads it here
     /// first, so two writes of one item are serialized and the second builds
-    /// on what the first wrote. `None` when the request's blog has no such
+    /// on what the first wrote. `None` when the request's site has no such
     /// item.
     async fn lock_row(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Self>> {
         sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
@@ -871,8 +871,8 @@ impl Item {
         id: Uuid,
     ) -> Result<bool> {
         let source = format!("/item/{id}");
-        // This blog's aliases only: another blog's alias naming this item's
-        // path must not take this blog's menu links at its own path with it.
+        // This site's aliases only: another site's alias naming this item's
+        // path must not take this site's menu links at its own path with it.
         let mut paths: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT alias FROM url_alias WHERE source = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")
@@ -1001,7 +1001,7 @@ impl Item {
     }
 
     /// Lock the item row `id` (`FOR UPDATE`) in the caller's transaction, as
-    /// its own statement: `false` when the request's blog has no such item.
+    /// its own statement: `false` when the request's site has no such item.
     ///
     /// A revision or stage pointer the save builds on is read by the next
     /// statement, which at `READ COMMITTED` takes its snapshot once the lock
@@ -1043,7 +1043,7 @@ impl Item {
             .begin()
             .await
             .context("failed to start a forward revision")?;
-        // Only an item the request's blog can see takes a revision.
+        // Only an item the request's site can see takes a revision.
         if !Self::lock_item_row(&mut tx, id).await? {
             anyhow::bail!("item not found: {id}");
         }
@@ -1163,7 +1163,7 @@ impl Item {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let mut tx = pool.begin().await.context("failed to start a stage save")?;
-        // The revision takes its item's blog; another blog's item takes none.
+        // The revision takes its item's site; another site's item takes none.
         if !Self::lock_item_row(&mut tx, id).await? {
             anyhow::bail!("item not found: {id}");
         }
@@ -1393,7 +1393,7 @@ impl Item {
     /// A revision in its item's Live history; a stage's own revision is
     /// `None` here, as it is absent from the list.
     pub async fn get_revision(pool: &PgPool, revision_id: Uuid) -> Result<Option<ItemRevision>> {
-        // Another blog's revision does not exist in this request's blog.
+        // Another site's revision does not exist in this request's site.
         let revision = sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(format!(
             "SELECT id, item_id, author_id, title, status, fields, created, log, \
              change_summary, ai_generated, moderation_state FROM item_revision WHERE id = $1 \
@@ -1680,7 +1680,7 @@ impl Item {
 
     /// The statement [`Self::list_of_type`] runs.
     fn list_of_type_sql(group: Option<&str>) -> String {
-        // The blog first, then the group predicate.
+        // The site first, then the group predicate.
         let group = crate::tenant_scope::sql_filter("tenant_id")
             + &group.map(|g| format!(" AND {g}")).unwrap_or_default();
         format!(

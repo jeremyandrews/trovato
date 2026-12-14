@@ -1,20 +1,20 @@
-//! A blog's own plugin screen (BG68): `/admin/config/plugins`.
+//! A site's own plugin screen (BG68): `/admin/config/plugins`.
 //!
-//! On a blog's own host, a member holding `administer blog plugins` (the
-//! seeded `owner` role does) lists the catalogue plugins the blog is offered
+//! On a site's own host, a member holding `administer site plugins` (the
+//! seeded `owner` role does) lists the catalogue plugins the site is offered
 //! and turns the optional ones on and off. A plugin the network requires is
 //! shown as on and locked, with its reason; a plugin the network keeps to
-//! itself or assigns by hand is not listed at all, so a blog learns nothing
+//! itself or assigns by hand is not listed at all, so a site learns nothing
 //! about it, and a crafted post naming one gets the same refusal as a name no
 //! plugin has.
 //!
-//! The change itself is [`blog_plugins::set_by_member`], which decides under
+//! The change itself is [`site_plugins::set_by_member`], which decides under
 //! the plugin's policy lock: a policy the operator changed after the page was
 //! drawn refuses that plugin with a message. Turning a plugin off asks first
-//! on the confirmation page ([`super::admin_confirm`]) and says what the blog
-//! loses. The page exists on a blog's own host in `host` mode only: on the
+//! on the confirmation page ([`super::admin_confirm`]) and says what the site
+//! loses. The page exists on a site's own host in `host` mode only: on the
 //! network host and on a single site every route answers the not found page.
-//! See `docs/design/hosted-tenancy.md`, "Plugins per blog".
+//! See `docs/design/hosted-tenancy.md`, "Plugins per site".
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
@@ -26,7 +26,7 @@ use tower_sessions::Session;
 use crate::content::submission::PostedForm;
 use crate::form::FormElement;
 use crate::models::User;
-use crate::plugin::blog_plugins::{self, ADMINISTER_BLOG_PLUGINS, MemberRefusal};
+use crate::plugin::site_plugins::{self, ADMINISTER_SITE_PLUGINS, MemberRefusal};
 use crate::state::AppState;
 
 use super::admin_form;
@@ -36,14 +36,14 @@ use super::helpers::{render_admin_template, render_not_found, render_server_erro
 /// The page.
 pub const PATH: &str = "/admin/config/plugins";
 /// The form every switch button of the page belongs to.
-const FORM_ID: &str = "blog_plugins_form";
+const FORM_ID: &str = "site_plugins_form";
 
 /// What turning a plugin off asks, before it does anything.
-const OFF_QUESTION: &str = "Turn this plugin off for this blog? Its pages and tiles on this blog stop working. Its data stays, and turning it on again brings it back.";
+const OFF_QUESTION: &str = "Turn this plugin off for this site? Its pages and tiles on this site stop working. Its data stays, and turning it on again brings it back.";
 /// The button on the confirmation page.
 const OFF_LABEL: &str = "Turn off";
 
-/// The routes. Every one answers the not found page off a blog's own host.
+/// The routes. Every one answers the not found page off a site's own host.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(PATH, get(show))
@@ -51,14 +51,14 @@ pub fn router() -> Router<AppState> {
         .route("/admin/config/plugins/off", post(turn_off))
 }
 
-/// The member who may switch the blog's plugins, or the refusal: the not
-/// found page off a blog's own host, whoever asks, and the usual sign in or
+/// The member who may switch the site's plugins, or the refusal: the not
+/// found page off a site's own host, whoever asks, and the usual sign in or
 /// permission refusal on it.
 async fn member(state: &AppState, session: &Session) -> Result<User, Response> {
-    if crate::tenant_scope::blog_host_tenant().is_none() {
+    if crate::tenant_scope::site_host_tenant().is_none() {
         return Err(render_not_found());
     }
-    super::helpers::require_permission(state, session, ADMINISTER_BLOG_PLUGINS).await
+    super::helpers::require_permission(state, session, ADMINISTER_SITE_PLUGINS).await
 }
 
 /// One plugin as the page draws it.
@@ -70,9 +70,9 @@ struct Row {
     label: String,
     /// What it does, in the plugin's own words; empty when it says none.
     description: String,
-    /// Whether it runs on this blog.
+    /// Whether it runs on this site.
     enabled: bool,
-    /// Whether the blog may switch it.
+    /// Whether the site may switch it.
     switchable: bool,
 }
 
@@ -90,9 +90,9 @@ fn plain_name(machine: &str) -> String {
     }
 }
 
-fn rows(state: &AppState, blog: uuid::Uuid) -> Vec<Row> {
+fn rows(state: &AppState, site: uuid::Uuid) -> Vec<Row> {
     let loaded = state.plugin_runtime().plugins();
-    blog_plugins::offered_to(blog, &state.network_enabled_plugins())
+    site_plugins::offered_to(site, &state.network_enabled_plugins())
         .into_iter()
         .map(|offered| Row {
             label: plain_name(&offered.plugin),
@@ -108,7 +108,7 @@ fn rows(state: &AppState, blog: uuid::Uuid) -> Vec<Row> {
 }
 
 async fn render_page(state: &AppState, session: &Session, user: &User) -> Response {
-    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+    let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return render_not_found();
     };
     let viewer = super::helpers::user_context_for(state, user).await;
@@ -130,11 +130,11 @@ async fn render_page(state: &AppState, session: &Session, user: &User) -> Respon
         Err(response) => return response,
     };
     let mut context = tera::Context::new();
-    context.insert("plugins", &rows(state, blog));
+    context.insert("plugins", &rows(state, site));
     context.insert("actions_form", &form_html);
     context.insert("actions_form_id", FORM_ID);
     context.insert("path", PATH);
-    render_admin_template(state, &viewer, "admin/blog-plugins.html", context).await
+    render_admin_template(state, &viewer, "admin/site-plugins.html", context).await
 }
 
 /// GET /admin/config/plugins
@@ -166,16 +166,16 @@ async fn turn_off(
 }
 
 /// The sentence for a refusal, as plain words: the same for every plugin the
-/// blog is not offered, and for one that does not exist.
+/// site is not offered, and for one that does not exist.
 fn refusal_message(refusal: &MemberRefusal) -> &'static str {
     match refusal {
-        MemberRefusal::NotOffered | MemberRefusal::NotOnABlog => {
-            "That plugin is not offered to this blog, or is not any more. Nothing was changed."
+        MemberRefusal::NotOffered | MemberRefusal::NotOnASite => {
+            "That plugin is not offered to this site, or is not any more. Nothing was changed."
         }
         MemberRefusal::Required => {
-            "That plugin is required on every blog, so it stays on. Nothing was changed."
+            "That plugin is required on every site, so it stays on. Nothing was changed."
         }
-        MemberRefusal::Denied => "You may not change this blog's plugins.",
+        MemberRefusal::Denied => "You may not change this site's plugins.",
         MemberRefusal::Failed => "The change could not be saved. Nothing was changed.",
     }
 }
@@ -200,7 +200,7 @@ async fn switch(
         };
     let plugin = posted.get("plugin").unwrap_or_default().to_string();
     let viewer = super::helpers::user_context_for(state, &user).await;
-    let result = blog_plugins::set_by_member(
+    let result = site_plugins::set_by_member(
         state.db(),
         &viewer,
         &state.network_enabled_plugins(),
@@ -212,13 +212,13 @@ async fn switch(
         Ok(_) => {
             tracing::info!(
                 log_type = "config", user_id = %user.id, plugin = %plugin, enabled,
-                "blog plugin switched by a member"
+                "site plugin switched by a member"
             );
             admin_form::submitted(state, &user, &form_state, &posted).await;
             let message = if enabled {
-                "The plugin is on for this blog."
+                "The plugin is on for this site."
             } else {
-                "The plugin is off for this blog."
+                "The plugin is off for this site."
             };
             flash::set(session, flash::Level::Status, message).await;
         }
@@ -226,7 +226,7 @@ async fn switch(
             return super::helpers::render_forbidden(refusal_message(&MemberRefusal::Denied));
         }
         Err(MemberRefusal::Failed) => {
-            tracing::error!(plugin = %plugin, "failed to store a blog's plugin switch");
+            tracing::error!(plugin = %plugin, "failed to store a site's plugin switch");
             return render_server_error(refusal_message(&MemberRefusal::Failed));
         }
         Err(refusal) => {
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn every_refusal_has_a_sentence_that_names_no_plugin() {
         let all = [
-            MemberRefusal::NotOnABlog,
+            MemberRefusal::NotOnASite,
             MemberRefusal::Denied,
             MemberRefusal::NotOffered,
             MemberRefusal::Required,
@@ -262,7 +262,7 @@ mod tests {
         }
         assert_eq!(
             refusal_message(&MemberRefusal::NotOffered),
-            refusal_message(&MemberRefusal::NotOnABlog)
+            refusal_message(&MemberRefusal::NotOnASite)
         );
     }
 }

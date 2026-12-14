@@ -76,7 +76,7 @@ impl TenantResolution {
 /// The hostname-to-tenant map [`TenantResolution::Host`] reads.
 ///
 /// Built once at startup from `tenant_domain` and rebuilt on a
-/// `CacheKind::TenantDomains` bump (a domain or blog added, removed or
+/// `CacheKind::TenantDomains` bump (a domain or site added, removed or
 /// renamed), and refreshed on a timer as well (see [`Self::spawn_refresh`]),
 /// never queried per request. A lookup holds the `parking_lot` read lock
 /// only for the hash lookup and a clone of the matching [`TenantContext`],
@@ -90,25 +90,25 @@ pub struct TenantDirectory {
 }
 
 /// One snapshot of `tenant_domain`, published whole so a reader never sees a
-/// host routed to a blog whose address is not there yet, and two reloads
+/// host routed to a site whose address is not there yet, and two reloads
 /// never leave the two halves from different snapshots.
 #[derive(Default)]
 struct Directory {
     hosts: HashMap<String, TenantContext>,
-    /// Each blog's address host (hosted tenancy part 5): its primary domain,
+    /// Each site's address host (hosted tenancy part 5): its primary domain,
     /// or its first domain (oldest, then by name) when none is primary.
     addresses: HashMap<uuid::Uuid, Arc<str>>,
-    /// The disabled blogs (`tenant.status = false`, hosted tenancy part 8),
+    /// The disabled sites (`tenant.status = false`, hosted tenancy part 8),
     /// each with what the gate needs to know about it.
-    disabled: HashMap<uuid::Uuid, DisabledBlog>,
+    disabled: HashMap<uuid::Uuid, DisabledSite>,
 }
 
-/// What [`refuse_on_disabled_blog`] knows about one disabled blog: who may still
+/// What [`refuse_on_disabled_site`] knows about one disabled site: who may still
 /// use it. A struct rather than a bare set so a later reason (billing,
 /// abuse) is one more field here, read by the same gate.
 #[derive(Default)]
-struct DisabledBlog {
-    /// The blog's active members (`user_tenant`), who still sign in and read
+struct DisabledSite {
+    /// The site's active members (`user_tenant`), who still sign in and read
     /// its content.
     members: std::collections::HashSet<uuid::Uuid>,
 }
@@ -128,23 +128,23 @@ impl TenantDirectory {
     /// The host `tenant`'s own absolute URLs name: its primary domain, or
     /// its first domain when none is marked primary. `None` for the default
     /// tenant, whose address is `SITE_URL` whatever domains it answers on,
-    /// and for a blog not loaded yet. A reference count, no allocation.
+    /// and for a site not loaded yet. A reference count, no allocation.
     pub fn address_of(&self, tenant: uuid::Uuid) -> Option<Arc<str>> {
         self.map.read().addresses.get(&tenant).cloned()
     }
 
-    /// Whether `tenant` is a disabled blog.
+    /// Whether `tenant` is a disabled site.
     pub fn is_disabled(&self, tenant: uuid::Uuid) -> bool {
         self.map.read().disabled.contains_key(&tenant)
     }
 
     /// Whether a request for `tenant` by `user` (`None`: nobody signed in)
-    /// may go on: always for an enabled blog, and for a disabled one only
+    /// may go on: always for an enabled site, and for a disabled one only
     /// when `user` is one of its members.
     pub fn admits(&self, tenant: uuid::Uuid, user: Option<uuid::Uuid>) -> bool {
         match self.map.read().disabled.get(&tenant) {
             None => true,
-            Some(blog) => user.is_some_and(|user| blog.members.contains(&user)),
+            Some(site) => user.is_some_and(|user| site.members.contains(&user)),
         }
     }
 
@@ -161,7 +161,7 @@ impl TenantDirectory {
     /// Rebuild the map from `tenant_domain`, swapping it in behind the lock.
     /// A reader never blocks on this beyond the brief write-lock window.
     pub async fn reload_from_db(&self, pool: &PgPool) -> anyhow::Result<()> {
-        // Ordered so each blog's address domain comes first among its rows:
+        // Ordered so each site's address domain comes first among its rows:
         // the primary one, else the oldest, then by name.
         let rows = sqlx::query_as::<_, (String, uuid::Uuid, String, String)>(
             "SELECT td.hostname, t.id, t.name, t.machine_name \
@@ -175,7 +175,7 @@ impl TenantDirectory {
             .into_iter()
             .map(|(hostname, id, name, machine_name)| {
                 // The network's address is `SITE_URL`, whatever names the
-                // default blog also answers on (the `BASE_DOMAIN` apex).
+                // default site also answers on (the `BASE_DOMAIN` apex).
                 if id != DEFAULT_TENANT_ID {
                     addresses
                         .entry(id)
@@ -191,7 +191,7 @@ impl TenantDirectory {
                 )
             })
             .collect();
-        // The disabled blogs and their members: few blogs, read only on a
+        // The disabled sites and their members: few sites, read only on a
         // reload, never per request.
         let disabled_rows = sqlx::query_as::<_, (uuid::Uuid, Option<uuid::Uuid>)>(
             "SELECT t.id, ut.user_id FROM tenant t \
@@ -200,11 +200,11 @@ impl TenantDirectory {
         )
         .fetch_all(pool)
         .await?;
-        let mut disabled: HashMap<uuid::Uuid, DisabledBlog> = HashMap::new();
+        let mut disabled: HashMap<uuid::Uuid, DisabledSite> = HashMap::new();
         for (tenant, member) in disabled_rows {
-            let blog = disabled.entry(tenant).or_default();
+            let site = disabled.entry(tenant).or_default();
             if let Some(member) = member {
-                blog.members.insert(member);
+                site.members.insert(member);
             }
         }
         // The old snapshot is taken out under the write lock and dropped after
@@ -266,7 +266,7 @@ impl TenantDirectory {
 /// at all: a `GET` or `HEAD` of `/health` (and its variants) or of the
 /// certificate-authorization endpoint, or of the WebAuthn related origins
 /// document (a browser fetches it on the old domain of a moved site, a host no
-/// blog maps), which answers from the directory
+/// site maps), which answers from the directory
 /// itself and never reaches a handler that needs a resolved tenant. Any
 /// other method on those paths is resolved like any other request, so an
 /// unknown host never gets as far as a `405` page.
@@ -299,7 +299,7 @@ pub async fn resolve_tenant(
                 }
             };
             // Everything the request does from here on reads and writes
-            // this blog's content only (hosted tenancy part 2): the models
+            // this site's content only (hosted tenancy part 2): the models
             // read the scope, see `crate::tenant_scope`.
             let scope = crate::tenant_scope::Scope {
                 tenant: context.id,
@@ -314,13 +314,13 @@ pub async fn resolve_tenant(
     next.run(request).await
 }
 
-/// The blog whose own host `request` is for, as [`resolve_tenant`] will
+/// The site whose own host `request` is for, as [`resolve_tenant`] will
 /// resolve it, for a wrapper that runs before it (the front page rewrite,
 /// `routes::front`): the same `Host` lookup in the same [`TenantDirectory`].
 /// `None` outside `host` mode, on the network host, for an exempt probe, for
 /// an unknown host (which [`resolve_tenant`] then refuses), and for a domain
 /// of the default tenant (the `BASE_DOMAIN` apex), which is the network's.
-pub fn blog_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::Uuid> {
+pub fn site_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::Uuid> {
     if state.runtime().tenant_resolution != TenantResolution::Host
         || is_exempt(request.method(), request.uri().path())
     {
@@ -331,21 +331,21 @@ pub fn blog_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::U
         .map(|(context, _)| context.id)
 }
 
-/// The disable gate (hosted tenancy part 8): a request for a disabled blog
+/// The disable gate (hosted tenancy part 8): a request for a disabled site
 /// answers `503` with a plain "not available" page unless the session is one
-/// of the blog's members, who still sign in and read its content. `Some` is
+/// of the site's members, who still sign in and read its content. `Some` is
 /// that refusal; `None` lets the request go on.
 ///
 /// Called first thing by [`crate::middleware::check_maintenance`], the
 /// layer that already answers a site wide 503: inside the session layer (the
 /// gate reads the member from the session) and outside every handler, so no
-/// route of a disabled blog answers anyone else, and a request costs no
-/// layer of its own. For an enabled blog, or outside `host` mode, it reads
+/// route of a disabled site answers anyone else, and a request costs no
+/// layer of its own. For an enabled site, or outside `host` mode, it reads
 /// nothing beyond the scope and the in-memory directory; only on a disabled
-/// blog does it load the session's account, to refuse a blocked one. The sign in and sign out routes (exactly those) and the
+/// site does it load the session's account, to refuse a blocked one. The sign in and sign out routes (exactly those) and the
 /// static files stay reachable, or a member could never sign in on the
-/// blog's own host, where the session cookie lives.
-pub async fn refuse_on_disabled_blog(
+/// site's own host, where the session cookie lives.
+pub async fn refuse_on_disabled_site(
     state: &AppState,
     session: &tower_sessions::Session,
     path: &str,
@@ -359,7 +359,7 @@ pub async fn refuse_on_disabled_blog(
     }
     // The signed in account as every handler sees it: a blocked or deleted
     // account is no one, so a member blocked since signing in is refused
-    // like a visitor. Read only on a disabled blog.
+    // like a visitor. Read only on a disabled site.
     let user = crate::routes::helpers::session_user(state, session)
         .await
         .map(|user| user.id);
@@ -369,9 +369,9 @@ pub async fn refuse_on_disabled_blog(
     Some(not_available())
 }
 
-/// The sign in and sign out routes a disabled blog's members need on its own
+/// The sign in and sign out routes a disabled site's members need on its own
 /// host: exactly these routes, never a prefix, so nothing else stored under
-/// them (an owner's redirect, say) answers on a disabled blog. Each is an
+/// them (an owner's redirect, say) answers on a disabled site. Each is an
 /// account route, which no redirect or alias may take.
 fn is_sign_in_route(path: &str) -> bool {
     const EXACT: &[&str] = &[
@@ -400,14 +400,14 @@ fn is_sign_in_route(path: &str) -> bool {
     )
 }
 
-/// The bare page a disabled blog answers with: a document with a language
-/// and a title (WCAG 2.2: 3.1.1 and 2.4.2), and nothing of the blog's.
+/// The bare page a disabled site answers with: a document with a language
+/// and a title (WCAG 2.2: 3.1.1 and 2.4.2), and nothing of the site's.
 const NOT_AVAILABLE_PAGE: &str = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
-<title>Not available</title></head><body><p>This blog is not available.</p></body></html>\n";
+<title>Not available</title></head><body><p>This site is not available.</p></body></html>\n";
 
-/// The answer for a disabled blog: a bare `503` "not available", never a
+/// The answer for a disabled site: a bare `503` "not available", never a
 /// `410`, marked [`PluginBody`](crate::middleware::PluginBody) so no themed
-/// page (the blog's name, its menus) is drawn around it, and never stored by
+/// page (the site's name, its menus) is drawn around it, and never stored by
 /// a cache.
 fn not_available() -> Response {
     let mut response = (
@@ -425,7 +425,7 @@ fn not_available() -> Response {
     response
 }
 
-/// The answer for a host no blog claims: a bare `404`. Marked
+/// The answer for a host no site claims: a bare `404`. Marked
 /// [`PluginBody`](crate::middleware::PluginBody) so the error-page layer
 /// outside this one leaves the body alone rather than drawing the network
 /// site's themed 404 (its name, menus and the viewer's session) on any
@@ -512,7 +512,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_disabled_blog_lets_through_the_sign_in_routes_exactly() {
+    fn a_disabled_site_lets_through_the_sign_in_routes_exactly() {
         for open in [
             "/user/login",
             "/user/login/json",
@@ -610,10 +610,10 @@ mod tests {
     #[test]
     fn the_fast_path_agrees_with_normalize_host() {
         for host in [
-            "blog.example.com",
-            "blog.example.com:8080",
-            "blog.example.com.",
-            "blog.example.com.:443",
+            "site.example.com",
+            "site.example.com:8080",
+            "site.example.com.",
+            "site.example.com.:443",
             "xn--caf-dma.example.com",
             "a-b.c1.example",
         ] {
@@ -624,11 +624,11 @@ mod tests {
             );
         }
         for host in [
-            "Blog.Example.com",
+            "Site.Example.com",
             "café.example.com",
             "[::1]:3000",
-            "blog.example.com:",
-            "blog.example.com:port",
+            "site.example.com:",
+            "site.example.com:port",
             "",
             ":80",
         ] {

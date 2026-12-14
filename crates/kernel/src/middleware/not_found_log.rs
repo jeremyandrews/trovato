@@ -75,7 +75,7 @@ fn truncate(mut s: String, max: usize) -> String {
 /// A single 404, as the layer records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotFoundHit {
-    /// The blog the request was for (the default tenant on a single site).
+    /// The site the request was for (the default tenant on a single site).
     pub tenant: uuid::Uuid,
     pub path: String,
     pub language: String,
@@ -382,7 +382,7 @@ fn list_statement(order_by: Option<&str>) -> &'static str {
     }
 }
 
-/// One page of the current blog's entries and its total row count, sorted by
+/// One page of the current site's entries and its total row count, sorted by
 /// hits descending unless `order_by` names one of the report's orderings
 /// (`hits`, `first_seen` or `last_seen`, then `ASC` or `DESC`).
 pub async fn list(
@@ -407,7 +407,7 @@ pub async fn list(
     Ok((entries, total))
 }
 
-/// Delete the current blog's entry for one source and language (every
+/// Delete the current site's entry for one source and language (every
 /// language when `language` is empty, a redirect for all languages): called after a redirect is
 /// created or updated for it, so the report does not keep showing an address
 /// that already has a redirect.

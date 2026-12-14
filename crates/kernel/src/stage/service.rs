@@ -54,11 +54,11 @@ async fn load(tx: &mut Transaction<'_, Postgres>, stage_id: Uuid, lock: bool) ->
     Ok(Loaded { snapshot, details })
 }
 
-/// The refusal of `what` (review, publishing, discard) on a blog's own host:
-/// a stage holds every blog's content, so it is worked on from the network
+/// The refusal of `what` (review, publishing, discard) on a site's own host:
+/// a stage holds every site's content, so it is worked on from the network
 /// host only.
-pub(super) fn refuse_blog_host(what: &str) -> Result<()> {
-    if crate::tenant_scope::on_blog_host() {
+pub(super) fn refuse_site_host(what: &str) -> Result<()> {
+    if crate::tenant_scope::on_site_host() {
         return Err(StageRequestError::Refused(format!(
             "stage {what} runs from the network host only"
         ))
@@ -114,7 +114,7 @@ impl StageService {
     /// repeatable read transaction: every review planned from it is of the
     /// same moment.
     pub(super) async fn load_for_review(&self, stage_id: Uuid) -> Result<Loaded> {
-        refuse_blog_host("review")?;
+        refuse_site_host("review")?;
         refuse_live(stage_id)?;
         if Stage::find_by_id(&self.pool, stage_id).await?.is_none() {
             return Err(StageRequestError::NotFound(format!("no stage '{stage_id}'")).into());
@@ -157,7 +157,7 @@ impl StageService {
         actor: Option<&UserContext>,
         expected: Option<&str>,
     ) -> Result<PublishOutcome> {
-        refuse_blog_host("publishing")?;
+        refuse_site_host("publishing")?;
         refuse_live(stage_id)?;
         let stage = Stage::find_by_id(&self.pool, stage_id).await?;
         let stage_label = match (stage, expected) {
@@ -386,7 +386,7 @@ impl StageService {
         stage_id: Uuid,
         entity_key: &str,
     ) -> Result<DiscardPreview> {
-        refuse_blog_host("discard")?;
+        refuse_site_host("discard")?;
         refuse_live(stage_id)?;
         let target = DiscardTarget::parse(entity_key)?;
         let mut tx = self.pool.begin().await.context("failed to start")?;
@@ -421,7 +421,7 @@ impl StageService {
         entity_key: &str,
         expected: Option<&DiscardPreview>,
     ) -> Result<DiscardOutcome> {
-        refuse_blog_host("discard")?;
+        refuse_site_host("discard")?;
         refuse_live(stage_id)?;
         let target = DiscardTarget::parse(entity_key)?;
         let mut tx = self
@@ -451,7 +451,7 @@ impl StageService {
         }
 
         for id in &removed.menu_links {
-            crate::models::MenuLink::delete_any_blog_in(&mut tx, *id).await?;
+            crate::models::MenuLink::delete_any_site_in(&mut tx, *id).await?;
         }
         sqlx::query("DELETE FROM url_alias WHERE id = ANY($1) AND stage_id = $2")
             .bind(&removed.aliases)

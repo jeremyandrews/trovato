@@ -2424,10 +2424,10 @@ pub fn delete_translation(_item_id: &str, _language: &str) -> Result<bool, i32> 
 /// with or stored into a column that is not text (a `uuid`, a number,
 /// `jsonb`) is cast to the column's type by the kernel (0.107.0, BG54a).
 ///
-/// On a hosted network's blog host, a call over a table whose rows each belong
-/// to one blog (the kernel's per blog tables, and a plugin's own tables listed
-/// in `[capabilities] blog_tables`) reads that blog's rows only and stores
-/// that blog.
+/// On a hosted network's site host, a call over a table whose rows each belong
+/// to one site (the kernel's per site tables, and a plugin's own tables listed
+/// in `[capabilities] site_tables`) reads that site's rows only and stores
+/// that site.
 pub mod db {
     /// The item id the native `similarity_search` stub answers with.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2654,7 +2654,7 @@ pub mod db {
     /// Rank the rows of an embedding table this plugin owns by cosine distance
     /// to `vector`: `{"table", "vector", "model", "limit", "network_wide"?}`.
     /// Returns `{item_id}` objects, nearest first (`limit` at most 50000), scoped
-    /// by the kernel to the request's blog.
+    /// by the kernel to the request's site.
     ///
     /// # Errors
     ///
@@ -2681,9 +2681,9 @@ pub mod db {
 
     /// Store one embedding in a table this plugin owns:
     /// `{"table", "item_id", "field_name", "model", "vector"}`. The row replaces
-    /// the one of the same item, field and model; its blog is the item's.
+    /// the one of the same item, field and model; its site is the item's.
     /// Returns the rows written, empty when the item does not exist on the
-    /// request's blog. For the `trovato_semantic` plugin only.
+    /// request's site. For the `trovato_semantic` plugin only.
     ///
     /// # Errors
     ///

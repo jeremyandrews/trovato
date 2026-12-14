@@ -49,7 +49,7 @@
         <tbody>
             <tr><th scope="row">{{ t(s="To") }}</th><td>{{ message.recipient }}</td></tr>
             <tr><th scope="row">{{ t(s="Subject") }}</th><td>{{ message.subject }}</td></tr>
-            <tr><th scope="row">{{ t(s="Blog") }}</th><td>{{ message.blog }}</td></tr>
+            <tr><th scope="row">{{ t(s="Site") }}</th><td>{{ message.site }}</td></tr>
             {% if message_id %}<tr><th scope="row">{{ t(s="Message-ID") }}</th><td><code>&lt;{{ message_id }}&gt;</code></td></tr>{% endif %}
             <tr><th scope="row">{{ t(s="Kind") }}</th><td>{% if message.kind == "bulk" %}{{ t(s="Bulk (priority {priority})", priority=message.priority) }}{% else %}{{ t(s="Transactional (priority {priority})", priority=message.priority) }}{% endif %}</td></tr>
             <tr><th scope="row">{{ t(s="Category") }}</th><td>{{ message.category }}</td></tr>

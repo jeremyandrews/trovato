@@ -1,9 +1,9 @@
 [package]
-name = "test_blog_tables"
+name = "test_site_tables"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "BG54a test fixture: a plugin table declared per blog (`blog_tables`)"
+description = "BG54a test fixture: a plugin table declared per site (`site_tables`)"
 
 [lints]
 workspace = true

@@ -176,9 +176,9 @@ struct VarYaml {
 pub struct ConfigOpResult {
     pub counts: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
-    /// Files an import into one blog skipped, each named in a warning.
+    /// Files an import into one site skipped, each named in a warning.
     pub skipped: usize,
-    /// Entities an import into one blog found already stored as the file
+    /// Entities an import into one site found already stored as the file
     /// says, so left alone.
     pub unchanged: usize,
 }
@@ -521,19 +521,19 @@ pub async fn export_config(
     // rows warns once.
     let mut undeclared: HashSet<(String, String)> = HashSet::new();
 
-    // An export of one blog (`--blog`) writes that blog's own rows alone.
-    let blog = crate::tenant_scope::blog_host_tenant();
+    // An export of one site (`--site`) writes that site's own rows alone.
+    let site = crate::tenant_scope::site_host_tenant();
     for entity_type in &order {
         let entity_type = entity_type.as_str();
         let mut entities = storage
             .list(entity_type, None)
             .await
             .with_context(|| format!("failed to list {entity_type} entities"))?;
-        if let Some(blog) = blog {
-            entities = blog_rows(
+        if let Some(site) = site {
+            entities = site_rows(
                 storage,
                 pool,
-                blog,
+                site,
                 entity_type,
                 entities,
                 &mut result.warnings,
@@ -855,9 +855,9 @@ pub async fn import_config_with_env(
         &mut result.skipped,
     )
     .await?;
-    let blog = crate::tenant_scope::blog_host_tenant();
-    if let Some(blog) = blog {
-        narrow_to_blog(storage, pool, blog, &mut parsed, &mut result, &mut failures).await?;
+    let site = crate::tenant_scope::site_host_tenant();
+    if let Some(site) = site {
+        narrow_to_site(storage, pool, site, &mut parsed, &mut result, &mut failures).await?;
     }
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
     debug!(
@@ -873,9 +873,9 @@ pub async fn import_config_with_env(
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
-    // An `env:` value is the operator's, never resolved into a blog's row.
+    // An `env:` value is the operator's, never resolved into a site's row.
     let no_env = |_: &str| None;
-    let env: &SecretLookup = if blog.is_some() { &no_env } else { env };
+    let env: &SecretLookup = if site.is_some() { &no_env } else { env };
     resolve_secrets(storage, pool, &mut parsed, env, &mut failures).await;
 
     if !failures.is_empty() {
@@ -886,7 +886,7 @@ pub async fn import_config_with_env(
         .into());
     }
 
-    if blog.is_some() {
+    if site.is_some() {
         drop_unchanged(storage, pool, &mut parsed, &mut result).await?;
     }
 
@@ -914,10 +914,10 @@ pub async fn import_config_with_env(
     for entity_type in order {
         // Once the plugins are enabled or disabled as the set says, bring the
         // enabled ones' tables up to date, as the server would at boot, so
-        // their rows have somewhere to go. Not from one blog's import, which
+        // their rows have somewhere to go. Not from one site's import, which
         // enables nothing and changes no network schema.
         if entity_type != entity_types::PLUGIN_STATUS
-            && blog.is_none()
+            && site.is_none()
             && !migrated
             && let Some(plugins) = storage.plugins()
         {
@@ -1046,17 +1046,17 @@ pub async fn import_config_with_env(
     Ok(result)
 }
 
-/// Keep, of an import into `blog`, what a blog holds: a variable no blog
-/// holds, or a row of a plugin table that names no blog, is skipped with a
-/// warning naming it; a plugin row takes the blog, and is known by the key it
+/// Keep, of an import into `site`, what a site holds: a variable no site
+/// holds, or a row of a plugin table that names no site, is skipped with a
+/// warning naming it; a plugin row takes the site, and is known by the key it
 /// is written under (its body's, whatever its file is named); and a file
-/// whose id another blog or the network holds fails, so nothing at all is
+/// whose id another site or the network holds fails, so nothing at all is
 /// written. (Network only types never got this far: see
 /// [`read_and_validate_files_within`].)
-async fn narrow_to_blog(
+async fn narrow_to_site(
     storage: &dyn ConfigStorage,
     pool: &PgPool,
-    blog: Uuid,
+    site: Uuid,
     parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
     result: &mut ConfigOpResult,
     failures: &mut Vec<ConfigImportFailure>,
@@ -1067,7 +1067,7 @@ async fn narrow_to_blog(
             matches!(&pe.entity, ConfigEntity::Variable { key, .. } if key.starts_with("plugin."))
         })
     }) {
-        super::blog::plugins_run_by(pool, blog).await?
+        super::site::plugins_run_by(pool, site).await?
     } else {
         HashSet::new()
     };
@@ -1083,12 +1083,12 @@ async fn narrow_to_blog(
         let type_reason = shape
             .as_ref()
             .filter(|shape| !shape.columns.iter().any(|c| c == "tenant_id"))
-            .map(|_| "this plugin table names no blog, so its rows are the network's");
+            .map(|_| "this plugin table names no site, so its rows are the network's");
         let mut kept = Vec::new();
         for mut pe in std::mem::take(entities) {
             let reason = type_reason.map(str::to_string).or(match &pe.entity {
                 ConfigEntity::Variable { key, .. } => {
-                    super::blog::variable_not_per_blog(key, &runs)
+                    super::site::variable_not_per_site(key, &runs)
                 }
                 _ => None,
             });
@@ -1101,35 +1101,35 @@ async fn narrow_to_blog(
             }
             if let (ConfigEntity::PluginRow(row), Some(shape)) = (&mut pe.entity, &shape) {
                 row.row
-                    .insert("tenant_id".to_string(), blog.to_string().into());
+                    .insert("tenant_id".to_string(), site.to_string().into());
                 row.id = plugin_config::row_id(shape, &row.row);
             }
             kept.push(pe);
         }
         if !kept.is_empty() {
             let keys: Vec<String> = kept.iter().map(|pe| pe.entity.id()).collect();
-            let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
+            let held = super::site::holders(storage, pool, entity_type, site, &keys).await?;
             let keys: HashSet<String> = keys.into_iter().collect();
             let refuse = |pe: &ParsedEntity, why: String| ConfigImportFailure {
                 filename: pe.filename.clone(),
-                error: format!("{why}, and an import into a blog never writes there"),
+                error: format!("{why}, and an import into a site never writes there"),
             };
             let mut admitted = Vec::new();
             for pe in kept {
                 let id = pe.entity.id();
-                if held.other_blog.contains(&id)
+                if held.other_site.contains(&id)
                     || (held.network.contains(&id)
                         && !same_as_stored(storage, pool, entity_type, &pe).await?)
                 {
                     failures.push(refuse(
                         &pe,
-                        format!("{entity_type} '{id}' is stored on another blog or the network"),
+                        format!("{entity_type} '{id}' is stored on another site or the network"),
                     ));
                 } else if held.network.contains(&id) {
-                    // What every blog inherits, as the file says it (a built
-                    // in text format, a `stages` tag): the blog has it.
+                    // What every site inherits, as the file says it (a built
+                    // in text format, a `stages` tag): the site has it.
                     result.warnings.push(format!(
-                        "skipped {}: the network holds it as the file says, and the blog \
+                        "skipped {}: the network holds it as the file says, and the site \
                          inherits it",
                         pe.filename
                     ));
@@ -1150,25 +1150,25 @@ async fn narrow_to_blog(
                 }
             }
 
-            // A row named from outside the set is one of the blog's own: a
+            // A row named from outside the set is one of the site's own: a
             // menu link's parent, and a tile's machine name, unique across
-            // every blog.
+            // every site.
             if entity_type == entity_types::MENU_LINK {
                 let parents: Vec<String> = kept
                     .iter()
                     .filter_map(|pe| menu_link_of(pe)?.parent_id.map(|p| p.to_string()))
                     .collect();
-                let held = super::blog::holders(storage, pool, entity_type, blog, &parents).await?;
+                let held = super::site::holders(storage, pool, entity_type, site, &parents).await?;
                 for pe in &kept {
                     if let Some(parent) = menu_link_of(pe).and_then(|l| l.parent_id)
                         && !keys.contains(&parent.to_string())
                         && (held.network.contains(&parent.to_string())
-                            || held.other_blog.contains(&parent.to_string()))
+                            || held.other_site.contains(&parent.to_string()))
                     {
                         failures.push(refuse(
                             pe,
                             format!(
-                                "its parent menu link {parent} is another blog's or the network's"
+                                "its parent menu link {parent} is another site's or the network's"
                             ),
                         ));
                     }
@@ -1182,7 +1182,7 @@ async fn narrow_to_blog(
                         _ => None,
                     })
                     .collect();
-                let taken = super::blog::tile_names_held_elsewhere(pool, blog, &names).await?;
+                let taken = super::site::tile_names_held_elsewhere(pool, site, &names).await?;
                 for pe in &kept {
                     if let ConfigEntity::Tile(t) = &pe.entity
                         && taken.contains(&t.machine_name)
@@ -1190,7 +1190,7 @@ async fn narrow_to_blog(
                         failures.push(refuse(
                             pe,
                             format!(
-                                "tile machine name '{}' is held by another blog or the network",
+                                "tile machine name '{}' is held by another site or the network",
                                 t.machine_name
                             ),
                         ));
@@ -1216,8 +1216,8 @@ fn text_format_problem(format: &crate::content::text_format::TextFormat) -> Resu
     Ok(())
 }
 
-/// Leave out of an import into one blog every entity already stored as its
-/// file says, so that importing a blog's own export reports no change.
+/// Leave out of an import into one site every entity already stored as its
+/// file says, so that importing a site's own export reports no change.
 async fn drop_unchanged(
     storage: &dyn ConfigStorage,
     pool: &PgPool,
@@ -1304,12 +1304,12 @@ async fn same_parents(pool: &PgPool, pe: &ParsedEntity) -> Result<bool> {
     Ok(stored == declared)
 }
 
-/// Of `entities`, the ones an export of `blog` writes: its own rows, never a
-/// network only type, nor a row the blog only inherits from the network.
-async fn blog_rows(
+/// Of `entities`, the ones an export of `site` writes: its own rows, never a
+/// network only type, nor a row the site only inherits from the network.
+async fn site_rows(
     storage: &dyn ConfigStorage,
     pool: &PgPool,
-    blog: Uuid,
+    site: Uuid,
     entity_type: &str,
     entities: Vec<ConfigEntity>,
     warnings: &mut Vec<String>,
@@ -1317,21 +1317,21 @@ async fn blog_rows(
     let plugin_table = storage
         .plugins()
         .is_some_and(|p| p.owner(entity_type).is_some());
-    if super::blog::network_only(entity_type).is_some()
-        || (plugin_table && !super::blog::plugin_table_is_per_blog(pool, entity_type).await?)
+    if super::site::network_only(entity_type).is_some()
+        || (plugin_table && !super::site::plugin_table_is_per_site(pool, entity_type).await?)
     {
         return Ok(Vec::new());
     }
-    // A blog's variables are read from its own settings already.
+    // A site's variables are read from its own settings already.
     if entity_type == entity_types::VARIABLE {
-        let runs = super::blog::plugins_run_by(pool, blog).await?;
+        let runs = super::site::plugins_run_by(pool, site).await?;
         return Ok(entities
             .into_iter()
             .filter(|entity| {
                 let ConfigEntity::Variable { key, .. } = entity else {
                     return true;
                 };
-                let reason = super::blog::variable_not_per_blog(key, &runs);
+                let reason = super::site::variable_not_per_site(key, &runs);
                 if let Some(reason) = &reason
                     && !RUNTIME_STATE_KEYS.contains(&key.as_str())
                 {
@@ -1342,7 +1342,7 @@ async fn blog_rows(
             .collect());
     }
     let keys: Vec<String> = entities.iter().map(ConfigEntity::id).collect();
-    let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
+    let held = super::site::holders(storage, pool, entity_type, site, &keys).await?;
     Ok(entities
         .into_iter()
         .filter(|entity| held.own.contains(&entity.id()))
@@ -1358,8 +1358,8 @@ async fn blog_rows(
 /// Compared by audience, in the mode the install runs
 /// ([`ConfigStorage::host_mode`]): a stored gather keeps its owner, a new one
 /// takes the import's ([`super::DirectConfigStorage::new_gather_owner`]: the
-/// `--blog` blog, or shared). In `host` mode a blog's own gather meets the
-/// shared gathers and that blog's own alone, as on its host; on a single site
+/// `--site` site, or shared). In `host` mode a site's own gather meets the
+/// shared gathers and that site's own alone, as on its host; on a single site
 /// every gather meets every other.
 async fn validate_gather_feeds(
     storage: &dyn ConfigStorage,
@@ -1433,36 +1433,36 @@ async fn validate_gather_feeds(
             refused.push((*filename, refusal));
         }
     }
-    // Only a refusal naming another blog reads that blog's name.
-    let blogs: Vec<Uuid> = refused.iter().filter_map(|(_, r)| r.other_blog()).collect();
-    let names = blog_machine_names(pool, &blogs).await;
-    let blog_name = |blog: Uuid| {
+    // Only a refusal naming another site reads that site's name.
+    let sites: Vec<Uuid> = refused.iter().filter_map(|(_, r)| r.other_site()).collect();
+    let names = site_machine_names(pool, &sites).await;
+    let site_name = |site: Uuid| {
         names
-            .get(&blog)
+            .get(&site)
             .cloned()
-            .unwrap_or_else(|| blog.to_string())
+            .unwrap_or_else(|| site.to_string())
     };
     for (filename, refusal) in refused {
         failures.push(ConfigImportFailure {
             filename: filename.to_string(),
-            error: refusal.message(&blog_name),
+            error: refusal.message(&site_name),
         });
     }
 }
 
-/// The machine names (what `--blog` takes) of `blogs`, by id; none read when
-/// `blogs` is empty. A blog missing here is named by its id.
-async fn blog_machine_names(pool: &PgPool, blogs: &[Uuid]) -> HashMap<Uuid, String> {
-    if blogs.is_empty() {
+/// The machine names (what `--site` takes) of `sites`, by id; none read when
+/// `sites` is empty. A site missing here is named by its id.
+async fn site_machine_names(pool: &PgPool, sites: &[Uuid]) -> HashMap<Uuid, String> {
+    if sites.is_empty() {
         return HashMap::new();
     }
     sqlx::query_as::<_, (Uuid, String)>("SELECT id, machine_name FROM tenant WHERE id = ANY($1)")
-        .bind(blogs)
+        .bind(sites)
         .fetch_all(pool)
         .await
         .map(|rows| rows.into_iter().collect())
         .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "could not read the blogs' names for a refusal");
+            tracing::warn!(error = %e, "could not read the sites' names for a refusal");
             HashMap::new()
         })
 }
@@ -1820,11 +1820,11 @@ async fn validate_item_field_values(
             "SELECT type, COALESCE(settings, '{}'::jsonb), title_label FROM item_type \
              WHERE type = ANY($1) \
              UNION ALL SELECT type, COALESCE(settings, '{}'::jsonb), title_label \
-             FROM blog_item_type WHERE tenant_id = $2 AND type = ANY($1)",
+             FROM site_item_type WHERE tenant_id = $2 AND type = ANY($1)",
         )
         .bind(&missing)
-        // Under `--blog`, the blog's own types too (`NULL` matches none).
-        .bind(crate::tenant_scope::blog_host_tenant())
+        // Under `--site`, the site's own types too (`NULL` matches none).
+        .bind(crate::tenant_scope::site_host_tenant())
         .fetch_all(pool)
         .await
         {
@@ -2985,10 +2985,10 @@ async fn read_and_validate_files_within(
         };
         let entity_type = entity_type.to_string();
         let filename_id = filename_id.to_string();
-        // Into one blog, a network only type is skipped unread: no file of
-        // it, well formed or not, stops the blog's own files.
-        if crate::tenant_scope::blog_host_tenant().is_some()
-            && let Some(reason) = super::blog::network_only(&entity_type)
+        // Into one site, a network only type is skipped unread: no file of
+        // it, well formed or not, stops the site's own files.
+        if crate::tenant_scope::site_host_tenant().is_some()
+            && let Some(reason) = super::site::network_only(&entity_type)
         {
             warnings.push(format!("skipped {filename}: {reason}"));
             *skipped += 1;
@@ -3324,8 +3324,8 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             let format: crate::content::text_format::TextFormat =
                 serde_yml::from_str(content).context("invalid text_format YAML")?;
             // The admin form's rules, so an import cannot store a format the
-            // form would refuse. A blog's own rules are checked once the set is narrowed to what
-            // the blog holds (`narrow_to_blog`), so a network format the blog
+            // form would refuse. A site's own rules are checked once the set is narrowed to what
+            // the site holds (`narrow_to_site`), so a network format the site
             // inherits as the file says passes here.
             crate::tenant_scope::as_network(|| text_format_problem(&format))?;
             Ok(ParsedFile::plain(ConfigEntity::TextFormat(format)))

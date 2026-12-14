@@ -1,6 +1,6 @@
-// BG27db: a blog whose theme has palettes follows the reader's colour scheme
+// BG27db: a site whose theme has palettes follows the reader's colour scheme
 // (docs/design/themes.md, "Light and dark (part (d))"). Not part of `npm
-// test`; run by hand against a site whose default blog draws with the
+// test`; run by hand against a site whose default site draws with the
 // fixtures/bg27db/themes/marina theme (THEMES_DIR), its owner scheme stored
 // as `scheme` in `theme_settings.marina`, seeded with `trovato generate`:
 //
@@ -120,7 +120,7 @@ if (STOCK) {
   {
     const { context, page } = await open('/', { device: 'light' });
     check(await page.locator('.scheme-choice').isVisible(), `owner ${OWNER}: control shown`);
-    // Light first: on a blog fixed to dark, Dark is already checked and
+    // Light first: on a site fixed to dark, Dark is already checked and
     // checking it again changes nothing.
     await page.getByRole('radio', { name: 'Light' }).check();
     await page.getByRole('radio', { name: 'Dark' }).check();

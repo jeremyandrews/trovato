@@ -3,9 +3,9 @@
 //!
 //! [`TABLES`] names every table a kernel or in tree plugin migration
 //! creates, with its [`TableKind`], the [`ExportKey`] that says how a move
-//! finds a blog's rows, the violation it carries (if any) and which of the
+//! finds a site's rows, the violation it carries (if any) and which of the
 //! hand kept lists in [`crate::tenant_scope`] it belongs to. [`EXPORT_ORDER`]
-//! is the order the move writes the blog and both tables in: parents before
+//! is the order the move writes the site and both tables in: parents before
 //! children.
 //!
 //! A test reads every migration file and fails, naming the table, when a
@@ -13,16 +13,16 @@
 //! names a table no migration creates.
 //!
 //! **To add a table:** add a [`TableEntry`] to [`TABLES`] (kept sorted by
-//! name), add it to [`EXPORT_ORDER`] if it is `Blog` or `Both`, and add its
+//! name), add it to [`EXPORT_ORDER`] if it is `Site` or `Both`, and add its
 //! row to the `### Tables` table under `## Inventory` in
 //! `docs/design/hosted-tenancy.md`.
 
 /// Whose rows a table holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableKind {
-    /// Every row is one blog's data.
-    Blog,
-    /// A blog's rows are its data; the network's rows are the operator's.
+    /// Every row is one site's data.
+    Site,
+    /// A site's rows are its data; the network's rows are the operator's.
     Both,
     /// The install's own, never exported.
     Operator,
@@ -30,7 +30,7 @@ pub enum TableKind {
     Fixture,
 }
 
-/// How a move finds a blog's rows in a table.
+/// How a move finds a site's rows in a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportKey {
     /// The table's own `tenant_id`.
@@ -39,7 +39,7 @@ pub enum ExportKey {
     OwnTenantIdToAdd,
     /// `tenant_id` plus the `uri` prefix (files).
     OwnTenantIdAndPrefix,
-    /// The `id` of the blog itself (the `tenant` table).
+    /// The `id` of the site itself (the `tenant` table).
     OwnId,
     /// A join to an item.
     ViaItem,
@@ -73,12 +73,12 @@ pub enum ExportKey {
 /// Which hand kept lists in [`crate::tenant_scope`] a table is a member of.
 #[derive(Debug, Clone, Copy)]
 pub struct Lists {
-    /// Member of `PER_BLOG_TABLES`.
-    pub per_blog: bool,
-    /// Member of `BLOG_TAGGED_TABLES`.
-    pub blog_tagged: bool,
-    /// Member of `PLUGIN_BLOG_TABLES`.
-    pub plugin_blog: bool,
+    /// Member of `PER_SITE_TABLES`.
+    pub per_site: bool,
+    /// Member of `SITE_TAGGED_TABLES`.
+    pub site_tagged: bool,
+    /// Member of `PLUGIN_SITE_TABLES`.
+    pub plugin_site: bool,
     /// Member of `KERNEL_WRITTEN_TABLES`.
     pub kernel_written: bool,
     /// Member of `NETWORK_ONLY_TABLES`.
@@ -89,9 +89,9 @@ impl Lists {
     /// Member of none of the lists; entries start here and name only the
     /// lists they are in.
     pub const NONE: Lists = Lists {
-        per_blog: false,
-        blog_tagged: false,
-        plugin_blog: false,
+        per_site: false,
+        site_tagged: false,
+        plugin_site: false,
         kernel_written: false,
         network_only: false,
     };
@@ -104,7 +104,7 @@ pub struct TableEntry {
     pub name: &'static str,
     /// Whose rows it holds.
     pub kind: TableKind,
-    /// How a move finds a blog's rows.
+    /// How a move finds a site's rows.
     pub export: ExportKey,
     /// The violation id (`V7`) the design's "Violations" names for it.
     pub violation: Option<&'static str>,
@@ -130,45 +130,45 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "admin_preference",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUser,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "ai_conversation",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "ai_proposal",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaConversation,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "ai_usage_log",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUser,
         violation: Some("V29"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "api_tokens",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUser,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "audit_log",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V29"),
         lists: Lists {
@@ -219,32 +219,12 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
-        name: "blog_item_type",
-        kind: TableKind::Blog,
-        export: ExportKey::OwnTenantId,
-        violation: Some("V7"),
-        lists: Lists {
-            blog_tagged: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
-        name: "blog_text_format",
-        kind: TableKind::Blog,
-        export: ExportKey::OwnTenantId,
-        violation: Some("V8"),
-        lists: Lists {
-            blog_tagged: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "book_page",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V25"),
         lists: Lists {
-            plugin_blog: true,
+            plugin_site: true,
             ..Lists::NONE
         },
     },
@@ -261,7 +241,7 @@ pub const TABLES: &[TableEntry] = &[
         export: ExportKey::OwnTenantId,
         violation: Some("V11"),
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
@@ -271,27 +251,27 @@ pub const TABLES: &[TableEntry] = &[
         export: ExportKey::OwnTenantId,
         violation: Some("V12"),
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "category_tag_hierarchy",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "comment",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
@@ -301,20 +281,20 @@ pub const TABLES: &[TableEntry] = &[
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "config_stage_association",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaStage,
         violation: Some("V12"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "config_translation",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V18"),
         lists: Lists::NONE,
@@ -328,48 +308,48 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "doc_ingest_mapping",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V26"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "doc_ingest_status",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V25"),
         lists: Lists {
-            plugin_blog: true,
+            plugin_site: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "editing_lock",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::NotExported,
         violation: None,
         lists: Lists {
-            plugin_blog: true,
+            plugin_site: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "email_verification_tokens",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::NotExported,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "erased_account",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantIdToAdd,
         violation: Some("V3"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "external_identity",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V26"),
         lists: Lists::NONE,
@@ -380,17 +360,17 @@ pub const TABLES: &[TableEntry] = &[
         export: ExportKey::OwnTenantIdAndPrefix,
         violation: Some("V20"),
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "file_reference",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
@@ -407,7 +387,7 @@ pub const TABLES: &[TableEntry] = &[
         export: ExportKey::OwnTenantId,
         violation: Some("V9"),
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
@@ -420,31 +400,31 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "group_membership_role",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaGroup,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "group_relationship",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "group_stats",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaGroup,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
@@ -454,107 +434,107 @@ pub const TABLES: &[TableEntry] = &[
         export: ExportKey::OwnTenantId,
         violation: Some("V13"),
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "image_style",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V26"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "import_job",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::NotExported,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "item",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "item_accessibility",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItem,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "item_counter",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItem,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "item_embed_state",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItem,
         violation: Some("V26"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "item_embed_status",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItem,
         violation: Some("V26"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "item_embeddings",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "item_field_index",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::Rebuilt,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "item_reference",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             kernel_written: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "item_revision",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "item_translation",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V25"),
         lists: Lists {
-            plugin_blog: true,
+            plugin_site: true,
             ..Lists::NONE
         },
     },
@@ -567,11 +547,11 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "item_unique",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             kernel_written: true,
             ..Lists::NONE
         },
@@ -585,7 +565,7 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "lens_config",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V15"),
         lists: Lists::NONE,
@@ -613,11 +593,11 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "menu_link",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
@@ -630,41 +610,34 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "not_found_log",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "oauth_client",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V26"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "pagefind_index_status",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::Rebuilt,
         violation: Some("V16"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "password_reset_tokens",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::NotExported,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "pending_file_erasure",
-        kind: TableKind::Operator,
-        export: ExportKey::None,
-        violation: None,
-        lists: Lists::NONE,
-    },
-    TableEntry {
-        name: "plugin_blog_policy",
         kind: TableKind::Operator,
         export: ExportKey::None,
         violation: None,
@@ -690,9 +663,16 @@ pub const TABLES: &[TableEntry] = &[
         export: ExportKey::NotExported,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
+    },
+    TableEntry {
+        name: "plugin_site_policy",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
     },
     TableEntry {
         name: "plugin_status",
@@ -703,53 +683,53 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "plugin_tenant",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "record_event",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::None,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "record_leak",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::None,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "record_legacy",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::None,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "recovery_codes",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUser,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "recovery_email_challenges",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::NotExported,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "redirect",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
@@ -776,70 +756,70 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "search_chunk",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::Rebuilt,
         violation: Some("V16"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "search_daily",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "search_field_config",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V14"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "search_index_file",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::Rebuilt,
         violation: Some("V16"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "search_index_queue",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::Rebuilt,
         violation: Some("V16"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "search_index_state",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::Rebuilt,
         violation: Some("V16"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "search_page",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::Rebuilt,
         violation: Some("V16"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "search_page_terms",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::Rebuilt,
         violation: Some("V16"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "search_query_daily",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
@@ -858,43 +838,63 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "site_item_type",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: Some("V7"),
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
+        name: "site_text_format",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: Some("V8"),
+        lists: Lists {
+            site_tagged: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
         name: "stage_config",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaStage,
         violation: Some("V12"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "stage_deletion",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaStage,
         violation: Some("V12"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "stage_item_revision",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItem,
         violation: Some("V12"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "stage_publish",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaStage,
         violation: Some("V12"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "stage_published_revision",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItem,
         violation: Some("V12"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "stage_retired_copy_translation",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItem,
         violation: Some("V12"),
         lists: Lists::NONE,
@@ -908,14 +908,14 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "tenant",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnId,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "tenant_domain",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists::NONE,
@@ -929,28 +929,28 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "tile",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V10"),
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "tool_invocation",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUser,
         violation: Some("V29"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "tool_proposal",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            blog_tagged: true,
+            site_tagged: true,
             ..Lists::NONE
         },
     },
@@ -977,24 +977,24 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "url_alias",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists {
-            per_blog: true,
+            per_site: true,
             ..Lists::NONE
         },
     },
     TableEntry {
         name: "user_mail_preference",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUser,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "user_recovery_codes",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUserRehashed,
         violation: Some("V31"),
         lists: Lists::NONE,
@@ -1008,28 +1008,28 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "user_subscriptions",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUser,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "user_tenant",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "user_tenant_role",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "user_totp",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUserResealed,
         violation: Some("V31"),
         lists: Lists::NONE,
@@ -1043,56 +1043,56 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "vote",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItemOrComment,
         violation: Some("V17"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "vote_aggregate",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItemOrComment,
         violation: Some("V17"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "vote_kind",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V17"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "vote_reaction_count",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaItemOrComment,
         violation: Some("V17"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "webauthn_credentials",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::ViaUser,
         violation: None,
         lists: Lists::NONE,
     },
     TableEntry {
         name: "webhook",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V26"),
         lists: Lists::NONE,
     },
     TableEntry {
         name: "webhook_delivery",
-        kind: TableKind::Blog,
+        kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: Some("V26"),
         lists: Lists::NONE,
     },
 ];
 
-/// The `Blog` and `Both` tables in the order a move writes them: a table
+/// The `Site` and `Both` tables in the order a move writes them: a table
 /// follows every table its foreign keys reference.
 pub const EXPORT_ORDER: &[&str] = &[
     "tenant",
@@ -1103,8 +1103,8 @@ pub const EXPORT_ORDER: &[&str] = &[
     "ai_usage_log",
     "api_tokens",
     "audit_log",
-    "blog_item_type",
-    "blog_text_format",
+    "site_item_type",
+    "site_text_format",
     "book_page",
     "category",
     "category_tag",
@@ -1218,8 +1218,8 @@ pub fn count(kind: TableKind) -> usize {
 mod tests {
     use super::*;
     use crate::tenant_scope::{
-        BLOG_TAGGED_TABLES, KERNEL_WRITTEN_TABLES, NETWORK_ONLY_TABLES, PER_BLOG_TABLES,
-        PLUGIN_BLOG_TABLES,
+        KERNEL_WRITTEN_TABLES, NETWORK_ONLY_TABLES, PER_SITE_TABLES, PLUGIN_SITE_TABLES,
+        SITE_TAGGED_TABLES,
     };
     use regex::Regex;
     use std::collections::{BTreeMap, BTreeSet};
@@ -1458,7 +1458,7 @@ mod tests {
         assert!(
             missing.is_empty(),
             "a migration creates {} table(s) the registry does not name: {missing:?}. \
-             Add each to TABLES (and EXPORT_ORDER if it is Blog or Both) in \
+             Add each to TABLES (and EXPORT_ORDER if it is Site or Both) in \
              crates/kernel/src/tenant_scope/inventory.rs, and add its row to the Inventory's \
              `### Tables` in docs/design/hosted-tenancy.md",
             missing.len()
@@ -1492,11 +1492,11 @@ mod tests {
     }
 
     #[test]
-    fn the_export_order_holds_the_blog_and_both_tables_parents_first() {
+    fn the_export_order_holds_the_site_and_both_tables_parents_first() {
         let (_, refs) = scan();
         let exported: BTreeSet<&str> = TABLES
             .iter()
-            .filter(|e| matches!(e.kind, TableKind::Blog | TableKind::Both))
+            .filter(|e| matches!(e.kind, TableKind::Site | TableKind::Both))
             .map(|e| e.name)
             .collect();
         let ordered: BTreeSet<&str> = EXPORT_ORDER.iter().copied().collect();
@@ -1507,10 +1507,10 @@ mod tests {
         );
         assert_eq!(
             exported, ordered,
-            "EXPORT_ORDER must hold exactly the Blog and Both tables"
+            "EXPORT_ORDER must hold exactly the Site and Both tables"
         );
         // A parent outside the order is accepted only when the install
-        // supplies it before any blog data: an operator or fixture table.
+        // supplies it before any site data: an operator or fixture table.
         let problems = order_problems(EXPORT_ORDER, refs, DEFERRED_REFERENCES, &|t| {
             entry(t).is_some_and(|e| matches!(e.kind, TableKind::Operator | TableKind::Fixture))
         });
@@ -1531,16 +1531,16 @@ mod tests {
     #[test]
     fn the_hand_kept_lists_match_the_registry() {
         let cases: [(&str, &[&str], BTreeSet<&str>); 5] = [
-            ("PER_BLOG_TABLES", PER_BLOG_TABLES, flagged(|l| l.per_blog)),
+            ("PER_SITE_TABLES", PER_SITE_TABLES, flagged(|l| l.per_site)),
             (
-                "BLOG_TAGGED_TABLES",
-                BLOG_TAGGED_TABLES,
-                flagged(|l| l.blog_tagged),
+                "SITE_TAGGED_TABLES",
+                SITE_TAGGED_TABLES,
+                flagged(|l| l.site_tagged),
             ),
             (
-                "PLUGIN_BLOG_TABLES",
-                PLUGIN_BLOG_TABLES,
-                flagged(|l| l.plugin_blog),
+                "PLUGIN_SITE_TABLES",
+                PLUGIN_SITE_TABLES,
+                flagged(|l| l.plugin_site),
             ),
             (
                 "KERNEL_WRITTEN_TABLES",
@@ -1565,10 +1565,10 @@ mod tests {
 
     #[test]
     fn the_registry_counts_are_the_designs_with_its_corrections() {
-        // The design's Inventory said 82 blog, 17 both, 15 operator (16 with `background_turn`) and 9
+        // The design's Inventory said 82 site, 17 both, 15 operator (16 with `background_turn`) and 9
         // fixtures; `item_embed_state` (plugin `trovato_semantic`) is the
-        // one blog table added since it was written.
-        assert_eq!(count(TableKind::Blog), 83);
+        // one site table added since it was written.
+        assert_eq!(count(TableKind::Site), 83);
         assert_eq!(count(TableKind::Both), 17);
         assert_eq!(count(TableKind::Operator), 16);
         assert_eq!(count(TableKind::Fixture), 9);

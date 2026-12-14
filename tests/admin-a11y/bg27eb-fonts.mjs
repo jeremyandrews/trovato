@@ -1,7 +1,7 @@
-// BG27eb: a blog's bundled web fonts load from its own origin with
+// BG27eb: a site's bundled web fonts load from its own origin with
 // `font-display: optional` and never shift the page
 // (docs/design/themes.md, "Part (e), second half"). Not part of `npm test`;
-// run by hand against a site whose default blog draws with a fixture theme
+// run by hand against a site whose default site draws with a fixture theme
 // that has palettes, its body saved as Literata and its headings as Atkinson
 // Hyperlegible Next, seeded with `trovato generate`:
 //

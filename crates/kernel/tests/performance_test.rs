@@ -1282,7 +1282,7 @@ fn security_event_write_latency() {
     });
 }
 
-/// A gather of the blog's posts, `items` a page, served at
+/// A gather of the site's posts, `items` a page, served at
 /// `/gather/<id>` and with a feed of `items` entries at `feed`.
 fn lens_listing(query_id: &str, items: u32, feed: &str) -> trovato_kernel::gather::GatherQuery {
     use trovato_kernel::gather::{
@@ -1403,7 +1403,7 @@ fn a_lens_listing_costs_the_same_at_5_and_20_rows() {
     });
 }
 
-/// A spread over the blog's posts, `items` a page: `grid` through the
+/// A spread over the site's posts, `items` a page: `grid` through the
 /// `card` lens, or `table` over the title, author and created columns.
 fn spread_listing(query_id: &str, items: u32, spread: &str) -> trovato_kernel::gather::GatherQuery {
     let mut query = lens_listing(query_id, items, &format!("/perf-spread/{query_id}.xml"));

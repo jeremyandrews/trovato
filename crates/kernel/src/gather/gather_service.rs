@@ -100,28 +100,28 @@ struct AccessPaging {
 pub struct FeedPathRefusal<'a> {
     /// The colliding paths and the other gather.
     pub collision: crate::routes::feed::FeedPathCollision<'a>,
-    /// The blog that owns the other gather, `None` when it is shared.
+    /// The site that owns the other gather, `None` when it is shared.
     pub other_owner: Option<Uuid>,
-    /// The blog the saved gather will belong to, `None` when shared.
+    /// The site the saved gather will belong to, `None` when shared.
     pub owner: Option<Uuid>,
 }
 
 impl FeedPathRefusal<'_> {
-    /// The blog the message must name: the other gather's owner when it is
-    /// another blog than the saved gather's. Only a shared gather (or any
+    /// The site the message must name: the other gather's owner when it is
+    /// another site than the saved gather's. Only a shared gather (or any
     /// gather outside `host` mode) can meet one.
-    pub fn other_blog(&self) -> Option<Uuid> {
-        self.other_owner.filter(|blog| Some(*blog) != self.owner)
+    pub fn other_site(&self) -> Option<Uuid> {
+        self.other_owner.filter(|site| Some(*site) != self.owner)
     }
 
     /// The refusal text: as it always read for a shared other gather, with
-    /// `on this blog` for one of the same blog, and `on blog '<name>'`
-    /// (`blog_name` of its id) for another blog's.
-    pub fn message(&self, blog_name: &dyn Fn(Uuid) -> String) -> String {
-        let place = match (self.other_owner, self.other_blog()) {
+    /// `on this site` for one of the same site, and `on site '<name>'`
+    /// (`site_name` of its id) for another site's.
+    pub fn message(&self, site_name: &dyn Fn(Uuid) -> String) -> String {
+        let place = match (self.other_owner, self.other_site()) {
             (None, _) => String::new(),
-            (Some(_), None) => " on this blog".to_string(),
-            (Some(_), Some(blog)) => format!(" on blog '{}'", blog_name(blog)),
+            (Some(_), None) => " on this site".to_string(),
+            (Some(_), Some(site)) => format!(" on site '{}'", site_name(site)),
         };
         self.collision.message(&place)
     }
@@ -146,8 +146,8 @@ pub struct GatherService {
     /// eviction, which a site with fewer registered queries than that never
     /// reaches.
     queries: Cache<String, GatherQuery>,
-    /// Cache of distinct field values per blog and `"item_type::source_field"`
-    /// (the blog is [`crate::tenant_scope::tenant`], `None` outside a `host`
+    /// Cache of distinct field values per site and `"item_type::source_field"`
+    /// (the site is [`crate::tenant_scope::tenant`], `None` outside a `host`
     /// mode request).
     distinct_values_cache: Cache<(Option<Uuid>, String), Vec<String>>,
     /// The outbound URL alias of `/gather/{query_id}`, with the alias row's
@@ -158,8 +158,8 @@ pub struct GatherService {
     /// ([`Self::clear_outbound_alias_cache`]), same as
     /// [`crate::menu::clear_local_config_menus`].
     ///
-    /// Keyed by blog too, as `distinct_values_cache` is: the alias is the
-    /// request's blog's own (hosted tenancy part 4).
+    /// Keyed by site too, as `distinct_values_cache` is: the alias is the
+    /// request's site's own (hosted tenancy part 4).
     outbound_alias_cache: Cache<(Option<Uuid>, String), Option<(String, i64)>>,
     /// Moves on every clear of `outbound_alias_cache`. A lookup notes it before
     /// reading `url_alias` and drops what it stored if it moved meanwhile, so a
@@ -229,10 +229,10 @@ pub struct GatherService {
     /// record type declaring them, already warned about: the field is dropped
     /// on every run, and logged on the first.
     undeclared_warned: parking_lot::Mutex<HashSet<(String, String)>>,
-    /// The blog that owns each blog's own gather, by query id (hosted tenancy
+    /// The site that owns each site's own gather, by query id (hosted tenancy
     /// part 5): `gather_query.tenant_id`, kept beside `queries` rather than in
     /// [`GatherQuery`] so the definition every plugin and config file shares
-    /// is unchanged. A query id absent here is shared, served on every blog.
+    /// is unchanged. A query id absent here is shared, served on every site.
     owners: parking_lot::RwLock<HashMap<String, Uuid>>,
     /// Called after this server's registry changed (a write, a reload), so the
     /// routes built from it (`routes::live`) are rebuilt at once. Unset until
@@ -467,19 +467,19 @@ impl GatherService {
         }
     }
 
-    /// The blog that owns `query_id`, `None` for a shared gather.
+    /// The site that owns `query_id`, `None` for a shared gather.
     pub fn owner_of(&self, query_id: &str) -> Option<Uuid> {
         self.owners.read().get(query_id).copied()
     }
 
-    /// The blog a gather first saved now belongs to (`None` for shared): the
-    /// blog whose host the save is made on, shared anywhere else. What
+    /// The site a gather first saved now belongs to (`None` for shared): the
+    /// site whose host the save is made on, shared anywhere else. What
     /// [`Self::register_query`] stores for a new gather.
     pub fn new_query_owner() -> Option<Uuid> {
         crate::tenant_scope::job_tenant()
     }
 
-    /// The blog `query_id` belongs to once saved here: what
+    /// The site `query_id` belongs to once saved here: what
     /// [`Self::register_query`] stores. Inside a request's scope that is
     /// [`Self::new_query_owner`] (a write to a gather another owner holds is
     /// refused); outside one, a stored gather's own owner, since a save never
@@ -489,7 +489,7 @@ impl GatherService {
         // Inside a request's scope the write stores the scope's owner or is
         // refused, whatever owns the id now (`register_query`'s update
         // guard); only an unscoped write keeps a stored gather's owner. So a
-        // blog's form never compares by another blog's audience.
+        // site's form never compares by another site's audience.
         if crate::tenant_scope::current().is_some() {
             return Self::new_query_owner();
         }
@@ -507,7 +507,7 @@ impl GatherService {
         super::GatherAudiences::split(self.all_queries_with_owners())
     }
 
-    /// Every registered query with the blog that owns it (`None` when shared),
+    /// Every registered query with the site that owns it (`None` when shared),
     /// whatever the current request's host: what the routes are built from.
     pub fn all_queries_with_owners(&self) -> Vec<(GatherQuery, Option<Uuid>)> {
         let owners = self.owners.read();
@@ -521,24 +521,24 @@ impl GatherService {
     }
 
     /// Whether `query` is served on the current request's host: see
-    /// [`served_here`], and a blog's own gather only on that blog (and
+    /// [`served_here`], and a site's own gather only on that site (and
     /// outside a `host` scope, where nothing is filtered).
     fn serves(&self, query: &GatherQuery) -> bool {
         served_here(query)
             && self.owner_admits(&query.query_id)
-            // A gather a plugin seeded is absent on a blog that does not run
+            // A gather a plugin seeded is absent on a site that does not run
             // the plugin (hosted tenancy part 10).
-            && crate::plugin::blog_plugins::active_here(&query.plugin)
+            && crate::plugin::site_plugins::active_here(&query.plugin)
     }
 
-    /// Whether `query_id` is `blog`'s own gather (not a shared one, not another
-    /// blog's).
-    pub fn owned_by(&self, query_id: &str, blog: Uuid) -> bool {
-        self.owners.read().get(query_id) == Some(&blog)
+    /// Whether `query_id` is `site`'s own gather (not a shared one, not another
+    /// site's).
+    pub fn owned_by(&self, query_id: &str, site: Uuid) -> bool {
+        self.owners.read().get(query_id) == Some(&site)
     }
 
     /// Whether the current scope sees `query_id`'s owner: always for a
-    /// shared gather and outside a scope; otherwise only on the owning blog.
+    /// shared gather and outside a scope; otherwise only on the owning site.
     fn owner_admits(&self, query_id: &str) -> bool {
         match crate::tenant_scope::tenant() {
             None => true,
@@ -757,9 +757,9 @@ impl GatherService {
         let definition_json = serde_json::to_value(&query.definition)?;
         let display_json = serde_json::to_value(&query.display)?;
 
-        // A gather first saved on a blog's own host is that blog's (hosted
+        // A gather first saved on a site's own host is that site's (hosted
         // tenancy part 5); one saved anywhere else is shared, as every gather
-        // was before. An existing gather keeps its owner, and another blog's
+        // was before. An existing gather keeps its owner, and another site's
         // own gather is never overwritten from a host that does not see it.
         let stored = sqlx::query_scalar::<_, Option<Uuid>>(
             r#"
@@ -790,7 +790,7 @@ impl GatherService {
         .await
         .context("failed to register query")?;
         let Some(owner) = stored else {
-            anyhow::bail!("gather query '{query_id}' belongs to another blog");
+            anyhow::bail!("gather query '{query_id}' belongs to another site");
         };
 
         // A canonical URL saved here redirects at once, not at the next reload.
@@ -816,7 +816,7 @@ impl GatherService {
 
     /// Get a query by ID.
     ///
-    /// A network wide gather does not exist on a blog's own host in `host`
+    /// A network wide gather does not exist on a site's own host in `host`
     /// mode (see [`QueryDefinition::network_wide`]).
     pub fn get_query(&self, query_id: &str) -> Option<GatherQuery> {
         self.metrics
@@ -1035,7 +1035,7 @@ impl GatherService {
             return Ok(Vec::new());
         }
 
-        // Per blog in `host` mode: the values are the blog's own items'.
+        // Per site in `host` mode: the values are the site's own items'.
         let tenant = crate::tenant_scope::sql_filter("tenant_id");
         let cache_key = (
             crate::tenant_scope::tenant(),
@@ -1305,7 +1305,7 @@ impl GatherService {
                 None => sql.push_str(" AND FALSE"),
             }
         }
-        // The blog's own items only, in `host` mode.
+        // The site's own items only, in `host` mode.
         sql.push_str(&crate::tenant_scope::sql_filter("item.tenant_id"));
         (sql, binds)
     }
@@ -1511,7 +1511,7 @@ impl GatherService {
         )
         .bind(&source)
         .bind(canonical)
-        // A blog's own gather redirects on its blog, wherever this runs.
+        // A site's own gather redirects on its site, wherever this runs.
         .bind(
             self.owner_of(&query.query_id)
                 .unwrap_or_else(crate::tenant_scope::write_tenant),
@@ -1704,10 +1704,10 @@ impl GatherService {
         scope: &RunScope<'_>,
     ) -> Result<GatherResult> {
         // A network wide definition, and any over a network only table,
-        // answers nothing on a blog host, whatever asked it (a registered
+        // answers nothing on a site host, whatever asked it (a registered
         // gather is already hidden by `served_here`; this covers a definition
         // run directly, one a plugin builds in code, say).
-        if crate::tenant_scope::on_blog_host()
+        if crate::tenant_scope::on_site_host()
             && (definition.network_wide
                 || crate::tenant_scope::is_network_only_table(&definition.base_table))
         {
@@ -1907,13 +1907,13 @@ impl GatherService {
                     .predicate_expr("view", &viewer, queried.as_deref())
                     .await?;
                 // A network wide gather on the network host lists every
-                // blog's rows, but the rules it reads are the network's
-                // types alone: a row a blog's own group type governs is left
+                // site's rows, but the rules it reads are the network's
+                // types alone: a row a site's own group type governs is left
                 // out, failing closed (hosted tenancy part 7).
-                let crosses_blogs = builder_def.network_wide
+                let crosses_sites = builder_def.network_wide
                     && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
-                if crosses_blogs && !crate::group::skips_group_facts(&viewer) {
-                    Some(crate::group::GroupPredicate::outside_blog_types(predicate))
+                if crosses_sites && !crate::group::skips_group_facts(&viewer) {
+                    Some(crate::group::GroupPredicate::outside_site_types(predicate))
                 } else {
                     predicate
                 }
@@ -1923,29 +1923,29 @@ impl GatherService {
 
         // Build and execute queries (per_page clamped to the maximum above)
         let per_page = requested.min(max_page);
-        // In `host` mode every gather over a per blog table lists the
-        // request's blog only, unless it is network wide and this request is
+        // In `host` mode every gather over a per site table lists the
+        // request's site only, unless it is network wide and this request is
         // on the network host: a definition that says nothing fails closed.
-        // A `category_term` gather reads `category_tag`, a per blog table,
-        // so its terms are the request's blog's too. (The network's workflow
-        // stages, which the category API also shows a blog, are not listed
-        // on a blog: failing closed.)
+        // A `category_term` gather reads `category_tag`, a per site table,
+        // so its terms are the request's site's too. (The network's workflow
+        // stages, which the category API also shows a site, are not listed
+        // on a site: failing closed.)
         let tenant_filter = crate::tenant_scope::current().filter(|scope| {
             let kernel_table = record_ctx
                 .as_ref()
                 .is_none_or(|rc| rc.name == CATEGORY_TERM_RECORD_TYPE)
-                && crate::tenant_scope::is_per_blog_table(&builder_def.base_table);
-            // A plugin table declared per blog, a record type's included, is
-            // the request's blog's on a blog's own host (BG54a).
+                && crate::tenant_scope::is_per_site_table(&builder_def.base_table);
+            // A plugin table declared per site, a record type's included, is
+            // the request's site's on a site's own host (BG54a).
             let declared = !scope.network_host
-                && crate::tenant_scope::is_declared_blog_table(
+                && crate::tenant_scope::is_declared_site_table(
                     &builder_def.base_table.to_ascii_lowercase(),
                 );
             (kernel_table || declared) && !(builder_def.network_wide && scope.network_host)
         });
-        // Joins onto a per blog table are the request's blog's whatever the
+        // Joins onto a per site table are the request's site's whatever the
         // base table is: a shared base row (a redirect, a record) must not
-        // lead to another blog's tag or item.
+        // lead to another site's tag or item.
         let join_filter = crate::tenant_scope::current()
             .filter(|scope| !(builder_def.network_wide && scope.network_host));
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
@@ -3057,7 +3057,7 @@ impl GatherService {
     /// everyone; an owned one for someone who may read every vocabulary, a
     /// holder of the owner's declared permission, or a viewer the owner's
     /// plugin grants. A vocabulary this request cannot see (missing, or
-    /// another blog's) lists nothing.
+    /// another site's) lists nothing.
     async fn term_category_readable(&self, category: &str, viewer: &UserContext) -> Result<bool> {
         let Some(vocabulary) = self.categories.get_category(category).await? else {
             return Ok(false);
@@ -3811,7 +3811,7 @@ impl GatherService {
     pub async fn delete_query(&self, query_id: &str) -> Result<bool> {
         // Held from the write to the cache update; see `writes`.
         let _write = self.writes.lock().await;
-        // Another blog's own gather is not this host's to delete (hosted
+        // Another site's own gather is not this host's to delete (hosted
         // tenancy part 5): the same rule as `register_query`'s update.
         let result = sqlx::query(
             "DELETE FROM gather_query WHERE query_id = $1 \
@@ -3824,7 +3824,7 @@ impl GatherService {
         .await
         .context("failed to delete query")?;
         if result.rows_affected() == 0
-            && (!self.owner_admits(query_id) || crate::tenant_scope::blog_host_tenant().is_some())
+            && (!self.owner_admits(query_id) || crate::tenant_scope::site_host_tenant().is_some())
         {
             return Ok(false);
         }
@@ -4135,8 +4135,8 @@ impl GatherService {
     /// Atom path, another gather's feed already declares or derives, against
     /// only the gathers of `audiences` it is served beside
     /// ([`super::GatherAudiences::beside`], the split the live routes are
-    /// built from). In `host` mode two blogs may each declare one feed path,
-    /// and a shared gather's path is held on every blog.
+    /// built from). In `host` mode two sites may each declare one feed path,
+    /// and a shared gather's path is held on every site.
     ///
     /// The one check the admin form and `trovato config import` both run before
     /// a gather is written, so a second feed on a taken path is refused when it
@@ -5282,16 +5282,16 @@ fn strip_copy_column(rows: &mut [serde_json::Value]) {
 }
 
 /// Whether `query` is served on the current request's host: everywhere,
-/// except a network wide gather on a blog's own host in `host` mode (see
+/// except a network wide gather on a site's own host in `host` mode (see
 /// [`QueryDefinition::network_wide`]).
 ///
 /// A gather over a network only table (see
-/// [`crate::tenant_scope::NETWORK_ONLY_TABLES`]) is never served on a blog
+/// [`crate::tenant_scope::NETWORK_ONLY_TABLES`]) is never served on a site
 /// host either, flag or not.
 fn served_here(query: &GatherQuery) -> bool {
     !((query.definition.network_wide
         || crate::tenant_scope::is_network_only_table(&query.definition.base_table))
-        && crate::tenant_scope::on_blog_host())
+        && crate::tenant_scope::on_site_host())
 }
 
 #[cfg(test)]

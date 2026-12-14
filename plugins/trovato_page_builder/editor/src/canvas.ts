@@ -3,7 +3,7 @@
  *
  * The canvas is an iframe (Puck's `iframe` option) styled as the item's
  * public page is: it links the sheets the widget's `data-canvas-stylesheets`
- * lists (the shared `base.css`, the theme's sheets, the blog's compiled
+ * lists (the shared `base.css`, the theme's sheets, the site's compiled
  * sheet and the standard components' sheet, computed by the kernel with the
  * function `base.html` links them with), then the sheets the components on
  * the canvas declare, in the order the page links them: page order, each

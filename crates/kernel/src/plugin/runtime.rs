@@ -969,10 +969,10 @@ const KERNEL_IMPORT_PREFIX: &str = "trovato:kernel/";
 /// effect. Surface it as a declarative startup error, mirroring the
 /// unknown-import pre-check, rather than letting it pass silently.
 ///
-/// A `db_tables` entry that is also in `blog_tables` does take effect without
-/// `db` (BG54a): the kernel makes the plugin's table per blog and scopes every
+/// A `db_tables` entry that is also in `site_tables` does take effect without
+/// `db` (BG54a): the kernel makes the plugin's table per site and scopes every
 /// other plugin's structured call over it, so a plugin whose tables only the
-/// kernel reads and writes declares them per blog without the `db` interface.
+/// kernel reads and writes declares them per site without the `db` interface.
 fn check_db_coherence(info: &PluginInfo) -> Result<()> {
     if let Some(caps) = &info.capabilities {
         let declares_db = caps.host_interfaces.iter().any(|i| i == "db");
@@ -986,7 +986,7 @@ fn check_db_coherence(info: &PluginInfo) -> Result<()> {
         let accessed = caps
             .db_tables
             .iter()
-            .any(|table| !caps.blog_tables.contains(table));
+            .any(|table| !caps.site_tables.contains(table));
         if accessed && !declares_db {
             anyhow::bail!(
                 "plugin '{}' declares db_tables but does not declare \
@@ -1252,19 +1252,19 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_table_needs_the_db_interface_unless_it_is_only_declared_per_blog() {
+    fn a_declared_table_needs_the_db_interface_unless_it_is_only_declared_per_site() {
         let refused = [
             "host_interfaces = []\nraw_sql = true",
             "host_interfaces = []\ndb_tables = [\"notes\"]",
-            "host_interfaces = []\ndb_tables = [\"notes\", \"tags\"]\nblog_tables = [\"notes\"]",
+            "host_interfaces = []\ndb_tables = [\"notes\", \"tags\"]\nsite_tables = [\"notes\"]",
         ];
         for caps in refused {
             assert!(check_db_coherence(&manifest(caps)).is_err(), "{caps}");
         }
         let admitted = [
             "host_interfaces = [\"db\"]\ndb_tables = [\"notes\"]",
-            "host_interfaces = [\"db\"]\ndb_tables = [\"notes\"]\nblog_tables = [\"notes\"]",
-            "host_interfaces = []\ndb_tables = [\"notes\"]\nblog_tables = [\"notes\"]",
+            "host_interfaces = [\"db\"]\ndb_tables = [\"notes\"]\nsite_tables = [\"notes\"]",
+            "host_interfaces = []\ndb_tables = [\"notes\"]\nsite_tables = [\"notes\"]",
         ];
         for caps in admitted {
             assert!(check_db_coherence(&manifest(caps)).is_ok(), "{caps}");

@@ -15,7 +15,7 @@
 //! the item is gone or a newer save changed its text (that save queued its own
 //! job), asks the AI provider for an embedding through the `ai-request` host
 //! call, and stores the vector with `db.store-embedding`, which takes the
-//! item's blog from the item row. The status becomes `indexed`. A provider
+//! item's site from the item row. The status becomes `indexed`. A provider
 //! failure fails the job, so the queue retries it with backoff and finally
 //! dead letters it; the status shows `failed` with the error until a later
 //! attempt lands. No provider configured, or the AI feature off, leaves the
@@ -35,7 +35,7 @@
 //! calls `tap_ranked_candidates` on this plugin alone, with the vector. The
 //! plugin runs the similarity query through the kernel's
 //! `db.similarity-search` host call, which refuses any table this plugin does
-//! not own and scopes the search to the request's blog, and answers the item
+//! not own and scopes the search to the request's site, and answers the item
 //! ids nearest the vector, best first.
 //!
 //! The ids only narrow a Gather. Item access applies to every row it lists, as
@@ -507,15 +507,15 @@ enum TableState {
     /// pgvector is not installed, though the host call fails the same way for
     /// an unrelated database error.
     Unreadable,
-    /// A blog's host: the table names every blog, so it is not read here.
-    BlogHost,
+    /// A site's host: the table names every site, so it is not read here.
+    SiteHost,
 }
 
 /// Read whether the table answers.
 fn table_state() -> TableState {
     match db::select(&json!({"table": EMBEDDINGS_TABLE, "columns": ["id"], "limit": 1})) {
         Ok(_) => TableState::Present,
-        Err(code) if code == host_errors::ERR_TABLE_NOT_DECLARED => TableState::BlogHost,
+        Err(code) if code == host_errors::ERR_TABLE_NOT_DECLARED => TableState::SiteHost,
         Err(_) => TableState::Unreadable,
     }
 }
@@ -587,9 +587,9 @@ fn render_status(
              and restart Trovato: the plugin's migrations run again and create the \
              table.",
         ),
-        TableState::BlogHost => (
+        TableState::SiteHost => (
             "Shown on the network host",
-            "Embeddings name every blog, so this screen reads them on the network host \
+            "Embeddings name every site, so this screen reads them on the network host \
              only.",
         ),
     };

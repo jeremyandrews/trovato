@@ -549,7 +549,7 @@ fn e2e_create_content_type() {
 
         // Submit the form to create a new content type
         let form_data = format!(
-            "_token={csrf_token}&_form_build_id={form_build_id}&label=Test+Blog&machine_name={machine_name}&description=A+test+blog+type"
+            "_token={csrf_token}&_form_build_id={form_build_id}&label=Test+Site&machine_name={machine_name}&description=A+test+site+type"
         );
 
         // Use request_with_cookies to maintain session

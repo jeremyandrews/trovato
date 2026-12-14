@@ -1,19 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! BG54a: plugin storage per blog. On a blog's own host every structured
-//! plugin database call reads only that blog's rows and writes only that
-//! blog, for the kernel's per blog tables and for a plugin's own tables
-//! declared in `[capabilities] blog_tables`, whose unique keys the kernel
+//! BG54a: plugin storage per site. On a site's own host every structured
+//! plugin database call reads only that site's rows and writes only that
+//! site, for the kernel's per site tables and for a plugin's own tables
+//! declared in `[capabilities] site_tables`, whose unique keys the kernel
 //! widens to lead with `tenant_id`.
 //!
 //! The structured calls are made by a WAT probe that imports the real `db`
 //! host functions, under the allowlist the kernel derives from a real
-//! plugin's manifest and migrations (`plugins/test_blog_tables`, and
+//! plugin's manifest and migrations (`plugins/test_site_tables`, and
 //! `trovato_spam`'s for its comment write), inside the scope a request on a
-//! blog's host runs in. `trovato_book` runs as its real WASM. The plugin's
+//! site's host runs in. `trovato_book` runs as its real WASM. The plugin's
 //! migration runs through the real plugin migration runner, which is where
-//! the kernel makes the declared table per blog.
+//! the kernel makes the declared table per site.
 //!
-//! Two blogs, A and B, are made through the production blog service in a
+//! Two sites, A and B, are made through the production site service in a
 //! `host` resolution mode app; everything a test makes is removed with them
 //! or by its own cleanup.
 //!
@@ -39,12 +39,12 @@ use trovato_sdk::host_errors::{
 use uuid::Uuid;
 use wasmtime::{Engine, Linker, Module, Store};
 
-const NETWORK_HOST: &str = "network.plugin-blog-tables-test.invalid";
-const BASE_DOMAIN: &str = "plugin-blog-tables-test.invalid";
+const NETWORK_HOST: &str = "network.plugin-site-tables-test.invalid";
+const BASE_DOMAIN: &str = "plugin-site-tables-test.invalid";
 const PASSWORD: &str = "test-password-123";
 
-/// The fixture plugin whose table `bg54_note` is declared per blog.
-const FIXTURE: &str = "test_blog_tables";
+/// The fixture plugin whose table `bg54_note` is declared per site.
+const FIXTURE: &str = "test_site_tables";
 
 static APP: OnceLock<TestApp> = OnceLock::new();
 
@@ -61,7 +61,7 @@ fn host_app() -> &'static TestApp {
                 .await;
                 // The fixture's and the book's own migrations, through the
                 // real plugin migration runner: where the kernel makes a
-                // declared table per blog.
+                // declared table per site.
                 common::ensure_plugin_tables(&app, FIXTURE);
                 common::ensure_plugin_tables(&app, "trovato_book");
                 app
@@ -187,10 +187,10 @@ async fn call(app: &TestApp, plugin: &str, func: &str, args: &[&str], kind: Kind
     Answer { code, body }
 }
 
-/// The scope a request on `blog`'s own host runs in.
-fn on_host_of(blog: Uuid) -> Scope {
+/// The scope a request on `site`'s own host runs in.
+fn on_host_of(site: Uuid) -> Scope {
     Scope {
-        tenant: blog,
+        tenant: site,
         network_host: false,
     }
 }
@@ -340,9 +340,9 @@ impl Calls<'_> {
     }
 }
 
-/// A blog made through the production blog service, removed with every row
+/// A site made through the production site service, removed with every row
 /// a test put on it.
-struct Blog {
+struct Site {
     id: Uuid,
     machine_name: String,
 }
@@ -366,10 +366,10 @@ async fn owner(app: &TestApp) -> Uuid {
     id
 }
 
-async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> Blog {
+async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> Site {
     let suffix = &Uuid::now_v7().simple().to_string()[16..];
     let machine_name = format!("{label}-{suffix}");
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine_name,
@@ -379,7 +379,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> Blog {
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -405,17 +405,17 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> Blog {
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
     });
-    Blog {
+    Site {
         id: tenant,
         machine_name,
     }
 }
 
-/// Two blogs, A and B, owned by one fresh user.
-async fn two_blogs(app: &TestApp) -> (Blog, Blog, Uuid) {
+/// Two sites, A and B, owned by one fresh user.
+async fn two_sites(app: &TestApp) -> (Site, Site, Uuid) {
     let owner = owner(app).await;
-    let a = seed_blog(app, "bg54a-a", owner).await;
-    let b = seed_blog(app, "bg54a-b", owner).await;
+    let a = seed_site(app, "bg54a-a", owner).await;
+    let b = seed_site(app, "bg54a-b", owner).await;
     (a, b, owner)
 }
 
@@ -432,7 +432,7 @@ fn run_marker(app: &TestApp) -> String {
     run
 }
 
-/// Every `(slug, title, tenant_id)` of the run's notes, by slug then blog.
+/// Every `(slug, title, tenant_id)` of the run's notes, by slug then site.
 async fn notes(app: &TestApp, run: &str) -> Vec<(String, String, Uuid)> {
     sqlx::query_as(
         "SELECT slug, title, tenant_id FROM bg54_note WHERE run = $1 ORDER BY slug, tenant_id",
@@ -443,7 +443,7 @@ async fn notes(app: &TestApp, run: &str) -> Vec<(String, String, Uuid)> {
     .expect("read notes")
 }
 
-/// The blogs of the rows a JSON answer lists.
+/// The sites of the rows a JSON answer lists.
 fn tenants_of(rows: &Value) -> Vec<Uuid> {
     rows.as_array()
         .expect("rows")
@@ -460,7 +460,7 @@ fn tenants_of(rows: &Value) -> Vec<Uuid> {
 
 /// An item of the `conference` fixture type stored on `tenant`.
 async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid) -> Uuid {
-    // Content names an author of its own blog.
+    // Content names an author of its own site.
     let author = app.account_on(tenant, author).await;
     app.ensure_conference_type().await;
     let id = Uuid::now_v7();
@@ -498,7 +498,7 @@ async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid) -> Uuid
 
 /// A pending comment on `item`, stored on `tenant`.
 async fn comment_on(app: &TestApp, tenant: Uuid, item: Uuid, body: &str, author: Uuid) -> Uuid {
-    // Content names an author of its own blog.
+    // Content names an author of its own site.
     let author = app.account_on(tenant, author).await;
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
@@ -528,10 +528,10 @@ async fn comment_status(app: &TestApp, id: Uuid) -> i16 {
 
 // ── The declared plugin table ──────────────────────────────────────────
 
-/// The kernel made the declared table per blog: `tenant_id` with the network
+/// The kernel made the declared table per site: `tenant_id` with the network
 /// as its default, and both unique keys leading with it.
 #[test]
-fn the_declared_table_is_made_per_blog_with_its_unique_keys_widened() {
+fn the_declared_table_is_made_per_site_with_its_unique_keys_widened() {
     run_test(async {
         let app = host_app();
         let (nullable, default): (String, Option<String>) = sqlx::query_as(
@@ -592,10 +592,10 @@ fn the_declared_table_is_made_per_blog_with_its_unique_keys_widened() {
 /// On A's host the fixture's every structured call sees and changes only A's
 /// rows, an insert stores A whatever it says, and one slug exists on both.
 #[test]
-fn on_a_blog_host_a_declared_table_is_filtered_and_stamped() {
+fn on_a_site_host_a_declared_table_is_filtered_and_stamped() {
     run_test(async {
         let app = host_app();
-        let (a, b, _) = two_blogs(app).await;
+        let (a, b, _) = two_sites(app).await;
         let run = run_marker(app);
         let on_a = Calls {
             app,
@@ -608,7 +608,7 @@ fn on_a_blog_host_a_declared_table_is_filtered_and_stamped() {
             plugin: FIXTURE,
         };
 
-        // Insert: stored on the blog whose host it came from, even when the
+        // Insert: stored on the site whose host it came from, even when the
         // plugin names another.
         let stored = on_a
             .insert("bg54_note", json!({"slug": "one", "run": run}))
@@ -624,7 +624,7 @@ fn on_a_blog_host_a_declared_table_is_filtered_and_stamped() {
         assert!(forged.code > 0, "insert naming B on A: {forged:?}");
         assert_eq!(tenants_of(&forged.body), vec![a.id], "B's id is overridden");
 
-        // The same slug on another blog: the unique key is per blog.
+        // The same slug on another site: the unique key is per site.
         let on_b_one = on_b
             .insert("bg54_note", json!({"slug": "one", "run": run}))
             .await;
@@ -643,7 +643,7 @@ fn on_a_blog_host_a_declared_table_is_filtered_and_stamped() {
         assert!(read.code > 0, "select on A: {read:?}");
         assert_eq!(tenants_of(&read.body), vec![a.id, a.id]);
 
-        // Update: A's row of the shared slug only, and never the blog.
+        // Update: A's row of the shared slug only, and never the site.
         let changed = on_a
             .update(
                 "bg54_note",
@@ -746,22 +746,22 @@ fn on_a_blog_host_a_declared_table_is_filtered_and_stamped() {
     });
 }
 
-/// Raw SQL over a declared table is scoped to the blog on a blog host (BG54b;
+/// Raw SQL over a declared table is scoped to the site on a site host (BG54b;
 /// refused before): it reads only A's rows and changes only A's.
 #[test]
-fn raw_sql_over_a_declared_table_is_scoped_on_a_blog_host() {
+fn raw_sql_over_a_declared_table_is_scoped_on_a_site_host() {
     run_test(async {
         let app = host_app();
-        let (a, b, _) = two_blogs(app).await;
+        let (a, b, _) = two_sites(app).await;
         let run = run_marker(app);
-        for (blog, slug) in [(&a, "mine"), (&b, "theirs")] {
+        for (site, slug) in [(&a, "mine"), (&b, "theirs")] {
             sqlx::query(
                 "INSERT INTO bg54_note (slug, title, run, tenant_id) VALUES ($1, $2, $3, $4)",
             )
             .bind(format!("{slug}-{run}"))
             .bind(format!("{slug} {run}"))
             .bind(&run)
-            .bind(blog.id)
+            .bind(site.id)
             .execute(&app.db)
             .await
             .expect("seed note");
@@ -803,10 +803,10 @@ fn raw_sql_over_a_declared_table_is_scoped_on_a_blog_host() {
 /// On A's host a structured select of `item` and `comment` answers A's rows,
 /// and an update of B's comment by id changes nothing while A's changes.
 #[test]
-fn on_a_blog_host_kernel_per_blog_tables_answer_only_that_blog() {
+fn on_a_site_host_kernel_per_site_tables_answer_only_that_site() {
     run_test(async {
         let app = host_app();
-        let (a, b, author) = two_blogs(app).await;
+        let (a, b, author) = two_sites(app).await;
         let title = format!("bg54a item {}", Uuid::now_v7().simple());
         let item_a = item_on(app, a.id, &title, author).await;
         let item_b = item_on(app, b.id, &title, author).await;
@@ -876,10 +876,10 @@ fn on_a_blog_host_kernel_per_blog_tables_answer_only_that_blog() {
 /// `group_type` names a network wide row with `NULL`: on A's host a read
 /// answers A's rows and the network's, a write reaches A's alone.
 #[test]
-fn on_a_blog_host_network_rows_are_read_but_never_written() {
+fn on_a_site_host_network_rows_are_read_but_never_written() {
     run_test(async {
         let app = host_app();
-        let (a, b, _) = two_blogs(app).await;
+        let (a, b, _) = two_sites(app).await;
         let tag = &Uuid::now_v7().simple().to_string()[20..];
         let (network, of_a, of_b) = (
             format!("bg54n_{tag}"),
@@ -986,10 +986,10 @@ fn on_a_blog_host_network_rows_are_read_but_never_written() {
 /// `trovato_spam`'s verdict write, the structured compare and set it makes
 /// under its own manifest, lands on A's comment and never on B's.
 #[test]
-fn spams_comment_update_works_on_a_blog_host_and_touches_only_that_blog() {
+fn spams_comment_update_works_on_a_site_host_and_touches_only_that_site() {
     run_test(async {
         let app = host_app();
-        let (a, b, author) = two_blogs(app).await;
+        let (a, b, author) = two_sites(app).await;
         let title = format!("bg54a spam {}", Uuid::now_v7().simple());
         let item_a = item_on(app, a.id, &title, author).await;
         let item_b = item_on(app, b.id, &title, author).await;
@@ -1087,10 +1087,10 @@ async fn book_rows(app: &TestApp, book: Uuid) -> Vec<(Uuid, Option<Uuid>, Uuid)>
 /// The book's outline writes (a new book, a page placed in it) work on A's
 /// host, store A, and cannot take in B's item.
 #[test]
-fn books_outline_write_works_on_a_blog_host_and_touches_only_that_blog() {
+fn books_outline_write_works_on_a_site_host_and_touches_only_that_site() {
     run_test(async {
         let app = host_app();
-        let (a, b, author) = two_blogs(app).await;
+        let (a, b, author) = two_sites(app).await;
         let root = item_on(app, a.id, "bg54a book root", author).await;
         let child = item_on(app, a.id, "bg54a book page", author).await;
         let foreign = item_on(app, b.id, "bg54a page on B", author).await;
@@ -1201,7 +1201,7 @@ fn on_a_single_site_every_call_behaves_as_before() {
         let raw = site
             .query_raw(&format!("SELECT slug FROM bg54_note WHERE run = '{run}'"))
             .await;
-        assert!(raw.code > 0, "raw SQL runs off a blog host: {raw:?}");
+        assert!(raw.code > 0, "raw SQL runs off a site host: {raw:?}");
         assert_eq!(raw.body, json!([{"slug": format!("s1-{run}")}]));
         assert_eq!(site.delete("bg54_note", json!({"run": run})).await.code, 1);
         // And the kernel tables are not filtered either.
@@ -1212,12 +1212,12 @@ fn on_a_single_site_every_call_behaves_as_before() {
     });
 }
 
-/// An update may not set `tenant_id` on a blog host, whatever the table.
+/// An update may not set `tenant_id` on a site host, whatever the table.
 #[test]
-fn an_update_never_sets_the_blog() {
+fn an_update_never_sets_the_site() {
     run_test(async {
         let app = host_app();
-        let (a, b, _) = two_blogs(app).await;
+        let (a, b, _) = two_sites(app).await;
         let on_a = Calls {
             app,
             scope: Some(on_host_of(a.id)),
@@ -1286,16 +1286,16 @@ async fn cli(args: &[&str]) -> Result<Vec<(String, u64)>, String> {
         .collect())
 }
 
-async fn set_policy(app: &TestApp, policy: &str, blogs: &[Uuid]) {
-    set_policy_of(app, FIXTURE, policy, blogs).await;
+async fn set_policy(app: &TestApp, policy: &str, sites: &[Uuid]) {
+    set_policy_of(app, FIXTURE, policy, sites).await;
 }
 
-/// Store `plugin`'s blog policy and the operator's rows enabling it on
-/// `blogs`, replacing any it had.
-async fn set_policy_of(app: &TestApp, plugin: &str, policy: &str, blogs: &[Uuid]) {
+/// Store `plugin`'s site policy and the operator's rows enabling it on
+/// `sites`, replacing any it had.
+async fn set_policy_of(app: &TestApp, plugin: &str, policy: &str, sites: &[Uuid]) {
     let now = chrono::Utc::now().timestamp();
     sqlx::query(
-        "INSERT INTO plugin_blog_policy (plugin, policy, updated_at) VALUES ($1, $2, $3) \
+        "INSERT INTO plugin_site_policy (plugin, policy, updated_at) VALUES ($1, $2, $3) \
          ON CONFLICT (plugin) DO UPDATE SET policy = EXCLUDED.policy",
     )
     .bind(plugin)
@@ -1309,13 +1309,13 @@ async fn set_policy_of(app: &TestApp, plugin: &str, policy: &str, blogs: &[Uuid]
         .execute(&app.db)
         .await
         .unwrap();
-    for blog in blogs {
+    for site in sites {
         sqlx::query(
             "INSERT INTO plugin_tenant (plugin, tenant_id, enabled, set_by, updated_at) \
              VALUES ($1, $2, true, 'operator', $3)",
         )
         .bind(plugin)
-        .bind(blog)
+        .bind(site)
         .bind(now)
         .execute(&app.db)
         .await
@@ -1323,20 +1323,20 @@ async fn set_policy_of(app: &TestApp, plugin: &str, policy: &str, blogs: &[Uuid]
     }
 }
 
-/// `trovato plugin blog-tables <plugin> --assign <blog>`: moves the network's
-/// rows of the declared tables onto the blog, only when the plugin is
-/// operator assigned to exactly that blog; `--dry-run` writes nothing.
+/// `trovato plugin site-tables <plugin> --assign <site>`: moves the network's
+/// rows of the declared tables onto the site, only when the plugin is
+/// operator assigned to exactly that site; `--dry-run` writes nothing.
 #[test]
-fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
+fn the_backfill_moves_only_network_rows_onto_the_one_assigned_site() {
     run_test(async {
         let app = host_app();
         let turn = NETWORK_ROWS.lock().await;
         common::hold_until_cleanup(turn);
-        let (a, b, _) = two_blogs(app).await;
+        let (a, b, _) = two_sites(app).await;
         let run = run_marker(app);
         for sql in [
             "DELETE FROM plugin_tenant WHERE plugin = $1",
-            "DELETE FROM plugin_blog_policy WHERE plugin = $1",
+            "DELETE FROM plugin_site_policy WHERE plugin = $1",
         ] {
             sqlx::query(sql)
                 .bind(FIXTURE)
@@ -1350,7 +1350,7 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
                 .bind(FIXTURE)
                 .execute(&db)
                 .await;
-            let _ = sqlx::query("DELETE FROM plugin_blog_policy WHERE plugin = $1")
+            let _ = sqlx::query("DELETE FROM plugin_site_policy WHERE plugin = $1")
                 .bind(FIXTURE)
                 .execute(&db)
                 .await;
@@ -1382,9 +1382,9 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
                 .await
                 .unwrap();
         let assign = |dry_run: bool| {
-            let blog = a.machine_name.clone();
+            let site = a.machine_name.clone();
             async move {
-                let mut args = vec!["plugin", "blog-tables", FIXTURE, "--assign", blog.as_str()];
+                let mut args = vec!["plugin", "site-tables", FIXTURE, "--assign", site.as_str()];
                 if dry_run {
                     args.push("--dry-run");
                 }
@@ -1393,23 +1393,23 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
         };
         let before = notes(app, &run).await;
 
-        // Refused: the plugin is offered to every blog (no policy row).
+        // Refused: the plugin is offered to every site (no policy row).
         assert!(assign(false).await.is_err(), "a required plugin is refused");
         // Refused: operator assigned, but to A and B.
         set_policy(app, "operator_assigned", &[a.id, b.id]).await;
-        assert!(assign(false).await.is_err(), "two blogs is not exactly A");
-        // Refused: offered to blogs to choose.
-        set_policy(app, "blog_choice", &[a.id]).await;
+        assert!(assign(false).await.is_err(), "two sites is not exactly A");
+        // Refused: offered to sites to choose.
+        set_policy(app, "site_choice", &[a.id]).await;
         assert!(
             assign(false).await.is_err(),
-            "a blog's choice is not the operator's"
+            "a site's choice is not the operator's"
         );
         // Refused: operator assigned, but A's only row is one a member set,
         // which runs nothing under that policy.
         set_policy(app, "operator_assigned", &[]).await;
         sqlx::query(
             "INSERT INTO plugin_tenant (plugin, tenant_id, enabled, set_by, updated_at) \
-             VALUES ($1, $2, true, 'blog', 0)",
+             VALUES ($1, $2, true, 'site', 0)",
         )
         .bind(FIXTURE)
         .bind(a.id)
@@ -1462,16 +1462,16 @@ fn the_backfill_moves_only_network_rows_onto_the_one_assigned_blog() {
     });
 }
 
-// ── Tables stamped with their item's blog ─────────────────────────────
+// ── Tables stamped with their item's site ─────────────────────────────
 
-/// A `book_page` row takes its item's blog from its trigger, so on A's host
+/// A `book_page` row takes its item's site from its trigger, so on A's host
 /// a structured write naming B's item (or no item) would put a row on B: it
 /// is refused, whichever call makes it, and one naming A's item is A's.
 #[test]
-fn a_structured_write_naming_another_blogs_item_is_refused_on_a_blog_host() {
+fn a_structured_write_naming_another_sites_item_is_refused_on_a_site_host() {
     run_test(async {
         let app = host_app();
-        let (a, b, author) = two_blogs(app).await;
+        let (a, b, author) = two_sites(app).await;
         let title = format!("bg54a page {}", Uuid::now_v7().simple());
         let item_a = item_on(app, a.id, &title, author).await;
         let item_b = item_on(app, b.id, &title, author).await;
@@ -1551,15 +1551,15 @@ fn a_structured_write_naming_another_blogs_item_is_refused_on_a_blog_host() {
 // ── Gathers over a declared table ─────────────────────────────────────
 
 /// A plugin's `query.run` over its declared table lists the request's
-/// blog's rows on a blog's host, and every row off it, as before.
+/// site's rows on a site's host, and every row off it, as before.
 #[test]
-fn a_query_over_a_declared_table_lists_only_the_blogs_rows_on_its_host() {
+fn a_query_over_a_declared_table_lists_only_the_sites_rows_on_its_host() {
     run_test(async {
         let app = host_app();
         // The backfill moves the network's rows; this one is counted below.
         let turn = NETWORK_ROWS.lock().await;
         common::hold_until_cleanup(turn);
-        let (a, b, _) = two_blogs(app).await;
+        let (a, b, _) = two_sites(app).await;
         let run = run_marker(app);
         for (slug, tenant) in [("net", DEFAULT_TENANT_ID), ("a", a.id), ("b", b.id)] {
             sqlx::query("INSERT INTO bg54_note (slug, run, tenant_id) VALUES ($1, $2, $3)")
@@ -1611,25 +1611,25 @@ fn a_query_over_a_declared_table_lists_only_the_blogs_rows_on_its_host() {
 
 // ── Unique keys with INCLUDE columns ───────────────────────────────────
 
-/// A key widened on its key column alone holds one row per blog, and a
+/// A key widened on its key column alone holds one row per site, and a
 /// structured upsert on that column finds it, the INCLUDE column aside.
 #[test]
-fn a_widened_key_with_an_include_column_is_one_per_blog_and_found_by_upsert() {
+fn a_widened_key_with_an_include_column_is_one_per_site_and_found_by_upsert() {
     run_test(async {
         let app = host_app();
-        let (a, b, _) = two_blogs(app).await;
+        let (a, b, _) = two_sites(app).await;
         let run = run_marker(app);
         let code = format!("code-{run}");
-        for blog in [a.id, b.id] {
+        for site in [a.id, b.id] {
             let on = Calls {
                 app,
-                scope: Some(on_host_of(blog)),
+                scope: Some(on_host_of(site)),
                 plugin: FIXTURE,
             };
             let made = on
                 .insert("bg54_coded", json!({"run": run, "code": code}))
                 .await;
-            assert!(made.code > 0, "one code on each blog: {made:?}");
+            assert!(made.code > 0, "one code on each site: {made:?}");
         }
         let on_a = Calls {
             app,
@@ -1687,20 +1687,20 @@ fn a_unique_key_that_only_includes_tenant_id_is_widened() {
                 "name = \"bg54_probe\"\ndescription = \"d\"\nversion = \"1.0.0\"\n\n\
                  [migrations]\nfiles = [\"001.sql\"]\n\n\
                  [capabilities]\nhost_interfaces = [\"db\"]\n\
-                 db_tables = [\"{table}\"]\nblog_tables = [\"{table}\"]\n"
+                 db_tables = [\"{table}\"]\nsite_tables = [\"{table}\"]\n"
             ),
             &dir.join("bg54_probe.info.toml"),
         )
         .expect("probe manifest");
         let mut conn = app.db.acquire().await.unwrap();
-        let changed = trovato_kernel::plugin::blog_tables::make_per_blog(
+        let changed = trovato_kernel::plugin::site_tables::make_per_site(
             &mut conn,
             "bg54_probe",
             &info,
             &dir,
         )
         .await
-        .expect("make per blog");
+        .expect("make per site");
         assert!(changed, "the key was widened");
         let def: String = sqlx::query_scalar("SELECT pg_get_indexdef($1::regclass)")
             .bind(format!("{table}_slug_uq"))
@@ -1716,15 +1716,15 @@ fn a_unique_key_that_only_includes_tenant_id_is_widened() {
 
 // ── The backfill and trigger stamped tables ───────────────────────────
 
-/// A book page takes its item's blog: the backfill cannot move a page of a
-/// network item onto a blog, and does not count it as moved.
+/// A book page takes its item's site: the backfill cannot move a page of a
+/// network item onto a site, and does not count it as moved.
 #[test]
-fn the_backfill_counts_only_rows_that_land_on_the_blog() {
+fn the_backfill_counts_only_rows_that_land_on_the_site() {
     run_test(async {
         let app = host_app();
         let turn = NETWORK_ROWS.lock().await;
         common::hold_until_cleanup(turn);
-        let (a, _, author) = two_blogs(app).await;
+        let (a, _, author) = two_sites(app).await;
         let title = format!("bg54a network page {}", Uuid::now_v7().simple());
         let item = item_on(app, DEFAULT_TENANT_ID, &title, author).await;
         sqlx::query(
@@ -1739,7 +1739,7 @@ fn the_backfill_counts_only_rows_that_land_on_the_blog() {
         defer_cleanup(move || async move {
             for sql in [
                 "DELETE FROM plugin_tenant WHERE plugin = 'trovato_book'",
-                "DELETE FROM plugin_blog_policy WHERE plugin = 'trovato_book'",
+                "DELETE FROM plugin_site_policy WHERE plugin = 'trovato_book'",
             ] {
                 let _ = sqlx::query(sql).execute(&db).await;
             }
@@ -1748,7 +1748,7 @@ fn the_backfill_counts_only_rows_that_land_on_the_blog() {
         for dry_run in [true, false] {
             let mut args = vec![
                 "plugin",
-                "blog-tables",
+                "site-tables",
                 "trovato_book",
                 "--assign",
                 a.machine_name.as_str(),

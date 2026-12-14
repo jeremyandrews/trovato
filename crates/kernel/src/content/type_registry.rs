@@ -33,8 +33,8 @@ const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 /// this capacity can still evict entries by size.
 const MAX_CAPACITY: u64 = 500;
 
-/// Maximum entries in the cache of blogs' own content types, across all blogs.
-const MAX_BLOG_CAPACITY: u64 = 100_000;
+/// Maximum entries in the cache of sites' own content types, across all sites.
+const MAX_SITE_CAPACITY: u64 = 100_000;
 
 /// Registry of content types.
 ///
@@ -72,12 +72,12 @@ struct ContentTypeRegistryInner {
     /// evicted entry would read as "has a page" and fail open.
     no_page: parking_lot::RwLock<std::collections::HashSet<String>>,
 
-    /// Every blog's own content types, by (blog, machine name) (hosted
-    /// tenancy part 9). A request on a blog's own host reads its blog's
+    /// Every site's own content types, by (site, machine name) (hosted
+    /// tenancy part 9). A request on a site's own host reads its site's
     /// entries first and the network's `types` after, from memory, with no
     /// query; kept fresh the same way as `types`: the writes, the generation
     /// bump and the reload.
-    blog_types: Cache<(Uuid, String), CachedType>,
+    site_types: Cache<(Uuid, String), CachedType>,
 
     /// How often the background task in `AppState::new` rereads the types
     /// (`CACHE_TTL_CONTENT_TYPES`).
@@ -199,36 +199,36 @@ const RETURNING_ITEM_TYPE: &str =
     "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings";
 
 /// Where a write to an existing type goes: the table, the `RETURNING` list in
-/// `ItemType`'s shape, and the blog filter. On a blog's own host it is that
-/// blog's `blog_item_type` rows alone, so a network type, which has no row
-/// there, is not found and never edited by a blog; anywhere else it is the
+/// `ItemType`'s shape, and the site filter. On a site's own host it is that
+/// site's `site_item_type` rows alone, so a network type, which has no row
+/// there, is not found and never edited by a site; anywhere else it is the
 /// network's `item_type`.
 struct WriteTarget {
     table: &'static str,
     returning: &'static str,
-    blog: Option<Uuid>,
+    site: Option<Uuid>,
 }
 
 impl WriteTarget {
     fn current() -> Self {
-        match crate::tenant_scope::blog_host_tenant() {
-            Some(blog) => Self {
-                table: "blog_item_type",
+        match crate::tenant_scope::site_host_tenant() {
+            Some(site) => Self {
+                table: "site_item_type",
                 returning: RETURNING_ITEM_TYPE,
-                blog: Some(blog),
+                site: Some(site),
             },
             None => Self {
                 table: "item_type",
                 returning: RETURNING_ITEM_TYPE,
-                blog: None,
+                site: None,
             },
         }
     }
 
-    /// The `WHERE` clause naming the row: `type` is `$1`, and the blog the
+    /// The `WHERE` clause naming the row: `type` is `$1`, and the site the
     /// bind after `last_param`.
     fn filter(&self, last_param: usize) -> String {
-        match self.blog {
+        match self.site {
             Some(_) => format!("type = $1 AND tenant_id = ${}", last_param + 1),
             None => "type = $1".to_string(),
         }
@@ -426,7 +426,7 @@ impl ContentTypeRegistry {
                 // time to live on this cache raced the very reload meant to
                 // refresh it (B332).
                 types: Cache::builder().max_capacity(MAX_CAPACITY).build(),
-                blog_types: Cache::builder().max_capacity(MAX_BLOG_CAPACITY).build(),
+                site_types: Cache::builder().max_capacity(MAX_SITE_CAPACITY).build(),
                 reload_interval: reload_interval.max(MIN_RELOAD_INTERVAL),
                 writes: tokio::sync::Mutex::new(()),
                 metrics,
@@ -493,7 +493,7 @@ impl ContentTypeRegistry {
         for db_type in ItemType::list_network(&self.inner.pool).await? {
             self.cache_row(&db_type, None);
         }
-        for owned in ItemType::list_blog_owned(&self.inner.pool).await? {
+        for owned in ItemType::list_site_owned(&self.inner.pool).await? {
             self.cache_row(&owned.item_type, Some(owned.tenant_id));
         }
 
@@ -629,17 +629,17 @@ impl ContentTypeRegistry {
         // Every row of both tables, whatever the current scope: the reload is
         // the server's, not a request's.
         let db_types = ItemType::list_network(&self.inner.pool).await?;
-        let blog_types = ItemType::list_blog_owned(&self.inner.pool).await?;
+        let site_types = ItemType::list_site_owned(&self.inner.pool).await?;
         let stored: std::collections::HashSet<String> =
             db_types.iter().map(|t| t.type_name.clone()).collect();
-        let stored_blog: std::collections::HashSet<(Uuid, String)> = blog_types
+        let stored_site: std::collections::HashSet<(Uuid, String)> = site_types
             .iter()
             .map(|t| (t.tenant_id, t.item_type.type_name.clone()))
             .collect();
         for db_type in &db_types {
             self.cache_row(db_type, None);
         }
-        for owned in &blog_types {
+        for owned in &site_types {
             self.cache_row(&owned.item_type, Some(owned.tenant_id));
         }
         // A type deleted elsewhere (an import) leaves this server too. Every type,
@@ -656,15 +656,15 @@ impl ContentTypeRegistry {
                 self.inner.no_page.write().remove(&name);
             }
         }
-        let cached_blog: Vec<(Uuid, String)> = self
+        let cached_site: Vec<(Uuid, String)> = self
             .inner
-            .blog_types
+            .site_types
             .iter()
             .map(|(key, _def)| (*key).clone())
             .collect();
-        for key in cached_blog {
-            if !stored_blog.contains(&key) {
-                self.inner.blog_types.invalidate(&key);
+        for key in cached_site {
+            if !stored_site.contains(&key) {
+                self.inner.site_types.invalidate(&key);
             }
         }
         Ok(())
@@ -701,8 +701,8 @@ impl ContentTypeRegistry {
             .cache_lookup(CacheName::ContentType, self.cached(type_name))
     }
 
-    /// The cached definition the request sees: on a blog's own host the
-    /// blog's own type first, then the network's; another blog's is never
+    /// The cached definition the request sees: on a site's own host the
+    /// site's own type first, then the network's; another site's is never
     /// looked at.
     fn cached(&self, type_name: &str) -> Option<ContentTypeDefinition> {
         self.cached_type(type_name).map(|c| c.def)
@@ -710,13 +710,13 @@ impl ContentTypeRegistry {
 
     /// [`Self::cached`] with the type's rules.
     fn cached_type(&self, type_name: &str) -> Option<CachedType> {
-        crate::tenant_scope::blog_host_tenant()
-            .and_then(|blog| self.inner.blog_types.get(&(blog, type_name.to_string())))
+        crate::tenant_scope::site_host_tenant()
+            .and_then(|site| self.inner.site_types.get(&(site, type_name.to_string())))
             .or_else(|| self.inner.types.get(type_name))
     }
 
     /// The rules across fields and title constraints of `type_name`, as the
-    /// request's blog sees it: the type's `settings.rules` with the rules its
+    /// request's site sees it: the type's `settings.rules` with the rules its
     /// fields anchor (a plugin's `FieldDefinition::rule`) lifted in, and its
     /// `settings.title_constraints`. Loaded from the database on a cache
     /// miss.
@@ -776,12 +776,12 @@ impl ContentTypeRegistry {
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
         let mut all: Vec<ContentTypeDefinition> =
             self.inner.types.iter().map(|(_k, v)| v.def).collect();
-        if let Some(blog) = crate::tenant_scope::blog_host_tenant() {
+        if let Some(site) = crate::tenant_scope::site_host_tenant() {
             all.extend(
                 self.inner
-                    .blog_types
+                    .site_types
                     .iter()
-                    .filter(|(k, _v)| k.0 == blog)
+                    .filter(|(k, _v)| k.0 == site)
                     .map(|(_k, v)| v.def),
             );
         }
@@ -816,10 +816,10 @@ impl ContentTypeRegistry {
         ));
         let def = CachedType { def, rules };
         match owner {
-            Some(blog) => self
+            Some(site) => self
                 .inner
-                .blog_types
-                .insert((blog, row.type_name.clone()), def),
+                .site_types
+                .insert((site, row.type_name.clone()), def),
             None => self.inner.types.insert(row.type_name.clone(), def),
         }
     }
@@ -878,7 +878,7 @@ impl ContentTypeRegistry {
             });
         };
 
-        self.cache_written(&row, crate::tenant_scope::blog_host_tenant());
+        self.cache_written(&row, crate::tenant_scope::site_host_tenant());
         info!(type_name = %machine_name, "content type created");
         Ok(())
     }
@@ -904,7 +904,7 @@ impl ContentTypeRegistry {
         let _write = self.inner.writes.lock().await;
         let row = ItemType::upsert(&self.inner.pool, input).await?;
 
-        self.cache_written(&row, crate::tenant_scope::blog_host_tenant());
+        self.cache_written(&row, crate::tenant_scope::site_host_tenant());
         info!(type_name = %machine_name, "content type replaced");
         Ok(())
     }
@@ -979,8 +979,8 @@ impl ContentTypeRegistry {
             .bind(description)
             .bind(title_label)
             .bind(serde_json::Value::Object(patch));
-        if let Some(blog) = target.blog {
-            query = query.bind(blog);
+        if let Some(site) = target.site {
+            query = query.bind(site);
         }
         let row = query
             .fetch_optional(&self.inner.pool)
@@ -988,7 +988,7 @@ impl ContentTypeRegistry {
             .context("failed to update item_type")?
             .with_context(|| format!("content type '{machine_name}' not found"))?;
 
-        self.cache_written(&row, target.blog);
+        self.cache_written(&row, target.site);
         info!(type_name = %machine_name, "content type updated");
         Ok(())
     }
@@ -1110,8 +1110,8 @@ impl ContentTypeRegistry {
         let mut query = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(type_name)
             .bind(&patch);
-        if let Some(blog) = target.blog {
-            query = query.bind(blog);
+        if let Some(site) = target.site {
+            query = query.bind(site);
         }
         let row = query
             .fetch_optional(&self.inner.pool)
@@ -1119,7 +1119,7 @@ impl ContentTypeRegistry {
             .context("failed to update item_type")?
             .with_context(|| format!("content type '{type_name}' not found"))?;
 
-        self.cache_written(&row, target.blog);
+        self.cache_written(&row, target.site);
         Ok(())
     }
 
@@ -1337,7 +1337,7 @@ impl ContentTypeRegistry {
 
     /// Get the number of registered content types.
     pub fn len(&self) -> usize {
-        (self.inner.types.entry_count() + self.inner.blog_types.entry_count()) as usize
+        (self.inner.types.entry_count() + self.inner.site_types.entry_count()) as usize
     }
 
     /// Check if registry is empty.
@@ -1348,10 +1348,10 @@ impl ContentTypeRegistry {
     /// Invalidate cached content type.
     pub fn invalidate(&self, type_name: &str) {
         self.inner.types.invalidate(type_name);
-        if let Some(blog) = crate::tenant_scope::blog_host_tenant() {
+        if let Some(site) = crate::tenant_scope::site_host_tenant() {
             self.inner
-                .blog_types
-                .invalidate(&(blog, type_name.to_string()));
+                .site_types
+                .invalidate(&(site, type_name.to_string()));
         }
     }
 
@@ -1359,7 +1359,7 @@ impl ContentTypeRegistry {
     /// [`Self::reload_from_db`], which is what a bump from another server runs.
     pub fn clear(&self) {
         self.inner.types.invalidate_all();
-        self.inner.blog_types.invalidate_all();
+        self.inner.site_types.invalidate_all();
     }
 }
 

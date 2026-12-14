@@ -1,7 +1,7 @@
 //! The theme settings schema (themes part (b), `docs/design/themes.md`,
 //! "Settings schema (part (b))").
 //!
-//! The kernel defines every option a blog owner may set, its type and its
+//! The kernel defines every option a site owner may set, its type and its
 //! bounds, here and only here. A theme says in `theme.toml` which of the
 //! structural options it offers, which values of each, which fonts, which
 //! palettes, and its defaults; it cannot invent an option. Values are closed
@@ -258,7 +258,7 @@ pub struct ManifestOptions {
 }
 
 /// `[defaults]` in `theme.toml`. Also the shape of a settings write: every
-/// option a blog owner may set, each optional.
+/// option a site owner may set, each optional.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsInput {
@@ -338,7 +338,7 @@ impl Default for ThemeSchema {
     }
 }
 
-/// One blog's settings for one theme, every option resolved.
+/// One site's settings for one theme, every option resolved.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ThemeSettings {
     pub scheme: Scheme,

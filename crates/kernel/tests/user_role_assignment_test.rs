@@ -877,7 +877,7 @@ fn a_superuser_can_still_edit_and_delete_another_superuser() {
 /// for the read. B575b: `get_permissions` had no order, so a sequential scan
 /// gave the order the rows were written in and an index scan the key's order,
 /// and the plan changes with the table's statistics: the tenant isolation
-/// test saw a blog's author grants "change" between two reads of the same
+/// test saw a site's author grants "change" between two reads of the same
 /// rows. Forced here by turning one plan off and then the other.
 #[test]
 fn a_roles_permissions_read_the_same_under_any_plan() {

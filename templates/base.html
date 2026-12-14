@@ -69,10 +69,10 @@
     {% for href in site.chain %}
     {# SAFE: see above. #}
     <link rel="stylesheet" href="{{ href | safe }}">{% endfor %}
-    {# Then the blog's own sheet: its theme settings compiled to custom
+    {# Then the site's own sheet: its theme settings compiled to custom
        properties (docs/design/themes.md, "Compilation (part (c))"). #}
     {# SAFE: see above. #}
-    {% if site.blog %}<link rel="stylesheet" href="{{ site.blog | safe }}">{% endif %}
+    {% if site.site %}<link rel="stylesheet" href="{{ site.site | safe }}">{% endif %}
     {#- The reader's stored colour scheme, set on <html> before first paint:
         not deferred (docs/design/themes.md, "Light and dark (part (d))"). -#}
     {% if site.scheme %}<script src="/static/js/scheme.js?v={{ asset_version() }}"></script>{% endif %}

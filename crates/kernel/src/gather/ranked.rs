@@ -201,8 +201,8 @@ impl SemanticProvider {
     /// from the plugin, or `None` on any degradation path (no wiring, pgvector
     /// unavailable, no provider, empty text, an error).
     ///
-    /// The candidates are the request's blog's items in a `host` scope, and
-    /// every blog's for a `network_wide` gather on the network host (hosted
+    /// The candidates are the request's site's items in a `host` scope, and
+    /// every site's for a `network_wide` gather on the network host (hosted
     /// tenancy part 6), the rows the gather itself may show. The kernel's host
     /// call applies that scope, so the plugin cannot widen it.
     async fn ids(

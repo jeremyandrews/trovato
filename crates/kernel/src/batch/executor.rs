@@ -133,7 +133,7 @@ impl BatchExecutor {
         }
         let selection = action.parse_params(&params).map_err(SubmitError::Invalid)?;
         // Stored as read: each id once, a move's stage trimmed.
-        // The blog the request was scoped to travels with the batch, so a
+        // The site the request was scoped to travels with the batch, so a
         // queued run sees the same rows the same request would have seen
         // inline (a job row alone cannot say "the network host").
         let scope = crate::tenant_scope::current();

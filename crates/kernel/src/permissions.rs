@@ -30,12 +30,12 @@ pub struct UserAccess {
     pub permissions: HashSet<String>,
     /// The names of the user's roles: `anonymous user` for the anonymous user;
     /// every assigned role plus `authenticated user` for anyone signed in.
-    /// On a blog these are the user's effective roles there: the network wide
-    /// ones plus those assigned on that blog (hosted tenancy part 8).
+    /// On a site these are the user's effective roles there: the network wide
+    /// ones plus those assigned on that site (hosted tenancy part 8).
     pub roles: Arc<Vec<String>>,
     /// The network wide roles alone (with `authenticated user` or `anonymous
-    /// user`), whatever blog the request is for: what network settings that
-    /// name roles (the per-user rate limit) read, so a blog role named like a
+    /// user`), whatever site the request is for: what network settings that
+    /// name roles (the per-user rate limit) read, so a site role named like a
     /// network role is never mistaken for it there.
     pub network_roles: Arc<Vec<String>>,
 }
@@ -47,13 +47,13 @@ pub struct PermissionService {
 }
 
 struct PermissionServiceInner {
-    /// Cache of (blog, user_id) -> permissions and role names (TTL-bounded).
+    /// Cache of (site, user_id) -> permissions and role names (TTL-bounded).
     ///
     /// Read by context building on every request, and by the per-user rate
     /// limit, which runs on every authenticated request and must not cost a
-    /// query each. The blog is [`crate::tenant_scope::tenant`], `None`
+    /// query each. The site is [`crate::tenant_scope::tenant`], `None`
     /// outside a `host` mode request, so what a user was found to hold on one
-    /// blog is never answered on another (hosted tenancy part 4).
+    /// site is never answered on another (hosted tenancy part 4).
     user_cache: Cache<(Option<Uuid>, Uuid), UserAccess>,
 
     /// Database pool for cache misses.
@@ -82,10 +82,10 @@ impl PermissionService {
     /// Check if a user has a specific permission.
     ///
     /// - Admin users always return true.
-    /// - Anonymous users check only the anonymous role (on a blog's own host,
-    ///   the blog's own, with the network's network only grants).
+    /// - Anonymous users check only the anonymous role (on a site's own host,
+    ///   the site's own, with the network's network only grants).
     /// - Authenticated users check their assigned roles + authenticated role
-    ///   (on a blog's own host, the blog's own, likewise).
+    ///   (on a site's own host, the site's own, likewise).
     pub async fn user_has_permission(&self, user: &User, permission: &str) -> Result<bool> {
         // The decision is `permission_model::Principal::allows`; this loads
         // only what it needs. A token reads the roles fresh, so
@@ -128,8 +128,8 @@ impl PermissionService {
     }
 
     /// The anonymous role's permissions, through the same cache as everyone's:
-    /// on a blog's own host what the anonymous visitor holds there (the
-    /// blog's own `anonymous user` role, BG52b).
+    /// on a site's own host what the anonymous visitor holds there (the
+    /// site's own `anonymous user` role, BG52b).
     pub async fn anonymous_permissions(&self) -> Result<HashSet<String>> {
         Ok(self
             .access_for(crate::models::user::ANONYMOUS_USER_ID, true)
@@ -170,7 +170,7 @@ impl PermissionService {
 
     async fn load_access(&self, user_id: Uuid, anonymous: bool) -> Result<UserAccess> {
         let key = (crate::tenant_scope::tenant(), user_id);
-        let on_blog = self.blog_assignments(user_id, anonymous).await?;
+        let on_site = self.site_assignments(user_id, anonymous).await?;
         let mut permissions = self.load_permissions(user_id, anonymous).await?;
         let network_roles = if anonymous {
             vec![well_known::ANONYMOUS_ROLE_NAME.to_string()]
@@ -184,11 +184,11 @@ impl PermissionService {
             names
         };
         let network_roles = Arc::new(network_roles);
-        let roles = match on_blog {
-            Some(on_blog) => {
-                permissions.extend(on_blog.permissions);
+        let roles = match on_site {
+            Some(on_site) => {
+                permissions.extend(on_site.permissions);
                 let mut names = network_roles.to_vec();
-                for role in on_blog.roles {
+                for role in on_site.roles {
                     if !names.contains(&role) {
                         names.push(role);
                     }
@@ -214,36 +214,36 @@ impl PermissionService {
     /// set to [`UserContext::administrator`](crate::tap::UserContext::administrator),
     /// which carries the column rather than adding anything to the set.
     ///
-    /// On a blog the set includes what the user is assigned there, exactly as
+    /// On a site the set includes what the user is assigned there, exactly as
     /// the cached [`user_permissions`](Self::user_permissions) does.
     pub async fn load_user_permissions(&self, user: &User) -> Result<HashSet<String>> {
         let anonymous = user.is_anonymous();
-        let on_blog = self.blog_assignments(user.id, anonymous).await?;
+        let on_site = self.site_assignments(user.id, anonymous).await?;
         let mut permissions = self.load_permissions(user.id, anonymous).await?;
-        if let Some(on_blog) = on_blog {
-            permissions.extend(on_blog.permissions);
+        if let Some(on_site) = on_site {
+            permissions.extend(on_site.permissions);
         }
         Ok(permissions)
     }
 
-    /// The blog of the request, `None` outside a blog: a single site and the
-    /// network host's default tenant, which holds no blog roles.
-    fn blog() -> Option<Uuid> {
-        crate::tenant_scope::tenant().filter(|blog| *blog != DEFAULT_TENANT_ID)
+    /// The site of the request, `None` outside a site: a single site and the
+    /// network host's default tenant, which holds no site roles.
+    fn site() -> Option<Uuid> {
+        crate::tenant_scope::tenant().filter(|site| *site != DEFAULT_TENANT_ID)
     }
 
-    /// What a signed in user holds on the request's blog from the blog's own
+    /// What a signed in user holds on the request's site from the site's own
     /// roles (its `authenticated user` role and their assignments there), or
-    /// `None` outside a blog and for an anonymous visitor: then nothing is
+    /// `None` outside a site and for an anonymous visitor: then nothing is
     /// read, so a single site's load is exactly the statements it always ran.
-    async fn blog_assignments(
+    async fn site_assignments(
         &self,
         user_id: Uuid,
         anonymous: bool,
-    ) -> Result<Option<crate::models::role::BlogAssignments>> {
-        match Self::blog() {
-            Some(blog) if !anonymous => Ok(Some(
-                Role::blog_assignments(&self.inner.pool, user_id, blog).await?,
+    ) -> Result<Option<crate::models::role::SiteAssignments>> {
+        match Self::site() {
+            Some(site) if !anonymous => Ok(Some(
+                Role::site_assignments(&self.inner.pool, user_id, site).await?,
             )),
             _ => Ok(None),
         }
@@ -258,34 +258,34 @@ impl PermissionService {
         // PermissionService is initialized before RoleService in AppState.
         // These are read-only lookups with no cache invalidation needed.
         //
-        // On a blog's own host the two implicit roles are the blog's own
-        // (BG52b): the network's grant only what no blog role may hold there,
-        // and the blog's roles the rest, read in the statement the network's
-        // role is read in off a blog (the anonymous visitor) or in
-        // `blog_assignments` (a signed in account), so a load costs the
+        // On a site's own host the two implicit roles are the site's own
+        // (BG52b): the network's grant only what no site role may hold there,
+        // and the site's roles the rest, read in the statement the network's
+        // role is read in off a site (the anonymous visitor) or in
+        // `site_assignments` (a signed in account), so a load costs the
         // statements it always did.
-        let blog = Self::blog();
+        let site = Self::site();
         if anonymous {
-            let anon_perms = match blog {
-                Some(blog) => Role::blog_anonymous_permissions(&self.inner.pool, blog).await?,
+            let anon_perms = match site {
+                Some(site) => Role::site_anonymous_permissions(&self.inner.pool, site).await?,
                 None => {
                     Role::get_permissions(&self.inner.pool, well_known::ANONYMOUS_ROLE_ID).await?
                 }
             };
             permissions.extend(anon_perms);
         } else {
-            // The user's own network roles, on every blog alike.
+            // The user's own network roles, on every site alike.
             let user_perms = Role::get_user_permissions(&self.inner.pool, user_id).await?;
             permissions.extend(user_perms);
 
             // Every signed in user also holds the network's authenticated
-            // role: everything it grants off a blog, its network only
+            // role: everything it grants off a site, its network only
             // permissions on one.
             let auth_perms =
                 Role::get_permissions(&self.inner.pool, well_known::AUTHENTICATED_ROLE_ID).await?;
             permissions.extend(auth_perms.into_iter().filter(|permission| {
-                blog.is_none_or(|blog| {
-                    crate::models::role::implicit_grant_holds_on_blog(true, blog, permission)
+                site.is_none_or(|site| {
+                    crate::models::role::implicit_grant_holds_on_site(true, site, permission)
                 })
             }));
         }
@@ -337,7 +337,7 @@ impl PermissionService {
 
     /// The names of the network wide roles a user holds: every role assigned
     /// to them network wide, plus the `authenticated user` role every
-    /// signed-in user has. Never a role assigned on one blog: its caller, the
+    /// signed-in user has. Never a role assigned on one site: its caller, the
     /// per-user rate limit, reads network settings that name roles.
     ///
     /// Read from the same cache entry as the permissions, because its caller is
@@ -350,7 +350,7 @@ impl PermissionService {
     /// Invalidate the cache for a specific user, here and on every other server.
     ///
     /// Call this when a user's roles or permissions change, after the write
-    /// commits. Every blog's entry for the user goes. Other servers clear
+    /// commits. Every site's entry for the user goes. Other servers clear
     /// their whole permission cache.
     pub fn invalidate_user(&self, user_id: Uuid) {
         // Infallible: the cache is built with invalidation closures.
@@ -374,10 +374,10 @@ impl PermissionService {
         self.inner.user_cache.invalidate_all();
     }
 
-    /// Clear this server's cache of one blog's entries, and no other blog's:
+    /// Clear this server's cache of one site's entries, and no other site's:
     /// what another server's `bump_tenant` does here. Entries made outside
-    /// any blog's request (no blog in the key) go too: they cannot be told
-    /// from the blog's.
+    /// any site's request (no site in the key) go too: they cannot be told
+    /// from the site's.
     pub fn clear_local_tenant(&self, tenant: Uuid) {
         // Infallible: the cache is built with invalidation closures.
         let _ = self
@@ -398,7 +398,7 @@ impl PermissionService {
 /// carrying their credential's scopes when the request came through a token.
 ///
 /// The roles are left out: the permission service loads the union of them
-/// (and the blog's), and hands that set to the decision.
+/// (and the site's), and hands that set to the decision.
 pub fn principal_of_user(user: &User) -> crate::permission_model::Principal {
     use crate::permission_model::{Kind, Principal};
     let kind = if user.is_anonymous() {

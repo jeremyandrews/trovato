@@ -98,8 +98,8 @@ pub(super) async fn write_content(
     group_id: Uuid,
     item_id: Uuid,
 ) -> Result<()> {
-    // The new item and the group are on one blog (hosted tenancy part 7):
-    // a group on another blog is refused as a missing one is.
+    // The new item and the group are on one site (hosted tenancy part 7):
+    // a group on another site is refused as a missing one is.
     let group: Option<Uuid> = sqlx::query_scalar(
         "SELECT g.tenant_id FROM item g JOIN item i ON i.id = $2 AND i.tenant_id = g.tenant_id \
          WHERE g.id = $1 FOR SHARE OF g",
@@ -152,8 +152,8 @@ impl GroupService {
     // -----------------------------------------------------------------------
 
     async fn group_and_type(&self, group_id: Uuid) -> Result<(Item, GroupType)> {
-        // Another blog's group is not a group here, as a missing one is not;
-        // its type is the one its own blog sees.
+        // Another site's group is not a group here, as a missing one is not;
+        // its type is the one its own site sees.
         let (item, tenant) = Item::find_by_id_with_tenant(&self.pool, group_id)
             .await?
             .filter(|(_, tenant)| crate::tenant_scope::admits(*tenant))
@@ -304,7 +304,7 @@ impl GroupService {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<UserGroup>, i64)> {
-        // The user's groups on the current request's blog only.
+        // The user's groups on the current request's site only.
         let tenant = crate::tenant_scope::sql_filter("gm.tenant_id");
         let rows: Vec<UserGroup> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT g.id AS group_id, g.title, g.type AS group_type, gm.state, \

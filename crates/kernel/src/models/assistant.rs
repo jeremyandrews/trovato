@@ -196,7 +196,7 @@ impl Conversation {
         self.status == STATUS_OPEN
     }
 
-    /// Insert a new conversation, on the current request's blog
+    /// Insert a new conversation, on the current request's site
     /// ([`tenant_scope::write_tenant`]: the default tenant on a single site).
     pub async fn create(pool: &PgPool, conversation: &Conversation) -> Result<()> {
         sqlx::query(
@@ -229,7 +229,7 @@ impl Conversation {
     }
 
     /// The caller's open conversation for this scope and id on the current
-    /// request's blog, if there is one.
+    /// request's site, if there is one.
     pub async fn find_open(
         pool: &PgPool,
         user_id: Uuid,
@@ -252,7 +252,7 @@ impl Conversation {
     }
 
     /// One conversation by id, whoever owns it, if it is on the current
-    /// request's blog (any blog outside a `host` scope).
+    /// request's site (any site outside a `host` scope).
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
         sqlx::query_as::<_, Self>(AssertSqlSafe(tenant_scope::scoped_sql(
             "SELECT * FROM ai_conversation WHERE id = $1/*TENANT*/",

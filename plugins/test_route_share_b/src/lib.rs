@@ -2,7 +2,7 @@
 //! `GET /probe/{x}`, under different parameter names (`test_route_share_a`
 //! names it `id`, `test_route_share_b` names it `slug`). Each answers with
 //! its own name and the parameters it was handed, so a test can tell which
-//! plugin served a blog and under which names.
+//! plugin served a site and under which names.
 
 use trovato_sdk::prelude::*;
 use trovato_sdk::types::{ApiRequest, ApiResponse, MenuRoute};

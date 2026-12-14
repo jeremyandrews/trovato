@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! `/llms.txt` served from config, and the front page in the sitemap as `/`.
 //!
-//! A site, and each blog on a hosted install, holds its own `llms_txt` text.
+//! A site, and each site on a hosted install, holds its own `llms_txt` text.
 //! The route answers it as `text/plain; charset=utf-8`, and answers 404 when
-//! none is set, never an empty 200. A blog never reads the network's text.
+//! none is set, never an empty 200. A site never reads the network's text.
 //! The sitemap lists the item `site_front_page` names once, as the base URL
 //! with a trailing `/`, and never under `/item/<uuid>` or its alias.
 //!
@@ -115,9 +115,9 @@ async fn ensure_item_type(app: &TestApp) {
     drop(users);
 }
 
-/// A blog made through the production service; every row a test put on it is
+/// A site made through the production service; every row a test put on it is
 /// removed with it. Returns its host, id and machine name.
-async fn seed_blog(app: &TestApp, label: &str) -> (String, Uuid, String) {
+async fn seed_site(app: &TestApp, label: &str) -> (String, Uuid, String) {
     let owner_name = format!("b598_owner_{}", suffix());
     app.create_test_admin(
         &owner_name,
@@ -138,7 +138,7 @@ async fn seed_blog(app: &TestApp, label: &str) -> (String, Uuid, String) {
             .await;
     });
     let machine_name = format!("{label}-{}", suffix());
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine_name,
@@ -148,7 +148,7 @@ async fn seed_blog(app: &TestApp, label: &str) -> (String, Uuid, String) {
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -207,7 +207,7 @@ async fn get(app: &TestApp, host: &str, path: &str) -> (StatusCode, String, Stri
     )
 }
 
-/// A published item on `tenant`'s blog.
+/// A published item on `tenant`'s site.
 async fn item_on(app: &TestApp, tenant: Uuid, title: &str) -> Uuid {
     tenant_scope::scope(scope_of(tenant), async {
         app.state
@@ -234,13 +234,13 @@ async fn item_on(app: &TestApp, tenant: Uuid, title: &str) -> Uuid {
     .await
 }
 
-/// A blog holding its text answers it, and a second blog answers its own.
+/// A site holding its text answers it, and a second site answers its own.
 #[test]
-fn each_blog_serves_its_own_llms_txt() {
+fn each_site_serves_its_own_llms_txt() {
     run_test(async {
         let app = app();
-        let (host_one, one, _) = seed_blog(app, "b598-one").await;
-        let (host_two, two, _) = seed_blog(app, "b598-two").await;
+        let (host_one, one, _) = seed_site(app, "b598-one").await;
+        let (host_two, two, _) = seed_site(app, "b598-two").await;
         let m = suffix();
         let (text_one, text_two) = (format!("# One {m}\n> first\n"), format!("# Two {m}\n"));
         SiteConfig::set_for_tenant(&app.db, "llms_txt", json!(text_one), one)
@@ -260,13 +260,13 @@ fn each_blog_serves_its_own_llms_txt() {
     });
 }
 
-/// With no text set the answer is 404, an empty text included, and a blog
+/// With no text set the answer is 404, an empty text included, and a site
 /// never serves the network's text.
 #[test]
-fn llms_txt_unset_is_a_404_and_a_blog_never_reads_the_networks() {
+fn llms_txt_unset_is_a_404_and_a_site_never_reads_the_networks() {
     run_test(async {
         let app = app();
-        let (host, tenant, _) = seed_blog(app, "b598-unset").await;
+        let (host, tenant, _) = seed_site(app, "b598-unset").await;
         // The network's own text, put back as found.
         let prior = SiteConfig::get(&app.db, "llms_txt").await.unwrap();
         let db = app.db.clone();
@@ -281,7 +281,7 @@ fn llms_txt_unset_is_a_404_and_a_blog_never_reads_the_networks() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert!(!body.contains("llms"), "{body}");
 
-        // The network's text does not reach the blog, and the network answers it.
+        // The network's text does not reach the site, and the network answers it.
         SiteConfig::set(&app.db, "llms_txt", json!("# Network\n"))
             .await
             .unwrap();
@@ -293,7 +293,7 @@ fn llms_txt_unset_is_a_404_and_a_blog_never_reads_the_networks() {
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
-            "the blog read the network's text"
+            "the site read the network's text"
         );
 
         // An empty text is unset.
@@ -305,13 +305,13 @@ fn llms_txt_unset_is_a_404_and_a_blog_never_reads_the_networks() {
     });
 }
 
-/// `config import --blog` stores the text, `config export --blog` writes it
+/// `config import --site` stores the text, `config export --site` writes it
 /// back, and a second import changes nothing.
 #[test]
-fn llms_txt_round_trips_through_blog_config() {
+fn llms_txt_round_trips_through_site_config() {
     run_test(async {
         let app = app();
-        let (host, tenant, name) = seed_blog(app, "b598-cfg").await;
+        let (host, tenant, name) = seed_site(app, "b598-cfg").await;
         let text = format!("# Config {}\n- [Home](/)\n", suffix());
         let dir = tempfile::tempdir().expect("config dir");
         std::fs::write(
@@ -320,7 +320,7 @@ fn llms_txt_round_trips_through_blog_config() {
         )
         .unwrap();
         let storage = DirectConfigStorage::new(app.db.clone());
-        let scope = tenant_scope::of_blog(&app.db, &name).await.unwrap();
+        let scope = tenant_scope::of_site(&app.db, &name).await.unwrap();
         let result = tenant_scope::scope(
             scope,
             config_yaml::import_config(&storage, &app.db, dir.path(), false),
@@ -332,7 +332,7 @@ fn llms_txt_round_trips_through_blog_config() {
         assert_eq!((status, body), (StatusCode::OK, text.clone()));
 
         let out = tempfile::tempdir().expect("export dir");
-        let scope = tenant_scope::of_blog(&app.db, &name).await.unwrap();
+        let scope = tenant_scope::of_site(&app.db, &name).await.unwrap();
         tenant_scope::scope(
             scope,
             config_yaml::export_config(&storage, &app.db, out.path(), false),
@@ -340,7 +340,7 @@ fn llms_txt_round_trips_through_blog_config() {
         .await
         .expect("export");
         assert!(out.path().join("variable.llms_txt.yml").exists());
-        let scope = tenant_scope::of_blog(&app.db, &name).await.unwrap();
+        let scope = tenant_scope::of_site(&app.db, &name).await.unwrap();
         let again = tenant_scope::scope(
             scope,
             config_yaml::import_config(&storage, &app.db, out.path(), false),
@@ -356,12 +356,12 @@ fn llms_txt_round_trips_through_blog_config() {
 }
 
 /// The sitemap lists the front page once, as the base URL with `/`, and not
-/// under its item path or its alias. `front` is the path the blog's
+/// under its item path or its alias. `front` is the path the site's
 /// `site_front_page` holds, made from the item's id and the alias.
 async fn front_page_in_sitemap(label: &str, front: impl Fn(Uuid, &str) -> String) {
     let app = app();
     ensure_item_type(app).await;
-    let (host, tenant, _) = seed_blog(app, label).await;
+    let (host, tenant, _) = seed_site(app, label).await;
     let m = suffix();
     let id = item_on(app, tenant, &format!("Front {m}")).await;
     let other = item_on(app, tenant, &format!("Other {m}")).await;
