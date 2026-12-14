@@ -332,6 +332,7 @@ async fn chat_panel(
     state: &AppState,
     text: &AdminText,
     core_prompt: &str,
+    rag_enabled: bool,
     profile: &AiProfile,
     open: bool,
 ) -> String {
@@ -365,7 +366,12 @@ async fn chat_panel(
         .build_messages(
             &core,
             guidance.as_deref(),
-            profile_ui::SAMPLE_CHAT_CONTEXT,
+            // With retrieval off the chat route sends no context at all.
+            if rag_enabled {
+                profile_ui::SAMPLE_CHAT_CONTEXT
+            } else {
+                ""
+            },
             &[],
             "",
         )
@@ -395,7 +401,15 @@ async fn render_page(
 ) -> Response {
     let viewer = user_context_for(state, user).await;
     let text = AdminText::for_page(state, &viewer, PATH).await;
-    let panel = chat_panel(state, &text, &values.system_prompt, profile, open).await;
+    let panel = chat_panel(
+        state,
+        &text,
+        &values.system_prompt,
+        values.rag_enabled,
+        profile,
+        open,
+    )
+    .await;
     let form_html = match admin_form::render(
         state,
         session,
@@ -476,14 +490,21 @@ async fn save_chat_config(
     let posted = PostedForm(pairs);
     let previewing = posted.contains(profile_ui::PREVIEW);
 
-    let mut profile = state.ai_profile().load().await.unwrap_or_default();
+    let mut profile = match state.ai_profile().load().await {
+        Ok(profile) => profile,
+        Err(e) => {
+            // Saving over a profile that could not be read would erase it.
+            tracing::error!(error = %e, "failed to read the AI profile");
+            return render_server_error("Failed to read the AI profile.");
+        }
+    };
     profile_ui::read_chat_profile(&posted, &mut profile);
     let viewer = user_context_for(&state, &user).await;
     let text = AdminText::for_page(&state, &viewer, PATH).await;
 
     let parsed = read_chat(&posted);
     let mut errors = parsed.as_ref().err().cloned().unwrap_or_default();
-    errors.extend(profile_ui::check(&state, &text, &profile, &[]));
+    errors.extend(profile_ui::check(true, &state, &text, &profile, &[]));
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, CHAT_FORM_ID, errors).await {
             Ok(form_state) => form_state,

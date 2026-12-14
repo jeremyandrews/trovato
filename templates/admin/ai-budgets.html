@@ -67,7 +67,7 @@
 {% if recent_calls | length > 0 %}
 <section class="admin-card" aria-labelledby="budget-recent-heading">
     <h2 id="budget-recent-heading">{{ t(s="Recent answers and the prompt behind them") }}</h2>
-    <p id="budget-recent-hint">{{ t(s="The first characters of a fingerprint of the system message each answer was sent with. Two answers with the same fingerprint were sent the same prompt. Open one to see which part of the AI profile it came from. The prompt itself is not stored.") }}</p>
+    <p id="budget-recent-hint">{{ t(s="The first characters of a fingerprint of the system message each answer was sent with. Answers with different fingerprints were certainly sent different prompts; matching first characters are a strong hint, not proof. Open one to see which part of the AI profile it came from: an Assistant scope with no settings of its own shows the Assistant as a whole. The prompt itself is not stored.") }}</p>
     <div class="table-scroll" role="region" aria-labelledby="budget-recent-caption" tabindex="0">
         <table class="table">
             <caption id="budget-recent-caption">{{ t(s="Latest answers that recorded a prompt") }}</caption>

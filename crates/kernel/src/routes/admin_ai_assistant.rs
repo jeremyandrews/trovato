@@ -635,7 +635,7 @@ async fn save_assistant_config(
     let provider_id = submitted.text("provider_id").trim().to_string();
     let model = submitted.text("model").trim().to_string();
 
-    let config = AssistantConfig {
+    let mut config = AssistantConfig {
         enabled: submitted.present("enabled"),
         provider_id: (!provider_id.is_empty()).then_some(provider_id),
         model: (!model.is_empty()).then_some(model),
@@ -662,17 +662,32 @@ async fn save_assistant_config(
         core_prompt,
         scopes,
     };
+    // What a save keeps, so Preview shows the message the saved form will send.
+    config.clamp();
 
     let scope_names: Vec<String> = state
         .assistant_scopes()
         .scopes()
         .map(|registered| registered.scope.name.clone())
         .collect();
-    let mut profile = state.ai_profile().load().await.unwrap_or_default();
+    let mut profile = match state.ai_profile().load().await {
+        Ok(profile) => profile,
+        Err(e) => {
+            // Saving over a profile that could not be read would erase it.
+            tracing::error!(error = %e, "failed to read the AI profile");
+            return render_server_error("Failed to read the AI profile.");
+        }
+    };
     profile_ui::read_assistant_profile(&posted, &mut profile, &scope_names);
     let viewer = user_context_for(&state, &user).await;
     let text = AdminText::for_page(&state, &viewer, PATH).await;
-    errors.extend(profile_ui::check(&state, &text, &profile, &scope_names));
+    errors.extend(profile_ui::check(
+        false,
+        &state,
+        &text,
+        &profile,
+        &scope_names,
+    ));
 
     let form_state = match admin_form::check(
         &state,

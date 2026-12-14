@@ -35,7 +35,8 @@
         <legend>{{ t(s="Persona and answers for {scope}", scope=scope.label) }}</legend>
         <p class="form-help" id="scope-profile-hint-{{ loop.index }}">{{ t(s="Every field is optional. A field left empty uses what the Assistant's own settings above say, shown under each field.") }}</p>
         {% for field in scope.profile_fields %}
-        {% set hint = t(s="Leave empty to inherit: {value}", value=t(s=field.inherits)) %}
+        {% if field.literal %}{% set shown = field.inherits %}{% else %}{% set shown = t(s=field.inherits) %}{% endif %}
+        {% set hint = t(s="Leave empty to inherit: {value}", value=shown) %}
         {% if field.kind == "select" %}
         {{ form::select(name=field.name, id=field.id, label=t(s=field.label), options=field.options, value=field.value, empty=t(s="Not set"), translate_options=true, hint=hint, errors=errors) }}
         {% elif field.rows == 1 %}

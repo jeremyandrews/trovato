@@ -1896,7 +1896,7 @@ fn the_chat_page_shows_the_system_message_the_chatbot_would_send() {
         let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
         assert_eq!(shown, expected(&profile, &config));
         assert!(!shown.contains("SITE GUIDANCE"));
-        assert!(!html.contains("<details open"), "collapsed by default");
+        assert!(!html.contains(" open><summary>"), "collapsed by default");
         assert!(html.contains("characters"), "a length note");
         assert!(html.contains("tokens"), "a token estimate");
 
@@ -1925,6 +1925,7 @@ fn the_chat_page_shows_the_system_message_the_chatbot_would_send() {
             StatusCode::OK,
             "Preview shows the page, no redirect"
         );
+        assert!(html.contains(" open><summary>"), "Preview opens the panel");
         let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
         assert!(shown.contains("Your name is Unsaved."), "{shown}");
         assert_eq!(
@@ -1932,6 +1933,76 @@ fn the_chat_page_shows_the_system_message_the_chatbot_would_send() {
             profile,
             "Preview stores nothing"
         );
+    });
+}
+
+/// A multi line value as a browser posts it (CRLF) counts and is stored the
+/// way the page counted it, a site relative handoff link is accepted, and the
+/// panel carries no search context while retrieval is off.
+#[test]
+fn the_chat_page_counts_browser_line_breaks_and_follows_retrieval() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(SERIAL.lock().await);
+        clean_profile_state(app).await;
+
+        let name = common::username("b407b_chat_crlf");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@t.local"))
+            .await;
+
+        // 1,000 + a line break + 999 characters: 2,000 as the page counts.
+        let voice = format!("{}\r\n{}", "a".repeat(1000), "b".repeat(999));
+        let (status, _) = post_chat_form(
+            app,
+            &admin,
+            true,
+            &[
+                ("brand_voice", voice.as_str()),
+                ("boundary_handoff_url", "/contact"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "at the cap, and a relative link"
+        );
+        let profile = app.state.ai_profile().load().await.unwrap();
+        assert_eq!(profile.brand.voice.chars().count(), 2000);
+        assert!(!profile.brand.voice.contains('\r'));
+        assert_eq!(profile.boundaries.handoff_url.as_deref(), Some("/contact"));
+
+        // Retrieval off: Preview shows no search context.
+        let (_, page) = chat_page(app, &admin).await;
+        let mut body = common::form_fields(&page, "ai_chat_config_form");
+        let rest: Vec<(&str, &str)> = CHAT_BASE_FIELDS
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "rag_enabled")
+            .chain([("preview", "1")])
+            .collect();
+        body.push('&');
+        body.push_str(&encode_pairs(&rest));
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/system/ai-chat")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &admin,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body_string(response).await;
+        let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
+        assert!(
+            !shown.contains(SAMPLE_CHAT_CONTEXT),
+            "no context with retrieval off: {shown}"
+        );
+        let (_, html) = post_chat_form(app, &admin, true, &[("preview", "1")]).await;
+        let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
+        assert!(shown.contains(SAMPLE_CHAT_CONTEXT), "context with it on");
     });
 }
 

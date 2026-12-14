@@ -9,3 +9,9 @@
 ALTER TABLE ai_usage_log
     ADD COLUMN IF NOT EXISTS prompt_hash TEXT,
     ADD COLUMN IF NOT EXISTS profile_surface TEXT;
+
+-- The usage page lists the latest traced calls; this keeps that read to the
+-- traced rows however long the untraced history grows.
+CREATE INDEX IF NOT EXISTS idx_ai_usage_log_traced
+    ON ai_usage_log (created DESC)
+    WHERE prompt_hash IS NOT NULL;

@@ -16,8 +16,16 @@
         var over = parseInt(counter.getAttribute('data-count-max'), 10);
 
         function update() {
-            // Count characters the way the server does, not UTF-16 units.
-            var count = Array.from(field.value).length;
+            // Count characters the way the server does, not UTF-16 units: a
+            // surrogate pair is one. A browser submits a line break as two
+            // characters, but the server turns it back into one.
+            var value = field.value;
+            var count = 0;
+            for (var i = 0; i < value.length; i++) {
+                var code = value.charCodeAt(i);
+                if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) i++;
+                count++;
+            }
             counter.textContent = template.replace('{count}', count.toLocaleString('en-US'));
             counter.classList.toggle('ai-count--over', count > over);
         }

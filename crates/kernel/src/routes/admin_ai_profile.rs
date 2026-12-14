@@ -153,7 +153,14 @@ pub(super) fn posts_surface(posted: &PostedForm, names: &SurfaceNames) -> bool {
 }
 
 fn text(posted: &PostedForm, name: &str) -> String {
-    posted.get(name).unwrap_or_default().trim().to_string()
+    // A browser posts a line break as CRLF; the count the editor sees, and the
+    // stored text, use LF.
+    posted
+        .get(name)
+        .unwrap_or_default()
+        .replace("\r\n", "\n")
+        .trim()
+        .to_string()
 }
 
 fn tri_state(posted: &PostedForm, name: &str) -> Option<bool> {
@@ -278,8 +285,10 @@ fn thousands(n: usize) -> String {
 }
 
 /// The problems with `profile`: each text over its cap, on the field it was
-/// typed in, and a fixed language the site does not offer.
+/// typed in, and, when `site` (the page that edits the site guidance), a handoff
+/// link that is not a link and a fixed language the site does not offer.
 pub(super) fn check(
+    site: bool,
     state: &AppState,
     text: &AdminText,
     profile: &AiProfile,
@@ -343,7 +352,8 @@ pub(super) fn check(
             PERSONA_TONE_MAX_CHARS,
         );
     }
-    if let Some(url) = profile.boundaries.handoff_url.as_deref()
+    if site
+        && let Some(url) = profile.boundaries.handoff_url.as_deref()
         && !(url.starts_with("https://")
             || url.starts_with("http://")
             || url.starts_with('/')
@@ -357,7 +367,7 @@ pub(super) fn check(
             ),
         ));
     }
-    if let LanguagePolicy::Fixed(code) = &profile.language {
+    if site && let LanguagePolicy::Fixed(code) = &profile.language {
         let known = state.known_languages();
         if !known.iter().any(|k| k.eq_ignore_ascii_case(code)) {
             errors.push(ValidationError::field(
@@ -495,6 +505,7 @@ pub(super) fn site_fieldset(
                      what to avoid.",
                 )
                 .default_value(profile.brand.voice.clone())
+                .attribute("aria-describedby", format!("{BRAND_VOICE}-count"))
                 .suffix(counter(
                     text,
                     BRAND_VOICE,
@@ -535,6 +546,7 @@ pub(super) fn site_fieldset(
                 .title("Subjects to decline")
                 .description("What the AI should refuse to discuss, for example legal advice.")
                 .default_value(profile.boundaries.decline.clone())
+                .attribute("aria-describedby", format!("{DECLINE}-count"))
                 .suffix(counter(
                     text,
                     DECLINE,
@@ -549,6 +561,7 @@ pub(super) fn site_fieldset(
                 .title("When it cannot help")
                 .description("What the AI says when it cannot help, and who can.")
                 .default_value(profile.boundaries.handoff.clone())
+                .attribute("aria-describedby", format!("{HANDOFF}-count"))
                 .suffix(counter(
                     text,
                     HANDOFF,
@@ -559,7 +572,8 @@ pub(super) fn site_fieldset(
         )
         .child(
             HANDOFF_URL,
-            FormElement::input("url")
+            FormElement::input("text")
+                .attribute("inputmode", "url")
                 .title("Where a person can help")
                 .description("A contact page or a form. Leave blank for none.")
                 .default_value(profile.boundaries.handoff_url.clone().unwrap_or_default())
@@ -611,6 +625,7 @@ pub(super) fn surface_fieldset(
                 .title("Tone")
                 .description("A few words on how it speaks, for example cheerful and patient.")
                 .default_value(layers.persona.tone.clone())
+                .attribute("aria-describedby", format!("{}-count", names.persona_tone))
                 .suffix(counter(
                     text,
                     &names.persona_tone,
@@ -723,8 +738,11 @@ pub(super) fn scope_group(profile: &AiProfile, scope: &str) -> serde_json::Value
     };
     let field =
         |name: &str, id: &str, title: &str, value: &str, inherits: Option<String>, rows: u32| {
+            // An inherited name or tone is the editor's own text, not a phrase to translate.
+            let literal = inherits.is_some();
             serde_json::json!({
                 "kind": "text",
+                "literal": literal,
                 "name": name,
                 "id": id,
                 "label": title,

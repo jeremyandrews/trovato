@@ -374,8 +374,11 @@ panel are the kernel's reminder to the AI that layer one wins.
 
 To trace an answer back, the **AI budgets** page (`/admin/system/ai-budgets`)
 lists the latest answers with a short fingerprint of the message each was sent
-with. Two answers with the same fingerprint were sent the same prompt; open one
-to see whether it came from the chatbot or from which assistant scope. The
+with. Answers with different fingerprints were certainly sent different prompts;
+matching first characters are a strong hint, not proof. Open one to see
+whether it came from the chatbot or the Assistant, and which scope when that
+scope has settings of its own (a scope without them shows the Assistant as a
+whole). The
 prompt text itself is never stored.
 
 ### The conference assistant

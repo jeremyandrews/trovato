@@ -3266,16 +3266,25 @@ fn panel_text(html: &str, key: &str) -> Option<String> {
 /// Save the profile key and restore it when the test ends.
 async fn own_profile(app: &TestApp) {
     use trovato_kernel::services::ai_profile::{AiProfile, CONFIG_KEY};
-    let old = SiteConfig::get(&app.db, CONFIG_KEY).await.unwrap();
-    let db = app.db.clone();
-    common::defer_cleanup(move || async move {
-        match old {
-            Some(value) => SiteConfig::set(&db, CONFIG_KEY, value).await.unwrap(),
-            None => {
-                SiteConfig::delete(&db, CONFIG_KEY).await.unwrap();
+    // The profile, and what a test beside it writes: the providers, the
+    // defaults and the Assistant's settings.
+    for key in [
+        CONFIG_KEY,
+        "ai_providers",
+        "ai_defaults",
+        "ai_assistant_config",
+    ] {
+        let old = SiteConfig::get(&app.db, key).await.unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            match old {
+                Some(value) => SiteConfig::set(&db, key, value).await.unwrap(),
+                None => {
+                    SiteConfig::delete(&db, key).await.unwrap();
+                }
             }
-        }
-    });
+        });
+    }
     app.state
         .ai_profile()
         .save(&AiProfile::default())
@@ -3293,8 +3302,8 @@ fn the_assistant_page_saves_the_profile_section_and_refuses_what_it_should() {
     common::run_test(async {
         let app = app();
         common::hold_until_cleanup(SITE_LOCK.lock().await);
-        set_config(app, base_config()).await;
         own_profile(app).await;
+        set_config(app, base_config()).await;
         let admin = app
             .create_and_login_admin("b407b_asst_admin", "Password123!", "b407b_a@test.local")
             .await;
@@ -3332,6 +3341,32 @@ fn the_assistant_page_saves_the_profile_section_and_refuses_what_it_should() {
         assert!(
             !saved.surfaces.contains_key("assistant:test_conference"),
             "an all empty group stores nothing"
+        );
+
+        // A stored override whose seven controls are all submitted empty is removed.
+        let mut with_override = saved.clone();
+        let mut layers = trovato_kernel::services::ai_profile::SurfaceLayers::default();
+        layers.persona.tone = "stored tone".to_string();
+        with_override
+            .surfaces
+            .insert("assistant:test_conference".to_string(), layers);
+        app.state.ai_profile().save(&with_override).await.unwrap();
+        let mut cleared: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        cleared.extend([
+            ("scope_persona_name[test_conference]", ""),
+            ("scope_persona_tone[test_conference]", ""),
+            ("scope_formality[test_conference]", ""),
+            ("scope_length[test_conference]", ""),
+            ("scope_format[test_conference]", ""),
+            ("scope_cite_sources[test_conference]", ""),
+            ("scope_use_brand[test_conference]", ""),
+        ]);
+        let (status, _) = post_assistant_form(app, &admin, true, &cleared).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let saved = app.state.ai_profile().load().await.unwrap();
+        assert!(
+            !saved.surfaces.contains_key("assistant:test_conference"),
+            "clearing every field removes the stored override"
         );
 
         let before = saved;
@@ -3372,6 +3407,50 @@ fn the_assistant_page_saves_the_profile_section_and_refuses_what_it_should() {
     });
 }
 
+/// A fixed language the site does not offer, left in the profile, does not
+/// stop an unrelated Assistant edit, and Preview shows the message a save
+/// will send when the core prompt is cleared.
+#[test]
+fn the_assistant_page_saves_without_the_site_guidance_and_previews_what_a_save_keeps() {
+    use trovato_kernel::services::ai_profile::{AiProfile, LanguagePolicy};
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        own_profile(app).await;
+        set_config(app, base_config()).await;
+        let profile = AiProfile {
+            language: LanguagePolicy::Fixed("xx-gone".to_string()),
+            ..AiProfile::default()
+        };
+        app.state.ai_profile().save(&profile).await.unwrap();
+
+        let name = common::username("b407b_asst_site");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@t.local"))
+            .await;
+
+        let mut blank: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        blank.push(("core_prompt", "   "));
+        blank.push(("preview", "1"));
+        let (status, html) = post_assistant_form(app, &admin, true, &blank).await;
+        assert_eq!(status, StatusCode::OK, "Preview shows the page");
+        let previewed = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+
+        blank.retain(|(k, _)| *k != "preview");
+        let (status, _) = post_assistant_form(app, &admin, true, &blank).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "an unrelated edit saves");
+        let saved = app.state.ai_profile().load().await.unwrap();
+        assert_eq!(
+            saved.language,
+            LanguagePolicy::Fixed("xx-gone".to_string()),
+            "the site guidance is untouched"
+        );
+        let (_, html) = assistant_page(app, &admin).await;
+        let reloaded = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+        assert_eq!(previewed, reloaded, "Preview and a save agree");
+    });
+}
+
 /// The sample conversation the effective prompt panels use.
 fn sample_conversation(scope: &str) -> trovato_kernel::models::assistant::Conversation {
     trovato_kernel::models::assistant::Conversation {
@@ -3403,8 +3482,8 @@ fn the_assistant_page_shows_the_system_message_of_each_scope() {
     common::run_test(async {
         let app = app();
         common::hold_until_cleanup(SITE_LOCK.lock().await);
-        set_config(app, base_config()).await;
         own_profile(app).await;
+        set_config(app, base_config()).await;
         let admin = app
             .create_and_login_admin("b407b_asst_view", "Password123!", "b407b_v@test.local")
             .await;
@@ -3439,7 +3518,7 @@ fn the_assistant_page_shows_the_system_message_of_each_scope() {
                 .unwrap_or_else(|| panic!("a panel for {scope}"));
             assert_eq!(shown, expected(scope, &config, &profile));
         }
-        assert!(!html.contains("<details open"), "collapsed by default");
+        assert!(!html.contains(" open><summary>"), "collapsed by default");
         assert!(html.contains("tokens"), "a length and token note");
 
         let (status, _) = post_assistant_form(app, &admin, true, ASSISTANT_PROFILE_FIELDS).await;
@@ -3466,6 +3545,7 @@ fn the_assistant_page_shows_the_system_message_of_each_scope() {
         preview.push(("preview", "1"));
         let (status, html) = post_assistant_form(app, &admin, true, &preview).await;
         assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(" open><summary>"), "Preview opens the panels");
         let shown = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
         assert!(shown.contains("Tone: unsaved tone"), "{shown}");
         assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
@@ -3485,8 +3565,8 @@ fn an_assistant_turn_logs_the_hash_of_the_system_message_it_sent() {
     common::run_test(async {
         let app = app();
         common::hold_until_cleanup(SITE_LOCK.lock().await);
-        set_config(app, base_config()).await;
         own_profile(app).await;
+        set_config(app, base_config()).await;
         let recorder = use_provider(app, "open_ai_compatible").await;
         recorder.push(says("One."));
         recorder.push(says("Two."));
