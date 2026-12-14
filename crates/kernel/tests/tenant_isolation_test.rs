@@ -4220,7 +4220,7 @@ fn a_plugin_cache_value_and_variable_set_on_one_blog_are_invisible_on_another() 
         let app = job_app();
         // The fixture's variables and queue are one set for every copy of
         // this binary on the database (the flake gate's second lane).
-        common::hold_across_processes(&app.db, "tenant_isolation_test:job_plugin").await;
+        common::hold_across_processes(&app.db, JOB_TURN_KEY).await;
         let step_key = format!("plugin.{JOB_PLUGIN}.step");
         let answer_key = format!("plugin.{JOB_PLUGIN}.cron_result");
         {
@@ -4291,6 +4291,11 @@ const JOB_PLUGIN: &str = "test_item_background_bg4f";
 
 static JOB_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// The job fixture's turn across every copy of this binary on the database
+/// (the flake gate's second lane): its status row, variables and queue are
+/// one set for all of them.
+const JOB_TURN_KEY: &str = "tenant_isolation_test:job_plugin";
+
 fn job_app() -> &'static TestApp {
     JOB_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -4320,6 +4325,15 @@ fn job_app() -> &'static TestApp {
                 let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
                 common::ensure_database_migrated(&url).await;
                 let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+                // The status row written and removed below is one for every
+                // copy of this binary on the database: another copy's start
+                // would remove it before this app had read it.
+                let mut turn = pool.acquire().await.expect("a connection for the turn");
+                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+                    .bind(JOB_TURN_KEY)
+                    .execute(&mut *turn)
+                    .await
+                    .expect("take the job fixture's turn");
                 trovato_kernel::plugin::status::install_plugin(&pool, JOB_PLUGIN, "1.0.0")
                     .await
                     .expect("enable the fixture");
@@ -4335,6 +4349,12 @@ fn job_app() -> &'static TestApp {
                     .execute(&pool)
                     .await
                     .expect("remove the fixture status");
+                sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                    .bind(JOB_TURN_KEY)
+                    .execute(&mut *turn)
+                    .await
+                    .expect("give the job fixture's turn back");
+                drop(turn);
                 pool.close().await;
                 std::fs::remove_dir_all(&parent).ok();
                 app
@@ -4385,7 +4405,7 @@ fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
         let app = job_app();
         // The fixture's variables and queue are one set for every copy of
         // this binary on the database (the flake gate's second lane).
-        common::hold_across_processes(&app.db, "tenant_isolation_test:job_plugin").await;
+        common::hold_across_processes(&app.db, JOB_TURN_KEY).await;
         let queue = format!("bg4f_{suffix}");
         {
             let db = app.db.clone();
