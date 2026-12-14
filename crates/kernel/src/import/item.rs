@@ -501,6 +501,9 @@ pub(crate) async fn delete_item(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> 
     if stored_item(run, id).await?.is_none() {
         return Ok(Outcome::Unchanged);
     }
+    // The outline plugin keeps no tap for a deleted item: a page in an outline
+    // is taken out of it first, its children going to its parent.
+    super::book::forget_item(run, id).await?;
     Item::delete_in(&mut run.tx, id).await?;
     Ok(Outcome::Deleted)
 }

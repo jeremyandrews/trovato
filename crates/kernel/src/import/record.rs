@@ -18,13 +18,22 @@ pub const RECORD_TYPES: &[&str] = &[
     "membership",
     "invitation",
     "relationship",
+    "book_page",
     "delete",
 ];
 
 /// The kinds a `delete` record may name: every kind with an id of its own
 /// that an import can also create or change. Not `revision` (immutable, never
 /// deleted on its own) and not `redirect` (out of scope for this record).
-const DELETE_KINDS: &[&str] = &["item", "comment", "alias", "tile", "file", "user"];
+const DELETE_KINDS: &[&str] = &[
+    "item",
+    "comment",
+    "alias",
+    "tile",
+    "file",
+    "user",
+    "book_page",
+];
 
 /// Check `kind` against [`DELETE_KINDS`], and return the matching literal (so
 /// a report bucket key is always one of the fixed strings [`RECORD_TYPES`]
@@ -58,6 +67,8 @@ pub(crate) enum Record {
     Membership(MembershipRecord),
     Invitation(InvitationRecord),
     Relationship(RelationshipRecord),
+    #[serde(rename = "book_page")]
+    BookPage(BookPageRecord),
     Delete(DeleteRecord),
 }
 
@@ -77,6 +88,7 @@ impl Record {
             Self::Membership(_) => "membership",
             Self::Invitation(_) => "invitation",
             Self::Relationship(_) => "relationship",
+            Self::BookPage(_) => "book_page",
             Self::Delete(_) => "delete",
         }
     }
@@ -97,6 +109,7 @@ impl Record {
             Self::Membership(r) => r.id,
             Self::Invitation(r) => r.id,
             Self::Relationship(r) => r.id,
+            Self::BookPage(r) => r.item,
             Self::Delete(r) => r.id,
         }
     }
@@ -373,6 +386,24 @@ pub(crate) struct RelationshipRecord {
     pub owner_id: Option<Uuid>,
     #[serde(deserialize_with = "timestamp")]
     pub created: i64,
+}
+
+/// An item's place in a book outline (`trovato_book`): the book it is in, its
+/// parent page and its weight among its siblings. Keyed by `item`: an item is
+/// in at most one outline.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BookPageRecord {
+    /// The item that is this page.
+    pub item: Uuid,
+    /// The item that is the book's root; the root's own `book` is itself.
+    pub book: Uuid,
+    /// The parent page's item, absent or null for the root.
+    #[serde(default)]
+    pub parent: Option<Uuid>,
+    /// Sort weight among siblings; 0 when left out.
+    #[serde(default)]
+    pub weight: i32,
 }
 
 /// A date as the file may give it: Unix seconds, or an RFC 3339 string.

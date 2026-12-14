@@ -283,7 +283,7 @@ impl CommentService {
         user: &UserContext,
     ) -> Result<bool> {
         // Admin short-circuit
-        if user.is_admin() {
+        if user.principal().is_admin() {
             return Ok(true);
         }
 
@@ -310,6 +310,11 @@ impl CommentService {
                 .iter()
                 .map(|r| (r.plugin_name.as_str(), r.output.as_str())),
         ) {
+            // A credential narrower than `full` is never opened past by a
+            // plugin grant: its permissions decide, a Deny still wins.
+            Some(true) if user.is_scope_limited() => {
+                Ok(permission_allows(comment, operation, user))
+            }
             Some(allowed) => Ok(allowed),
             None => Ok(permission_allows(comment, operation, user)),
         }
@@ -366,7 +371,7 @@ fn comment_tap_verdict<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a str)>
 /// A comment is the viewer's own only when the viewer is signed in: an
 /// anonymous visitor and an imported anonymous comment can share the nil id.
 pub fn permission_allows(comment: &Comment, operation: &str, user: &UserContext) -> bool {
-    if user.is_admin() {
+    if user.principal().is_admin() {
         return true;
     }
     let is_own = user.authenticated && comment.author_id == user.id;
