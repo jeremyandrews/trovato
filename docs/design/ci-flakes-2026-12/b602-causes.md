@@ -46,10 +46,11 @@ partition did not.
 
 ## Proof
 
-The forcing run is `pair.sh` in `b602-before.md` and `b602-after.md`: leaker
-then reader, on one database, 20 times. With the leaker as it ran in CI and
-`main`'s template the reader failed 20 of 20 with the CI message; with the fix
-it passed 20 of 20 while the same leaker still left its two rows each time.
+The forcing run is the script in `b602-before.md`, with its results there and
+in `b602-after.md`: leaker then reader, on one database, 20 times. With the
+leaker as it ran in CI and `main`'s template the reader failed 20 of 20 with
+the CI message; with the fix it passed 20 of 20 while the same leaker still
+left its two rows each time.
 
 The fix is pinned by a test of its own,
 `admin_i18n_test::the_site_log_prints_every_context_value_as_escaped_data`,
@@ -83,8 +84,12 @@ module of the test targets that use it, `site_log_rows`
 message and registers their removal in the same call, and gives the log page
 filtered to the marker. The admin crawl writes one switch-shaped row and reads
 the log filtered to it, the first time the crawl meets the log's address
-shape, so it still checks the whole page (table, filters, pager, every context
-kind) but only over its own row.
+shape. It checks the page around that one row: the filter and sort forms, the
+table, and a context holding strings, booleans, a number and a null. A list
+and an object in a context are covered by
+`the_site_log_prints_every_context_value_as_escaped_data`; the pager (more
+than 50 rows) and the unfiltered empty state are not crawled, and were only
+reached before when other targets' rows happened to fill or empty the log.
 
 The sibling: `admin_reports_test::the_log_screen_lists_and_filters_entries`
 read the unfiltered first page and expected its rows on it, which any 50 rows

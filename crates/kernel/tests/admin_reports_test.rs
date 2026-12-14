@@ -191,7 +191,8 @@ fn the_log_screen_lists_and_filters_entries() {
             &[
                 row("error", &log_type, "disk on fire"),
                 row("warn", &log_type, "disk getting warm"),
-                row("info", "user", "someone signed in"),
+                // An error too, so only the type filter can leave it out.
+                row("error", "user", "someone signed in"),
             ],
         )
         .await;
@@ -200,6 +201,7 @@ fn the_log_screen_lists_and_filters_entries() {
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains(&format!("disk on fire {tag}")));
         assert!(html.contains(&format!("disk getting warm {tag}")));
+        assert!(html.contains(&format!("someone signed in {tag}")));
 
         let (status, html) = get(
             app,

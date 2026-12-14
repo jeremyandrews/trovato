@@ -467,30 +467,25 @@ fn the_comment_reply_bar_is_translated() {
             "b602cmt{}",
             &uuid::Uuid::now_v7().simple().to_string()[20..]
         );
-        let settings = serde_json::json!({ "fields": [] });
+        // Removed with its cache entry: the registry keeps a type until told
+        // otherwise, and the admin crawl running beside this test lists every
+        // type it holds.
         let db = app.db.clone();
+        let types = app.state.clone();
         let owned = name.clone();
         common::defer_cleanup(move || async move {
             sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(owned)
+                .bind(&owned)
                 .execute(&db)
                 .await
                 .expect("remove this test's item type");
+            types.content_types().invalidate(&owned);
         });
-        sqlx::query(
-            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-             VALUES ($1, $1, '', true, 'Title', 'b602_test', $2)",
-        )
-        .bind(&name)
-        .bind(&settings)
-        .execute(&app.db)
-        .await
-        .unwrap();
         app.state
             .content_types()
-            .replace(&name, &name, None, settings)
+            .create(&name, &name, None, serde_json::json!({ "fields": [] }))
             .await
-            .ok();
+            .expect("create this test's item type");
         let system = trovato_kernel::tap::UserContext::administrator(
             uuid::Uuid::nil(),
             vec!["administer site".to_string()],
