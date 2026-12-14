@@ -30,7 +30,7 @@ pub const BUTTON_SECONDARY: f64 = 0.08;
 /// See [`BUTTON_SECONDARY`].
 pub const BUTTON_SECONDARY_HOVER: f64 = 0.14;
 
-/// What every code token colour reaches against `--surface-code`.
+/// What every code token colour reaches against every surface.
 const CODE_CONTRAST: f64 = 4.5;
 /// The most chroma the code token roles at a fixed hue are drawn with.
 const CODE_CHROMA: f64 = 0.12;
@@ -131,7 +131,7 @@ impl Tokens {
     /// `--code-l` and `--code-c` (`docs/design/themes.md`, "Code token
     /// colours"): the lightness nearest `--surface-code`'s, towards the text,
     /// at which every fixed hue code role ([`CODE_HUES`]) reaches 4.5:1 on
-    /// `--surface-code`, and the chroma they share there: [`CODE_CHROMA`], or
+    /// every surface, and the chroma they share there: [`CODE_CHROMA`], or
     /// less where one of the hues would leave the gamut.
     pub fn code_lightness_chroma(&self) -> (f64, f64) {
         let steps = f64::from(CODE_STEPS);
@@ -162,26 +162,30 @@ impl Tokens {
             let (l, c) = at(k);
             CODE_HUES
                 .iter()
-                .all(|&h| self.reads_on_code(Oklch { l, c, h }.to_oklab()))
+                .all(|&h| self.reads_on_every_surface(Oklch { l, c, h }.to_oklab()))
         }))
     }
 
     /// The share of `--text`, in percent to two places, that
     /// `--code-comment` mixes with `--page` in OKLab: the least at which the
-    /// comment reaches 4.5:1 on `--surface-code`, so it sits on the text to
-    /// page line as near the page as it can.
+    /// comment reaches 4.5:1 on every surface, so it sits on the text to page
+    /// line as near the page as it can.
     pub fn comment_percent(&self) -> f64 {
         let percent = |k: i32| f64::from(k) / 100.0;
         let (text, page) = (self.text.to_oklab(), self.page.to_oklab());
         percent(nearest_passing(0, CODE_STEPS, |k| {
-            self.reads_on_code(text.mix(page, percent(k) / 100.0))
+            self.reads_on_every_surface(text.mix(page, percent(k) / 100.0))
         }))
     }
 
-    /// Whether `colour`, as a display shows it, reaches 4.5:1 on
-    /// `--surface-code`.
-    fn reads_on_code(&self, colour: Oklab) -> bool {
-        contrast(colour.to_display(), self.surface_code.to_linear()) >= CODE_CONTRAST
+    /// Whether `colour`, as a display shows it, reaches 4.5:1 on every
+    /// surface: code sits on `--surface-code` in a theme that styles it, and
+    /// on the page or a card where one does not.
+    fn reads_on_every_surface(&self, colour: Oklab) -> bool {
+        let colour = colour.to_display();
+        self.surfaces()
+            .iter()
+            .all(|ground| contrast(colour, ground.to_linear()) >= CODE_CONTRAST)
     }
 
     /// Every rule of the design but the accent's, which [`accent::check`]

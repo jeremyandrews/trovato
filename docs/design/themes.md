@@ -319,7 +319,7 @@ only where a theme lists them.
 | `sidebar` | structural | at most three of `none`, `left`, `right` (`right` is the inline end and `left` the inline start, so they swap sides on right to left pages; the screen labels them "After the text" and "Before the text" there) | a class on `<body>` |
 | `header_style` | structural | at most three per theme, from the theme's list | a class on `<body>` |
 | `post_list` | structural | at most three per theme | a class on the list wrapper; the kernel picks the item shape (`full` renders the body, every other value the same shared teaser; the teaser carries the list image only in `log`, `cards`, `sections` and `grid`, never in `dense` or `titles`, and only in a theme that lists `featured_images` with it set to `on`, so Cronaca's `cards` have no image) and the grouping (`sections` by the four categories with the most recent posts, `titles` by year with an `h2` per year, otherwise none); never a template per value |
-| `featured_images` | structural | at most `on`, `off`; a theme may list only `on` (Pellicola does); Bolina, Pietra and Rivista list `on`, `off` (default `on`); Cronaca and Foglio do not list it and show no list images | a class on `<body>`; `off` hides the item's image in lists and signatures, never on the post page |
+| `featured_images` | structural | at most `on`, `off`; a theme may list only `on` (Pellicola does); Bolina, Pietra and Rivista list `on`, `off` (default `on`); Manuale lists `on`, `off` (default `off`); Cronaca and Foglio do not list it and show no list images | a class on `<body>`; `off` hides the item's image in lists and signatures, never on the post page |
 
 **Uploads and alt text are part (j)'s, not part (b)'s.** `logo`, `logo_dark`,
 `header_image`, `favicon`, `logo_alt`, `header_image_alt` and
@@ -739,30 +739,38 @@ scheduled theme changes, settings import and export (BL candidates later).
 - **Code token colours.** Highlighted code carries classes, never colours
   (`tok-` plus each atom of the syntect scope, so `keyword.control.rust`
   is `tok-keyword tok-control tok-rust`); `base.css` maps scopes to seven
-  roles in one place and defines the roles from a few palette values, so
-  the compiled sheet stays inside its 8 KB:
+  roles in one place, scoped under `pre` so a stray `tok-` class elsewhere
+  takes no colour, and defines the roles from a few palette values, so the
+  compiled sheet stays inside its 8 KB:
   - `--code-string`, `--code-constant`, `--code-function` and `--code-type`
     are `oklch(var(--code-l) var(--code-c) <hue>)` at hues 145, 300, 230
     and 75. Each palette sets `--code-l` per mode: the lightness nearest
     `--surface-code`'s, towards the text, at which all four reach 4.5:1
-    against `--surface-code`, with `--code-c` the chroma they share there
-    (0.12, or less where one hue would leave the gamut). One lightness for
-    the four, so the role that needs the most sets it and the others read
-    a little above 4.5:1.
-  - `--code-keyword` is `--primary`, so under a palette the adjusted accent,
+    against every surface (`--page`, `--surface`, `--surface-quote`,
+    `--surface-code`, `--surface-header`), since a theme may put code on
+    any of them, with `--code-c` the chroma they share there (0.12, or less
+    where one hue would leave the gamut). One lightness for the four, so
+    the role that needs the most sets it and the others read a little above
+    4.5:1.
+  - `--code-keyword` is `--accent` under a palette, the adjusted accent,
     which already reaches 4.5:1 on every surface.
   - `--code-comment` is `--text` mixed with `--page` in OKLab (the line
     `--text-muted` sits on), with the least share of `--text` that reaches
-    4.5:1 against `--surface-code` in both modes, declared once.
+    4.5:1 against every surface in both modes, declared once.
   - `--code-punctuation` is `--text` (`--gray-900`).
 
   They are derived when the sheet compiles, never written in `theme.toml`.
-  The stock theme, which has one mode, gives `--code-l`, `--code-c` and
-  `--code-comment` fixed values in `base.css`, held to 4.5:1 on the stock
-  page and card greys. A test holds every role of every palette, in both
-  modes and with every accent of the colour vision test, to 4.5:1 on
-  `--surface-code`. Tokens differ by hue and are never the only signal: the
-  code text itself is unchanged.
+  The stock theme, which has one mode, gives `--code-l`, `--code-c`,
+  `--code-comment` and `--code-keyword` fixed values in `base.css`: its
+  `--primary` is `theme.css`'s #6366f1, which reads 4.27:1 on its greys, so
+  the keyword is its own indigo. They are held to 4.5:1 on the page and
+  card greys of `base.css` alone and of `base.css` under `theme.css`, and
+  on the darkest point of `theme.css`'s background mesh (about #eceefb). A
+  test holds every role of every palette, in both modes and with every
+  accent of the colour vision test, to 4.5:1 on every surface, and asserts
+  the sheet itself sets the values a palette must set. Tokens differ by hue
+  and are never the only signal: the code text itself is unchanged. There
+  is no margin over 4.5:1 beyond the 0.0001 grid the search rounds to.
 - **APCA.** Body text in both modes also reports APCA Lc; the dark mode floor
   below is enforced; elsewhere Lc is reported in the test output, not
   enforced.
@@ -1443,7 +1451,8 @@ read in order, code first, news.* A manuale is a handbook.
   `regular` by default (line height 1.6). One family for text and one for
   code, so the two family cap holds with the web monospace loaded: Public
   Sans roman and italic and JetBrains Mono roman are 34, 36 and 93 KB, 163 KB
-  in all, Cronaca's load, declared as Manuale's `font_budget_kb`.
+  in all, Cronaca's load, declared as Manuale's `font_budget_kb` with the
+  reason "a web code face for a code first theme", since it is over 120.
   **Inter was considered and refused.** Its SIL OFL 1.1 licence is allowed,
   but the budget counts the body roman and italic plus the web code face
   against the 250 KB cap and forbids local subsetting, and Inter 4.1's
@@ -1470,14 +1479,16 @@ read in order, code first, news.* A manuale is a handbook.
      level entry of the blog's `docs` menu, its title as the link and the
      linked item's summary under it (no summary, no line);
   4. the latest posts (`h2` "News") in the chosen `post_list`, paged.
-- **Docs pages** (an item reached from the `docs` menu; markup is BG46b's):
+- **Docs pages** (an item the `docs` menu links to, however the reader
+  came to it; markup is BG46b's):
   - a navigation sidebar, `<nav>` labelled "Documentation", holding the
     `docs` menu as a nested list, the current page's link carrying
     `aria-current="page"` and every ancestor of it open (a `<details open>`
     per entry with children, so the tree works with scripts off);
   - an "On this page" contents list built from the body's `h2` and `h3`
-    (each heading gets an id the server derives from its position, never
-    from its text), shown only when the page has at least three of them: at
+    (each heading gets an id the server derives from its position, `h-1`,
+    `h-2` and so on, added after the sanitizer to the headings it kept, so
+    no stored or typed id is ever trusted or needed), shown only when the page has at least three of them: at
     the inline end from 75rem, and below that as a closed `<details>` with
     the summary "On this page" above the body;
   - previous and next links at the end of the body, in the `docs` menu's
@@ -1486,18 +1497,26 @@ read in order, code first, news.* A manuale is a handbook.
 - **Code:** blocks on `--surface-code` with a 1px `--border`, horizontal
   scroll inside the block only (never the page), and the same keyboard rule
   as Cronaca's overflowing blocks (`tabindex="0"`, `role="region"` and an
-  `aria-label` naming the block, set by the server from the longest line);
+  `aria-label` from the locale strings naming the block by its language,
+  "Rust code", or "Code" when it names none; the server adds these to every
+  block, since it cannot know which will overflow);
   `tab-size: 4`; tokens in the palette's classed token colours ("Code token
   colours"), so highlighting follows the mode and never carries meaning
   alone. Inline code on the tinted `--surface-code` with 0.1em padding.
 - **Header styles:** `compact` (default: the name at the inline start, the
   navigation and the language switcher at the inline end, one row that
-  wraps; sticky from 64rem, with `scroll-padding-top` on the root equal to
-  the header's height so an anchor lands below it), `plain` (name and
+  wraps; sticky only from 64rem, where the row has a fixed height and the
+  navigation scrolls inside it rather than wrapping, and `scroll-padding-top`
+  on the root equals that height so an anchor lands below it; under 64rem it
+  wraps freely and is not sticky), `plain` (name and
   navigation on the page colour, not sticky).
 - **Sidebar:** `left` (default, "Before the text": the docs tree), `right`
   ("After the text"), `none` (the tree moves into a closed `<details>`
-  "Documentation" above the body). Pages outside the docs show no tree.
+  "Documentation" above the body). Pages outside the docs show no tree and
+  their text takes the whole content width, whichever value is set. The
+  `docs` menu is the owner's: they create a menu named `docs` in the menu
+  screen; Manuale creates none, and with no `docs` menu the front page's
+  grid, the tree and the previous and next links are left out.
 - **Featured images:** `on` or `off`, default `off`.
 - **Bilingual:** every label ("Documentation", "On this page", "Previous",
   "Next", "News") comes from the locale strings; the language switcher sits
@@ -2087,8 +2106,9 @@ and no stylesheet or template changed.
   | JetBrains Mono v2.304 | 93 (54) | none | static: no variable WOFF2 in the release |
 
   What each theme's defaults load: Bolina 246 KB (Atkinson roman, Literata
-  roman and italic), Pietra 166, Cronaca 163 (with JetBrains Mono), Rivista
-  123, Pellicola 70, Foglio nothing. The first four declare a
+  roman and italic), Pietra 166, Cronaca 163 (with JetBrains Mono), Manuale
+  163 (with JetBrains Mono), Rivista 123, Pellicola 70, Foglio nothing. The
+  first five declare a
   `font_budget_kb` when their parts build them.
 - **Language coverage.** No upstream face maps all of Latin Extended A
   (U+0100 to U+017F). A test holds each face to its recorded gaps, so it
@@ -2310,8 +2330,10 @@ is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
   the code as syntect's `ClassedHTMLGenerator` spans with the `tok-` prefix
   when syntect knows the language, and `html_escape` otherwise. The old
   path wrapped an `InspiredGitHub` `<pre style="background-color:#ffffff">`
-  inside the block's own `<pre>`, so a dark palette showed a white box with
-  light theme colours; both are gone. Code text is escaped by the same
+  inside the block's own `<pre>`, every token a `style=` attribute; the
+  site's `style-src 'self'` policy blocks those, so browsers drew that
+  code unhighlighted all along (the before screenshots show it), with an
+  indent from the nested `<pre>`. Both are gone. Code text is escaped by the same
   `Escape` syntect used before.
 - **The Markdown allowlist** (`theme::engine::is_allowed_class`) keeps
   `language-<name>` on `code` and `tok-[a-z-]+` on `span`, and nothing else:
@@ -2320,14 +2342,19 @@ is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
   `filtered_html` format's own allowlist is unchanged.
 - **Colours:** `Tokens::code_lightness_chroma` and `Tokens::comment_percent`
   (`theme/palette.rs`) search on a 0.0001 grid, so what is checked is what
-  the sheet writes; `compile.rs` writes `--code-l` and `--code-c` in each
-  mode block and `--code-comment` once on `:root` (about 160 bytes on the
-  largest sheet, which stays under 8 KB). `base.css` holds stock's values
-  and the scope to role map.
+  the sheet writes, and check every surface; `compile.rs` writes `--code-l`
+  and `--code-c` in each mode block, `--code-comment` once on `:root` and
+  `--code-keyword` as an alias of `--accent` (about 200 bytes on the
+  largest sheet, which stays under 8 KB). `base.css` holds stock's values,
+  its keyword a fixed indigo because `theme.css`'s `--primary` reads only
+  4.27:1, and the scope to role map under `pre`.
 - **Tests:** classed spans and no `style=` on both paths, an unknown
-  language as escaped text on both paths, and the Markdown class allowlist
-  as a table (`theme/engine.rs`); every role on its ground for every
-  palette, accent and mode and for stock (`theme/compile.rs`).
+  language as escaped text on both paths, a fence info string such as
+  `rust,ignore` read as its first word, and the Markdown class allowlist
+  as a table (`theme/engine.rs`); a language that is not a name naming no
+  class (`content/block_render.rs`); every role on every surface for every
+  palette, accent and mode, and for stock with and without `theme.css`
+  (`theme/compile.rs`).
 - **Speed** (an 1,831 line Rust file, fastest of seven, release build):
   highlighting it with the inline styles took 50.9 ms and classed 32.4 ms;
   as Markdown, which was not highlighted before, 0.7 ms before and 48.8 ms

@@ -543,6 +543,19 @@ mod tests {
         );
     }
 
+    /// A language that is not a name never reaches the class attribute: the
+    /// block editor's output is not sanitized after this.
+    #[test]
+    fn a_language_that_is_not_a_name_names_no_class() {
+        for language in [r#"x" onmouseover="a"#, "RUST\"><script>", "a b"] {
+            let html = render_blocks(&[json!({
+                "type": "code",
+                "data": { "code": "x", "language": language }
+            })]);
+            assert_eq!(html, "<pre><code>x</code></pre>", "{language}");
+        }
+    }
+
     #[test]
     fn render_code_block_no_language() {
         let blocks = vec![json!({

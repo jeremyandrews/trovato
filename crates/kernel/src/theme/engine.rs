@@ -320,8 +320,7 @@ fn markdown_events<'a>(source: &'a str) -> impl Iterator<Item = pulldown_cmark::
 
 /// `events` with each fenced code block that names a language drawn by
 /// [`crate::content::block_render::code_block`], highlighted as a block
-/// editor code block is. The language is the info string's first word, as
-/// pulldown-cmark reads it.
+/// editor code block is. The language is the info string's first word.
 fn highlight_fences<'a>(
     events: impl Iterator<Item = pulldown_cmark::Event<'a>>,
 ) -> impl Iterator<Item = pulldown_cmark::Event<'a>> {
@@ -337,7 +336,11 @@ fn highlight_fences<'a>(
                 }
                 Event::End(TagEnd::CodeBlock) => {
                     let (info, code) = fence.take()?;
-                    let language = info.split_whitespace().next().unwrap_or_default();
+                    // `rust,ignore`, as rustdoc writes it, is Rust.
+                    let language = info
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .next()
+                        .unwrap_or_default();
                     let block = crate::content::block_render::code_block(&code, language);
                     Some(Event::Html(format!("{block}\n").into()))
                 }
@@ -3036,6 +3039,17 @@ mod tests {
             assert!(html.contains("&lt;hi&gt;"), "{path}: {html}");
             assert!(!html.contains("style="), "{path}: {html}");
         }
+    }
+
+    /// A rustdoc fence (`rust,ignore`) is highlighted as Rust.
+    #[test]
+    fn a_rustdoc_fence_is_highlighted_as_rust() {
+        let html = both_ways("```rust,no_run\nfn main() {}\n```\n");
+        assert!(
+            html.contains(r#"<pre><code class="language-rust">"#),
+            "{html}"
+        );
+        assert!(html.contains("tok-storage"), "{html}");
     }
 
     /// A language syntect does not know stays escaped plain text on both

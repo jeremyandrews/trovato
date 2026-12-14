@@ -293,6 +293,8 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
         "color-mix(in oklab, var(--warn) 10%, var(--surface))",
     ),
     ("--message-warn-border", "var(--warn)"),
+    // Code keywords in the accent, which reaches 4.5:1 on every surface.
+    ("--code-keyword", "var(--accent)"),
     // Not a colour: a hovered primary button would fade over the page,
     // taking its label under 4.5:1; its lift and glow still mark the hover.
     ("--button-hover-opacity", "1"),
@@ -591,7 +593,7 @@ mod tests {
     use crate::theme::accent::tests::hue_wheel;
     use crate::theme::colour::{Oklab, linear_from_srgb, srgb_from_linear};
     use crate::theme::palette::tests::{fixtures, repository_palettes};
-    use crate::theme::palette::{BUTTON_SECONDARY, BUTTON_SECONDARY_HOVER, STATE_FILL};
+    use crate::theme::palette::{BUTTON_SECONDARY, BUTTON_SECONDARY_HOVER, STATE_FILL, SURFACES};
     use proptest::prelude::*;
     use serde_json::{Value, json};
     use std::collections::HashMap;
@@ -900,10 +902,9 @@ mod tests {
                     "--sidebar-width",
                     "--space-scale",
                     "--button-hover-opacity",
-                    // Derived in `base.css` from `--code-l`, `--primary` and
-                    // `--gray-900`, which the sheet sets, and from
-                    // `--code-comment`; held to their contrast by
-                    // `every_code_token_reaches_4_5_to_1_on_its_ground`.
+                    // `base.css` draws the rest of the code roles from what
+                    // the sheet sets; `every_code_token_reaches_4_5_to_1_on_its_ground`
+                    // holds every role to its contrast.
                     "--code-",
                 ]
                 .iter()
@@ -1244,7 +1245,7 @@ mod tests {
     /// install with no saved settings looks the same with it linked.
     #[test]
     fn the_default_sheet_equals_the_base_css_defaults() {
-        let declared = base_css_root();
+        let declared = css_root("base.css");
         for (name, value) in root_declarations(&ThemeSettings::kernel_defaults(), None, None) {
             assert_eq!(
                 declared.get(name.as_ref()).map(String::as_str),
@@ -1254,17 +1255,19 @@ mod tests {
         }
     }
 
-    /// The declarations of `static/css/base.css`'s `:root`: the stock values.
-    fn base_css_root() -> HashMap<String, String> {
-        let base_css = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/css/base.css"),
+    /// The declarations of the first `:root` in `static/css/<file>`.
+    fn css_root(file: &str) -> HashMap<String, String> {
+        let css = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../static/css")
+                .join(file),
         )
         .unwrap();
-        let root = base_css
+        let root = css
             .split_once(":root {")
             .and_then(|(_, rest)| rest.split_once('}'))
             .map(|(root, _)| root)
-            .expect("base.css has a :root block");
+            .expect("a :root block");
         root.lines()
             .filter_map(|l| l.trim().strip_suffix(';'))
             .filter_map(|l| l.split_once(": "))
@@ -1272,28 +1275,36 @@ mod tests {
             .collect()
     }
 
-    /// Every code token reads at 4.5:1 on the ground code sits on: for every
-    /// palette with every accent an owner might enter, in both modes, on
-    /// `--surface-code`; and stock's fixed values on the page and card
-    /// greys stock draws code on (stock has one mode).
+    /// Every code token reads at 4.5:1 on every ground code may sit on: for
+    /// every palette with every accent an owner might enter, in both modes,
+    /// on every surface, with the values the sheet must set set by it; and
+    /// stock's fixed values on the page and card greys and the darkest point
+    /// of `theme.css`'s background mesh (stock has one mode), with and
+    /// without `theme.css` over `base.css`.
     #[test]
     fn every_code_token_reaches_4_5_to_1_on_its_ground() {
-        let mut cases: Vec<(String, HashMap<String, String>, &[&str])> = vec![(
-            "stock".into(),
-            base_css_root(),
-            &["--gray-50", "--gray-100"],
-        )];
+        let mut stock = css_root("base.css");
+        stock.extend(css_root("theme.css"));
+        // The mesh is `theme.css`'s, so only the stock case has it.
+        let greys = ["var(--gray-50)", "var(--gray-100)"].map(String::from);
+        let stock_grounds = ["var(--gray-50)", "var(--gray-100)", "#eceefb"].map(String::from);
+        let surfaces = SURFACES.map(|name| format!("var(--{name})"));
+        let mut cases = vec![
+            ("base.css".to_string(), css_root("base.css"), &greys[..]),
+            ("stock".to_string(), stock, &stock_grounds[..]),
+        ];
         for palette in repository_palettes() {
             for accent in accents() {
                 let css = palette_sheet(&palette, Scheme::Device, accent.as_deref());
                 for mode in Mode::ALL {
-                    let mut props = base_css_root();
-                    props.extend(resolve(&css, Some(mode.as_str()), mode));
-                    cases.push((
-                        format!("{} {} {accent:?}", palette.id, mode.as_str()),
-                        props,
-                        &["--surface-code"],
-                    ));
+                    let case = format!("{} {} {accent:?}", palette.id, mode.as_str());
+                    let sheet = resolve(&css, Some(mode.as_str()), mode);
+                    for set in ["--code-l", "--code-c", "--code-keyword", "--code-comment"] {
+                        assert!(sheet.contains_key(set), "the sheet sets no {set} ({case})");
+                    }
+                    let mut props = css_root("base.css");
+                    props.extend(sheet);
+                    cases.push((case, props, &surfaces[..]));
                 }
             }
         }
@@ -1307,8 +1318,9 @@ mod tests {
                 "comment",
                 "punctuation",
             ] {
-                for ground in *grounds {
-                    let ratio = contrast_of(props, &format!("--code-{role}"), ground);
+                let token = colour(props, &format!("var(--code-{role})")).to_display();
+                for ground in grounds.iter() {
+                    let ratio = contrast(token, colour(props, ground).to_display());
                     assert!(
                         ratio >= 4.5,
                         "--code-{role} on {ground} is {ratio:.2}:1 ({case})"
