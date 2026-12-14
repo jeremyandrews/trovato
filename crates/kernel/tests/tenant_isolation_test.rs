@@ -13207,7 +13207,11 @@ fn the_invitation_sweep_runs_each_blogs_events_in_that_blogs_scope() {
 
         // One lapsed invitation on each, and one still open on A.
         let now = chrono::Utc::now().timestamp();
-        for (group, expires) in [(group_a, now - 10), (group_b, now - 10), (group_a, now + 3600)] {
+        for (group, expires) in [
+            (group_a, now - 10),
+            (group_b, now - 10),
+            (group_a, now + 3600),
+        ] {
             sqlx::query(
                 "INSERT INTO group_relationship \
                  (id, group_id, kind, target_type, target_id, state, created, data, tenant_id) \

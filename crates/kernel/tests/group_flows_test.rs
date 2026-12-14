@@ -989,11 +989,9 @@ static EVENTS: Mutex<Vec<(String, Option<Uuid>)>> = Mutex::new(Vec::new());
 fn watch_events(app: &'static TestApp) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        app.state
-            .groups()
-            .set_event_probe(Arc::new(|json, tenant| {
-                EVENTS.lock().unwrap().push((json.to_string(), tenant));
-            }));
+        app.state.groups().set_event_probe(Arc::new(|json, tenant| {
+            EVENTS.lock().unwrap().push((json.to_string(), tenant));
+        }));
     });
 }
 
@@ -1174,16 +1172,18 @@ fn a_lapsed_invitation_by_email_leaves_no_address_and_no_account_is_removed() {
         cron_run().await;
 
         assert_eq!(invitations_of(&f, g).await, 0);
-        let anywhere: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM group_relationship WHERE data::text ILIKE $1",
-        )
-        .bind(format!("%{}%", f.marker))
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+        let anywhere: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM group_relationship WHERE data::text ILIKE $1")
+                .bind(format!("%{}%", f.marker))
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert_eq!(anywhere, 0, "no stored address");
         assert_eq!(accounts().await, before, "the invited account is kept");
-        assert_eq!(common::user_id_of(app, &format!("guest{}", f.marker)).await, guest.id);
+        assert_eq!(
+            common::user_id_of(app, &format!("guest{}", f.marker)).await,
+            guest.id
+        );
     });
 }
 
