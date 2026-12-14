@@ -36,7 +36,13 @@
                     <td>{{ entry.log_type }}</td>
                     <td>{{ entry.message }}</td>
                     <td class="log-context">
-                        {% for key, value in entry.context %}<span class="log-context__pair">{{ key }}={{ value }}</span> {% endfor %}
+                        {# A context value is any JSON: the kernel's own entries hold strings,
+                            the AI switch's (services::ai_switch) booleans, a number and a null.
+                            Tera escapes only a string it prints, so anything else goes through
+                            json_encode first, as the audit log does: `false` reads `false`,
+                            and is escaped like every other value. A null prints nothing, as it
+                            always did. #}
+                        {% for key, value in entry.context %}<span class="log-context__pair">{{ key }}={% if value is string %}{{ value }}{% elif value is number or value is iterable or value == true or value == false %}{{ value | json_encode }}{% endif %}</span> {% endfor %}
                     </td>
                 </tr>
                 {% endfor %}
