@@ -129,81 +129,32 @@ impl Default for ActiveThemes {
     }
 }
 
-/// Class values kept on a `<span>` inside sanitized Markdown.
-///
-/// The token classes Prism and highlight.js apply, and nothing else. They matter
-/// only for HTML that arrives already highlighted — a client-side highlighter
-/// adds its spans in the browser, long after this runs, so it never meets the
-/// sanitizer at all. What that highlighter *does* need is the `language-` class
-/// on the block, which is what [`is_allowed_class`] keeps.
-const HIGHLIGHT_TOKEN_CLASSES: [&str; 34] = [
-    // highlight.js
-    "hljs",
-    // Prism's marker class, applied alongside a token type below.
-    "token",
-    // Token types, shared in spelling by both highlighters.
-    "atrule",
-    "attr-name",
-    "attr-value",
-    "boolean",
-    "builtin",
-    "cdata",
-    "class-name",
-    "comment",
-    "constant",
-    "deleted",
-    "doctype",
-    "entity",
-    "function",
-    "important",
-    "inserted",
-    "keyword",
-    "namespace",
-    "number",
-    "operator",
-    "prolog",
-    "property",
-    "punctuation",
-    "regex",
-    "selector",
-    "string",
-    "symbol",
-    "tag",
-    "url",
-    "variable",
-    // Emphasis a highlighter applies to a token; harmless, and dropping them
-    // makes highlighted output look wrong for no gain.
-    "bold",
-    "italic",
-    "highlighted",
-];
+/// Whether `name`, the part of a `language-` class after the prefix, is a
+/// language name: lowercase ASCII letters, digits, `+`, `#` and `-`, at most
+/// 32 of them, so the class cannot carry an arbitrary value.
+pub(crate) fn is_language_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'#' | b'-'))
+}
 
-/// Whether one class value survives sanitization on `element`.
-///
-/// `language-rust` and `lang-rust` on the block, a highlighter's token class on a
-/// span, and nothing else. A language name is bounded to the characters real ones
-/// use, so `language-` cannot smuggle an arbitrary value into the attribute.
+/// Whether one class value survives sanitization on `element`: a language
+/// ([`is_language_name`]) on `code`, a highlighted token's `tok-` class
+/// (lowercase letters and `-`) on a span, and nothing else.
 fn is_allowed_class(element: &str, class: &str) -> bool {
-    if let Some(language) = class
-        .strip_prefix("language-")
-        .or_else(|| class.strip_prefix("lang-"))
-    {
-        return matches!(element, "code" | "pre")
-            && !language.is_empty()
-            && language.len() <= 32
-            && language
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#' | '.'));
+    match element {
+        "code" => class
+            .strip_prefix("language-")
+            .is_some_and(is_language_name),
+        "span" => class
+            .strip_prefix(crate::content::block_render::TOKEN_CLASS_PREFIX)
+            .is_some_and(|atom| {
+                !atom.is_empty() && atom.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            }),
+        _ => false,
     }
-
-    // highlight.js namespaces its own token classes; Prism does not.
-    if let Some(rest) = class.strip_prefix("hljs-") {
-        return element == "span"
-            && !rest.is_empty()
-            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    }
-
-    element == "span" && HIGHLIGHT_TOKEN_CLASSES.contains(&class)
 }
 
 /// Whether a `class` value on a table cell or footnote element survives
@@ -367,6 +318,44 @@ fn markdown_events<'a>(source: &'a str) -> impl Iterator<Item = pulldown_cmark::
         })
 }
 
+/// `events` with each fenced code block that names a language drawn by
+/// [`crate::content::block_render::code_block`], highlighted as a block
+/// editor code block is. The language is the info string's first word, as
+/// pulldown-cmark reads it.
+fn highlight_fences<'a>(
+    events: impl Iterator<Item = pulldown_cmark::Event<'a>>,
+) -> impl Iterator<Item = pulldown_cmark::Event<'a>> {
+    use pulldown_cmark::{CodeBlockKind, CowStr, Event, Tag, TagEnd};
+
+    let mut fence: Option<(CowStr<'a>, String)> = None;
+    events.filter_map(move |event| {
+        if let Some((_, code)) = fence.as_mut() {
+            return match event {
+                Event::Text(text) => {
+                    code.push_str(&text);
+                    None
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    let (info, code) = fence.take()?;
+                    let language = info.split_whitespace().next().unwrap_or_default();
+                    let block = crate::content::block_render::code_block(&code, language);
+                    Some(Event::Html(format!("{block}\n").into()))
+                }
+                event => Some(event),
+            };
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if !info.trim().is_empty() =>
+            {
+                fence = Some((info, String::new()));
+                None
+            }
+            event => Some(event),
+        }
+    })
+}
+
 /// Render Markdown to sanitized HTML, rewriting headings so none is above
 /// `min_heading` (1 leaves them alone).
 ///
@@ -384,7 +373,10 @@ pub fn render_markdown(text: &str, min_heading: usize) -> String {
     };
 
     let mut html_output = String::new();
-    pulldown_cmark::html::push_html(&mut html_output, markdown_events(&processed));
+    pulldown_cmark::html::push_html(
+        &mut html_output,
+        highlight_fences(markdown_events(&processed)),
+    );
 
     // Sanitize to prevent XSS from raw HTML in Markdown, keeping the
     // classes a code block and a table need.
@@ -2972,37 +2964,24 @@ mod tests {
         assert!(!result.contains("pwned"), "got {result}");
     }
 
-    /// Pre-highlighted markup keeps the token classes that make it look like
-    /// anything.
-    #[test]
-    fn highlighter_token_classes_survive_on_a_span() {
-        let result = markdown(
-            "<pre><code class=\"language-rust\"><span class=\"token keyword\">fn</span></code></pre>",
-        );
-        assert!(result.contains("language-rust"), "got {result}");
-        assert!(result.contains("token"), "got {result}");
-        assert!(result.contains("keyword"), "got {result}");
-    }
-
     /// The allowlist is per element: a language class belongs on the block, a
     /// token class on a span, and neither is accepted in the other's place.
     #[test]
     fn the_class_allowlist_is_per_element() {
         assert!(is_allowed_class("code", "language-rust"));
-        assert!(is_allowed_class("pre", "lang-rust"));
-        assert!(is_allowed_class("span", "token"));
-        assert!(is_allowed_class("span", "hljs-keyword"));
+        assert!(is_allowed_class("span", "tok-keyword"));
 
         assert!(
             !is_allowed_class("span", "language-rust"),
             "a language belongs on the block, not on a token span"
         );
         assert!(
-            !is_allowed_class("code", "token"),
+            !is_allowed_class("code", "tok-keyword"),
             "a token class belongs on a span"
         );
+        assert!(!is_allowed_class("pre", "language-rust"));
         assert!(!is_allowed_class("div", "language-rust"));
-        assert!(!is_allowed_class("p", "token"));
+        assert!(!is_allowed_class("p", "tok-keyword"));
     }
 
     /// `language-` is a prefix, not an escape hatch: the name after it is bounded
@@ -3024,8 +3003,8 @@ mod tests {
             !is_allowed_class("code", &format!("language-{}", "x".repeat(33))),
             "a name long enough to be a payload is not a name"
         );
-        assert!(!is_allowed_class("span", "hljs-"), "empty suffix");
-        assert!(!is_allowed_class("span", "hljs-a b"));
+        assert!(!is_allowed_class("span", "tok-"), "empty suffix");
+        assert!(!is_allowed_class("span", "tok-a b"));
     }
 
     /// A Rust block from the block editor and a fenced Rust block in
@@ -3086,6 +3065,10 @@ mod tests {
             (
                 r#"<span class="hljs-keyword token">x</span>"#,
                 "<span>x</span>",
+            ),
+            (
+                r#"<pre><code class="language-rust"><span class="token keyword">fn</span></code></pre>"#,
+                r#"<pre><code class="language-rust"><span>fn</span></code></pre>"#,
             ),
             (r#"<span class="tok-a1 tok-">x</span>"#, "<span>x</span>"),
             (r#"<span class="language-rust">x</span>"#, "<span>x</span>"),

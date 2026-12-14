@@ -354,6 +354,12 @@ impl ModeColours {
             .named()
             .into_iter()
             .map(|(name, colour)| (format!("--{name}").into(), colour.css().into()))
+            .chain(
+                self.tokens
+                    .code()
+                    .into_iter()
+                    .map(|(role, colour)| (format!("--code-{role}").into(), colour.css().into())),
+            )
             .collect();
         out.push(declaration("--on-accent", self.on_accent.css()));
         out.push(declaration("--on-danger", self.on_danger.css()));

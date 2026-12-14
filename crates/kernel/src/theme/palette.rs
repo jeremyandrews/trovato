@@ -19,7 +19,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::accent;
-use super::colour::{Oklab, Oklch, Vision, apca_lc, contrast, distance, luminance};
+use super::colour::{
+    Oklab, Oklch, Vision, apca_lc, contrast, distance, luminance, luminance_ratio,
+};
 
 /// The share of a state colour in its message and notice fills, mixed into
 /// the surface.
@@ -29,6 +31,14 @@ pub const STATE_FILL: f64 = 0.10;
 pub const BUTTON_SECONDARY: f64 = 0.08;
 /// See [`BUTTON_SECONDARY`].
 pub const BUTTON_SECONDARY_HOVER: f64 = 0.14;
+
+/// What every code token colour reaches against `--surface-code`.
+const CODE_CONTRAST: f64 = 4.5;
+/// The chroma of a code token colour with a hue, before the gamut lowers it.
+const CODE_CHROMA: f64 = 0.12;
+/// The steps a code token colour's search moves in: [`Oklch::DECIMALS`]
+/// places, so the colour checked is the colour a sheet holds.
+const CODE_STEPS: i32 = 10_000;
 
 /// A colour scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +124,63 @@ impl Tokens {
             ("error", self.error),
             ("diff-add", self.diff_add),
             ("diff-del", self.diff_del),
+        ]
+    }
+
+    /// The code token colours (`docs/design/themes.md`, "Code token
+    /// colours"), each the custom property `--code-<role>`: the keyword in
+    /// the accent's hue and the string, constant, function and type at fixed
+    /// hues, each at the lightness nearest `--surface-code`'s that reaches
+    /// 4.5:1 on it; the comment on the text to page line as near the page as
+    /// that allows; punctuation `--text`.
+    pub fn code(&self) -> [(&'static str, Oklch); 7] {
+        let ground = luminance(self.surface_code.to_linear());
+        let reads = |colour: Oklch| {
+            luminance_ratio(luminance(colour.to_linear()), ground) >= CODE_CONTRAST
+        };
+        let step = |n: f64| (n * f64::from(CODE_STEPS)).round() / f64::from(CODE_STEPS);
+        let hued = |h: f64| {
+            let at = |k: i32| {
+                let fitted = Oklch {
+                    l: f64::from(k) / f64::from(CODE_STEPS),
+                    c: CODE_CHROMA,
+                    h: step(h),
+                }
+                .fit_gamut();
+                // Down, so rounding never leaves the gamut.
+                let c = (fitted.c * f64::from(CODE_STEPS)).floor() / f64::from(CODE_STEPS);
+                Oklch { c, ..fitted }
+            };
+            // Away from the code surface, towards the text's end of the scale.
+            let from = (self.surface_code.l * f64::from(CODE_STEPS)).round() as i32;
+            let to = if self.text.l < self.surface_code.l {
+                0
+            } else {
+                CODE_STEPS
+            };
+            at(nearest_passing(from, to, |k| reads(at(k))))
+        };
+        let comment = {
+            let (text, page) = (self.text.to_oklab(), self.page.to_oklab());
+            let at = |k: i32| {
+                let mixed =
+                    Oklch::from_linear(text.mix(page, f64::from(k) / f64::from(CODE_STEPS)).to_linear());
+                Oklch {
+                    l: step(mixed.l),
+                    c: step(mixed.c),
+                    h: step(mixed.h),
+                }
+            };
+            at(nearest_passing(0, CODE_STEPS, |k| reads(at(k))))
+        };
+        [
+            ("keyword", hued(self.accent.h)),
+            ("string", hued(145.0)),
+            ("constant", hued(300.0)),
+            ("function", hued(230.0)),
+            ("type", hued(75.0)),
+            ("comment", comment),
+            ("punctuation", self.text),
         ]
     }
 
@@ -349,6 +416,21 @@ impl Tokens {
         }
         accent::check(self, self.accent).map(drop)
     }
+}
+
+/// The step between `fail`, where `passes` does not hold, and `pass`, where
+/// it does, nearest `fail` at which it holds, found by halving; `pass` when
+/// none nearer does.
+fn nearest_passing(mut fail: i32, mut pass: i32, passes: impl Fn(i32) -> bool) -> i32 {
+    while (pass - fail).abs() > 1 {
+        let middle = fail + (pass - fail) / 2;
+        if passes(middle) {
+            pass = middle;
+        } else {
+            fail = middle;
+        }
+    }
+    pass
 }
 
 /// A palette a theme offers, its token sets checked.
