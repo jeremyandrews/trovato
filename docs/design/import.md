@@ -44,7 +44,7 @@ output. Every record has:
 
 | Key | Meaning |
 |---|---|
-| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect`, `tile`, `grouptype`, `membership`, `invitation`, `relationship` or `delete`. |
+| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect`, `tile`, `grouptype`, `membership`, `invitation`, `relationship`, `book_page` or `delete`. |
 | `id` | The record's id, a UUID the caller chooses (a `grouptype` has none: its `machine_name` is its identity). It is the record's identity: importing the same id again updates that record, never a second one. |
 
 and the keys of its type below. A key the type does not have is an error
@@ -352,6 +352,55 @@ move by their own records. Importing the file into a site that has those, and
 none of the groups, reproduces every group, membership, role and relationship;
 importing it again changes nothing.
 
+### Book outlines
+
+`trovato_book` keeps an outline as one row per page, `book_page`, keyed by the
+item. The `book_page` record places one item in one book:
+
+```json
+{"type":"book_page","item":"0193a5a0-0000-7000-8000-0000000b0001","book":"0193a5a0-0000-7000-8000-0000000b0000","parent":"0193a5a0-0000-7000-8000-0000000b0000","weight":10}
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `item` | yes | The item that is the page. It is the record's identity (there is no `id`): an item is in at most one outline, so importing the same `item` again moves the page. |
+| `book` | yes | The item that is the book's root. The root names itself: its `book` is its own `item`. |
+| `parent` | no | The parent page's item; absent or `null` for the root. |
+| `weight` | no | Order among siblings, an integer; 0 when left out. Ties sort by title, as in the book's own screens. |
+
+A page is written as the plugin's own screens write it, so the outline shows its
+navigation (the trail, previous, up, next and the tree) with no further step.
+A rerun reports every record unchanged; one changed `parent`, `book` or
+`weight` is one update.
+
+**What is checked.** Each refusal names its line, and as for every record
+nothing is written.
+
+- `trovato_book` must be enabled on the site the run is for (the blog, with
+  `--blog`).
+- `item`, `book` and `parent` must be items of that site, stored or on an
+  earlier line. An item of another blog is refused.
+- A root (`item` equal to `book`) has no `parent`, and a page with no `parent`
+  is its book's root.
+- Once the whole file has been read: the book has a root, each `parent` is a
+  page of the same book, and no page is under itself.
+
+A `parent` may therefore be written on a later line than its child, as long as
+the items come first. A `book_page` record naming an item that is neither
+stored nor in the file is refused.
+
+**Delete.** `{"type":"delete","kind":"book_page","id":"<item>"}` takes the item
+out of its outline and leaves the item, as the plugin's remove screen does: a
+page's children go to its parent, and removing a root removes the whole book. A
+`delete` of the item itself does the same first, so no page is left under a
+page that is gone. An item in no outline is unchanged.
+
+**Export.** `trovato export books [--blog <blog>] [--output <file>]` writes the
+`item` record of every page, then the `book_page` records, each book from its
+root down, siblings by weight. Importing the file into a site that has the
+pages' authors and content types, with `trovato_book` enabled, reproduces the
+outlines; importing it again changes nothing.
+
 ## Upsert by id
 
 Each record is looked up by its `id`:
@@ -381,8 +430,8 @@ alone unless a `delete` record names them (below).
 ```
 
 A migration reruns, and its source can drop a record between runs as easily as
-it can change one. `kind` is `item`, `comment`, `alias`, `tile`, `file` or
-`user` (not `revision`, immutable and never deleted on its own, and not
+it can change one. `kind` is `item`, `comment`, `alias`, `tile`, `file`,
+`user` or `book_page` (not `revision`, immutable and never deleted on its own, and not
 `redirect`, out of scope here); `id` is the id the matching create used.
 
 Each delete calls the same path the admin delete button calls, `Item::delete_in`
@@ -814,6 +863,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 | tile | `TileService::create` (`services/tile.rs`) | `Tile::create` (`models/tile.rs`, pool) | routes: machine name, config, visibility; unique `(machine_name, stage_id)` | audit | `now_v7()`, `created`/`changed` now |
 | user | `UserService::create_with_status_and_mail` (`services/user.rs`), `trovato user create` | `User::insert_hashed` (`models/user.rs`, any executor) | `new_account_problems` (`routes/admin_user.rs`): name, mail, password policy, name and mail taken | `tap_user_register`, audit | `now_v7()`, `created` the database default |
 | file (upload) | `FileService::upload` (`file/service.rs`) | `FileService::store`, pool, own id | size, MIME allowlist, magic bytes, extension (`validate_file`) | none | `Uuid::now_v7()`, `created`/`changed` now, `Temporary` |
+| book_page | `trovato_book` create and place screens (`plugins/trovato_book`), through `execute-raw` | `import/book.rs`, the plugin's same upsert on the import's transaction | the plugin's rules: root is its own book, parent in the same book, no cycle; items of the site | none | none; the table's trigger stores the item's blog |
 
 `trovato config import` (`config_storage/yaml.rs::import_config`) is the
 pattern this follows: an operator command that checks the whole set first,
