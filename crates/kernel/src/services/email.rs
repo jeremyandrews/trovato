@@ -299,7 +299,7 @@ impl NewMail {
 }
 
 /// [`EmailService::base_url_of`] over a copy of the service's parts, for a
-/// worker that outlives a borrow of it.
+/// worker that outlives a borrow of it. A disabled blog gets `SITE_URL`.
 pub fn resolve_base(
     site_url: &str,
     domains: Option<&crate::middleware::TenantDirectory>,
@@ -307,6 +307,10 @@ pub fn resolve_base(
 ) -> String {
     let address = tenant
         .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
+        // A disabled blog's host refuses a visitor with no session, so a link
+        // there (an unsubscribe above all) would not open: the network's address
+        // does.
+        .filter(|tenant| !domains.is_some_and(|d| d.is_disabled(*tenant)))
         .and_then(|tenant| domains?.address_of(tenant));
     crate::tenant_scope::base_url_for(site_url, address.as_deref()).into_owned()
 }
@@ -331,7 +335,7 @@ pub struct EmailService {
     from_email: String,
     site_url: String,
     /// The blog address directory, set once at start-up, so a link in mail
-    /// names the blog it is built for ([`Self::base_url`]).
+    /// names the blog it is built for ([`Self::link_base`]).
     domains: std::sync::OnceLock<Arc<crate::middleware::TenantDirectory>>,
     config: MailConfig,
     wake: Arc<Notify>,
@@ -362,7 +366,7 @@ impl EmailService {
         &self.site_url
     }
 
-    /// Give the service the blog address directory, so [`Self::base_url`]
+    /// Give the service the blog address directory, so [`Self::link_base`]
     /// can name a blog. The first call wins.
     pub fn set_domains(&self, domains: Arc<crate::middleware::TenantDirectory>) {
         let _ = self.domains.set(domains);

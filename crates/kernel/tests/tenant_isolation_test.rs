@@ -13164,12 +13164,16 @@ const MAIL_PLUGIN: &str = "test_members";
 struct MailFixture {
     app: TestApp,
     sink: SmtpSink,
+    /// The network's own site name, which no blog's mail may carry.
+    network_name: String,
 }
 
 static MAIL_APP: std::sync::OnceLock<MailFixture> = std::sync::OnceLock::new();
 static MAIL_PLUGIN_PRIOR: std::sync::OnceLock<Option<i16>> = std::sync::OnceLock::new();
 /// Held by every test that opens registration or spends the plugin's mail
 /// buckets, so two of them never change the same setting at once.
+/// How many running tests use the mail fixture's plugin row.
+static MAIL_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
 static MAIL_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A host mode app that mails through a sink, with the mail plugin installed
@@ -13216,7 +13220,14 @@ fn mail_fixture() -> &'static MailFixture {
                     config.runtime.site_url = format!("http://{NETWORK_HOST}");
                 })
                 .await;
-                MailFixture { app, sink }
+                let network_name = trovato_kernel::models::SiteConfig::site_name(&app.db)
+                    .await
+                    .expect("the network's name");
+                MailFixture {
+                    app,
+                    sink,
+                    network_name,
+                }
             })
         })
         .join()
@@ -13362,18 +13373,39 @@ fn link_with(mail: &str, prefix: &str) -> (String, String) {
     (mail[start..at].to_string(), path)
 }
 
-/// `mail` names `own` and nothing else: its link opens on `own`'s address,
-/// and neither another blog, the network nor `SITE_URL` appears.
+/// `mail` names `own` where it names the site, and nothing else: see
+/// [`assert_links_only`].
 fn assert_names_only(f: &MailFixture, mail: &str, own: &MailBlog, others: &[&MailBlog]) {
+    assert_links_only(f, mail, own, others);
+    // The `From` name is the blog's whatever the body says, so look past it.
+    let body: String = mail
+        .lines()
+        .filter(|line| !line.starts_with("From:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        body.contains(&own.name),
+        "the mail names {}: {mail}",
+        own.name
+    );
+}
+
+/// `mail`'s link opens on `own`'s address, and neither another blog, the
+/// network (its name or its host) nor `SITE_URL` appears.
+fn assert_links_only(f: &MailFixture, mail: &str, own: &MailBlog, others: &[&MailBlog]) {
     assert!(
         mail.contains(&format!("://{}/", own.host)),
         "a link on {}: {mail}",
         own.host
     );
+    let body: String = mail
+        .lines()
+        .filter(|line| !line.starts_with("From:"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        mail.contains(&own.name),
-        "the mail names {}: {mail}",
-        own.name
+        !body.contains(&f.network_name),
+        "the network's name appears: {mail}"
     );
     for other in others {
         assert!(
@@ -13404,7 +13436,7 @@ fn assert_names_only(f: &MailFixture, mail: &str, own: &MailBlog, others: &[&Mai
 /// Registration open for the length of the test.
 async fn open_mail_registration(app: &TestApp) {
     use trovato_kernel::models::{RegistrationMode, SiteConfig};
-    common::hold_until_cleanup(MAIL_TURN.lock().await);
+    common::hold_across_processes(&app.db, "site setting: user_registration").await;
     let mut saved = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));
@@ -13486,6 +13518,16 @@ async fn ask_reset_on(app: &TestApp, host: &str, address: &str) {
 
 /// Two blogs, the first one's owner being a network administrator.
 async fn two_mail_blogs(f: &MailFixture, label: &str) -> (MailBlog, MailBlog) {
+    // The last test of the file to finish puts the mail plugin's row back.
+    *MAIL_USERS.lock().await += 1;
+    let db = f.app.db.clone();
+    defer_cleanup(move || async move {
+        let mut users = MAIL_USERS.lock().await;
+        *users -= 1;
+        if *users == 0 {
+            restore_mail_plugin(&db).await;
+        }
+    });
     let (owner, _) = admin_on(&f.app, NETWORK_HOST).await;
     let a = mail_blog(&f.app, &format!("{label}a"), owner).await;
     let b = mail_blog(&f.app, &format!("{label}b"), owner).await;
@@ -13607,8 +13649,6 @@ fn a_plugin_mail_to_a_user_on_a_blog_unsubscribes_on_that_blog() {
         let f = mail_fixture();
         let app = &f.app;
         common::hold_until_cleanup(MAIL_TURN.lock().await);
-        let db = app.db.clone();
-        defer_cleanup(move || async move { restore_mail_plugin(&db).await });
         let (a, b) = two_mail_blogs(f, "bg39un").await;
         let (caller, _, _) = mail_member(app, &a, "bg39caller").await;
         let (target, _, address) = mail_member(app, &a, "bg39target").await;
@@ -13771,7 +13811,7 @@ fn a_group_invitation_and_the_my_groups_link_open_on_the_blog() {
         })
         .await;
         let mail = delivered(f, &manager_mail).await;
-        assert_names_only(f, &mail, &a, &[&b]);
+        assert_links_only(f, &mail, &a, &[&b]);
         let (origin, path) = link_with(&mail, "/group/");
         assert!(
             origin.ends_with(&a.host),
@@ -13792,12 +13832,12 @@ fn a_group_invitation_and_the_my_groups_link_open_on_the_blog() {
                 .groups()
                 .invite_by_name_or_email(group.id, &invitee_mail, &manager)
                 .await
-                .expect("invite")
+                .expect("invite");
         })
         .await;
         let _ = invitee_id;
         let mail = delivered(f, &invitee_mail).await;
-        assert_names_only(f, &mail, &a, &[&b]);
+        assert_links_only(f, &mail, &a, &[&b]);
         let (origin, path) = link_with(&mail, "/my-groups");
         assert!(
             origin.ends_with(&a.host),
@@ -13852,6 +13892,28 @@ fn every_link_uses_the_owners_own_domain_when_it_is_primary() {
 
         // Asked on the subdomain while it is still the primary: the mail waits.
         ask_reset_on(app, &subdomain, &queued_early).await;
+        // The mail is queued from a task of its own; wait for it, so the domain
+        // below changes while it waits, and see that the row carries no address.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let waiting = loop {
+            let row: Option<String> = sqlx::query_scalar(
+                "SELECT text_body FROM mail_outbox WHERE recipient = $1 AND status = 'queued'",
+            )
+            .bind(&queued_early)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap();
+            if let Some(row) = row {
+                break row;
+            }
+            assert!(std::time::Instant::now() < deadline, "no reset mail queued");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(
+            waiting.contains(trovato_kernel::services::email::BLOG_URL_MARKER)
+                && !waiting.contains(&subdomain),
+            "the queued mail holds the marker, not the address: {waiting}"
+        );
 
         // The owner's own domain is added and made primary.
         let own = format!(
@@ -13897,5 +13959,50 @@ fn every_link_uses_the_owners_own_domain_when_it_is_primary() {
         let mail = delivered(f, &later).await;
         assert_names_only(f, &mail, &owned, &[&b]);
         assert!(!mail.contains(&subdomain), "the subdomain appears: {mail}");
+    });
+}
+
+#[test]
+fn a_mail_waiting_for_a_blog_that_is_then_disabled_links_the_network() {
+    use trovato_kernel::services::email::NewMail;
+    run_test(async {
+        let f = mail_fixture();
+        let app = &f.app;
+        let (a, _) = two_mail_blogs(f, "bg39ds").await;
+        let (_, _, address) = mail_member(app, &a, "bg39disabled").await;
+        let email = app.state.email().expect("mail is configured").clone();
+        tenant_scope::for_job(Some(a.tenant), async {
+            let text = format!("Open {}/user/mail/unsubscribe/x\n", email.link_base());
+            email
+                .queue_now(NewMail::account("bg39", &address, "A waiting mail", &text))
+                .await
+                .expect("queue");
+        })
+        .await;
+
+        // A disabled blog's host refuses a visitor with no session, which is
+        // who follows an unsubscribe link: the mail sent now names the network.
+        sqlx::query("UPDATE tenant SET status = FALSE WHERE id = $1")
+            .bind(a.tenant)
+            .execute(&app.db)
+            .await
+            .expect("disable the blog");
+        app.state
+            .tenant_domains()
+            .reload_from_db(&app.db)
+            .await
+            .expect("reload the directory");
+        let mail = delivered(f, &address).await;
+        assert!(
+            mail.contains(&format!("http://{NETWORK_HOST}/user/mail/unsubscribe/x")),
+            "the link opens on the network: {mail}"
+        );
+        assert!(!mail.contains(&a.host), "the blog's host appears: {mail}");
+        sqlx::query("UPDATE tenant SET status = TRUE WHERE id = $1")
+            .bind(a.tenant)
+            .execute(&app.db)
+            .await
+            .expect("enable the blog");
+        let _ = app.state.tenant_domains().reload_from_db(&app.db).await;
     });
 }
