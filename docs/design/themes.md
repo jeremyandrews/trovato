@@ -2347,7 +2347,9 @@ is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
   `--code-keyword` as an alias of `--accent` (about 200 bytes on the
   largest sheet, which stays under 8 KB). `base.css` holds stock's values,
   its keyword a fixed indigo because `theme.css`'s `--primary` reads only
-  4.27:1, and the scope to role map under `pre`.
+  4.27:1, and the scope to role map under `pre`. The sheet's bytes change, so
+  `compile::COMPILER` is 4 and a stored hash from 3 is replaced on first
+  serve.
 - **Tests:** classed spans and no `style=` on both paths, an unknown
   language as escaped text on both paths, a fence info string such as
   `rust,ignore` read as its first word, and the Markdown class allowlist

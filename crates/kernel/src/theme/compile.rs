@@ -37,7 +37,7 @@ use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 /// compiled output for the same settings changes, so a recompile may replace
 /// a hash an older compiler stored, and an older binary never replaces a
 /// newer one's (`choice::store_recompiled`).
-pub const COMPILER: u32 = 3;
+pub const COMPILER: u32 = 4;
 
 /// The number of rules a sheet with a palette holds: `:root` and three
 /// scheme blocks, whichever scheme the owner chose. A sheet without one is
