@@ -1083,7 +1083,8 @@ impl GroupService {
     /// Safe to run from any server at any time.
     ///
     /// An invitation names an existing account and stores no address of its
-    /// own, so deleting the relationship removes everything kept for it.
+    /// own, so deleting the relationship removes the membership record. Its
+    /// notification mail is a mail outbox row, under the mail retention windows.
     pub async fn expire_invitations(&self) -> Result<u64> {
         self.expire_invitations_in(None).await
     }
@@ -1125,12 +1126,19 @@ impl GroupService {
         .fetch_all(&self.pool)
         .await
         .context("expire invitations")?;
+        // A batch is often one group's: load each group once.
+        let mut groups: std::collections::HashMap<Uuid, Option<Item>> =
+            std::collections::HashMap::new();
         for (group_id, user_id, tenant) in &gone {
             let site = Some(*tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
             crate::tenant_scope::for_job(site, async {
                 self.rules().forget_user(*user_id).await;
-                if let Ok(Some(group)) = Item::find_by_id(&self.pool, *group_id).await {
-                    self.member_event("delete", "expire", &group, *user_id, None, None)
+                if !groups.contains_key(group_id) {
+                    let found = Item::find_by_id(&self.pool, *group_id).await.ok().flatten();
+                    groups.insert(*group_id, found);
+                }
+                if let Some(Some(group)) = groups.get(group_id) {
+                    self.member_event("delete", "expire", group, *user_id, None, None)
                         .await;
                 }
             })

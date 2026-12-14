@@ -340,7 +340,10 @@ task's time allowance, so a backlog clears over a few ticks)
 with a `delete` event whose action is `expire`, run in the scope of the group's own
 site. An invitation names an existing account and stores no address of its own, and
 an invitation by email only looks the account up, so deleting the invitation removes
-all that was kept for it and never touches the account. Inviting again renews it.
+the membership record and never touches the account. The notification mail that
+went with it is an ordinary message in the mail outbox, kept under the mail
+retention windows (see the data retention page), not removed by the sweep. Inviting
+again renews it.
 
 Every flow that tells someone queues its mail through the kernel mail queue, in
 the flow's own transaction, so a flow that rolls back sends nothing: a request

@@ -13230,11 +13230,16 @@ fn the_invitation_sweep_runs_each_blogs_events_in_that_blogs_scope() {
 
         // The sweep runs outside any scope, as cron does; another test's
         // cron run may have done it first, which is the same sweep.
-        let mut swept = 0;
-        while expire_scope_of(group_a).is_empty() || expire_scope_of(group_b).is_empty() {
-            swept += groups.expire_invitations().await.expect("sweep");
-            assert!(swept < 10_000, "the sweep never reached both blogs");
+        for _ in 0..5 {
+            if !expire_scope_of(group_a).is_empty() && !expire_scope_of(group_b).is_empty() {
+                break;
+            }
+            groups.expire_invitations().await.expect("sweep");
         }
+        assert!(
+            !expire_scope_of(group_a).is_empty() && !expire_scope_of(group_b).is_empty(),
+            "the sweep never reached both blogs"
+        );
         assert_eq!(expire_scope_of(group_a), vec![Some(tenant_a)]);
         assert_eq!(expire_scope_of(group_b), vec![Some(tenant_b)]);
         let left: i64 = sqlx::query_scalar(

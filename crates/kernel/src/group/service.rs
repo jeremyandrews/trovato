@@ -123,7 +123,7 @@ pub struct GroupService {
     pub(super) email: std::sync::OnceLock<Arc<crate::services::email::EmailService>>,
     /// Sees every membership event with the tenant scope it ran in; set only
     /// by tests.
-    probe: std::sync::RwLock<Option<EventProbe>>,
+    probe: std::sync::OnceLock<EventProbe>,
 }
 
 /// What a test watches membership events with: the event's JSON and the
@@ -144,7 +144,7 @@ impl GroupService {
             items,
             content_types,
             email: std::sync::OnceLock::new(),
-            probe: std::sync::RwLock::new(None),
+            probe: std::sync::OnceLock::new(),
         }
     }
 
@@ -152,9 +152,7 @@ impl GroupService {
     /// nothing in the kernel sets it.
     #[doc(hidden)]
     pub fn set_event_probe(&self, probe: EventProbe) {
-        if let Ok(mut held) = self.probe.write() {
-            *held = Some(probe);
-        }
+        let _ = self.probe.set(probe);
     }
 
     /// Give the service the mail queue its flows notify through.
@@ -957,8 +955,7 @@ impl GroupService {
             roles,
         };
         let json = serde_json::to_string(&payload).unwrap_or_default();
-        let probe = self.probe.read().ok().and_then(|p| p.clone());
-        if let Some(probe) = probe {
+        if let Some(probe) = self.probe.get() {
             probe(&json, crate::tenant_scope::tenant());
         }
         // What the member may see changed; the group's page is one of those

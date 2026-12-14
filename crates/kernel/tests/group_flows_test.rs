@@ -404,6 +404,7 @@ fn closed_policy_only_an_administrator_adds() {
 fn an_invitation_expires_and_the_sweep_removes_it() {
     run_test(async {
         let app = common::shared_app().await;
+        let _turn = common::sweep_turn(&app.db).await;
         let f = fixture(app, "exp").await;
         let groups = app.state.groups();
         let mut t = group_type(&f, JoinPolicy::Invite, None);
@@ -449,8 +450,7 @@ fn an_invitation_expires_and_the_sweep_removes_it() {
         assert_eq!(f.state(g, &late).await, None, "the refusal removed it");
         assert_eq!(f.count(g).await, 1);
 
-        // A cron run in another test may have swept it first.
-        assert!(groups.expire_invitations_in(Some(g)).await.unwrap() <= 1);
+        assert_eq!(groups.expire_invitations_in(Some(g)).await.unwrap(), 1);
         assert_eq!(f.state(g, &swept).await, None);
     });
 }
@@ -982,29 +982,37 @@ fn an_administrator_adds_a_member_by_name_and_a_background_caller_may_not() {
 // B599: lapsed invitations are swept by the scheduled cron run.
 // ---------------------------------------------------------------------------
 
-/// Every membership event this binary's service has emitted: the event JSON
-/// and the tenant scope it ran in. Tests pick out their own group's.
-static EVENTS: Mutex<Vec<(String, Option<Uuid>)>> = Mutex::new(Vec::new());
+/// The `delete` events this binary's service has emitted: the group, the
+/// action and the tenant scope each ran in. Only those are kept.
+static EVENTS: Mutex<Vec<(Uuid, String)>> = Mutex::new(Vec::new());
 
 fn watch_events(app: &'static TestApp) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        app.state.groups().set_event_probe(Arc::new(|json, tenant| {
-            EVENTS.lock().unwrap().push((json.to_string(), tenant));
+        app.state.groups().set_event_probe(Arc::new(|json, _| {
+            let Ok(e) = serde_json::from_str::<serde_json::Value>(json) else {
+                return;
+            };
+            if e["event"] != "delete" {
+                return;
+            }
+            let group = e["group_id"].as_str().and_then(|g| g.parse::<Uuid>().ok());
+            if let Some(group) = group {
+                let action = e["action"].as_str().unwrap_or_default().to_string();
+                EVENTS.lock().unwrap().push((group, action));
+            }
         }));
     });
 }
 
 /// The actions of the `delete` events emitted for `group`.
 fn deletes_of(group: Uuid) -> Vec<String> {
-    let id = group.to_string();
     EVENTS
         .lock()
         .unwrap()
         .iter()
-        .filter_map(|(json, _)| serde_json::from_str::<serde_json::Value>(json).ok())
-        .filter(|e| e["group_id"] == id.as_str() && e["event"] == "delete")
-        .map(|e| e["action"].as_str().unwrap_or_default().to_string())
+        .filter(|(g, _)| *g == group)
+        .map(|(_, action)| action.clone())
         .collect()
 }
 
@@ -1013,13 +1021,11 @@ fn deletes_of(group: Uuid) -> Vec<String> {
 async fn cron_run() {
     use trovato_kernel::cron::CronResult;
     for _ in 0..240 {
-        if !matches!(
-            Box::pin(common::shared_app().await.state.cron().run()).await,
-            CronResult::Skipped
-        ) {
-            return;
+        match Box::pin(common::shared_app().await.state.cron().run()).await {
+            CronResult::Skipped => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            CronResult::Completed { .. } => return,
+            CronResult::Failed(e) => panic!("the cron run failed: {e}"),
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     panic!("the cron lock was never free");
 }
