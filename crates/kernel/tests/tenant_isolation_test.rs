@@ -8822,6 +8822,11 @@ static SINGLE_SITE_PLUGINS_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLo
 /// plugins' catalogue rows, which each test sets and removes.
 static PLUGIN_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// [`PLUGIN_TURN`] across processes: the catalogue rows are the database's,
+/// so another copy of this binary on the same database (the flake gate's
+/// second lane) must wait its turn too.
+const PLUGIN_TURN_KEY: &str = "tenant_isolation_test:plugin_turn";
+
 /// Copy `source` into `parent` as the plugin `name`: its module, and its
 /// manifest with the name changed, without migrations (no table of either is
 /// read here) and without `tap_perm` (its permissions are the original's).
@@ -9025,6 +9030,7 @@ fn a_plugin_runs_only_on_the_blogs_that_enable_it() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-a", owner.id).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4m-b", owner.id).await;
@@ -9179,6 +9185,7 @@ fn a_required_plugin_cannot_be_disabled_by_a_blog() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-ra", owner.id).await;
         let machine_a = machine_of(app, tenant_a).await;
@@ -9230,6 +9237,7 @@ fn a_network_only_plugin_is_never_offered_to_or_enabled_by_a_blog() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-na", owner.id).await;
         let machine_a = machine_of(app, tenant_a).await;
@@ -9277,6 +9285,7 @@ fn an_operator_assigned_plugin_runs_only_where_the_operator_put_it() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         // Each blog's owner is an account of that blog.
         let owner = plain_user(app).await;
         let owner_b = plain_user(app).await;
@@ -9363,6 +9372,7 @@ fn a_blog_role_cannot_install_upgrade_or_remove_plugin_code() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = user_with_password(app).await;
         let author = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-ca", owner.id).await;
@@ -9458,6 +9468,7 @@ fn plugins_off_a_blog_host_behave_as_before() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let network = Scope {
             tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
             network_host: true,
@@ -9574,6 +9585,7 @@ fn a_single_site_runs_every_plugin_whatever_its_policy() {
         let app = plugins_app();
         let single_site = single_site_plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         for policy in BlogPolicy::ALL {
             catalogue(app, policy).await;
             assert_eq!(
@@ -9607,6 +9619,7 @@ fn a_blogs_own_enabling_does_not_assign_an_operator_assigned_plugin() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4m-sa", owner.id).await;
         let machine_a = machine_of(app, tenant_a).await;
@@ -9669,6 +9682,7 @@ fn a_blog_switch_waits_for_the_operators_policy_change() {
     run_test(async {
         let app = plugins_app();
         common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        common::hold_across_processes(&app.db, PLUGIN_TURN_KEY).await;
         let owner = plain_user(app).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4m-wa", owner.id).await;
         catalogue(app, BlogPolicy::BlogChoice).await;
