@@ -4,7 +4,7 @@
 schema, per blog theme choice and `base` inheritance, and part (c), the per
 blog stylesheet, are built (see "Part (a): what this run built", "Part (b):
 what this run built" and "Part (c): what this run built" at the end). Parts
-(d) to (l) build against this document in order, one pull request each.
+(d) to (l) and (o) build against this document in order, one pull request each.
 
 **Read against:** `origin/main` at `b5356190` (2026-12-02), every fact below
 rechecked on that commit.
@@ -19,8 +19,9 @@ Trovato ships seven original base themes. A blog owner picks one and customises
 it entirely through validated settings: colours, fonts, sizes, layout, light
 and dark. Each theme is readable by blind, low vision and colour blind
 readers, comfortable from a 320 pixel phone to a wide desktop, and safe to
-offer to strangers on a hosted network. Owners never edit templates and never
-write CSS.
+offer to strangers on a hosted network. An owner's look is one theme the
+blog owns (part (o)): the controls edit it, a role with the permission also
+writes CSS, and templates need a separate permission nobody holds by default.
 
 Three real blogs are the reference readers for every decision here:
 
@@ -47,6 +48,7 @@ Three real blogs are the reference readers for every decision here:
 | (k) | Theme gallery and customise screen controls | (d), (e), (j) |
 | (l) | Owner only preview route, preview stylesheet, the one frame header override | (k) |
 | (m) | Manuale, in three runs: BG46a (this design and palette aware code highlighting), BG46b (the theme, its docs navigation and in page contents), BG46c (the demo blog and the palettes' final numbers); lands before (k) | (f), (g) |
+| (o) | The site theme: one theme every blog owns, stored as revisions, edited by the controls and, by permission, by the owner's CSS and templates, with history, undo, export and import; see "The site theme (part (o))", whose plan (o1) to (o4) is BG90b to BG90e | (b), (c), (j), (k), (l); BG27ka for the editors |
 | (n) | Site fonts: `font.toml` and file checks (n1a), licence record checks (n1b), `FONTS_DIR` and the loaded table (n1c), `fonts_extra` and its write checks (n2a), choosing and compiling a site face (n2b), serving and removal fallback (n3), operator CLI (n4a, n4b), the Type group listing (n5, waits on BG27kb); see "Site fonts (installed by the operator)" | (e), (k) |
 
 ## Facts on `main`, rechecked
@@ -211,10 +213,12 @@ screen reader, and forced colours support. That is the design below.
    times an accent, two fonts, size, line length, density and up to three
    structural options each give thousands of combinations without one line
    of owner CSS.
-2. **Data, never code, from owners.** Every setting is an enum, a bounded
+2. **Data, never code, from the controls.** Every setting is an enum, a bounded
    number, a six digit hex colour, an uploaded file id, or bounded alt text.
-   Nothing an owner types reaches CSS; alt text reaches HTML only through
-   Tera autoescape.
+   Nothing an owner types into a control reaches CSS; alt text reaches HTML
+   only through Tera autoescape. Owner written CSS and templates (part (o)) are
+   a separate, permissioned path: checked on save, appended after the token
+   sheet and never inside it, and sandboxed as "The site theme" says.
 3. **One markup, many looks.** Themes are CSS over shared kernel markup.
    A theme overrides a template only where the markup itself must differ
    (for example Pellicola's grid tile), and structural options are CSS on the
@@ -1188,7 +1192,10 @@ while BG27kb is still in progress; (n5) is the only part that waits on it.
   palettes, narrow options, and change defaults. It may not add options the
   kernel schema does not have.
 - A child theme is deployed by the network operator and offered to one blog
-  through that blog's `themes_extra`.
+  through that blog's `themes_extra`. Part (o) adds the other child: a
+  blog's own site theme, stored in the database as revisions, never in
+  `themes/`. Both are one folder format, so either can be promoted to or
+  copied from the other ("The site theme (part (o))").
 
 **Worked example: a legacy site as a child of Cronaca.** The Linux kernel
 news archive has a recognisable look: a narrow left column of section links,
@@ -1380,9 +1387,294 @@ and "Customise" and "Use this theme" buttons.
   as a header still gets `DENY`. This change is authorized by the task and is
   the only loosening of a security header in the design.
 
+### The site theme (part (o))
+
+Parts (a) to (n) keep a blog's look as settings in `site_config` and offer
+themes an operator deploys. Part (o) widens that to one rule: **every blog owns
+exactly one theme, its site theme, and that theme is the one source of truth
+for the blog's look.** The customise screen's controls are an editor for it.
+Nothing about a blog's look lives anywhere else.
+
+**What it is.** A site theme is created the first time anything about the
+blog's look is saved. It is a child of the base theme the owner picked
+("Inheritance"), and holds the same folder a deployed theme holds:
+
+```
+theme.toml                  base, narrowed options, defaults, palettes
+                            (including the owner palette, BG87a)
+static/css/site.css         the owner's CSS (optional)
+static/img/                 images, as media references (part (j))
+templates/                  overrides of templates the base or kernel offers
+```
+
+`theme.toml` is the same file and the same validation as for an operator theme.
+The settings the controls write (palette, accent, fonts, sizes, layout, scheme)
+are the `[defaults]` of the site theme, not a second store beside it. The
+logo, dark logo, header image and favicon are **media references** in
+`theme.toml` (the file id, checked as in part (j): same blog, allowed type,
+size caps, not deleted), never copied into the folder, so a replaced image is
+one change and the export (below) can carry the file by id.
+
+**Where it lives.** In the database, scoped to the blog (`tenant_id`), never
+under the install's `themes/` directory, so every node serves it, a blog move
+(BG57 in [hosted-tenancy.md](hosted-tenancy.md)) carries it as blog rows, and
+the operator's file shipping is not involved. Two tables, created by one
+migration in part (o2), expand only:
+
+- `site_theme_revision`: `id`, `tenant_id`, `revision` (a per blog counter),
+  `author_id`, `created` (a timestamp), `note` (one line, at most 200
+  characters), `base_theme` and `base_version`, `files` (JSONB: path to
+  content, text files inline; images are media references, never bytes), and
+  `sha256` (the hash of the canonical `files` value). A row is **immutable**:
+  nothing updates or deletes it except the blog's own removal. Every save
+  writes a full new row, never a delta, so any revision is complete on its own.
+- `site_theme_live`: one row per blog, `tenant_id`, `revision`, and
+  `settings_rev` as part (b) uses it. The live revision is a **pointer**;
+  publishing, restoring and undoing move the pointer, with a compare and swap
+  on the revision the editor started from.
+
+The two tables are listed in the BG57 inventory as blog tables
+(`tenant_id`, "Export by `tenant_id`"). Total stored size is capped per blog
+(see "Limits") so history cannot grow a blog's rows without bound; the oldest
+revisions past 200 are pruned by the cron tap, except the live one and any a
+restore pointed at.
+
+**Reading and compiling.** Part (c)'s compilation is the path. On save the
+kernel validates the revision, compiles the settings to the token sheet and
+appends the owner's `site.css` after it, hashes the result, and stores the hash
+beside the live pointer (`theme_css.<machine name>`, part (c)'s key, now keyed
+by revision). `/_theme/{sha256}.css` serves it from the blog's own host with
+the part (c) cache and headers, so a revision is cached by its hash and a
+restore to an old revision is served from cache again. Templates compile into
+the blog's template set at save and are cached by `(tenant_id, revision hash)`;
+a blog with no site theme reads the schema defaults exactly as today. The
+theme map (part (b)) carries the live revision number, so rendering a page reads
+no extra row. A revision is cached on every node by hash, so nodes agree
+without a restart; the existing `Themes` cache generation is bumped on every
+pointer move.
+
+**Migration of what exists.** On the first read after part (o1) ships, a
+blog with `theme_settings.<machine name>` rows gets a site theme whose first
+revision is built from them (note: "Imported from your earlier settings"); the
+old rows are left in place for one release (expand, then contract) and read
+only when no site theme exists. Part (o1) writes through the site theme only.
+
+**The controls write into it.** Save on the customise screen builds a new
+revision from the live one with the changed `[defaults]` (and media
+references), validates it with `ThemeSettings::validate` and the offered and
+installed check ("Settings schema"), and moves the pointer. "Reset to theme
+defaults" writes a revision whose defaults are the base theme's. Preview (part
+(l)) renders a candidate revision from the session, as it does settings today,
+and the preview stylesheet includes the candidate's CSS and templates; nothing
+reaches a public URL before Save. Changing palette, fonts, layout and images
+through the controls needs **no new permission**: whatever permission takes the
+customise screen (part (k)) takes these.
+
+> **Fact checked against `main`.** The permission `administer themes` is in
+> `NETWORK_ONLY_PERMISSIONS` (`models/role.rs`), so a blog role cannot hold it
+> (`blog_roles.rs` refuses it), and `admin_appearance.rs` takes it for the
+> network's theme choice. The customise screen (BG27ka) therefore needs a
+> permission a blog role can hold; that part's design names it, and part (o)
+> reuses whatever it names. Part (o) adds only the two below, and neither is
+> network only.
+
+**Two permissions.** Per blog role, through the existing permission system
+(`role_permissions`, the blog roles screen, `blog_roles.rs`):
+
+| Permission | Allows | Held by default |
+|---|---|---|
+| `edit site theme css` | Write, save and restore the owner's `site.css` | the blog `owner` role (added to `OWNER_PERMISSIONS`, and to existing blogs' owners by migration, as earlier parts did) |
+| `edit site theme templates` | Write, save and restore template overrides | **nobody**: an operator or network administrator grants it to a role on a blog (or to the network's roles that reach blogs) |
+
+Every install sets these as it sees fit: a hosted network may grant the first
+to nobody and the second to a paid plan's owners; a single site may grant both.
+Neither permission carries the other; templates reach more than CSS does, so
+holding the template one does not allow CSS edits unless the role also holds
+the first. A role without a permission still sees the history of those files
+read only. Neither is in `NETWORK_ONLY_PERMISSIONS`; a test pins that and pins
+the seeded defaults.
+
+**Owner CSS rules.**
+
+- Served from the blog's own host only, through the hashed sheet above. The
+  content security policy stays as it is (the one frame override of part (l)
+  is unaffected): no third party host is added, so `url()` to another host and
+  `@import` from another host fail in the browser. They are also refused on
+  save, with the line and the URL named, so the owner learns why. `@import` of
+  the blog's own stylesheets and `url()` of the blog's own media are allowed.
+- Size limit: 64 KB per file and 128 KB per theme (CSS plus templates),
+  checked on save.
+- The CSS is parsed on save with the kernel's CSS parser (the one the
+  compiler tests use) and **refused on a syntax error**, with line and column.
+  Parsing never happens on the request path; the request path serves stored,
+  already compiled bytes.
+- **Contrast and colour vision checks run on save and warn, never block.**
+  The checks of "Colour and contrast" run on the rendered result against
+  the demo content (part (f)) in light and dark: the warning names the
+  specific failing pair ("Link text on the page background is 3.1 to 1 in
+  dark mode; 4.5 to 1 is needed. Selector `.entry a`, line 42.") and the
+  checks it ran. Jeremy ruled that owners may break their own look; a
+  warning is saved with the revision and shown again on the history list, and
+  Save still succeeds.
+- **Safe mode.** `?theme_safe=1` on any page of the blog, honoured only for a
+  signed in user who holds a theme permission on that blog (checked
+  server side; anyone else gets the normal page), renders the base theme with
+  the owner's `[defaults]` but without the owner's CSS and templates, with
+  `Cache-Control: no-store, private` and a visible banner with a link back.
+  The customise screen links to it, and the editor shows it whenever a save
+  produced a warning or a template notice. A broken theme can always be fixed
+  because the editor itself is an admin page, which never loads the site CSS or
+  templates (Fact 6).
+- Owner CSS is linked only by the public layout. Admin pages (which never load
+  the site sheets, Fact 6), the account pages and mail do not link it.
+
+**Owner template rules (Tera).**
+
+- Overrides only of templates the base theme or the kernel offers, **by name**
+  (the registry's template list); a name outside the list is refused. A new
+  template name cannot be added.
+- **Autoescape is always on** and cannot be switched: `{% autoescape false %}`,
+  and any `safe` filter or `safe` test in an owner template, are refused on
+  save (the kernel's own `| safe` rule, "SAFE" comments, stays for kernel
+  templates). The kernel's own sanitised values arrive already marked.
+- **No `include`, `import` or `extends` outside the blog's own theme chain**
+  (site theme, then its base chain, then stock), resolved by registry name,
+  never by path; `..`, absolute paths and any other blog's names are refused.
+- **No access to other blogs' data.** The render context is exactly the one
+  the kernel passes to the template today; part (o) adds no variable, no
+  function, no filter, and a template cannot call a function that takes a
+  tenant argument. Template functions that reach the database are the
+  kernel's existing ones, which already resolve against the request's blog,
+  and a test renders an override from blog A against a request to blog B's host
+  and asserts it never sees A's rows.
+- **Render time and output size limits**: 50 ms of render time per template
+  and 1 MB of output per template (a fixed constant, tested against a loop
+  built from a deeply nested `for`). On breach the request renders the base
+  template instead, a notice (`role="status"`, shown to users who hold the
+  template permission) names the override, and the breach is logged against
+  the revision. Recursion depth is capped at the existing limit.
+- A template that **fails to compile is refused on save** with the Tera error
+  and the line. Compile includes resolving every `include` and `extends`, and
+  checking each variable path against the context's known names when the
+  name is known (an unknown one is a warning, not a refusal, because contexts
+  vary by page).
+- Templates are Trovato specific. The design says so plainly in the export
+  (below) and on the editor screen.
+
+**History and undo.** A "History" list on the editor: revision number, author,
+time, note, the base theme's name, and any warnings. Per revision a **diff per
+file** (unified, text only; an image shows its media id and name). **Restore**
+any revision writes it as a **new revision** (note "Restored revision 14"); no
+revision is ever edited or removed, and undoing the restore is another
+restore. **No silent overwrite**: every save carries the revision the editor
+began from; if the live revision moved since, the save is refused and the
+screen shows the other person's change (author, time, note and the diff
+against what the owner began from) and offers "Save on top of it" as a new
+revision (which then contains both sets of changes only if the owner merged
+them by hand; the diff makes that visible) or "Discard mine". The refusal is
+the compare and swap on the pointer, so two saves in one second cannot both win.
+
+**Switching the base theme** keeps the owner's CSS and templates, and says which
+no longer apply: the screen lists every template override whose name the
+new base does not offer (it stays in the revision, inactive, and applies again
+if the owner switches back) and every CSS rule whose selector or `var(--…)`
+token the new base does not define, found by the same parser. Defaults the
+new base cannot hold fall back to its own, named in one sentence each.
+
+**Export and import.** The site theme exports as **one archive** (a `.zip`,
+built by `trovato theme export <blog>` and the editor's "Download my theme"
+button): the theme folder as it is, plus `manifest.json` naming the base theme
+and its version (`base_theme`, `base_version`, the kernel version, the revision
+number and hash), and the media it references **exported by id and file**
+(`media/<id>-<name>` with the id, MIME type, alt text and dimensions in the
+manifest). The CSS and images are plain files a person can reuse anywhere
+(Trovato says so on the export screen); **templates are Trovato specific**
+(Tera over Trovato's context) and the manifest's `templates` list says which
+files they are. The export is built from the live revision (or a chosen one);
+the export of a revision with warnings carries them in the manifest.
+
+Import (`trovato theme import <blog> <archive>` and "Upload a theme") onto any
+Trovato install creates the blog's theme as a **new revision** (note "Imported
+from <archive name>", the manifest's revision named), validated by the same code
+as a save, so an archive from another install cannot skip a check. It **refuses,
+with the reason**, what the target lacks: a base theme that is not installed
+(naming it and its version), a font the target does not have (naming the
+font), a media file whose type, size or dimensions fail part (j), an archive
+past the size limits, an entry with an absolute path or `..` (never extracted
+to disk: entries are read in memory by name), a symlink, more than 500 entries,
+and a template override the target's base theme does not offer. A refusal
+writes nothing: import is all or nothing, in one transaction. The import runs
+the owner's permissions: CSS needs `edit site theme css`; an archive with
+templates needs `edit site theme templates`, and without it the import is
+refused whole (never partly applied), saying so.
+
+**Operator themes and promotion.** Operator deployed child themes
+(`themes_extra`, part (b), the "Inheritance" section) stay for themes an
+operator offers to several blogs. They **become the same folder format** as a
+site theme (`theme.toml`, `static/`, `templates/`), so an owner's theme can be
+**promoted** to an offered one (`trovato theme promote <blog> <machine name>`
+writes the revision as a folder under `THEMES_DIR` and the operator offers it)
+and an offered one can be **copied back** into a blog as its site theme (a new
+revision). Promotion is an operator action on the operator's disk and review;
+a blog's own revisions never write there.
+
+**Limits.** One place, one constant each, tested:
+
+| Limit | Value |
+|---|---|
+| CSS per file | 64 KB |
+| Theme total (CSS plus templates) | 128 KB |
+| Template overrides per theme | 40 |
+| Revisions kept per blog | 200 |
+| Archive | 10 MB, 500 entries, media within part (j)'s caps |
+| Render time per template, output size per template | 50 ms, 1 MB |
+| Revision note | 200 characters |
+
+**Safety, summed.** A blog's CSS and templates reach only its own host's pages
+and render context. Nothing in the site theme can name another blog's data, add
+a script (a `<script>` element, an `on…` attribute or a `javascript:` URL in an
+override is refused on save), or
+load a third party resource. Template overrides are the one new place an owner
+writes code, which is why they sit behind their own permission that nobody holds
+by default.
+
+**Tests (all in the parts below).** The injection property test of part (c)
+extended to the site theme's `site.css` (a hostile value never reaches
+the token sheet, and owner CSS is appended after it, never inside it); CSS
+parser refusal fixtures (syntax error, off host `url()`, `@import`, a very long
+line); a Tera sandbox suite (`autoescape`, `safe`, escape out of the chain, a
+tenant leak between two blogs, a render loop, a compile failure); the
+permission matrix (no permission, CSS only, template only, both, a network
+administrator); a revision immutability test (no code path updates a row; a
+trigger refuses it in the migration); the concurrent save test; the restore
+test; export, then import onto a second `TestApp` blog, then equal compiled
+sheets; and an accessibility test that every new screen meets the rules of
+"Picking and customising" and that every warning names its pair and its
+location.
+
+#### Part (o) plan
+
+| Part | Builds | Size | Waits on | Gate |
+|---|---|---|---|---|
+| (o1) = BG90b | The store: the two tables, the revision model, the live pointer, reading and compiling through part (c), the controls (part (k), (l)) writing into it, the first read migration of existing settings, the BG57 inventory rows, the media references of part (j) | about 2 hours | (k), (l), (j); BG27ka (the customise screen, for the controls to write through) | store and compile tests, the revision immutability test, the first read migration test, a blog move test that carries the theme, the part (c) injection test unchanged |
+| (o2) = BG90c | The CSS editor: `edit site theme css`, parse on save, the off host refusals, limits, contrast and colour vision warnings, safe mode, history list with diffs, restore, the concurrent save refusal | about 2 hours | (o1); BG27ka | the parser fixtures, the permission matrix for CSS, the warnings test naming the pair, the safe mode test, the concurrency test, keyboard and screen reader checks of the editor |
+| (o3) = BG90d | Template overrides: `edit site theme templates` (nobody by default), the Tera sandbox rules, render limits with the base template fallback and notice, compile on save, the base switch listing | about 2 hours | (o1), (o2); BG27ka | the sandbox suite, the cross blog leak test, the limits tests, the permission matrix for templates, the notice's `role="status"` check |
+| (o4) = BG90e | Export and import: the archive, the manifest, `trovato theme export` and `import`, promotion to and from `themes_extra` folders, the refusals | about 2 hours | (o1); (o2), (o3) for their file kinds | the archive round trip test, a refusal fixture for each item of the import list, an archive with a zip slip, an import onto an install without the base theme, the promotion round trip |
+
+BG27ka is the customise screen: (o2) and (o3) need it for their editors to sit
+on, and (o1) needs it for the controls to write through. Each part stays under
+two hours; if (o1) runs long the plan splits it at the migration (store and
+compile first, the controls and the first read migration second), and (o3)
+splits at the base switch listing. The order is fixed: (o1), (o2), (o3), (o4).
+Each is a pull request of its own and none changes the plugin contract, the
+WIT surface or the manifest: they add kernel tables, permissions, routes and
+CLI subcommands, which is addition.
+
 ### What this design chose not to build
 
-- Custom CSS, template editing, theme uploads, a theme marketplace.
+- A theme marketplace. Owner CSS, template overrides and theme archives are
+  built by part (o), under their own permissions and sandbox rules.
+- Owner JavaScript, and CSS or templates that load a third party host.
 - Per page or per post theme choice, per user themes, scheduled themes.
 - A settings vocabulary per theme (every theme reads one kernel schema).
 - Gradients, shadows or animation as owner settings.
