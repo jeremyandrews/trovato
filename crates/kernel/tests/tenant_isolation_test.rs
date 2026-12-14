@@ -13211,6 +13211,9 @@ fn mail_fixture() -> &'static MailFixture {
                     if std::env::var_os("PLUGINS_DIR").is_none() {
                         config.plugins_dirs = vec![common::project_root().join("plugins")];
                     }
+                    // Beside the other apps of this file in two processes at once,
+                    // a small pool keeps the database under its connection limit.
+                    config.database_max_connections = 3;
                     config.smtp_host = Some("127.0.0.1".to_string());
                     config.smtp_port = port;
                     config.smtp_encryption = "none".to_string();
