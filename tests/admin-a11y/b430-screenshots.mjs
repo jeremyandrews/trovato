@@ -37,6 +37,12 @@ async function axe(page, label) {
 }
 
 async function shot(page, name) {
+  // The form's actions stick to the bottom of the window; in a full page
+  // capture that would put them over the middle of the page.
+  // (Set through the DOM: the site's CSP refuses an injected style tag.)
+  await page.evaluate(() => {
+    for (const el of document.querySelectorAll('.form-actions')) el.style.position = 'static';
+  });
   await page.screenshot({ path: `${OUT}${name}.png`, fullPage: true });
   console.log(`wrote ${name}.png`);
 }

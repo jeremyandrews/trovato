@@ -21,11 +21,11 @@
         <tbody>
             {% for stage in stages %}
             <tr>
-                <th scope="row" id="stage-row-{{ stage.id }}">{{ stage.label }}</th>
+                <th scope="row" id="row-stage-{{ stage.id }}">{{ stage.label }}</th>
                 <td>{{ t(s="{count} change", plural="{count} changes", count=stage.changes) }}</td>
                 <td>{% if stage.conflicts > 0 %}<strong>{{ t(s="{count} needs a decision", plural="{count} need a decision", count=stage.conflicts) }}</strong>{% else %}{{ t(s="None") }}{% endif %}</td>
                 <td>{% if stage.last_publish %}<a href="/admin/content/stages/{{ stage.id }}/publishes/{{ stage.last_publish.id }}">{% if stage.last_publish.by %}{{ t(s="{date} by {name}", date=admin_time_text(ts=stage.last_publish.finished), name=stage.last_publish.by) }}{% else %}{{ admin_time_text(ts=stage.last_publish.finished) }}{% endif %}</a>{% else %}{{ t(s="Never published") }}{% endif %}</td>
-                <td class="operations"><a id="stage-review-{{ stage.id }}" aria-labelledby="stage-review-{{ stage.id }} stage-row-{{ stage.id }}" href="/admin/content/stages/{{ stage.id }}">{{ t(s="Review and publish") }}</a></td>
+                <td class="operations"><a id="stage-review-{{ stage.id }}" aria-labelledby="stage-review-{{ stage.id }} row-stage-{{ stage.id }}" href="/admin/content/stages/{{ stage.id }}">{{ t(s="Review and publish") }}</a></td>
             </tr>
             {% endfor %}
         </tbody>
