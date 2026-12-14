@@ -493,13 +493,26 @@ fn no_statement_of_the_executor_has_an_offset() {
         let export_id = request_direct(app, user, &query_id).await;
 
         let profile = Arc::new(RequestProfile::new(None, true));
-        for _ in 0..10 {
+        // A job another process holds is drained by it; keep asking until the
+        // export is ready.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
             Box::pin(profile_scope(
                 profile.clone(),
                 app.state.cron().drain_gather_export_jobs(),
             ))
             .await
             .unwrap();
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM gather_export_job WHERE id = $1::uuid")
+                    .bind(&export_id)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            if status == "ready" || std::time::Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let snapshot = profile.snapshot();
         println!("statements recorded: {}", snapshot.statements.len());
