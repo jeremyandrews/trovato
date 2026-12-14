@@ -605,6 +605,14 @@ async fn a_blog_administrator_is_not_a_network_administrator() {
             "a blog's administrator role does not pass the network's administrator gate"
         );
         assert!(
+            !w.permissions
+                .user_context(&blogger)
+                .await
+                .unwrap()
+                .is_network_admin(),
+            "the bypasses that reach across tenants never open for a blog's administrator"
+        );
+        assert!(
             w.permissions
                 .user_has_permission(&blogger, "edit any content")
                 .await
@@ -612,4 +620,92 @@ async fn a_blog_administrator_is_not_a_network_administrator() {
         );
     })
     .await;
+}
+
+/// Two administrators removed at once: the guard serializes them, so exactly
+/// one removal wins and one active holder survives, the loser refused with
+/// its reason.
+#[tokio::test]
+async fn competing_removals_of_the_last_two_administrators_leave_one() {
+    let w = world("bg94_race").await;
+    let role = administrator_role(&w.pool).await;
+    let a = account(&w.pool, Uuid::now_v7(), "racea", 1).await;
+    let b = account(&w.pool, Uuid::now_v7(), "raceb", 1).await;
+    hold(&w.pool, a.id, role.id).await;
+    hold(&w.pool, b.id, role.id).await;
+
+    let (ra, rb) = tokio::join!(
+        w.roles.remove_from_user(a.id, role.id),
+        w.roles.remove_from_user(b.id, role.id)
+    );
+    assert_eq!(
+        ra.is_ok() as u8 + rb.is_ok() as u8,
+        1,
+        "exactly one removal wins: {ra:?} {rb:?}"
+    );
+    let loser = ra.err().or(rb.err()).expect("one was refused");
+    assert!(refusal(&loser).to_string().contains("no active user"));
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_roles WHERE role_id = $1")
+        .bind(role.id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+}
+
+/// A rename that does not carry the setting keeps it, and the setting cannot
+/// be turned on for a built-in role.
+#[tokio::test]
+async fn a_rename_keeps_the_setting_and_a_built_in_role_cannot_take_it() {
+    let w = world("bg94_keep").await;
+    let role = administrator_role(&w.pool).await;
+    let renamed = w
+        .roles
+        .update_with(role.id, "administrator", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(renamed.is_admin, "no setting given leaves it as it was");
+
+    let error = w
+        .roles
+        .update_with(
+            trovato_kernel::models::role::well_known::AUTHENTICATED_ROLE_ID,
+            "authenticated user",
+            Some(true),
+        )
+        .await
+        .expect_err("a built-in role is nobody's assignment");
+    assert!(error.to_string().contains("built-in"), "{error:#}");
+}
+
+/// Installing does not promote the members of an ordinary role that already
+/// has the name; it makes a role of a free name instead.
+#[tokio::test]
+async fn the_installer_does_not_promote_an_occupied_ordinary_administrator_role() {
+    let w = world("bg94_install").await;
+    sqlx::query("UPDATE roles SET is_admin = false WHERE name = 'administrator'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let role = administrator_role(&w.pool).await;
+    let member = account(&w.pool, Uuid::now_v7(), "ordinary", 1).await;
+    hold(&w.pool, member.id, role.id).await;
+
+    let mut conn = w.pool.acquire().await.unwrap();
+    let chosen = trovato_kernel::services::install::administrator_role_in(&mut conn)
+        .await
+        .unwrap();
+    assert_ne!(chosen, role.id);
+    assert!(
+        Role::find_by_id(&w.pool, chosen)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_admin
+    );
+    assert!(
+        !administrator_role(&w.pool).await.is_admin,
+        "the members of the ordinary role keep what they had"
+    );
 }

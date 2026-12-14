@@ -231,10 +231,15 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         return Ok(Outcome::Unchanged);
     }
 
-    if stored.is_some() {
+    if let Some(before) = &stored {
         // Blocking the last active holder of an administrator role is refused
-        // here as everywhere else.
-        let guard = crate::models::role::AdminGuard::begin(&mut run.tx).await?;
+        // here as everywhere else. Only a status change can do it, so an
+        // update that leaves the status alone neither takes the lock nor counts.
+        let guard = if before.status != wanted.status {
+            Some(crate::models::role::AdminGuard::begin(&mut run.tx).await?)
+        } else {
+            None
+        };
         // `pass_changed` only moves when the hash actually changes (compared
         // to `pass` as the row held it before this statement, which is what
         // every expression in its `SET` list reads from); a re-import that
@@ -257,7 +262,9 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .execute(&mut *run.tx)
         .await
         .context("failed to update the user")?;
-        guard.finish(&mut run.tx, "blocking this user").await?;
+        if let Some(guard) = guard {
+            guard.finish(&mut run.tx, "blocking this user").await?;
+        }
     } else {
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status, created, display_name, \

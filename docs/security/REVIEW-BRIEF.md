@@ -904,7 +904,7 @@ background epoch budget moved into `ResourceLimits`).
 | Date | Entry | Commit |
 |---|---|---|
 | 2026-09-20 | New permission `access administration pages` gates `/admin`; migration grants it once to roles holding `administer site` | `ed6732e` |
-| 2026-09-20 | **BL-33: the kernel had two notions of administrator.** `UserContext::is_admin()` was derived from the permission string `administer site`, a forgeable authority; now reads the `users.is_admin` column | `7ef8c15` |
+| 2026-09-20 | **BL-33: the kernel had two notions of administrator.** `UserContext::is_admin()` was derived from the permission string `administer site`, a forgeable authority; read the `users.is_admin` column (since BG94, a role with `roles.is_admin`) | `7ef8c15` |
 | 2026-09-19 | **The permission grid stopped deleting grants it does not render** (it had destroyed 29 plugin grants on a live 0.102.0 site); plus a guard that a non superuser may only grant a role whose permissions they already hold, and only a superuser may set `is_admin` | `9859d11` |
 | 2026-09-19 | `tap_perm` dispatched at boot; plugin permissions become visible and grantable; a malformed declaration is dropped and cannot claim a kernel permission | `6420e5f` |
 | 2026-09-19 | **111 admin handlers across 17 files moved from `require_admin` to `require_permission`** | `1a4e6fa` |

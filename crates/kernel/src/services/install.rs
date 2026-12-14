@@ -158,14 +158,7 @@ async fn create_administrator(
         .users()
         .create_in(&mut tx, input, &pass, 1, acting, path)
         .await?;
-    let role = sqlx::query_scalar::<_, uuid::Uuid>(
-        "INSERT INTO roles (id, name, is_admin) VALUES ($1, $2, true) \
-         ON CONFLICT (name) DO UPDATE SET is_admin = true RETURNING id",
-    )
-    .bind(uuid::Uuid::now_v7())
-    .bind(crate::models::role::ADMINISTRATOR_ROLE_NAME)
-    .fetch_one(&mut *tx)
-    .await?;
+    let role = administrator_role_in(&mut tx).await?;
     let change = state.roles().assign_in(&mut tx, user.id, role).await?;
     tx.commit().await?;
     state.users().created_with_status(&user, 1, acting).await;
@@ -174,6 +167,54 @@ async fn create_administrator(
         .membership_committed(user.id, change.as_ref())
         .await;
     Ok(user)
+}
+
+/// The role the installer's account holds: `administrator` when it is
+/// already a role with the every permission setting or has no members (the
+/// migration creates it), else a role of a free name, so installing never
+/// promotes the existing members of an ordinary role of that name.
+///
+/// # Errors
+///
+/// Fails when a statement fails.
+pub async fn administrator_role_in(tx: &mut sqlx::PgConnection) -> Result<uuid::Uuid> {
+    use crate::models::role::ADMINISTRATOR_ROLE_NAME as NAME;
+    let existing = sqlx::query_as::<_, (uuid::Uuid, bool, bool)>(
+        "SELECT r.id, r.is_admin, EXISTS (SELECT 1 FROM user_roles ur WHERE ur.role_id = r.id) \
+         FROM roles r WHERE r.name = $1",
+    )
+    .bind(NAME)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let name = match existing {
+        Some((id, true, _)) => return Ok(id),
+        Some((id, false, false)) => {
+            sqlx::query("UPDATE roles SET is_admin = true WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            return Ok(id);
+        }
+        Some(_) => "site administrator",
+        None => NAME,
+    };
+    let mut candidate = name.to_string();
+    let mut n = 1;
+    while sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM roles WHERE name = $1)")
+        .bind(&candidate)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        n += 1;
+        candidate = format!("{name} {n}");
+    }
+    Ok(sqlx::query_scalar::<_, uuid::Uuid>(
+        "INSERT INTO roles (id, name, is_admin) VALUES ($1, $2, true) RETURNING id",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(candidate)
+    .fetch_one(&mut *tx)
+    .await?)
 }
 
 /// Why [`finish_site_setup`] could not complete the site step.
