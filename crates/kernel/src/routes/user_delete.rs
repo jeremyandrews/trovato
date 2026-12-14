@@ -512,11 +512,12 @@ async fn render_confirm(
     let Ok(counts) = crate::services::user_erasure::preview(state.db(), user.id).await else {
         return render_server_error("Could not count the content affected by deletion.");
     };
+    let is_admin = state.permissions().is_administrator(user).await;
     let last_admin = state
         .users()
         .active_admin_count()
         .await
-        .map(|count| blocks_last_admin(user.is_admin, count))
+        .map(|count| blocks_last_admin(is_admin, count))
         .unwrap_or(false);
 
     let mut context = tera::Context::new();
@@ -593,9 +594,10 @@ async fn delete_confirm_submit(
 
     // The last administrator cannot leave: a site with no active administrator
     // cannot be administered back into having one.
-    if user.is_admin {
+    let is_admin = state.permissions().is_administrator(&user).await;
+    if is_admin {
         match state.users().active_admin_count().await {
-            Ok(count) if blocks_last_admin(user.is_admin, count) => {
+            Ok(count) if blocks_last_admin(is_admin, count) => {
                 state
                     .security_audit()
                     .emit(

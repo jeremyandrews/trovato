@@ -193,7 +193,6 @@ pub(crate) struct AccountFields<'a> {
     pub(crate) name: &'a str,
     pub(crate) mail: &'a str,
     pub(crate) status: i16,
-    pub(crate) is_admin: bool,
 }
 
 impl<'a> From<&'a User> for AccountFields<'a> {
@@ -202,16 +201,15 @@ impl<'a> From<&'a User> for AccountFields<'a> {
             name: &user.name,
             mail: &user.mail,
             status: user.status,
-            is_admin: user.is_admin,
         }
     }
 }
 
 /// The security events a change from `before` to `after` writes: the
-/// username (`user.name_changed`, the names only hashed), the e-mail address (`user.mail_changed`,
-/// never the addresses), the blocked state (`user.status_changed`) and the
-/// administrator flag (`user.roles_changed`). Shared by every path that
-/// changes an account, so each records a change the same way.
+/// username (`user.name_changed`, the names only hashed), the e-mail address
+/// (`user.mail_changed`, never the addresses) and the blocked state
+/// (`user.status_changed`). A role change is its own event. Shared by every
+/// path that changes an account, so each records a change the same way.
 pub(crate) fn account_change_events(
     user_id: Uuid,
     actor: Option<Uuid>,
@@ -244,15 +242,6 @@ pub(crate) fn account_change_events(
                 .detail("from", before.status)
                 .detail("to", after.status)
                 .detail("blocked", after.status == 0),
-        );
-    }
-    if before.is_admin != after.is_admin {
-        events.push(
-            SecurityEvent::new(SecurityEventKind::UserRolesChanged)
-                .user(user_id)
-                .maybe_actor(other_actor)
-                .detail("change", if after.is_admin { "added" } else { "removed" })
-                .detail("role", "administrator"),
         );
     }
     events
@@ -574,7 +563,7 @@ impl UserService {
     /// permission check deny an entitled user.
     ///
     /// The update and the security events it writes (a changed username,
-    /// e-mail address, blocked state or superuser flag) commit together: when
+    /// e-mail address, blocked state or administrator role) commit together: when
     /// an event cannot be written, the account is not changed and this
     /// returns the error.
     pub async fn update(
@@ -613,7 +602,6 @@ impl UserService {
             name: &before.name,
             mail: &before.mail,
             status: before.status,
-            is_admin: before.is_admin,
         };
         self.inner
             .audit
@@ -638,7 +626,6 @@ impl UserService {
             name: &before.name,
             mail: &before.mail,
             status: before.status,
-            is_admin: before.is_admin,
         };
         self.record_updated(&before_fields, user, acting_user).await;
     }
@@ -1195,9 +1182,6 @@ impl UserService {
         if before.status != after.status {
             changed.push("status");
         }
-        if before.is_admin != after.is_admin {
-            changed.push("is_admin");
-        }
         self.inner
             .audit
             .record(
@@ -1272,7 +1256,6 @@ mod tests {
             mail: format!("{name}@test.com"),
             display_name: String::new(),
             status: 1,
-            is_admin: false,
             created: chrono::Utc::now(),
             access: None,
             login: None,
@@ -1284,7 +1267,6 @@ mod tests {
             consent_version: None,
             data_retention_days: None,
             credential_grant: None,
-            underlying_admin: false,
             service_kind: None,
             pass_changed: None,
             tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,

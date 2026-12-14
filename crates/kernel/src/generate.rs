@@ -182,8 +182,8 @@ pub async fn generate(
     // never holds an account the security log does not know about.
     let mut tx = pool.begin().await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO users (id, name, pass, mail, is_admin, status, created, pass_changed) \
-         SELECT {id}, 'gen_user_' || n, $1, 'gen_user_' || n || '@example.invalid', false, 1, \
+        "INSERT INTO users (id, name, pass, mail, status, created, pass_changed) \
+         SELECT {id}, 'gen_user_' || n, $1, 'gen_user_' || n || '@example.invalid', 1, \
                 to_timestamp($2 - n * 3600), NOW() \
          FROM generate_series(1, $3::bigint) n",
         id = id_sql(seed, "user", "n")
@@ -195,8 +195,8 @@ pub async fn generate(
     .await
     .context("writing users")?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO users (id, name, pass, mail, is_admin, status, created, pass_changed) \
-         VALUES ({id}, 'gen_admin', $1, 'gen_admin@example.invalid', true, 1, to_timestamp($2), \
+        "INSERT INTO users (id, name, pass, mail, status, created, pass_changed) \
+         VALUES ({id}, 'gen_admin', $1, 'gen_admin@example.invalid', 1, to_timestamp($2), \
                  NOW())",
         id = id_sql(seed, "admin", "0")
     )))
@@ -205,8 +205,16 @@ pub async fn generate(
     .execute(&mut *tx)
     .await
     .context("writing the administrator")?;
-    // `generate` grants no role: the administrator flag is the one privilege
-    // it gives, and the administrator's event says so (`admin`).
+    // The administrator holds the `administrator` role, the one privilege
+    // `generate` gives, and the administrator's event says so (`admin`).
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO user_roles (user_id, role_id) \
+         SELECT {id}, id FROM roles WHERE name = 'administrator'",
+        id = id_sql(seed, "admin", "0")
+    )))
+    .execute(&mut *tx)
+    .await
+    .context("giving the administrator its role")?;
     let created = crate::services::user::account_created_event(Uuid::nil(), None, "generate", true);
     crate::audit::record_for_each_account(
         &mut tx,
