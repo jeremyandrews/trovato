@@ -5,8 +5,11 @@
 // every font request held 3 seconds. Then with the theme's first web font as
 // heading and body, so the font checks see fonts load. Foglio's post with no
 // images also stays under 25 KB as the design counts it: the HTML and the
-// stylesheets gzipped, the kernel's scripts recorded beside them. A response
-// that fails or cannot be read fails the page rather than count as small.
+// stylesheets gzipped, the kernel's scripts recorded beside them. A request
+// that fails, or a response that errors or cannot be read, fails the page
+// rather than count as small. (A fallback face's `local()` source may be
+// missing on a runner; that is no transfer, so the fonts are judged by their
+// requests, not by `document.fonts`.)
 import { expect } from '@playwright/test';
 import { gzipSync } from 'node:zlib';
 import {
@@ -45,10 +48,6 @@ async function view(page, address, shows, { holdFonts = false } = {}) {
   await page.waitForLoadState('networkidle');
   await Promise.all(held);
   await page.evaluate(() => document.fonts.ready);
-  for (const font of await page.evaluate(() =>
-    [...document.fonts].filter((f) => f.status === 'error').map((f) => f.family))) {
-    failed.push(`font ${font}: did not load`);
-  }
   // A shift is reported on the frame after it happens.
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 500))));
   const files = [];
