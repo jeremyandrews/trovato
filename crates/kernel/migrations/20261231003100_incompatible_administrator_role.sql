@@ -22,8 +22,9 @@
 -- upgrade needs the brief downtime `UPGRADING.md` describes.
 --
 -- Safe on a populated database and idempotent: the column is added with
--- IF NOT EXISTS, the role and the assignments are inserted with ON CONFLICT
--- DO NOTHING, and the backfill and the drop run only while the column exists.
+-- IF NOT EXISTS, the assignments are inserted with ON CONFLICT
+-- DO NOTHING, and everything else runs only while `users.is_admin` exists, so a
+-- replay changes nothing (it never undoes an operator's later edit).
 -- The statements touch the `roles` table, one `user_roles` row per
 -- administrator (a handful) and `users` once (a catalog change for the drop).
 --
@@ -35,6 +36,7 @@ DECLARE
     existing UUID;
     admin_role UUID;
     would_promote BOOLEAN := false;
+    new_name TEXT;
     skipped BIGINT := 0;
 BEGIN
     SELECT id INTO existing FROM roles WHERE name = 'administrator';
@@ -59,14 +61,16 @@ BEGIN
             UPDATE roles SET is_admin = true WHERE id = existing;
             admin_role := existing;
         ELSE
+            -- A name no role has, so no existing member is promoted.
+            new_name := CASE WHEN existing IS NULL THEN 'administrator' ELSE 'site administrator' END;
+            WHILE EXISTS (SELECT 1 FROM roles WHERE name = new_name) LOOP
+                new_name := new_name || ' ' || (floor(random() * 90000) + 10000)::int;
+            END LOOP;
             INSERT INTO roles (id, name, is_admin)
-            VALUES (gen_random_uuid(),
-                    CASE WHEN existing IS NULL THEN 'administrator' ELSE 'site administrator' END,
-                    true)
-            ON CONFLICT (name) DO UPDATE SET is_admin = true
+            VALUES (gen_random_uuid(), new_name, true)
             RETURNING id INTO admin_role;
             IF existing IS NOT NULL THEN
-                RAISE NOTICE 'a role named administrator already has members who are not administrators; the administrators hold the new role "site administrator" instead';
+                RAISE NOTICE 'a role named administrator already has members who are not administrators; the administrators hold the new role "%" instead', new_name;
             END IF;
         END IF;
 
@@ -83,12 +87,6 @@ BEGIN
             RAISE NOTICE '% blog account(s) carried users.is_admin and are not given a network role', skipped;
         END IF;
         ALTER TABLE users DROP COLUMN is_admin;
-    ELSIF existing IS NULL THEN
-        INSERT INTO roles (id, name, is_admin)
-        VALUES (gen_random_uuid(), 'administrator', true)
-        ON CONFLICT (name) DO NOTHING;
-    ELSE
-        UPDATE roles SET is_admin = true WHERE id = existing AND NOT is_admin;
     END IF;
 END
 $$;

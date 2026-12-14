@@ -133,7 +133,7 @@ These features are intentionally not being implemented:
 | Update status checking | Different deployment model (compiled binary, not download-and-unzip). |
 | Term synonyms | Rarely needed. |
 | Poor man's cron | External scheduling (systemd, cron, k8s) is more reliable. |
-| A special first user ID | Admin status is the `is_admin` boolean (intentional). |
+| A special first user ID | Administrator is a role with an `is_admin` property, not a user flag (intentional). |
 | A table per field | Fields live in JSONB (intentional). |
 | Database sessions | Sessions live in Redis (intentional). |
 | Fast hash passwords | Passwords use Argon2id (intentional). |

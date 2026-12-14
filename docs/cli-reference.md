@@ -219,7 +219,7 @@ printf '%s\n' "$NEW_PASSWORD" | trovato user create ada --mail ada@example.com -
 It must be 12 to 128 characters, as on the form. With `--no-password` nothing
 is read and the account has no password: it cannot sign in until
 `trovato user reset-password <user>` or a password reset sets one.
-`--blocked` creates the account blocked. The command never creates a superuser.
+`--blocked` creates the account blocked. The command never creates an administrator.
 
 At a terminal the password is not shown as it is typed.
 
