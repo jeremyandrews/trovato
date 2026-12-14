@@ -298,8 +298,9 @@ impl NewMail {
     }
 }
 
-/// [`EmailService::base_url_of`] over a copy of the service's parts, for a
-/// worker that outlives a borrow of it. A disabled blog gets `SITE_URL`.
+/// The base URL, with no trailing slash, of a link in mail sent for `tenant`:
+/// the blog's primary domain read from the in memory directory at this moment,
+/// `SITE_URL` for a single site and a blog the directory does not know. A disabled blog gets `SITE_URL`.
 pub fn resolve_base(
     site_url: &str,
     domains: Option<&crate::middleware::TenantDirectory>,
@@ -372,14 +373,6 @@ impl EmailService {
         let _ = self.domains.set(domains);
     }
 
-    /// The base URL, with no trailing slash, of a link in mail sent for
-    /// `tenant`: the blog's primary domain read from the in memory directory
-    /// at this moment, `SITE_URL` for a single site, the network host (`None`
-    /// or the default tenant) and a blog the directory does not know yet.
-    pub fn base_url_of(&self, tenant: Option<uuid::Uuid>) -> String {
-        resolve_base(&self.site_url, self.domains.get().map(|d| &**d), tenant)
-    }
-
     /// The blog address directory, once set.
     pub fn domains(&self) -> Option<&Arc<crate::middleware::TenantDirectory>> {
         self.domains.get()
@@ -391,16 +384,11 @@ impl EmailService {
     /// and `SITE_URL` exactly as before on a single site, on the network host
     /// and outside any scope.
     pub fn link_base(&self) -> String {
+        // Any blog, known to the directory yet or not: the worker resolves the
+        // marker at send time and falls back to `SITE_URL` itself.
         match crate::tenant_scope::job_tenant() {
-            Some(tenant)
-                if self
-                    .domains
-                    .get()
-                    .is_some_and(|d| d.address_of(tenant).is_some()) =>
-            {
-                BLOG_URL_MARKER.to_string()
-            }
-            _ => self.base_url_of(None),
+            Some(_) => BLOG_URL_MARKER.to_string(),
+            None => self.site_url.trim_end_matches('/').to_string(),
         }
     }
 

@@ -398,10 +398,13 @@ account verification, password reset, an administrator's account mail, the
 unsubscribe link of a plugin's mail, group invitation and join request links,
 and the "my groups" link. The address is read when the mail is sent, from the
 in-memory domain map, so a domain made primary while a mail waits in the
-queue is the one it carries. Accounts, sessions and the tokens in these links
-stay the network's: a token is not bound to a blog. A mail sent with no blog
-(the `trovato user reset-password` command, a network wide job) uses
-`SITE_URL`.
+queue is the one it carries. An account belongs to one blog, so the token in each link is redeemed on
+that blog's own host, which is the address the link carries. A blog that is
+disabled while mail waits is mailed the network's address, which refuses its
+account tokens as it refuses a visitor on the blog's own host; re-enable the
+blog and request the mail again. A mail sent with no blog (a network wide
+job) uses `SITE_URL`; the `trovato user reset-password` command sends no
+mail.
 
 These stay on `SITE_URL`, the network's address, on every blog: the WebAuthn
 relying party, and the form action origin kept by `full_html` (a process wide

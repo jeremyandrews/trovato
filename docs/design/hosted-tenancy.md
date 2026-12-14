@@ -3099,7 +3099,7 @@ time, so a domain made primary meanwhile was not the one it carried.
 **What changed.** `EmailService` holds the domain directory
 (`set_domains`) and builds a link's start with `link_base`: inside a blog's
 scope it is `BLOG_URL_MARKER`, and everywhere else (single site, network
-host, no scope, a blog the directory does not know) exactly `SITE_URL` without
+host, no scope) exactly `SITE_URL` without
 a trailing slash, so a single site's queued rows and sent mail are byte for
 byte what they were. The `MailWorker` replaces the marker, in the text body,
 the HTML body and the `List-Unsubscribe` URL, with the primary domain of the
@@ -3110,7 +3110,7 @@ job queued under `tenant_scope::for_job` carries its blog); no payload field
 was added. `AppState::mail_base_url` is `link_base` for the account mail
 routes. The mail log shows the marker as `[the blog's address]`. The
 site name was already per blog (`SiteConfig::site_name_here`, request or
-job). The CLI, which has no scope, mails `SITE_URL` as before.
+job). The CLI, which has no scope, mails `SITE_URL` as before (`trovato user reset-password` sends no mail). A blog the directory does not know at queue time still gets its marker, and the worker falls back to `SITE_URL` if it is still unknown at send. The worker replaces the marker only in a blog's mail, so a single site's mail is never rewritten.
 
 **Form action origin.** `content/filter.rs` `set_site_origin` stays network
 wide. The `full_html` filter is a pure function over a text, run from
@@ -3133,8 +3133,8 @@ editor should write) is kept.
 | Plugin mail to a user: footer and unsubscribe URL (`host/mail.rs`) | per blog, resolved at send |
 | Plugin mail to an address: footer (`host/mail.rs`) | per blog, resolved at send |
 | Group join request, approval and invitation links (`group/flows.rs`) | per blog, resolved at send |
-| Comment notice item link (`routes/comment.rs`) | per blog (part 5), address at queue time |
-| Data export notice (`services/data_export.rs`) | per blog (part 5), address at queue time |
+| Comment notice item link (`routes/comment.rs`) | per blog, resolved at send |
+| Data export notice (`services/data_export.rs`) | per blog, resolved at send |
 | `From` name and `Reply-To` (`services/mail_worker.rs` `sender`) | per blog (BG52a) |
 | WebAuthn relying party (`state.rs` `build_webauthn`) | network wide: passkeys, out of scope |
 | Form action origin kept by `full_html` | network wide, see above |

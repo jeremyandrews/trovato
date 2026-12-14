@@ -306,8 +306,7 @@ impl ArchiveWorker {
         if let Some(mail) = &self.mail
             && !user.mail.trim().is_empty()
         {
-            let address = crate::tenant_scope::tenant().and_then(|id| self.domains.address_of(id));
-            let base = crate::tenant_scope::base_url_for(&self.site_url, address.as_deref());
+            let base = mail.link_base();
             let text = format!(
                 "{subject}. {message}\n\nSign in at {}/user/data-export",
                 base.trim_end_matches('/')

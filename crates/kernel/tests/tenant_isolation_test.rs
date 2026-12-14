@@ -13571,6 +13571,11 @@ fn a_signup_on_a_blog_mails_a_verification_link_on_that_blog() {
             "the link works on {}: {status} {page}",
             a.host
         );
+        assert!(
+            !page.contains("Verification Failed"),
+            "the token is accepted on {}: {page}",
+            a.host
+        );
     });
 }
 
@@ -13961,6 +13966,27 @@ fn every_link_uses_the_owners_own_domain_when_it_is_primary() {
         ask_reset_on(app, &subdomain, &later).await;
         let mail = delivered(f, &later).await;
         assert_names_only(f, &mail, &owned, &[&b]);
+        assert!(!mail.contains(&subdomain), "the subdomain appears: {mail}");
+
+        // So does a signup that comes in on the subdomain.
+        open_mail_registration(app).await;
+        let name = common::username("bg39pdsu");
+        let signup = format!("{name}@member.bg39.example.test");
+        forget_mail_of(app, &signup);
+        let db = app.db.clone();
+        let who = name.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(&who)
+                .execute(&db)
+                .await;
+        });
+        sign_up_on(app, &subdomain, &name, &signup).await;
+        let mail = delivered(f, &signup).await;
+        assert_names_only(f, &mail, &owned, &[&b]);
+        assert!(!mail.contains(&subdomain), "the subdomain appears: {mail}");
+        let (origin, _) = link_with(&mail, "/user/verify/");
+        assert!(origin.ends_with(&own), "the link opens on {own}: {origin}");
         assert!(!mail.contains(&subdomain), "the subdomain appears: {mail}");
     });
 }
