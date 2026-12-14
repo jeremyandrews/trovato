@@ -788,6 +788,13 @@ mod tests {
                 let p = share.strip_suffix('%').unwrap().parse::<f64>().unwrap() / 100.0;
                 return eval(props, a, depth + 1).mix(eval(props, b, depth + 1), p);
             }
+            if let Some(hex) = value.strip_prefix('#') {
+                let rgb = u32::from_str_radix(hex, 16).unwrap();
+                return Oklab::from_linear(
+                    [16, 8, 0]
+                        .map(|shift| linear_from_srgb(f64::from((rgb >> shift) & 0xff) / 255.0)),
+                );
+            }
             Oklch::parse(value)
                 .unwrap_or_else(|| panic!("{value} is not a colour"))
                 .to_oklab()
@@ -1207,6 +1214,18 @@ mod tests {
     /// install with no saved settings looks the same with it linked.
     #[test]
     fn the_default_sheet_equals_the_base_css_defaults() {
+        let declared = base_css_root();
+        for (name, value) in root_declarations(&ThemeSettings::kernel_defaults(), None, None) {
+            assert_eq!(
+                declared.get(name.as_ref()).map(String::as_str),
+                Some(value.as_ref()),
+                "{name} in base.css's :root"
+            );
+        }
+    }
+
+    /// The declarations of `static/css/base.css`'s `:root`: the stock values.
+    fn base_css_root() -> HashMap<String, String> {
         let base_css = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/css/base.css"),
         )
@@ -1216,17 +1235,54 @@ mod tests {
             .and_then(|(_, rest)| rest.split_once('}'))
             .map(|(root, _)| root)
             .expect("base.css has a :root block");
-        let declared: HashMap<&str, &str> = root
-            .lines()
+        root.lines()
             .filter_map(|l| l.trim().strip_suffix(';'))
             .filter_map(|l| l.split_once(": "))
-            .collect();
-        for (name, value) in root_declarations(&ThemeSettings::kernel_defaults(), None, None) {
-            assert_eq!(
-                declared.get(name.as_ref()).copied(),
-                Some(value.as_ref()),
-                "{name} in base.css's :root"
-            );
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// Every code token reads at 4.5:1 on the ground code sits on: for every
+    /// palette with every accent an owner might enter, in both modes, on
+    /// `--surface-code`; and stock's fixed values on the page and card
+    /// greys stock draws code on (stock has one mode).
+    #[test]
+    fn every_code_token_reaches_4_5_to_1_on_its_ground() {
+        let mut cases: Vec<(String, HashMap<String, String>, &[&str])> = vec![(
+            "stock".into(),
+            base_css_root(),
+            &["--gray-50", "--gray-100"],
+        )];
+        for palette in repository_palettes() {
+            for accent in accents() {
+                let css = palette_sheet(&palette, Scheme::Device, accent.as_deref());
+                for mode in Mode::ALL {
+                    cases.push((
+                        format!("{} {} {accent:?}", palette.id, mode.as_str()),
+                        resolve(&css, Some(mode.as_str()), mode),
+                        &["--surface-code"],
+                    ));
+                }
+            }
+        }
+        for (case, props, grounds) in &cases {
+            for role in [
+                "keyword",
+                "string",
+                "constant",
+                "function",
+                "type",
+                "comment",
+                "punctuation",
+            ] {
+                for ground in *grounds {
+                    let ratio = contrast_of(props, &format!("--code-{role}"), ground);
+                    assert!(
+                        ratio >= 4.5,
+                        "--code-{role} on {ground} is {ratio:.2}:1 ({case})"
+                    );
+                }
+            }
         }
     }
 

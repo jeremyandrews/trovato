@@ -3028,6 +3028,84 @@ mod tests {
         assert!(!is_allowed_class("span", "hljs-a b"));
     }
 
+    /// A Rust block from the block editor and a fenced Rust block in
+    /// Markdown are highlighted the same way: classed token spans, never an
+    /// inline style.
+    #[test]
+    fn both_code_paths_highlight_with_classed_tokens_and_no_style() {
+        let rust = "fn main() {\n    let s = \"<hi>\";\n}\n";
+        let block = serde_json::json!({"type": "code", "data": {"code": rust, "language": "rust"}});
+        for (path, html) in [
+            ("block", crate::content::render_blocks(&[block])),
+            ("markdown", both_ways(&format!("```rust\n{rust}```\n"))),
+        ] {
+            assert!(
+                html.contains(r#"<pre><code class="language-rust">"#),
+                "{path}: {html}"
+            );
+            for token in ["tok-storage", "tok-string", "tok-punctuation"] {
+                assert!(html.contains(token), "{path} has no {token}: {html}");
+            }
+            assert!(html.contains("&lt;hi&gt;"), "{path}: {html}");
+            assert!(!html.contains("style="), "{path}: {html}");
+        }
+    }
+
+    /// A language syntect does not know stays escaped plain text on both
+    /// paths.
+    #[test]
+    fn an_unknown_language_renders_plain_escaped_text() {
+        let block = serde_json::json!({"type": "code", "data": {"code": "a < b\n", "language": "nosuchlang"}});
+        for (path, html) in [
+            ("block", crate::content::render_blocks(&[block])),
+            ("markdown", both_ways("```nosuchlang\na < b\n```\n")),
+        ] {
+            assert!(
+                html.contains(r#"<pre><code class="language-nosuchlang">a &lt; b"#),
+                "{path}: {html}"
+            );
+            assert!(!html.contains("<span"), "{path}: {html}");
+        }
+    }
+
+    /// The Markdown sanitizer keeps `tok-[a-z-]+` on a span and
+    /// `language-[a-z0-9+#-]+` on code, and no other class, wherever the
+    /// source wrote it.
+    #[test]
+    fn markdown_keeps_only_token_and_language_classes() {
+        for (source, kept) in [
+            (r#"<span class="evil">x</span>"#, "<span>x</span>"),
+            (
+                r#"<span class="tok-keyword" onclick="steal()">x</span>"#,
+                r#"<span class="tok-keyword">x</span>"#,
+            ),
+            (
+                r#"<span class="tok-x evil">x</span>"#,
+                r#"<span class="tok-x">x</span>"#,
+            ),
+            (
+                r#"<span class="hljs-keyword token">x</span>"#,
+                "<span>x</span>",
+            ),
+            (r#"<span class="tok-a1 tok-">x</span>"#, "<span>x</span>"),
+            (r#"<span class="language-rust">x</span>"#, "<span>x</span>"),
+            (
+                r#"<code class="language-c++ evil">x</code>"#,
+                r#"<code class="language-c++">x</code>"#,
+            ),
+            (r#"<code class="language-Rust">x</code>"#, "<code>x</code>"),
+            (r#"<code class="lang-rust">x</code>"#, "<code>x</code>"),
+            (r#"<code class="tok-keyword">x</code>"#, "<code>x</code>"),
+            (
+                r#"<pre class="language-rust"><code>x</code></pre>"#,
+                "<pre><code>x</code></pre>",
+            ),
+        ] {
+            let html = both_ways(source);
+            assert!(html.contains(kept), "{source} became {html}");
+        }
+    }
+
     /// Everything else ammonia's defaults remove stays removed.
     #[test]
     fn allowing_class_did_not_allow_anything_else() {
