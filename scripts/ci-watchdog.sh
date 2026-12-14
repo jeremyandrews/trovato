@@ -14,8 +14,7 @@
 #
 #   WATCHDOG_JOB_STARTED  when the job started, in epoch seconds (default:
 #                         now). The workflow records it in its first step,
-#                         which runs a minute or two after the job's clock
-#                         starts; the margins below allow for that.
+#                         from the runner's worker process.
 #   WATCHDOG_JOB_LIMIT    the job's `timeout-minutes`, in seconds. Unset or
 #                         0: heartbeats and progress only, no dump, no stop.
 #   WATCHDOG_HEARTBEAT    seconds between heartbeats (default 60).
@@ -73,11 +72,18 @@ stamp() { # the job clock: +MMmSSs since the job started, and UTC time
   printf '+%02dm%02ds %s' $((el / 60)) $((el % 60)) "$(date -u +%H:%M:%SZ)"
 }
 
-# descendants <pid>: the pid and every process under it, one per line.
-descendants() {
-  local c
-  echo "$1"
-  for c in $(bounded pgrep -P "$1" 2> /dev/null); do descendants "$c"; done
+# tree <pid>: the pid and every process under it, one line each (pid,
+# elapsed, RSS KiB, %cpu, command), from one `ps` of the whole machine: one
+# probe however many processes there are, so a dump on a stalled runner
+# costs one bounded call, not one per process.
+tree() {
+  bounded ps -eo pid=,ppid=,etime=,rss=,pcpu=,args= 2> /dev/null | awk -v root="$1" '
+    { pid[NR] = $1; ppid[NR] = $2; line[NR] = $0 }
+    END {
+      want[root] = 1
+      do { more = 0; for (i = 1; i <= NR; i++) if (!(pid[i] in want) && (ppid[i] in want)) { want[pid[i]] = 1; more = 1 } } while (more)
+      for (i = 1; i <= NR; i++) if (pid[i] in want) { l = line[i]; sub(/^ *[0-9]+ +[0-9]+ +/, "", l); printf "%s %s\n", pid[i], substr(l, 1, 200) }
+    }'
 }
 
 machine() { # one line: memory, swap, load, disk
@@ -112,14 +118,11 @@ running() { # what runs now, with how long it has
 }
 
 dump() { # dump <pid> <why>
-  local p
   echo "[watchdog $(stamp)] ===== $2 ====="
   echo "[watchdog] running: $(running)"
   echo "[watchdog] machine: $(machine)"
   echo "[watchdog] the command's processes (pid, elapsed, RSS KiB, %cpu, command):"
-  for p in $(descendants "$1"); do
-    bounded ps -o pid=,etime=,rss=,pcpu=,args= -p "$p" 2> /dev/null | cut -c1-220 | sed 's/^/[watchdog]   /'
-  done
+  tree "$1" | head -n 40 | sed 's/^/[watchdog]   /'
   echo "[watchdog] the largest processes on the machine:"
   bounded ps -eo pid=,rss=,pcpu=,comm= 2> /dev/null | sort -k2 -n -r | head -n 8 | cut -c1-200 | sed 's/^/[watchdog]   /'
   echo "[watchdog] tests libtest reported as running over 60 s:"
@@ -133,10 +136,28 @@ dump() { # dump <pid> <why>
   echo "[watchdog] ===== end of dump ====="
 }
 
-killtree() { # killtree <pid> <signal>: children first, so none is reparented
-  local c
-  for c in $(bounded pgrep -P "$1" 2> /dev/null); do killtree "$c" "$2"; done
-  kill "-$2" "$1" 2> /dev/null
+# stop <pid> <signal>: the command's process group (it runs in one of its
+# own, below), which takes in a process a test started and left behind, and
+# every process under the command besides, in case one made a group of its
+# own.
+stop() {
+  local p
+  kill "-$2" -- "-$1" 2> /dev/null
+  for p in $(tree "$1" | awk '{ print $1 }'); do kill "-$2" "$p" 2> /dev/null; done
+}
+
+# bounded_dump <pid> <why> <seconds>: the dump, given at most <seconds>, so
+# a runner too stalled to answer `ps` cannot hold the stop back.
+bounded_dump() {
+  local d n=0
+  dump "$1" "$2" &
+  d=$!
+  while kill -0 "$d" 2> /dev/null && [ "$n" -lt "$3" ]; do sleep 1; n=$((n + 1)); done
+  if kill -0 "$d" 2> /dev/null; then
+    kill "$d" 2> /dev/null
+    echo "[watchdog] (the dump took over $3 s and was cut short)"
+  fi
+  wait "$d" 2> /dev/null
 }
 
 # low <now>: keeps the least memory available seen, sampled every 2 s, with
@@ -162,16 +183,16 @@ monitor() { # monitor <pid>
     now=$(date +%s)
     low "$now"
     if [ "$LIMIT" -gt 0 ] && [ "$STOP_BEFORE" -gt 0 ] && [ "$now" -ge $((STARTED + LIMIT - STOP_BEFORE)) ]; then
-      dump "$pid" "$STOP_BEFORE s before the job limit: stopping the command so its log is kept"
       echo "::error::the watchdog stopped this step $STOP_BEFORE s before the job's ${LIMIT} s limit; still running: $(running)"
       echo stopped > "$STATE/stopped"
-      killtree "$pid" TERM
+      bounded_dump "$pid" "$STOP_BEFORE s before the job limit: stopping the command so its log is kept" 45
+      stop "$pid" TERM
       sleep 10
-      killtree "$pid" KILL
+      stop "$pid" KILL
       return 0
     fi
     if [ "$dumped" = 0 ] && [ "$LIMIT" -gt 0 ] && [ "$now" -ge $((STARTED + LIMIT - DUMP_BEFORE)) ]; then
-      dump "$pid" "$DUMP_BEFORE s before the job limit"
+      bounded_dump "$pid" "$DUMP_BEFORE s before the job limit" 45
       dumped=1
     fi
     if [ "$now" -ge "$next" ]; then
@@ -220,8 +241,12 @@ STARTED="$STARTED" STATE="$STATE" awk '
 FILTER=$!
 
 echo "[watchdog $(stamp)] watching: $*; job limit ${LIMIT} s, heartbeat every ${BEAT} s; $(machine)"
-"$@" > "$STATE/out" 2>&1 &
+# In a process group of its own (job control on for this one job), so a
+# stop reaches every process the command started.
+set -m
+"$@" < /dev/null > "$STATE/out" 2>&1 &
 CMD=$!
+set +m
 monitor "$CMD" &
 MON=$!
 wait "$CMD"

@@ -1219,11 +1219,19 @@ jobs:
       # `timeout-minutes` above, which scripts/ci-scripts-test.sh checks.
       WATCHDOG_JOB_LIMIT: 2400
     steps:
-      # The job's clock for the watchdog (B575f). The first step starts a
-      # minute or two after the clock GitHub holds to `timeout-minutes`; the
-      # watchdog's margins allow for that.
+      # The job's clock for the watchdog (B575f): GitHub holds the job to
+      # `timeout-minutes` from when the runner's worker process started, a
+      # minute or more before this first step (Set up job, the service
+      # containers). Without the worker, this step's own time, which the
+      # watchdog's margins mostly cover.
       - name: Note when the job started
-        run: echo "WATCHDOG_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          worker=$(pgrep -f Runner.Worker | head -n 1 || true)
+          age=0
+          if [ -n "$worker" ]; then age=$(ps -o etimes= -p "$worker" | tr -d ' ' || true); fi
+          case "$age" in '' | *[!0-9]*) age=0 ;; esac
+          echo "the job started ${age} s before this step"
+          echo "WATCHDOG_JOB_STARTED=$(( $(date +%s) - age ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
 
       # Same root-cause fix as the Test job — see that job's comment. Coverage is

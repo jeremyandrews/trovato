@@ -24,12 +24,16 @@
 # the job's limit. The build stays in `<target>/llvm-cov-target`, where
 # `cargo llvm-cov` kept it, so the job's cache still finds it.
 #
-# The bundle's own crate is not instrumented (show-env lists the crates to
-# instrument before the bundle exists), which changes nothing in the report:
-# `cargo llvm-cov report` leaves tests/ directories out of it anyway. The
-# kernel and every other library the tests call are instrumented. A shard
-# whose integration part wrote no profile at all fails, so a change that
-# loses them cannot pass as a report of the unit tests alone.
+# Two things the bundle needs that a target of its own got for free. Its
+# crate must be instrumented: show-env lists the crates to instrument before
+# the bundle exists, so its name is added to that list here (a generic kernel
+# function a test instantiates is compiled into the test's crate, and counted
+# only if that crate is). And `cargo llvm-cov report` must read its binary:
+# the report reads only the binaries of targets cargo metadata names, so the
+# bundle's generated source is kept (KEEP_BUNDLE) until the report is written,
+# and removed then. The list is cargo-llvm-cov's own variable; if a release
+# drops it, the shard fails rather than report less. A shard whose
+# integration part wrote no profile at all fails too.
 #
 # Each part starts with a `ci-coverage-shard: <phase>` line, which
 # scripts/ci-watchdog.sh (the step's wrapper in CI) reports with the time.
@@ -45,10 +49,14 @@ RUN_SHARD="${CI_TEST_SHARD:-$ROOT/scripts/ci-test-shard.sh}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/llvm-cov-target"
 ENV_SH=$(cargo llvm-cov show-env --sh) || exit 1
 eval "$ENV_SH"
-if [ -z "${LLVM_PROFILE_FILE:-}" ] || [ -z "${CARGO_LLVM_COV_TARGET_DIR:-}" ]; then
-  echo "::error::cargo llvm-cov show-env set no LLVM_PROFILE_FILE or CARGO_LLVM_COV_TARGET_DIR"
+if [ -z "${LLVM_PROFILE_FILE:-}" ] || [ -z "${CARGO_LLVM_COV_TARGET_DIR:-}" ] \
+  || [ -z "${__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES:-}" ]; then
+  echo "::error::cargo llvm-cov show-env set no LLVM_PROFILE_FILE, CARGO_LLVM_COV_TARGET_DIR or crate list (see THE INSTRUMENTED BUILD above)"
   exit 1
 fi
+BUNDLE_RS="$ROOT/crates/kernel/tests/ci_shard_bundle_$SHARD.rs"
+export __CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES="$__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES,ci_shard_bundle_$SHARD"
+trap 'rm -f "$BUNDLE_RS"' EXIT
 
 cargo llvm-cov clean --workspace || exit 1
 
@@ -67,7 +75,7 @@ profiles() { find "$CARGO_LLVM_COV_TARGET_DIR" -maxdepth 1 -name '*.profraw' -ty
 integration=0
 echo "ci-coverage-shard: integration targets"
 before=$(profiles)
-CARGO_TEST="cargo test" BUNDLE=1 "$RUN_SHARD" || integration=$?
+CARGO_TEST="cargo test" BUNDLE=1 KEEP_BUNDLE=1 "$RUN_SHARD" || integration=$?
 if [ "$integration" -eq 0 ] && [ "$(profiles)" -le "$before" ]; then
   echo "::error::the integration targets wrote no coverage profile to $CARGO_LLVM_COV_TARGET_DIR (see THE INSTRUMENTED BUILD above)"
   integration=1

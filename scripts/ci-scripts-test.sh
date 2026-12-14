@@ -1366,6 +1366,7 @@ case "$*" in
     [ -n "${NO_ENV:-}" ] && exit 0
     echo "export LLVM_PROFILE_FILE='$CARGO_TARGET_DIR/p-%p-%32m.profraw'"
     echo "export CARGO_LLVM_COV_TARGET_DIR='$CARGO_TARGET_DIR'"
+    echo "export __CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES=trovato_kernel"
     exit 0 ;;
   *nextest*) echo "unit env $LLVM_PROFILE_FILE" >> "$COV_LOG"; exit "${UNIT_EXIT:-0}" ;;
   "llvm-cov report"*) : > lcov.info ;;
@@ -1374,8 +1375,8 @@ exit 0
 STUB
 cat > "$WORK/cov/shard" <<'STUB'
 #!/usr/bin/env bash
-echo "integration with $CARGO_TEST bundle $BUNDLE" >> "$COV_LOG"
-echo "integration env $LLVM_PROFILE_FILE" >> "$COV_LOG"
+echo "integration with $CARGO_TEST bundle $BUNDLE keep $KEEP_BUNDLE" >> "$COV_LOG"
+echo "integration env $LLVM_PROFILE_FILE $__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES" >> "$COV_LOG"
 [ -n "${NO_PROFILE:-}" ] || : > "$CARGO_LLVM_COV_TARGET_DIR/x-$$-$RANDOM.profraw"
 exit "${INTEGRATION_EXIT:-0}"
 STUB
@@ -1388,8 +1389,8 @@ cov() { # cov <shard> <unit exit> <integration exit>
     "$ROOT/scripts/ci-coverage-shard.sh")
 }
 expect "coverage: a failing unit part fails the shard" 1 cov 1 1 0
-has "coverage: and the integration targets still run, from the bundle" "$WORK/cov/log" "integration with cargo test bundle 1"
-has "coverage: they run instrumented" "$WORK/cov/log" "integration env $WORK/cov/t/llvm-cov-target/p-%p-%32m.profraw"
+has "coverage: and the integration targets still run, from the bundle" "$WORK/cov/log" "integration with cargo test bundle 1 keep 1"
+has "coverage: they run instrumented, the bundle's crate too" "$WORK/cov/log" "integration env $WORK/cov/t/llvm-cov-target/p-%p-%32m.profraw trovato_kernel,ci_shard_bundle_1"
 has "coverage: and so do the unit tests" "$WORK/cov/log" "unit env $WORK/cov/t/llvm-cov-target/p-%p-%32m.profraw"
 if grep -q "llvm-cov report" "$WORK/cov/log"; then fail "coverage: no report after a failure"; else pass "coverage: no report after a failure"; fi
 expect "coverage: a failing integration part fails the shard" 1 cov 2 0 1
@@ -1417,6 +1418,7 @@ echo "     Running tests/quick_test.rs (target/debug/deps/quick_test-0123abcd)"
 echo "test result: ok. 2 passed; 0 failed; finished in 0.01s"
 echo "     Running tests/stuck_test.rs (target/debug/deps/stuck_test-0123abcd)"
 echo "test stuck::waits has been running for over 60 seconds"
+[ -z "${LEAVE:-}" ] || (sleep "$LEAVE" &)
 sleep "${HANG:-0}"
 echo "test result: ok. 1 passed; 0 failed; finished in 0.01s"
 [ -z "${ORPHAN:-}" ] || (sleep 60 &)
@@ -1430,13 +1432,15 @@ if grep -q '^\[watchdog .*\] start quick_test$' "$WORK/wd/log" && grep -q '^\[wa
   pass "watchdog: a target's start and end are logged"
 else fail "watchdog: a target's start and end are logged"; sed 's/^/     /' "$WORK/wd/log"; fi
 expect "watchdog: a failing command fails with its own status" 0 env RC=3 bash -c '"$0" "$1"; [ "$?" = 3 ]' "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd"
-expect "watchdog: a hung command is stopped before the limit" 0 env HANG=600 WATCHDOG_JOB_STARTED="$(date +%s)" \
+expect "watchdog: a hung command is stopped before the limit" 0 env HANG=600 LEAVE=613 WATCHDOG_JOB_STARTED="$(date +%s)" \
   WATCHDOG_JOB_LIMIT=8 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' \
   "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" "$WORK/wd/log"
 if grep -q '^::error::the watchdog stopped this step 4 s before .*still running: target stuck_test' "$WORK/wd/log" \
   && grep -q '^\[watchdog\]   test stuck::waits has been running for over 60 seconds$' "$WORK/wd/log"; then
   pass "watchdog: and names the target and the slow test"
 else fail "watchdog: and names the target and the slow test"; sed 's/^/     /' "$WORK/wd/log"; fi
+if pgrep -f "sleep 613" > /dev/null 2>&1; then fail "watchdog: and stops what the command left behind"; pkill -f "sleep 613"
+else pass "watchdog: and stops what the command left behind"; fi
 before=$(date +%s)
 expect "watchdog: a process left behind does not hold the step" 0 env ORPHAN=1 WATCHDOG_DRAIN=2 "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd"
 if [ $(($(date +%s) - before)) -lt 30 ]; then pass "watchdog: it waits only WATCHDOG_DRAIN for it"; else fail "watchdog: it waits only WATCHDOG_DRAIN for it"; fi

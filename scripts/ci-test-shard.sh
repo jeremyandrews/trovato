@@ -49,10 +49,13 @@ PASS_TIME_FILE="${PASS_TIME_FILE:-}"
 PASS_START=$(date +%s)
 # BUNDLE_SRC, once set below, is the generated bundle sources, one a line,
 # removed on exit so none is left behind as a target of a local `cargo test`.
+# KEEP_BUNDLE=1 leaves them for the caller to remove: the Coverage shard's
+# report reads only the binaries of targets cargo metadata names, the bundle
+# among them only while its source exists (scripts/ci-coverage-shard.sh).
 BUNDLE_SRC=""
 finish() {
   if [ -n "$PASS_TIME_FILE" ]; then echo $(( $(date +%s) - PASS_START )) > "$PASS_TIME_FILE"; fi
-  printf '%s\n' "$BUNDLE_SRC" | while read -r f; do [ -z "$f" ] || rm -f "$f"; done
+  [ "${KEEP_BUNDLE:-}" = 1 ] || printf '%s\n' "$BUNDLE_SRC" | while read -r f; do [ -z "$f" ] || rm -f "$f"; done
 }
 trap finish EXIT
 
