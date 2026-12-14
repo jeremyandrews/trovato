@@ -653,3 +653,72 @@ fn a_failed_startup_leaves_tap_install_pending() {
         assert!(!called, "a failed startup claimed tap_install");
     });
 }
+
+/// A command that sets a blog's theme leaves every pending `tap_install`
+/// pending, refused or not.
+///
+/// The command loads the plugins and themes as a server does and exits. A
+/// claim stands whether or not its dispatch runs, so a hook claimed by a
+/// command that then exits would be skipped by the next server to start.
+#[test]
+fn the_theme_command_leaves_tap_install_pending() {
+    const NAME: &str = "test_item_background_install_cli";
+    run_test(async {
+        let (pool, lock) = locked().await;
+        let saved = save_status(&pool, NAME).await;
+        trovato_kernel::plugin::status::install_plugin(&pool, NAME, "1.0.0")
+            .await
+            .expect("enable the fixture");
+        sqlx::query("UPDATE plugin_status SET tap_install_called = FALSE WHERE name = $1")
+            .bind(NAME)
+            .execute(&pool)
+            .await
+            .expect("mark tap_install pending");
+
+        let plugins = fixture_dir(NAME, true);
+        let uploads =
+            std::env::temp_dir().join(format!("trovato-u40-up-{}", Uuid::now_v7().simple()));
+        let root = common::project_root();
+        trovato_test_utils::env::load_dotenv();
+        let ran = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(
+                "DATABASE_URL",
+                std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
+            )
+            .env("REDIS_URL", trovato_test_utils::env::redis_url())
+            .env("DATABASE_MAX_CONNECTIONS", "5")
+            .env("RUST_LOG", "warn")
+            .env("TEMPLATES_DIR", root.join("templates"))
+            .env("STATIC_DIR", root.join("static"))
+            .env("THEMES_DIR", root.join("themes"))
+            .env("UPLOADS_DIR", &uploads)
+            .env("PLUGINS_DIR", &plugins)
+            .args(["theme", "set", "nobody.invalid", "foglio"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("run trovato");
+
+        // A claim lands within milliseconds of startup; give it far longer.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let called: bool =
+            sqlx::query_scalar("SELECT tap_install_called FROM plugin_status WHERE name = $1")
+                .bind(NAME)
+                .fetch_one(&pool)
+                .await
+                .expect("read the claim");
+
+        restore_status(&pool, NAME, saved).await;
+        unlock(pool, lock).await;
+        std::fs::remove_dir_all(&plugins).ok();
+        std::fs::remove_dir_all(&uploads).ok();
+
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(!ran.status.success(), "an unknown host is refused");
+        assert!(stderr.contains("No blog answers at"), "{stderr}");
+        assert!(!called, "the theme command claimed tap_install");
+    });
+}

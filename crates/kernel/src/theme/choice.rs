@@ -78,6 +78,9 @@ pub struct BlogTheme {
     /// The `<body>` classes of its structural options
     /// ([`ThemeSettings::body_classes`]), space separated.
     pub body_class: String,
+    /// How many promoted items its default front page lists
+    /// ([`ThemeSchema::front_page_listing`]).
+    pub front_page_listing: i64,
 }
 
 impl BlogTheme {
@@ -88,6 +91,7 @@ impl BlogTheme {
         Self {
             sheet: SheetRef::compiled(&settings, palette.as_deref(), schema.font_code),
             body_class: settings.body_classes(&schema.options).join(" "),
+            front_page_listing: schema.front_page_listing(&settings),
             theme,
             settings,
             palette,
@@ -366,6 +370,7 @@ pub fn build_map_reusing(
             tenant,
             BlogTheme {
                 body_class: settings.body_classes(&schema.options).join(" "),
+                front_page_listing: schema.front_page_listing(&settings),
                 theme,
                 settings,
                 palette,

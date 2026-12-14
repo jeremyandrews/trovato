@@ -40,6 +40,13 @@ pub const DEFAULT_FONT_BUDGET_KB: u32 = 120;
 /// The largest web font budget a theme may declare, in KB.
 pub const MAX_FONT_BUDGET_KB: u32 = 250;
 
+/// How many promoted items the default front page lists unless the theme
+/// asks for more titles ([`ThemeSchema::front_page_listing`]).
+pub const DEFAULT_FRONT_PAGE_LISTING: i64 = 10;
+
+/// The most titles a theme may ask a `titles` front page to list.
+pub const MAX_TITLES_PER_PAGE: u32 = 50;
+
 /// At most this many web font families on a page, a web monospace counted.
 pub const MAX_WEB_FAMILIES: usize = 2;
 
@@ -310,6 +317,9 @@ pub struct ThemeSchema {
     pub font_budget_kb: u32,
     /// The theme's code face, when it is a web font (`font_code`).
     pub font_code: Option<FontId>,
+    /// How many titles a `titles` front page lists (`titles_per_page`);
+    /// `None` keeps the kernel's ten, as for every other list.
+    pub titles_per_page: Option<u32>,
     /// Its breakpoints, gap scale and colour tokens, which display settings
     /// are checked against (`theme::tokens`).
     pub tokens: super::tokens::ThemeTokens,
@@ -320,6 +330,17 @@ impl ThemeSchema {
     pub fn palette(&self, settings: &ThemeSettings) -> Option<&Palette> {
         let id = settings.palette.as_deref()?;
         self.palettes.iter().find(|p| p.id == id)
+    }
+
+    /// How many promoted items the default front page lists with
+    /// `settings`: the theme's `titles_per_page` for a `titles` list when
+    /// it declares one, the kernel's ten otherwise, so a theme that offers
+    /// `titles` without asking for more keeps the listing it had.
+    pub fn front_page_listing(&self, settings: &ThemeSettings) -> i64 {
+        match (settings.post_list, self.titles_per_page) {
+            (Some(PostList::Titles), Some(n)) => i64::from(n),
+            _ => DEFAULT_FRONT_PAGE_LISTING,
+        }
     }
 }
 
@@ -333,6 +354,7 @@ impl Default for ThemeSchema {
             defaults: ThemeSettings::kernel_defaults(),
             font_budget_kb: DEFAULT_FONT_BUDGET_KB,
             font_code: None,
+            titles_per_page: None,
             tokens: super::tokens::ThemeTokens::default(),
         }
     }
@@ -848,6 +870,8 @@ pub struct ManifestSettings {
     pub font_budget_kb: Option<u32>,
     pub font_budget_reason: String,
     pub font_code: Option<FontId>,
+    /// `titles_per_page`.
+    pub titles_per_page: Option<u32>,
     /// `[breakpoints]`, `[gap_scale]` and `color_tokens`.
     pub tokens: super::tokens::ManifestTokens,
 }
@@ -903,6 +927,13 @@ impl ManifestSettings {
                      font_budget_reason"
                 ));
             }
+        }
+        if let Some(n) = self.titles_per_page
+            && !(1..=MAX_TITLES_PER_PAGE).contains(&n)
+        {
+            return Err(format!(
+                "titles_per_page {n} is outside 1 to {MAX_TITLES_PER_PAGE}"
+            ));
         }
         if let Some(code) = self.font_code
             && !code.face().monospace
@@ -971,6 +1002,7 @@ impl ManifestSettings {
         }
         let font_budget_kb = self.font_budget_kb.unwrap_or(base.font_budget_kb);
         let font_code = self.font_code.or(base.font_code);
+        let titles_per_page = self.titles_per_page.or(base.titles_per_page);
 
         // The inherited defaults, each moved into the narrowed lists: the
         // first value offered when the base's default is no longer offered.
@@ -1010,6 +1042,7 @@ impl ManifestSettings {
             defaults: defaults.clone(),
             font_budget_kb,
             font_code,
+            titles_per_page,
             tokens,
         };
         // The manifest's own defaults, each within its own lists.
@@ -1091,9 +1124,57 @@ mod tests {
             font_budget_kb: Some(250),
             font_budget_reason: "Literata roman and italic".into(),
             font_code: None,
+            titles_per_page: None,
             tokens: Default::default(),
         };
         manifest.apply(&ThemeSchema::default(), true).unwrap()
+    }
+
+    #[test]
+    fn only_a_theme_that_asks_lists_more_titles_on_its_front_page() {
+        let titles = ThemeSettings {
+            post_list: Some(PostList::Titles),
+            ..ThemeSettings::kernel_defaults()
+        };
+        let full = ThemeSettings {
+            post_list: Some(PostList::Full),
+            ..ThemeSettings::kernel_defaults()
+        };
+        // A theme that offers `titles` and declares nothing keeps ten.
+        let offers = ManifestSettings {
+            options: ManifestOptions {
+                post_list: Some(vec![PostList::Titles, PostList::Full]),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .apply(&ThemeSchema::default(), true)
+        .unwrap();
+        assert_eq!(offers.front_page_listing(&titles), 10);
+        assert_eq!(ThemeSchema::default().front_page_listing(&titles), 10);
+
+        let asks = ManifestSettings {
+            options: ManifestOptions {
+                post_list: Some(vec![PostList::Titles, PostList::Full]),
+                ..Default::default()
+            },
+            titles_per_page: Some(30),
+            ..Default::default()
+        }
+        .apply(&ThemeSchema::default(), true)
+        .unwrap();
+        assert_eq!(asks.front_page_listing(&titles), 30);
+        assert_eq!(asks.front_page_listing(&full), 10, "only a titles list");
+        // A child inherits it, and may not ask for an unbounded page.
+        let child = ManifestSettings::default().apply(&asks, false).unwrap();
+        assert_eq!(child.front_page_listing(&titles), 30);
+        for n in [0, MAX_TITLES_PER_PAGE + 1] {
+            let bad = ManifestSettings {
+                titles_per_page: Some(n),
+                ..Default::default()
+            };
+            assert!(bad.apply(&ThemeSchema::default(), true).is_err(), "{n}");
+        }
     }
 
     #[test]

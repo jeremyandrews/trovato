@@ -186,6 +186,8 @@ struct Manifest {
     #[serde(default)]
     font_code: Option<super::settings::FontId>,
     #[serde(default)]
+    titles_per_page: Option<u32>,
+    #[serde(default)]
     options: super::settings::ManifestOptions,
     #[serde(default)]
     defaults: super::settings::SettingsInput,
@@ -211,6 +213,7 @@ impl Manifest {
             font_budget_kb: self.font_budget_kb,
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
+            titles_per_page: self.titles_per_page,
             tokens: self.tokens.clone(),
         })
     }
@@ -829,6 +832,7 @@ post_list = "cards"
             .map(|p| p.id.as_str())
             .collect();
         assert_eq!(palettes, ["bianco", "seppia", "inchiostro"]);
+        assert_eq!(foglio.schema.titles_per_page, Some(30));
         let d = &foglio.schema.defaults;
         assert_eq!(
             font_kb(d.font_heading, d.font_body, None),

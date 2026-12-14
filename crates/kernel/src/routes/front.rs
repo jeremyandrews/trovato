@@ -42,16 +42,6 @@ use crate::tap::UserContext;
 
 use super::helpers::inject_site_context;
 
-/// How many promoted items the default front page lists: 30 for a `titles`
-/// list, whose lines are short (Foglio, `docs/design/themes.md`), 10
-/// otherwise.
-fn promoted_listing_limit(post_list: Option<crate::theme::settings::PostList>) -> i64 {
-    match post_list {
-        Some(crate::theme::settings::PostList::Titles) => 30,
-        _ => 10,
-    }
-}
-
 /// How long a server trusts its cached front page path without a cache
 /// generation bump: the bound on staleness when Redis cannot be reached, or
 /// when the value was written straight into `site_config`.
@@ -454,7 +444,7 @@ async fn render_promoted_listing(
     // (`list_promoted` is a raw query, not `ItemService::load`, so nothing
     // else records it).
     crate::edge_cache::tags::record_items();
-    let limit = promoted_listing_limit(state.theme().current_settings().post_list);
+    let limit = state.theme().current_front_page_listing();
 
     // Over-fetch so a few items the viewer may not see do not leave the
     // listing short.

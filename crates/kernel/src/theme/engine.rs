@@ -1620,6 +1620,16 @@ impl ThemeEngine {
         }
     }
 
+    /// How many promoted items the default front page lists for this
+    /// request: the blog's theme decides ([`super::choice::BlogTheme`]),
+    /// from the map, with no query; the kernel's ten outside a blog.
+    pub fn current_front_page_listing(&self) -> i64 {
+        match current_render_scope() {
+            Some(scope) if !scope.admin => self.map().blog(scope.tenant).front_page_listing,
+            _ => super::settings::DEFAULT_FRONT_PAGE_LISTING,
+        }
+    }
+
     /// The theme `tenant` renders with, and its settings for it.
     pub fn blog_theme(&self, tenant: uuid::Uuid) -> super::choice::BlogTheme {
         self.map().blog(tenant).clone()

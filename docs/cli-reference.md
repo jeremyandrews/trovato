@@ -355,7 +355,10 @@ declares ([themes](design/themes.md), "Settings schema"). The settings file is
 a JSON object such as `{"palette": "seppia", "post_list": "titles"}`; left
 out, the blog keeps the settings it saved for that theme. A refusal prints the
 save's own message, stores nothing and exits 1; an unknown host is refused
-too. It ends with the clear of `themes` that `trovato cache clear` does, so
+too. The settings and the theme are two saves, settings first: should the
+second fail after the first (the theme withdrawn in that instant, a lost
+connection), the blog keeps its theme and the settings wait, stored for the
+theme, as an owner's saved settings for a theme not chosen do. It ends with the clear of `themes` that `trovato cache clear` does, so
 running servers serve the new sheet without a restart. The theme
 accessibility job (`tests/theme-a11y/`) switches palettes with it.
 

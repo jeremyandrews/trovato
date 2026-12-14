@@ -1,8 +1,8 @@
 // WCAG 1.4.10 at 320 by 256 CSS pixels: the page never scrolls sideways,
 // and no box sits past either edge, except inside a `pre` or `table` that
 // scrolls on its own.
-import { test, expect } from '@playwright/test';
-import { open, pages } from './demo.mjs';
+import { expect } from '@playwright/test';
+import { open, pages, test } from './demo.mjs';
 
 for (const [name, address, shows] of pages) {
   test(`${name} reflows at 320 by 256`, async ({ page }) => {
@@ -15,9 +15,9 @@ for (const [name, address, shows] of pages) {
         .filter((el) => {
           const box = el.getBoundingClientRect();
           if (box.width <= 1 || box.height <= 1 || !el.checkVisibility()) return false;
-          // Kept off screen on purpose until focused (the skip link).
-          const placed = ['absolute', 'fixed'].includes(getComputedStyle(el).position);
-          if (placed && (box.right <= 0 || box.left >= html.clientWidth || box.bottom <= 0)) return false;
+          // The skip link, kept off screen on purpose until focused; the
+          // structure check sees it come into view.
+          if (el.closest('a[href="#main-content"]')) return false;
           const container = el.parentElement?.closest('pre, table');
           if (container && (scrolls(container) || scrolls(container.parentElement))) return false;
           return box.left < -0.5 || box.right > html.clientWidth + 0.5;

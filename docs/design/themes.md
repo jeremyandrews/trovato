@@ -372,6 +372,7 @@ base = "stock"                                  # see Inheritance
 extra_only = false                              # true: offered only through a blog's themes_extra
 font_budget_kb = 120                            # at most 250, with a reason when over 120
 font_budget_reason = ""
+# titles_per_page = 30                         # a `titles` front page lists this many, 1 to 50; 10 when left out
 
 [options]
 sidebar = ["none", "right"]
@@ -2172,8 +2173,11 @@ stated: no `themes/` directory, `THEMES_DIR` defaulting to `./themes`, a
 `Dockerfile` copying `static/` only, `post_list` drawn by
 `display/post_list.rs` with no structural class on `<body>`, and no theme
 command. Two differ. The front page listed the 10 newest promoted posts
-whatever the list style, so Foglio's year headings showed one year; a
-`titles` list now lists 30 (`routes/front.rs`), still with no pager. And the
+whatever the list style, so Foglio's year headings showed one year. A
+theme may now ask for more with `titles_per_page` in `theme.toml` (at most
+50, inherited by a child), used only when the blog's list is `titles`;
+Foglio asks for 30, and every theme that does not ask keeps 10, so a
+third party theme offering `titles` lists what it did. Still no pager. And the
 demo has no category page: no gather maps its categories to pages, and
 `/blog` is the network's alone, so the job checks no category page yet.
 
@@ -2237,11 +2241,14 @@ demo has no category page: no gather maps its categories to pages, and
   and register, the family's six deep thread and Kernel Weekly's code post:
   axe with the WCAG 2.2 A and AA tags, zero violations, in every palette
   (switched with `trovato theme set` between groups), light and dark, at
-  390 and 1440, with any request to another host failing the page; reflow
+  390 and 1440; reflow
   at 320 by 256; the structure rules; and the budget on the front page and
   the thread, with the theme's defaults and again with its first web font
-  as heading and body, so the font checks see fonts load. A page over 30 s
-  of checks fails. The run's axe and performance tables go to the job
+  as heading and body, so the font checks see fonts load. A request to
+  another host fails whichever check's page made it, so a resource only a
+  narrow width or a web font setting asks for is caught too, and a response
+  that fails or cannot be read fails the budget rather than count as small.
+  A page over 30 s of checks fails. The run's axe and performance tables go to the job
   summary; the results and the front page and thread screenshots are
   uploaded.
 - **Measured** (Foglio, Bianco, defaults): stylesheets on first view
@@ -2275,7 +2282,9 @@ node scripts/summary.mjs              # the axe and performance tables
 
 `THEME_BLOG` names the demo blog whose front page, search and account pages
 are checked (`sailing`, `family`, `kernel`, `photos` or `magazine`); a theme
-the job already knows needs none. The palettes are read from the theme's own
-`theme.toml`; a child that adds none of its own lists its base's in
-`THEME_PALETTES` (`bianco,seppia`). The database must start empty, as the
-seed refuses one that is not.
+the job already knows needs none. The theme is found as the kernel finds it,
+in each `THEMES_DIR` entry with a later one winning, and its palettes, fonts,
+defaults and font budget are read from its `theme.toml` and, for what a
+child leaves out, its base's. `THEME_PALETTES` (`bianco,seppia`) narrows
+the palettes checked. The database must start empty, as the seed refuses
+one that is not.

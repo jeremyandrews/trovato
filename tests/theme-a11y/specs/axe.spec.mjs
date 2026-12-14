@@ -3,10 +3,10 @@
 // anything. Incomplete results (what axe could not decide) are recorded for
 // the run's summary, not failed. The front page and the thread are kept as
 // screenshots.
-import { test, expect } from '@playwright/test';
+import { expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { join } from 'node:path';
-import { offOrigin, open, pages, palettes, record, results, theme, useSettings } from './demo.mjs';
+import { open, pages, palettes, record, results, test, theme, useSettings } from './demo.mjs';
 
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 const SHOTS = ['front', 'thread'];
@@ -23,7 +23,6 @@ for (const palette of palettes) {
           test(`${name}, ${scheme}, ${width}`, async ({ page }) => {
             await page.emulateMedia({ colorScheme: scheme });
             await page.setViewportSize({ width, height: 900 });
-            const elsewhere = offOrigin(page, address);
             await open(page, address, shows);
             const axe = await new AxeBuilder({ page }).withTags(TAGS).analyze();
             record('axe.jsonl', {
@@ -40,7 +39,6 @@ for (const palette of palettes) {
                 fullPage: true,
               });
             }
-            expect(elsewhere, 'requests to another host').toEqual([]);
             expect(
               axe.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(' ')) })),
             ).toEqual([]);

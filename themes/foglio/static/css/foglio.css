@@ -114,7 +114,7 @@ a {
     font: inherit;
     color: var(--text);
     background: none;
-    border: 1px solid var(--control-border);
+    border: 0.0625rem solid var(--control-border);
     border-radius: var(--radius);
 }
 

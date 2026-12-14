@@ -2,8 +2,8 @@
 // "Structure for assistive technology"): one h1, the landmarks, the skip
 // link first, `lang` and `dir`, comment replies nested in their parent's
 // list, no caption repeated as alt text, and no text drawn over an image.
-import { test, expect } from '@playwright/test';
-import { open, pages } from './demo.mjs';
+import { expect } from '@playwright/test';
+import { open, pages, test } from './demo.mjs';
 
 for (const [name, address, shows] of pages) {
   test(`${name} has the structure`, async ({ page }) => {
@@ -18,13 +18,30 @@ for (const [name, address, shows] of pages) {
     await expect(page.locator('html')).toHaveAttribute('lang', /^[a-z]{2}/);
     await expect(page.locator('html')).toHaveAttribute('dir', /^(ltr|rtl)$/);
 
-    // First in the tab order, whatever field a form focuses on load.
+    // First in the tab order, whatever field a form focuses on load: first
+    // in the document of everything Tab reaches, and nothing ahead of the
+    // document order by a positive tabindex.
     const first = page
-      .locator('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])')
+      .locator(
+        ':is(a[href], button, input, select, textarea, [tabindex]):not([tabindex^="-"]):not([disabled])',
+      )
       .first();
+    const jumps = await page.evaluate(() =>
+      [...document.querySelectorAll('[tabindex]')].filter((el) => el.tabIndex > 0).map((el) => el.outerHTML.slice(0, 80)));
+    expect(jumps, 'positive tabindex').toEqual([]);
     await expect(first).toHaveAttribute('href', '#main-content');
     await first.focus();
     await expect(first).toBeInViewport();
+
+    if (name === 'thread') {
+      // The image checks below must have an image to judge.
+      const image = page.locator('main img').first();
+      await expect(image, 'the thread shows an image').toBeVisible();
+      await image.scrollIntoViewIfNeeded();
+      await expect
+        .poll(() => image.evaluate((img) => img.complete && img.naturalWidth > 0), 'the lead image loads')
+        .toBe(true);
+    }
 
     const { repeated, covered } = await page.evaluate(() => {
       const images = [...document.images].filter((img) => img.checkVisibility());

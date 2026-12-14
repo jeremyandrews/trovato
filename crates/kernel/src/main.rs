@@ -1226,8 +1226,10 @@ async fn run_theme_command(action: ThemeAction) -> Result<()> {
         })
         .transpose()?;
     let config = Config::from_env().context("failed to load configuration")?;
-    // The full state: the themes discovered and loaded as a server has them.
-    let state = AppState::new(&config)
+    // The themes discovered and loaded as a server has them, without the
+    // writes a starting server makes: a command that exits must not claim a
+    // pending plugin installation it would leave unrun.
+    let state = AppState::for_inspection(&config)
         .await
         .context("failed to initialize application state")?;
     theme::choice::set_for_host(state.db(), state.theme(), &host, &machine_name, settings).await?;

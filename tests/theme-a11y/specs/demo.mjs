@@ -1,30 +1,65 @@
 // What every spec shares: the theme under test, its palettes and budget,
 // the demo pages, and switching the demo blogs' settings.
-import { expect } from '@playwright/test';
+import { test as base, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { get } from 'node:http';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const results = join(root, 'tests/theme-a11y/test-results');
 
 export const theme = process.env.THEME || 'foglio';
-const themesDir = process.env.THEMES_DIR?.split(',')[0] || join(root, 'themes');
-const manifest = readFileSync(join(themesDir, theme, 'theme.toml'), 'utf8');
-// A child theme that adds no palette of its own names its base's here.
+// The theme's manifest and its bases', found as the kernel finds them:
+// every THEMES_DIR entry (the platform's path separator, relative to the
+// repository), a later entry's theme replacing an earlier one's.
+const dirs = (process.env.THEMES_DIR || 'themes')
+  .split(delimiter)
+  .filter(Boolean)
+  .map((dir) => resolve(root, dir));
+function manifestOf(name) {
+  for (const dir of [...dirs].reverse()) {
+    const file = join(dir, name, 'theme.toml');
+    if (existsSync(file)) return readFileSync(file, 'utf8');
+  }
+  throw new Error(`no theme ${name} in ${dirs.join(delimiter)}`);
+}
+// The lines of a `[name]` table, or the top level before any table.
+function table(text, name) {
+  const lines = text.split('\n');
+  const start = name ? lines.indexOf(`[${name}]`) + 1 : 0;
+  if (name && start === 0) return '';
+  const end = lines.findIndex((line, i) => i >= start && line.startsWith('['));
+  return lines.slice(start, end < 0 ? undefined : end).join('\n');
+}
+const value = (text, key) => text.match(new RegExp(`^${key} = "?([^"\\n]+?)"?\\s*$`, 'm'))?.[1];
+// The theme first, then each base it inherits from.
+const chain = [];
+for (let name = theme; name; name = value(table(chain.at(-1), ''), 'base')) {
+  chain.push(manifestOf(name));
+}
+// What the theme says, or the nearest base that says it.
+const inherited = (read) => chain.map(read).find((found) => found !== undefined);
+
+// A base's palettes first, then each child's additions.
 export const palettes = process.env.THEME_PALETTES?.split(',') ??
-  [...manifest.matchAll(/^\[\[palettes\]\]\nid = "([a-z0-9_-]+)"/gm)].map((m) => m[1]);
+  [...chain].reverse().flatMap((text) =>
+    [...text.matchAll(/^\[\[palettes\]\]\nid = "([a-z0-9_-]+)"/gm)].map((m) => m[1]));
 if (palettes.length === 0) throw new Error(`no palettes for ${theme}: set THEME_PALETTES`);
-export const fontBudget = 1000 * Number(manifest.match(/^font_budget_kb = (\d+)/m)?.[1] ?? 120);
-export const firstWebFont = manifest
-  .match(/^fonts = \[(.*)\]/m)?.[1]
-  .match(/"([a-z0-9-]+)"/g)
+export const fontBudget =
+  1000 * Number(inherited((text) => value(table(text, ''), 'font_budget_kb')) ?? 120);
+export const firstWebFont = inherited((text) => table(text, 'options').match(/^fonts = \[(.*)\]/m)?.[1])
+  ?.match(/"([a-z0-9-]+)"/g)
   .map((f) => f.slice(1, -1))
   .find((f) => !f.startsWith('system-'));
+// Whether the theme's default faces are web fonts (the kernel's are the
+// system sans).
+export const defaultsLoadFonts = ['font_heading', 'font_body']
+  .map((key) => inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans')
+  .some((font) => !font.startsWith('system-'));
 
 // The blog each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
@@ -56,6 +91,23 @@ export const pages = [
 ];
 const blogs = [...new Set(pages.map(([, address]) => new URL(address).hostname))];
 
+// Every spec's page fails its test on any request to a host but the one
+// the page was opened on, whatever the width, scheme or fonts it ran with.
+export const test = base.extend({
+  page: async ({ page }, use) => {
+    const elsewhere = [];
+    page.on('request', (request) => {
+      const target = new URL(request.url());
+      if (['data:', 'blob:', 'about:'].includes(target.protocol)) return;
+      // Opening a page is the one request that sets its host.
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) return;
+      if (target.host !== new URL(page.url()).host) elsewhere.push(request.url());
+    });
+    await use(page);
+    expect(elsewhere, 'requests to another host').toEqual([]);
+  },
+});
+
 export async function open(page, address, shows) {
   const response = await page.goto(address);
   expect(response?.status(), address).toBe(200);
@@ -65,7 +117,8 @@ export async function open(page, address, shows) {
 // Every demo blog the pages are on uses `settings` for the theme, as a save
 // would store them, and serves them before this returns.
 export async function useSettings(settings) {
-  const file = join(mkdtempSync(join(tmpdir(), 'theme-a11y-')), 'settings.json');
+  const scratch = mkdtempSync(join(tmpdir(), 'theme-a11y-'));
+  const file = join(scratch, 'settings.json');
   writeFileSync(file, JSON.stringify(settings));
   // The settings last applied, kept in a file so a new worker (Playwright
   // starts one after a failure) knows them; the seed leaves the defaults.
@@ -74,12 +127,16 @@ export async function useSettings(settings) {
   const changed = JSON.stringify(settings) !== last;
   const before = new Map();
   for (const host of blogs) before.set(host, await sheet(host));
-  for (const host of blogs) {
-    execFileSync(
-      process.env.TROVATO || 'target/debug/trovato',
-      ['theme', 'set', host, theme, '--settings', file],
-      { cwd: root, stdio: 'pipe' },
-    );
+  try {
+    for (const host of blogs) {
+      execFileSync(
+        process.env.TROVATO || 'target/debug/trovato',
+        ['theme', 'set', host, theme, '--settings', file],
+        { cwd: root, stdio: 'pipe' },
+      );
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
   mkdirSync(results, { recursive: true });
   writeFileSync(state, JSON.stringify(settings));
@@ -108,19 +165,6 @@ async function sheet(host) {
   const found = html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
   if (!found) throw new Error(`${host} links no blog stylesheet`);
   return found;
-}
-
-// The requests a page makes to any host but its own.
-export function offOrigin(page, address) {
-  const host = new URL(address).host;
-  const seen = [];
-  page.on('request', (request) => {
-    const target = new URL(request.url());
-    if (!['data:', 'blob:'].includes(target.protocol) && target.host !== host) {
-      seen.push(request.url());
-    }
-  });
-  return seen;
 }
 
 export function record(file, row) {
