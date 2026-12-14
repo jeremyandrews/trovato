@@ -251,15 +251,39 @@ fn title_of(html: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Delete the users this test made (every name starting `{prefix}-`): a test
-/// run leaves nothing behind. Their roles go with the role tracker, their
-/// preferences and role assignments with the account.
-async fn forget(app: &TestApp, prefix: &str) {
-    sqlx::query("DELETE FROM users WHERE name LIKE $1")
-        .bind(format!("{prefix}-%"))
-        .execute(&app.db)
-        .await
-        .expect("delete this test's users");
+/// Delete the account `name` when the running test ends, whether it passed
+/// or failed: a test run leaves nothing behind. Only that one account: a
+/// second copy of the same test running at once (the flake gate runs two)
+/// keeps its own. Their roles go with the role tracker, their preferences
+/// and role assignments with the account.
+fn forget_when_done(app: &TestApp, name: &str) {
+    let db = app.db.clone();
+    let name = name.to_string();
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(name)
+            .execute(&db)
+            .await
+            .expect("delete this test's user");
+    });
+}
+
+/// A site log row as the AI switch writes one (`services::ai_switch`): its
+/// context holds booleans and a number beside the strings, where the kernel's
+/// own rows hold strings only.
+fn switch_shaped_row() -> common::site_log::Row<'static> {
+    common::site_log::Row {
+        level: "warn",
+        log_type: "b602test",
+        message: "AI switch changed",
+        context: serde_json::json!({
+            "level": "emergency",
+            "off": true,
+            "emergency_off": false,
+            "changed_at": 1_765_000_000,
+            "changed_by": "b602",
+        }),
+    }
 }
 
 #[test]
@@ -281,6 +305,7 @@ fn every_admin_page_passes_all_its_interface_text_through_the_translation_functi
         }
         app.ensure_conference_items().await;
         let name = common::username("b199i18n");
+        forget_when_done(app, &name);
         let cookies = app
             .create_and_login_admin(
                 &name,
@@ -289,8 +314,17 @@ fn every_admin_page_passes_all_its_interface_text_through_the_translation_functi
             )
             .await;
 
+        // The site log lists whatever every target wrote; the crawl reads
+        // the log filtered to a row of its own (B602), one written like an
+        // AI switch audit row, its context booleans and a number.
+        let log_marker = common::site_log::marker("b602crawl");
+        common::site_log::own_rows(&app.db, &log_marker, &[switch_shaped_row()]).await;
+
         let mut queue: VecDeque<String> = VecDeque::new();
         queue.push_back("/admin".to_string());
+        // Before any link to the unfiltered log: the log page's shape is
+        // read once, and this is the reading.
+        queue.push_back(common::site_log::page_for(&log_marker, ""));
         for slug in [
             "content",
             "structure",
@@ -354,7 +388,61 @@ fn every_admin_page_passes_all_its_interface_text_through_the_translation_functi
             failures.len(),
             report.join("\n")
         );
-        forget(app, "b199i18n").await;
+    });
+}
+
+/// Every value in a site log row's context reaches the page as data, whatever
+/// its JSON kind (B602). The AI switch writes booleans and a number there;
+/// Tera escapes and marks only a string it prints, so before the template sent
+/// the rest through `json_encode` an AI switch row printed `=false` outside
+/// any marker, and a list in a context went out unescaped. The words people
+/// read stay the same: `emergency_off=false`.
+#[test]
+fn the_site_log_prints_every_context_value_as_escaped_data() {
+    markers_on();
+    run_test(async {
+        let app = shared_app().await;
+        let marker = common::site_log::marker("b602kinds");
+        let mut row = switch_shaped_row();
+        row.context["tags"] = serde_json::json!(["<em>b602</em>", 2]);
+        row.context["nested"] = serde_json::json!({"on": true});
+        common::site_log::own_rows(&app.db, &marker, &[row]).await;
+        let name = common::username("b602log");
+        forget_when_done(app, &name);
+        let cookies = app
+            .create_and_login_admin(
+                &name,
+                "correct-horse-battery-staple",
+                &format!("{name}@test.local"),
+            )
+            .await;
+        let (status, _, html) = get(app, &cookies, &common::site_log::page_for(&marker, "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let shown = i18n::strip_markers(&html);
+        assert!(
+            shown.contains(&format!("AI switch changed {marker}")),
+            "the row is listed: {shown}"
+        );
+        let left = untranslated(&html);
+        assert!(
+            left.is_empty(),
+            "the site log prints text that never passed through t(): {left:?}"
+        );
+        assert!(
+            !shown.contains("<em>b602"),
+            "markup in a context list is escaped: {shown}"
+        );
+        assert!(shown.contains("&lt;em&gt;b602"), "and printed: {shown}");
+        for pair in [
+            "emergency_off=false",
+            "off=true",
+            "changed_at=1765000000",
+            "changed_by=b602",
+            "level=emergency",
+            "nested={&quot;on&quot;:true}",
+        ] {
+            assert!(shown.contains(pair), "{pair} is printed: {shown}");
+        }
     });
 }
 
@@ -431,6 +519,7 @@ fn every_front_end_page_passes_all_its_interface_text_through_the_translation_fu
         }
         app.ensure_conference_items().await;
         let name = common::username("b86bfront");
+        forget_when_done(app, &name);
         let signed_in = app
             .create_and_login_admin(
                 &name,
@@ -505,7 +594,6 @@ fn every_front_end_page_passes_all_its_interface_text_through_the_translation_fu
             .iter()
             .map(|(page, texts)| format!("{page}\n    {}", texts.join("\n    ")))
             .collect();
-        forget(app, "b86bfront").await;
         assert!(
             failures.is_empty(),
             "{} of {pages} front-end page types print text that never passed through t():\n{}",
@@ -637,6 +725,7 @@ fn the_moderation_state_on_an_item_form_is_translated() {
             .await
             .ok();
         let admin = common::username("b199i18nmod");
+        forget_when_done(app, &admin);
         let cookies = app
             .create_and_login_admin(
                 &admin,
@@ -645,7 +734,6 @@ fn the_moderation_state_on_an_item_form_is_translated() {
             )
             .await;
         let (status, _, html) = get(app, &cookies, &format!("/admin/content/add/{name}")).await;
-        forget(app, "b199i18nmod").await;
         sqlx::query("DELETE FROM item_type WHERE type = $1")
             .bind(&name)
             .execute(&app.db)
@@ -669,6 +757,7 @@ fn a_taken_username_is_refused_in_words_translated_before_the_name_goes_in() {
     run_test(async {
         let app = shared_app().await;
         let admin = common::username("b199i18ntaken");
+        forget_when_done(app, &admin);
         let cookies = app
             .create_and_login_admin(
                 &admin,
@@ -697,7 +786,6 @@ fn a_taken_username_is_refused_in_words_translated_before_the_name_goes_in() {
             .await
             .unwrap();
         let html = String::from_utf8_lossy(&bytes).into_owned();
-        forget(app, "b199i18ntaken").await;
         assert_eq!(status, StatusCode::OK, "the form again: {html}");
         let name_as_data = format!("{}{admin}{}", i18n::MARK_DATA_OPEN, i18n::MARK_DATA_CLOSE);
         let refusal = html

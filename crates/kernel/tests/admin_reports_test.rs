@@ -174,37 +174,28 @@ fn the_log_screen_lists_and_filters_entries() {
         let app = shared_app().await;
         let cookies = admin_cookies(app, "b107log").await;
 
-        let tag = Uuid::now_v7().simple().to_string();
-        let now = chrono::Utc::now().timestamp();
-        let record = |level: &'static str, log_type: &str, what: &str| LogRecord {
-            created: now,
+        // Rows of its own, read through the log filtered to them (B602): the
+        // unfiltered first page is the newest 50 rows of every target's.
+        let tag = common::site_log::marker("b107log");
+        let log_type = format!("b107test{}", &tag[tag.len() - 8..]);
+        let row = |level, log_type, message| common::site_log::Row {
             level,
-            log_type: log_type.to_string(),
-            message: format!("{what} {tag}"),
-            context: Default::default(),
+            log_type,
+            message,
+            context: serde_json::json!({}),
         };
-        let log_type = format!("b107test{}", &tag[..8]);
-        system_log::insert(
+        common::site_log::own_rows(
             &app.db,
+            &tag,
             &[
-                record("error", &log_type, "disk on fire"),
-                record("warn", &log_type, "disk getting warm"),
-                record("info", "user", "someone signed in"),
+                row("error", &log_type, "disk on fire"),
+                row("warn", &log_type, "disk getting warm"),
+                row("info", "user", "someone signed in"),
             ],
         )
-        .await
-        .unwrap();
-        let db = app.db.clone();
-        let cleanup_tag = tag.clone();
-        common::defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM system_log WHERE message LIKE $1")
-                .bind(format!("%{cleanup_tag}"))
-                .execute(&db)
-                .await
-                .ok();
-        });
+        .await;
 
-        let (status, html) = get(app, &cookies, "/admin/reports/log").await;
+        let (status, html) = get(app, &cookies, &common::site_log::page_for(&tag, "")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains(&format!("disk on fire {tag}")));
         assert!(html.contains(&format!("disk getting warm {tag}")));
