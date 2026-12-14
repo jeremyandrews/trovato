@@ -108,6 +108,10 @@ pub struct UserContext {
     /// administrator by the column but may do only what `scope` grants. Set only
     /// by [`crate::auth_scope::effective_rights`]; `is_admin` is then `false`.
     admin_ceiling: Option<crate::auth_scope::Scope>,
+
+    /// Whether a credential narrower than `full` limited this context. A
+    /// plugin grant on a comment never opens past it.
+    scope_limited: bool,
 }
 
 impl UserContext {
@@ -122,6 +126,7 @@ impl UserContext {
             roles: vec![crate::models::role::well_known::ANONYMOUS_ROLE_NAME.to_string()],
             name: None,
             admin_ceiling: None,
+            scope_limited: false,
         }
     }
 
@@ -140,6 +145,7 @@ impl UserContext {
             roles: Vec::new(),
             name: None,
             admin_ceiling: None,
+            scope_limited: false,
         }
     }
 
@@ -160,6 +166,7 @@ impl UserContext {
             roles: Vec::new(),
             name: None,
             admin_ceiling: None,
+            scope_limited: false,
         }
     }
 
@@ -181,6 +188,7 @@ impl UserContext {
             roles: Vec::new(),
             name: None,
             admin_ceiling: None,
+            scope_limited: false,
         }
     }
 
@@ -212,6 +220,7 @@ impl UserContext {
     /// answers only for the scope (`None`: for nothing). A context that is not
     /// an administrator is returned unchanged.
     pub(crate) fn limited_to(mut self, ceiling: Option<crate::auth_scope::Scope>) -> Self {
+        self.scope_limited = true;
         if self.is_admin {
             self.is_admin = false;
             self.admin_ceiling = ceiling;
@@ -242,11 +251,40 @@ impl UserContext {
     /// cannot forget it or spell it differently, which is how the two notions
     /// of administrator drifted apart (BL-33).
     pub fn can(&self, permission: &str) -> bool {
-        self.is_admin
-            || self.has_permission(permission)
-            || self
-                .admin_ceiling
-                .is_some_and(|ceiling| crate::auth_scope::scope_grants(ceiling, permission))
+        self.principal()
+            .allows(|p| self.has_permission(p), permission)
+    }
+
+    /// This context as the pure model's principal: the one value
+    /// [`can`](Self::can) asks. Assigned roles and an
+    /// ordinary user's token are not carried: `permissions` is already the
+    /// roles filtered by the scope, so `can` is exact, but `may` and
+    /// `effective_permissions` on this value need the role grants passed in. See [`crate::permission_model`].
+    pub fn principal(&self) -> crate::permission_model::Principal {
+        use crate::permission_model::{Kind, Principal};
+        let kind = if self.background {
+            Kind::Background
+        } else if self.is_admin || self.admin_ceiling.is_some() {
+            Kind::Admin {
+                roles: Default::default(),
+            }
+        } else if self.authenticated {
+            Kind::User {
+                roles: Default::default(),
+            }
+        } else {
+            Kind::Anonymous
+        };
+        let principal = Principal { kind, token: None };
+        match self.admin_ceiling {
+            Some(ceiling) => principal.with_token([ceiling]),
+            None => principal,
+        }
+    }
+
+    /// Whether a credential narrower than `full` limited this context.
+    pub fn is_scope_limited(&self) -> bool {
+        self.scope_limited
     }
 
     /// Whether this user carries the `users.is_admin` column.
