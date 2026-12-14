@@ -289,8 +289,8 @@ bottom, unless the theme's own layout places it with
   labels. A tile in a region the theme does not declare is kept, listed on the
   tiles page as "Not shown by this theme", and drawn again when a theme that
   declares the region is enabled. Switching themes never rewrites a placement.
-- Hosted: tiles stay per blog (`tile.tenant_id`), and the region list is the
-  blog's own theme's.
+- Hosted: tiles stay per site (`tile.tenant_id`), and the region list is the
+  site's own theme's.
 - The stylesheet gives every region a style in light and dark; a test fails a
   theme in the repository that lacks a standard region.
 
