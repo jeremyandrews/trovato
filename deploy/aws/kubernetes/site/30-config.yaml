@@ -20,7 +20,7 @@ data:
   DATABASE_MAX_CONNECTIONS: "10"
   # The load balancer is in the VPC, and Cloudflare is in front of it.
   TRUSTED_PROXIES: "${TRUSTED_PROXIES}"
-  COOKIE_SECURE: "true"
+  COOKIE_SECURE: "always"
   SMTP_HOST: "email-smtp.${AWS_REGION}.amazonaws.com"
   SMTP_PORT: "587"
   SMTP_ENCRYPTION: "starttls"

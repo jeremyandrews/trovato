@@ -9,6 +9,7 @@
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
 mod common;
+mod site_log_rows;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -174,45 +175,38 @@ fn the_log_screen_lists_and_filters_entries() {
         let app = shared_app().await;
         let cookies = admin_cookies(app, "b107log").await;
 
-        let tag = Uuid::now_v7().simple().to_string();
-        let now = chrono::Utc::now().timestamp();
-        let record = |level: &'static str, log_type: &str, what: &str| LogRecord {
-            created: now,
+        // Rows of its own, read through the log filtered to them (B602): the
+        // unfiltered first page is the newest 50 rows of every target's.
+        let tag = site_log_rows::marker("b107log");
+        let log_type = format!("b107test{}", &tag[tag.len() - 8..]);
+        let row = |level, log_type, message| site_log_rows::Row {
             level,
-            log_type: log_type.to_string(),
-            message: format!("{what} {tag}"),
-            context: Default::default(),
+            log_type,
+            message,
+            context: serde_json::json!({}),
         };
-        let log_type = format!("b107test{}", &tag[..8]);
-        system_log::insert(
+        site_log_rows::own_rows(
             &app.db,
+            &tag,
             &[
-                record("error", &log_type, "disk on fire"),
-                record("warn", &log_type, "disk getting warm"),
-                record("info", "user", "someone signed in"),
+                row("error", &log_type, "disk on fire"),
+                row("warn", &log_type, "disk getting warm"),
+                // An error too, so only the type filter can leave it out.
+                row("error", "user", "someone signed in"),
             ],
         )
-        .await
-        .unwrap();
-        let db = app.db.clone();
-        let cleanup_tag = tag.clone();
-        common::defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM system_log WHERE message LIKE $1")
-                .bind(format!("%{cleanup_tag}"))
-                .execute(&db)
-                .await
-                .ok();
-        });
+        .await;
 
-        let (status, html) = get(app, &cookies, "/admin/reports/log").await;
+        let (status, html) = get(app, &cookies, &site_log_rows::page_for(&tag, "")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains(&format!("disk on fire {tag}")));
         assert!(html.contains(&format!("disk getting warm {tag}")));
+        assert!(html.contains(&format!("someone signed in {tag}")));
 
         let (status, html) = get(
             app,
             &cookies,
-            &format!("/admin/reports/log?level=error&type={log_type}"),
+            &site_log_rows::page_for(&tag, &format!("level=error&type={log_type}")),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -338,6 +332,11 @@ fn the_queue_runner_is_set_on_the_cron_report() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_cookies(app, "b341qr").await;
+        // The setting is one row for the whole site: two copies of this test
+        // at once (the flake gate runs two processes) would save over each
+        // other. One holds it, across processes, until its cleanup has put it
+        // back.
+        common::hold_across_processes(&app.db, "queue_runner").await;
         let before = trovato_kernel::models::SiteConfig::get(&app.db, "queue_runner")
             .await
             .expect("read the setting");

@@ -18,6 +18,7 @@
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
 mod common;
+mod site_log_rows;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -251,15 +252,40 @@ fn title_of(html: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Delete the users this test made (every name starting `{prefix}-`): a test
-/// run leaves nothing behind. Their roles go with the role tracker, their
-/// preferences and role assignments with the account.
-async fn forget(app: &TestApp, prefix: &str) {
-    sqlx::query("DELETE FROM users WHERE name LIKE $1")
-        .bind(format!("{prefix}-%"))
-        .execute(&app.db)
-        .await
-        .expect("delete this test's users");
+/// Delete the account `name` when the running test ends, whether it passed
+/// or failed: a test run leaves nothing behind. Only that one account: a
+/// second copy of the same test running at once (the flake gate runs two)
+/// keeps its own. Their roles go with the role tracker, their preferences
+/// and role assignments with the account.
+fn forget_when_done(app: &TestApp, name: &str) {
+    let db = app.db.clone();
+    let name = name.to_string();
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(name)
+            .execute(&db)
+            .await
+            .expect("delete this test's user");
+    });
+}
+
+/// A site log row as the AI switch writes one (`services::ai_switch`): its
+/// context holds booleans, a number and a null (an emergency switch names no
+/// feature) beside the strings, where the kernel's own rows hold strings only.
+fn switch_shaped_row() -> site_log_rows::Row<'static> {
+    site_log_rows::Row {
+        level: "warn",
+        log_type: "b602test",
+        message: "AI switch changed",
+        context: serde_json::json!({
+            "level": "emergency",
+            "feature": null,
+            "off": true,
+            "emergency_off": false,
+            "changed_at": 1_765_000_000,
+            "changed_by": "b602",
+        }),
+    }
 }
 
 #[test]
@@ -281,6 +307,7 @@ fn every_admin_page_passes_all_its_interface_text_through_the_translation_functi
         }
         app.ensure_conference_items().await;
         let name = common::username("b199i18n");
+        forget_when_done(app, &name);
         let cookies = app
             .create_and_login_admin(
                 &name,
@@ -289,8 +316,17 @@ fn every_admin_page_passes_all_its_interface_text_through_the_translation_functi
             )
             .await;
 
+        // The site log lists whatever every target wrote; the crawl reads
+        // the log filtered to a row of its own (B602), one written like an
+        // AI switch audit row, its context booleans and a number.
+        let log_marker = site_log_rows::marker("b602crawl");
+        site_log_rows::own_rows(&app.db, &log_marker, &[switch_shaped_row()]).await;
+
         let mut queue: VecDeque<String> = VecDeque::new();
         queue.push_back("/admin".to_string());
+        // Before any link to the unfiltered log: the log page's shape is
+        // read once, and this is the reading.
+        queue.push_back(site_log_rows::page_for(&log_marker, ""));
         for slug in [
             "content",
             "structure",
@@ -354,7 +390,147 @@ fn every_admin_page_passes_all_its_interface_text_through_the_translation_functi
             failures.len(),
             report.join("\n")
         );
-        forget(app, "b199i18n").await;
+    });
+}
+
+/// Every value in a site log row's context reaches the page as data, whatever
+/// its JSON kind (B602). The AI switch writes booleans and a number there;
+/// Tera escapes and marks only a string it prints, so before the template sent
+/// the rest through `json_encode` an AI switch row printed `=false` outside
+/// any marker, and a list in a context went out unescaped. The words people
+/// read stay the same: `emergency_off=false`.
+#[test]
+fn the_site_log_prints_every_context_value_as_escaped_data() {
+    markers_on();
+    run_test(async {
+        let app = shared_app().await;
+        let marker = site_log_rows::marker("b602kinds");
+        let mut row = switch_shaped_row();
+        row.context["tags"] = serde_json::json!(["<em>b602</em>", 2]);
+        row.context["nested"] = serde_json::json!({"on": true});
+        site_log_rows::own_rows(&app.db, &marker, &[row]).await;
+        let name = common::username("b602log");
+        forget_when_done(app, &name);
+        let cookies = app
+            .create_and_login_admin(
+                &name,
+                "correct-horse-battery-staple",
+                &format!("{name}@test.local"),
+            )
+            .await;
+        let (status, _, html) = get(app, &cookies, &site_log_rows::page_for(&marker, "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let shown = i18n::strip_markers(&html);
+        assert!(
+            shown.contains(&format!("AI switch changed {marker}")),
+            "the row is listed: {shown}"
+        );
+        let left = untranslated(&html);
+        assert!(
+            left.is_empty(),
+            "the site log prints text that never passed through t(): {left:?}"
+        );
+        assert!(
+            !shown.contains("<em>b602"),
+            "markup in a context list is escaped: {shown}"
+        );
+        assert!(shown.contains("&lt;em&gt;b602"), "and printed: {shown}");
+        for pair in [
+            "emergency_off=false",
+            "off=true",
+            "changed_at=1765000000",
+            "changed_by=b602",
+            "level=emergency",
+            "nested={&quot;on&quot;:true}",
+            // A null (an emergency switch names no feature) prints nothing.
+            "feature=</span>",
+        ] {
+            assert!(shown.contains(pair), "{pair} is printed: {shown}");
+        }
+    });
+}
+
+/// The inline comment form's reply bar ("Replying to comment", its Cancel
+/// button) is interface text built in Rust, translated before it goes in
+/// (B602). The front-end crawl reaches an item with comments open only when
+/// some other target has left one behind, which is how a database the suite
+/// had filled once showed the bar's words untranslated; this item is the
+/// test's own.
+#[test]
+fn the_comment_reply_bar_is_translated() {
+    markers_on();
+    run_test(async {
+        let app = shared_app().await;
+        common::ensure_plugin_tables(app, "trovato_comments");
+        app.ensure_plugin_enabled("trovato_comments").await;
+        let name = format!(
+            "b602cmt{}",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        );
+        // Removed with its cache entry: the registry keeps a type until told
+        // otherwise, and the admin crawl running beside this test lists every
+        // type it holds.
+        let db = app.db.clone();
+        let types = app.state.clone();
+        let owned = name.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(&owned)
+                .execute(&db)
+                .await
+                .expect("remove this test's item type");
+            types.content_types().invalidate(&owned);
+        });
+        app.state
+            .content_types()
+            .create(&name, &name, None, serde_json::json!({ "fields": [] }))
+            .await
+            .expect("create this test's item type");
+        let system = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let item = app
+            .state
+            .items()
+            .create(
+                trovato_kernel::models::CreateItem {
+                    item_type: name.clone(),
+                    title: format!("Comment bar {name}"),
+                    author_id: uuid::Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({})),
+                    stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &system,
+            )
+            .await
+            .expect("create this test's item")
+            .id;
+        let items = app.state.clone();
+        common::defer_cleanup(move || async move {
+            items.items().delete(item, &system).await.ok();
+        });
+        let admin = common::username("b602cmt");
+        forget_when_done(app, &admin);
+        let cookies = app
+            .create_and_login_admin(
+                &admin,
+                "correct-horse-battery-staple",
+                &format!("{admin}@test.local"),
+            )
+            .await;
+        let (status, _, html) = get(app, &cookies, &format!("/item/{item}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains(r#"id="replying-to""#),
+            "the inline comment form and its reply bar: {html}"
+        );
+        assert_eq!(untranslated(&without_snippets(&html)), Vec::<String>::new());
     });
 }
 
@@ -431,6 +607,7 @@ fn every_front_end_page_passes_all_its_interface_text_through_the_translation_fu
         }
         app.ensure_conference_items().await;
         let name = common::username("b86bfront");
+        forget_when_done(app, &name);
         let signed_in = app
             .create_and_login_admin(
                 &name,
@@ -505,7 +682,6 @@ fn every_front_end_page_passes_all_its_interface_text_through_the_translation_fu
             .iter()
             .map(|(page, texts)| format!("{page}\n    {}", texts.join("\n    ")))
             .collect();
-        forget(app, "b86bfront").await;
         assert!(
             failures.is_empty(),
             "{} of {pages} front-end page types print text that never passed through t():\n{}",
@@ -637,6 +813,7 @@ fn the_moderation_state_on_an_item_form_is_translated() {
             .await
             .ok();
         let admin = common::username("b199i18nmod");
+        forget_when_done(app, &admin);
         let cookies = app
             .create_and_login_admin(
                 &admin,
@@ -645,7 +822,6 @@ fn the_moderation_state_on_an_item_form_is_translated() {
             )
             .await;
         let (status, _, html) = get(app, &cookies, &format!("/admin/content/add/{name}")).await;
-        forget(app, "b199i18nmod").await;
         sqlx::query("DELETE FROM item_type WHERE type = $1")
             .bind(&name)
             .execute(&app.db)
@@ -669,6 +845,7 @@ fn a_taken_username_is_refused_in_words_translated_before_the_name_goes_in() {
     run_test(async {
         let app = shared_app().await;
         let admin = common::username("b199i18ntaken");
+        forget_when_done(app, &admin);
         let cookies = app
             .create_and_login_admin(
                 &admin,
@@ -697,7 +874,6 @@ fn a_taken_username_is_refused_in_words_translated_before_the_name_goes_in() {
             .await
             .unwrap();
         let html = String::from_utf8_lossy(&bytes).into_owned();
-        forget(app, "b199i18ntaken").await;
         assert_eq!(status, StatusCode::OK, "the form again: {html}");
         let name_as_data = format!("{}{admin}{}", i18n::MARK_DATA_OPEN, i18n::MARK_DATA_CLOSE);
         let refusal = html
