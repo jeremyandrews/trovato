@@ -1,0 +1,70 @@
+// The structure a screen reader user moves by (docs/design/themes.md,
+// "Structure for assistive technology"): one h1, the landmarks, the skip
+// link first, `lang` and `dir`, comment replies nested in their parent's
+// list, no caption repeated as alt text, and no text drawn over an image.
+import { test, expect } from '@playwright/test';
+import { open, pages } from './demo.mjs';
+
+for (const [name, address, shows] of pages) {
+  test(`${name} has the structure`, async ({ page }) => {
+    await open(page, address, shows);
+    await expect(page.locator('h1')).toHaveCount(1);
+    await expect(page.getByRole('banner')).toHaveCount(1);
+    await expect(page.getByRole('main')).toHaveCount(1);
+    await expect(page.getByRole('contentinfo')).toHaveCount(1);
+    for (const nav of await page.getByRole('navigation').all()) {
+      await expect(nav).toHaveAttribute('aria-label', /\S/);
+    }
+    await expect(page.locator('html')).toHaveAttribute('lang', /^[a-z]{2}/);
+    await expect(page.locator('html')).toHaveAttribute('dir', /^(ltr|rtl)$/);
+
+    // First in the tab order, whatever field a form focuses on load.
+    const first = page
+      .locator('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])')
+      .first();
+    await expect(first).toHaveAttribute('href', '#main-content');
+    await first.focus();
+    await expect(first).toBeInViewport();
+
+    const { repeated, covered } = await page.evaluate(() => {
+      const images = [...document.images].filter((img) => img.checkVisibility());
+      const repeated = images
+        .filter((img) => {
+          const caption = img.closest('figure')?.querySelector('figcaption')?.textContent.trim();
+          return caption && caption === img.alt.trim();
+        })
+        .map((img) => img.src);
+      const boxes = images.map((img) => img.getBoundingClientRect());
+      const covered = [];
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+        if (!text.textContent.trim() || !text.parentElement.checkVisibility()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        for (const r of range.getClientRects()) {
+          if (boxes.some((b) => r.left < b.right && b.left < r.right && r.top < b.bottom && b.top < r.bottom)) {
+            covered.push(text.textContent.trim().slice(0, 40));
+          }
+        }
+      }
+      return { repeated, covered };
+    });
+    expect(repeated, 'captions repeated as alt').toEqual([]);
+    expect(covered, 'text over an image').toEqual([]);
+  });
+}
+
+test('replies nest in their parent comment list', async ({ page }) => {
+  const [, address, shows] = pages.find(([name]) => name === 'thread');
+  await open(page, address, shows);
+  // The six deep thread: depth 5's comment sits five reply lists down.
+  const deepest = page.locator('.comment--depth-5');
+  await expect(deepest).toHaveCount(1);
+  expect(
+    await deepest.evaluate((el) => {
+      let lists = 0;
+      for (let at = el; at; at = at.parentElement) lists += at.matches('ol.comments__replies');
+      return [lists, !!el.closest('ol.comments__list')];
+    }),
+  ).toEqual([5, true]);
+});
