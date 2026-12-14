@@ -149,7 +149,10 @@ Public, `public.ecr.aws/docker/library/<name>:<tag>`, which serves the same
 manifest digests under the same tags and needs no account; other images come
 from their publisher's own registry (Trivy from `ghcr.io/aquasecurity`,
 tflint from `ghcr.io/terraform-linters`, MinIO from `cgr.dev`).
-`pgvector/pgvector` is published only to Docker Hub and is the one exception.
+Two images are published only to Docker Hub and stay there:
+`pgvector/pgvector` and the BuildKit builder the Cluster job's
+`docker/setup-buildx-action` starts (`moby/buildkit:buildx-stable-1`, named
+in the step so the check sees it).
 `scripts/ci-check-image-registries.py`, the Format job's first step, fails
 on any other Docker Hub reference in a workflow, the cluster compose file
 or a CI script; an image with no mirror goes on its allowlist with the

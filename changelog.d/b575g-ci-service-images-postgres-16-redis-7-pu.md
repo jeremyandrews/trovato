@@ -11,6 +11,7 @@ existing `BASE_REGISTRY` argument for the build) and from Aqua Security's
 GHCR for Trivy, with the same tags and the same manifest digests. A new
 check, `scripts/ci-check-image-registries.py`, run first in the Format job
 and by `scripts/pre-commit-check.sh`, fails when a workflow, the cluster
-compose file or a CI script names a Docker Hub image again. `pgvector/pgvector`
-is the one image left on Docker Hub, on the check's allowlist, because its
-publisher pushes it nowhere else.
+compose file or a CI script names a Docker Hub image again. Two images
+stay on Docker Hub, on the check's allowlist, because their publishers push
+them nowhere else: `pgvector/pgvector` and the Cluster build's BuildKit
+builder, `moby/buildkit:buildx-stable-1`.

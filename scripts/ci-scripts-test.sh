@@ -2027,6 +2027,26 @@ expect "registries: a build from the mirror passes" 0 reg '      - uses: docker/
         with:
           build-args: BASE_REGISTRY=public.ecr.aws/docker/library
       - run: true'
+expect "registries: a flow style image fails" 1 reg 'services: { redis: { image: redis:7 } }'
+expect "registries: a quoted key fails" 1 reg '  "image": "postgres:16"'
+expect "registries: a lower case *_image key fails" 1 reg '        pg_image: [postgres:16]'
+expect "registries: registry.hub.docker.com fails" 1 reg 'y: registry.hub.docker.com/library/redis:7'
+expect "registries: docker run after an assignment fails" 1 reg 'X=1 docker run redis:7'
+expect "registries: docker run under timeout fails" 1 reg 'timeout 60 docker run --rm redis:7'
+expect "registries: docker pull under nohup fails" 1 reg 'nohup docker pull redis:7'
+expect "registries: setup-buildx without a builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+      - run: true'
+expect "registries: a Docker Hub builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:latest'
+expect "registries: the allowlisted builder image passes" 0 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1'
+expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker'
+expect "registries: a value flag is not the image" 0 reg 'docker run --pids-limit 100 --rm public.ecr.aws/docker/library/redis:7'
+expect "registries: a Docker action Dockerfile passes" 0 reg '  image: Dockerfile'
 expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
 expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
 expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'

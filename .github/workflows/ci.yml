@@ -1739,7 +1739,12 @@ jobs:
           # shellcheck disable=SC2016 # expanded by the inner shell, on purpose
           nohup sh -c 'cargo nextest run -p trovato-kernel --test cluster_test --no-run; \
             echo $? > "$RUNNER_TEMP/cluster-test-build.rc"' > "$RUNNER_TEMP/cluster-test-build.log" 2>&1 &
+      # The builder's own image, named so the registry guard sees it: the
+      # action's default, and on Docker Hub alone (allowlisted in
+      # scripts/ci-check-image-registries.py).
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1
       # The dependency layer (the Dockerfile's `cook` stage) is the one layer
       # worth caching, and this step, on its own, is what writes it: only that
       # stage goes into the cache. Written on pushes to main alone, which every

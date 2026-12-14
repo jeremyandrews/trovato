@@ -22,7 +22,10 @@ Where references are looked for:
   * shell or YAML assignments to a name containing IMAGE;
   * any `docker.io/...` or bare `library/...` text outside a comment;
   * every `docker/build-push-action` step must pass a `BASE_REGISTRY`
-    build argument that is not Docker Hub, since the Dockerfile's default is.
+    build argument that is not Docker Hub, since the Dockerfile's default is;
+  * every `docker/setup-buildx-action` step names its builder image
+    (`driver-opts: image=...`) or uses `driver: docker`, since the action's
+    default builder image comes from Docker Hub.
 
     ./scripts/ci-check-image-registries.py              # the repository
     ./scripts/ci-check-image-registries.py FILE ...     # just these files
@@ -41,17 +44,22 @@ ALLOWED = {
     "no ECR Public or GHCR copy exists (checked 2026-12-14)",
     "pgvector/pgvector:pg17": "pgvector publishes its images only to Docker Hub: "
     "no ECR Public or GHCR copy exists (checked 2026-12-14)",
+    "moby/buildkit:buildx-stable-1": "docker/setup-buildx-action's builder "
+    "image; BuildKit publishes it only to Docker Hub (GHCR answers 403, no "
+    "ECR Public copy from its publisher, checked 2026-12-14)",
     "trovato-cluster:local": "built and loaded in the Cluster job itself; "
     "`docker compose up --no-build` never pulls it",
 }
 
-# Files whose build-push-action steps need not set BASE_REGISTRY, and why.
+# Files whose image builds (build-push-action's BASE_REGISTRY, setup-buildx's
+# builder image) this check leaves alone, and why.
 BUILD_ARG_EXEMPT = {
     "docker-publish.yml": "builds the published release image, which keeps "
-    "the Dockerfile's default (its outage path is deploy/aws/README.md)",
+    "the Dockerfile's default (its outage path is deploy/aws/README.md); no "
+    "test job runs it",
 }
 
-HUB_HOSTS = {"docker.io", "index.docker.io", "registry-1.docker.io"}
+HUB_HOSTS = {"docker.io", "index.docker.io", "registry-1.docker.io", "registry.hub.docker.com"}
 
 
 def default_files():
@@ -75,6 +83,9 @@ def registry_of(ref):
     if ref.startswith("docker://"):
         ref = ref[len("docker://"):]
     if not ref or "$" in ref or "{{" in ref:
+        return None
+    # A Docker action's `runs: image: Dockerfile` builds, it does not pull.
+    if ref == "Dockerfile" or ref.endswith("/Dockerfile"):
         return None
     first, sep, _ = ref.partition("/")
     if not sep:
@@ -127,13 +138,16 @@ VALUE_FLAGS = {
     "--dns-search", "--dns-option", "--link", "--stop-signal", "--stop-timeout",
     "--runtime", "--cgroupns", "--cgroup-parent", "--ipc", "--pid", "--userns", "--uts",
     "--expose", "--group-add", "--sysctl", "--storage-opt", "--isolation",
-    "--detach-keys", "--network-alias", "--annotation",
+    "--detach-keys", "--network-alias", "--annotation", "--pids-limit",
+    "--memory-reservation", "--health-start-interval", "--oom-score-adj", "--cpu-period",
+    "--cpu-quota", "--blkio-weight", "--mac-address", "--domainname", "--kernel-memory",
 }
 # `docker pull -a` is --all-tags, not --attach.
 PULL_BOOL_FLAGS = {"-a", "--all-tags", "-q", "--quiet", "--disable-content-trust"}
 # Only where a command starts: `echo "docker pull failed"` names no image.
 DOCKER_CMD = re.compile(
-    r"(?:^|[;&|(!{]|\$\(|`|\b(?:if|then|do|else|elif|exec|sudo|time|run:|-)\s)\s*"
+    r"(?:^|[;&|(!{]|\$\(|`|\b(?:if|then|do|else|elif|exec|sudo|time|nohup|env|run:|-)\s"
+    r"|\btimeout\s+\S+\s|\b[A-Za-z_][A-Za-z0-9_]*=\S*\s)\s*"
     r"docker\s+(?:container\s+(run|create)|image\s+(pull)|(run|create|pull))\b(.*)"
 )
 
@@ -165,13 +179,15 @@ def docker_command_images(line):
     return []
 
 
-IMAGE_KEY = re.compile(r"^\s*(?:-\s+)?(image|container):\s*(\S.*?)\s*$")
+IMAGE_KEY = re.compile(r"^\s*(?:-\s+)?['\"]?(image|container)['\"]?:\s*(\S.*?)\s*$")
+DRIVER_IMAGE = re.compile(r"\bdriver-opts:.*?\bimage=([^\s,'\"]+)")
+FLOW_IMAGE = re.compile(r"[{,]\s*['\"]?image['\"]?:\s*([^,}\s]+)")
 USES_DOCKER = re.compile(r"\buses:\s*['\"]?(docker://[^\s'\"]+)")
 IMAGE_ASSIGN = re.compile(
-    r"\b[A-Z0-9_]*IMAGE[A-Z0-9_]*\s*(?:=|:\s)\s*['\"]?([^\s'\"]+)"
+    r"\b[A-Za-z0-9_]*(?:IMAGE|_image)[A-Za-z0-9_]*['\"]?\s*(?:=|:\s)\s*\[?['\"]?([^\s'\",\]]+)"
 )
 HUB_TEXT = re.compile(
-    r"(?<![\w./-])(?:(?:index\.|registry-1\.)?docker\.io/[\w./:@-]+|library/[a-z0-9][\w./:@-]*)"
+    r"(?<![\w./-])(?:(?:index\.|registry-1\.|registry\.hub\.)?docker\.(?:io|com)/[\w./:@-]+|library/[a-z0-9][\w./:@-]*)"
 )
 
 
@@ -194,6 +210,10 @@ def check_file(path, rel):
         m = IMAGE_KEY.match(line)
         if m and not m.group(2).startswith(("|", ">", "{")):
             consider(n, m.group(2), f"{m.group(1)}:")
+        for m in DRIVER_IMAGE.finditer(line):
+            consider(n, m.group(1), "buildx driver image")
+        for m in FLOW_IMAGE.finditer(line):
+            consider(n, m.group(1), "image:")
         for m in USES_DOCKER.finditer(line):
             consider(n, m.group(1), "uses:")
         for ref in docker_command_images(line):
@@ -208,6 +228,7 @@ def check_file(path, rel):
 
     if path.name not in BUILD_ARG_EXEMPT:
         problems += check_build_args(text, rel)
+        problems += check_buildx_builder(text, rel)
     return problems, seen
 
 
@@ -233,6 +254,26 @@ def check_build_args(text, rel):
                             "BASE_REGISTRY build argument (the Dockerfile defaults to Docker Hub)")
         elif registry_of(m.group(1) + "/x:y") in HUB_HOSTS:
             problems.append(f"{rel}:{i + 1}: BASE_REGISTRY={m.group(1)} is Docker Hub")
+    return problems
+
+
+def check_buildx_builder(text, rel):
+    """setup-buildx-action pulls a BuildKit image unless told which (or driver: docker)."""
+    problems = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not re.search(r"\buses:\s*['\"]?docker/setup-buildx-action@", line):
+            continue
+        body = "\n".join(strip_comment(s) for s in lines[i:i + 12])
+        step = body.split("\n- ", 1)[0]
+        nxt = re.search(r"\n\s*- (?:uses|name|run|id|if):", step)
+        if nxt:
+            step = step[:nxt.start()]
+        if re.search(r"\bdriver:\s*docker\s*$", step, re.M):
+            continue
+        if not re.search(r"driver-opts:.*\bimage=\S", step, re.S):
+            problems.append(f"{rel}:{i + 1}: docker/setup-buildx-action without "
+                            "driver-opts image=...: it pulls moby/buildkit from Docker Hub unseen")
     return problems
 
 
