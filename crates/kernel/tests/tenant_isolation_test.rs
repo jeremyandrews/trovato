@@ -12692,8 +12692,9 @@ fn a_blog_import_skips_what_only_the_network_holds() {
     });
 }
 
-/// Under `--blog`, a file whose id or key another blog or the network holds
-/// is refused: the import fails naming it, and nothing at all is written.
+/// Under `--blog`, a file whose key another blog or the network holds is
+/// refused: the import fails naming it, and nothing at all is written. (A
+/// UUID another blog holds is remapped instead: the BG43b rows below.)
 #[test]
 fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
     run_test(async {
@@ -12724,14 +12725,16 @@ fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
             .iter()
             .filter(|r| !r.file.starts_with("item_type.") && !r.file.starts_with("text_format."))
             .filter(|r| !r.file.starts_with("variable."))
+            // Keyed by a UUID another blog holds: remapped, not refused.
+            .filter(|r| !["item.", "url_alias.", "menu_link."].iter().any(|p| r.file.starts_with(p)))
             .map(|r| {
-                let mut content = r.content.clone();
-                // Of a type A sees, so only the id stops it.
-                if r.file.starts_with("item.") {
-                    content["type"] = json!(ITEM_TYPE);
-                    content["fields"] = json!({});
-                }
-                (r.file.clone(), content, HELD)
+                // A tag's id is remapped, and its category is B's, so A has none.
+                let refusal = match r.file.split('.').next() {
+                    Some("tile") => "tile machine name",
+                    Some("tag") => "not found in import set or database",
+                    _ => HELD,
+                };
+                (r.file.clone(), r.content.clone(), refusal)
             })
             .collect();
         taken.push((

@@ -1113,6 +1113,8 @@ async fn remap_ids(
     Ok(())
 }
 
+// A fixed pattern, valid as written.
+#[allow(clippy::expect_used)]
 static UUID_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
         .expect("a fixed pattern")
