@@ -252,9 +252,10 @@ pub async fn export_books(pool: &PgPool) -> Result<Vec<Value>> {
     .await
     .context("failed to read the outlines")?;
 
-    // Parents first: from each root, its children in order, and so on. A page
-    // unreachable from a root (its parent is gone) is written last, as the
-    // plugin lists such a page: as a page of its own book.
+    // Parents first: from each top level page, its children in order, and so
+    // on. A page that no top level page reaches (its parent is not a Live item
+    // of this site, or a cycle) is left out, and so is a book whose root is
+    // left out: a record never names an item the file does not carry.
     let mut children: std::collections::HashMap<Uuid, Vec<usize>> =
         std::collections::HashMap::new();
     for (i, (_, _, parent, _)) in places.iter().enumerate() {
@@ -282,7 +283,12 @@ pub async fn export_books(pool: &PgPool) -> Result<Vec<Value>> {
             }
         }
     }
-    order.extend((0..places.len()).filter(|i| !placed[*i]));
+    let roots_in: std::collections::HashSet<Uuid> = order
+        .iter()
+        .filter(|i| places[**i].2.is_none() && places[**i].0 == places[**i].1)
+        .map(|i| places[*i].0)
+        .collect();
+    order.retain(|i| roots_in.contains(&places[*i].1));
 
     let ids: Vec<Uuid> = places.iter().map(|p| p.0).collect();
     let rows: Vec<ItemRow> = sqlx::query_as(

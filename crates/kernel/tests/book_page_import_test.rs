@@ -435,7 +435,7 @@ fn an_outline_imports_shows_its_navigation_and_a_rerun_changes_nothing() {
         // section, the up link the root, and the tree lists its children.
         let (status, html) = page_html(w.app, &w.host_one, outline.ids[1]).await;
         assert_eq!(status, StatusCode::OK, "{html}");
-        assert_eq!(link(&html, "prev"), Some(outline.ids[0]));
+        assert_eq!(link(&html, "prev"), Some(outline.ids[0]), "{html}");
         assert_eq!(link(&html, "up"), Some(outline.ids[0]));
         assert_eq!(link(&html, "next"), Some(outline.ids[4]));
         for child in ["Section A1", "Section A2"] {
@@ -507,10 +507,14 @@ fn deleting_a_page_reparents_its_children() {
         .expect("delete the place");
         assert_eq!(gone.of("book_page").deleted, 1, "{gone:?}");
         let rows = stored(w.app, &[c, c1, c2]).await;
-        assert!(rows.iter().all(|r| r.0 != c), "the place is gone: {rows:?}");
-        assert!(
-            rows.iter().all(|r| r.2 == Some(root)),
-            "the children went up: {rows:?}"
+        assert_eq!(
+            rows.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(),
+            {
+                let mut want = vec![(c1, Some(root)), (c2, Some(root))];
+                want.sort();
+                want
+            },
+            "the place is gone and both children went up: {rows:?}"
         );
         let item_left: Option<i32> = sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1")
             .bind(c)
@@ -753,4 +757,102 @@ async fn trovato(
             String::from_utf8_lossy(&out.stderr)
         ),
     )
+}
+
+/// A page with no parent in a book it does not root is a top level page, as
+/// the place screen writes one: it imports, and exports and imports again as
+/// no change. A later record that removes the book's root, taking pages this
+/// file placed with it, is refused at the line of the page it erased.
+#[test]
+fn a_top_level_page_imports_and_a_later_removal_of_its_book_is_refused() {
+    run_test(async {
+        let w = world().await;
+        let (root, top, extra) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        forget(w.app, &[root, top, extra]);
+        let mut file = vec![
+            item_line(root, "Book root"),
+            item_line(top, "Top level page"),
+            book_line(root, root, None, 0),
+            book_line(top, root, None, 5),
+        ];
+        let report = run_import(w.app, w.one, &file).await.expect("import");
+        assert_eq!(report.of("book_page").created, 2, "{report:?}");
+        let again = run_import(w.app, w.one, &file).await.expect("rerun");
+        assert_eq!(again.changes(), 0, "{again:?}");
+
+        // A new page in the existing book, then the book's root removed.
+        file = vec![
+            item_line(extra, "Placed, then erased"),
+            book_line(extra, root, Some(root), 1),
+            json!({"type": "delete", "kind": "book_page", "id": root}),
+        ];
+        let message = format!("{:#}", run_import(w.app, w.one, &file).await.unwrap_err());
+        assert!(
+            message.contains("line 2:"),
+            "names the placement: {message}"
+        );
+        assert_eq!(stored(w.app, &[extra]).await.len(), 0);
+        assert_eq!(stored(w.app, &[root, top]).await.len(), 2);
+    });
+}
+
+/// Export writes only pages whose book root and parent it also writes: a
+/// page under a parent that is no longer an item is left out, not named by a
+/// parent the file does not carry.
+#[test]
+fn an_export_leaves_out_a_page_whose_parent_is_gone() {
+    run_test(async {
+        let w = world().await;
+        let (root, gone, orphan) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        forget(w.app, &[root, gone, orphan]);
+        run_import(
+            w.app,
+            w.one,
+            &[
+                item_line(root, "Kept root"),
+                item_line(gone, "Soon gone"),
+                item_line(orphan, "Under the gone"),
+                book_line(root, root, None, 0),
+                book_line(gone, root, Some(root), 0),
+                book_line(orphan, root, Some(gone), 0),
+            ],
+        )
+        .await
+        .expect("import");
+        // An ordinary item delete leaves the outline row behind.
+        for sql in [
+            "UPDATE item SET current_revision_id = NULL WHERE id = $1",
+            "DELETE FROM item_revision WHERE item_id = $1",
+            "DELETE FROM item WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(gone)
+                .execute(&w.app.db)
+                .await
+                .unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let file = dir.join("books.ndjson");
+        let ran = trovato(
+            &dir,
+            &["export", "books", "--blog", &w.one_machine, "-o"],
+            &file,
+        )
+        .await;
+        assert!(ran.0, "export failed: {}", ran.1);
+        let exported: Vec<Value> = std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let pages: Vec<&Value> = exported
+            .iter()
+            .filter(|r| r["type"] == "book_page")
+            .collect();
+        assert_eq!(pages.len(), 1, "{exported:?}");
+        assert_eq!(pages[0]["item"], json!(root));
+        assert!(exported.iter().all(|r| r["id"] != json!(orphan)));
+    });
 }

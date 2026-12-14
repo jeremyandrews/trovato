@@ -41,12 +41,26 @@ async fn require_plugin(run: &mut Run<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Whether the plugin's table exists (its migration has run).
+/// Whether the plugin's table exists (its migration has run). Asked once per
+/// run; when the table exists the run also takes the outline lock, held to the
+/// end of the transaction, so two imports never move pages of one book against
+/// each other's view of the tree and commit a cycle.
 async fn table_exists(run: &mut Run<'_>) -> Result<bool> {
-    sqlx::query_scalar("SELECT to_regclass('book_page') IS NOT NULL")
+    if let Some(found) = run.book_table {
+        return Ok(found);
+    }
+    let found: bool = sqlx::query_scalar("SELECT to_regclass('book_page') IS NOT NULL")
         .fetch_one(&mut *run.tx)
         .await
-        .context("failed to look for the book_page table")
+        .context("failed to look for the book_page table")?;
+    if found {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('trovato_book.outline'))")
+            .execute(&mut *run.tx)
+            .await
+            .context("failed to take the outline lock")?;
+    }
+    run.book_table = Some(found);
+    Ok(found)
 }
 
 /// Refuse an id that is not an item of the run's site (stored, or written by
@@ -87,14 +101,10 @@ pub(crate) async fn import_book_page(run: &mut Run<'_>, r: BookPageRecord) -> Re
             anyhow::bail!("item {} is its own parent: that is a cycle", r.item);
         }
     }
-    match (r.item == r.book, r.parent) {
-        (true, Some(_)) => anyhow::bail!("the root of a book has no parent"),
-        (false, None) => anyhow::bail!(
-            "a page with no parent must be its book's root, and item {} is not book {}",
-            r.item,
-            r.book
-        ),
-        _ => {}
+    // A page with no parent in a book it does not root is a top level page, as
+    // the plugin's place screen writes for a blank parent.
+    if r.item == r.book && r.parent.is_some() {
+        anyhow::bail!("the root of a book has no parent");
     }
 
     let wanted = Place {
@@ -103,9 +113,10 @@ pub(crate) async fn import_book_page(run: &mut Run<'_>, r: BookPageRecord) -> Re
         weight: r.weight,
     };
     let stored: Option<Place> = sqlx::query_as(
-        "SELECT book_id, parent_item_id, weight FROM book_page WHERE item_id = $1 FOR UPDATE",
+        "SELECT book_id, parent_item_id, weight FROM book_page WHERE item_id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.item)
+    .bind(run.tenant)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the page")?;
@@ -174,9 +185,10 @@ pub(crate) async fn forget_item(run: &mut Run<'_>, item: Uuid) -> Result<()> {
 /// outline.
 async fn remove_page(run: &mut Run<'_>, item: Uuid) -> Result<bool> {
     let place: Option<Place> = sqlx::query_as(
-        "SELECT book_id, parent_item_id, weight FROM book_page WHERE item_id = $1 FOR UPDATE",
+        "SELECT book_id, parent_item_id, weight FROM book_page WHERE item_id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(item)
+    .bind(run.tenant)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the page")?;
@@ -185,23 +197,26 @@ async fn remove_page(run: &mut Run<'_>, item: Uuid) -> Result<bool> {
     };
     match place.parent_item_id {
         None => {
-            sqlx::query("DELETE FROM book_page WHERE book_id = $1::uuid")
+            sqlx::query("DELETE FROM book_page WHERE book_id = $1::uuid AND tenant_id = $2")
                 .bind(place.book_id)
+                .bind(run.tenant)
                 .execute(&mut *run.tx)
                 .await
                 .context("failed to remove the book")?;
         }
         Some(parent) => {
             sqlx::query(
-                "UPDATE book_page SET parent_item_id = $1::uuid WHERE parent_item_id = $2::uuid",
+                "UPDATE book_page SET parent_item_id = $1::uuid WHERE parent_item_id = $2::uuid AND tenant_id = $3",
             )
             .bind(parent)
             .bind(item)
+            .bind(run.tenant)
             .execute(&mut *run.tx)
             .await
             .context("failed to reparent the page's children")?;
-            sqlx::query("DELETE FROM book_page WHERE item_id = $1::uuid")
+            sqlx::query("DELETE FROM book_page WHERE item_id = $1::uuid AND tenant_id = $2")
                 .bind(item)
+                .bind(run.tenant)
                 .execute(&mut *run.tx)
                 .await
                 .context("failed to remove the page")?;
@@ -237,9 +252,11 @@ async fn verify_inner(
     // them now: the file's own records and what was stored already.
     let rows: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT item_id, book_id, parent_item_id FROM book_page \
-         WHERE book_id IN (SELECT book_id FROM book_page WHERE item_id = ANY($1))",
+         WHERE tenant_id = $2 \
+         AND book_id IN (SELECT book_id FROM book_page WHERE item_id = ANY($1))",
     )
     .bind(&items)
+    .bind(run.tenant)
     .fetch_all(&mut *run.tx)
     .await
     .map_err(read)?;
@@ -258,9 +275,13 @@ async fn verify_inner(
     .await
     .map_err(read)?;
 
+    let mut sound: HashSet<Uuid> = HashSet::new();
     for (line, item) in pages {
         let Some((book, parent)) = by_item.get(item).copied() else {
-            continue;
+            return Err((
+                *line,
+                format!("item {item} is in no outline: a later record removed its place"),
+            ));
         };
         let root_is_a_root = by_item
             .get(&book)
@@ -298,6 +319,9 @@ async fn verify_inner(
         let mut seen = HashSet::from([*item]);
         let mut at = parent;
         while let Some(page) = at {
+            if sound.contains(&page) {
+                break;
+            }
             if !seen.insert(page) {
                 return Err((
                     *line,
@@ -306,6 +330,7 @@ async fn verify_inner(
             }
             at = by_item.get(&page).and_then(|(_, up)| *up);
         }
+        sound.extend(seen);
     }
     Ok(())
 }

@@ -196,6 +196,9 @@ pub(crate) struct Run<'a> {
     /// unchanged. A later `delete` naming one of these fails: a delete and a
     /// create of the same id in one file are refused, in either order.
     touched: HashSet<(&'static str, Uuid)>,
+    /// Whether `trovato_book`'s table exists, once a record has asked
+    /// ([`book`]); asking also takes the outline lock.
+    book_table: Option<bool>,
     /// `(kind, id)` a `delete` on an earlier line in this run removed or
     /// found already gone. A later create or change naming one of these
     /// fails, for the same reason.
@@ -312,6 +315,7 @@ pub(crate) async fn import_from<R: BufRead>(
         group_types: HashSet::new(),
         group_users: HashSet::new(),
         book_pages: Vec::new(),
+        book_table: None,
     };
     let mut report = ImportReport {
         dry_run,
@@ -337,6 +341,7 @@ pub(crate) async fn import_from<R: BufRead>(
         let bucket = record.bucket().map_err(|e| fail(e.to_string()))?;
         let key = (bucket, record.id());
         let mut newly_touched = false;
+        let is_delete = matches!(record, Record::Delete(_));
         if let Record::Delete(_) = &record {
             if run.touched.contains(&key) {
                 return Err(fail(format!(
@@ -381,7 +386,7 @@ pub(crate) async fn import_from<R: BufRead>(
         if bucket == "item" && matches!(outcome, Outcome::Created | Outcome::Updated) {
             written_items.push(key.1);
         }
-        if bucket == "book_page" && !matches!(outcome, Outcome::Deleted) {
+        if bucket == "book_page" && !is_delete {
             run.book_pages.push((number, key.1));
         }
         let counts = report.counts.entry(bucket).or_default();

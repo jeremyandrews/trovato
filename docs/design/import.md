@@ -45,7 +45,7 @@ output. Every record has:
 | Key | Meaning |
 |---|---|
 | `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect`, `tile`, `grouptype`, `membership`, `invitation`, `relationship`, `book_page` or `delete`. |
-| `id` | The record's id, a UUID the caller chooses (a `grouptype` has none: its `machine_name` is its identity). It is the record's identity: importing the same id again updates that record, never a second one. |
+| `id` | The record's id, a UUID the caller chooses (a `grouptype` has none: its `machine_name` is its identity; a `book_page` has none either: its `item` is). It is the record's identity: importing the same id again updates that record, never a second one. |
 
 and the keys of its type below. A key the type does not have is an error
 (a misspelt `chnaged` fails the import rather than being ignored). Dates
@@ -380,8 +380,9 @@ nothing is written.
   `--blog`).
 - `item`, `book` and `parent` must be items of that site, stored or on an
   earlier line. An item of another blog is refused.
-- A root (`item` equal to `book`) has no `parent`, and a page with no `parent`
-  is its book's root.
+- A root (`item` equal to `book`) has no `parent`. A page of another item with
+  no `parent` is a top level page of its book, as the place screen writes it
+  for a blank parent.
 - Once the whole file has been read: the book has a root, each `parent` is a
   page of the same book, and no page is under itself.
 
@@ -396,8 +397,10 @@ page's children go to its parent, and removing a root removes the whole book. A
 page that is gone. An item in no outline is unchanged.
 
 **Export.** `trovato export books [--blog <blog>] [--output <file>]` writes the
-`item` record of every page, then the `book_page` records, each book from its
-root down, siblings by weight. Importing the file into a site that has the
+`item` record of every Live page, then the `book_page` records, each book from
+its root down, siblings by weight. A page whose parent or book root is not a
+Live item of the site is left out, so the file never names an item it does not
+carry. Importing the file into a site that has the
 pages' authors and content types, with `trovato_book` enabled, reproduces the
 outlines; importing it again changes nothing.
 
