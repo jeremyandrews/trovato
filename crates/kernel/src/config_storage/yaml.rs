@@ -1097,21 +1097,69 @@ async fn remap_ids(
             }
         }
     }
-    if table.is_empty() {
+    if !table.is_empty() {
+        for pe in parsed.values_mut().flatten() {
+            if let Err(e) = rewrite_ids(pe, &table) {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!(
+                        "{e}, and an import into a blog never leaves one naming another blog's row"
+                    ),
+                });
+            }
+        }
+    }
+    refuse_other_blogs_items(storage, pool, blog, parsed, failures).await?;
+    Ok(())
+}
+
+/// Fail each file whose `/item/<id>` path, after the rewrite, still names an
+/// item another blog holds because the set carries no file for it: such a
+/// reference has no copy to follow, and saving it would point this blog at
+/// another blog's row.
+async fn refuse_other_blogs_items(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    blog: Uuid,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    let mut named: Vec<(&str, String)> = Vec::new();
+    for pe in parsed.values().flatten() {
+        let path = match &pe.entity {
+            ConfigEntity::UrlAlias(a) => Some(a.source.as_str()),
+            ConfigEntity::MenuLink(l) => Some(l.path.as_str()),
+            ConfigEntity::Variable { value, .. } => value.as_str(),
+            _ => None,
+        };
+        if let Some(id) = path.and_then(|p| p.strip_prefix("/item/")) {
+            named.push((pe.filename.as_str(), id.to_string()));
+        }
+    }
+    if named.is_empty() {
         return Ok(());
     }
-    for pe in parsed.values_mut().flatten() {
-        if let Err(e) = rewrite_ids(pe, &table) {
+    let keys: Vec<String> = named.iter().map(|(_, id)| id.clone()).collect();
+    let held = super::blog::holders(storage, pool, entity_types::ITEM, blog, &keys).await?;
+    for (filename, id) in named {
+        if held.other_blog.contains(&id) {
             failures.push(ConfigImportFailure {
-                filename: pe.filename.clone(),
+                filename: filename.to_string(),
                 error: format!(
-                    "{e}, and an import into a blog never leaves one naming another blog's row"
+                    "names item {id}, which another blog holds and the files do not carry"
                 ),
             });
         }
     }
     Ok(())
 }
+
+// The 32 digit form, which a record reference also parses.
+// A fixed pattern, valid as written.
+#[allow(clippy::expect_used)]
+static COMPACT_UUID_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b[0-9a-f]{32}\b").expect("a fixed pattern")
+});
 
 // A fixed pattern, valid as written.
 #[allow(clippy::expect_used)]
@@ -1160,6 +1208,15 @@ fn rewrite_json(
 }
 
 fn rewrite_text(text: &mut String, table: &HashMap<Uuid, Uuid>) {
+    let compact = COMPACT_UUID_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
+        match caps[0].parse::<Uuid>().ok().and_then(|id| table.get(&id)) {
+            Some(new) => new.simple().to_string(),
+            None => caps[0].to_string(),
+        }
+    });
+    if let std::borrow::Cow::Owned(new) = compact {
+        *text = new;
+    }
     let swapped = UUID_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
         match caps[0].parse::<Uuid>().ok().and_then(|id| table.get(&id)) {
             Some(new) => new.to_string(),
@@ -3562,6 +3619,10 @@ mod tests {
                     old.to_string().to_uppercase()
                 )),
                 Some(json!(format!("<a href=\"/item/{new}\">a</a> {new}"))),
+            ),
+            (
+                json!(old.simple().to_string()),
+                Some(json!(new.simple().to_string())),
             ),
             (json!(other.to_string()), Some(json!(other.to_string()))),
             (json!({ old.to_string(): 1 }), None),

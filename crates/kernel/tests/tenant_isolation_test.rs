@@ -13271,9 +13271,20 @@ fn starter_set(app: &TestApp) -> StarterSet {
     // Registered after the blogs, so it runs first: the blogs' own cleanup
     // cannot drop a type while its items remain, nor an item before its
     // revisions.
-    let (db, type_name) = (app.db.clone(), type_name.clone());
+    let (db, type_name, state) = (app.db.clone(), type_name.clone(), app.state.clone());
+    let file_name = format!("bg43b-{m}.txt");
     defer_cleanup(move || async move {
         drop_items_of_type(&db, &type_name).await;
+        // The import stored the file's bytes; the rows go with the blogs.
+        let uris: Vec<String> =
+            sqlx::query_scalar("SELECT uri FROM file_managed WHERE filename = $1")
+                .bind(&file_name)
+                .fetch_all(&db)
+                .await
+                .unwrap_or_default();
+        for uri in uris {
+            let _ = state.files().storage().delete(&uri).await;
+        }
     });
     StarterSet {
         dir,
@@ -13379,6 +13390,9 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     .fetch_all(&app.db)
     .await
     .expect("alias sources");
+    if sources.len() != 2 {
+        problems.push(format!("expected 2 alias sources, found {}", sources.len()));
+    }
     for source in sources {
         let holder = held_by(
             "SELECT tenant_id FROM item WHERE id::text = $1",
@@ -13394,6 +13408,11 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     .fetch_all(&app.db)
     .await
     .expect("menu links");
+    if paths.len() != 2 || paths.iter().filter(|(_, p)| p.is_some()).count() != 1 {
+        problems.push(format!(
+            "expected 2 menu links, one with a parent: {paths:?}"
+        ));
+    }
     for (path, parent) in paths {
         let holder = held_by(
             "SELECT tenant_id FROM item WHERE id::text = $1",
@@ -13431,6 +13450,12 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     .fetch_all(&app.db)
     .await
     .expect("item fields");
+    if fields.len() != 1 {
+        problems.push(format!(
+            "expected 1 item with references, found {}",
+            fields.len()
+        ));
+    }
     for fields in fields {
         let next = fields["field_next"]["target_id"]
             .as_str()
@@ -13472,6 +13497,9 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
     .fetch_all(&app.db)
     .await
     .expect("tag parents");
+    if parents.len() != 1 {
+        problems.push(format!("expected 1 tag parent, found {}", parents.len()));
+    }
     for parent in parents {
         let holder = held_by(
             "SELECT tenant_id FROM category_tag WHERE id::text = $1",
@@ -13490,7 +13518,7 @@ async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
 fn one_config_directory_loads_into_two_blogs_as_independent_copies() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43b-a", admin).await;
         let (_, tenant_b) = seed_blog(app, "bg43b-b", admin).await;
@@ -13543,7 +13571,7 @@ fn one_config_directory_loads_into_two_blogs_as_independent_copies() {
 fn a_dry_run_into_a_second_blog_reports_the_remaps_and_writes_nothing() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43b-da", admin).await;
         let (_, tenant_b) = seed_blog(app, "bg43b-db", admin).await;
@@ -13571,7 +13599,7 @@ fn a_dry_run_into_a_second_blog_reports_the_remaps_and_writes_nothing() {
 fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43b-ea", admin).await;
         let (_, tenant_b) = seed_blog(app, "bg43b-eb", admin).await;
@@ -13614,7 +13642,7 @@ fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
 fn importing_the_directory_again_into_either_blog_changes_nothing() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43b-ra", admin).await;
         let (_, tenant_b) = seed_blog(app, "bg43b-rb", admin).await;
@@ -13643,7 +13671,7 @@ fn importing_the_directory_again_into_either_blog_changes_nothing() {
 fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_blog() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43b-xa", admin).await;
         let (_, tenant_b) = seed_blog(app, "bg43b-xb", admin).await;
@@ -13700,7 +13728,7 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_blog() {
 fn an_import_with_no_blog_keeps_every_id() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let set = starter_set(app);
         // The network's own front page is not this test's to change.
         std::fs::remove_file(set.dir.path().join("variable.site_front_page.yml"))
@@ -13745,7 +13773,7 @@ fn an_import_with_no_blog_keeps_every_id() {
 fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_blog_drops_the_originals() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43b-fa", admin).await;
         let (_, tenant_b) = seed_blog(app, "bg43b-fb", admin).await;
@@ -13778,5 +13806,34 @@ fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_blog_drops_the_origi
             again.total() == 0 && starter_ids(app, tenant_b).await == before,
             "{again:?}"
         );
+    });
+}
+
+/// A front page naming another blog's item, with no file for that item in the
+/// directory, is refused and nothing is written.
+#[test]
+fn a_path_naming_another_blogs_item_the_files_do_not_carry_is_refused() {
+    run_test(async {
+        let app = host_app();
+        let _turn = cache_turn_read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43b-na", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43b-nb", admin).await;
+        let set = starter_set(app);
+        import_starter(app, tenant_a, set.dir.path(), false)
+            .await
+            .expect("import into A");
+
+        let only_front_page = tempfile::tempdir().expect("config dir");
+        std::fs::write(
+            only_front_page.path().join("variable.site_front_page.yml"),
+            json!({"key": "site_front_page", "value": format!("/item/{}", set.item)}).to_string(),
+        )
+        .expect("config file");
+        let before = blog_checksums(app, tenant_b).await;
+        let outcome = import_starter(app, tenant_b, only_front_page.path(), false).await;
+        let error = format!("{:#}", outcome.expect_err("the import is refused"));
+        assert!(error.contains("variable.site_front_page.yml"), "{error}");
+        assert_eq!(blog_checksums(app, tenant_b).await, before, "it wrote");
     });
 }

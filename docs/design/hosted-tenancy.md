@@ -3033,8 +3033,8 @@ and the old id, so a rerun gives the same copy. An id that is free or already th
 keeps its id, so a blog's own export imports back unchanged and the first
 import of a directory keeps the source's ids. An id the network holds is
 decided as in BG43a (inherited, or refused). A translation is keyed by its
-item's id and follows it. Item types, text formats and gathers are keyed by
-a name that is already per blog, so they are never remapped.
+item's id and follows it. Item types and text formats are keyed by a name that is
+already per blog, so they are never remapped.
 
 **The reference kinds**, each rewritten by `rewrite_ids` from the one table:
 
@@ -3049,11 +3049,15 @@ a name that is already per blog, so they are never remapped.
 | gather `definition` and `display` | any string value |
 | plugin config rows | any string value |
 
-A UUID anywhere inside a string is replaced when the table has it. An object
+A UUID anywhere inside a string, in its hyphenated or 32 digit form, is
+replaced when the table has it, wherever the string is (a URL or quoted text
+included). An object
 key that names a remapped id is refused with the file named and nothing
-written, as is a gather that no longer parses after the rewrite. A reference
-to an id outside the set is left as written: the import cannot know which
-copy was meant.
+written, as is a gather that no longer parses after the rewrite. A `/item/<id>` path (an alias source, a menu link path, a variable) that names
+an item another blog holds and the set does not carry is refused with the file
+named and nothing written. Other references to an id outside the set (a
+field value) are left as written: the import cannot know which copy was
+meant.
 
 **Reported.** The summary and `--dry-run` print `remapped <type> ids: <n>`
 for each type, even when the rerun then changes nothing.
@@ -3062,7 +3066,10 @@ for each type, even when the rerun then changes nothing.
 gather's `query_id` are names, not ids, and no blog may hold another blog's:
 a directory that holds them still stops the second import, naming the file.
 A directory meant for several blogs puts its tags under the network's
-categories or leaves those three out. The content importer (`trovato
+categories or leaves those three out. A tag with a `slug` under one category
+loads into one blog only, because the slug index is unique per category across
+blogs. A plugin table row with a UUID key (a redirect) is not remapped and
+still stops the second import. The content importer (`trovato
 import`) is unchanged and keeps refusing another blog's ids
 (`refuse_other_site`); the extractor already namespaces its ids with
 `--site-key`.
