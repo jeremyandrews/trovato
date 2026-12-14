@@ -1324,21 +1324,45 @@ impl TestApp {
 
         let id = Uuid::now_v7();
 
-        sqlx::query(
+        let user_id: Uuid = sqlx::query_scalar(
             r#"
-            INSERT INTO users (id, name, pass, mail, status, is_admin)
-            VALUES ($1, $2, $3, $4, 1, $5)
-            ON CONFLICT (tenant_id, (LOWER(name))) DO UPDATE SET pass = $3, is_admin = $5
+            INSERT INTO users (id, name, pass, mail, status)
+            VALUES ($1, $2, $3, $4, 1)
+            ON CONFLICT (tenant_id, (LOWER(name))) DO UPDATE SET pass = $3
+            RETURNING id
             "#,
         )
         .bind(id)
         .bind(username)
         .bind(&password_hash)
         .bind(email)
-        .bind(is_admin)
-        .execute(&self.db)
+        .fetch_one(&self.db)
         .await
         .expect("Failed to create test user");
+
+        // An administrator is an account holding a role with the every
+        // permission setting, nothing else: the `administrator` role the
+        // migration creates.
+        if is_admin {
+            sqlx::query(
+                "INSERT INTO user_roles (user_id, role_id) \
+                 SELECT $1, id FROM roles WHERE name = 'administrator' AND is_admin \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(user_id)
+            .execute(&self.db)
+            .await
+            .expect("Failed to give the test user the administrator role");
+        } else {
+            sqlx::query(
+                "DELETE FROM user_roles WHERE user_id = $1 \
+                 AND role_id IN (SELECT id FROM roles WHERE is_admin)",
+            )
+            .bind(user_id)
+            .execute(&self.db)
+            .await
+            .expect("Failed to take the administrator role from the test user");
+        }
     }
 }
 

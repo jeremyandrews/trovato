@@ -35,6 +35,9 @@ pub struct RoleFile {
     pub created: String,
     /// The permissions kept, sorted.
     pub permissions: Vec<String>,
+    /// Drupal's `is_admin` role property, carried straight across: a user
+    /// holding the role has every permission.
+    pub is_admin: bool,
 }
 
 /// What the structure half produced.
@@ -316,11 +319,11 @@ fn roles(
                 );
             }
         }
-        if data.get("is_admin").and_then(PhpValue::as_bool) == Some(true) {
-            kept.insert("administer site".to_string());
+        let is_admin = data.get("is_admin").and_then(PhpValue::as_bool) == Some(true);
+        if is_admin {
             report.note(
                 "admin_role",
-                "an is_admin role is granted administer site",
+                "an is_admin role carries over as a role with the every permission setting",
                 &id,
             );
         }
@@ -330,6 +333,7 @@ fn roles(
             name: role_name,
             created: FIXED_TIME.to_string(),
             permissions: kept.into_iter().collect(),
+            is_admin,
         });
         report.mapped("roles");
     }

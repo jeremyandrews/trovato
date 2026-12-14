@@ -60,8 +60,8 @@ async fn imported_item_references_and_promotes_its_file() {
 
     let owner = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO users (id, name, pass, mail, status, is_admin) \
-         VALUES ($1, 'b72_owner', 'x', 'b72_owner@example.test', 1, false)",
+        "INSERT INTO users (id, name, pass, mail, status) \
+         VALUES ($1, 'b72_owner', 'x', 'b72_owner@example.test', 1)",
     )
     .bind(owner)
     .execute(pool)

@@ -5,7 +5,8 @@ is built on Tokio and Tower, so each concern (timing, security headers,
 sessions, rate limits, language) is one layer around the routes, and handlers
 take typed extractors for what they need. Sessions live in Redis, and the
 permission model is roles over named permission strings, with one `is_admin`
-column as the escape hatch.
+role property as the escape hatch: a user holding such a role has every
+permission.
 
 ---
 
@@ -224,9 +225,13 @@ a visitor with no session.
 
 Two principals bypass the role table, and only two:
 
-- The administrator, the `users.is_admin` column. A token without `full`
-  drops the flag; the administrator then holds what the token's scope grants
-  of everything, never more.
+- The administrator: a user holding any role with the `is_admin` property
+  (the `administrator` role is one; there is no flag on the account). The
+  property is cached with the user's other role data, so it costs no query. A
+  token without `full` drops it; the administrator then holds what the
+  token's scope grants of everything, never more. On a blog's host a network
+  role with the property grants nothing; a blog's own role with it grants the
+  blog's own permissions and never a network only one.
 - The kernel's background principal (cron and queue workers). It holds no
   permission as such; the checks that name it let it through. It is built only
   by `UserContext::background()` and never from a request.
@@ -290,14 +295,15 @@ layer relies on:
 | `display_name` | The name shown to readers when set. |
 | `pass` | The Argon2id hash, never serialized. Empty for an account with no password. |
 | `mail`, `timezone`, `language` | Contact and preference fields. |
-| `is_admin` | Administrator flag. |
 | `status` | `1` is active. |
 | `created`, `access`, `login` | Timestamps. |
 | `data` | JSON for plugin and kernel extras. |
 
 There is no magic user id that bypasses permission checks. An administrator is
-a user whose `is_admin` column is true, and the first one is created by the
-installer. The anonymous user has its own row, so content authored by a
+a user holding a role whose `is_admin` property is true (`roles.is_admin`),
+and the first one is created by the installer, which gives the account the
+`administrator` role. The site always keeps an active user holding such a
+role: a change that would leave none is refused. The anonymous user has its own row, so content authored by a
 deleted account can be reattributed to it.
 
 ### Authentication
@@ -333,7 +339,7 @@ the anonymous role.
 
 `PermissionService::user_has_permission` answers in this order:
 
-1. An administrator (`is_admin`) has every permission.
+1. An administrator (a user holding a role with `is_admin`) has every permission.
 2. The anonymous user has only the anonymous role's permissions.
 3. Any other user has the permissions of their assigned roles plus those of
    `authenticated user`.

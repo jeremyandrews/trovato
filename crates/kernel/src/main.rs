@@ -967,7 +967,10 @@ enum UserAction {
         #[arg(long)]
         site: Option<String>,
     },
-    /// Give a user a role.
+    /// Give a user a role: the operator's way back in when no active user
+    /// holds an administrator role (`trovato user grant-role <user> administrator`).
+    /// It needs shell access to the server, and nothing else grants it.
+    #[command(alias = "grant-role")]
     RoleAdd {
         /// Username.
         username: String,
@@ -2770,7 +2773,11 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             // The removal and its `user.roles_changed` commit together.
             let audit = services::audit::AuditTrail::offline(pool.clone()).await;
             let mut tx = pool.begin().await?;
+            let guard = models::role::AdminGuard::begin(&mut tx).await?;
             models::Role::remove_from_user(&mut *tx, user.id, role.id).await?;
+            guard
+                .finish(&mut tx, "removing this role from this user")
+                .await?;
             let name =
                 services::role::membership_event_in(&audit, &mut tx, user.id, role.id, "removed")
                     .await?;
