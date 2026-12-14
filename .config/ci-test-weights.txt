@@ -101,6 +101,7 @@ trovato-kernel::audit_trail_test 10.9
 trovato-kernel::background_item_api_test 26.5
 trovato-kernel::background_fairness_test 22.8
 trovato-kernel::blog_listing_test 4.2
+trovato-kernel::book_page_import_test 33.2
 trovato-kernel::book_tree_test 7.7
 trovato-kernel::breadcrumb_trail_test 5.2
 trovato-kernel::bulk_action_test 24.8
@@ -273,6 +274,7 @@ trovato-kernel::pagefind_fragment_test 4.2
 trovato-kernel::password_policy_test 8.8
 trovato-kernel::password_reset_pages_test 5.7
 trovato-kernel::password_reset_test 4.2
+trovato-kernel::permission_route_walk_test 133.4
 trovato-kernel::performance_test 219.4 0.0
 trovato-kernel::permission_grid_save_test 21.6
 trovato-kernel::plugin_access_input_test 7.5

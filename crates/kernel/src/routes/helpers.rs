@@ -129,12 +129,11 @@ async fn holds(state: &AppState, user: &User, permission: &str) -> bool {
     if user.credential_grant.is_some() {
         return user_context_for(state, user).await.can(permission);
     }
-    user.is_admin
-        || state
-            .permissions()
-            .user_has_permission(user, permission)
-            .await
-            .unwrap_or(false)
+    state
+        .permissions()
+        .user_has_permission(user, permission)
+        .await
+        .unwrap_or(false)
 }
 
 /// The HTML refusal for a signed-in user who may not do this.

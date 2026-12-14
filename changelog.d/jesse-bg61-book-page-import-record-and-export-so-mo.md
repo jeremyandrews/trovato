@@ -1,0 +1,1 @@
+`trovato import` reads a new `book_page` record that places an item in a book outline, and `trovato export books` writes the outlines, so a moved site keeps its book navigation. A `delete` of kind `book_page`, or of the page's item, takes it out of its outline and moves its children up. See [docs/design/import.md](docs/design/import.md#book-outlines).

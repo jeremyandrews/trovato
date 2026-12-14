@@ -317,7 +317,7 @@ async fn chunk_rows(
                 .await;
         }
     }
-    if anonymous.is_admin() || anonymous.has_permission("access content") {
+    if anonymous.can("access content") {
         return Ok(Some(rows.into_iter().map(|r| (r.id, r.changed)).collect()));
     }
     let mut visible: Vec<(Uuid, i64)> = Vec::new();
