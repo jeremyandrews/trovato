@@ -5434,6 +5434,7 @@ fn a_gather_row_inserted_after_boot_is_routed_by_the_next_reload() {
 #[test]
 fn a_colliding_blog_gather_never_stops_any_other_route() {
     run_test(async {
+        let _turn = cache_turn_read().await;
         let app = site_app();
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -11187,6 +11188,8 @@ fn placeholder_b() -> BlogB {
 #[test]
 fn every_route_has_an_isolation_row_or_is_network_wide() {
     run_test(async {
+        // Alone: another test's gather registers routes while the list is read.
+        let _turn = cache_turn_write().await;
         let app = host_app();
         let (routes, mut problems) = registered_routes(app).await;
         assert!(
@@ -13265,17 +13268,32 @@ fn starter_set(app: &TestApp) -> StarterSet {
         std::fs::write(dir.path().join(name), content.to_string()).expect("config file");
     }
     // The blogs' own cleanup removes their rows; the types are the blogs' too.
+    // Registered after the blogs, so it runs first: the blogs' own cleanup
+    // cannot drop a type while its items remain, nor an item before its
+    // revisions.
     let (db, type_name) = (app.db.clone(), type_name.clone());
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM blog_item_type WHERE type = $1")
-            .bind(type_name)
-            .execute(&db)
-            .await;
+        drop_items_of_type(&db, &type_name).await;
     });
     StarterSet {
         dir,
         suffix: m,
         item,
+    }
+}
+
+/// Every item of `type_name`, with its revisions.
+async fn drop_items_of_type(db: &sqlx::PgPool, type_name: &str) {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE type = $1")
+        .bind(type_name)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+    for sql in [
+        "DELETE FROM item WHERE id = ANY($1)",
+        "DELETE FROM item_revision WHERE item_id = ANY($1)",
+    ] {
+        let _ = sqlx::query(sql).bind(&ids).execute(db).await;
     }
 }
 
@@ -13690,14 +13708,13 @@ fn an_import_with_no_blog_keeps_every_id() {
         let db = app.db.clone();
         let (item, suffix) = (set.item, set.suffix.clone());
         defer_cleanup(move || async move {
+            drop_items_of_type(&db, &format!("bg43b_type_{suffix}")).await;
             for sql in [
                 "DELETE FROM url_alias WHERE alias LIKE '/bg43b-%' || $1",
                 "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1 AND parent_id IS NOT NULL",
                 "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1",
                 "DELETE FROM file_reference WHERE file_id IN (SELECT id FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt')",
                 "DELETE FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt'",
-                "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = 'bg43b_type_' || $1)",
-                "DELETE FROM item WHERE type = 'bg43b_type_' || $1",
                 "DELETE FROM item_type WHERE type = 'bg43b_type_' || $1",
                 "DELETE FROM category_tag WHERE label LIKE 'BG43b %' || $1",
             ] {
