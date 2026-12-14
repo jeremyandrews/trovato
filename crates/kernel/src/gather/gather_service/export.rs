@@ -163,7 +163,7 @@ impl GatherService {
     /// Read the next `want` rows the viewer may see, after the item id `after`.
     ///
     /// Reads keyset windows of `want` rows until `want` rows pass item access,
-    /// the source runs out, or [`SCAN_WINDOWS`] windows have been read (a part
+    /// the source runs out, or `SCAN_WINDOWS` (ten) windows have been read (a part
     /// then holds fewer rows and the next job goes on from `last`); a row
     /// access refuses is counted in `skipped`. At most a window and `want` kept
     /// rows are held at once, and no statement has an `OFFSET`.

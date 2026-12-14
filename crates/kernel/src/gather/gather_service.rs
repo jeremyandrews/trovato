@@ -2829,8 +2829,7 @@ impl GatherService {
             // the authenticated role tier the SQL predicate omits, and group
             // rules again, as defence in depth.
             let access =
-                access::ViewAccess::prepare(items, viewer, &mut **tx, &batch_items, group_aware)
-                    .await;
+                access::ViewAccess::prepare(items, viewer, tx, &batch_items, group_aware).await;
             for (row, item) in batch.into_iter().zip(&batch_items) {
                 if planner.page_full() {
                     break;

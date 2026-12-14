@@ -1580,12 +1580,12 @@ mod tests {
 
     #[test]
     fn the_registry_counts_are_the_designs_with_its_corrections() {
-        // The design's Inventory said 82 site, 17 both, 15 operator (16 with `background_turn`) and 9
+        // The design's Inventory said 82 site, 17 both (18 with `gather_export_job`), 15 operator (16 with `background_turn`) and 9
         // fixtures; `item_embed_state` (plugin `trovato_semantic`) is the
         // one site table added since it was written; `item_kind` (BG11 part 5a) is
         // an operator table beside `item_type`.
         assert_eq!(count(TableKind::Site), 83);
-        assert_eq!(count(TableKind::Both), 17);
+        assert_eq!(count(TableKind::Both), 18);
         assert_eq!(count(TableKind::Operator), 17);
         assert_eq!(count(TableKind::Fixture), 9);
     }

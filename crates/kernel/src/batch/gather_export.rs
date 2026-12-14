@@ -775,7 +775,7 @@ impl GatherExportExecutor {
     }
 
     /// Delete the parts of exports that expired or were downloaded, at most
-    /// [`SWEEP_BATCH`] a pass, and the rows of old finished ones. Returns how
+    /// `SWEEP_BATCH` a pass, and the rows of old finished ones. Returns how
     /// many exports lost their parts.
     pub async fn sweep(&self) -> Result<u64> {
         let mut tx = self.pool.begin().await.context("begin the sweep")?;
