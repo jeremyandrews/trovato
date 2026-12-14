@@ -101,6 +101,11 @@ it. Compare it before publishing.
 
 ![The result page](screenshots/B430/05-result.png)
 
+*Compare Live before and after* puts what Live had before the publish first,
+even when the staged version that replaced it is older:
+
+![Live before and after a publish](screenshots/B430/11-result-compare.png)
+
 ## Compare
 
 *Compare with Live* shows one change field by field: Live's version against

@@ -147,6 +147,12 @@ async function main() {
   await axe(page, 'result');
   await shot(page, '05-result');
 
+  // The overwritten item, Live before the publish against after.
+  await page.getByRole('link', { name: /Compare Live before and after/ }).first().click();
+  await page.waitForLoadState();
+  await axe(page, 'result compare');
+  await shot(page, '11-result-compare');
+
   await browser.close();
 }
 
