@@ -1022,10 +1022,7 @@ fn a_types_kind_survives_config_and_a_plugin_cannot_redeclare_a_non_content_type
             .unwrap()
             .unwrap();
         assert_eq!(row.kind, "form");
-        assert_eq!(
-            app.state.content_types().kind_of(form),
-            "form"
-        );
+        assert_eq!(app.state.content_types().kind_of(form), "form");
     });
 }
 
@@ -1037,10 +1034,7 @@ fn the_registry_forgets_the_kind_of_a_deleted_type() {
         let name = make_type(app, "k5a_gone", &seed, "form").await;
         let registry = app.state.content_types();
         registry.reload_from_db().await.unwrap();
-        assert_eq!(
-            registry.kind_of(&name),
-            "form"
-        );
+        assert_eq!(registry.kind_of(&name), "form");
         // Evicted from the definitions cache first, then deleted behind this
         // server's back.
         registry.invalidate(&name);
@@ -1050,10 +1044,7 @@ fn the_registry_forgets_the_kind_of_a_deleted_type() {
             .await
             .unwrap();
         registry.reload_from_db().await.unwrap();
-        assert_eq!(
-            registry.kind_of(&name),
-            "content"
-        );
+        assert_eq!(registry.kind_of(&name), "content");
     });
 }
 
