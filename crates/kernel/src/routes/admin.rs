@@ -1756,6 +1756,7 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_menu::router())
         // Editorial stage management
         .merge(super::admin_stage::router())
+        .merge(super::admin_stage_publish::router())
         // Pathauto configuration
         .merge(super::admin_pathauto::router())
         // AI Provider management

@@ -32,6 +32,7 @@ use super::plan::{
 /// takes, and how the review lists it.
 pub const REVISION: &str = "revision";
 use super::{ConflictInfo, ConflictResolution, ConflictType, PublishResult, Resolution};
+use crate::models::stage::LIVE_STAGE_ID;
 
 /// What a viewer who may not use stages is told instead of a stage's name.
 pub const ANOTHER_STAGE: &str = "another stage";
@@ -137,6 +138,10 @@ pub struct ReviewItem {
     pub live_item_id: Option<Uuid>,
     /// That Live item's current revision.
     pub live_revision_id: Option<Uuid>,
+    /// The revision the stage holds: the pending revision of a changed item,
+    /// a staged item's current one; `None` for a deletion.
+    #[serde(default)]
+    pub revision_id: Option<Uuid>,
     /// What the publish does with it.
     pub outcome: EntryOutcome,
 }
@@ -154,6 +159,9 @@ pub struct ReviewAlias {
     pub language: String,
     /// What it points at.
     pub source: String,
+    /// What a Live alias of the same path points at now, when there is one.
+    #[serde(default)]
+    pub live_source: Option<String>,
     /// What the publish does with it.
     pub outcome: EntryOutcome,
 }
@@ -280,6 +288,10 @@ pub struct HeldBack {
     pub reason: HeldReason,
     /// Why, as a sentence.
     pub detail: String,
+    /// What it waits on: the conflict key (`type:id`) of what is skipped,
+    /// or the path it points at that will not be on Live.
+    #[serde(default)]
+    pub waits_on: Option<String>,
 }
 
 /// How many of each.
@@ -410,6 +422,10 @@ pub struct StagePublishRecord {
     pub counts: PublishRecordCounts,
     /// Each item changed or deleted.
     pub items: Vec<PublishedItem>,
+    /// What the review showed, by group, each entry with what the publish
+    /// did with it (B430). Empty for a publish recorded before.
+    #[serde(default)]
+    pub groups: Vec<super::groups::ReviewGroup>,
 }
 
 /// A publish record without its plan and items, for a list of them.
@@ -464,7 +480,32 @@ pub struct DiscardPreview {
     /// Items whose pending revision on the stage goes (B441).
     #[serde(default)]
     pub revisions: Vec<Uuid>,
+    /// The pending revisions that go, by revision id, in the order of
+    /// `revisions`: a later edit on the stage is another revision, so a
+    /// discard expecting this preview refuses it.
+    #[serde(default)]
+    pub revision_ids: Vec<Uuid>,
 }
+
+/// A discard refused because the stage no longer holds what was previewed:
+/// an entry edited, or one added to or gone from what goes with it. Nothing
+/// was removed; `now` is what the discard would remove now.
+#[derive(Debug)]
+pub struct DiscardChanged {
+    /// What a discard of the entry removes now.
+    pub now: DiscardPreview,
+}
+
+impl std::fmt::Display for DiscardChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the entry changed on the stage since its discard was previewed; nothing was \
+             removed: preview it again",
+        )
+    }
+}
+
+impl std::error::Error for DiscardChanged {}
 
 /// What `discard` did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,6 +641,9 @@ pub struct ReviewDetails {
     pub staged_links: BTreeMap<Uuid, StagedLinkFields>,
     /// Aliases the stage deletes by record: their path.
     pub alias_paths: HashMap<Uuid, String>,
+    /// What each staged alias's path points at on Live now, by the staged
+    /// alias's id: the Live alias of the same path, language and blog.
+    pub live_alias_sources: HashMap<Uuid, String>,
     /// Other stages' labels.
     pub stage_labels: HashMap<Uuid, String>,
     /// Who made each pending revision and when, by revision id (B441): the
@@ -764,6 +808,27 @@ pub async fn load_details(
         details.alias_paths.insert(r.get("id"), r.get("alias"));
     }
 
+    // The Live alias each staged alias replaces: the same path, language and
+    // blog on Live. The snapshot holds only the Live aliases deletions take.
+    let staged_aliases: Vec<Uuid> = snapshot.aliases.iter().map(|a| a.id).collect();
+    let rows = sqlx::query(
+        "SELECT s.id, l.source FROM url_alias s \
+         JOIN url_alias l ON l.alias = s.alias AND l.language = s.language \
+         AND l.tenant_id = s.tenant_id AND l.stage_id = $2 AND l.id <> s.id \
+         WHERE s.id = ANY($1) ORDER BY s.id, l.id",
+    )
+    .bind(&staged_aliases)
+    .bind(LIVE_STAGE_ID)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the Live aliases the staged ones replace")?;
+    for r in &rows {
+        details
+            .live_alias_sources
+            .entry(r.get("id"))
+            .or_insert_with(|| r.get("source"));
+    }
+
     let others: Vec<Uuid> = snapshot
         .other_stages
         .iter()
@@ -862,7 +927,7 @@ pub fn fingerprint(snapshot: &PublishSnapshot, plan: &PublishPlan, covered: &Cov
 
 /// A date as a sentence says it: "1 December", with the year when it is not
 /// this year's.
-fn spoken_date(ts: i64, now: i64) -> String {
+pub(super) fn spoken_date(ts: i64, now: i64) -> String {
     use chrono::Datelike;
     let Some(at) = chrono::DateTime::from_timestamp(ts, 0) else {
         return "an unknown date".to_string();
@@ -978,6 +1043,7 @@ pub fn build_review(
             staged_at: Some(s.staged_at),
             live_item_id: None,
             live_revision_id: None,
+            revision_id: own.revision,
             outcome: outcome(steps.has(&PublishStep::MoveItem { id: s.id }), false),
         });
     }
@@ -1005,6 +1071,7 @@ pub fn build_review(
             ),
             live_item_id: live.map(|l| l.id),
             live_revision_id: item_detail(r.item).revision,
+            revision_id: Some(r.revision),
             outcome: outcome(
                 steps.has(&PublishStep::PublishRevision {
                     item: r.item,
@@ -1079,6 +1146,7 @@ pub fn build_review(
                 staged_at: Some(*deleted_at),
                 live_item_id: lookup.live.contains_key(id).then_some(*id),
                 live_revision_id: item_detail(*id).revision,
+                revision_id: None,
                 outcome: outcome(applied, false),
             });
         }
@@ -1105,6 +1173,7 @@ pub fn build_review(
             alias: a.alias.clone(),
             language: a.language.clone(),
             source: a.source.clone(),
+            live_source: details.live_alias_sources.get(&a.id).cloned(),
             outcome: outcome(
                 steps.has(&PublishStep::MoveAlias { id: a.id }),
                 steps.has(&PublishStep::DeleteAlias { id: a.id }),
@@ -1429,7 +1498,9 @@ fn held_back(
                 format!("\u{201c}{}\u{201d} does not publish.", i.title),
             )
         };
+        let waits_on = (reason == HeldReason::Skipped).then(|| own_key.clone());
         held.push(HeldBack {
+            waits_on,
             key: i.key.clone(),
             kind: if i.change == ItemChange::Deleted {
                 "deletion".to_string()
@@ -1470,7 +1541,16 @@ fn held_back(
                 ),
             )
         };
+        let waits_on = match reason {
+            HeldReason::Skipped => Some(own_key.clone()),
+            HeldReason::MissingTarget => Some(a.source.clone()),
+            HeldReason::DependsOnSkipped => {
+                item_of_path(&a.source).map(|id| format!("{ITEM}:{id}"))
+            }
+            HeldReason::Cancelled => None,
+        };
         held.push(HeldBack {
+            waits_on,
             key: a.key.clone(),
             kind: URL_ALIAS.to_string(),
             label: a.alias.clone(),
@@ -1513,7 +1593,14 @@ fn held_back(
                 ),
             )
         };
+        let waits_on = match reason {
+            HeldReason::Skipped => Some(own_key.clone()),
+            HeldReason::MissingTarget => Some(l.path.clone()),
+            HeldReason::DependsOnSkipped => item_of_path(&l.path).map(|id| format!("{ITEM}:{id}")),
+            HeldReason::Cancelled => None,
+        };
         held.push(HeldBack {
+            waits_on,
             key: own_key,
             kind: MENU_LINK.to_string(),
             label,
@@ -1534,7 +1621,10 @@ fn held_back(
                 format!("The deletion of {} is not applied.", d.label),
             )
         };
+        let waits_on =
+            (reason == HeldReason::Skipped).then(|| format!("{}:{}", d.entity_type, d.entity_id));
         held.push(HeldBack {
+            waits_on,
             key: d.key.clone(),
             kind: "deletion".to_string(),
             label: d.label.clone(),

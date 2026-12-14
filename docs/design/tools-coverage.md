@@ -58,6 +58,9 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | --- | --- | --- | --- | --- |
 | items | POST | `/admin/content/add/{type}` | `admin_content::add_content_submit` | `item_create` |
 | items | POST | `/admin/content/bulk` | `admin_content::bulk_content_action` | `item_bulk` |
+| items | POST | `/admin/content/stages/{stage}/confirm` | `admin_stage_publish::confirm_page` | allowlisted: the confirm step of a stage publish: reads the review again and saves nothing; the publish it leads to goes through stage_publish |
+| items | POST | `/admin/content/stages/{stage}/discard/{key}` | `admin_stage_publish::discard_submit` | `stage_discard` |
+| items | POST | `/admin/content/stages/{stage}/publish` | `admin_stage_publish::publish` | `stage_publish` |
 | items | POST | `/admin/content/{id}/clone` | `admin_content::clone_content_submit` | `item_clone` |
 | items | POST | `/admin/content/{id}/delete` | `admin_content::delete_content` | `item_delete` |
 | items | POST | `/admin/content/{id}/edit` | `admin_content::edit_content_submit` | `item_update` |

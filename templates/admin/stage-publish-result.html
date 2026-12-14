@@ -1,0 +1,42 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Published {label}", label=stage_label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{% if by %}{{ t(s="Published to Live on {date} by {name}.", date=admin_time_text(ts=finished), name=by) }}{% else %}{{ t(s="Published to Live on {date}.", date=admin_time_text(ts=finished)) }}{% endif %}</p>{% endblock page_intro %}
+{% block page_actions %}{% if review_url %}<a href="/admin/content/stages/{{ stage_id }}" class="button button--secondary">{{ t(s="Back to the stage") }}</a>{% endif %}<a href="/admin/content/stages" class="button button--secondary">{{ t(s="All stages") }}</a>{% endblock page_actions %}
+
+{% block content %}
+<div class="admin-card">
+    <p>{{ t(s="{count} item published", plural="{count} items published", count=counts.items_published) }}, {{ t(s="{count} item deleted", plural="{count} items deleted", count=counts.items_deleted) }}, {{ t(s="{count} alias or menu link published", plural="{count} aliases or menu links published", count=counts.dependents_published) }}.</p>
+    <p>{{ t(s="Skipped: {count} conflict, kept as it was on Live.", plural="Skipped: {count} conflicts, kept as they were on Live.", count=counts.skipped) }}</p>
+</div>
+
+{% if items %}
+<section class="admin-card stage-section" aria-labelledby="result-items-heading">
+    <h2 id="result-items-heading">{{ t(s="Items on Live") }}</h2>
+    <ul class="stage-entries">
+        {% for item in items %}
+        <li>
+            <span class="stage-change stage-change--{{ item.change }}">{% if item.change == "new" %}{{ t(s="New") }}{% elif item.change == "changed" %}{{ t(s="Changed") }}{% else %}{{ t(s="Deleted") }}{% endif %}</span>
+            {% if item.live_url %}<a href="{{ item.live_url }}">{{ item.title }}</a>{% else %}<strong>{{ item.title }}</strong>{% endif %}
+            {% if item.compare_url %}<a href="{{ item.compare_url }}">{{ t(s="Compare Live before and after") }}<span class="visually-hidden">: {{ item.title }}</span></a>{% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+</section>
+{% endif %}
+
+{% for group in groups %}
+<section class="admin-card stage-section" aria-labelledby="result-group-{{ group.kind }}">
+    <h2 id="result-group-{{ group.kind }}">{{ t(s=group.heading) }}</h2>
+    <ul class="stage-entries">
+        {% for entry in group.entries %}
+        <li>
+            {% if entry.outcome == "held_back" %}<span class="stage-outcome stage-outcome--held">{{ t(s="Held back") }}</span>{% elif entry.outcome == "removed" %}<span class="stage-outcome">{{ t(s="Removed with its item") }}</span>{% else %}<span class="stage-outcome stage-outcome--published">{{ t(s="Published") }}</span>{% endif %}:
+            <span class="stage-change">{% if entry.change == "new" %}{{ t(s="New") }}{% elif entry.change == "changed" %}{{ t(s="Changed") }}{% else %}{{ t(s="Deleted") }}{% endif %}</span>
+            <strong>{{ entry.label }}</strong>
+        </li>
+        {% endfor %}
+    </ul>
+</section>
+{% endfor %}
+{% endblock content %}
