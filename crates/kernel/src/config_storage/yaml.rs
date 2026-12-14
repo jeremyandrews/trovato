@@ -181,6 +181,9 @@ pub struct ConfigOpResult {
     /// Entities an import into one blog found already stored as the file
     /// says, so left alone.
     pub unchanged: usize,
+    /// Per entity type, the ids an import into one blog replaced because
+    /// another blog holds them.
+    pub remapped: BTreeMap<String, usize>,
 }
 
 impl ConfigOpResult {
@@ -857,6 +860,7 @@ pub async fn import_config_with_env(
     .await?;
     let blog = crate::tenant_scope::blog_host_tenant();
     if let Some(blog) = blog {
+        remap_ids(storage, pool, blog, &mut parsed, &mut result, &mut failures).await?;
         narrow_to_blog(storage, pool, blog, &mut parsed, &mut result, &mut failures).await?;
     }
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
@@ -1044,6 +1048,237 @@ pub async fn import_config_with_env(
     info!(total = result.total(), "Config import complete");
 
     Ok(result)
+}
+
+/// Entity types keyed by a UUID that is unique across every blog, so a second
+/// blog loading the same files needs new ids.
+const REMAPPED_TYPES: &[&str] = &[
+    entity_types::TAG,
+    entity_types::URL_ALIAS,
+    entity_types::FILE,
+    entity_types::ITEM,
+    entity_types::TILE,
+    entity_types::MENU_LINK,
+];
+
+/// Replace, in every file of an import into `blog`, each id another blog
+/// holds with a UUIDv5 of `blog` and the old id, so the same files always
+/// give the same copy. An id that is free, or already the blog's, stays. The
+/// table is built from the whole set first and then applied to every
+/// reference, so a file naming another file's id is rewritten with it.
+async fn remap_ids(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    blog: Uuid,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    result: &mut ConfigOpResult,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    let mut table = HashMap::new();
+    for entity_type in REMAPPED_TYPES {
+        let Some(entities) = parsed.get(*entity_type) else {
+            continue;
+        };
+        let keys: Vec<String> = entities.iter().map(|pe| pe.entity.id()).collect();
+        let held = super::blog::holders(storage, pool, entity_type, blog, &keys).await?;
+        let ids: Vec<(Uuid, Uuid)> = keys
+            .iter()
+            .filter_map(|key| key.parse::<Uuid>().ok())
+            .map(|old| (old, Uuid::new_v5(&blog, old.as_bytes())))
+            .collect();
+        let derived: Vec<String> = ids.iter().map(|(_, new)| new.to_string()).collect();
+        let copies = super::blog::holders(storage, pool, entity_type, blog, &derived).await?;
+        for (old, new) in ids {
+            // The blog's own copy of an id stays the copy even after the other
+            // blog drops the original, so a rerun finds its rows.
+            if held.other_blog.contains(&old.to_string()) || copies.own.contains(&new.to_string()) {
+                table.insert(old, new);
+                *result.remapped.entry(entity_type.to_string()).or_default() += 1;
+            }
+        }
+    }
+    if !table.is_empty() {
+        for pe in parsed.values_mut().flatten() {
+            if let Err(e) = rewrite_ids(pe, &table) {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!(
+                        "{e}, and an import into a blog never leaves one naming another blog's row"
+                    ),
+                });
+            }
+        }
+    }
+    refuse_other_blogs_items(storage, pool, blog, parsed, failures).await?;
+    Ok(())
+}
+
+/// Fail each file whose `/item/<id>` path, after the rewrite, still names an
+/// item another blog holds because the set carries no file for it: such a
+/// reference has no copy to follow, and saving it would point this blog at
+/// another blog's row.
+async fn refuse_other_blogs_items(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    blog: Uuid,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) -> Result<()> {
+    let mut named: Vec<(&str, String)> = Vec::new();
+    for pe in parsed.values().flatten() {
+        let path = match &pe.entity {
+            ConfigEntity::UrlAlias(a) => Some(a.source.as_str()),
+            ConfigEntity::MenuLink(l) => Some(l.path.as_str()),
+            ConfigEntity::Variable { value, .. } => value.as_str(),
+            _ => None,
+        };
+        if let Some(id) = path.and_then(|p| p.strip_prefix("/item/")) {
+            named.push((pe.filename.as_str(), id.to_string()));
+        }
+    }
+    if named.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<String> = named.iter().map(|(_, id)| id.clone()).collect();
+    let held = super::blog::holders(storage, pool, entity_types::ITEM, blog, &keys).await?;
+    for (filename, id) in named {
+        if held.other_blog.contains(&id) {
+            failures.push(ConfigImportFailure {
+                filename: filename.to_string(),
+                error: format!(
+                    "names item {id}, which another blog holds and the files do not carry"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+// The 32 digit form, which a record reference also parses.
+// A fixed pattern, valid as written.
+#[allow(clippy::expect_used)]
+static COMPACT_UUID_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b[0-9a-f]{32}\b").expect("a fixed pattern")
+});
+
+// A fixed pattern, valid as written.
+#[allow(clippy::expect_used)]
+static UUID_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("a fixed pattern")
+});
+
+/// `table`'s new id for `id`, when it has one.
+fn swap_id(id: &mut Uuid, table: &HashMap<Uuid, Uuid>) {
+    if let Some(new) = table.get(id) {
+        *id = *new;
+    }
+}
+
+/// Every id of `table` inside the string values of `value` (an item field, a
+/// path, a body linking `/item/<id>`), replaced. An object key naming one
+/// cannot be rewritten without guessing what reads it, so it is refused.
+fn rewrite_json(
+    value: &mut serde_json::Value,
+    table: &HashMap<Uuid, Uuid>,
+) -> std::result::Result<(), String> {
+    match value {
+        serde_json::Value::String(s) => rewrite_text(s, table),
+        serde_json::Value::Array(values) => {
+            for v in values {
+                rewrite_json(v, table)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                let named = UUID_TEXT.find_iter(key).any(|m| {
+                    m.as_str()
+                        .parse::<Uuid>()
+                        .is_ok_and(|id| table.contains_key(&id))
+                });
+                if named {
+                    return Err(format!("the key '{key}' names an id that is remapped"));
+                }
+                rewrite_json(v, table)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn rewrite_text(text: &mut String, table: &HashMap<Uuid, Uuid>) {
+    let compact = COMPACT_UUID_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
+        match caps[0].parse::<Uuid>().ok().and_then(|id| table.get(&id)) {
+            Some(new) => new.simple().to_string(),
+            None => caps[0].to_string(),
+        }
+    });
+    if let std::borrow::Cow::Owned(new) = compact {
+        *text = new;
+    }
+    let swapped = UUID_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
+        match caps[0].parse::<Uuid>().ok().and_then(|id| table.get(&id)) {
+            Some(new) => new.to_string(),
+            None => caps[0].to_string(),
+        }
+    });
+    if let std::borrow::Cow::Owned(new) = swapped {
+        *text = new;
+    }
+}
+
+/// Point every id `pe` holds or names at its new one.
+fn rewrite_ids(
+    pe: &mut ParsedEntity,
+    table: &HashMap<Uuid, Uuid>,
+) -> std::result::Result<(), String> {
+    for parent in &mut pe.tag_parents {
+        swap_id(parent, table);
+    }
+    match &mut pe.entity {
+        ConfigEntity::Item(item) => {
+            swap_id(&mut item.id, table);
+            rewrite_json(&mut item.fields, table)?;
+        }
+        ConfigEntity::ItemTranslation(t) => {
+            swap_id(&mut t.item_id, table);
+            rewrite_json(&mut t.fields, table)?;
+        }
+        ConfigEntity::UrlAlias(a) => {
+            swap_id(&mut a.id, table);
+            rewrite_text(&mut a.source, table);
+        }
+        ConfigEntity::MenuLink(l) => {
+            swap_id(&mut l.id, table);
+            l.parent_id.iter_mut().for_each(|p| swap_id(p, table));
+            rewrite_text(&mut l.path, table);
+        }
+        ConfigEntity::Tile(t) => {
+            swap_id(&mut t.id, table);
+            rewrite_json(&mut t.config, table)?;
+            rewrite_json(&mut t.visibility, table)?;
+        }
+        ConfigEntity::Tag(t) => swap_id(&mut t.id, table),
+        ConfigEntity::File(f) => swap_id(&mut f.id, table),
+        ConfigEntity::Variable { value, .. } => rewrite_json(value, table)?,
+        ConfigEntity::PluginRow(row) => {
+            for value in row.row.values_mut() {
+                rewrite_json(value, table)?;
+            }
+        }
+        ConfigEntity::GatherQuery(query) => {
+            let mut definition =
+                serde_json::to_value(&query.definition).map_err(|e| e.to_string())?;
+            let mut display = serde_json::to_value(&query.display).map_err(|e| e.to_string())?;
+            rewrite_json(&mut definition, table)?;
+            rewrite_json(&mut display, table)?;
+            query.definition = serde_json::from_value(definition).map_err(|e| e.to_string())?;
+            query.display = serde_json::from_value(display).map_err(|e| e.to_string())?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Keep, of an import into `blog`, what a blog holds: a variable no blog
@@ -1258,11 +1493,20 @@ async fn same_as_stored(
 }
 
 /// An entity as its export file holds it (a tag without its parents, which
-/// [`same_parents`] compares).
+/// [`same_parents`] compares, and without its timestamps, which the store sets
+/// itself on insert).
 fn entity_yaml(entity: &ConfigEntity) -> Option<String> {
     let mut ignored = Vec::new();
     match entity {
-        ConfigEntity::Tag(tag) => serialize_tag_entity(tag, Vec::new(), &mut ignored),
+        ConfigEntity::Tag(tag) => serialize_tag_entity(
+            &Tag {
+                created: 0,
+                changed: 0,
+                ..tag.clone()
+            },
+            Vec::new(),
+            &mut ignored,
+        ),
         // Where an export put the bytes (two files of one name take two
         // paths) is not stored; the bytes are compared by `same_bytes`.
         ConfigEntity::File(file) => serialize_entity(
@@ -3352,9 +3596,45 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     use std::ops::Deref;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A remapped id is replaced wherever a string holds it, and one used as
+    /// an object key is refused.
+    #[test]
+    fn rewrite_json_replaces_ids_inside_strings_and_refuses_keys() {
+        let (old, new, other) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let table = HashMap::from([(old, new)]);
+        for (input, expected) in [
+            (json!(old.to_string()), Some(json!(new.to_string()))),
+            (
+                json!({"path": format!("/item/{old}"), "ids": [old.to_string()]}),
+                Some(json!({"path": format!("/item/{new}"), "ids": [new.to_string()]})),
+            ),
+            (
+                json!(format!(
+                    "<a href=\"/item/{old}\">a</a> {}",
+                    old.to_string().to_uppercase()
+                )),
+                Some(json!(format!("<a href=\"/item/{new}\">a</a> {new}"))),
+            ),
+            (
+                json!(old.simple().to_string()),
+                Some(json!(new.simple().to_string())),
+            ),
+            (json!(other.to_string()), Some(json!(other.to_string()))),
+            (json!({ old.to_string(): 1 }), None),
+        ] {
+            let mut value = input.clone();
+            let outcome = rewrite_json(&mut value, &table);
+            match expected {
+                Some(expected) => assert!(outcome.is_ok() && value == expected, "{input}"),
+                None => assert!(outcome.is_err(), "{input}"),
+            }
+        }
+    }
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
