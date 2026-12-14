@@ -30,8 +30,8 @@ use trovato_kernel::models::{CreateItem, ItemType, User};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 const PERMS: [&str; 2] = ["access content", "search content"];
 
 /// Everything one test made, removed by [`Fixture::cleanup`].

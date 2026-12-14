@@ -324,7 +324,7 @@ BEGIN
         INSERT INTO roles (id, name, tenant_id, local_name, machine_name)
         VALUES (gen_random_uuid(), implicit.local_name || '@' || blog::text, blog,
                 implicit.local_name, implicit.machine_name)
-        ON CONFLICT (name) DO NOTHING;
+        ON CONFLICT DO NOTHING;
         SELECT id INTO blog_role FROM roles
         WHERE tenant_id = blog AND machine_name = implicit.machine_name;
         IF blog_role IS NULL THEN

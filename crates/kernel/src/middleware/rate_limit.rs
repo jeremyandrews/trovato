@@ -229,13 +229,13 @@ pub struct RateLimitConfig {
 /// Who a rate-limit check is counting, for choosing the count.
 #[derive(Debug, Clone, Copy)]
 pub enum RateLimitCaller<'a> {
-    /// A request that presents no credential: the `anonymous user` role's count.
+    /// A request that presents no credential: the `anonymous` role's count.
     Anonymous,
     /// A request that presents a session user or a `Bearer` header, counted per
     /// client IP before authentication has said whose it is: the most generous
     /// count the bucket has for anyone.
     PresentsCredential,
-    /// An authenticated user holding these roles (by name): the most generous of
+    /// An authenticated user holding these roles (by machine name): the most generous of
     /// their roles' counts.
     User(&'a [String]),
 }
@@ -597,7 +597,7 @@ impl RateLimitConfig {
 
     /// The count `caller` gets in `bucket`. The one place a count is chosen.
     ///
-    /// - [`RateLimitCaller::Anonymous`]: the `anonymous user` role's count, or
+    /// - [`RateLimitCaller::Anonymous`]: the `anonymous` role's count, or
     ///   the bucket default.
     /// - [`RateLimitCaller::User`]: the most generous count among the user's
     ///   roles, or the bucket default if none of them has one. No role, the
@@ -1201,7 +1201,7 @@ pub fn rate_limit_response(retry_after: u64) -> Response {
 /// know whose a credential is; it knows only whether one is presented:
 ///
 /// - **No credential** (no session user, no `Authorization: Bearer`): counted
-///   per client IP at the `anonymous user` role's count. This is the whole of
+///   per client IP at the `anonymous` role's count. This is the whole of
 ///   an anonymous client's limit.
 /// - **A credential**: counted per client IP, in a budget of its own, at the
 ///   most generous count the bucket gives anyone. It never refuses what the
@@ -2143,15 +2143,15 @@ mod tests {
         config.apply_role_overrides(
             &[],
             &pairs(&[
-                ("rate_limit.api.anonymous_user", "60"),
-                ("rate_limit.api.authenticated_user", "300"),
+                ("rate_limit.api.anonymous", "60"),
+                ("rate_limit.api.authenticated", "300"),
             ]),
         );
         assert_eq!(config.count_for("api", RateLimitCaller::Anonymous), 60);
         assert_eq!(
             config.count_for(
                 "api",
-                RateLimitCaller::User(&roles(&["authenticated user"]))
+                RateLimitCaller::User(&roles(&["authenticated"]))
             ),
             300
         );
@@ -2173,16 +2173,16 @@ mod tests {
                 ("rate_limit.api.reviewer", "40"),
             ]),
         );
-        let both = roles(&["reviewer", "editor", "authenticated user"]);
+        let both = roles(&["reviewer", "editor", "authenticated"]);
         assert_eq!(config.count_for("api", RateLimitCaller::User(&both)), 150);
         // A single configured role applies even below the default: the role
         // count replaces the default for its holders.
-        let reviewer = roles(&["reviewer", "authenticated user"]);
+        let reviewer = roles(&["reviewer", "authenticated"]);
         assert_eq!(
             config.count_for("api", RateLimitCaller::User(&reviewer)),
             40
         );
-        let neither = roles(&["authenticated user"]);
+        let neither = roles(&["authenticated"]);
         assert_eq!(
             config.count_for("api", RateLimitCaller::User(&neither)),
             100
@@ -2243,7 +2243,7 @@ mod tests {
     #[test]
     fn an_unknown_bucket_is_counted_as_api() {
         let mut config = RateLimitConfig::default();
-        config.apply_role_overrides(&[], &pairs(&[("rate_limit.api.anonymous_user", "60")]));
+        config.apply_role_overrides(&[], &pairs(&[("rate_limit.api.anonymous", "60")]));
         assert_eq!(config.count_for("nope", RateLimitCaller::Anonymous), 60);
     }
 }

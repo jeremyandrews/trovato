@@ -212,7 +212,7 @@ fn an_anonymous_visitor_is_named_in_the_page_and_item_templates() {
         .await;
 
         let html = page(app, &format!("/item/{id}"), "").await;
-        assert_viewer(&html, None, false, &["anonymous user"]);
+        assert_viewer(&html, None, false, &["anonymous"]);
         assert!(!html.contains("class=\"own-page\""), "{html}");
     });
 }
@@ -243,8 +243,8 @@ fn a_member_with_an_extra_role_is_named_with_their_id_and_roles() {
         let cookies = app.login(&name, "test-password-123").await;
 
         let html = page(app, &format!("/item/{id}"), &cookies).await;
-        // Sorted: "authenticated user" before "b74 reviewer …".
-        assert_viewer(&html, Some(uid), true, &["authenticated user", &role]);
+        // Sorted: "authenticated" before "b74 reviewer …".
+        assert_viewer(&html, Some(uid), true, &["authenticated", &role]);
         assert!(
             html.contains(&format!("<a class=\"own-page\" href=\"/user/{uid}\">")),
             "the item template can link to the viewer's own page: {html}"
@@ -272,7 +272,7 @@ fn an_administrator_is_named_with_their_id_and_roles() {
         let uid = common::user_id_of(app, &name).await;
 
         let html = page(app, &format!("/item/{id}"), &cookies).await;
-        assert_viewer(&html, Some(uid), true, &["authenticated user"]);
+        assert_viewer(&html, Some(uid), true, &["authenticated"]);
     });
 }
 

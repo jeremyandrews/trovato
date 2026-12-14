@@ -7532,7 +7532,7 @@ fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
 
         // A config import naming a site role's id moves nothing onto it.
         let author_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
+            sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = $2")
                 .bind(tenant_a)
                 .bind(site_roles::AUTHOR)
                 .fetch_one(&app.db)
@@ -7825,7 +7825,7 @@ fn membership_never_reveals_the_networks_accounts() {
         // even when A's owner role is given the permission behind the
         // service's back.
         let owner_role: Uuid = sqlx::query_scalar(
-            "SELECT id FROM roles WHERE tenant_id = $1 AND local_name = 'owner'",
+            "SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = 'owner'",
         )
         .bind(tenant_a)
         .fetch_one(&app.db)
@@ -8633,7 +8633,7 @@ fn a_single_site_sees_only_the_networks_definitions() {
         ] {
             let held: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM role_permissions rp JOIN roles r ON r.id = rp.role_id \
-                 WHERE r.tenant_id = $1 AND r.local_name = 'owner' AND rp.permission = $2)",
+                 WHERE r.tenant_id = $1 AND r.machine_name = 'owner' AND rp.permission = $2)",
             )
             .bind(tenant)
             .bind(permission)
