@@ -40,7 +40,7 @@ and a part number. A job:
 
 1. locks the export row; if the export is not running, or the part is not its
    `next_part`, the delivery is a duplicate and nothing is written;
-2. stops if the tracker says the batch was cancelled;
+2. stops if the tracker says the batch was cancelled or no longer exists;
 3. loads the requester again from the database and reads their permissions
    fresh; a blocked or deleted account, a gather that is gone, or a gather the
    requester may no longer run fails the export;
@@ -53,7 +53,8 @@ and a part number. A job:
    cursor, queues the next job or marks the export ready and deletes its own
    queue row.
 
-Memory per job is bounded by one window of 1,000 rows read and the 1,000 kept. A
+Memory per job is bounded by a constant: a window of 1,000 rows being read
+and up to 1,000 rows already kept. A
 job reads at most ten windows: a requester who may see little of a large table
 gets short parts (even empty ones) and a cursor that moves on, never one job
 that scans the table. The drain arm
@@ -76,7 +77,9 @@ own unpublished item follows whatever rule the page applies to them.
   (JSON field values, nulls, joins) is later work.
 - Read as Live, in the site's default language, with the stored definition as it
   is: no exposed filter values, contextual values resolved with the requester as
-  the current user, no includes.
+  the current user. A definition with includes, or with a field named like an
+  item column (`id`, `type`, `status`, `author_id`, `stage_id`), is refused.
+  An export reads Live whatever the definition says about stages.
 - Refused with a `422`: a definition over a table other than `item`, a record
   type, an entity table or a plugin's own table; one with aggregation (group by,
   distinct); one that joins other tables (a join can repeat an item, which a

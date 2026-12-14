@@ -92,6 +92,24 @@ impl GatherService {
         if definition.aggregation.is_set() {
             return unsupported("A grouped or distinct gather cannot be exported.");
         }
+        if !definition.includes.is_empty() {
+            return unsupported("A gather with includes cannot be exported.");
+        }
+        // A field that borrows the name of a column the access pass reads
+        // (the item id, type, status, author or stage) would stand in for it.
+        let shadows_access_column = definition.fields.iter().any(|f| {
+            access::ACCESS_COLUMNS.iter().any(|col| {
+                (f.label.as_deref() == Some(col)
+                    || f.field_name.strip_prefix("fields.") == Some(col)
+                    || f.result_key() == *col)
+                    && f.field_name != *col
+            })
+        });
+        if shadows_access_column {
+            return unsupported(
+                "A field of this gather is named like an item column (id, type, status, author_id, stage_id).",
+            );
+        }
         if !definition.relationships.is_empty() {
             return unsupported("A gather that joins other tables cannot be exported.");
         }
@@ -143,8 +161,9 @@ impl GatherService {
             .iter()
             .map(|f| f.result_key().to_string())
             .collect();
+        // Live only, whatever the definition says about stages.
         let builder_def = QueryDefinition {
-            includes: HashMap::new(),
+            stage_aware: true,
             ..resolved
         };
         let builder = self

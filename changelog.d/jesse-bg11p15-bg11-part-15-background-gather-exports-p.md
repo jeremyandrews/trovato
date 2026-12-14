@@ -6,8 +6,7 @@ export id and a batch id; `GET /api/v1/batch/{batch_id}` reports the rows
 written so far, and `GET /api/v1/gather-export/{id}/download` serves the
 finished file, once, to the user who asked and on the blog they asked from.
 The gather is read in keyset windows of at most 1,000 rows, each its own queue
-job, ordered by item id and never by `OFFSET`, so an export costs the same at
-its millionth row as at its first and holds at most a thousand rows in memory.
+job, ordered by item id and never by `OFFSET`.
 Every row is checked for item access and field access as the requester, read
 fresh before each job, so a blocked or deleted account fails the export and a
 row the page would not show is not in the file. The parts are private files
