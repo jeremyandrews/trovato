@@ -655,6 +655,15 @@ pub async fn inject_site_context_for(
     }
     context.insert("regions", &rendered);
     context.insert("region_list", &theme_regions);
+    let extra: Vec<&crate::theme::regions::Region> = theme_regions
+        .iter()
+        .filter(|r| {
+            !crate::theme::regions::STANDARD
+                .iter()
+                .any(|(name, _, _)| *name == r.name)
+        })
+        .collect();
+    context.insert("extra_regions", &extra);
     // The stylesheets and modules the tiles' spreads need, beside the
     // page's own.
     let (stylesheets, scripts) = tile_assets.take();

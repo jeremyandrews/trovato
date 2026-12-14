@@ -134,14 +134,11 @@
         {% endblock page_body %}
         {% set region_name = "content_bottom" %}{% set region_class = "" %}
         {% include "elements/region.html" %}
-        {# A region the theme declares beyond the standard set, drawn here
-           unless the theme's own layout places it. #}
-        {% set standard_regions = ["top_bar", "header", "navigation", "hero", "breadcrumb", "content_top", "content_bottom", "sidebar", "sidebar_second", "footer_top", "footer", "footer_bottom"] %}
-        {% for r in region_list | default(value=[]) %}
-        {% if r.name not in standard_regions %}
+        {# A region the theme declares beyond the standard set (`extra_regions`,
+           from the kernel), drawn here unless the theme's own layout places it. #}
+        {% for r in extra_regions | default(value=[]) %}
         {% set region_name = r.name %}{% set region_class = "" %}
         {% include "elements/region.html" %}
-        {% endif %}
         {% endfor %}
     </div>
     {% set region_name = "sidebar" %}{% set region_class = "page-layout__sidebar" %}

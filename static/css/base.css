@@ -1356,10 +1356,6 @@ pre .tok-comment { color: var(--code-comment); }
     border-top: 1px solid var(--rule-strong);
 }
 
-.region--breadcrumb {
-    display: inline;
-}
-
 .region--footer_top {
     margin-bottom: 1.5rem;
     padding-bottom: 1.5rem;
@@ -1947,4 +1943,8 @@ main.error-fallback {
 .region .tile a {
     color: var(--primary-dark);
     text-decoration: underline;
+}
+
+.region--breadcrumb {
+    margin-top: 0.5rem;
 }

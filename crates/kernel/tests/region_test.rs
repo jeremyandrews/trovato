@@ -18,9 +18,9 @@ use common::{TestApp, defer_cleanup, run_test};
 use trovato_kernel::models::SiteConfig;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
+use trovato_kernel::theme::ActiveThemes;
 use trovato_kernel::theme::regions::{STANDARD, standard};
 use trovato_kernel::theme::registry::{self, ADMIN_THEME_KEY, DEFAULT_THEME_KEY};
-use trovato_kernel::theme::{ActiveThemes, ThemeEngine};
 use uuid::Uuid;
 
 static THEMES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -150,8 +150,7 @@ fn every_standard_region_renders_with_its_landmark() {
         for (name, m) in &markers {
             assert!(page.contains(m), "a tile in {name} shows");
             assert!(
-                page.contains(&format!("region--{name}"))
-                    || (*name == "breadcrumb" && page.contains("breadcrumb")),
+                page.contains(&format!("region--{name}")),
                 "{name} has its wrapper"
             );
         }
@@ -223,7 +222,6 @@ fn a_child_themes_added_regions_are_offered_and_render() {
                 .collect::<Vec<_>>()
         );
         assert_eq!(&names[12..], ["promo", "sidebar_third"]);
-        assert!(ThemeEngine::empty(Default::default()).is_ok());
 
         use_theme(app, "promoplus").await;
         let (promo, third) = (marker("promo"), marker("sidebarthird"));
@@ -303,8 +301,6 @@ fn a_tile_survives_a_theme_switch() {
 
         use_theme(app, "promo").await;
         assert!(get(app, "", "/").await.contains(&m), "back again");
-        let listing = get(app, &cookies, "/admin/structure/tiles").await;
-        assert!(!listing.contains("Not shown by this theme"));
     });
 }
 

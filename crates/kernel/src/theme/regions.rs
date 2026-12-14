@@ -25,20 +25,6 @@ pub enum Landmark {
     None,
 }
 
-impl Landmark {
-    /// The value a template tests, the variant's serialized name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Region => "region",
-            Self::Complementary => "complementary",
-            Self::Navigation => "navigation",
-            Self::Banner => "banner",
-            Self::Contentinfo => "contentinfo",
-            Self::None => "none",
-        }
-    }
-}
-
 /// One region of a theme.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Region {
