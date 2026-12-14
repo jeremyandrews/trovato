@@ -177,6 +177,8 @@ const PENDING: &[(&str, &str)] = &[
     ("GET", "/api/v1/query/{query_id}"),
     ("GET", "/api/v1/query/{query_id}/execute"),
     ("POST", "/api/v1/gather/query"),
+    ("POST", "/api/v1/gather/{query_id}/export"),
+    ("GET", "/api/v1/gather-export/{id}/download"),
     ("POST", "/api/v1/batch"),
     ("GET", "/api/v1/batch/{id}"),
     ("POST", "/api/v1/batch/{id}/cancel"),
