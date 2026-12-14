@@ -245,7 +245,14 @@ async fn extract_writes_config_that_imports_and_reports_the_rest() {
     .fetch_all(trovato.pool())
     .await
     .unwrap();
-    assert_eq!(admin, vec!["administer site"]);
+    // An `is_admin` role carries across as the property, not as a grant.
+    assert!(admin.is_empty(), "{admin:?}");
+    let admin_property: bool =
+        sqlx::query_scalar("SELECT is_admin FROM roles WHERE name = 'Administrator'")
+            .fetch_one(trovato.pool())
+            .await
+            .unwrap();
+    assert!(admin_property, "the Drupal is_admin role keeps its property");
     let format_filter: String =
         sqlx::query_scalar("SELECT filter FROM text_format WHERE format = 'basic_html'")
             .fetch_one(trovato.pool())
