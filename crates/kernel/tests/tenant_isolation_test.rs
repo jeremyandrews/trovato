@@ -81,29 +81,169 @@ fn admin_context() -> UserContext {
 /// Taken shared by every test here, and alone by the one that watches the
 /// item cache: another test's write bumps the cache generations, which clears
 /// the whole cache on this server within a poll, and that must not land in
-/// the middle of the watching test.
+/// the middle of the watching test. Taken through [`cache_turn_read`] and
+/// [`cache_turn_write`], which hold it across processes too.
 static CACHE_TURN: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-/// How many running tests of this file use the fixture type: the last one to
-/// finish removes it, so the suite leaves no type behind.
-static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
+/// [`CACHE_TURN`]'s readers across processes: another copy of this binary
+/// on the database and Redis (the flake gate's second lane) bumps the same
+/// cache generations, so a watching test waits for its readers too.
+static CACHE_READERS: SharedAcrossProcesses =
+    SharedAcrossProcesses::new("tenant_isolation_test:cache_turn");
+
+/// The tests of this file that use the fixture type, in every copy of this
+/// binary on the database: the last one to finish removes it, so the suite
+/// leaves no type behind, and never while another copy's test still uses it.
+static TYPE_USERS: SharedAcrossProcesses =
+    SharedAcrossProcesses::new("tenant_isolation_test:fixture_type");
+
+/// A connection of its own, for a session advisory lock.
+async fn lock_session() -> sqlx::PgConnection {
+    use sqlx::Connection;
+    trovato_test_utils::env::load_dotenv();
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    sqlx::PgConnection::connect(&url)
+        .await
+        .expect("a connection to hold an advisory lock on")
+}
+
+/// A session advisory lock this process holds shared while any of its
+/// users runs, on one connection, so every copy of this binary on the
+/// database sees one holder per copy. A copy that needs the state alone takes
+/// the same key exclusively, and waits for every other copy's users.
+struct SharedAcrossProcesses {
+    key: &'static str,
+    held: tokio::sync::Mutex<(usize, Option<sqlx::PgConnection>)>,
+}
+
+impl SharedAcrossProcesses {
+    const fn new(key: &'static str) -> Self {
+        Self {
+            key,
+            held: tokio::sync::Mutex::const_new((0, None)),
+        }
+    }
+
+    /// Count one more user here, taking the shared lock for the first.
+    async fn join(&self) {
+        let mut held = self.held.lock().await;
+        if held.0 == 0 {
+            let mut session = lock_session().await;
+            sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1, 0))")
+                .bind(self.key)
+                .execute(&mut session)
+                .await
+                .expect("pg_advisory_lock_shared");
+            held.1 = Some(session);
+        }
+        held.0 += 1;
+    }
+
+    /// Count one user fewer; the last gives the shared lock back and is told
+    /// so (`true`).
+    async fn leave(&self) -> bool {
+        let mut held = self.held.lock().await;
+        held.0 -= 1;
+        if held.0 > 0 {
+            return false;
+        }
+        if let Some(mut session) = held.1.take() {
+            let _ = sqlx::query("SELECT pg_advisory_unlock_shared(hashtextextended($1, 0))")
+                .bind(self.key)
+                .execute(&mut session)
+                .await;
+            let _ = sqlx::Connection::close(session).await;
+        }
+        true
+    }
+}
+
+/// A turn on [`CACHE_TURN`], held across processes until dropped.
+struct CacheTurn {
+    _read: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
+    _write: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
+    /// The writer's session holding the key exclusively.
+    exclusive: Option<sqlx::PgConnection>,
+}
+
+impl Drop for CacheTurn {
+    fn drop(&mut self) {
+        let reader = self._read.is_some();
+        let exclusive = self.exclusive.take();
+        common::shared_runtime_handle().spawn(async move {
+            if reader {
+                CACHE_READERS.leave().await;
+            }
+            if let Some(mut session) = exclusive {
+                let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                    .bind(CACHE_READERS.key)
+                    .execute(&mut session)
+                    .await;
+                let _ = sqlx::Connection::close(session).await;
+            }
+        });
+    }
+}
+
+/// [`CACHE_TURN`] shared: here first (a writer waiting here goes before),
+/// then across processes.
+async fn cache_turn_read() -> CacheTurn {
+    let read = CACHE_TURN.read().await;
+    CACHE_READERS.join().await;
+    CacheTurn {
+        _read: Some(read),
+        _write: None,
+        exclusive: None,
+    }
+}
+
+/// [`CACHE_TURN`] alone: here, then across processes, where it waits for
+/// every other copy's readers.
+async fn cache_turn_write() -> CacheTurn {
+    let write = CACHE_TURN.write().await;
+    let mut session = lock_session().await;
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+        .bind(CACHE_READERS.key)
+        .execute(&mut session)
+        .await
+        .expect("pg_advisory_lock");
+    CacheTurn {
+        _read: None,
+        _write: Some(write),
+        exclusive: Some(session),
+    }
+}
 
 /// The fixture item type, for the length of the calling test. Register it
 /// before anything of the type is made: cleanups run last first, so it is
 /// removed after the test's items are.
 async fn ensure_item_type(app: &TestApp) {
-    let mut users = TYPE_USERS.lock().await;
-    *users += 1;
+    TYPE_USERS.join().await;
     let db = app.db.clone();
     defer_cleanup(move || async move {
-        let mut users = TYPE_USERS.lock().await;
-        *users -= 1;
-        if *users == 0 {
+        if !TYPE_USERS.leave().await {
+            return;
+        }
+        // The last here: remove the type unless another copy's test still
+        // holds it (then that copy's last one does).
+        let mut session = lock_session().await;
+        let alone: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+                .bind(TYPE_USERS.key)
+                .fetch_one(&mut session)
+                .await
+                .unwrap_or(false);
+        if alone {
             let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
                 .bind(ITEM_TYPE)
                 .execute(&db)
                 .await;
+            let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                .bind(TYPE_USERS.key)
+                .execute(&mut session)
+                .await;
         }
+        let _ = sqlx::Connection::close(session).await;
     });
     let mut tx = app.db.begin().await.expect("begin type seed");
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -131,7 +271,6 @@ async fn ensure_item_type(app: &TestApp) {
         )
         .await
         .ok();
-    drop(users);
 }
 
 async fn wait_for_route(app: &TestApp, hostname: &str, tenant: Uuid) {
@@ -1139,7 +1278,7 @@ fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<Stri
 fn a_request_on_blog_a_never_reaches_blog_b() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, cookies_network) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4d-a", admin).await;
@@ -1169,19 +1308,31 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
         }
 
         // The audit log is the network's: its report shows B's titles on the
-        // network host, and nothing of it answers on A (rows below).
-        let (status, body) = send(
-            app,
-            NETWORK_HOST,
-            &cookies_network,
-            Method::GET,
-            "/api/v1/query/audit_log_admin/execute",
-            None,
-        )
-        .await;
-        if !status.is_success() || !body.contains(&b.marker) {
+        // network host, and nothing of it answers on A (rows below). Newest
+        // first, fifty a page: another copy of this binary on the database
+        // (the flake gate's second lane) writes rows meanwhile, which can
+        // push B's past the first page, so the pages are read until it shows.
+        let mut audit = StatusCode::OK;
+        let mut shown = false;
+        for page in 1..=20 {
+            let (status, body) = send(
+                app,
+                NETWORK_HOST,
+                &cookies_network,
+                Method::GET,
+                &format!("/api/v1/query/audit_log_admin/execute?page={page}"),
+                None,
+            )
+            .await;
+            audit = status;
+            if !status.is_success() || body.contains(&b.marker) {
+                shown = status.is_success();
+                break;
+            }
+        }
+        if !shown {
             failures.push(format!(
-                "positive control: the audit log on the network host got {status}"
+                "positive control: the audit log on the network host got {audit}"
             ));
         }
 
@@ -1257,7 +1408,7 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
 fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-sa", admin).await;
@@ -1581,7 +1732,7 @@ async fn stored_tenant(app: &TestApp, sql: &'static str, id: Uuid) -> Option<Uui
 fn every_write_on_blog_a_stores_blog_a() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4d-w", admin).await;
@@ -1787,7 +1938,7 @@ fn every_write_on_blog_a_stores_blog_a() {
 fn a_network_wide_gather_answers_on_the_network_host_only() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, network_cookies) = admin_on(app, NETWORK_HOST).await;
         let (host_a, _) = seed_blog(app, "bg4d-n", admin).await;
@@ -1874,7 +2025,7 @@ fn a_network_wide_gather_answers_on_the_network_host_only() {
 fn a_blog_cannot_change_what_it_only_sees() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-oa", admin).await;
@@ -2011,7 +2162,7 @@ fn a_blog_cannot_change_what_it_only_sees() {
 fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-pa", admin).await;
@@ -2111,7 +2262,7 @@ fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
 fn a_gather_from_a_shared_table_joins_only_this_blogs_tags() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-ga", admin).await;
@@ -2222,7 +2373,7 @@ fn a_known_foreign_item_is_answered_from_the_cache() {
     run_test(async {
         let app = host_app();
         // Alone: no other test's write may clear the cache meanwhile.
-        let _turn = CACHE_TURN.write().await;
+        let _turn = cache_turn_write().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-ca", admin).await;
@@ -2410,7 +2561,7 @@ async fn follow_redirect(app: &TestApp, host: &str, path: &str) -> (StatusCode, 
 fn aliases_and_redirects_resolve_per_blog() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -2697,7 +2848,7 @@ fn aliases_and_redirects_resolve_per_blog() {
 fn files_never_cross_blogs() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4e-f-a", admin).await;
@@ -2902,7 +3053,7 @@ fn files_never_cross_blogs() {
 fn menu_links_and_tiles_render_per_blog() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4e-m-a", admin).await;
@@ -3124,7 +3275,7 @@ fn menu_links_and_tiles_render_per_blog() {
 fn every_part_three_write_on_blog_a_stores_blog_a() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -3263,7 +3414,7 @@ fn a_blog_cannot_reach_another_blogs_rows_by_id() {
 
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -3414,7 +3565,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
 
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -3820,7 +3971,7 @@ async fn plain_user(app: &TestApp) -> trovato_kernel::models::User {
 fn a_permission_cached_on_one_blog_is_not_held_on_another() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.write().await;
+        let _turn = cache_turn_write().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4f-pa", admin).await;
         let (_host_b, tenant_b) = seed_blog(app, "bg4f-pb", admin).await;
@@ -3860,7 +4011,7 @@ fn a_permission_cached_on_one_blog_is_not_held_on_another() {
 fn an_in_process_cache_warmed_on_one_blog_never_serves_another() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.write().await;
+        let _turn = cache_turn_write().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4f-ca", admin).await;
@@ -4067,6 +4218,9 @@ fn a_plugin_cache_value_and_variable_set_on_one_blog_are_invisible_on_another() 
             .await
             .expect("B's item");
         let app = job_app();
+        // The fixture's variables and queue are one set for every copy of
+        // this binary on the database (the flake gate's second lane).
+        common::hold_across_processes(&app.db, "tenant_isolation_test:job_plugin").await;
         let step_key = format!("plugin.{JOB_PLUGIN}.step");
         let answer_key = format!("plugin.{JOB_PLUGIN}.cron_result");
         {
@@ -4229,6 +4383,9 @@ fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
         // Run on A: a worker on A finds A's item and not B's, and stores its
         // answer on A.
         let app = job_app();
+        // The fixture's variables and queue are one set for every copy of
+        // this binary on the database (the flake gate's second lane).
+        common::hold_across_processes(&app.db, "tenant_isolation_test:job_plugin").await;
         let queue = format!("bg4f_{suffix}");
         {
             let db = app.db.clone();
@@ -4575,7 +4732,7 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
 
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "b458-job-a", admin).await;
@@ -4851,7 +5008,7 @@ fn delete_gather_later(app: &TestApp, query_id: &str) {
 fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4g-a", admin).await;
@@ -4975,7 +5132,7 @@ fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
 fn a_blog_without_a_primary_domain_names_its_first_domain() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (first, tenant) = seed_blog(app, "bg4g-c", admin).await;
         // Sorts before the first domain by name, and was added after it: only
@@ -5337,7 +5494,7 @@ fn a_colliding_blog_gather_never_stops_any_other_route() {
 fn a_blogs_own_feed_is_advertised_on_that_blog_only() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4g-fa", admin).await;
@@ -5513,7 +5670,7 @@ fn json_total(body: &str) -> Option<u64> {
 fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4h-a", admin).await;
@@ -5835,7 +5992,7 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
 fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4h-sa", admin).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4h-sb", admin).await;
@@ -6255,7 +6412,7 @@ async fn group_on(app: &TestApp, tenant: Uuid, type_name: &str, title: &str) -> 
 fn a_blogs_own_group_type_is_unknown_on_another_blog() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let own = group_type_name(app, "own");
         let network = group_type_name(app, "net");
@@ -6431,7 +6588,7 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
 fn a_network_wide_gather_never_lists_a_blogs_own_group_content() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "nw");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -6520,7 +6677,7 @@ fn a_network_wide_gather_never_lists_a_blogs_own_group_content() {
 fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "same");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -6651,7 +6808,7 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
 fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "rel");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -6950,7 +7107,7 @@ async fn may(app: &TestApp, tenant: Uuid, id: Uuid, op: &str, ctx: &UserContext)
 fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let owner = account(app, "owner").await;
@@ -7127,7 +7284,7 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
 fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         // Made before the blogs, so removed after their items.
@@ -7265,7 +7422,7 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
         use trovato_kernel::models::Role;
 
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let writer = account(app, "nwriter").await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4i-na", admin).await;
@@ -7434,7 +7591,7 @@ fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
 fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "role");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -7522,7 +7679,7 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
 fn membership_never_reveals_the_networks_accounts() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let owner = account(app, "mowner").await;
         let (host_a, tenant_a) = seed_blog(app, "bg4i-ma", owner.id).await;
@@ -7666,7 +7823,7 @@ async fn wait_for_disabled(app: &TestApp, tenant: Uuid, disabled: bool) {
 fn a_disabled_blog_answers_503_to_all_but_its_members() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let owner = account(app, "downer").await;
@@ -7926,7 +8083,7 @@ async fn has_type(app: &TestApp, tenant: Option<Uuid>, name: &str) -> bool {
 fn a_blogs_own_item_type_is_unknown_on_another_blog() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4l-ua", admin).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4l-ub", admin).await;
@@ -8029,7 +8186,7 @@ fn a_blogs_own_item_type_is_unknown_on_another_blog() {
 fn two_blogs_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_network() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4l-sa", admin).await;
         let (_host_b, tenant_b) = seed_blog(app, "bg4l-sb", admin).await;
@@ -8113,7 +8270,7 @@ fn two_blogs_may_each_own_an_item_type_of_one_name_and_neither_shadows_the_netwo
 fn a_network_item_type_serves_every_blog_and_no_blog_edits_it() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4l-na", admin).await;
         let (_host_b, tenant_b) = seed_blog(app, "bg4l-nb", admin).await;
@@ -8176,7 +8333,7 @@ fn a_network_item_type_serves_every_blog_and_no_blog_edits_it() {
 fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4l-fa", admin).await;
         let (_host_b, tenant_b) = seed_blog(app, "bg4l-fb", admin).await;
@@ -8333,7 +8490,7 @@ fn a_blogs_own_text_format_is_its_own_and_never_unfiltered() {
 fn deleting_a_blog_removes_its_own_definitions() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host, tenant) = seed_blog(app, "bg4l-del", admin).await;
         let type_name = bg4l_name("gone");
@@ -8390,7 +8547,7 @@ fn deleting_a_blog_removes_its_own_definitions() {
 fn a_single_site_sees_only_the_networks_definitions() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host, tenant) = seed_blog(app, "bg4l-single", admin).await;
         let name = bg4l_name("single");
@@ -8436,7 +8593,7 @@ fn a_single_site_sees_only_the_networks_definitions() {
 fn a_blog_role_never_edits_a_shared_gather() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4l-ga", admin).await;
@@ -8488,7 +8645,7 @@ fn a_blog_role_never_edits_a_shared_gather() {
 fn a_blog_format_named_like_a_network_permission_grants_nothing() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4l-pa", admin).await;
         let format = TextFormat {
@@ -8559,7 +8716,7 @@ fn a_blog_format_named_like_a_network_permission_grants_nothing() {
 fn a_reindex_of_a_blog_type_leaves_another_blogs_same_name_items_alone() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4l-ra", admin).await;
         let (_host_b, tenant_b) = seed_blog(app, "bg4l-rb", admin).await;
@@ -8661,7 +8818,10 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
     use trovato_kernel::services::tenant_service::add_domain;
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
+        // The apex is one hostname for every copy of this binary on the
+        // database.
+        common::hold_across_processes(&app.db, "tenant_isolation_test:base_domain_apex").await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg44-a", admin).await;
@@ -8709,10 +8869,12 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
         wait_for_route(app, BASE_DOMAIN, DEFAULT_TENANT_ID).await;
 
         let mut failures = Vec::new();
-        // Another test may promote an item between the two reads, so the
-        // pair is read again until it agrees or the tries run out.
+        // Another test may promote an item between the two reads (another
+        // copy of this binary on the database, the flake gate's second lane,
+        // does so often), so the pair is read again, a moment apart, until
+        // it agrees or the tries run out.
         let mut pages = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..50 {
             let network = front_page_on(app, NETWORK_HOST).await;
             let apex = front_page_on(app, BASE_DOMAIN).await;
             let agree = network == apex;
@@ -8720,6 +8882,7 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
             if agree {
                 break;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         if pages[0].0 != StatusCode::OK || pages[0] != pages[1] {
             failures.push(format!(
@@ -8877,6 +9040,15 @@ fn plugins_app() -> &'static TestApp {
                 let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
                 common::ensure_database_migrated(&url).await;
                 let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+                // The fixture statuses written and removed below are the
+                // rows a test holding PLUGIN_TURN_KEY in another process
+                // (the flake gate's other lane) is using: wait for its turn.
+                let mut turn = pool.acquire().await.expect("a connection for the turn");
+                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+                    .bind(PLUGIN_TURN_KEY)
+                    .execute(&mut *turn)
+                    .await
+                    .expect("take the plugin turn");
                 for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
                     trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
                         .await
@@ -8905,6 +9077,12 @@ fn plugins_app() -> &'static TestApp {
                     .execute(&pool)
                     .await
                     .expect("remove the fixture statuses");
+                sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                    .bind(PLUGIN_TURN_KEY)
+                    .execute(&mut *turn)
+                    .await
+                    .expect("give the plugin turn back");
+                drop(turn);
                 pool.close().await;
                 std::fs::remove_dir_all(&parent).ok();
                 app
@@ -8939,6 +9117,11 @@ async fn catalogue(app: &TestApp, policy: BlogPolicy) {
                 .await;
         }
         let _ = blog_plugins::reload(&db).await;
+        // Another copy of this binary on the database (the flake gate's
+        // second lane) holds a snapshot too: tell it the rows went.
+        trovato_kernel::cache::generation::bump(
+            trovato_kernel::cache::generation::CacheKind::BlogPlugins,
+        );
     });
     for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
         trovato_kernel::plugin::status::install_plugin(&app.db, plugin, "1.0.0")
@@ -8948,6 +9131,12 @@ async fn catalogue(app: &TestApp, policy: BlogPolicy) {
             .await
             .expect("set the fixture's policy");
     }
+    // A policy equal to what a missing row means (required) changes nothing
+    // and reloads nothing, so this process's snapshot could still hold what
+    // another copy's test stored before its cleanup: read the rows now.
+    blog_plugins::reload(&app.db)
+        .await
+        .expect("reload the per blog plugin snapshot");
 }
 
 /// The machine name of the blog `tenant`.
@@ -11390,7 +11579,7 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement() {
             None
         } else {
             let app = host_app();
-            let turn = CACHE_TURN.read().await;
+            let turn = cache_turn_read().await;
             ensure_item_type(app).await;
             let network_type = group_type_name(app, "b575j");
             app.state
@@ -11629,7 +11818,19 @@ async fn scale_measurement(name: &str, network: usize, full: bool, check: fn(&Sc
     // its plugins as it starts, and a measuring process started meanwhile
     // would keep what it read half way through for its whole run, on a Redis
     // that never hears the rest.
-    let _ = host_app();
+    let app = host_app();
+    // One measuring process at a time on each measured Redis database,
+    // across every copy of this binary on the database (the flake gate's
+    // two lanes): another measurement's seeding there bumps the generations
+    // this one must not hear.
+    common::hold_across_processes(
+        &app.db,
+        &format!(
+            "tenant_isolation_test:scale redis {}",
+            scale_redis_db_for(name)
+        ),
+    )
+    .await;
     // The name libtest knows the test by: in a CI shard bundle the target is
     // a module of the bundle, and its tests are named under it.
     let exact = match module_path!().split_once("::") {
@@ -11942,7 +12143,7 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
 fn a_blog_owner_on_blog_a_reaches_neither_blog_b_nor_the_network() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let owner = account(app, "bg4j_owner").await;
@@ -12265,7 +12466,7 @@ async fn holders_of(app: &TestApp, row: &ConfigRow) -> Vec<Option<Uuid>> {
 fn a_config_directory_imported_into_a_blog_lands_every_row_on_it() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43a-a", admin).await;
@@ -12308,7 +12509,7 @@ fn a_config_directory_imported_into_a_blog_lands_every_row_on_it() {
 fn a_blogs_config_export_holds_only_its_rows_and_reimports_unchanged() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43a-xa", admin).await;
@@ -12387,7 +12588,7 @@ fn a_blogs_config_export_holds_only_its_rows_and_reimports_unchanged() {
 fn a_blog_import_skips_what_only_the_network_holds() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43a-skip", admin).await;
         let m = short_suffix();
@@ -12473,7 +12674,7 @@ fn a_blog_import_skips_what_only_the_network_holds() {
 fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43a-ra", admin).await;
@@ -12606,7 +12807,7 @@ fn a_blog_machine_name_that_names_no_blog_is_refused() {
 fn a_blog_write_never_updates_a_row_held_elsewhere() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -12738,7 +12939,7 @@ fn a_blog_write_never_updates_a_row_held_elsewhere() {
 fn a_blogs_files_of_one_name_reimport_unchanged() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43a-files", admin).await;
         for _ in 0..2 {
@@ -12778,7 +12979,7 @@ fn a_blogs_files_of_one_name_reimport_unchanged() {
 fn an_in_process_content_import_for_a_blog_writes_only_its_rows() {
     run_test(async {
         let app = host_app();
-        let _turn = CACHE_TURN.read().await;
+        let _turn = cache_turn_read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_blog(app, "bg43a-ca", admin).await;
@@ -12832,7 +13033,7 @@ fn an_in_process_content_import_for_a_blog_writes_only_its_rows() {
 #[test]
 fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
     run_test(async {
-        let _turn = CACHE_TURN.write().await;
+        let _turn = cache_turn_write().await;
         let app = host_app();
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
