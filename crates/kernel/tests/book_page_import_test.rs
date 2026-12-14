@@ -28,6 +28,8 @@ use uuid::Uuid;
 const NETWORK_HOST: &str = "network.bg61-book-import-test.invalid";
 const BASE_DOMAIN: &str = "bg61-book-import-test.invalid";
 const PLUGIN: &str = "trovato_book";
+/// The advisory lock name that serialises the plugin catalogue rows across processes.
+const CATALOGUE_LOCK: &str = "bg61-book-import-catalogue";
 const PASSWORD: &str = "test-password-123";
 
 /// 2014-01-01 and 2016-01-01 (UTC).
@@ -56,6 +58,14 @@ fn app() -> &'static TestApp {
                 let url = database_url();
                 common::ensure_database_migrated(&url).await;
                 let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+                // The catalogue row exists only while this build runs: another
+                // process of this binary must not read or delete it meanwhile.
+                let mut held = pool.acquire().await.expect("a connection for the lock");
+                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+                    .bind(CATALOGUE_LOCK)
+                    .execute(&mut *held)
+                    .await
+                    .expect("take the catalogue");
                 trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.99.0")
                     .await
                     .expect("enable the plugin");
@@ -74,6 +84,12 @@ fn app() -> &'static TestApp {
                     .execute(&pool)
                     .await
                     .expect("remove the plugin's status");
+                sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                    .bind(CATALOGUE_LOCK)
+                    .execute(&mut *held)
+                    .await
+                    .expect("release the catalogue");
+                drop(held);
                 pool.close().await;
                 match built {
                     Ok(app) => app,
@@ -203,7 +219,7 @@ async fn world() -> World {
     common::hold_until_cleanup(PLUGIN_TURN.lock().await);
     // The gate runs two processes of this binary on one database: the plugin's
     // catalogue rows and the blogs' plugin snapshot are shared between them.
-    common::hold_across_processes(&app.db, "bg61-book-import-catalogue").await;
+    common::hold_across_processes(&app.db, CATALOGUE_LOCK).await;
     catalogue(app).await;
     let owner = owner(app).await;
     let (one_machine, one, host_one) = seed_blog(app, "bg61-one", owner).await;
