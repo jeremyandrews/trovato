@@ -3439,9 +3439,6 @@ async fn create_user_from_cli(
         name: account.username.clone(),
         password: password.unwrap_or_default(),
         mail: account.mail.clone(),
-        // Never a superuser: the form allows it only to a superuser, and
-        // nobody is signed in here.
-        is_admin: false,
         display_name: account.display_name.clone(),
     };
     let nobody = tap::UserContext::anonymous();
