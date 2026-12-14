@@ -89,6 +89,17 @@ machine() { # one line: memory, swap, load, disk
   [ -r /proc/loadavg ] && load=$(cut -d' ' -f1-3 /proc/loadavg 2> /dev/null)
   disk=$(bounded df -Pk / 2> /dev/null | awk 'NR == 2 {printf "%d", $4 / 1048576}')
   printf 'mem available %s MiB, swap used %s MiB, load %s, disk free %s GiB' "${avail:-?}" "${swap:-?}" "${load:-?}" "${disk:-?}"
+  # Pressure stall information: the share of the last 60 s in which some
+  # task waited on the CPU, memory or the disk. Linux only.
+  if [ -r /proc/pressure/io ]; then
+    printf ', waiting (avg60) cpu %s%% mem %s%% io %s%%' \
+      "$(awk '/^some/ {sub(/avg60=/, "", $3); print $3}' /proc/pressure/cpu 2> /dev/null)" \
+      "$(awk '/^some/ {sub(/avg60=/, "", $3); print $3}' /proc/pressure/memory 2> /dev/null)" \
+      "$(awk '/^some/ {sub(/avg60=/, "", $3); print $3}' /proc/pressure/io 2> /dev/null)"
+  fi
+  if [ -r /proc/meminfo ]; then
+    printf ', dirty %s MiB' "$(awk '/^Dirty:/ {printf "%d", $2 / 1024}' /proc/meminfo 2> /dev/null)"
+  fi
 }
 
 running() { # what runs now, with how long it has
