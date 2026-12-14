@@ -11,9 +11,9 @@
 #   SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-test-shard.sh
 #
 # CARGO_TEST is the command that builds and runs them, `cargo test` unless
-# set: the Coverage job runs the same partition under `cargo llvm-cov
-# --no-report`, so each of its shards links only its own share of the
-# instrumented test binaries.
+# set. The Coverage job runs the same partition with `cargo test` under the
+# environment `cargo llvm-cov show-env` sets, so each of its shards builds
+# only its own share of the instrumented tests (scripts/ci-coverage-shard.sh).
 #
 # Two more modes (B219), for CI's Test job, which compiles once and runs on
 # shards that compile nothing:
@@ -49,10 +49,13 @@ PASS_TIME_FILE="${PASS_TIME_FILE:-}"
 PASS_START=$(date +%s)
 # BUNDLE_SRC, once set below, is the generated bundle sources, one a line,
 # removed on exit so none is left behind as a target of a local `cargo test`.
+# KEEP_BUNDLE=1 leaves them for the caller to remove: the Coverage shard's
+# report reads only the binaries of targets cargo metadata names, the bundle
+# among them only while its source exists (scripts/ci-coverage-shard.sh).
 BUNDLE_SRC=""
 finish() {
   if [ -n "$PASS_TIME_FILE" ]; then echo $(( $(date +%s) - PASS_START )) > "$PASS_TIME_FILE"; fi
-  printf '%s\n' "$BUNDLE_SRC" | while read -r f; do [ -z "$f" ] || rm -f "$f"; done
+  [ "${KEEP_BUNDLE:-}" = 1 ] || printf '%s\n' "$BUNDLE_SRC" | while read -r f; do [ -z "$f" ] || rm -f "$f"; done
 }
 trap finish EXIT
 
@@ -326,9 +329,11 @@ CARGO_TEST="${CARGO_TEST:-cargo test}"
 # module prefix), so the timings, the slow test budget and its allowlist see
 # the same names as before.
 #
-# Only for `cargo test`: the Coverage job's `cargo llvm-cov` must start every
-# test process itself to collect its profile, so it keeps one binary per
-# target. BUNDLE=0 turns the bundle off here too.
+# Only for `cargo test`, the default. The Coverage job runs this script with
+# `cargo test` too, under the environment `cargo llvm-cov show-env` sets, so
+# the bundle and the processes started from it are instrumented and write
+# their profiles where the report reads them (scripts/ci-coverage-shard.sh).
+# BUNDLE=0 turns the bundle off.
 if [ -z "${BUNDLE:-}" ]; then
   if [ "$CARGO_TEST" = "cargo test" ]; then BUNDLE=1; else BUNDLE=0; fi
 fi
@@ -502,7 +507,10 @@ fi
 
 # run_bundled <target>: one target's tests from the bundle that holds it, in
 # a process of their own, labelled as the target's (see THE BUNDLE above).
-# The process gets what cargo gives a test process that these tests read:
+# Its lines pass on as they come (flushed each line, not held in a pipe's
+# buffer until the target ends), so the log, and the Coverage watchdog's dump
+# of it, shows a target still running. The process gets what cargo gives a
+# test process that these tests read:
 # the package directory as its working directory, CARGO_MANIFEST_DIR and
 # CARGO.
 run_bundled() {
@@ -523,7 +531,7 @@ run_bundled() {
   # shellcheck disable=SC2086 # one argument per test name
   (cd "$KERNEL_DIR" && env RUSTC_BOOTSTRAP=1 CARGO_MANIFEST_DIR="$KERNEL_DIR" CARGO="$(command -v cargo)" \
     "$bin" --exact $names -Z unstable-options --report-time 2>&1) \
-    | sed "s/^test $t::/test /"
+    | awk -v p="test $t::" '{ if (index($0, p) == 1) $0 = "test " substr($0, length(p) + 1); print; fflush() }'
 }
 
 if [ -n "$BUNDLED" ]; then

@@ -43,6 +43,7 @@ pub mod migration_rule;
 pub mod models;
 pub(crate) mod net_policy;
 pub mod pagination;
+pub mod permission_model;
 pub mod permissions;
 pub mod plugin;
 pub(crate) mod plugin_http_allow;

@@ -813,7 +813,7 @@ pub enum Policy {
     /// `iframe`. No `style`.
     PageBuilder,
     /// The `markdown` filter's output: [`Policy::Basic`] with a code block's
-    /// language and highlighter classes, table cell alignment classes,
+    /// language and token classes, table cell alignment classes,
     /// footnote ids and disabled task list checkboxes.
     Markdown,
     /// Display markup (`docs/design/display.md`, section 6), and a plugin's
@@ -1099,10 +1099,13 @@ fn display_id(id: &str) -> String {
 /// block as `<code class="language-rust">`, the class was removed, and no
 /// highlighter could then tell what language the block was.
 ///
-/// `class` is allowed back on `code`, `pre` and `span` only, and only for the
-/// values [`crate::theme::is_allowed_markdown_class`] accepts. Everything else
-/// is unchanged from ammonia's defaults, so a `class` on a `div`, a `style`
-/// attribute, an `onclick` and a `<script>` are all still removed.
+/// `class` is allowed back on `code`, `span`, `th`, `td`, `sup` and `div`,
+/// and only for the values [`crate::theme::is_allowed_markdown_class`]
+/// accepts for that element: a language on `code`, a highlighted token's
+/// `tok-` class on a `span`, and the classes the extensions below write on
+/// the other four. Everything else is unchanged from ammonia's defaults, so
+/// any other class, a `style` attribute, an `onclick` and a `<script>` are
+/// all still removed.
 ///
 /// The Markdown extensions the renderer turns on add exactly what they write
 /// and nothing more. Tables, `<del>` and `<sup>` are in ammonia's defaults
@@ -1116,7 +1119,7 @@ static MARKDOWN_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
     std::sync::LazyLock::new(|| {
         use crate::theme::{is_allowed_markdown_class, is_allowed_markdown_id};
         let mut builder = ammonia::Builder::default();
-        for tag in ["code", "pre", "span", "th", "td", "sup"] {
+        for tag in ["code", "span", "th", "td", "sup"] {
             builder.add_tag_attributes(tag, ["class"]);
         }
         builder.add_tag_attributes("div", ["class", "id"]);

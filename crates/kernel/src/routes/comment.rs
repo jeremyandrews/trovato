@@ -805,7 +805,7 @@ async fn create_comment_inner(
     let user_ctx = user_context_for(state, &user).await;
 
     // Check "post comments" permission
-    if !user_ctx.is_admin() && !user_ctx.has_permission("post comments") {
+    if !user_ctx.can("post comments") {
         return Err(AppError::with_status(
             StatusCode::FORBIDDEN,
             "You do not have permission to post comments",
@@ -819,7 +819,7 @@ async fn create_comment_inner(
     // comments skips the wait, while the classifier still runs and can take the
     // comment down afterwards.
     let default_status = CommentStatus::default_for_new_comments(state.db()).await;
-    let may_skip_approval = user_ctx.is_admin() || user_ctx.has_permission("skip comment approval");
+    let may_skip_approval = user_ctx.can("skip comment approval");
 
     // Only asked when it can change the answer: a site that publishes immediately,
     // or a commenter already excused, needs no count.
@@ -1371,9 +1371,7 @@ pub(crate) async fn render_thread(
 
     // Posting is what the create route will actually allow, asked the same way.
     let open = settings.mode == CommentMode::Open;
-    let can_comment = open
-        && viewer.authenticated
-        && (viewer.is_admin() || viewer.has_permission("post comments"));
+    let can_comment = open && viewer.authenticated && viewer.can("post comments");
 
     let mut context = tera::Context::new();
     context.insert("comments", &rendered);

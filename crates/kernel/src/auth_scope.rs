@@ -375,6 +375,18 @@ mod tests {
     }
 
     #[test]
+    fn only_a_token_narrower_than_full_limits_the_scope() {
+        let read = effective_rights(user(false), Some(&TokenGrant::new(&[Scope::ContentRead])));
+        assert!(read.is_scope_limited());
+        assert!(
+            effective_rights(user(true), Some(&TokenGrant::new(&[Scope::ContentRead])))
+                .is_scope_limited()
+        );
+        assert!(!effective_rights(user(false), Some(&TokenGrant::full())).is_scope_limited());
+        assert!(!effective_rights(user(false), None).is_scope_limited());
+    }
+
+    #[test]
     fn rights_are_the_intersection() {
         let read = effective_rights(user(false), Some(&TokenGrant::new(&[Scope::ContentRead])));
         assert!(read.can("access content"));
