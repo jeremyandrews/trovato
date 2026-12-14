@@ -89,14 +89,132 @@ const KEPT: &[(&str, &str)] = &[
         r"item_type\.blog",
         "the blog content type's config file name",
     ),
+    (
+        r"\d{14}_[a-z_]*blog[a-z_]*(\.sql)?",
+        "an applied migration's file name, which sqlx checks and never changes",
+    ),
+    (r"kt_blog", "the KernelTrap import's blog content type"),
+    (
+        r"blog(,| and| or) news|news,blog",
+        "the blog and news content types, side by side",
+    ),
+    (r"(?-i:Bear Blog)", "a third party product"),
 ];
+
+/// A Markdown region about the blog content type, skipped whole: an example
+/// plugin that ships the type, whose names and permissions say blog. It opens
+/// with [`REGION_START`] and closes with [`REGION_END`], each on its own line.
+const REGION_START: &str = "<!-- guard: the blog content type example -->";
+/// The line that closes a [`REGION_START`] region.
+const REGION_END: &str = "<!-- /guard -->";
 
 /// Files about the blog content type itself, read whole. Path relative to the
 /// repository root, then why.
-const KEPT_FILES: &[(&str, &str)] = &[(
-    "plugins/trovato_series/src/lib.rs",
-    "series navigation for items of the blog content type",
-)];
+/// A path ending in `/` names a directory.
+const KEPT_FILES: &[(&str, &str)] = &[
+    (
+        "plugins/trovato_series/src/lib.rs",
+        "series navigation for items of the blog content type",
+    ),
+    (
+        "docs/tutorial/",
+        "the tutorial points to the bundled blog content type",
+    ),
+    (
+        "docs/building-your-first-site.md",
+        "a walk through the blog content type and its listing",
+    ),
+    (
+        "docs/admin/screen-reader/list.yml",
+        "a screen reader snapshot of the content list, whose rows name the blog type",
+    ),
+    (
+        "docs/admin/screen-reader/list-filtered.yml",
+        "a screen reader snapshot of the content list, whose rows name the blog type",
+    ),
+    (
+        "docs/admin/screen-reader/search-settings.yml",
+        "a screen reader snapshot of the search settings, which list the blog type",
+    ),
+    (
+        "docs/design/Design-Project-Meta.md",
+        "the original project plan, built around a reference blog plugin",
+    ),
+    (
+        "docs/design/Phases.md",
+        "the original phase plan, built around a reference blog plugin",
+    ),
+    (
+        "docs/screenshots/B377/README.md",
+        "screenshots of the blog listing",
+    ),
+];
+
+/// Single lines that keep the word in its ordinary sense: a path, a piece of
+/// the line, and why. An entry that matches no line fails, so the list never
+/// outlives the text it allows.
+const KEPT_LINES: &[(&str, &str, &str)] = &[
+    (
+        "docs/design/themes.md",
+        "Three real blogs are the reference readers",
+        "real third party blogs the themes were designed against",
+    ),
+    (
+        "docs/design/themes.md",
+        "sailing, travel and outdoor blogs",
+        "the audience a theme is for, in the ordinary sense",
+    ),
+    (
+        "docs/design/themes.md",
+        "multi topic blogs",
+        "the audience a theme is for, in the ordinary sense",
+    ),
+    (
+        "docs/design/themes.md",
+        "photography blogs",
+        "the audience a theme is for, in the ordinary sense",
+    ),
+    (
+        "docs/design/themes.md",
+        "legacy blog themes",
+        "themes of other blogging systems",
+    ),
+    (
+        "docs/design/privacy-and-consent.md",
+        "personal blogs",
+        "a regulator's own words",
+    ),
+    (
+        "docs/design/bottega-needs.md",
+        "Bringing old blogs across",
+        "blogs on other systems, imported whole",
+    ),
+    (
+        "docs/design/bottega-needs.md",
+        "beyond a blog host",
+        "what Bottega is, a blog host, in the ordinary sense",
+    ),
+    (
+        "docs/design/Design-Render-Theme.md",
+        "Home › Blog › Post",
+        "the breadcrumb of a blog post under the blog listing",
+    ),
+    (
+        "docs/design/gather-capability-audit.md",
+        "the_blog_tag_page_is_headed_by_its_tag",
+        "a test of the blog content type's tag page",
+    ),
+    (
+        "docs/design/tracing-and-performance-tests.md",
+        "only the blog and search modules",
+        "the trovato_blog plugin's module",
+    ),
+    (
+        "docs/design/display.md",
+        "a blog list's theme shape",
+        "the blog content type's listing",
+    ),
+];
 
 /// The repository root.
 fn root() -> PathBuf {
@@ -124,13 +242,23 @@ fn says_blog(kept: &[Regex], line: &str) -> bool {
     rest.to_ascii_lowercase().contains("blog")
 }
 
-/// Every offending line of `text`, as `<label>:<line>: <text>`.
+/// Every offending line of `text`, as `<label>:<line>: <text>`, outside a
+/// [`REGION_START`] region.
 fn offences(kept: &[Regex], label: &str, text: &str) -> Vec<String> {
-    text.lines()
-        .enumerate()
-        .filter(|(_, l)| says_blog(kept, l))
-        .map(|(i, l)| format!("{label}:{}: {}", i + 1, l.trim()))
-        .collect()
+    let mut inside = false;
+    let mut out = Vec::new();
+    for (i, l) in text.lines().enumerate() {
+        match l.trim() {
+            REGION_START => inside = true,
+            REGION_END => inside = false,
+            _ if !inside && says_blog(kept, l) && !is_kept_line(label, l) => {
+                out.push(format!("{label}:{}: {}", i + 1, l.trim()));
+            }
+            _ => {}
+        }
+    }
+    assert!(!inside, "{label}: a guard region opened and never closed");
+    out
 }
 
 /// Every file under `dir` (relative to the root) whose name ends in one of
@@ -165,7 +293,16 @@ fn files_under(dir: &str, exts: &[&str]) -> Vec<String> {
 }
 
 fn is_kept_file(rel: &str) -> bool {
-    KEPT_FILES.iter().any(|(f, _)| *f == rel)
+    KEPT_FILES
+        .iter()
+        .any(|(f, _)| *f == rel || (f.ends_with('/') && rel.starts_with(f)))
+}
+
+/// Whether `line` of `rel` is one of [`KEPT_LINES`].
+fn is_kept_line(rel: &str, line: &str) -> bool {
+    KEPT_LINES
+        .iter()
+        .any(|(f, text, _)| *f == rel && line.contains(text))
 }
 
 /// Scan files, returning every offending line.
@@ -412,6 +549,26 @@ fn sources_and_file_names_never_say_blog() {
     });
     found.extend(scan(&files));
     fail_on("the sources", &found);
+}
+
+/// Every [`KEPT_LINES`] entry still matches a line, and every [`KEPT_FILES`]
+/// entry still names a file, so neither list outlives what it allows.
+#[test]
+fn every_kept_line_and_file_still_exists() {
+    for (path, text, _) in KEPT_LINES {
+        let body = fs::read_to_string(root().join(path))
+            .unwrap_or_else(|e| panic!("KEPT_LINES names {path}: {e}"));
+        assert!(
+            body.lines().any(|l| l.contains(text)),
+            "KEPT_LINES: no line of {path} holds {text:?} any more; remove the entry"
+        );
+    }
+    for (path, _) in KEPT_FILES {
+        assert!(
+            root().join(path).exists(),
+            "KEPT_FILES names {path}, which is gone; remove the entry"
+        );
+    }
 }
 
 #[test]

@@ -483,7 +483,7 @@ pub async fn set_enabled(pool: &PgPool, machine_name: &str, enabled: bool) -> Re
     Ok(changed)
 }
 
-/// The migration that renamed every permission naming a site a blog (BG69).
+/// The BG69 migration, which gave every site permission its current name.
 #[cfg(test)]
 pub(crate) const SITE_RENAME_MIGRATION: &str =
     include_str!("../../migrations/20261231003100_incompatible_site_replaces_blog.sql");

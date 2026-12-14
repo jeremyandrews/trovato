@@ -588,8 +588,8 @@ fn render_status(
              table.",
         ),
         TableState::SiteHost => (
-            "Shown on the network host",
-            "Embeddings name every site, so this screen reads them on the network host \
+            "Shown on the main site",
+            "Embeddings name every site, so this screen reads them on the main site \
              only.",
         ),
     };

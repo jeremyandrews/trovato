@@ -260,7 +260,7 @@ impl Stage {
         // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
         if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the network host only");
+            anyhow::bail!("stages are changed on the main site only");
         }
         // Validate machine_name format
         if !is_valid_machine_name(&input.machine_name) {
@@ -382,7 +382,7 @@ impl Stage {
         // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
         if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the network host only");
+            anyhow::bail!("stages are changed on the main site only");
         }
         let now = chrono::Utc::now().timestamp();
 
@@ -407,7 +407,7 @@ impl Stage {
         // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
         if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the network host only");
+            anyhow::bail!("stages are changed on the main site only");
         }
         // Validate visibility before writing to DB
         let _: StageVisibility = visibility
@@ -461,7 +461,7 @@ impl Stage {
         // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
         if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the network host only");
+            anyhow::bail!("stages are changed on the main site only");
         }
         let Some(existing) = Self::find_by_id(pool, id).await? else {
             return Ok(None);
@@ -586,7 +586,7 @@ impl Stage {
         // Stages are the network's workflow, shared by every site: written on
         // the network host only in `host` mode (hosted tenancy part 2).
         if crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the network host only");
+            anyhow::bail!("stages are changed on the main site only");
         }
         if id == LIVE_STAGE_ID {
             anyhow::bail!("cannot delete the live stage");

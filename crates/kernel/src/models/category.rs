@@ -536,7 +536,7 @@ impl Tag {
 
         // The workflow stages are the network's (hosted tenancy part 2).
         if input.category_id == "stages" && crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the network host only");
+            anyhow::bail!("stages are changed on the main site only");
         }
 
         let mut tx = pool.begin().await.context("failed to start transaction")?;

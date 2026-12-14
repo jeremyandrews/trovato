@@ -179,7 +179,7 @@ fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
         Refusal::HostnameReserved { .. } | Refusal::CustomDomainReserved(_) => {
             ValidationError::field(
                 domain_field,
-                "This domain is reserved: it is the base domain or under it, the network host, or a special use name.",
+                "This domain is reserved: it is the base domain or under it, the main site's host name, or a special use name.",
             )
         }
         Refusal::HostnameTaken { .. } => {

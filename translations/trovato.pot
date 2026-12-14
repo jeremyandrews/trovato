@@ -979,12 +979,6 @@ msgstr ""
 msgid "Blocked users cannot log in."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_mail.rs:279
-#: templates/admin/reports/mail-detail.html:51
-#: templates/admin/reports/mail.html:41
-msgid "Blog"
-msgstr ""
-
 #: templates/admin/reports/mail.html:12
 msgid "Site mail"
 msgstr ""
@@ -5285,6 +5279,9 @@ msgstr ""
 msgid "Single parent"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_mail.rs:279
+#: templates/admin/reports/mail-detail.html:51
+#: templates/admin/reports/mail.html:41
 #: templates/script-text.html:118
 msgid "Site"
 msgstr ""

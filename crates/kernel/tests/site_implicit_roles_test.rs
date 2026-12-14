@@ -540,7 +540,7 @@ fn the_migration_seeds_existing_sites_and_keeps_what_their_roles_held() {
             .find(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with("_site_implicit_roles.sql"))
+                    .is_some_and(|name| name.ends_with("_blog_implicit_roles.sql"))
             })
             .expect("the migration seeding the two roles");
         let sql = std::fs::read_to_string(&migration).expect("read the migration");

@@ -1582,7 +1582,7 @@ fn a_service_write_scoped_to_site_a_never_touches_site_b() {
             .map(|(what, _)| format!("{what}: succeeded from site A"))
             .collect();
         for (what, outcome) in network_only {
-            if !outcome.contains("network host") {
+            if !outcome.contains("main site") {
                 failures.push(format!("{what} on site A was not refused: {outcome}"));
             }
         }

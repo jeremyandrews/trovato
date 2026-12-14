@@ -218,7 +218,7 @@ enum Commands {
         #[arg(long)]
         in_process: bool,
         /// Import into this site (its machine name) rather than the
-        /// network's own site.
+        /// main site.
         #[arg(long)]
         site: Option<String>,
         /// Register a `file` record even when its file is over the upload
@@ -704,7 +704,7 @@ enum ExportAction {
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
         /// Export this site's groups (its machine name) rather than the
-        /// network's own site's.
+        /// main site's.
         #[arg(long)]
         site: Option<String>,
     },
@@ -719,14 +719,14 @@ enum ExportAction {
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
         /// Export this site's outlines (its machine name) rather than the
-        /// network's own site's.
+        /// main site's.
         #[arg(long)]
         site: Option<String>,
     },
     /// Write a site's own accounts as `user` import records: id, name,
     /// address, display name, status and creation date, with no password and
     /// no roles. With `--site`, that site's accounts; without it, the
-    /// network's own (the default tenant's).
+    /// main site's (the default tenant's).
     ///
     /// Importing the file into the same site (`trovato import --site`)
     /// reproduces the accounts, and importing it again changes nothing.

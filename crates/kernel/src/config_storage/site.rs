@@ -45,7 +45,7 @@ pub async fn scope(pool: &PgPool, machine_name: &str) -> Result<crate::tenant_sc
     let scope = crate::tenant_scope::of_site(pool, machine_name).await?;
     if scope.network_host {
         anyhow::bail!(
-            "'{machine_name}' is the network's own site, not a site: run the command without --site"
+            "'{machine_name}' is the main site, not a hosted site: run the command without --site"
         );
     }
     Ok(scope)

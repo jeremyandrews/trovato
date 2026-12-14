@@ -47,7 +47,7 @@ pub enum Refusal {
     #[error("a site named {0} already exists")]
     MachineNameTaken(String),
     /// The site's address would be the network host.
-    #[error("{0} is the network host and cannot be a site's domain")]
+    #[error("{0} is the main site's host name and cannot be a hosted site's domain")]
     NetworkHost(String),
     /// Not a hostname at all.
     #[error("{0} is not a valid hostname")]

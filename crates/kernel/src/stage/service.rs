@@ -60,7 +60,7 @@ async fn load(tx: &mut Transaction<'_, Postgres>, stage_id: Uuid, lock: bool) ->
 pub(super) fn refuse_site_host(what: &str) -> Result<()> {
     if crate::tenant_scope::on_site_host() {
         return Err(StageRequestError::Refused(format!(
-            "stage {what} runs from the network host only"
+            "stage {what} runs from the main site only"
         ))
         .into());
     }
