@@ -1500,7 +1500,9 @@ the seeded defaults.
   content security policy stays as it is: no third party host is added, so `url()` to another host and
   `@import` from another host fail in the browser. They are also refused on
   save, with the line and the URL named, so the owner learns why. `@import` of
-  the blog's own stylesheets and `url()` of the blog's own media are allowed.
+  the blog's own stylesheets and `url()` of the blog's own media are allowed. The off host
+  check runs on parsed tokens, so CSS escapes, `image-set()`, `@font-face src`
+  and protocol relative `//host` are caught; the policy is the backstop.
 - Size limit: 64 KB per file and 128 KB per theme (CSS plus templates),
   checked on save.
 - The CSS is parsed on save with the kernel's CSS parser (the one the
@@ -1546,12 +1548,20 @@ the seeded defaults.
   kernel's existing ones, which already resolve against the request's blog,
   and a test renders an override from blog A against a request to blog B's host
   and asserts it never sees A's rows.
-- **Render time and output size limits**: 50 ms of render time per template
-  and 1 MB of output per template (a fixed constant, tested against a loop
-  built from a deeply nested `for`). On breach the request renders the base
-  template instead, a notice (`role="status"`, shown to users who hold the
-  template permission) names the override, and the breach is logged against
-  the revision. Recursion depth is capped at the existing limit.
+- **Limits Tera can enforce.** Tera renders synchronously and cannot be
+  interrupted, so a wall clock limit is not promised. The owner template set is
+  built with an allow list of functions and filters: the built in `get_env`,
+  `get_random` and `now` are not registered for it, so an override cannot read
+  the process environment, and it adds no function of its own. The limits are
+  checked on save: source size per template, nesting depth of `for`, `if` and
+  `macro`, no `macro` recursion, and no `range()` with a bound above 1,000.
+  After each render the output is checked against 1 MB (the render writes
+  into a bounded buffer that stops at the limit). On breach the request renders
+  the base template instead, a notice (`role="status"`, shown to users who hold
+  the template permission) names the override, and the breach is logged against
+  the revision. Where a render still runs long, the per request deadline of the
+  kernel (not part (o)) answers the request, and part (o3) records any override
+  that hit it so the owner is told on the editor.
 - A template that **fails to compile is refused on save** with the Tera error
   and the line. Compile includes resolving every `include` and `extends`, and
   checking each variable path against the context's known names when the
@@ -1625,14 +1635,17 @@ a blog's own revisions never write there.
 | Theme total (CSS plus templates) | 128 KB |
 | Template overrides per theme | 40 |
 | Revisions kept per blog | 200 |
-| Archive | 10 MB, 500 entries, media within part (j)'s caps |
-| Render time per template, output size per template | 50 ms, 1 MB |
+| Archive | 10 MB compressed and 40 MB unpacked (counted while reading, so a bomb stops early), 500 entries, media within part (j)'s caps |
+| Output per template, `range()` bound, nesting depth | 1 MB, 1,000, 8 |
 | Revision note | 200 characters |
 
 **Safety, summed.** A blog's CSS and templates reach only its own host's pages
 and render context. Nothing in the site theme can name another blog's data, add
-a script (a `<script>` element, an `on…` attribute or a `javascript:` URL in an
-override is refused on save), or
+a script (a `<script>` element, an `on…` attribute, a `javascript:` URL, a `<form>`
+whose `action` is off host, `<base>`, `<meta http-equiv>`, `<iframe>`,
+`<object>` or `<embed>` in an override is refused on save, because the
+content security policy does not cover `form-action` or `base-uri`; the
+sandbox suite pins each), or
 load a third party resource. Template overrides are the one new place an owner
 writes code, which is why they sit behind their own permission that nobody holds
 by default.
@@ -1641,8 +1654,8 @@ by default.
 extended to the site theme's `site.css` (a hostile value never reaches
 the token sheet, and owner CSS is appended after it, never inside it); CSS
 parser refusal fixtures (syntax error, off host `url()`, `@import`, a very long
-line); a Tera sandbox suite (`autoescape`, `safe`, escape out of the chain, a
-tenant leak between two blogs, a render loop, a compile failure); the
+line); a Tera sandbox suite (`get_env`, `autoescape`, `safe`, escape out of the chain, a
+tenant leak between two blogs, an oversize output, a huge `range()`, a compile failure); the
 permission matrix (no permission, CSS only, template only, both, a network
 administrator); a revision immutability test (no code path updates a row; a
 trigger refuses it in the migration); the concurrent save test; the restore
@@ -1657,7 +1670,7 @@ location.
 |---|---|---|---|---|
 | (o1) = BG90b | The store: the two tables, the revision model, the live pointer, reading and compiling through part (c), the controls (part (k), (l)) writing into it, the first read migration of existing settings, the BG57 inventory rows, the media references of part (j) | about 2 hours | (k), (l), (j); BG27ka (the customise screen, for the controls to write through) | store and compile tests, the revision immutability test, the first read migration test, a blog move test that carries the theme, the part (c) injection test unchanged |
 | (o2) = BG90c | The CSS editor: `edit site theme css`, parse on save, the off host refusals, limits, contrast and colour vision warnings, safe mode, history list with diffs, restore, the concurrent save refusal | about 2 hours | (o1); BG27ka | the parser fixtures, the permission matrix for CSS, the warnings test naming the pair, the safe mode test, the concurrency test, keyboard and screen reader checks of the editor |
-| (o3) = BG90d | Template overrides: `edit site theme templates` (nobody by default), the Tera sandbox rules, render limits with the base template fallback and notice, compile on save, the base switch listing | about 2 hours | (o1), (o2); BG27ka | the sandbox suite, the cross blog leak test, the limits tests, the permission matrix for templates, the notice's `role="status"` check |
+| (o3) = BG90d | Template overrides: `edit site theme templates` (nobody by default), the Tera sandbox rules, render limits with the base template fallback and notice, compile on save, the base switch listing | about 2 hours | (o1), (o2); BG27ka | the sandbox suite, the cross blog leak test, the limits tests (output cap, `range()` bound, nesting), the permission matrix for templates, the notice's `role="status"` check |
 | (o4) = BG90e | Export and import: the archive, the manifest, `trovato theme export` and `import`, promotion to and from `themes_extra` folders, the refusals | about 2 hours | (o1); (o2), (o3) for their file kinds | the archive round trip test, a refusal fixture for each item of the import list, an archive with a zip slip, an import onto an install without the base theme, the promotion round trip |
 
 BG27ka is the customise screen: (o2) and (o3) need it for their editors to sit
