@@ -607,17 +607,7 @@ async fn delete_confirm_submit(
                             .detail("reason", "last_active_administrator"),
                     )
                     .await;
-                return (
-                    StatusCode::CONFLICT,
-                    axum::response::Html(
-                        "<h1>Account not deleted</h1><p>You are the only active \
-                         administrator. Make somebody else an administrator first, or \
-                         the site would be left with nobody who can administer it.</p>\
-                         <p><a href=\"/user/profile\">Back to my account</a></p>"
-                            .to_string(),
-                    ),
-                )
-                    .into_response();
+                return last_admin_refused_response();
             }
             Ok(_) => {}
             Err(e) => {
@@ -626,11 +616,6 @@ async fn delete_confirm_submit(
             }
         }
     }
-
-    // Before the row goes, because afterwards there is no address to send to. A
-    // failure here does not stop the deletion: the person asked for the account to
-    // go, and an unsendable courtesy note is not a reason to keep it.
-    send_farewell(&state, &user).await;
 
     // `account.deleted` is emitted by `UserService::delete` itself — the
     // shared layer self-service and administrator deletion both go through —
@@ -650,9 +635,19 @@ async fn delete_confirm_submit(
             .await
     };
     match deleted {
-        Ok(true) => {}
+        Ok(true) => {
+            // After the guarded deletion committed, so a refused one sends
+            // nothing. The address is on the loaded account, which outlives the
+            // row. A failure here does not undo the deletion.
+            send_farewell(&state, &user).await;
+        }
         Ok(false) => return render_server_error("That account no longer exists."),
         Err(e) => {
+            if e.downcast_ref::<crate::models::role::LastAdministrator>()
+                .is_some()
+            {
+                return last_admin_refused_response();
+            }
             tracing::error!(error = %e, user_id = %user.id, "self-service account deletion failed");
             return render_server_error("Could not delete the account.");
         }
@@ -771,6 +766,21 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
 /// Account-deletion routes.
 pub fn router() -> Router<AppState> {
     super::account::serve(Router::new(), ACCOUNT_ROUTES)
+}
+
+/// The refusal for the last active administrator's own deletion.
+fn last_admin_refused_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        axum::response::Html(
+            "<h1>Account not deleted</h1><p>You are the only active \
+             administrator. Make somebody else an administrator first, or \
+             the site would be left with nobody who can administer it.</p>\
+             <p><a href=\"/user/profile\">Back to my account</a></p>"
+                .to_string(),
+        ),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
