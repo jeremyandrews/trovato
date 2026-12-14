@@ -411,7 +411,7 @@ trovato-kernel::webauthn_management_test 4.7
 trovato-kernel::webauthn_registration_test 4.1
 trovato-kernel::zero_downtime_test 80.6 0.4
 trovato-kernel::zz_file_store_cli_test 11.7 0.0
-trovato-kernel::zz_operator_cli_test 160.3 0.6
+trovato-kernel::zz_operator_cli_test 72.5 0.6
 trovato-kernel::zz_stage_review_edges_test 9.5
 trovato-kernel::zz_stage_review_test 18.1
 trovato-kernel::zz_stage_revision_test 7.6

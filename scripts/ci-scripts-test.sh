@@ -10,11 +10,13 @@
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the image contents check
-# (scripts/ci-check-image-contents.sh), the Coverage shard script
+# (scripts/ci-check-image-contents.sh), the Docker Hub image guard
+# (scripts/ci-check-image-registries.py), the Coverage shard script
 # (scripts/ci-coverage-shard.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
-# and the import memory script's database handling (scripts/import-memory.sh). Fed
+# and the import memory script's database handling (scripts/import-memory.sh)
+# and the bash 3.2 check (scripts/ci-check-bash32.sh). Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
@@ -1916,11 +1918,11 @@ ta 0 "everything passing passes, from a path with a space"
 ta 1 "a failing nextest run fails" FAKE_NEXTEST_RC=1
 ta 1 "a failing doc test run fails" FAKE_DOC_RC=1
 ta 1 "a failing integration binary fails" FAKE_BIN_RC=1
-# A lane past 10 would use a Redis database a test keeps and empties.
+# A lane past 5 would use a Redis database a test keeps and empties.
 rc=0
 env PATH="$TA_WS/bin:$PATH" DATABASE_URL="postgres://u:p@localhost/db" REDIS_URL="redis://localhost" \
-  "$TA_WS/scripts/test-all.sh" --lanes 11 > "$WORK/ta.out" 2>&1 || rc=$?
-if [ "$rc" -eq 2 ] && grep -q "at most 10" "$WORK/ta.out"; then
+  "$TA_WS/scripts/test-all.sh" --lanes 6 > "$WORK/ta.out" 2>&1 || rc=$?
+if [ "$rc" -eq 2 ] && grep -q "at most 5" "$WORK/ta.out"; then
   pass "test-all: more lanes than free Redis databases is refused"
 else
   fail "test-all: more lanes than free Redis databases is refused (exit $rc)"; sed 's/^/     /' "$WORK/ta.out"
@@ -1992,6 +1994,142 @@ temp_case "temp guard: rand_bytes(0) in the default directory fails" 1 'let d = 
 temp_case "temp guard: a Uuid in a block comment fails" 1 'let d = std::env::temp_dir().join("fixed"); /* Uuid::now_v7() */'
 temp_case "temp guard: a fixed path in a block comment passes" 0 '/* std::env::temp_dir().join("fixed"); */'
 temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.join("x");'
+
+# ── ci-check-image-registries.py (B575g) ─────────────────────────────────────
+
+reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; "$ROOT/scripts/ci-check-image-registries.py" "$WORK/reg.yml"; }
+expect "registries: the repository passes" 0 "$ROOT/scripts/ci-check-image-registries.py"
+expect "registries: a missing file fails" 1 "$ROOT/scripts/ci-check-image-registries.py" "$WORK/no-such-file.yml"
+expect "registries: a bare official image fails" 1 reg '        image: postgres:16'
+expect "registries: a quoted one fails" 1 reg '        image: "redis:7"'
+expect "registries: a tagless one fails" 1 reg '        image: redis'
+expect "registries: library/ fails" 1 reg '        image: library/postgres:16'
+expect "registries: docker.io/ fails" 1 reg '        image: docker.io/library/postgres:16'
+expect "registries: index.docker.io fails" 1 reg '        image: index.docker.io/library/redis:7'
+expect "registries: a Docker Hub user image fails" 1 reg '        image: aquasec/trivy:0.76.2'
+expect "registries: a matrix entry fails" 1 reg '          - image: postgres:16'
+expect "registries: a job container fails" 1 reg '    container: node:20'
+expect "registries: a docker:// action fails" 1 reg '      - uses: docker://alpine:3.20'
+expect "registries: docker run fails" 1 reg '        run: docker run --rm -e A=b -v "$X":/x -p 1:2 postgres:16 psql'
+expect "registries: a continued docker run fails" 1 reg 'docker run --rm \
+  --name x \
+  redis:7 redis-server'
+expect "registries: docker pull fails" 1 reg 'if docker pull --quiet redis:7; then :; fi'
+expect "registries: docker container run fails" 1 reg 'docker container run -d redis:7'
+expect "registries: an IMAGE assignment fails" 1 reg 'TRIVY_IMAGE="aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"'
+expect "registries: docker.io text anywhere fails" 1 reg '        run: echo pulling docker.io/library/postgres:16'
+expect "registries: a build without BASE_REGISTRY fails" 1 reg '      - uses: docker/build-push-action@v6
+        with:
+          context: .'
+expect "registries: a build from Docker Hub fails" 1 reg '      - uses: docker/build-push-action@v6
+        with:
+          build-args: BASE_REGISTRY=docker.io/library'
+expect "registries: a build from the mirror passes" 0 reg '      - uses: docker/build-push-action@v6
+        with:
+          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
+      - run: true'
+expect "registries: a flow style image fails" 1 reg 'services: { redis: { image: redis:7 } }'
+expect "registries: a quoted key fails" 1 reg '  "image": "postgres:16"'
+expect "registries: a lower case *_image key fails" 1 reg '        pg_image: [postgres:16]'
+expect "registries: registry.hub.docker.com fails" 1 reg 'y: registry.hub.docker.com/library/redis:7'
+expect "registries: docker run after an assignment fails" 1 reg 'X=1 docker run redis:7'
+expect "registries: docker run under timeout fails" 1 reg 'timeout 60 docker run --rm redis:7'
+expect "registries: docker pull under nohup fails" 1 reg 'nohup docker pull redis:7'
+expect "registries: setup-buildx without a builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+      - run: true'
+expect "registries: a Docker Hub builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:latest'
+expect "registries: the allowlisted builder image passes" 0 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1'
+expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker'
+expect "registries: a value flag is not the image" 0 reg 'docker run --pids-limit 100 --rm public.ecr.aws/docker/library/redis:7'
+expect "registries: a Docker action Dockerfile passes" 0 reg '  image: Dockerfile'
+expect "registries: a second docker command on a line fails" 1 reg 'run: docker pull ghcr.io/example/app:1 && docker pull postgres:16'
+expect "registries: a block scalar image fails" 1 reg '    image: >-
+      postgres:16'
+expect "registries: a builder image in a driver-opts block fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=moby/buildkit:latest'
+expect "registries: an image named http... fails" 1 reg 'IMAGE=httpd:2.4'
+expect "registries: a URL assigned to an IMAGE name passes" 0 reg 'IMAGE_URL=https://example.com/a/b'
+expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
+expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
+expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
+expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg16'
+expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}'
+expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
+expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
+expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
+
+# ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
+
+B32="$ROOT/scripts/ci-check-bash32.sh"
+expect "bash 3.2: the repository's scripts pass" 0 "$B32"
+b32repo() { # b32repo <dir>: an empty git work tree to stage fixture scripts in
+  rm -rf "$1" && mkdir -p "$1" && git -C "$1" init -q
+}
+b32repo "$WORK/b32"
+mkdir -p "$WORK/b32/scripts"
+printf '#!/usr/bin/env bash\necho fine\n' > "$WORK/b32/scripts/my check.sh"
+printf '#!/bin/bash\necho hook\n' > "$WORK/b32/hook"
+printf '#!/bin/sh\necho not bash\n' > "$WORK/b32/posix"
+printf 'not a script, though it says bash:\n#!/bin/bash\n' > "$WORK/b32/notes.txt"
+git -C "$WORK/b32" add -A
+expect "bash 3.2: a name with a space, a suffixless hook" 0 "$B32" "$WORK/b32"
+has "bash 3.2: each script is checked once, under its own name" "$WORK/out" \
+  "ci-check-bash32: 2 scripts work under /bin/bash"
+
+printf '#!/usr/bin/env bash\nmapfile -t lines < /dev/null\n' > "$WORK/b32/scripts/unrun.sh"
+git -C "$WORK/b32" add -A
+expect "bash 3.2: mapfile in a script no test runs fails" 1 "$B32" "$WORK/b32" # bash32: ok
+has "bash 3.2: and names the line" "$WORK/out" \
+  "::error file=scripts/unrun.sh,line=2::needs a bash newer than 3.2: mapfile -t lines < /dev/null" # bash32: ok
+# One construct per line; the marker keeps this file itself passing, and is
+# cut before the construct goes into the fixture.
+while IFS= read -r construct; do
+  construct=${construct% \# bash32: ok}
+  printf '#!/usr/bin/env bash\n%s\n' "$construct" > "$WORK/b32/scripts/unrun.sh"
+  expect "bash 3.2: $construct fails" 1 "$B32" "$WORK/b32"
+done <<'CONSTRUCTS'
+declare -A seen # bash32: ok
+local -n ref=x # bash32: ok
+echo "${v,,}" # bash32: ok
+echo "${v^^}" # bash32: ok
+echo "${v@Q}" # bash32: ok
+echo "${a[-1]}" # bash32: ok
+x=$(ls |& cat) # bash32: ok
+echo x &>> log # bash32: ok
+[[ -v x ]] # bash32: ok
+wait -n # bash32: ok
+shopt -s globstar # bash32: ok
+echo "$EPOCHSECONDS" # bash32: ok
+printf '%(%F)T' -1 # bash32: ok
+coproc cat # bash32: ok
+CONSTRUCTS
+cat > "$WORK/b32/scripts/unrun.sh" <<'FIXTURE'
+#!/usr/bin/env bash
+# mapfile and declare -A, in a comment
+local -a list
+echo "${#v}" "${v: -1}" "${a[@]}" >> log 2>&1
+echo "mapfile is bash 4" # bash32: ok
+FIXTURE
+expect "bash 3.2: a comment, an indexed array and a marked line pass" 0 "$B32" "$WORK/b32"
+
+printf '#!/usr/bin/env bash\nif then\n' > "$WORK/b32/scripts/unrun.sh"
+expect "bash 3.2: a script that does not parse fails" 1 "$B32" "$WORK/b32"
+# The construct that broke scripts/test-changed.sh parses in bash 4 and 5, so
+# this one runs only where /bin/bash is 3.2 (the macOS CI job, a Mac).
+if /bin/bash -c '[ "${BASH_VERSINFO[0]}" -lt 4 ]'; then
+  printf '#!/usr/bin/env bash\nx=$(case a in\n  "a") echo hit ;;\nesac)\n' > "$WORK/b32/scripts/unrun.sh"
+  expect "bash 3.2: a bare case pattern inside \$( ) fails" 1 "$B32" "$WORK/b32"
+  printf '#!/usr/bin/env bash\nx=$(case a in\n  ("a") echo hit ;;\nesac)\n' > "$WORK/b32/scripts/unrun.sh"
+  expect "bash 3.2: and its \"(\" form passes" 0 "$B32" "$WORK/b32"
+fi
 
 echo
 if [ "$FAILS" -ne 0 ]; then

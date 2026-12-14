@@ -26,7 +26,7 @@ AWS="$ROOT/deploy/aws"
 TOFU="${TOFU:-tofu}"
 KUBECONFORM="${KUBECONFORM:-kubeconform}"
 TFLINT_IMAGE="ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc"
-TRIVY_IMAGE="aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
+TRIVY_IMAGE="ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 

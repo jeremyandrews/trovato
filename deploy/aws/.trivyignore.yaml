@@ -2,7 +2,8 @@
 # (docs/design/production-hosting.md, decision 13). Terraform findings are
 # accepted in place with #trivy:ignore beside their reason; trivy does not
 # read those comments in Kubernetes YAML, so the templates' are here, each
-# limited to the file it is about.
+# limited to the file it is about. A rendered site under sites/<site>/
+# carries the same findings for the same reasons, so its files are listed too.
 misconfigurations:
   - id: KSV-0013
     paths:
@@ -18,6 +19,8 @@ misconfigurations:
       - kubernetes/site/50-deployment.yaml
       - kubernetes/site/migrate-job.yaml
       - kubernetes/site/85-cron.yaml
+      - sites/network/50-deployment.yaml
+      - sites/network/85-cron.yaml
     statement: >-
       No CPU limit, deliberately: a limit throttles a pod that could use an idle
       core. CPU requests size the nodes and the autoscaler adds pods; memory has
@@ -25,6 +28,7 @@ misconfigurations:
   - id: KSV-01010
     paths:
       - kubernetes/site/30-config.yaml
+      - sites/network/30-config.yaml
     statement: >-
       Matched on the key names SMTP_PORT and SMTP_FROM_EMAIL: a port number and
       a public sender address. The SMTP credentials are in the Secret.

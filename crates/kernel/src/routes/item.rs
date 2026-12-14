@@ -113,6 +113,11 @@ pub struct ViewItemQuery {
     /// The page of the comment thread, from 1. Read loosely: a value that is
     /// not a number is the first page, not a 400 for the whole item page.
     pub page: Option<String>,
+    /// The stage to read the item in, by id, in place of the session's: a
+    /// link that says which version it shows (Live's id for Live). Asked of
+    /// [`super::helpers::read_stages`] as the session's stage is, so without
+    /// `use stages`, or for a stage that is not there, it is Live.
+    pub stage: Option<String>,
 }
 
 /// Query parameters for getting a single item.
@@ -552,9 +557,16 @@ async fn view_item(
     Query(query): Query<ViewItemQuery>,
 ) -> Result<Html<String>, AppError> {
     let user = get_user_context(&session, &state).await;
-    // The session's stage, for a holder of `use stages`: its pending
-    // revision of the item is what the page shows (B441).
-    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
+    // The stage the link names, else the session's, for a holder of `use
+    // stages`: its pending revision of the item is what the page shows
+    // (B441). A link naming Live (or a value that is no stage id) is Live.
+    let stage = match query.stage.as_deref() {
+        Some(asked) => super::helpers::read_stages(&state, &user, asked.trim().parse().ok())
+            .await
+            .into_iter()
+            .find(|s| *s != LIVE_STAGE_ID),
+        None => super::helpers::viewer_stage(&state, &user, &session).await,
+    };
 
     // Load item with view tap invocation
     let (mut item, render_outputs) = match state.items().load_for_view_in(id, &user, stage).await {

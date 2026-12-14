@@ -268,9 +268,11 @@ fn build_comment_form(
             .element("op", FormElement::submit("Post Comment").weight(100))
             .element(
                 "replying",
-                FormElement::markup(
-                    r#"<span id="replying-to" class="replying-indicator" hidden>Replying to comment <span id="reply-parent-id"></span> <button type="button" class="cancel-reply">Cancel</button></span>"#,
-                )
+                FormElement::markup(format!(
+                    r#"<span id="replying-to" class="replying-indicator" hidden>{} <span id="reply-parent-id"></span> <button type="button" class="cancel-reply">{}</button></span>"#,
+                    crate::i18n::html("Replying to comment", &[]),
+                    crate::i18n::html("Cancel", &[])
+                ))
                 .weight(101),
             )
             .element(
@@ -294,8 +296,9 @@ fn build_comment_form(
 /// The Cancel link beside a comment page's button, back to `href`.
 fn cancel_link(href: &str) -> String {
     format!(
-        r#"<a href="{}" class="button">Cancel</a>"#,
-        crate::routes::helpers::html_escape(href)
+        r#"<a href="{}" class="button">{}</a>"#,
+        crate::routes::helpers::html_escape(href),
+        crate::i18n::html("Cancel", &[])
     )
 }
 

@@ -1,0 +1,32 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/diff.html" as diff %}
+
+{% block page_title %}{{ t(s="Live before and after: {title}", title=compared.after.title) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="What the publish changed on Live, field by field: struck through text was on Live before and went, underlined text came with the publish.") }}</p>{% endblock page_intro %}
+{% block page_actions %}<a href="{{ result_url }}" class="button">{{ t(s="Back to the result") }}</a>{% endblock page_actions %}
+
+{% block content %}
+<div class="admin-card">
+    <p>{{ t(s="Before:") }} {{ compared.before.title }}, {{ admin_time_text(ts=compared.before.created) }}</p>
+    <p>{{ t(s="After:") }} {{ compared.after.title }}, {{ admin_time_text(ts=compared.after.created) }}
+        {% if compared.after.url %}<a href="{{ compared.after.url }}">{{ t(s="View on Live") }}</a>{% endif %}</p>
+    <p class="diff-legend"><del class="diff-removed">{{ t(s="before, went") }}</del> <ins class="diff-added">{{ t(s="after, came") }}</ins></p>
+</div>
+
+<div class="admin-card">
+    <dl class="diff">
+        <dt>{{ t(s="Title") }} {% if not compared.comparison.title %}<span class="diff-kind">{{ t(s="unchanged") }}</span>{% endif %}</dt>
+        <dd class="diff-text">{% if compared.comparison.title %}{{ diff::segments(list=compared.comparison.title) }}{% else %}{{ compared.after.title }}{% endif %}</dd>
+        {% for field in compared.comparison.fields %}
+        <dt>{{ field.label }} <span class="diff-kind diff-kind--{{ field.kind }}">{{ t(s=field.kind) }}</span></dt>
+        <dd class="diff-text">{{ diff::segments(list=field.segments) }}</dd>
+        {% endfor %}
+    </dl>
+    {% if compared.comparison.unchanged > 0 %}
+    <p class="diff-unchanged">{{ t(s="{count} unchanged field not shown.", plural="{count} unchanged fields not shown.", count=compared.comparison.unchanged) }}</p>
+    {% endif %}
+    {% if not compared.comparison.fields and not compared.comparison.title %}
+    <p>{{ t(s="No field changed.") }}</p>
+    {% endif %}
+</div>
+{% endblock content %}

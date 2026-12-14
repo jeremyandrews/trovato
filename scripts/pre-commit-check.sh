@@ -41,6 +41,8 @@ run_check() {
 
 # --- Always run: format + clippy (matches CI: Format + Clippy jobs) ---
 run_check "Format check" cargo fmt --all -- --check
+# No Docker Hub images in CI (matches CI: the Format job's first step; B575g).
+run_check "No Docker Hub images" ./scripts/ci-check-image-registries.py
 # --workspace so the plugin crates are linted too; they are workspace members
 # that were not in default-members, so a plain `cargo clippy` skipped them.
 run_check "Clippy" cargo clippy --workspace --all-features --all-targets -- -D warnings

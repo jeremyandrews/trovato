@@ -29,3 +29,6 @@ done
 # The photo stories and the gathers the interactive spread checks draw
 # (specs/spreads.spec.mjs).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-stories.sh"
+
+# The stages the stage review and publish screens show (B430).
+TROVATO="$TROVATO" "$(dirname "$0")/seed-stages.sh"

@@ -462,6 +462,16 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        synonyms: &["publish", "staging", "review", "go live", "conflicts"],
+        ..page(
+            Content,
+            "Stages",
+            "/admin/content/stages",
+            Permission("publish stages"),
+            "Review what each stage will change on Live, decide its conflicts and publish it.",
+        )
+    },
+    Link {
         status: Some(Status::CommentsWaiting),
         icon: Some("speech"),
         plugin: Some(COMMENTS),
