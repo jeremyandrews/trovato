@@ -191,13 +191,14 @@ async fn run(database: &str, existing: Existing) {
     // Before: the flag says everything; a role says what it grants.
     let mut before = Vec::new();
     for name in ["boss", "deputy", "editor", "plain"] {
-        let everything: bool =
-            sqlx::query_scalar("SELECT is_admin FROM users WHERE name = $1 AND tenant_id = $2::uuid")
-                .bind(name)
-                .bind(NETWORK)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let everything: bool = sqlx::query_scalar(
+            "SELECT is_admin FROM users WHERE name = $1 AND tenant_id = $2::uuid",
+        )
+        .bind(name)
+        .bind(NETWORK)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         before.push((
             name,
             Effective {
@@ -227,7 +228,11 @@ async fn run(database: &str, existing: Existing) {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(admin_roles.len(), 1, "exactly one role gives every permission");
+    assert_eq!(
+        admin_roles.len(),
+        1,
+        "exactly one role gives every permission"
+    );
     let (admin_role_id, admin_role_name) = admin_roles[0].clone();
     let existing_id = Uuid::parse_str("dddddddd-0000-7000-8000-000000000001").unwrap();
     match existing {
@@ -238,13 +243,15 @@ async fn run(database: &str, existing: Existing) {
         }
         Existing::Conflicting => {
             assert_eq!(admin_role_name, "site administrator");
-            let old_is_admin: bool =
-                sqlx::query_scalar("SELECT is_admin FROM roles WHERE id = $1")
-                    .bind(existing_id)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert!(!old_is_admin, "the old role is left as it was, nobody promoted");
+            let old_is_admin: bool = sqlx::query_scalar("SELECT is_admin FROM roles WHERE id = $1")
+                .bind(existing_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert!(
+                !old_is_admin,
+                "the old role is left as it was, nobody promoted"
+            );
         }
     }
 
@@ -270,7 +277,10 @@ async fn run(database: &str, existing: Existing) {
                 // reused role listed is kept as it was.
                 .collect(),
         };
-        let equal = &now == was;
+        // An administrator holds everything, so what a role lists on top of that
+        // (a reused role's own grant) changes nothing for them.
+        let equal = now.everything == was.everything
+            && (now.everything || now.from_roles == was.from_roles);
         println!(
             "{:<8} {:<34} {:<34} {}",
             name,
