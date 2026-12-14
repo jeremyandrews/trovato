@@ -696,18 +696,35 @@ fn the_theme_command_makes_no_starting_servers_writes() {
         .expect("a blog");
         let tenant = created.tenant.id;
         let host = created.primary_domain.expect("a primary domain");
-        let db = pool.clone();
         common::defer_cleanup(move || async move {
+            // A pool of its own: the test closes its pool when it unlocks
+            // the fixture, before this runs.
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+            let db = PgPool::connect(&url).await.expect("a pool for the cleanup");
+            // The blog's own rows, its roles among them, then the blog.
             for statement in [
+                "DELETE FROM plugin_tenant WHERE tenant_id = $1",
+                "DELETE FROM user_tenant_role WHERE tenant_id = $1",
+                "DELETE FROM user_tenant WHERE tenant_id = $1",
+                "DELETE FROM role_permissions WHERE role_id IN \
+                 (SELECT id FROM roles WHERE tenant_id = $1)",
+                "DELETE FROM roles WHERE tenant_id = $1",
+                "DELETE FROM tenant_domain WHERE tenant_id = $1",
                 "DELETE FROM site_config WHERE tenant_id = $1",
                 "DELETE FROM tenant WHERE id = $1",
             ] {
-                let _ = sqlx::query(statement).bind(tenant).execute(&db).await;
+                sqlx::query(statement)
+                    .bind(tenant)
+                    .execute(&db)
+                    .await
+                    .unwrap_or_else(|e| panic!("{statement}: {e}"));
             }
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            sqlx::query("DELETE FROM users WHERE id = $1")
                 .bind(owner)
                 .execute(&db)
-                .await;
+                .await
+                .expect("remove the owner");
+            db.close().await;
         });
 
         // A plugin on disk with no catalogue row.
