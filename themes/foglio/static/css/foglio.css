@@ -346,6 +346,7 @@ button.form-submit {
 }
 
 .login-card__header {
+    background: none;
     padding-inline: 0;
     text-align: start;
 }
