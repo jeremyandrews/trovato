@@ -1,7 +1,5 @@
 {% extends "page--admin.html" %}
 
-{% import "admin/macros/stage.html" as stage_macros %}
-
 {% block page_title %}{{ stage.label }}{% endblock page_title %}
 {% block page_intro %}
 <p class="page-intro stage-summary">
@@ -23,85 +21,7 @@
     <p>{{ t(s="Content saved to this stage will be listed here.") }}</p>
 </div>
 {% else %}
-<form id="{{ form.id }}" action="{{ form.action }}" method="post" class="form stage-review" data-form-pipeline>
-    <input type="hidden" name="_token" value="{{ form.token }}">
-    <input type="hidden" name="_form_build_id" value="{{ form.build_id }}">
-    <input type="hidden" name="fingerprint" value="{{ fingerprint }}">
-    {% for key in reviewed %}<input type="hidden" name="reviewed" value="{{ key }}">
-    {% endfor %}
-
-    {% if decisions %}
-    <section class="admin-card stage-section stage-section--decide" aria-labelledby="decide-heading">
-        <h2 id="decide-heading">{{ t(s="Needs a decision") }}</h2>
-        <p>{{ t(s="Each of these changed somewhere else too. Skip keeps Live as it is and leaves the change on this stage; Overwrite publishes it and loses what is named.") }}</p>
-        {% for d in decisions %}
-        <fieldset class="fieldset stage-decision" id="{{ d.anchor }}">
-            <legend>{{ t(s="{label} ({kind})", label=d.label, kind=t(s=d.noun)) }}</legend>
-            <p class="stage-decision__sentence">{{ d.sentence }}</p>
-            <div class="form-radios">
-                <div class="form-radio-wrapper">
-                    <input type="radio" class="form-radio" id="{{ d.anchor }}-skip" name="decision:{{ d.conflict_key }}" value="skip"{% if not d.overwrite %} checked{% endif %} aria-describedby="{{ d.anchor }}-skip-note">
-                    <label for="{{ d.anchor }}-skip">{{ t(s="Skip: keep Live as it is") }}</label>
-                    <p class="form-item__description" id="{{ d.anchor }}-skip-note">{{ d.skip_keeps }}</p>
-                </div>
-                <div class="form-radio-wrapper">
-                    <input type="radio" class="form-radio" id="{{ d.anchor }}-overwrite" name="decision:{{ d.conflict_key }}" value="overwrite"{% if d.overwrite %} checked{% endif %}>
-                    <label for="{{ d.anchor }}-overwrite">{{ t(s="Overwrite: {loses}", loses=d.overwrite_loses) }}</label>
-                </div>
-            </div>
-            {% if d.entry %}<p class="stage-links">{{ stage_macros::entry_links(entry=d.entry, stage_id=stage.id) }}</p>{% endif %}
-        </fieldset>
-        {% endfor %}
-    </section>
-    {% endif %}
-
-    {% if held %}
-    <section class="admin-card stage-section" aria-labelledby="held-heading">
-        <h2 id="held-heading">{{ t(s="Held back") }}</h2>
-        <p>{{ t(s="These stay on this stage when it is published.") }}</p>
-        <ul class="stage-entries">
-            {% for h in held %}
-            <li id="{{ h.entry.anchor }}">
-                <span class="stage-change stage-change--{{ h.entry.change }}">{% if h.entry.change == "new" %}{{ t(s="New") }}{% elif h.entry.change == "changed" %}{{ t(s="Changed") }}{% else %}{{ t(s="Deleted") }}{% endif %}</span>
-                <strong>{{ h.entry.label }}</strong>: {{ h.reason }}
-                {% if h.waits_on %}<a href="{{ h.waits_on.1 }}">{{ t(s="Waits on {name}", name=h.waits_on.0) }}</a>{% endif %}
-                <a href="/admin/content/stages/{{ stage.id }}/discard/{{ h.entry.key }}">{{ t(s="Discard") }}<span class="visually-hidden">: {{ h.entry.label }}</span></a>
-            </li>
-            {% endfor %}
-        </ul>
-    </section>
-    {% endif %}
-
-    <section class="admin-card stage-section" aria-labelledby="publish-heading">
-        <h2 id="publish-heading">{{ t(s="Will publish") }}</h2>
-        {% for group in groups %}
-        <h3 id="group-{{ group.kind }}">{{ t(s=group.heading) }}</h3>
-        <ul class="stage-entries" aria-labelledby="group-{{ group.kind }}">
-            {% for entry in group.entries %}
-            {% if entry.outcome != "held_back" %}
-            <li id="{{ entry.anchor }}">
-                <span class="stage-change stage-change--{{ entry.change }}">{% if entry.change == "new" %}{{ t(s="New") }}{% elif entry.change == "changed" %}{{ t(s="Changed") }}{% else %}{{ t(s="Deleted") }}{% endif %}</span>
-                <strong>{{ entry.label }}</strong>
-                {%- if entry.outcome == "removed" %} {{ t(s="(removed with its item)") }}{% endif %}
-                {% if entry.staged_by and entry.staged_at %}<span class="stage-meta">{{ t(s="by {name}, {date}", name=entry.staged_by, date=admin_time_text(ts=entry.staged_at)) }}</span>
-                {% elif entry.staged_at %}<span class="stage-meta">{{ admin_time_text(ts=entry.staged_at) }}</span>{% endif %}
-                {{ stage_macros::entry_links(entry=entry, stage_id=stage.id) }}
-                <a href="/admin/content/stages/{{ stage.id }}/discard/{{ entry.key }}">{{ t(s="Discard") }}<span class="visually-hidden">: {{ entry.label }}</span></a>
-                {% if entry.takes_with %}
-                <p class="stage-takes">{{ t(s="Also removes from Live:") }}</p>
-                <ul>{% for what in entry.takes_with %}<li>{{ what }}</li>{% endfor %}</ul>
-                {% endif %}
-            </li>
-            {% endif %}
-            {% endfor %}
-        </ul>
-        {% endfor %}
-    </section>
-
-    <div class="stage-actions">
-        <input type="submit" class="button button--primary" value="{{ t(s="Continue") }}">
-    </div>
-</form>
+{{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; its markup element is admin/stage-review-entries.html, escaped by autoescape #}
 {% endif %}
 
 {% if publishes %}

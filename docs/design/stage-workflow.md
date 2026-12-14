@@ -608,16 +608,19 @@ JavaScript. Every decision is the service's; the handlers
   shows an Overwrite chosen, which is how *Back to review* keeps the choices.
 - **Confirm** (`POST …/confirm`): `StageService::confirm` checks that the
   stage is still what the review page showed (its fingerprint, under the
-  resolution it was planned with) and plans the choices; a stale review goes
-  back to the review with a warning. The page carries the new fingerprint and
-  the Overwrites as hidden fields.
-- **Publish** (`POST …/publish`): `publish_reviewed`. Stale: back to the
+  resolution it was planned with, both kept in the review form's saved state)
+  and plans the choices; a stale review goes back to the review with a
+  warning. The page carries the new fingerprint and the Overwrites as hidden
+  fields. Confirm writes nothing, so it is on the reviewed allowlist of
+  `tools/surface_allowlist.rs`.
+- **Publish** (`POST …/publish`): the `stage_publish` tool, which calls
+  `publish_reviewed`. Stale: back to the
   review, choices kept, nothing written. Success: the result page. A failed
   phase: what failed, and that nothing was written.
 - **Result** (`…/publishes/{id}`): from the publish record, which keeps the
   review's groups (`stage_publish.groups`, B430).
 - **Compare** (`…/compare/{key}`) and **Discard** (`…/discard/{key}`, a
-  confirm page, then a POST).
+  confirm page, then a POST through the `stage_discard` tool).
 
 **Groups, not kinds.** The screens read `StageReview::groups()`
 (`stage/groups.rs`): one `GroupKind` per group, registered in order (Items,
@@ -625,8 +628,14 @@ URL aliases, Menu links, Deletions), each mapping the review's rows to
 `ReviewEntry`s (key, label, change, who and when, outcome, a `CompareSpec`,
 what a deletion takes with it, the conflict key an Overwrite names) and
 discarding one of its entries. `decisions()` and `held()` present the
-conflicts and what is held back by key. Compare (`StageService::compare`) and
-discard (`discard_entry`) find the entry by key and ask its kind. When menu
+conflicts and what is held back by key. Each decision's radios are drawn
+by the admin form macros in a partial (`admin/stage-review-entries.html`)
+that the review form carries as one markup element, since their names come
+from the conflicts' keys. Compare (`StageService::compare`) finds the
+entry by key and reads what its `CompareSpec` names; discard
+(`discard_entry`, which the `stage_discard` tool calls) asks the kind that
+claims the key. A key the kernel's own kinds name is discarded as before, so
+the tool answers as it did. When menu
 links become items with stage revisions and an alias part of its item's
 revision, their registrations change and the screens do not;
 `register_group_kind` is the seam a new kind, or a test's, is added through.

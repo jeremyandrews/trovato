@@ -27,22 +27,6 @@
     <p>{{ t(s="Nothing is held back.") }}</p>
     {% endif %}
 
-    <form id="{{ form.id }}" action="{{ form.action }}" method="post" class="form" data-form-pipeline>
-        <input type="hidden" name="_token" value="{{ form.token }}">
-        <input type="hidden" name="_form_build_id" value="{{ form.build_id }}">
-        <input type="hidden" name="fingerprint" value="{{ fingerprint }}">
-        {% for key in chosen %}<input type="hidden" name="overwrite" value="{{ key }}">
-        {% endfor %}
-        {% if offer_delete %}
-        <div class="form-item form-item--checkbox">
-            <input type="checkbox" class="form-checkbox" id="delete_stage" name="delete_stage" value="1" checked>
-            <label for="delete_stage">{{ t(s="Delete this stage after publishing") }}</label>
-        </div>
-        {% endif %}
-        <div class="stage-actions">
-            <input type="submit" class="button button--primary" value="{{ t(s="Publish to Live") }}">
-            <a class="button button--secondary" href="/admin/content/stages/{{ stage.id }}{% if back_query %}?{{ back_query }}{% endif %}">{{ t(s="Back to review") }}</a>
-        </div>
-    </form>
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
 {% endblock content %}

@@ -44,7 +44,7 @@ pub(super) fn refuse_blog_host(what: &str) -> Result<()> {
 }
 
 /// The refusal for a stage that is Live.
-fn refuse_live(stage_id: Uuid) -> Result<()> {
+pub(super) fn refuse_live(stage_id: Uuid) -> Result<()> {
     if stage_id == LIVE_STAGE_ID {
         return Err(StageRequestError::Refused(
             "Live is what stages publish to; it has nothing of its own to review, publish or discard"

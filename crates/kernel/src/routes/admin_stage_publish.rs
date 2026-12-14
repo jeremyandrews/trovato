@@ -26,10 +26,12 @@ use crate::content::submission::PostedForm;
 use crate::form::FormElement;
 use crate::models::User;
 use crate::models::stage::{LIVE_STAGE_ID, Stage};
-use crate::stage::ConflictResolution;
-use crate::stage::review::{StageRequestError, StageReview, StaleReview, resolution_from};
+use crate::stage::review::{
+    PublishOutcome, StageRequestError, StageReview, StaleReview, resolution_from,
+};
 use crate::state::AppState;
 use crate::tap::UserContext;
+use crate::tools::ToolError;
 
 use super::admin_form;
 use super::flash;
@@ -55,6 +57,13 @@ const DISCARD_FORM: &str = "stage_discard_form";
 
 /// The prefix of a decision's radio group: `decision:{conflict key}`.
 const DECISION: &str = "decision:";
+
+/// Where the review form's saved state keeps the fingerprint it showed.
+const REVIEWED_FINGERPRINT: &str = "stage_fingerprint";
+
+/// Where the review form's saved state keeps the conflicts it was reviewed
+/// with as Overwrite.
+const REVIEWED: &str = "stage_reviewed";
 
 /// What the review says when a publish or confirm finds the stage changed.
 const STALE: &str = "This stage changed since you reviewed it. Check it again before publishing.";
@@ -161,34 +170,6 @@ async fn publish_rows(
         .collect()
 }
 
-/// A pipeline form `form_id` posting to `action`, built for `viewer`: its
-/// CSRF token and build id, for a template that draws the form's own
-/// markup (fieldsets of radios, repeated hidden fields) around them.
-#[derive(Debug, Serialize)]
-struct BuiltForm {
-    id: &'static str,
-    action: String,
-    token: String,
-    build_id: String,
-}
-
-async fn build_form(
-    state: &AppState,
-    session: &Session,
-    viewer: &UserContext,
-    form_id: &'static str,
-    action: String,
-) -> Result<BuiltForm, Response> {
-    let form = crate::form::Form::new(form_id).action(&action);
-    let built = admin_form::build_for(state, session, viewer, form).await?;
-    Ok(BuiltForm {
-        id: form_id,
-        action,
-        token: built.token,
-        build_id: built.form_build_id,
-    })
-}
-
 /// Check a submission of `form_id`, or the response refusing it.
 async fn check_form(
     state: &AppState,
@@ -275,16 +256,12 @@ async fn render_review(
     let form = if groups.is_empty() {
         None
     } else {
-        match build_form(
-            state,
-            session,
-            viewer,
-            REVIEW_FORM,
-            format!("{BASE}/{}/confirm", stage.id),
+        match review_form(
+            state, session, viewer, stage, review, &groups, &decisions, &held,
         )
         .await
         {
-            Ok(form) => Some(form),
+            Ok(html) => Some(html),
             Err(response) => return response,
         }
     };
@@ -300,17 +277,84 @@ async fn render_review(
     context.insert("base", BASE);
     context.insert("stage", &stage_summary(stage));
     context.insert("groups", &groups);
-    context.insert("decisions", &decisions);
-    context.insert("held", &held);
     context.insert("summary", &summary);
-    context.insert("fingerprint", &review.fingerprint);
-    context.insert("reviewed", &review.overwrites());
     context.insert("form", &form);
     context.insert("publishes", &publishes);
     render_admin_template(state, viewer, "admin/stage-review.html", context).await
 }
 
-/// What a page shows of the stage itself.
+/// The review form: the decisions, held back and will publish as one
+/// markup element (`admin/stage-review-entries.html`, each decision's field
+/// named from its conflict's key), and Continue. The fingerprint and the
+/// choices the page was reviewed under are kept in the form's saved state,
+/// where confirm reads them back.
+#[allow(clippy::too_many_arguments)] // the page's parts, each already computed once by the caller
+async fn review_form(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    stage: &Stage,
+    review: &StageReview,
+    groups: &[crate::stage::groups::ReviewGroup],
+    decisions: &[crate::stage::groups::Decision],
+    held: &[crate::stage::groups::HeldEntry],
+) -> Result<String, Response> {
+    let text = super::admin_nav::AdminText::for_page(state, viewer, BASE).await;
+    let mut context = tera::Context::new();
+    context.insert("stage", &stage_summary(stage));
+    context.insert("groups", groups);
+    // Each decision's two radios, their words in the viewer's language.
+    let choices: Vec<serde_json::Value> = decisions
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "decision": d,
+                "chosen": if d.overwrite { "overwrite" } else { "skip" },
+                "options": [
+                    ["skip", text.plain("Skip: keep Live as it is", &[])],
+                    ["overwrite", text.plain("Overwrite: {loses}", &[("loses", d.overwrite_loses.as_str())])],
+                ],
+            })
+        })
+        .collect();
+    context.insert("decisions", decisions);
+    context.insert("choices", &choices);
+    context.insert("held", held);
+    let entries = text
+        .scope(|| {
+            state
+                .theme()
+                .tera()
+                .render("admin/stage-review-entries.html", &context)
+        })
+        .map_err(|e| {
+            tracing::error!(error = ?e, "failed to render the stage review entries");
+            render_server_error("The review could not be displayed.")
+        })?;
+    let mut form =
+        crate::form::Form::new(REVIEW_FORM).action(format!("{BASE}/{}/confirm", stage.id));
+    for decision in decisions {
+        form = form.associated_input(format!("{DECISION}{}", decision.conflict_key));
+    }
+    let form = form
+        .element("entries", FormElement::markup(entries).weight(0))
+        .element("op", FormElement::submit("Continue").weight(10));
+    let extra = std::collections::HashMap::from([
+        (
+            REVIEWED_FINGERPRINT.to_string(),
+            serde_json::json!(review.fingerprint),
+        ),
+        (REVIEWED.to_string(), serde_json::json!(review.overwrites())),
+    ]);
+    let built = admin_form::build_with(state, session, viewer, form, extra).await?;
+    text.scope(|| state.theme().render_form_with_errors(&built, &[]))
+        .map_err(|e| {
+            tracing::error!(error = %e, "failed to render the stage review form");
+            render_server_error("The form could not be displayed.")
+        })
+}
+
+/// What the stage itself shows on a page.
 #[derive(Debug, Serialize)]
 struct StageSummary {
     id: Uuid,
@@ -381,7 +425,19 @@ async fn confirm_page(
         Ok(form_state) => form_state,
         Err(response) => return response,
     };
-    let reviewed = resolution_from(&all(&posted, "reviewed"), false);
+    // What the page was reviewed under, as its form saved it.
+    let reviewed_keys: Vec<String> = form_state
+        .extra
+        .get(REVIEWED)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let reviewed_fingerprint = form_state
+        .extra
+        .get(REVIEWED_FINGERPRINT)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let reviewed = resolution_from(&reviewed_keys, false);
     let mut chosen_keys: Vec<String> = posted
         .0
         .iter()
@@ -393,13 +449,7 @@ async fn confirm_page(
     let chosen = resolution_from(&chosen_keys, false);
     let review = match state
         .stage()
-        .confirm(
-            stage_id,
-            &viewer,
-            &reviewed,
-            posted.get("fingerprint").unwrap_or_default(),
-            &chosen,
-        )
+        .confirm(stage_id, &viewer, &reviewed, &reviewed_fingerprint, &chosen)
         .await
     {
         Ok(review) => review,
@@ -424,41 +474,56 @@ async fn render_confirm(
     let decisions = review.decisions(&groups);
     let summary = review.summary(&groups);
     let overwrites: Vec<_> = decisions.iter().filter(|d| d.overwrite).collect();
-    let form = match build_form(
-        state,
-        session,
-        viewer,
-        PUBLISH_FORM,
-        format!("{BASE}/{}/publish", stage.id),
-    )
-    .await
-    {
-        Ok(form) => form,
+    let chosen = review.overwrites();
+    // Deleting the stage after is offered only when it would then be empty.
+    let offer_delete = summary.skipped == 0 && summary.held_back == 0;
+    let text = super::admin_nav::AdminText::for_page(state, viewer, BASE).await;
+    // The fingerprint and the choices, as the publish reads them.
+    let hidden: String = std::iter::once(("fingerprint", review.fingerprint.as_str()))
+        .chain(chosen.iter().map(|key| ("overwrite", key.as_str())))
+        .map(|(name, value)| {
+            format!(
+                r#"<input type="hidden" name="{name}" value="{}">"#,
+                tera::escape_html(value)
+            )
+        })
+        .collect();
+    let back = review_url(stage.id, &chosen);
+    let mut form = crate::form::Form::new(PUBLISH_FORM)
+        .action(format!("{BASE}/{}/publish", stage.id))
+        .associated_input("fingerprint")
+        .associated_input("overwrite")
+        .element("_publish_fields", FormElement::markup(hidden).weight(0));
+    if offer_delete {
+        form = form.element(
+            "delete_stage",
+            FormElement::checkbox()
+                .title("Delete this stage after publishing")
+                .default_value(true)
+                .weight(1),
+        );
+    }
+    let form = form.element(
+        "op",
+        FormElement::submit("Publish to Live")
+            .suffix(format!(
+                r#"<a class="button button--secondary" href="{}">{}</a>"#,
+                tera::escape_html(&back),
+                text.html("Back to review", &[])
+            ))
+            .weight(10),
+    );
+    let built = match admin_form::render_in(state, session, viewer, &text, form, &[]).await {
+        Ok(html) => html,
         Err(response) => return response,
     };
-    let chosen = review.overwrites();
     let mut context = tera::Context::new();
     context.insert("path", &format!("{BASE}/{}", stage.id));
     context.insert("stage", &stage_summary(stage));
     context.insert("groups", &groups);
     context.insert("overwrites", &overwrites);
     context.insert("summary", &summary);
-    // Deleting the stage after is offered only when it would then be empty.
-    context.insert(
-        "offer_delete",
-        &(summary.skipped == 0 && summary.held_back == 0),
-    );
-    context.insert("fingerprint", &review.fingerprint);
-    context.insert("chosen", &chosen);
-    // The query of Back to review, which keeps the choices.
-    context.insert(
-        "back_query",
-        &review_url(stage.id, &chosen)
-            .split_once('?')
-            .map(|(_, q)| q.to_string())
-            .unwrap_or_default(),
-    );
-    context.insert("form", &form);
+    context.insert("form", &built);
     render_admin_template(state, viewer, "admin/stage-confirm.html", context).await
 }
 
@@ -487,24 +552,26 @@ async fn publish(
         Err(response) => return response,
     };
     let overwrite = all(&posted, "overwrite");
-    let resolution: ConflictResolution = resolution_from(&overwrite, false);
-    let outcome = match state
-        .stage()
-        .publish_reviewed(
-            stage_id,
-            &viewer,
-            &resolution,
-            posted.get("fingerprint").unwrap_or_default(),
-        )
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) if e.downcast_ref::<StaleReview>().is_some() => {
-            flash::set(&session, flash::Level::Warning, STALE).await;
-            return Redirect::to(&review_url(stage_id, &overwrite)).into_response();
-        }
-        Err(e) => return service_error(&e, "publish the stage"),
-    };
+    let input = serde_json::json!({
+        "stage": stage_id.to_string(),
+        "fingerprint": posted.get("fingerprint").unwrap_or_default(),
+        "overwrite": overwrite,
+    });
+    let outcome: PublishOutcome =
+        match super::web_tool::run(&state, user.id, "stage_publish", input).await {
+            Ok(value) => match serde_json::from_value(value) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    tracing::error!(error = %e, "stage_publish answered with no outcome");
+                    return render_server_error("Failed to publish the stage.");
+                }
+            },
+            Err(ToolError::Conflict { .. }) => {
+                flash::set(&session, flash::Level::Warning, STALE).await;
+                return Redirect::to(&review_url(stage_id, &overwrite)).into_response();
+            }
+            Err(e) => return super::web_tool::refusal(&e, "Failed to publish the stage."),
+        };
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     let Some(publish_id) = outcome.publish_id else {
         // Nothing was written: say what failed.
@@ -714,7 +781,7 @@ async fn discard_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let (user, viewer) = match editor(&state, &session).await {
+    let (user, _) = match editor(&state, &session).await {
         Ok(found) => found,
         Err(response) => return response,
     };
@@ -726,8 +793,9 @@ async fn discard_submit(
         Ok(form_state) => form_state,
         Err(response) => return response,
     };
-    if let Err(e) = state.stage().discard_entry(stage_id, &key, &viewer).await {
-        return service_error(&e, "discard the entry");
+    let input = serde_json::json!({ "stage": stage_id.to_string(), "entity": key });
+    if let Err(e) = super::web_tool::run(&state, user.id, "stage_discard", input).await {
+        return super::web_tool::refusal(&e, "Failed to discard the entry.");
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     flash::set(

@@ -61,7 +61,7 @@ async function openStage(page, label) {
 
 /** Press `button` (a submit, by its text) and wait for the next page. */
 async function press(page, text) {
-  await Promise.all([page.waitForLoadState('load'), page.locator(`input[type=submit][value="${text}"]`).click()]);
+  await Promise.all([page.waitForLoadState('load'), page.getByRole('button', { name: text, exact: true }).click()]);
 }
 
 async function main() {
@@ -84,7 +84,7 @@ async function main() {
   await shot(page, '02-review');
 
   // One conflict up close.
-  const conflict = page.locator('fieldset.stage-decision').first();
+  const conflict = page.locator('div.stage-decision').first();
   await conflict.screenshot({ path: `${OUT}03-conflict.png` });
   console.log('wrote 03-conflict.png');
 
@@ -117,7 +117,7 @@ async function main() {
 
   // Confirm, with one Overwrite (the item edited on Live).
   await page.goto(review);
-  await page.locator('fieldset.stage-decision', { hasText: 'changed it on Live' }).locator('input[value=overwrite]').check();
+  await page.locator('div.stage-decision', { hasText: 'changed it on Live' }).locator('input[value=overwrite]').check();
   await press(page, 'Continue');
   await axe(page, 'confirm');
   await shot(page, '04-confirm-overwrite');

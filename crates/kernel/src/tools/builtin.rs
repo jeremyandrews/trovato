@@ -1289,7 +1289,7 @@ fn stage_discard() -> Tool {
             let outcome = ctx
                 .state
                 .stage()
-                .discard(stage.id, &ctx.user, &input.entity)
+                .discard_entry(stage.id, &input.entity, &ctx.user)
                 .await
                 .map_err(stage_error)?;
             obj(&outcome)
@@ -1302,6 +1302,22 @@ fn stage_discard() -> Tool {
             .require_stage(&input.stage)
             .await
             .map_err(stage_error)?;
+        if crate::stage::review::DiscardTarget::parse(&input.entity).is_err() {
+            // An entry of a kind registered beyond the kernel's own.
+            let preview = ctx
+                .state
+                .stage()
+                .discard_entry_preview(stage.id, &input.entity, &ctx.user)
+                .await
+                .map_err(stage_error)?;
+            return Ok(Description {
+                summary: format!(
+                    "Remove {} from the stage \"{}\". Live is not touched.",
+                    input.entity, stage.label
+                ),
+                details: serde_json::to_value(&preview).map_err(ToolError::internal)?,
+            });
+        }
         let preview = ctx
             .state
             .stage()

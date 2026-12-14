@@ -10,7 +10,8 @@ use uuid::Uuid;
 
 use super::groups::{self, CompareSpec, ReviewEntry, ReviewGroup};
 use super::review::{
-    StagePublishSummary, StageRequestError, StageReview, StaleReview, resolution_from,
+    DiscardTarget, StagePublishSummary, StageRequestError, StageReview, StaleReview,
+    resolution_from,
 };
 use super::{ConflictResolution, StageService};
 use crate::content::revision_compare::{RevisionComparison, compare_revisions};
@@ -332,20 +333,29 @@ impl StageService {
         })
     }
 
-    /// Discard the entry `key` from stage `stage_id` through the kind that
-    /// claims it. Live is never touched. Returns the entry as it was.
+    /// Discard the entry `key` from stage `stage_id` as `user`. Live is
+    /// never touched. A key the kernel's own kinds name (`item:`,
+    /// `url_alias:`, `menu_link:`, `deletion:`) is discarded as
+    /// [`StageService::discard`] does, and the answer is its
+    /// [`DiscardOutcome`](super::review::DiscardOutcome); a key another
+    /// registered kind claims is discarded by that kind, and the answer is
+    /// `{"discarded": key}`. The `stage_discard` tool and the discard screen
+    /// both come here.
     pub async fn discard_entry(
         &self,
         stage_id: Uuid,
         key: &str,
         user: &UserContext,
-    ) -> Result<ReviewEntry> {
-        let review = self
-            .review(stage_id, user, &resolution_from(&[], false))
-            .await?;
-        let (_, entry) = find_entry(&review.groups(), key).ok_or_else(|| no_entry(key))?;
-        let kind = groups::kind_of(key).ok_or_else(|| no_entry(key))?;
-        kind.discard(self, stage_id, user, key).await?;
-        Ok(entry)
+    ) -> Result<serde_json::Value> {
+        if DiscardTarget::parse(key).is_err()
+            && let Some(kind) = groups::kind_of(key)
+        {
+            super::service::refuse_blog_host("discard")?;
+            super::service::refuse_live(stage_id)?;
+            kind.discard(self, stage_id, user, key).await?;
+            return Ok(serde_json::json!({ "discarded": key }));
+        }
+        let outcome = self.discard(stage_id, user, key).await?;
+        serde_json::to_value(outcome).context("failed to serialize the discard")
     }
 }
