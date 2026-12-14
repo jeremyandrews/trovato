@@ -10,9 +10,7 @@
 -- release drops the anonymous account (the contract step).
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS service_kind VARCHAR(16) NULL;
-ALTER TABLE users DROP CONSTRAINT IF EXISTS users_service_kind_check;
-ALTER TABLE users ADD CONSTRAINT users_service_kind_check
-    CHECK (service_kind IS NULL OR service_kind IN ('system', 'deleted'));
+-- trovato:contract 0.107.0: a unique index on a column the previous release never writes (NULL on every row it creates), so its writes cannot violate it
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_service_kind
     ON users (tenant_id, service_kind) WHERE service_kind IS NOT NULL;
 
@@ -110,8 +108,7 @@ BEGIN
 END;
 $$;
 
-DROP TRIGGER IF EXISTS tenant_seed_principals ON tenant;
-CREATE TRIGGER tenant_seed_principals
+CREATE OR REPLACE TRIGGER tenant_seed_principals
     AFTER INSERT ON tenant
     FOR EACH ROW EXECUTE FUNCTION tenant_seed_principals();
 
@@ -146,32 +143,32 @@ CREATE TEMP TABLE bg95_moved (what TEXT, target TEXT, n BIGINT) ON COMMIT DROP;
 DO $$
 DECLARE
     nil CONSTANT UUID := '00000000-0000-0000-0000-000000000000';
-    n BIGINT;
+    moved BIGINT;
 BEGIN
     UPDATE item i SET author_id = a.id
     FROM users a
     WHERE i.author_id = nil AND a.tenant_id = i.tenant_id AND a.service_kind = 'system'
       AND NOT EXISTS (SELECT 1 FROM item_revision r WHERE r.item_id = i.id);
-    GET DIAGNOSTICS n = ROW_COUNT;
-    INSERT INTO bg95_moved VALUES ('item', 'system', n);
+    GET DIAGNOSTICS moved = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('item', 'system', moved);
 
     UPDATE item i SET author_id = a.id
     FROM users a
     WHERE i.author_id = nil AND a.tenant_id = i.tenant_id AND a.service_kind = 'deleted';
-    GET DIAGNOSTICS n = ROW_COUNT;
-    INSERT INTO bg95_moved VALUES ('item', 'deleted user', n);
+    GET DIAGNOSTICS moved = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('item', 'deleted user', moved);
 
     UPDATE item_revision r SET author_id = a.id
     FROM users a
     WHERE r.author_id = nil AND a.tenant_id = r.tenant_id AND a.service_kind = 'deleted';
-    GET DIAGNOSTICS n = ROW_COUNT;
-    INSERT INTO bg95_moved VALUES ('item_revision', 'deleted user', n);
+    GET DIAGNOSTICS moved = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('item_revision', 'deleted user', moved);
 
     UPDATE comment c SET author_id = a.id
     FROM users a
     WHERE c.author_id = nil AND a.tenant_id = c.tenant_id AND a.service_kind = 'deleted';
-    GET DIAGNOSTICS n = ROW_COUNT;
-    INSERT INTO bg95_moved VALUES ('comment', 'deleted user', n);
+    GET DIAGNOSTICS moved = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('comment', 'deleted user', moved);
 
     -- A file the config importer wrote is one an item it wrote shows.
     UPDATE file_managed f SET owner_id = a.id
@@ -181,21 +178,21 @@ BEGIN
                   WHERE fr.file_id = f.id AND i.author_id = a.id)
       AND NOT EXISTS (SELECT 1 FROM file_reference fr JOIN item i ON i.id = fr.item_id
                       WHERE fr.file_id = f.id AND i.author_id <> a.id);
-    GET DIAGNOSTICS n = ROW_COUNT;
-    INSERT INTO bg95_moved VALUES ('file_managed', 'system', n);
+    GET DIAGNOSTICS moved = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('file_managed', 'system', moved);
 
     UPDATE file_managed f SET owner_id = a.id
     FROM users a
     WHERE f.owner_id = nil AND a.tenant_id = f.tenant_id AND a.service_kind = 'deleted';
-    GET DIAGNOSTICS n = ROW_COUNT;
-    INSERT INTO bg95_moved VALUES ('file_managed', 'deleted user', n);
+    GET DIAGNOSTICS moved = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('file_managed', 'deleted user', moved);
 
     UPDATE config_revision c SET author_id = a.id
     FROM users a
     WHERE c.author_id = nil AND a.tenant_id = c.tenant_id AND a.service_kind = 'system';
-    GET DIAGNOSTICS n = ROW_COUNT;
-    INSERT INTO bg95_moved VALUES ('config_revision', 'system', n);
+    GET DIAGNOSTICS moved = ROW_COUNT;
+    INSERT INTO bg95_moved VALUES ('config_revision', 'system', moved);
 
-    RAISE NOTICE 'BG95 moved: %', (SELECT string_agg(what || ' -> ' || target || ': ' || n, ', ') FROM bg95_moved);
+    RAISE NOTICE 'BG95 moved: %', (SELECT string_agg(m.what || ' -> ' || m.target || ': ' || m.n::text, ', ') FROM bg95_moved m);
 END;
 $$;

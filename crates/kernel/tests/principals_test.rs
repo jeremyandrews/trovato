@@ -344,8 +344,14 @@ fn a_deleted_accounts_content_belongs_to_the_deleted_user() {
         let item = item_by(app, author, 1, "bg95 kept after deletion").await;
         let deleted = service(app, ServiceKind::Deleted).await;
 
+        // The deletion that keeps the writing (the "reassign" choice).
         let mut tx = app.db.begin().await.unwrap();
-        User::delete_in(&mut tx, author).await.unwrap();
+        User::reattribute_content(&mut tx, author).await.unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(author)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
 
         let after = app.state.items().load(item.id).await.unwrap().unwrap();

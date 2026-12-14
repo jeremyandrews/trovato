@@ -102,7 +102,7 @@ async fn item_created_at(
             Some(created),
             None,
             retention,
-            &UserContext::system_unloaded(),
+            &common::system_context(&app.db).await,
         )
         .await
         .unwrap();
@@ -312,7 +312,7 @@ fn a_new_revision_copies_the_items_window() {
         let (author, _) = account(app, "retcopy").await;
         let now = chrono::Utc::now().timestamp();
         let item = item_created_at(app, author, "copies", Some(40), now).await;
-        let admin = UserContext::system_unloaded();
+        let admin = common::system_context(&app.db).await;
         app.state
             .items()
             .update(
@@ -579,7 +579,7 @@ fn deleting_an_account_writes_the_ledger_and_a_restore_is_erased_again() {
                 .users()
                 .delete(
                     id,
-                    &UserContext::system_unloaded(),
+                    &common::system_context(&app.db).await,
                     app.state.session_registry()
                 )
                 .await
