@@ -274,11 +274,7 @@ trovato-kernel::pagefind_fragment_test 4.2
 trovato-kernel::password_policy_test 8.8
 trovato-kernel::password_reset_pages_test 5.7
 trovato-kernel::password_reset_test 4.2
-# Measured 2026-12-14: 260 to 276 s, divided by the runner index, in its
-# shard since book_page_import_test moved the partition (CI runs 49332016169,
-# 49342946258, 49352023550 and main's 49330675401), where at 133.4 it put
-# shard 2 over its budget.
-trovato-kernel::permission_route_walk_test 270
+trovato-kernel::permission_route_walk_test 207.0
 trovato-kernel::performance_test 219.4 0.0
 trovato-kernel::permission_grid_save_test 21.6
 trovato-kernel::plugin_access_input_test 7.5
