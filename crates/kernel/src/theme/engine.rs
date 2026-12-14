@@ -129,81 +129,33 @@ impl Default for ActiveThemes {
     }
 }
 
-/// Class values kept on a `<span>` inside sanitized Markdown.
-///
-/// The token classes Prism and highlight.js apply, and nothing else. They matter
-/// only for HTML that arrives already highlighted — a client-side highlighter
-/// adds its spans in the browser, long after this runs, so it never meets the
-/// sanitizer at all. What that highlighter *does* need is the `language-` class
-/// on the block, which is what [`is_allowed_class`] keeps.
-const HIGHLIGHT_TOKEN_CLASSES: [&str; 34] = [
-    // highlight.js
-    "hljs",
-    // Prism's marker class, applied alongside a token type below.
-    "token",
-    // Token types, shared in spelling by both highlighters.
-    "atrule",
-    "attr-name",
-    "attr-value",
-    "boolean",
-    "builtin",
-    "cdata",
-    "class-name",
-    "comment",
-    "constant",
-    "deleted",
-    "doctype",
-    "entity",
-    "function",
-    "important",
-    "inserted",
-    "keyword",
-    "namespace",
-    "number",
-    "operator",
-    "prolog",
-    "property",
-    "punctuation",
-    "regex",
-    "selector",
-    "string",
-    "symbol",
-    "tag",
-    "url",
-    "variable",
-    // Emphasis a highlighter applies to a token; harmless, and dropping them
-    // makes highlighted output look wrong for no gain.
-    "bold",
-    "italic",
-    "highlighted",
-];
+/// Whether `name`, the part of a `language-` class after the prefix, is a
+/// language name: lowercase ASCII letters, digits, `+`, `#` and `-`, at most
+/// 32 of them, so the class cannot carry an arbitrary value.
+pub(crate) fn is_language_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'#' | b'-')
+        })
+}
 
-/// Whether one class value survives sanitization on `element`.
-///
-/// `language-rust` and `lang-rust` on the block, a highlighter's token class on a
-/// span, and nothing else. A language name is bounded to the characters real ones
-/// use, so `language-` cannot smuggle an arbitrary value into the attribute.
+/// Whether one class value survives sanitization on `element`: a language
+/// name ([`is_language_name`]) syntect knows on `code`, a highlighted
+/// token's `tok-` class (lowercase letters and `-`) on a span, and nothing
+/// else.
 fn is_allowed_class(element: &str, class: &str) -> bool {
-    if let Some(language) = class
-        .strip_prefix("language-")
-        .or_else(|| class.strip_prefix("lang-"))
-    {
-        return matches!(element, "code" | "pre")
-            && !language.is_empty()
-            && language.len() <= 32
-            && language
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#' | '.'));
+    match element {
+        "code" => class.strip_prefix("language-").is_some_and(|name| {
+            is_language_name(name) && crate::content::block_render::is_known_language(name)
+        }),
+        "span" => class
+            .strip_prefix(crate::content::block_render::TOKEN_CLASS_PREFIX)
+            .is_some_and(|atom| {
+                !atom.is_empty() && atom.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            }),
+        _ => false,
     }
-
-    // highlight.js namespaces its own token classes; Prism does not.
-    if let Some(rest) = class.strip_prefix("hljs-") {
-        return element == "span"
-            && !rest.is_empty()
-            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    }
-
-    element == "span" && HIGHLIGHT_TOKEN_CLASSES.contains(&class)
 }
 
 /// Whether a `class` value on a table cell or footnote element survives
@@ -367,6 +319,64 @@ fn markdown_events<'a>(source: &'a str) -> impl Iterator<Item = pulldown_cmark::
         })
 }
 
+/// The bytes of fenced code one Markdown render highlights, across all its
+/// fences. A long Rust file of 71 KB took about 49 ms to highlight and
+/// sanitize as Markdown in a release build, about what the old inline
+/// highlighting took for the same file, so this budget keeps a render's
+/// highlighting under that however many fences it has. A fence that does
+/// not fit in what is left is drawn as escaped plain text.
+const HIGHLIGHT_BUDGET: usize = 64 * 1024;
+
+/// `events` with each fenced code block that names a language drawn by
+/// [`crate::content::block_render::code_block`], highlighted as a block
+/// editor code block is while the render's [`HIGHLIGHT_BUDGET`] lasts. The
+/// language is the info string's first word.
+fn highlight_fences<'a>(
+    events: impl Iterator<Item = pulldown_cmark::Event<'a>>,
+) -> impl Iterator<Item = pulldown_cmark::Event<'a>> {
+    use crate::content::block_render::{code_block, plain_code_block};
+    use pulldown_cmark::{CodeBlockKind, CowStr, Event, Tag, TagEnd};
+
+    let mut budget = HIGHLIGHT_BUDGET;
+    let mut fence: Option<(CowStr<'a>, String)> = None;
+    events.filter_map(move |event| {
+        if let Some((_, code)) = fence.as_mut() {
+            return match event {
+                Event::Text(text) => {
+                    code.push_str(&text);
+                    None
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    let (info, code) = fence.take()?;
+                    // `rust,ignore`, as rustdoc writes it, is Rust.
+                    let language = info
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .next()
+                        .unwrap_or_default();
+                    let mut block = if code.len() <= budget {
+                        budget -= code.len();
+                        code_block(&code, language)
+                    } else {
+                        plain_code_block(&code, language)
+                    };
+                    block.push('\n');
+                    Some(Event::Html(block.into()))
+                }
+                event => Some(event),
+            };
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if !info.trim().is_empty() =>
+            {
+                fence = Some((info, String::new()));
+                None
+            }
+            event => Some(event),
+        }
+    })
+}
+
 /// Render Markdown to sanitized HTML, rewriting headings so none is above
 /// `min_heading` (1 leaves them alone).
 ///
@@ -384,7 +394,10 @@ pub fn render_markdown(text: &str, min_heading: usize) -> String {
     };
 
     let mut html_output = String::new();
-    pulldown_cmark::html::push_html(&mut html_output, markdown_events(&processed));
+    pulldown_cmark::html::push_html(
+        &mut html_output,
+        highlight_fences(markdown_events(&processed)),
+    );
 
     // Sanitize to prevent XSS from raw HTML in Markdown, keeping the
     // classes a code block and a table need.
@@ -2918,10 +2931,18 @@ mod tests {
                       > A quote -- with \"quotes\" and ... dots.\n\n\
                       1. one\n2. two\n\n* a\n* b\n\n---\n\n\
                       A | B\n\n~single tilde~ and [ ] brackets [^x]\n";
-        assert_eq!(both_ways(source), COMMONMARK_BASELINE);
+        // The fenced block is highlighted since BG46a, which is not an
+        // extension: the rest of the bytes are the baseline's.
+        let highlighted = |baseline: &str| {
+            baseline.replace(
+                "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>",
+                &crate::content::block_render::code_block("fn main() {}\n", "rust"),
+            )
+        };
+        assert_eq!(both_ways(source), highlighted(COMMONMARK_BASELINE));
         assert_eq!(
             render_markdown(source, 2),
-            COMMONMARK_BASELINE_MIN_HEADING_2
+            highlighted(COMMONMARK_BASELINE_MIN_HEADING_2)
         );
     }
 
@@ -2972,37 +2993,24 @@ mod tests {
         assert!(!result.contains("pwned"), "got {result}");
     }
 
-    /// Pre-highlighted markup keeps the token classes that make it look like
-    /// anything.
-    #[test]
-    fn highlighter_token_classes_survive_on_a_span() {
-        let result = markdown(
-            "<pre><code class=\"language-rust\"><span class=\"token keyword\">fn</span></code></pre>",
-        );
-        assert!(result.contains("language-rust"), "got {result}");
-        assert!(result.contains("token"), "got {result}");
-        assert!(result.contains("keyword"), "got {result}");
-    }
-
     /// The allowlist is per element: a language class belongs on the block, a
     /// token class on a span, and neither is accepted in the other's place.
     #[test]
     fn the_class_allowlist_is_per_element() {
         assert!(is_allowed_class("code", "language-rust"));
-        assert!(is_allowed_class("pre", "lang-rust"));
-        assert!(is_allowed_class("span", "token"));
-        assert!(is_allowed_class("span", "hljs-keyword"));
+        assert!(is_allowed_class("span", "tok-keyword"));
 
         assert!(
             !is_allowed_class("span", "language-rust"),
             "a language belongs on the block, not on a token span"
         );
         assert!(
-            !is_allowed_class("code", "token"),
+            !is_allowed_class("code", "tok-keyword"),
             "a token class belongs on a span"
         );
+        assert!(!is_allowed_class("pre", "language-rust"));
         assert!(!is_allowed_class("div", "language-rust"));
-        assert!(!is_allowed_class("p", "token"));
+        assert!(!is_allowed_class("p", "tok-keyword"));
     }
 
     /// `language-` is a prefix, not an escape hatch: the name after it is bounded
@@ -3024,8 +3032,124 @@ mod tests {
             !is_allowed_class("code", &format!("language-{}", "x".repeat(33))),
             "a name long enough to be a payload is not a name"
         );
-        assert!(!is_allowed_class("span", "hljs-"), "empty suffix");
-        assert!(!is_allowed_class("span", "hljs-a b"));
+        assert!(!is_allowed_class("span", "tok-"), "empty suffix");
+        assert!(!is_allowed_class("span", "tok-a b"));
+    }
+
+    /// A Rust block from the block editor and a fenced Rust block in
+    /// Markdown are highlighted the same way: classed token spans, never an
+    /// inline style.
+    #[test]
+    fn both_code_paths_highlight_with_classed_tokens_and_no_style() {
+        let rust = "fn main() {\n    let s = \"<hi>\";\n}\n";
+        let block = serde_json::json!({"type": "code", "data": {"code": rust, "language": "rust"}});
+        for (path, html) in [
+            ("block", crate::content::render_blocks(&[block])),
+            ("markdown", both_ways(&format!("```rust\n{rust}```\n"))),
+        ] {
+            assert!(
+                html.contains(r#"<pre><code class="language-rust">"#),
+                "{path}: {html}"
+            );
+            for token in ["tok-storage", "tok-string", "tok-punctuation"] {
+                assert!(html.contains(token), "{path} has no {token}: {html}");
+            }
+            assert!(html.contains("&lt;hi&gt;"), "{path}: {html}");
+            assert!(!html.contains("style="), "{path}: {html}");
+        }
+    }
+
+    /// One render highlights at most [`HIGHLIGHT_BUDGET`] bytes of fenced
+    /// code: a fence that does not fit in what is left is escaped plain text
+    /// in the same named block, and a later fence that fits is highlighted.
+    #[test]
+    fn markdown_highlighting_stops_at_its_budget() {
+        let line = "let x = 1;\n";
+        let big = line.repeat(HIGHLIGHT_BUDGET / line.len() - 10);
+        let rest = line.repeat(20);
+        let markdown = format!("```rust\n{big}```\n\n```rust\n{rest}```\n\n```rust\n{line}```\n");
+        let html = render_markdown(&markdown, 1);
+        let blocks: Vec<&str> = html.split("<pre>").skip(1).collect();
+        assert_eq!(blocks.len(), 3, "{}", &html[..200]);
+        assert!(blocks[0].contains("tok-storage"), "the first fence fits");
+        assert!(
+            blocks[1].starts_with(r#"<code class="language-rust">let x = 1;"#)
+                && !blocks[1].contains("<span"),
+            "the second fence is past the budget: {}",
+            &blocks[1][..80]
+        );
+        assert!(blocks[2].contains("tok-storage"), "the third fence fits");
+    }
+
+    /// A rustdoc fence (`rust,ignore`) is highlighted as Rust.
+    #[test]
+    fn a_rustdoc_fence_is_highlighted_as_rust() {
+        let html = both_ways("```rust,no_run\nfn main() {}\n```\n");
+        assert!(
+            html.contains(r#"<pre><code class="language-rust">"#),
+            "{html}"
+        );
+        assert!(html.contains("tok-storage"), "{html}");
+    }
+
+    /// A language syntect does not know stays escaped plain text on both
+    /// paths, and names no class.
+    #[test]
+    fn an_unknown_language_renders_plain_escaped_text() {
+        let block = serde_json::json!({"type": "code", "data": {"code": "a < b\n", "language": "nosuchlang"}});
+        for (path, html) in [
+            ("block", crate::content::render_blocks(&[block])),
+            ("markdown", both_ways("```nosuchlang\na < b\n```\n")),
+        ] {
+            assert!(html.contains("<pre><code>a &lt; b"), "{path}: {html}");
+            assert!(!html.contains("<span"), "{path}: {html}");
+        }
+    }
+
+    /// The Markdown sanitizer keeps `tok-[a-z-]+` on a span and
+    /// `language-[a-z0-9+#-]+` on code when syntect knows the language, and
+    /// no other class, wherever the source wrote it.
+    #[test]
+    fn markdown_keeps_only_token_and_language_classes() {
+        for (source, kept) in [
+            (r#"<span class="evil">x</span>"#, "<span>x</span>"),
+            (
+                r#"<span class="tok-keyword" onclick="steal()">x</span>"#,
+                r#"<span class="tok-keyword">x</span>"#,
+            ),
+            (
+                r#"<span class="tok-x evil">x</span>"#,
+                r#"<span class="tok-x">x</span>"#,
+            ),
+            (
+                r#"<span class="hljs-keyword token">x</span>"#,
+                "<span>x</span>",
+            ),
+            (
+                r#"<pre><code class="language-rust"><span class="token keyword">fn</span></code></pre>"#,
+                r#"<pre><code class="language-rust"><span>fn</span></code></pre>"#,
+            ),
+            (r#"<span class="tok-a1 tok-">x</span>"#, "<span>x</span>"),
+            (r#"<span class="language-rust">x</span>"#, "<span>x</span>"),
+            (
+                r#"<code class="language-c++ evil">x</code>"#,
+                r#"<code class="language-c++">x</code>"#,
+            ),
+            (r#"<code class="language-Rust">x</code>"#, "<code>x</code>"),
+            (
+                r#"<code class="language-nosuchlang">x</code>"#,
+                "<code>x</code>",
+            ),
+            (r#"<code class="lang-rust">x</code>"#, "<code>x</code>"),
+            (r#"<code class="tok-keyword">x</code>"#, "<code>x</code>"),
+            (
+                r#"<pre class="language-rust"><code>x</code></pre>"#,
+                "<pre><code>x</code></pre>",
+            ),
+        ] {
+            let html = both_ways(source);
+            assert!(html.contains(kept), "{source} became {html}");
+        }
     }
 
     /// Everything else ammonia's defaults remove stays removed.

@@ -250,7 +250,7 @@ mark: lang title
 nav: lang title
 ol: lang title
 p: lang title
-pre: class=language-rust lang title
+pre: lang title
 q: cite lang title
 rp: lang title
 rt: lang title

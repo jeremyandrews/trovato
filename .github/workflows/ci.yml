@@ -1215,7 +1215,23 @@ jobs:
       # shrinking the instrumented artifacts that drive this job's target/ size.
       # cargo-llvm-cov appends its own flags to RUSTFLAGS, so this composes.
       RUSTFLAGS: "-C debuginfo=line-tables-only"
+      # The job's limit in seconds, for scripts/ci-watchdog.sh: it must equal
+      # `timeout-minutes` above, which scripts/ci-scripts-test.sh checks.
+      WATCHDOG_JOB_LIMIT: 2400
     steps:
+      # The job's clock for the watchdog (B575f): GitHub holds the job to
+      # `timeout-minutes` from when the runner's worker process started, a
+      # minute or more before this first step (Set up job, the service
+      # containers). Without the worker, this step's own time, which the
+      # watchdog's margins mostly cover.
+      - name: Note when the job started
+        run: |
+          worker=$(pgrep -f Runner.Worker | head -n 1 || true)
+          age=0
+          if [ -n "$worker" ]; then age=$(ps -o etimes= -p "$worker" | tr -d ' ' || true); fi
+          case "$age" in '' | *[!0-9]*) age=0 ;; esac
+          echo "the job started ${age} s before this step"
+          echo "WATCHDOG_JOB_STARTED=$(( $(date +%s) - age ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
 
       # Same root-cause fix as the Test job — see that job's comment. Coverage is
@@ -1277,10 +1293,17 @@ jobs:
       # nextest for those: see scripts/ci-test-shard.sh). Neither runs doc
       # tests. `--no-fail-fast` everywhere, so one red test does not hide the
       # rest.
+      #
+      # Under scripts/ci-watchdog.sh (B575f): every target's start and end
+      # with the time, a heartbeat with memory, swap, load and disk each
+      # minute, a dump of what still runs 7 minutes before the job limit, and
+      # 3.5 minutes before it the shard is stopped and fails naming what ran.
+      # A shard cut by the limit itself lost its whole log, three times out
+      # of four in December 2026.
       - name: Generate coverage report
         env:
           SHARD: ${{ matrix.shard }}
-        run: ./scripts/ci-coverage-shard.sh
+        run: ./scripts/ci-watchdog.sh ./scripts/ci-coverage-shard.sh
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5

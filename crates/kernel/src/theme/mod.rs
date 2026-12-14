@@ -28,7 +28,7 @@ pub use engine::{
 };
 pub(crate) use engine::{
     format_date_localized, format_date_time_localized, is_allowed_markdown_class,
-    is_allowed_markdown_id, localized_month_name, tera_error_text,
+    is_allowed_markdown_id, is_language_name, localized_month_name, tera_error_text,
 };
 pub use render::RenderTreeConsumer;
 pub use viewer::Viewer;

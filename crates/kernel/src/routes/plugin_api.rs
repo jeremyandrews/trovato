@@ -1033,13 +1033,20 @@ async fn serve(
 
     // Permission gate. Empty `permission` means public, matching the registry's
     // convention everywhere else.
-    if !menu.permission.is_empty() && !user.has_permission(&menu.permission) && !user.is_admin() {
+    if !menu.permission.is_empty() && !user.can(&menu.permission) {
         let status = if user.authenticated {
             StatusCode::FORBIDDEN
         } else {
             StatusCode::UNAUTHORIZED
         };
         return error_response(status, "Access denied");
+    }
+
+    // A write that names no permission is one only `full` reaches: the scope
+    // table needs `full` for anything it does not list, and a plugin route
+    // that declares no permission lists nothing.
+    if is_state_changing(&method) && menu.permission.is_empty() && user.is_scope_limited() {
+        return error_response(StatusCode::FORBIDDEN, "Access denied");
     }
 
     // A `multipart/form-data` request is parsed and its files stored here,
