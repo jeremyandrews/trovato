@@ -15,8 +15,8 @@ limit, and a runner stalled under that load never closed the step.
 Fix: the Coverage shard now builds under the environment
 `cargo llvm-cov show-env` sets and runs its integration targets as the Test
 job does, the shard's kernel targets compiled as one bundle and each run in a
-process of its own (`scripts/ci-coverage-shard.sh`). The build writes 2 to 10
-GB instead of 63, and the shards take 13 to 21 minutes. The step runs under
+process of its own (`scripts/ci-coverage-shard.sh`). The build writes 2 to 11
+GB instead of 63, and the shards take 13 to 22 minutes. The step runs under
 `scripts/ci-watchdog.sh`, which logs each target's start and end with the
 time, a heartbeat each minute with memory, swap, load, disk and pressure
 stalls, a dump of what still runs seven minutes before the limit, and three
