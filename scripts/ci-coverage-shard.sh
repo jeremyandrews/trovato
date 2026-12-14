@@ -102,3 +102,6 @@ if ! cargo llvm-cov report --lcov --output-path lcov.info; then
   [ "$dropped" -eq 1 ] || exit 1
   cargo llvm-cov report --lcov --output-path lcov.info
 fi
+# What the report holds, so a shard's coverage can be compared run to run.
+awk -F'[:,]' '/^SF:/ { f++ } /^LF:/ { lf += $2 } /^LH:/ { lh += $2 }
+  END { printf "Coverage report: covers %d of %d lines in %d files\n", lh, lf, f }' lcov.info
