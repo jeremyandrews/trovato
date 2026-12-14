@@ -68,16 +68,18 @@
 
     /* Highlighted code's token colours (docs/design/themes.md, "Code token
        colours"), each 4.5:1 on the stock page and card greys and on the
-       darkest point of theme.css's background mesh. A palette's sheet sets
+       darkest point of theme.css's background mesh
+       (#ecedfa, where its first gradient's centre lies over the faint third,
+       whatever the viewport's size). A palette's sheet sets
        --code-l, --code-c, --code-keyword and --code-comment for each mode. */
-    --code-l: 0.523;
-    --code-c: 0.1042;
-    --code-keyword: oklch(0.5406 0.12 277.1173);
+    --code-l: 0.5213;
+    --code-c: 0.1038;
+    --code-keyword: oklch(0.5389 0.12 277.1173);
     --code-string: oklch(var(--code-l) var(--code-c) 145);
     --code-constant: oklch(var(--code-l) var(--code-c) 300);
     --code-function: oklch(var(--code-l) var(--code-c) 230);
     --code-type: oklch(var(--code-l) var(--code-c) 75);
-    --code-comment: color-mix(in oklab, var(--gray-900) 57.98%, var(--gray-50));
+    --code-comment: color-mix(in oklab, var(--gray-900) 58.42%, var(--gray-50));
     --code-punctuation: var(--gray-900);
 
     /* Controls, the skip link and the hero lens's fill, each its own

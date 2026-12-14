@@ -765,8 +765,10 @@ scheduled theme changes, settings import and export (BL candidates later).
   `--primary` is `theme.css`'s #6366f1, which reads 4.27:1 on its greys, so
   the keyword is its own indigo. They are held to 4.5:1 on the page and
   card greys of `base.css` alone and of `base.css` under `theme.css`, and
-  on the darkest point of `theme.css`'s background mesh (about #eceefb). A
-  test holds every role of every palette, in both modes and with every
+  on the darkest point of `theme.css`'s background mesh (#ecedfa, where
+  its first gradient's centre lies over the faint third, at any viewport;
+  stock's `pre` has no background, so code sits on the mesh). A test
+  holds every role of every palette, in both modes and with every
   accent of the colour vision test, to 4.5:1 on every surface, and asserts
   the sheet itself sets the values a palette must set. Tokens differ by hue
   and are never the only signal: the code text itself is unchanged. There
@@ -2315,7 +2317,7 @@ from the task statement. No theme ships in the repository yet (there is no
 block rules are left to it); the palettes the tests cover are the fixtures'
 and the browser checks'. The `Theme accessibility` CI job is part (f)'s and
 is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
-`toml` block stays escaped plain text, named `language-toml`.
+`toml` block stays escaped plain text, with no language class.
 
 - **The design:** "Manuale: a project's manual" under "The seven themes",
   Manuale's rows in the two tables, part (m) in the parts table, and "Code
@@ -2325,18 +2327,25 @@ is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
 - **One code block function.** `content::block_render::code_block` draws
   the block editor's code block and every fenced Markdown block that names
   a language (`theme::engine::highlight_fences`, after `markdown_events`,
-  before the sanitizer): `<pre><code class="language-<name>">` when the
-  lowercased name matches `[a-z0-9+#-]{1,32}` (`theme::is_language_name`),
-  the code as syntect's `ClassedHTMLGenerator` spans with the `tok-` prefix
-  when syntect knows the language, and `html_escape` otherwise. The old
+  before the sanitizer): `<pre><code class="language-<name>">` when
+  syntect knows the lowercased name and it matches `[a-z0-9+#-]{1,32}`
+  (`theme::is_language_name`), so the class is always one of syntect's own
+  names and never a string a writer typed; the code as syntect's
+  `ClassedHTMLGenerator` spans with the `tok-` prefix when syntect knows the
+  language, and `html_escape` otherwise. One Markdown render highlights at
+  most 64 KiB of fenced code (`HIGHLIGHT_BUDGET` in `theme/engine.rs`); a
+  fence that does not fit in what is left keeps its block and class around
+  escaped plain text, which bounds a render's highlighting at about what
+  the old inline highlighting took for one 71 KB file. The old
   path wrapped an `InspiredGitHub` `<pre style="background-color:#ffffff">`
   inside the block's own `<pre>`, every token a `style=` attribute; the
   site's `style-src 'self'` policy blocks those, so browsers drew that
   code unhighlighted all along (the before screenshots show it), with an
-  indent from the nested `<pre>`. Both are gone. Code text is escaped by the same
-  `Escape` syntect used before.
+  indent from the nested `<pre>`. Both are gone. Code text is escaped by
+  the same `Escape` syntect used before.
 - **The Markdown allowlist** (`theme::engine::is_allowed_class`) keeps
-  `language-<name>` on `code` and `tok-[a-z-]+` on `span`, and nothing else:
+  `language-<name>` on `code` for a language syntect knows and
+  `tok-[a-z-]+` on `span`, and nothing else:
   the Prism and highlight.js classes and the language class on `pre` it
   kept before are removed, which `sanitizer_policies.txt` records. The
   `filtered_html` format's own allowlist is unchanged.
@@ -2351,12 +2360,14 @@ is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
   `compile::COMPILER` is 4 and a stored hash from 3 is replaced on first
   serve.
 - **Tests:** classed spans and no `style=` on both paths, an unknown
-  language as escaped text on both paths, a fence info string such as
-  `rust,ignore` read as its first word, and the Markdown class allowlist
-  as a table (`theme/engine.rs`); a language that is not a name naming no
+  language as escaped text with no class on both paths, a fence info string
+  such as `rust,ignore` read as its first word, the highlighting budget,
+  and the Markdown class allowlist as a table (`theme/engine.rs`); a
+  language that is not a name, or that syntect does not know, naming no
   class (`content/block_render.rs`); every role on every surface for every
-  palette, accent and mode, and for stock with and without `theme.css`
-  (`theme/compile.rs`).
+  palette, accent and mode, and for stock with and without `theme.css`,
+  and highlighted Rust resolved against `base.css`'s map as a browser
+  resolves it, so each token takes its role's colour (`theme/compile.rs`).
 - **Speed** (an 1,831 line Rust file, fastest of seven, release build):
   highlighting it with the inline styles took 50.9 ms and classed 32.4 ms;
   as Markdown, which was not highlighted before, 0.7 ms before and 48.8 ms

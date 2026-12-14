@@ -325,6 +325,9 @@ impl SheetPalette {
 /// what is drawn on the accent and on `--error`.
 struct ModeColours {
     tokens: Tokens,
+    /// `--code-l` and `--code-c`, searched for once here, since a sheet
+    /// with a fixed scheme writes the same mode twice.
+    code: (f64, f64),
     on_accent: OnAccent,
     on_danger: OnAccent,
 }
@@ -343,6 +346,7 @@ impl ModeColours {
             OnAccent::Page
         };
         Self {
+            code: tokens.code_lightness_chroma(),
             tokens,
             on_accent: adjusted.on_accent,
             on_danger,
@@ -357,7 +361,7 @@ impl ModeColours {
             .into_iter()
             .map(|(name, colour)| (format!("--{name}").into(), colour.css().into()))
             .collect();
-        let (l, c) = self.tokens.code_lightness_chroma();
+        let (l, c) = self.code;
         out.push(declaration("--code-l", l.to_string()));
         out.push(declaration("--code-c", c.to_string()));
         out.push(declaration("--on-accent", self.on_accent.css()));
@@ -1275,6 +1279,105 @@ mod tests {
             .collect()
     }
 
+    /// The role `base.css` colours each run of text in a highlighted block
+    /// with, as a browser would pick it: of the `pre .tok-` rules whose
+    /// classes the innermost span carries, the one with the most classes,
+    /// the later on a tie; a span no rule matches takes its parent's, and
+    /// text outside every match takes `None` (the block's own colour).
+    fn token_roles(html: &str) -> Vec<(String, Option<String>)> {
+        let css = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/css/base.css"),
+        )
+        .unwrap();
+        let mut rules: Vec<(Vec<String>, String)> = Vec::new();
+        for rule in css.split('}') {
+            let Some((selectors, body)) = rule.split_once('{') else {
+                continue;
+            };
+            let Some(role) = body
+                .trim()
+                .strip_prefix("color: var(--code-")
+                .and_then(|r| r.strip_suffix(");"))
+            else {
+                continue;
+            };
+            for selector in selectors.split(',') {
+                let selector = selector.trim().rsplit("*/").next().unwrap().trim();
+                if let Some(classes) = selector.strip_prefix("pre .") {
+                    rules.push((
+                        classes.split('.').map(String::from).collect(),
+                        role.to_string(),
+                    ));
+                }
+            }
+        }
+        let role_of = |classes: &[&str]| {
+            rules
+                .iter()
+                .enumerate()
+                .filter(|(_, (needs, _))| needs.iter().all(|c| classes.contains(&c.as_str())))
+                .max_by_key(|(order, (needs, _))| (needs.len(), *order))
+                .map(|(_, (_, role))| role.clone())
+        };
+        let mut stack: Vec<Option<String>> = Vec::new();
+        let mut runs = Vec::new();
+        let mut rest = html;
+        while !rest.is_empty() {
+            let (text, tail) = rest.split_at(rest.find('<').unwrap_or(rest.len()));
+            if !text.trim().is_empty() {
+                let role = stack.iter().rev().find_map(Clone::clone);
+                runs.push((text.trim().to_string(), role));
+            }
+            let Some(tail) = tail.strip_prefix('<') else {
+                break;
+            };
+            let (tag, after) = tail.split_once('>').unwrap();
+            if let Some(classes) = tag
+                .strip_prefix("span class=\"")
+                .and_then(|c| c.strip_suffix('"'))
+            {
+                stack.push(role_of(&classes.split(' ').collect::<Vec<_>>()));
+            } else if tag == "/span" {
+                stack.pop();
+            }
+            rest = after;
+        }
+        runs
+    }
+
+    /// Highlighted Rust takes each role's colour from `base.css`'s map, so a
+    /// selector removed or pointed at the wrong role fails here, not only in
+    /// a browser.
+    #[test]
+    fn highlighted_tokens_take_their_roles_colours() {
+        let html = crate::content::block_render::code_block(
+            "// note\nstruct Point;\nfn add(a: u32) { let s = \"hi\"; 42 }\n",
+            "rust",
+        );
+        let runs = token_roles(&html);
+        let role = |text: &str| {
+            runs.iter()
+                .find(|(run, _)| run == text)
+                .unwrap_or_else(|| panic!("no run {text:?} in {runs:?}"))
+                .1
+                .as_deref()
+        };
+        for (text, expected) in [
+            ("//", "comment"),
+            ("note", "comment"),
+            ("struct", "keyword"),
+            ("Point", "type"),
+            ("fn", "keyword"),
+            ("add", "function"),
+            ("&quot;", "string"),
+            ("hi", "string"),
+            ("42", "constant"),
+            ("{", "punctuation"),
+        ] {
+            assert_eq!(role(text), Some(expected), "{text:?} in {runs:?}");
+        }
+    }
+
     /// Every code token reads at 4.5:1 on every ground code may sit on: for
     /// every palette with every accent an owner might enter, in both modes,
     /// on every surface, with the values the sheet must set set by it; and
@@ -1283,14 +1386,20 @@ mod tests {
     /// without `theme.css` over `base.css`.
     #[test]
     fn every_code_token_reaches_4_5_to_1_on_its_ground() {
-        let mut stock = css_root("base.css");
+        let base = css_root("base.css");
+        let mut stock = base.clone();
         stock.extend(css_root("theme.css"));
-        // The mesh is `theme.css`'s, so only the stock case has it.
+        // The mesh is `theme.css`'s, so only the stock case has it. Code in
+        // stock sits on the body's fixed mesh (`pre` has no background), and
+        // the darkest point is the first gradient's centre, where it is 8%
+        // over the third's 0.43% (`--gray-50` then sRGB 236.06, 237.42,
+        // 250.49), the same at any viewport since both gradients are circles
+        // in the box's own proportions; each channel is rounded down here.
         let greys = ["var(--gray-50)", "var(--gray-100)"].map(String::from);
-        let stock_grounds = ["var(--gray-50)", "var(--gray-100)", "#eceefb"].map(String::from);
+        let stock_grounds = ["var(--gray-50)", "var(--gray-100)", "#ecedfa"].map(String::from);
         let surfaces = SURFACES.map(|name| format!("var(--{name})"));
         let mut cases = vec![
-            ("base.css".to_string(), css_root("base.css"), &greys[..]),
+            ("base.css".to_string(), base.clone(), &greys[..]),
             ("stock".to_string(), stock, &stock_grounds[..]),
         ];
         for palette in repository_palettes() {
@@ -1302,7 +1411,7 @@ mod tests {
                     for set in ["--code-l", "--code-c", "--code-keyword", "--code-comment"] {
                         assert!(sheet.contains_key(set), "the sheet sets no {set} ({case})");
                     }
-                    let mut props = css_root("base.css");
+                    let mut props = base.clone();
                     props.extend(sheet);
                     cases.push((case, props, &surfaces[..]));
                 }

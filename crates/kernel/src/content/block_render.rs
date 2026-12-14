@@ -172,38 +172,65 @@ fn render_code(data: &Value) -> String {
 }
 
 /// A code block as the kernel draws one, for the block editor's code block
-/// and Markdown's fenced code alike: `<pre><code>`, named by a
-/// `language-<name>` class when `language`, lowercased, is a name
-/// ([`crate::theme::is_language_name`]), and highlighted as `tok-` classed
-/// spans when syntect knows the language. Otherwise the code is escaped plain
-/// text. Never an inline style: the colours are the palette's.
+/// and Markdown's fenced code alike: `<pre><code>`, highlighted as `tok-`
+/// classed spans when syntect knows the language. The block is named by a
+/// `language-<name>` class only when syntect knows `language`, lowercased,
+/// and it is a name ([`crate::theme::is_language_name`]), so the class is
+/// one of syntect's own names, never an arbitrary string a writer typed.
+/// Otherwise the code is escaped plain text. Never an inline style: the
+/// colours are the palette's.
 pub(crate) fn code_block(code: &str, language: &str) -> String {
-    let language = language.trim();
-    let name = language.to_ascii_lowercase();
-    let class = if crate::theme::is_language_name(&name) {
-        format!(" class=\"language-{name}\"")
-    } else {
-        String::new()
+    draw_code_block(code, language, true)
+}
+
+/// [`code_block`] without the highlighting: the same `<pre><code>` and
+/// language class around escaped plain text, for code past a highlighting
+/// budget.
+pub(crate) fn plain_code_block(code: &str, language: &str) -> String {
+    draw_code_block(code, language, false)
+}
+
+/// Whether syntect knows the language `name` names, by file extension or
+/// name, ignoring case.
+pub(crate) fn is_known_language(name: &str) -> bool {
+    syntax_for(name).is_some()
+}
+
+fn draw_code_block(code: &str, language: &str, highlighted: bool) -> String {
+    let name = language.trim().to_ascii_lowercase();
+    let syntax = syntax_for(&name);
+    let class = match syntax {
+        Some(_) if crate::theme::is_language_name(&name) => {
+            format!(" class=\"language-{name}\"")
+        }
+        _ => String::new(),
     };
-    let body = highlight(code, language).unwrap_or_else(|| html_escape(code));
+    let body = syntax
+        .filter(|_| highlighted)
+        .and_then(|syntax| highlight(code, syntax))
+        .unwrap_or_else(|| html_escape(code));
     format!("<pre><code{class}>{body}</code></pre>")
 }
 
-/// `code` as classed token spans, or `None` when syntect does not know
-/// `language` or cannot parse the code.
-fn highlight(code: &str, language: &str) -> Option<String> {
-    use syntect::html::{ClassStyle, ClassedHTMLGenerator};
-
+/// The syntax syntect has for `language`, by token (a file extension or the
+/// lowercased name) and then by exact name.
+fn syntax_for(language: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
     if language.is_empty() {
         return None;
     }
     let syntaxes = &*SYNTAX_SET;
-    let syntax = syntaxes
+    syntaxes
         .find_syntax_by_token(language)
-        .or_else(|| syntaxes.find_syntax_by_name(language))?;
+        .or_else(|| syntaxes.find_syntax_by_name(language))
+}
+
+/// `code` as classed token spans, or `None` when syntect cannot parse it.
+fn highlight(code: &str, syntax: &syntect::parsing::SyntaxReference) -> Option<String> {
+    use syntect::html::{ClassStyle, ClassedHTMLGenerator};
+
     let mut html = ClassedHTMLGenerator::new_with_class_style(
         syntax,
-        syntaxes,
+        &SYNTAX_SET,
         ClassStyle::SpacedPrefixed {
             prefix: TOKEN_CLASS_PREFIX,
         },
@@ -554,6 +581,32 @@ mod tests {
             })]);
             assert_eq!(html, "<pre><code>x</code></pre>", "{language}");
         }
+    }
+
+    /// The language class is one of syntect's names, never a string a
+    /// writer typed: a well formed name syntect does not know names no
+    /// class, and a known one is named in lower case.
+    #[test]
+    fn only_a_language_syntect_knows_names_a_class() {
+        for (language, expected) in [
+            ("nosuchlang", "<pre><code>a &lt; b</code></pre>"),
+            ("my-own-class", "<pre><code>a &lt; b</code></pre>"),
+            ("toml", "<pre><code>a &lt; b</code></pre>"),
+        ] {
+            assert_eq!(code_block("a < b", language), expected, "{language}");
+            assert_eq!(plain_code_block("a < b", language), expected, "{language}");
+        }
+        for language in ["Rust", "rs", " rust ", "diff"] {
+            let html = code_block("fn f() {}", language);
+            assert!(
+                html.starts_with(r#"<pre><code class="language-"#) && html.contains("tok-"),
+                "{language}: {html}"
+            );
+        }
+        assert_eq!(
+            plain_code_block("fn f() {}", "Rust"),
+            r#"<pre><code class="language-rust">fn f() {}</code></pre>"#
+        );
     }
 
     #[test]

@@ -141,13 +141,14 @@ pub(crate) fn is_language_name(name: &str) -> bool {
 }
 
 /// Whether one class value survives sanitization on `element`: a language
-/// ([`is_language_name`]) on `code`, a highlighted token's `tok-` class
-/// (lowercase letters and `-`) on a span, and nothing else.
+/// name ([`is_language_name`]) syntect knows on `code`, a highlighted
+/// token's `tok-` class (lowercase letters and `-`) on a span, and nothing
+/// else.
 fn is_allowed_class(element: &str, class: &str) -> bool {
     match element {
-        "code" => class
-            .strip_prefix("language-")
-            .is_some_and(is_language_name),
+        "code" => class.strip_prefix("language-").is_some_and(|name| {
+            is_language_name(name) && crate::content::block_render::is_known_language(name)
+        }),
         "span" => class
             .strip_prefix(crate::content::block_render::TOKEN_CLASS_PREFIX)
             .is_some_and(|atom| {
@@ -318,14 +319,25 @@ fn markdown_events<'a>(source: &'a str) -> impl Iterator<Item = pulldown_cmark::
         })
 }
 
+/// The bytes of fenced code one Markdown render highlights, across all its
+/// fences. A long Rust file of 71 KB took about 49 ms to highlight and
+/// sanitize as Markdown in a release build, about what the old inline
+/// highlighting took for the same file, so this budget keeps a render's
+/// highlighting under that however many fences it has. A fence that does
+/// not fit in what is left is drawn as escaped plain text.
+const HIGHLIGHT_BUDGET: usize = 64 * 1024;
+
 /// `events` with each fenced code block that names a language drawn by
 /// [`crate::content::block_render::code_block`], highlighted as a block
-/// editor code block is. The language is the info string's first word.
+/// editor code block is while the render's [`HIGHLIGHT_BUDGET`] lasts. The
+/// language is the info string's first word.
 fn highlight_fences<'a>(
     events: impl Iterator<Item = pulldown_cmark::Event<'a>>,
 ) -> impl Iterator<Item = pulldown_cmark::Event<'a>> {
+    use crate::content::block_render::{code_block, plain_code_block};
     use pulldown_cmark::{CodeBlockKind, CowStr, Event, Tag, TagEnd};
 
+    let mut budget = HIGHLIGHT_BUDGET;
     let mut fence: Option<(CowStr<'a>, String)> = None;
     events.filter_map(move |event| {
         if let Some((_, code)) = fence.as_mut() {
@@ -341,8 +353,14 @@ fn highlight_fences<'a>(
                         .split(|c: char| c.is_whitespace() || c == ',')
                         .next()
                         .unwrap_or_default();
-                    let block = crate::content::block_render::code_block(&code, language);
-                    Some(Event::Html(format!("{block}\n").into()))
+                    let mut block = if code.len() <= budget {
+                        budget -= code.len();
+                        code_block(&code, language)
+                    } else {
+                        plain_code_block(&code, language)
+                    };
+                    block.push('\n');
+                    Some(Event::Html(block.into()))
                 }
                 event => Some(event),
             };
@@ -3041,6 +3059,28 @@ mod tests {
         }
     }
 
+    /// One render highlights at most [`HIGHLIGHT_BUDGET`] bytes of fenced
+    /// code: a fence that does not fit in what is left is escaped plain text
+    /// in the same named block, and a later fence that fits is highlighted.
+    #[test]
+    fn markdown_highlighting_stops_at_its_budget() {
+        let line = "let x = 1;\n";
+        let big = line.repeat(HIGHLIGHT_BUDGET / line.len() - 10);
+        let rest = line.repeat(20);
+        let markdown = format!("```rust\n{big}```\n\n```rust\n{rest}```\n\n```rust\n{line}```\n");
+        let html = render_markdown(&markdown, 1);
+        let blocks: Vec<&str> = html.split("<pre>").skip(1).collect();
+        assert_eq!(blocks.len(), 3, "{}", &html[..200]);
+        assert!(blocks[0].contains("tok-storage"), "the first fence fits");
+        assert!(
+            blocks[1].starts_with(r#"<code class="language-rust">let x = 1;"#)
+                && !blocks[1].contains("<span"),
+            "the second fence is past the budget: {}",
+            &blocks[1][..80]
+        );
+        assert!(blocks[2].contains("tok-storage"), "the third fence fits");
+    }
+
     /// A rustdoc fence (`rust,ignore`) is highlighted as Rust.
     #[test]
     fn a_rustdoc_fence_is_highlighted_as_rust() {
@@ -3053,7 +3093,7 @@ mod tests {
     }
 
     /// A language syntect does not know stays escaped plain text on both
-    /// paths.
+    /// paths, and names no class.
     #[test]
     fn an_unknown_language_renders_plain_escaped_text() {
         let block = serde_json::json!({"type": "code", "data": {"code": "a < b\n", "language": "nosuchlang"}});
@@ -3061,17 +3101,14 @@ mod tests {
             ("block", crate::content::render_blocks(&[block])),
             ("markdown", both_ways("```nosuchlang\na < b\n```\n")),
         ] {
-            assert!(
-                html.contains(r#"<pre><code class="language-nosuchlang">a &lt; b"#),
-                "{path}: {html}"
-            );
+            assert!(html.contains("<pre><code>a &lt; b"), "{path}: {html}");
             assert!(!html.contains("<span"), "{path}: {html}");
         }
     }
 
     /// The Markdown sanitizer keeps `tok-[a-z-]+` on a span and
-    /// `language-[a-z0-9+#-]+` on code, and no other class, wherever the
-    /// source wrote it.
+    /// `language-[a-z0-9+#-]+` on code when syntect knows the language, and
+    /// no other class, wherever the source wrote it.
     #[test]
     fn markdown_keeps_only_token_and_language_classes() {
         for (source, kept) in [
@@ -3099,6 +3136,10 @@ mod tests {
                 r#"<code class="language-c++">x</code>"#,
             ),
             (r#"<code class="language-Rust">x</code>"#, "<code>x</code>"),
+            (
+                r#"<code class="language-nosuchlang">x</code>"#,
+                "<code>x</code>",
+            ),
             (r#"<code class="lang-rust">x</code>"#, "<code>x</code>"),
             (r#"<code class="tok-keyword">x</code>"#, "<code>x</code>"),
             (
