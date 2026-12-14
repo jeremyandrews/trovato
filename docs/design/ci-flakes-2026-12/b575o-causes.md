@@ -5,25 +5,32 @@
 The test asserted that the median time to add a known account stayed within
 three times, plus 50 ms, of the time for an unknown name. The product runs
 the same three statements for both (`add_member` in
-`crates/kernel/src/services/blog_roles.rs`), so no code path differs. What
-differs is that a known name's inserts change rows: its commit writes and
-flushes the write ahead log, an unknown name's commit writes nothing. Idle,
-that is a few milliseconds; with busy processes beside the test the flush
-waits for the CPU and the disk, and one side takes 70 to 80 ms. The failures
-went both ways (known slower in run 7 and 18 of the first series, unknown
-slower in the target series), which is the signature of noise on a
-measurement that was never able to be a stable one, not of a leak.
+`crates/kernel/src/services/blog_roles.rs`), so no code path differs. A
+wall clock comparison of two paths that do the same work measures the
+machine, not the product: the failures in `b575o-before.md` went both ways
+(the known name slower in run 7 and 18 of the first series, the unknown one
+slower in the target series), and the gap was 70 to 80 ms against 5 ms,
+which is what a stalled commit or a descheduled process looks like. The
+measurements here do not say which of those it was, and no cause below
+depends on it.
 
 Proof: the failing runs are in `b575o-before.md`. The statements are the
-same for both paths, which is the claim the product documents.
+same for both paths, which is the claim the product documents, and which the
+rewritten test now checks directly.
 
-Fix: the test now counts what the add does, through the statement listener
-the performance tests use. `statements_of_add` returns the normalised text of
-every statement, in order, and the test asserts the known and the unknown
-list are equal (and not empty). `the_membership_statement_comparison_sees_a_difference`
-shows the comparison fails for a path that runs different work. Nothing was
-loosened: the property (the same work for a known and an unknown account) is
-asserted exactly, which the old tolerance only approximated.
+Fix: the test counts what the add does, through the statement listener the
+performance tests use. `statements_of_add` (nested in the test, so the flake
+gate selects only this test) returns the normalised text of every statement,
+in order, and the test asserts the known and the unknown list are equal and
+not empty. The known accounts belong to the blog's tenant, so the add
+resolves them and writes their membership rows; the test checks the account
+holds the role after, which an account the blog cannot resolve would not.
+A control in the same test shows the comparison fails for a path that runs
+different work (an add refused before it looks at any account). What the
+statement comparison cannot see is work outside SQL that depends on the
+account; the product has none (`add_member` has no branch on the account
+after the lookup), and the comparison pins the part that is observable
+without a clock.
 
 ## `the_installer_site_step_signs_in_another_session_under_the_lockout`
 
@@ -32,52 +39,37 @@ asserted exactly, which the old tolerance only approximated.
 through `PORT`. Between the release and the server's bind, another process
 (the other lane's server, or any process asking the kernel for an ephemeral
 port) can get the same port, and the server then exits with "Address already
-in use". The helper is shared, so every test that starts a server there had
-the window: all 11 callers of `Server::start` in that file.
+in use". The helper is shared, so every test that starts a server through it
+had the window. Those are the ten tests that call it (the lockout test starts
+two servers, which makes 11 calls): `install_creates_an_administrator_and_cron_runs`,
+`cache_clear_makes_a_running_server_serve_a_direct_write`,
+`a_bump_in_one_test_never_reaches_another_tests_server`,
+`installer_admin_step_audits_account_created`,
+`installer_forms_check_csrf_and_the_site_step_belongs_to_the_admin`,
+`concurrent_installer_admin_submissions_create_one_administrator`,
+`the_installer_site_step_signs_in_another_session_under_the_lockout`,
+`import_runs_inside_a_running_server_and_in_process_without_one`,
+`installer_admin_step_accepts_an_empty_email` and
+`an_installer_admin_and_a_cli_account_with_no_mail_coexist_and_stay_empty_on_edit`.
 
-Proof: `a_server_binds_its_own_port_and_reports_it` closes the window by hand:
-it probes a port, releases it, binds it from a second socket and starts the
-server on it, and asserts the server refuses with "address already in use".
-That is the failure the CI run showed, made deterministic. The same test
-then starts a server through the helper, asserts it reports a port and that
-the port is held. With the `main.rs` change reverted the test fails with
-`server never reported its port`, after the harness's 180 second wait for it.
-The harness also pins `SITE_URL`, which would otherwise name port 0.
-
-The 20 run series did not reproduce the race (it is rarer than 1 in 20), so
-the proof is the forcing test, not a failing series.
+Proof: one failure, in a local run of two lanes at once; no series here
+reproduced it, so its frequency is only known to be low, and the proof is by
+construction, not by a failing series. `a_server_binds_its_own_port_and_reports_it`
+shows the consequence of the window: a port another process holds when the
+server binds it makes `trovato serve` exit with "address already in use" (the
+squatter keeps its port for the whole check, so the test has no window of its
+own). It then starts a server through the helper and asserts the helper's
+port is the one the server reported from its own bound socket and that the
+port is held. The helper passes `PORT=0`, so there is no moment at which a
+port is chosen and free; a test cannot force that absence directly, and the
+test pins the product side the helper depends on: `trovato serve` with port 0
+reports the address its socket holds, and that port is not available to
+anyone else. With the `main.rs` change reverted (no `bound=` field) the helper
+fails with `server never reported its port`. The harness also pins `SITE_URL`,
+which would otherwise name port 0.
 
 Fix: `trovato serve` logs the address its socket holds (`bound=`) on its
 startup line, and `Server::start` starts it with `PORT=0` and reads the port
 from that line. No port is chosen before the bind. `zero_downtime_test` has
 its own `free_port` with the same window; it is a separate helper outside
 this change and named as a follow up.
-
-## The flake gate on the changed file (CI run 49222828152)
-
-The first version added a helper outside any test function, which makes the
-gate select every test of `tenant_isolation_test`, run twice at once on one
-database. Eight plugin tests failed there, and they were not stable under two
-processes before this change either. Two causes, both in the tests:
-
-- The plugin tests took a process local mutex over rows every process on the
-  database shares (`plugin_status`, `plugin_blog_policy` for the fixture
-  names), and `plugins_app()` deleted those rows while it set up. They now take
-  a database advisory lock (`common::hold_across_processes`), and the set up
-  takes the same lock.
-- Each process holds a snapshot of the plugin policies and reloads it in the
-  background when another process bumps the cache generation. That reload
-  can publish the other process's mid test rows late, and setting a policy
-  equal to the default (`Required`) stores a row but reloads nothing. The
-  tests now reload the snapshot after writing their catalogue rows. The
-  forcing evidence: with the lock and not the reload, `a_required_plugin_cannot_be_disabled_by_a_blog`
-  failed in 7 of 24 paired runs with the snapshot holding another test's
-  policy while the database said `required`; with both, 0 of 19 paired runs
-  of the changed and neighbouring tests.
-
-`statements_of_add` and the comparison check now live inside the membership
-test, so the gate selects that test and the plugin tests, not the whole file.
-`a_plugin_cache_value_and_variable_set_on_one_blog_are_invisible_on_another`
-also failed once in a paired run (its set up deletes a fixture row that
-another process may be using); it is not changed here and is named as a
-follow up.

@@ -7691,48 +7691,6 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
     });
 }
 
-/// Add `name` to the blog and return the answer with the normalised text of
-/// every statement the add ran, in order.
-async fn statements_of_add(
-    app: &TestApp,
-    machine: &str,
-    name: &str,
-    roles: &[&str],
-) -> (Result<(), String>, Vec<String>) {
-    use std::sync::Arc;
-    use trovato_kernel::telemetry::{RequestProfile, profile};
-    let profile = Arc::new(RequestProfile::new(None, true));
-    let answer = profile::scope(
-        profile.clone(),
-        blog_roles::add_member(&app.db, machine, name, roles),
-    )
-    .await
-    .map_err(|e| e.to_string());
-    (answer, profile.snapshot().statements)
-}
-
-/// The statement comparison the membership test relies on tells paths that
-/// run different work apart: an add refused before it looks at any account
-/// runs fewer statements than one that resolves a name.
-#[test]
-fn the_membership_statement_comparison_sees_a_difference() {
-    count_statements();
-    run_test(async {
-        let app = host_app();
-        let _turn = CACHE_TURN.read().await;
-        let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host, tenant) = seed_blog(app, "bg4i-mc", admin).await;
-        let machine = machine_name_of(app, tenant).await;
-        let (done, resolved) =
-            statements_of_add(app, &machine, "bg4i_nobody", &[blog_roles::AUTHOR]).await;
-        let (refused, early) =
-            statements_of_add(app, &machine, "bg4i_nobody", &["no_such_role"]).await;
-        assert!(done.is_ok() && refused.is_err());
-        assert_ne!(resolved, early, "different work must compare different");
-        assert!(resolved.len() > early.len());
-    });
-}
-
 /// Membership reveals nothing about the network's accounts: adding an
 /// unknown name and a known non member's name give the same answer from
 /// the same statements, a blog's member list holds its own members only, and
@@ -7740,6 +7698,26 @@ fn the_membership_statement_comparison_sees_a_difference() {
 /// row grants it the permission that would.
 #[test]
 fn membership_never_reveals_the_networks_accounts() {
+    // The add's answer with the normalised text of every statement it ran, in
+    // order. Nested here, not a helper of the file, so the flake gate selects
+    // this test and not every test of the target.
+    async fn statements_of_add(
+        app: &TestApp,
+        machine: &str,
+        name: &str,
+        roles: &[&str],
+    ) -> (Result<(), String>, Vec<String>) {
+        use std::sync::Arc;
+        use trovato_kernel::telemetry::{RequestProfile, profile};
+        let profile = Arc::new(RequestProfile::new(None, true));
+        let answer = profile::scope(
+            profile.clone(),
+            blog_roles::add_member(&app.db, machine, name, roles),
+        )
+        .await
+        .map_err(|e| e.to_string());
+        (answer, profile.snapshot().statements)
+    }
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
@@ -7755,22 +7733,31 @@ fn membership_never_reveals_the_networks_accounts() {
         let mut failures = Vec::new();
         // The same answer, from the same work: each statement the add runs
         // for a known name, it runs for an unknown one, in the same order.
-        // The statements are counted, not timed: a known name's writes
-        // change rows, so its commit waits on a disk flush an unknown name's
-        // commit does not, a difference of milliseconds that scheduler and
-        // disk load stretch to tens, and that no code path chooses.
+        // The statements are counted, not timed: a clock comparison of two
+        // paths that do the same work measures the machine, not the product.
         count_statements();
         for round in 0..5 {
+            // An account of A, which the add resolves and writes rows for.
             let someone = account(app, &format!("known{round}")).await;
+            app.put_account_on_tenant(someone.id, tenant_a).await;
             let (a, known) =
                 statements_of_add(app, &machine_a, &someone.name, &[blog_roles::AUTHOR]).await;
-            let (b, unknown) = statements_of_add(
-                app,
-                &machine_a,
-                &format!("bg4i_nobody_{}", Uuid::now_v7().simple()),
-                &[blog_roles::AUTHOR],
+            let nobody = format!("bg4i_nobody_{}", Uuid::now_v7().simple());
+            let (b, unknown) =
+                statements_of_add(app, &machine_a, &nobody, &[blog_roles::AUTHOR]).await;
+            // The paths differ in what they write: the known account
+            // holds the role (the unknown name has no account to hold one).
+            let held: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM user_tenant_role WHERE user_id = $1 AND tenant_id = $2",
             )
-            .await;
+            .bind(someone.id)
+            .bind(tenant_a)
+            .fetch_one(&app.db)
+            .await
+            .expect("count the known account's roles");
+            if held != 1 {
+                failures.push(format!("the known account holds {held} roles, not 1"));
+            }
             if format!("{a:?}") != format!("{b:?}") {
                 failures.push(format!("known {a:?} and unknown {b:?} answer differently"));
             }
@@ -7782,6 +7769,16 @@ fn membership_never_reveals_the_networks_accounts() {
                     "a known name ran {known:#?}, an unknown one {unknown:#?}"
                 ));
             }
+        }
+
+        // The comparison tells different work apart: an add refused before it
+        // looks at any account runs fewer statements than one that resolves a name.
+        let (_, resolved) =
+            statements_of_add(app, &machine_a, "bg4i_nobody", &[blog_roles::AUTHOR]).await;
+        let (refused, early) =
+            statements_of_add(app, &machine_a, "bg4i_nobody", &["no_such_role"]).await;
+        if refused.is_ok() || resolved == early || resolved.len() <= early.len() {
+            failures.push("the statement comparison cannot tell different work apart".into());
         }
 
         // A's members are A's: never B's member, never a stranger.
@@ -7805,6 +7802,7 @@ fn membership_never_reveals_the_networks_accounts() {
 
         // Deleting an account takes its roles on every blog with it.
         let leaving = account(app, "leaving").await;
+        app.put_account_on_tenant(leaving.id, tenant_a).await;
         blog_roles::add_member(&app.db, &machine_a, &leaving.name, &[blog_roles::AUTHOR])
             .await
             .expect("add the leaving member");
