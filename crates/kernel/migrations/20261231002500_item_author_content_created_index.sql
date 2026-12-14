@@ -2,7 +2,7 @@
 -- A published author's newest content items (BG11 part 5a).
 --
 -- Gathers now add `item.kind = 0` to every item query (item kinds, see
--- 20261231002407_item_kinds.sql). The keyed page of a follow feed reads
+-- 20261231003100_item_kinds.sql). The keyed page of a follow feed reads
 -- `idx_item_author_published_created` (20261231000200) index only; the extra
 -- condition on a column that index does not hold made the planner leave it for
 -- `idx_item_author` and a sort. This index carries the condition in its
