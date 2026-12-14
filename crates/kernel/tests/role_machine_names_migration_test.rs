@@ -1,0 +1,209 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! The migration that gives every role a machine name (BG96), on a fixture.
+//!
+//! A scratch database is migrated to the release before it and filled with
+//! roles whose labels collide once slugged, a role named like a built in one,
+//! a blog with its own roles, and every stored reference to a role by its
+//! label. After the migration each role has a machine name, the duplicate
+//! built in role is merged, each reference names a machine name, and no
+//! account holds a permission it did not hold before.
+//!
+//! Requires Postgres (a user allowed to create a database). Touches no other
+//! database, and drops the scratch one when it ends.
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use sqlx::PgPool;
+use sqlx::migrate::Migrator;
+use sqlx::postgres::PgPoolOptions;
+use uuid::Uuid;
+
+/// The version of the migration under test.
+const MINE: i64 = 20261231003101;
+const BLOG: &str = "11111111-0000-7000-8000-0000000000b1";
+const ACCOUNT: &str = "0193a5a0-0001-7000-8000-000000000001";
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")
+}
+
+async fn migrator(limit: Option<i64>) -> Migrator {
+    let mut migrator = Migrator::new(migrations_dir().as_path()).await.unwrap();
+    if let Some(limit) = limit {
+        migrator.migrations = Cow::Owned(
+            migrator
+                .migrations
+                .iter()
+                .filter(|m| m.version < limit)
+                .cloned()
+                .collect(),
+        );
+    }
+    migrator
+}
+
+fn url_for(database: &str) -> String {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let (head, _) = url.rsplit_once('/').expect("a database url");
+    format!("{head}/{database}")
+}
+
+#[tokio::test]
+async fn existing_roles_get_machine_names_and_references_follow() {
+    trovato_test_utils::env::load_dotenv();
+    let admin = PgPool::connect(&url_for("postgres")).await.expect("connect");
+    let database = format!("bg96_mig_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&admin)
+        .await
+        .expect("create the scratch database");
+    let name = database.clone();
+    let outcome = tokio::spawn(async move { run(&name).await }).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await
+    .ok();
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+async fn permissions(pool: &PgPool) -> BTreeSet<(String, String)> {
+    // What each account holds: its roles' grants, and the built in roles'.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT u.name, rp.permission FROM users u \
+           JOIN user_roles ur ON ur.user_id = u.id \
+           JOIN role_permissions rp ON rp.role_id = ur.role_id \
+         UNION \
+         SELECT u.name, rp.permission FROM users u, role_permissions rp \
+          WHERE rp.role_id = '00000000-0000-0000-0000-000000000002' \
+            AND u.id <> '00000000-0000-0000-0000-000000000000' \
+         UNION \
+         SELECT u.name || '@blog', rp.permission FROM user_tenant_role utr \
+           JOIN users u ON u.id = utr.user_id \
+           JOIN role_permissions rp ON rp.role_id = utr.role_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.into_iter().collect()
+}
+
+async fn run(database: &str) {
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url_for(database))
+        .await
+        .expect("connect to the scratch database");
+    migrator(Some(MINE))
+        .await
+        .run(&pool)
+        .await
+        .expect("the earlier migrations");
+
+    for sql in [
+        format!(
+            "INSERT INTO tenant (id, name, machine_name) VALUES ('{BLOG}', 'Blog', 'bg96_blog')"
+        ),
+        "INSERT INTO roles (id, name, created) VALUES \
+         ('22222222-0000-0000-0000-000000000001', 'Content Editor', now() - interval '2 day'), \
+         ('22222222-0000-0000-0000-000000000002', 'content-editor', now() - interval '1 day'), \
+         ('22222222-0000-0000-0000-000000000003', 'authenticated', now()), \
+         ('22222222-0000-0000-0000-000000000004', 'Authenticated User', now())"
+            .to_string(),
+        "INSERT INTO role_permissions (role_id, permission) VALUES \
+         ('22222222-0000-0000-0000-000000000001', 'edit any content'), \
+         ('22222222-0000-0000-0000-000000000002', 'create content'), \
+         ('22222222-0000-0000-0000-000000000003', 'access content'), \
+         ('22222222-0000-0000-0000-000000000004', 'administer site')"
+            .to_string(),
+        format!(
+            "INSERT INTO users (id, name, pass, mail, tenant_id) VALUES \
+             ('33333333-0000-0000-0000-000000000001', 'alice', 'x', 'a@x.test', '{ACCOUNT}'), \
+             ('33333333-0000-0000-0000-000000000002', 'bob', 'x', 'b@x.test', '{ACCOUNT}')"
+        ),
+        "INSERT INTO user_roles (user_id, role_id) VALUES \
+         ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000001'), \
+         ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000003'), \
+         ('33333333-0000-0000-0000-000000000002', '22222222-0000-0000-0000-000000000004')"
+            .to_string(),
+        "INSERT INTO group_type (machine_name, label, config, created, changed) VALUES \
+         ('club', 'Club', '{\"roles\":[{\"name\":\"member\",\"label\":\"M\",\"scope\":\"insider\",\
+          \"site_roles\":[\"authenticated user\",\"Content Editor\"]}]}', 0, 0)"
+            .to_string(),
+        "INSERT INTO site_config (key, value) VALUES \
+         ('upload_limits', '{\"default\":5,\"roles\":{\"Content Editor\":80,\"authenticated user\":20}}'), \
+         ('ai_token_budgets', '{\"defaults\":{\"p\":{\"authenticated user\":5000,\"authenticated\":10000,\
+          \"anonymous user\":100}}}')"
+            .to_string(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .expect("seed the fixture");
+    }
+    let before = permissions(&pool).await;
+
+    migrator(None).await.run(&pool).await.expect("the migration");
+
+    let names: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, machine_name FROM roles WHERE tenant_id IS NULL ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let machine = |label: &str| {
+        names
+            .iter()
+            .find(|(l, _)| l == label)
+            .unwrap_or_else(|| panic!("{label} in {names:?}"))
+            .1
+            .clone()
+    };
+    assert_eq!(machine("anonymous user"), "anonymous");
+    assert_eq!(machine("authenticated user"), "authenticated");
+    assert_eq!(machine("Content Editor"), "content_editor");
+    assert_eq!(machine("content-editor"), "content_editor_2", "collisions get a suffix");
+    assert_eq!(machine("Authenticated User"), "authenticated_user");
+    assert!(
+        !names.iter().any(|(l, _)| l == "authenticated"),
+        "the role named like a built in one with nothing extra is merged: {names:?}"
+    );
+    let blog: Vec<String> = sqlx::query_scalar(
+        "SELECT machine_name FROM roles WHERE tenant_id = $1 ORDER BY machine_name",
+    )
+    .bind(Uuid::parse_str(BLOG).unwrap())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(blog, ["anonymous", "authenticated"]);
+
+    let site_roles: serde_json::Value =
+        sqlx::query_scalar("SELECT config -> 'roles' -> 0 -> 'site_roles' FROM group_type")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(site_roles, serde_json::json!(["authenticated", "content_editor"]));
+    let limits: serde_json::Value =
+        sqlx::query_scalar("SELECT value -> 'roles' FROM site_config WHERE key = 'upload_limits'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(limits, serde_json::json!({"content_editor": 80, "authenticated": 20}));
+    let budget: serde_json::Value =
+        sqlx::query_scalar("SELECT value -> 'defaults' -> 'p' FROM site_config WHERE key = 'ai_token_budgets'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        budget,
+        serde_json::json!({"authenticated": 10000, "anonymous": 100}),
+        "one authenticated entry, the more generous"
+    );
+
+    assert_eq!(before, permissions(&pool).await, "nobody gained or lost a permission");
+}
