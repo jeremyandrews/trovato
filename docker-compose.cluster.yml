@@ -77,7 +77,7 @@ services:
       retries: 30
 
   redis:
-    image: redis:7-alpine
+    image: public.ecr.aws/docker/library/redis:7-alpine
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -93,7 +93,7 @@ services:
     hostname: node-b
 
   proxy:
-    image: haproxy:2.9-alpine
+    image: public.ecr.aws/docker/library/haproxy:2.9-alpine
     volumes:
       - ./docker/cluster/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     ports:
