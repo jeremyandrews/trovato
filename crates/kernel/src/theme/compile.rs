@@ -827,9 +827,18 @@ mod tests {
                         .map(|shift| linear_from_srgb(f64::from((rgb >> shift) & 0xff) / 255.0)),
                 );
             }
-            Oklch::parse(value)
+            // Every digit, as a browser reads the sheet: `Oklch::parse` keeps
+            // four places, which would move an adjusted accent the sheet
+            // writes exactly at its threshold to the wrong side of it.
+            let numbers: Vec<f64> = inner(value, "oklch(")
                 .unwrap_or_else(|| panic!("{value} is not a colour"))
-                .to_oklab()
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect();
+            let [l, c, h] = numbers[..] else {
+                panic!("{value} is not a colour");
+            };
+            Oklch { l, c, h }.to_oklab()
         }
         eval(props, value, 0)
     }
