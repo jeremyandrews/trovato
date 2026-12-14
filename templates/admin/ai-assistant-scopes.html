@@ -38,6 +38,8 @@
         {% set hint = t(s="Leave empty to inherit: {value}", value=t(s=field.inherits)) %}
         {% if field.kind == "select" %}
         {{ form::select(name=field.name, id=field.id, label=t(s=field.label), options=field.options, value=field.value, empty=t(s="Not set"), translate_options=true, hint=hint, errors=errors) }}
+        {% elif field.rows == 1 %}
+        {{ form::field(name=field.name, id=field.id, label=t(s=field.label), value=field.value, hint=hint, errors=errors) }}
         {% else %}
         {{ form::textarea(name=field.name, id=field.id, label=t(s=field.label), value=field.value, rows=field.rows, hint=hint, errors=errors) }}
         {% endif %}
