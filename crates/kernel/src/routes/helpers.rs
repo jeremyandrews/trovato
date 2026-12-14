@@ -1266,13 +1266,15 @@ pub async fn user_context_for(state: &AppState, user: &User) -> UserContext {
         .map(|access| access.roles.to_vec())
         .unwrap_or_default();
     let is_admin = access.as_ref().is_ok_and(|access| access.is_admin);
+    let blog_admin = access.as_ref().is_ok_and(|access| access.blog_admin);
     let permissions = permissions_or_deny_all(
         access.map(|access| access.permissions),
         state.metrics(),
         user.id,
     );
-    let context =
-        crate::permissions::context_from_permissions(user, permissions, is_admin).with_roles(roles);
+    let context = crate::permissions::context_from_permissions(user, permissions, is_admin)
+        .with_blog_admin(blog_admin)
+        .with_roles(roles);
     // What a token may do is the user's permissions intersected with its grant;
     // a person at a browser has no grant and is the user as they are.
     crate::auth_scope::effective_rights(context, user.credential_grant.as_ref())

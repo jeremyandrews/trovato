@@ -103,7 +103,7 @@ pub struct UserContext {
     ///
     /// Set only by [`UserContext::administrator`], which
     /// [`context_from_permissions`](crate::permissions::context_from_permissions)
-    /// calls when the loaded user holds such a role. It is the *same* superuser
+    /// calls when the loaded user holds such a role. It is the *same* administrator
     /// flag `require_admin` and `require_permission` read, so the kernel has
     /// one notion of administrator instead of two.
     ///
@@ -120,6 +120,12 @@ pub struct UserContext {
     /// meaning: it gates the structure and configuration screens (#92) and
     /// nothing else.
     is_admin: bool,
+
+    /// Whether `is_admin` came from one of a site's own roles, on that site's
+    /// host: such an administrator holds what a site role may hold there and
+    /// no network only permission. Set by the permission service; an operator
+    /// context built by hand holds everything wherever it acts.
+    site_admin: bool,
 
     /// The names of the user's roles, as [`PermissionService`](crate::permissions::PermissionService)
     /// loaded and cached them with the permissions.
@@ -160,7 +166,8 @@ impl UserContext {
             permissions: Vec::new(),
             actor: Actor::Anonymous,
             is_admin: false,
-            roles: vec![crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string()],
+            site_admin: false,
+            roles: vec![crate::models::role::well_known::ANONYMOUS_ROLE_NAME.to_string()],
             name: None,
             admin_ceiling: None,
             scope_limited: false,
@@ -179,6 +186,7 @@ impl UserContext {
             permissions,
             actor: Actor::User(id),
             is_admin: false,
+            site_admin: false,
             roles: Vec::new(),
             name: None,
             admin_ceiling: None,
@@ -200,6 +208,7 @@ impl UserContext {
             permissions,
             actor: Actor::User(id),
             is_admin: true,
+            site_admin: false,
             roles: Vec::new(),
             name: None,
             admin_ceiling: None,
@@ -223,11 +232,19 @@ impl UserContext {
             permissions,
             actor: Actor::System(account_id),
             is_admin: false,
-            roles: vec![crate::models::role::well_known::SYSTEM_MACHINE_NAME.to_string()],
+            site_admin: false,
+            roles: vec![crate::models::role::well_known::SYSTEM_ROLE_NAME.to_string()],
             name: Some(crate::models::user::SYSTEM_ACCOUNT_NAME.to_string()),
             admin_ceiling: None,
             scope_limited: false,
         }
+    }
+
+    /// This context marked as an administrator through a site's own role (or
+    /// not): see the field's documentation.
+    pub fn with_site_admin(mut self, site_admin: bool) -> Self {
+        self.site_admin = site_admin;
+        self
     }
 
     /// A system principal whose account is not loaded: it holds no
@@ -316,7 +333,8 @@ impl UserContext {
     /// cannot forget it or spell it differently, which is how the two notions
     /// of administrator drifted apart (BL-33).
     pub fn can(&self, permission: &str) -> bool {
-        if self.is_admin && !crate::models::role::administrator_holds(permission) {
+        if self.is_admin && self.site_admin && !crate::models::role::administrator_holds(permission)
+        {
             return self.has_permission(permission);
         }
         self.principal()
@@ -364,6 +382,15 @@ impl UserContext {
     /// the bypasses that have no permission to name.
     pub fn is_admin(&self) -> bool {
         self.is_admin
+    }
+
+    /// Whether this user holds a network role with `is_admin`, and not only a
+    /// site's own. A site administrator holds everything on its site, so
+    /// [`is_admin`](Self::is_admin) is true for it there; the bypasses that
+    /// reach across tenants (another site's batch, a profile the network
+    /// restricts) ask this instead.
+    pub fn is_network_admin(&self) -> bool {
+        self.is_admin && !self.site_admin
     }
 
     /// Whether this is the kernel-internal background principal (P11c / D-40).

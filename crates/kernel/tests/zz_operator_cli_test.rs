@@ -1943,7 +1943,12 @@ async fn import_delete_refuses_the_site_s_last_active_superuser() {
     // The other: now the site's only one.
     let ran = run(&db.url(), &["import", "-"], &delete_line(second)).await;
     assert_ne!(ran.code, Some(0), "{}", ran.all());
-    assert!(ran.all().contains("last active superuser"), "{}", ran.all());
+    assert!(
+        ran.all()
+            .contains("no active user holding an administrator role"),
+        "{}",
+        ran.all()
+    );
     assert!(
         account(db.pool(), "cli_admin_two").await.is_some(),
         "nothing was written"
