@@ -1,0 +1,102 @@
+# B602: why `admin_i18n_test` depended on shard order
+
+## The leaker
+
+`text_translate_slot_test::the_ai_switch_hides_the_built_in_action_and_stops_the_call`
+turns the AI switch's `generation` feature off and on again through
+`AiProviderService::set_ai_off`. Each change writes one `system_log` row
+(`services::ai_switch`, `write`): level `warn`, type `ai_switch`, message
+"AI switch changed", and a context of
+
+```json
+{"level": "feature", "feature": "generation", "off": true,
+ "changed_by": "b319 test", "changed_at": 1765000000, "reason": "switch test",
+ "emergency_off": false, "features_off": "generation"}
+```
+
+Until #607 (B597b) the test did not remove them, so every run left two rows.
+The other targets that turn the switch (`ai_switch_admin_test`,
+`ai_send_path_test`) remove theirs with `defer_cleanup`; `cluster_test`
+removes its own inline and runs only in the cluster job.
+
+## Why the rows broke the reader
+
+`admin_i18n_test` renders every admin page in marker mode, where Tera's escape
+function wraps each printed value in data markers and `t` wraps each
+translated string; any letter left outside both is reported. The site log
+template printed a context pair as `{{ key }}={{ value }}`.
+
+Tera calls the escape function only on a string
+(`tera-1.20.1/src/renderer/processor.rs`, `eval_expression`: "Checks if it's a
+string and we need to escape it"). Every other kind is written by
+`ValueRender` as it is: a boolean as `true`, a number as its digits, an array
+as `[a, b]` with its strings unescaped, an object as `[object]`. The kernel's
+own log rows hold strings only (`LogRecord::context` is a string map), but the
+AI switch's hold booleans and a number. So `off=true` and `emergency_off=false`
+reached the page with the value outside every marker, and the crawl reported
+`=false` and `=true`, the key being marked and the `=` holding no letter.
+
+That is also a real, if unreached, gap for people: a context value that is a
+list goes out unescaped. No writer stores one today.
+
+`admin_i18n_test` sorts before `text_translate_slot_test`, so in pass 1 the
+log held no such row and the test passed; in pass 2 it read pass 1's rows. Any
+partition that put both targets in one shard failed in pass 2, and `main`'s
+partition did not.
+
+## Proof
+
+The forcing run is `pair.sh` in `b602-before.md` and `b602-after.md`: leaker
+then reader, on one database, 20 times. With the leaker as it ran in CI and
+`main`'s template the reader failed 20 of 20 with the CI message; with the fix
+it passed 20 of 20 while the same leaker still left its two rows each time.
+
+The fix is pinned by a test of its own,
+`admin_i18n_test::the_site_log_prints_every_context_value_as_escaped_data`,
+which writes a row shaped like the switch's (plus a list holding markup and an
+object) and reads the log filtered to it. With the template reverted
+(`TEMPLATES_DIR` pointed at a copy of `main`'s templates, the same binary):
+
+```
+test the_site_log_prints_every_context_value_as_escaped_data ... FAILED
+panicked at crates/kernel/tests/admin_i18n_test.rs:427:9:
+the site log prints text that never passed through t(): ["=false", "=[object]", "=true", "b602"]
+```
+
+(`b602` is the text of the unescaped `<em>b602</em>`.) With the fix it passes.
+
+## The fix
+
+The kernel: `templates/admin/reports/log.html` prints a value that is not a
+string through `json_encode`, which returns a string and so is escaped and
+marked, as `templates/admin/reports/audit.html` already did for the audit
+log's details. A boolean or a number reads exactly as before
+(`emergency_off=false`); a list or an object, which nothing writes, now reads
+as JSON, escaped.
+
+The reader: `admin_i18n_test` no longer reads the whole site log. A new
+fixture file, `common::site_log` (`crates/kernel-test-common/src/site_log.rs`),
+gives a test a marker of its own, writes its rows with the marker in each
+message and registers their removal in the same call, and gives the log page
+filtered to the marker. The admin crawl writes one switch-shaped row and reads
+the log filtered to it, the first time the crawl meets the log's address
+shape, so it still checks the whole page (table, filters, pager, every context
+kind) but only over its own row.
+
+The sibling: `admin_reports_test::the_log_screen_lists_and_filters_entries`
+read the unfiltered first page and expected its rows on it, which any 50 rows
+written after them by a neighbour would push off. It uses the same helper.
+The other tests that open `/admin/reports/log` check its status or its
+structure, never which rows it lists (`admin_lists_structure_test` already
+filters to its own tag), and need nothing: `admin_lists_sort_test`,
+`admin_anatomy_test`, `form_pipeline_test`, `delegated_admin_access_test`,
+`token_scopes_test`, `tenant_isolation_test`, `performance_test`,
+`admin_search_test`, `admin_dashboard_test` (the dashboard's error panel shows
+the newest errors, and its rows are written last).
+
+One more cleanup in `admin_i18n_test`: it deleted its accounts with
+`name LIKE 'prefix-%'` at the end of each test, only when the test passed, and
+across every copy of the test running at once. The flake gate runs two copies
+together, and one copy's delete would sign the other out mid crawl. Each test
+now registers the deletion of its own account by exact name with
+`defer_cleanup` where it creates it.
