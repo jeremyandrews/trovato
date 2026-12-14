@@ -330,6 +330,11 @@ fn the_queue_runner_is_set_on_the_cron_report() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_cookies(app, "b341qr").await;
+        // The setting is one row for the whole site: two copies of this test
+        // at once (the flake gate runs two processes) would save over each
+        // other. One holds it, across processes, until its cleanup has put it
+        // back.
+        common::hold_across_processes(&app.db, "queue_runner").await;
         let before = trovato_kernel::models::SiteConfig::get(&app.db, "queue_runner")
             .await
             .expect("read the setting");

@@ -109,3 +109,16 @@ of `crates/kernel-test-common`: the flake gate treats a change to the shared
 fixture as a change to every target that uses any name it reaches, and a first
 version there selected 447 targets. As a target's own module it selects the
 two targets that include it.
+
+## A neighbour the flake gate found
+
+Changing `admin_reports_test` makes the flake gate run all of that target in
+two processes at once. Its first CI run (49193772831) failed
+`admin_reports_test::the_queue_runner_is_set_on_the_cron_report` in run 1,
+lane B: the test saves the `queue_runner` site setting, one row for the whole
+site, and asserts what it reads back, so two copies saved over each other
+(`(true, 17)` against the other copy's value). Only one such row can exist,
+so the test now takes `common::hold_across_processes(&app.db, "queue_runner")`
+before it registers the cleanup that restores the row; the other copy waits
+until the row is back. `zz_operator_cli_test` saves the same setting in a
+database of its own and needs no lock.
