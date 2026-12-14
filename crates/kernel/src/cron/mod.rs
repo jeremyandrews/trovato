@@ -1131,6 +1131,9 @@ pub struct CronService {
     /// world-readable file, so "no access model available" has to mean "publish
     /// nothing".
     items: Option<Arc<ItemService>>,
+    /// The group service whose lapsed invitations each run sweeps (B599).
+    /// `None` only in a harness that builds a `CronService` on its own.
+    groups: Option<Arc<crate::group::GroupService>>,
     /// Runs the batch jobs of the kernel queue ([`crate::batch::KERNEL_BATCH_PLUGIN`]).
     /// `None` in a harness that builds a `CronService` on its own: the drain
     /// then claims nothing.
@@ -1212,6 +1215,7 @@ impl CronService {
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             mail_address_allow: Arc::default(),
             items: None,
+            groups: None,
             batch_executor: None,
             gather: None,
             doc_convert: None,
@@ -1248,6 +1252,7 @@ impl CronService {
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             mail_address_allow: Arc::default(),
             items: None,
+            groups: None,
             batch_executor: None,
             gather: None,
             doc_convert: None,
@@ -1378,6 +1383,12 @@ impl CronService {
     /// field-access cache and a different tap dispatcher.
     pub fn set_item_service(&mut self, items: Arc<ItemService>) {
         self.items = Some(items);
+    }
+
+    /// Set the group service the run sweeps lapsed invitations through
+    /// (B599). Wired from `AppState`, which owns the one the site uses.
+    pub fn set_group_service(&mut self, groups: Arc<crate::group::GroupService>) {
+        self.groups = Some(groups);
     }
 
     /// Set the conversion service `tap_cron` and `tap_queue_worker` reach the
@@ -1710,6 +1721,27 @@ impl CronService {
             }
             Some(Err(e)) => warn!(error = %e, "failed to cleanup locks"),
             _ => {}
+        }
+
+        // Delete the group invitations that lapsed, each site's events in its
+        // own scope (B599). Repeats until a batch comes back short, within
+        // half the task's bound, so a backlog clears over a few ticks.
+        if let Some(groups) = &self.groups {
+            match bounded(
+                "expire_group_invitations",
+                self.task_timeout,
+                &mut tasks_run,
+                Box::pin(groups.sweep_invitations(self.task_timeout / 2)),
+            )
+            .await
+            {
+                Some(Ok(count)) if count > 0 => {
+                    info!(count = count, "expired group invitations");
+                    tasks_run.push(format!("expire_group_invitations: {count}"));
+                }
+                Some(Err(e)) => warn!(error = %e, "failed to expire group invitations"),
+                _ => {}
+            }
         }
 
         // Retention windows set on items and revisions.

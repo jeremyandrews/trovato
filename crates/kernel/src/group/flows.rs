@@ -1079,21 +1079,45 @@ impl GroupService {
 
     /// Delete the invitations past their expiry, with a `delete` event each.
     /// Returns how many, at most [`EXPIRY_BATCH`] a call (a backlog is cleared
-    /// by calling again). Safe to run from any server at any time.
+    /// by calling again, or by [`sweep_invitations`](Self::sweep_invitations)).
+    /// Safe to run from any server at any time.
+    ///
+    /// An invitation names an existing account and stores no address of its
+    /// own, so deleting the relationship removes everything kept for it.
     pub async fn expire_invitations(&self) -> Result<u64> {
         self.expire_invitations_in(None).await
     }
 
+    /// Call [`expire_invitations`](Self::expire_invitations) until a call
+    /// returns fewer than [`EXPIRY_BATCH`] rows, or `budget` has passed (a
+    /// call under way finishes first). What the cron run does each tick.
+    pub async fn sweep_invitations(&self, budget: std::time::Duration) -> Result<u64> {
+        let deadline = std::time::Instant::now() + budget;
+        let mut total = 0;
+        loop {
+            let n = self.expire_invitations().await?;
+            total += n;
+            if n < EXPIRY_BATCH as u64 || std::time::Instant::now() >= deadline {
+                return Ok(total);
+            }
+        }
+    }
+
     /// [`expire_invitations`](Self::expire_invitations), narrowed to one group
     /// when `group` is given.
+    ///
+    /// One statement takes the batch across every site. Each deleted row then
+    /// has its events run in its own site's scope (the row's `tenant_id`, the
+    /// group's), as a job enqueued on that site would: the network's rows run
+    /// unscoped, as network jobs do.
     pub async fn expire_invitations_in(&self, group: Option<Uuid>) -> Result<u64> {
-        let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        let gone: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
             "DELETE FROM group_relationship WHERE id IN (\
                  SELECT id FROM group_relationship WHERE kind = 'member' AND state = 'invited' \
                  AND COALESCE((data->>'expires')::bigint, 9223372036854775807) <= $1 \
                  AND ($3::uuid IS NULL OR group_id = $3) \
                  ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED) \
-             RETURNING group_id, target_id",
+             RETURNING group_id, target_id, tenant_id",
         )
         .bind(now())
         .bind(EXPIRY_BATCH)
@@ -1101,12 +1125,16 @@ impl GroupService {
         .fetch_all(&self.pool)
         .await
         .context("expire invitations")?;
-        for (group_id, user_id) in &gone {
-            self.rules().forget_user(*user_id).await;
-            if let Ok(Some(group)) = Item::find_by_id(&self.pool, *group_id).await {
-                self.member_event("delete", "expire", &group, *user_id, None, None)
-                    .await;
-            }
+        for (group_id, user_id, tenant) in &gone {
+            let site = Some(*tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+            crate::tenant_scope::for_job(site, async {
+                self.rules().forget_user(*user_id).await;
+                if let Ok(Some(group)) = Item::find_by_id(&self.pool, *group_id).await {
+                    self.member_event("delete", "expire", &group, *user_id, None, None)
+                        .await;
+                }
+            })
+            .await;
         }
         Ok(gone.len() as u64)
     }
